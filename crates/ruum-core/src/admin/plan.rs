@@ -23,15 +23,24 @@
 //!   trash: older versions go at the next save of each file; the largest file and database;
 //!   memory, instances, archive size, previews and telemetry of apps: at the next publish or
 //!   the next clean-up) make the change `409 conflict` with the hint `plan_lower_limits` and
-//!   `details.lower` (each `limit`, `from` and `to`; `null` is no limit). The admin reads the
-//!   list and sends the change again with `confirm_lower_limits: true`. The audit entry lists
-//!   them (`data.lower_limits`), so the space's people see what got smaller. A larger plan can
-//!   have one too: Free keeps versions for 30 days with no count, Personal and Team at most 100
-//!   or 500 per file, so a move from Free lists `version_count`.
+//!   `details.lower` (each `limit`, `from` and `to`; `null` is no limit) and
+//!   `details.confirmation`. The admin reads the list and sends the change again with
+//!   `confirmation` set to that value. The value is bound to the plan of the space at the
+//!   refusal, the new plan and the exact list ([`confirmation_of`]): when any of them changed
+//!   in between (another admin changed the plan, or a team got members), the confirmation does
+//!   not match and the answer is a fresh refusal with the new list, so the admin never
+//!   confirms a list they did not see (independent Kimi review of PLAN-ADMIN, finding 2). The
+//!   audit entry lists them (`data.lower_limits`), so the space's people see what got smaller.
+//!   A larger plan can have one too: Free keeps versions for 30 days with no count, Personal
+//!   and Team at most 100 or 500 per file, so a move from Free lists `version_count`.
 //!
 //! The counts are read before the write; the write checks only that the plan did not change in
 //! between (`409`, hint `plan_changed`). A space can add an item in that moment and be over its
 //! new plan by that item: it keeps it (nothing is deleted), and the limit checks refuse new ones.
+//! Closing this needs every operation that adds to a count (agents, members, apps, databases,
+//! branches, files, static sites) to take the tenant row lock and read the plan under it; that
+//! is a change of those areas, not of this one (backlog row proposed in the review fix of
+//! PLAN-ADMIN).
 
 use super::{OWNERS_SHOWN, PlatformAdmin, REASON_MAX, WRITE_SIGN_IN_MINUTES, sign_in_again};
 use crate::Services;
@@ -54,9 +63,10 @@ pub const PLAN_CHANGED: &str = "platform.plan_changed";
 pub struct PlanRequest {
     pub plan: Plan,
     pub reason: String,
-    /// The admin read the lower limits of the new plan (`details.lower` of the refusal).
+    /// `details.confirmation` of the refusal `plan_lower_limits`: the admin read the lower
+    /// limits of `details.lower` ([`confirmation_of`]).
     #[serde(default)]
-    pub confirm_lower_limits: bool,
+    pub confirmation: Option<String>,
 }
 
 /// A limit that the new plan makes lower. `from` and `to` are numbers (bytes, days or counts,
@@ -268,16 +278,25 @@ fn over_error(over: &[OverLimit]) -> Error {
     )
 }
 
+/// The confirmation of a change from `from` to `to` with the lower limits `lower`: the SHA-256
+/// (hex) of the three. A confirmation names exactly what the admin was shown; any other plan
+/// before the change, other plan or other list has another value.
+pub fn confirmation_of(from: Plan, to: Plan, lower: &[LowerLimit]) -> String {
+    use sha2::{Digest, Sha256};
+    let body = json!({ "v": 1, "from": from, "to": to, "lower": lower });
+    hex::encode(Sha256::digest(body.to_string().as_bytes()))
+}
+
 /// `409 conflict`, hint `plan_lower_limits`: the new plan has lower limits; send the change
-/// again with `confirm_lower_limits: true`.
-fn lower_error(lower: &[LowerLimit]) -> Error {
+/// again with `confirmation` set to `details.confirmation`.
+fn lower_error(lower: &[LowerLimit], confirmation: String) -> Error {
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
             "the new plan has lower limits; read them and confirm the change",
         )
         .with_hint("plan_lower_limits")
-        .with_details(json!({ "lower": lower })),
+        .with_details(json!({ "lower": lower, "confirmation": confirmation })),
     )
 }
 
@@ -327,8 +346,10 @@ pub async fn set_plan(
         if !over.is_empty() {
             return Err(over_error(&over));
         }
-        if !req.confirm_lower_limits {
-            return Err(lower_error(&lower));
+        // The confirmation must name this plan before the change, this plan and this list.
+        let confirmation = confirmation_of(t.plan, req.plan, &lower);
+        if req.confirmation.as_deref() != Some(confirmation.as_str()) {
+            return Err(lower_error(&lower, confirmation));
         }
     }
     // Recorded, not refused, as for approvals: the only admin may change a space they belong to.

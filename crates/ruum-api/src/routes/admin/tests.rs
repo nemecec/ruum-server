@@ -838,13 +838,38 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
         json!([{ "limit": "version_count", "from": null, "to": 100 }])
     );
     assert_eq!(plan_of(&w, mari_home).await, "free");
+    let confirmation = r.body["error"]["details"]["confirmation"].clone();
+    assert!(confirmation.is_string(), "{:?}", r.body);
+    // A made-up confirmation confirms nothing: the same refusal again.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "personal", "reason": "Paying customer", "confirmation": "yes" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.body["error"]["hint"], "plan_lower_limits");
+    assert_eq!(r.body["error"]["details"]["confirmation"], confirmation);
+    // The old boolean of the first draft of the contract is an unknown field.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "personal", "reason": "Paying customer", "confirm_lower_limits": true })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(plan_of(&w, mari_home).await, "free");
     let [cookie, csrf] = neeme.headers();
     let r = call(
         &w.app,
         Method::PUT,
         &uri,
         &[cookie, csrf, ("user-agent", "AdminBrowser/1.0")],
-        Some(json!({ "plan": "personal", "reason": "Paying customer", "confirm_lower_limits": true })),
+        Some(json!({ "plan": "personal", "reason": "Paying customer", "confirmation": confirmation })),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
@@ -914,13 +939,13 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
     assert_ne!(cross.status, StatusCode::OK);
 
     // Back to free with three agents: refused, confirmed or not, with what is over.
-    for confirm in [false, true] {
+    for confirm in [json!(null), json!("anything")] {
         let r = call(
             &w.app,
             Method::PUT,
             &uri,
             &neeme.headers(),
-            Some(json!({ "plan": "free", "reason": "ended", "confirm_lower_limits": confirm })),
+            Some(json!({ "plan": "free", "reason": "ended", "confirmation": confirm })),
         )
         .await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
@@ -952,12 +977,13 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
         "{lower:?}"
     );
     assert_eq!(plan_of(&w, mari_home).await, "personal");
+    let confirmation = r.body["error"]["details"]["confirmation"].clone();
     let r = call(
         &w.app,
         Method::PUT,
         &uri,
         &neeme.headers(),
-        Some(json!({ "plan": "free", "reason": "ended", "confirm_lower_limits": true })),
+        Some(json!({ "plan": "free", "reason": "ended", "confirmation": confirmation })),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);

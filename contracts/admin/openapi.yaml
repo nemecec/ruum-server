@@ -180,6 +180,8 @@ paths:
           $ref: '#/components/responses/PlatformAdminRequired'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '413':
+          $ref: '../openapi.yaml#/components/responses/PayloadTooLarge'
         '422':
           $ref: '../openapi.yaml#/components/responses/ValidationFailed'
   /v1/platform/tenants/{tenant_id}/plan:
@@ -204,12 +206,15 @@ paths:
            and `details.over` (`PlanOverLimit` items). There is no override: the tenant's people
            remove items first, so no data goes without their choice. A limit that does not get
            lower never refuses.
-        2. Else, without `confirm_lower_limits: true`, the answer is `409 conflict` with the hint
-           `plan_lower_limits` and `details.lower` (`PlanLimitChange` items): the limits that act
-           later (older versions go at the next save of each file; app limits apply at the next
-           publish). The admin reads them and sends the change again with the confirmation.
-           A larger plan can have one too (from `free`, the version count per file of
-           `personal` and `team`).
+        2. Else, without the matching `confirmation`, the answer is `409 conflict` with the hint
+           `plan_lower_limits`, `details.lower` (`PlanLimitChange` items) and
+           `details.confirmation`: the limits that act later (older versions go at the next save
+           of each file; app limits apply at the next publish or clean-up). The admin reads them
+           and sends the change again with `confirmation` set to `details.confirmation`. The
+           value is bound to the tenant's plan at the refusal, the new plan and the exact list:
+           when any of them changed in between, the answer is the same refusal with the new
+           list and value, so an admin never confirms a list they were not shown. A larger plan
+           can have one too (from `free`, the version count per file of `personal` and `team`).
 
         A plan that changed between the check and the write is `409 conflict` with the hint
         `plan_changed`; read the tenant and try again.
@@ -242,6 +247,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PlanChangeConflict'
+        '413':
+          $ref: '../openapi.yaml#/components/responses/PayloadTooLarge'
         '422':
           $ref: '../openapi.yaml#/components/responses/ValidationFailed'
 components:
@@ -392,10 +399,12 @@ components:
           description: |
             Why, for the audit log of the tenant (1 to 500 characters after trimming, no control
             characters or line breaks).
-        confirm_lower_limits:
-          type: boolean
-          default: false
-          description: The admin read the lower limits of the new plan (`details.lower` of the `409`).
+        confirmation:
+          type: string
+          description: |
+            `details.confirmation` of the `409` with the hint `plan_lower_limits`: the admin read
+            the lower limits of `details.lower`. An opaque value; any other value is refused
+            with that `409` again.
     PlanLimitChange:
       type: object
       description: |
@@ -454,3 +463,8 @@ components:
                       type: array
                       items:
                         $ref: '#/components/schemas/PlanLimitChange'
+                    confirmation:
+                      type: string
+                      description: |
+                        With `lower`: the value to send as `PlanChange.confirmation` to make the
+                        change with exactly these lower limits.
