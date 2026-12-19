@@ -115,6 +115,12 @@ export function platformPlanChanges(): { tenant: string; change: PlanChange }[] 
   return state().planChanges
 }
 
+/** Another admin changed the plan of a space behind the console's back (tests). */
+export function setPlatformTenantPlan(tenant: string, plan: Plan): void {
+  const t = state().tenants.find((x) => x.id === tenant)
+  if (t) t.plan = plan
+}
+
 function fail(status: number, code: string, message: string, hint?: string, details?: Record<string, unknown>) {
   return HttpResponse.json({ error: { code, message, ...(hint ? { hint } : {}), ...(details ? { details } : {}) } }, { status })
 }
@@ -199,7 +205,7 @@ export function platformHandlers(): HttpHandler[] {
       if (state().staleSignIn)
         return fail(403, 'permission_denied', 'Changes in the admin console need a sign-in from the last hour.', 'platform_admin_sign_in_again')
       const body = (await request.json()) as PlanChange
-      const allowed = new Set(['plan', 'reason', 'confirm_lower_limits'])
+      const allowed = new Set(['plan', 'reason', 'confirmation'])
       const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
       if (Object.keys(body).some((k) => !allowed.has(k)) || !(body.plan in mockLimits) || !reason || reason.length > 500) {
         return fail(422, 'validation_failed', 'Give a plan and a reason.')
@@ -214,8 +220,13 @@ export function platformHandlers(): HttpHandler[] {
           over: [{ limit: 'members', used: t.owner_count, max }],
         })
       }
-      if (lower.length > 0 && !body.confirm_lower_limits) {
-        return fail(409, 'conflict', 'The new plan has lower limits; read them and confirm the change.', 'plan_lower_limits', { lower })
+      // The server's value is a hash of the plans and the list; the mock's names them.
+      const confirmation = `${t.plan}>${body.plan}:${lower.map((l) => `${l.limit}=${l.from}>${l.to}`).join(',')}`
+      if (lower.length > 0 && body.confirmation !== confirmation) {
+        return fail(409, 'conflict', 'The new plan has lower limits; read them and confirm the change.', 'plan_lower_limits', {
+          lower,
+          confirmation,
+        })
       }
       t.plan = body.plan
       state().planChanges.push({ tenant: t.id, change: body })

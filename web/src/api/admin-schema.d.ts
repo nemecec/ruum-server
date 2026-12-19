@@ -124,12 +124,15 @@ export interface paths {
          *        and `details.over` (`PlanOverLimit` items). There is no override: the tenant's people
          *        remove items first, so no data goes without their choice. A limit that does not get
          *        lower never refuses.
-         *     2. Else, without `confirm_lower_limits: true`, the answer is `409 conflict` with the hint
-         *        `plan_lower_limits` and `details.lower` (`PlanLimitChange` items): the limits that act
-         *        later (older versions go at the next save of each file; app limits apply at the next
-         *        publish). The admin reads them and sends the change again with the confirmation.
-         *        A larger plan can have one too (from `free`, the version count per file of
-         *        `personal` and `team`).
+         *     2. Else, without the matching `confirmation`, the answer is `409 conflict` with the hint
+         *        `plan_lower_limits`, `details.lower` (`PlanLimitChange` items) and
+         *        `details.confirmation`: the limits that act later (older versions go at the next save
+         *        of each file; app limits apply at the next publish or clean-up). The admin reads them
+         *        and sends the change again with `confirmation` set to `details.confirmation`. The
+         *        value is bound to the tenant's plan at the refusal, the new plan and the exact list:
+         *        when any of them changed in between, the answer is the same refusal with the new
+         *        list and value, so an admin never confirms a list they were not shown. A larger plan
+         *        can have one too (from `free`, the version count per file of `personal` and `team`).
          *
          *     A plan that changed between the check and the write is `409 conflict` with the hint
          *     `plan_changed`; read the tenant and try again.
@@ -221,10 +224,11 @@ export interface components {
              */
             reason: string;
             /**
-             * @description The admin read the lower limits of the new plan (`details.lower` of the `409`).
-             * @default false
+             * @description `details.confirmation` of the `409` with the hint `plan_lower_limits`: the admin read
+             *     the lower limits of `details.lower`. An opaque value; any other value is refused
+             *     with that `409` again.
              */
-            confirm_lower_limits: boolean;
+            confirmation?: string;
         };
         /**
          * @description A limit that the new plan makes lower, an item of `details.lower` of `setTenantPlan` and of
@@ -262,6 +266,11 @@ export interface components {
                 details?: {
                     over?: components["schemas"]["PlanOverLimit"][];
                     lower?: components["schemas"]["PlanLimitChange"][];
+                    /**
+                     * @description With `lower`: the value to send as `PlanChange.confirmation` to make the
+                     *     change with exactly these lower limits.
+                     */
+                    confirmation?: string;
                 };
             };
         };
@@ -355,6 +364,15 @@ export interface components {
         };
         /** @description Not found, or not visible to the caller (`not_found`). */
         NotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The body or file is too large for the plan (`payload_too_large`). */
+        PayloadTooLarge: {
             headers: {
                 [name: string]: unknown;
             };
@@ -482,6 +500,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PlatformAdminRequired"];
             404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationFailed"];
         };
     };
@@ -522,6 +541,7 @@ export interface operations {
                     "application/json": components["schemas"]["PlanChangeConflict"];
                 };
             };
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationFailed"];
         };
     };

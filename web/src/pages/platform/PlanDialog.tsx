@@ -2,7 +2,9 @@
 // `setTenantPlan`). The admin picks the plan and gives a reason for the space's activity log. A
 // smaller plan is refused while the space holds more than it allows (`plan_over_limits`: the
 // dialog lists what is over, and there is no way past it); its other lower limits are listed
-// first (`plan_lower_limits`), and "Change anyway" sends the change again with the confirmation.
+// first (`plan_lower_limits`), and "Change anyway" sends the change again with the confirmation
+// value of that list. The value names exactly the list shown: when the plan or the list changed
+// in between, the server answers with the new list, which the dialog shows instead.
 
 import { useState, type FormEvent } from 'react'
 import { RuumApiError, unwrap } from '../../api/client'
@@ -35,10 +37,11 @@ function limitValue(limit: string, v: number | boolean | null | undefined): stri
   return formatNumber(v)
 }
 
-function lowerOf(e: unknown): LowerLimit[] | null {
+function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string } | null {
   if (!(e instanceof RuumApiError) || e.hint !== 'plan_lower_limits') return null
   const lower = e.details?.lower
-  return Array.isArray(lower) ? (lower as LowerLimit[]) : []
+  const confirmation = e.details?.confirmation
+  return { items: Array.isArray(lower) ? (lower as LowerLimit[]) : [], confirmation: typeof confirmation === 'string' ? confirmation : '' }
 }
 
 function overOf(e: unknown): OverLimit[] | null {
@@ -54,7 +57,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   // The lower limits the server listed for this plan: shown, and "Change anyway" confirms them.
-  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[] } | null>(null)
+  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string } | null>(null)
   const over = overOf(error)
   const confirming = lower !== null && lower.plan === plan
   const planName = (p: Plan) => t('limits.plan.name', { plan: p })
@@ -67,15 +70,19 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
       await unwrap(
         adminClient.PUT('/v1/platform/tenants/{tenant_id}/plan', {
           params: { path: { tenant_id: space.id } },
-          body: { plan, reason: reason.trim(), confirm_lower_limits: confirming },
+          body: { plan, reason: reason.trim(), ...(confirming ? { confirmation: lower.confirmation } : {}) },
         }),
       )
       toast(t('platform.plan.saved', { space: space.name, plan: planName(plan) }))
       onSaved()
     } catch (err) {
-      const items = lowerOf(err)
-      if (items) setLower({ plan, items })
-      else setError(err)
+      const refused = lowerOf(err)
+      if (refused) setLower({ plan, ...refused })
+      else {
+        // Any other answer: the list shown may no longer hold, so it is not confirmed later.
+        setLower(null)
+        setError(err)
+      }
       setBusy(false)
     }
   }

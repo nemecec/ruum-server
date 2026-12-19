@@ -9,7 +9,7 @@ import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
-import { MOCK_SIGN_IN_ID, platformChanges, platformPlanChanges, setPlatformAdmin, setStaleSignIn } from '../../mocks/platform'
+import { MOCK_SIGN_IN_ID, platformChanges, platformPlanChanges, setPlatformAdmin, setPlatformTenantPlan, setStaleSignIn } from '../../mocks/platform'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -169,7 +169,7 @@ describe('Ruum admin console', () => {
     await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
     expect(await screen.findByText('Saved: Jaan Kask is on the Personal plan now.')).toBeInTheDocument()
     expect(platformPlanChanges()).toEqual([
-      { tenant: '0190a000-0000-7000-8000-00000000b7c3', change: { plan: 'personal', reason: 'Pays for Personal', confirm_lower_limits: true } },
+      { tenant: '0190a000-0000-7000-8000-00000000b7c3', change: { plan: 'personal', reason: 'Pays for Personal', confirmation: 'free>personal:version_count=null>100' } },
     ])
     await waitFor(() => {
       const row = within(screen.getByRole('table', { name: 'All spaces' })).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
@@ -215,7 +215,34 @@ describe('Ruum admin console', () => {
     await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
     expect(await screen.findByText('Saved: Analytical Engines is on the Personal plan now.')).toBeInTheDocument()
     expect(platformPlanChanges()).toEqual([
-      { tenant: ids.team, change: { plan: 'personal', reason: 'one person left', confirm_lower_limits: true } },
+      { tenant: ids.team, change: { plan: 'personal', reason: 'one person left', confirmation: expect.stringMatching(/^team>personal:/) } },
+    ])
+  })
+
+  it('shows the new list when the plan changed before "Change anyway"', async () => {
+    setPlatformAdmin(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const jaan = within(table).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
+    await user.click(within(jaan).getAllByRole('button', { name: 'Change plan for Jaan Kask' })[0])
+    const d = await dialog('Plan of Jaan Kask')
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Plan' }), 'personal')
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'Pays for Personal')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    expect(await within(d).findByText('Versions kept per file: no limit → 100')).toBeInTheDocument()
+    // Another admin moves the space to Team first: the confirmation of Free to Personal does not
+    // confirm Team to Personal, so the dialog shows the new list and changes nothing.
+    setPlatformTenantPlan('0190a000-0000-7000-8000-00000000b7c3', 'team')
+    await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
+    expect(await within(d).findByText('Apps: 50 → 10')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([])
+    await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
+    expect(await screen.findByText('Saved: Jaan Kask is on the Personal plan now.')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([
+      {
+        tenant: '0190a000-0000-7000-8000-00000000b7c3',
+        change: { plan: 'personal', reason: 'Pays for Personal', confirmation: expect.stringMatching(/^team>personal:/) },
+      },
     ])
   })
 

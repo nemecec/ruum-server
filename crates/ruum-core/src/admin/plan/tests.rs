@@ -24,12 +24,18 @@ fn agent(name: &str) -> NewAgent {
     }
 }
 
-fn req(plan: Plan, reason: &str, confirm: bool) -> PlanRequest {
+fn req(plan: Plan, reason: &str, confirmation: Option<&str>) -> PlanRequest {
     PlanRequest {
         plan,
         reason: reason.into(),
-        confirm_lower_limits: confirm,
+        confirmation: confirmation.map(Into::into),
     }
+}
+
+/// `details.confirmation` of a refusal `plan_lower_limits`.
+fn confirmation(e: &Error) -> String {
+    assert_eq!(hint(e), Some("plan_lower_limits"), "{e:?}");
+    details(e)["confirmation"].as_str().unwrap().to_string()
 }
 
 fn hint(e: &Error) -> Option<&str> {
@@ -196,17 +202,18 @@ async fn plan_changes_apply_at_once_and_are_audited() {
         ip: Some("192.0.2.7".into()),
         user_agent: Some("test".into()),
     };
-    let e = set_plan(&s, &admin, home, req(Plan::Personal, "x", false), &client)
+    let e = set_plan(&s, &admin, home, req(Plan::Personal, "x", None), &client)
         .await
         .unwrap_err();
     assert_eq!(hint(&e), Some("plan_lower_limits"));
     assert_eq!(names(&details(&e), "lower"), ["version_count"]);
     assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Free);
+    let c = confirmation(&e);
     let t = set_plan(
         &s,
         &admin,
         home,
-        req(Plan::Personal, "  paying customer  ", true),
+        req(Plan::Personal, "  paying customer  ", Some(&c)),
         &client,
     )
     .await
@@ -225,7 +232,7 @@ async fn plan_changes_apply_at_once_and_are_audited() {
         &s,
         &admin,
         home,
-        req(Plan::Personal, "retry", false),
+        req(Plan::Personal, "retry", None),
         &client,
     )
     .await
@@ -233,7 +240,7 @@ async fn plan_changes_apply_at_once_and_are_audited() {
 
     // Back to free: three agents are over the limit of two, so the change is refused,
     // confirmed or not.
-    for confirm in [false, true] {
+    for confirm in [None, Some("anything")] {
         let e = set_plan(&s, &admin, home, req(Plan::Free, "ended", confirm), &client)
             .await
             .unwrap_err();
@@ -249,7 +256,7 @@ async fn plan_changes_apply_at_once_and_are_audited() {
 
     // With two agents: the lower limits need the confirmation.
     s.agents.set_disabled(&ctx, one.id, true).await.unwrap();
-    let e = set_plan(&s, &admin, home, req(Plan::Free, "ended", false), &client)
+    let e = set_plan(&s, &admin, home, req(Plan::Free, "ended", None), &client)
         .await
         .unwrap_err();
     assert_eq!(e.http_status(), 409);
@@ -258,9 +265,16 @@ async fn plan_changes_apply_at_once_and_are_audited() {
     assert!(lower.contains(&"apps".to_string()), "{lower:?}");
     assert!(lower.contains(&"version_days".to_string()), "{lower:?}");
     assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Personal);
-    let t = set_plan(&s, &admin, home, req(Plan::Free, "ended", true), &client)
-        .await
-        .unwrap();
+    let c = confirmation(&e);
+    let t = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Free, "ended", Some(&c)),
+        &client,
+    )
+    .await
+    .unwrap();
     assert_eq!(t.plan, Plan::Free);
 
     // Mari's audit log: two entries, newest first, with the admin as the actor and no personal
@@ -337,7 +351,7 @@ async fn bad_plan_changes_change_nothing() {
             &s,
             &admin,
             home,
-            req(Plan::Team, reason, false),
+            req(Plan::Team, reason, None),
             &ClientInfo::default(),
         )
         .await
@@ -348,7 +362,7 @@ async fn bad_plan_changes_change_nothing() {
         &s,
         &admin,
         TenantId::new(),
-        req(Plan::Team, "x", false),
+        req(Plan::Team, "x", None),
         &ClientInfo::default(),
     )
     .await
@@ -360,7 +374,7 @@ async fn bad_plan_changes_change_nothing() {
         &s,
         &admin,
         home,
-        req(Plan::Team, "x", false),
+        req(Plan::Team, "x", None),
         &ClientInfo::default(),
     )
     .await
@@ -373,7 +387,15 @@ async fn bad_plan_changes_change_nothing() {
         &s,
         &admin,
         home,
-        req(Plan::Team, "staging", true),
+        req(
+            Plan::Team,
+            "staging",
+            Some(&confirmation_of(
+                Plan::Free,
+                Plan::Team,
+                &lower_limits(Plan::Free, Plan::Team, 1),
+            )),
+        ),
         &ClientInfo::default(),
     )
     .await
@@ -426,4 +448,377 @@ async fn a_stale_plan_is_a_conflict() {
     assert_eq!(e.http_status(), 409);
     assert_eq!(hint(&e), Some("plan_changed"));
     assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Free);
+}
+
+#[test]
+fn a_confirmation_names_the_plans_and_the_list() {
+    let free_personal = lower_limits(Plan::Free, Plan::Personal, 1);
+    let c = confirmation_of(Plan::Free, Plan::Personal, &free_personal);
+    assert_eq!(c.len(), 64);
+    assert_eq!(
+        c,
+        confirmation_of(Plan::Free, Plan::Personal, &free_personal),
+        "the same change has the same value"
+    );
+    // Another plan before the change, another plan, or another list: another value.
+    assert_ne!(
+        c,
+        confirmation_of(Plan::Team, Plan::Personal, &free_personal)
+    );
+    assert_ne!(c, confirmation_of(Plan::Free, Plan::Team, &free_personal));
+    assert_ne!(
+        confirmation_of(
+            Plan::Team,
+            Plan::Free,
+            &lower_limits(Plan::Team, Plan::Free, 1)
+        ),
+        confirmation_of(
+            Plan::Team,
+            Plan::Free,
+            &lower_limits(Plan::Team, Plan::Free, 3)
+        ),
+        "team limits grow per member, so the list and its value do"
+    );
+}
+
+/// Independent Kimi review of PLAN-ADMIN, finding 2: a confirmation is bound to the list the
+/// admin saw. When another admin changes the plan between the refusal and the confirmed
+/// retry, the old confirmation is refused with the new list, and nothing changes.
+#[tokio::test]
+async fn a_stale_confirmation_shows_the_new_list() {
+    let s = Services::in_memory();
+    let sub = unique("neeme");
+    let a = admins(&sub);
+    let neeme = signed_in(&s, &login(&sub, &format!("{sub}@example.test"))).await;
+    let admin = require_platform_admin(&s, &a, &neeme).await.unwrap();
+    let mari = s
+        .identity
+        .upsert_from_login(&login(
+            &unique("mari"),
+            &format!("{}@example.test", unique("mari")),
+        ))
+        .await
+        .unwrap();
+    let home = mari.home_tenant_id;
+    let client = ClientInfo::default();
+    // Admin 1 asks for Personal and is shown only the version count.
+    let e = set_plan(&s, &admin, home, req(Plan::Personal, "pays", None), &client)
+        .await
+        .unwrap_err();
+    assert_eq!(names(&details(&e), "lower"), ["version_count"]);
+    let seen = confirmation(&e);
+    // Admin 2 moves the space to Team first.
+    let e = set_plan(&s, &admin, home, req(Plan::Team, "team", None), &client)
+        .await
+        .unwrap_err();
+    let c = confirmation(&e);
+    set_plan(&s, &admin, home, req(Plan::Team, "team", Some(&c)), &client)
+        .await
+        .unwrap();
+    // Admin 1's confirmation of Free to Personal does not confirm Team to Personal.
+    let e = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "pays", Some(&seen)),
+        &client,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.http_status(), 409);
+    let lower = names(&details(&e), "lower");
+    for l in ["storage_bytes", "apps", "version_days", "version_count"] {
+        assert!(lower.contains(&l.to_string()), "{l}: {lower:?}");
+    }
+    let fresh = confirmation(&e);
+    assert_ne!(fresh, seen);
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Team);
+    // A made-up value is refused the same way.
+    let e = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "pays", Some("yes")),
+        &client,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(confirmation(&e), fresh);
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Team);
+    // The value of the list now shown confirms it.
+    let t = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "pays", Some(&fresh)),
+        &client,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.plan, Plan::Personal);
+}
+
+/// The static-site object store of [`with_sites`]: the in-memory store whose listings add
+/// `extra` bytes to each object, or fail, and are counted.
+#[derive(Debug)]
+struct Sites {
+    inner: std::sync::Arc<dyn object_store::ObjectStore>,
+    extra: std::sync::atomic::AtomicU64,
+    fail: std::sync::atomic::AtomicBool,
+    lists: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for Sites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sites({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for Sites {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        use futures::StreamExt;
+        use std::sync::atomic::Ordering;
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return futures::stream::iter([Err(object_store::Error::Generic {
+                store: "test",
+                source: "the object store does not answer".into(),
+            })])
+            .boxed();
+        }
+        let extra = self.extra.load(Ordering::SeqCst);
+        self.inner
+            .list(prefix)
+            .map(move |m| {
+                m.map(|mut m| {
+                    m.size = m.size.saturating_add(extra);
+                    m
+                })
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// In-memory services whose static sites are in a [`Sites`] store.
+fn with_sites() -> (Services, std::sync::Arc<Sites>) {
+    let mut s = Services::in_memory();
+    let store = std::sync::Arc::new(Sites {
+        inner: s.apps.sites().object_store(),
+        extra: Default::default(),
+        fail: Default::default(),
+        lists: Default::default(),
+    });
+    let mut deps = s.apps.deps().clone();
+    deps.sites = crate::apps::static_site::StaticSites::new(store.clone());
+    s.apps = std::sync::Arc::new(crate::apps::AppService::new(deps));
+    (s, store)
+}
+
+/// A platform admin and a space (Mari's), on `s`.
+async fn admin_and_space(s: &Services) -> (PlatformAdmin, TenantId, Context) {
+    let sub = unique("neeme");
+    let a = admins(&sub);
+    let neeme = signed_in(s, &login(&sub, &format!("{sub}@example.test"))).await;
+    let admin = require_platform_admin(s, &a, &neeme).await.unwrap();
+    let mari = s
+        .identity
+        .upsert_from_login(&login(
+            &unique("mari"),
+            &format!("{}@example.test", unique("mari")),
+        ))
+        .await
+        .unwrap();
+    let ctx = Context {
+        tenant: mari.home_tenant_id,
+        actor: Actor::user(mari.id),
+        scope: None,
+        idempotency_key: None,
+    };
+    (admin, mari.home_tenant_id, ctx)
+}
+
+/// Review of PLAN-ADMIN, required change 2 (a): the objects of static sites count against the
+/// storage limit of a smaller plan, as they do against the quota (`static_free_bytes`). The
+/// files of the space hold no bytes here: the sites alone are over the limit.
+#[tokio::test]
+async fn static_sites_alone_can_be_over_a_smaller_plan() {
+    use std::sync::atomic::Ordering;
+    let (s, sites) = with_sites();
+    let (admin, home, ctx) = admin_and_space(&s).await;
+    s.tenants
+        .set_plan_audited(
+            &ctx,
+            Plan::Free,
+            Plan::Personal,
+            NewAuditEntry::new(PLAN_CHANGED).data(json!({})),
+        )
+        .await
+        .unwrap();
+    let files = [(
+        "index.html".to_string(),
+        bytes::Bytes::from_static(b"<p>hi</p>"),
+    )];
+    s.apps
+        .sites()
+        .write_site(home, uuid::Uuid::now_v7(), &files, None)
+        .await
+        .unwrap();
+    let free = tenant_limits(Plan::Free, 1).storage_bytes;
+    assert_eq!(s.tenants.usage_of(home).await.unwrap().storage_bytes, 0);
+    // The site's two objects (a file and the index) list as more than the Free storage.
+    sites.extra.store(free as u64, Ordering::SeqCst);
+    for confirm in [None, Some("anything")] {
+        let e = set_plan(
+            &s,
+            &admin,
+            home,
+            req(Plan::Free, "ended", confirm),
+            &ClientInfo::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.http_status(), 409);
+        assert_eq!(hint(&e), Some("plan_over_limits"));
+        let over = details(&e)["over"].clone();
+        assert_eq!(names(&json!({ "o": over }), "o"), ["storage_bytes"]);
+        assert_eq!(over[0]["max"], json!(free));
+        assert!(over[0]["used"].as_i64().unwrap() > 2 * free, "{over}");
+    }
+    assert!(sites.lists.load(Ordering::SeqCst) >= 2);
+    // A store that does not answer refuses the smaller plan too (closed, not open).
+    sites.fail.store(true, Ordering::SeqCst);
+    let e = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Free, "ended", None),
+        &ClientInfo::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.http_status() >= 500, "{e:?}");
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Personal);
+    // With the sites within the limit, the smaller plan needs only the confirmation.
+    sites.fail.store(false, Ordering::SeqCst);
+    sites.extra.store(0, Ordering::SeqCst);
+    let e = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Free, "ended", None),
+        &ClientInfo::default(),
+    )
+    .await
+    .unwrap_err();
+    let c = confirmation(&e);
+    let t = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Free, "ended", Some(&c)),
+        &ClientInfo::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.plan, Plan::Free);
+}
+
+/// Review of PLAN-ADMIN, required change 2 (b), and Kimi round 2: a move from Free lowers only
+/// the version count, so it never lists the objects of static sites. A store that does not
+/// answer, or holds more than the Free storage, does not block it.
+#[tokio::test]
+async fn a_larger_plan_never_lists_static_sites() {
+    use std::sync::atomic::Ordering;
+    let (s, sites) = with_sites();
+    let (admin, home, _) = admin_and_space(&s).await;
+    let files = [(
+        "index.html".to_string(),
+        bytes::Bytes::from_static(b"<p>hi</p>"),
+    )];
+    s.apps
+        .sites()
+        .write_site(home, uuid::Uuid::now_v7(), &files, None)
+        .await
+        .unwrap();
+    sites.extra.store(
+        tenant_limits(Plan::Free, 1).storage_bytes as u64,
+        Ordering::SeqCst,
+    );
+    sites.fail.store(true, Ordering::SeqCst);
+    let e = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "pays", None),
+        &ClientInfo::default(),
+    )
+    .await
+    .unwrap_err();
+    let c = confirmation(&e);
+    let t = set_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "pays", Some(&c)),
+        &ClientInfo::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.plan, Plan::Personal);
+    assert_eq!(sites.lists.load(Ordering::SeqCst), 0, "no listing");
 }
