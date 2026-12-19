@@ -63,14 +63,17 @@ spec:
         login: true
         inherit: false
         passwordSecret: { name: pg-role-ruum-app }
-      # The app gateway (card I-6): it may only execute ruum_app_host_lookup (migration 0013;
-      # k8s/sql/ruum-gateway-grants.sql grants it and fails when the role can read a table).
+      # The app gateway (card I-6): it may only execute ruum_app_host_lookup and the report state
+      # functions (migrations 0013 and 0045; k8s/sql/ruum-gateway-grants.sql grants them and fails
+      # when the role can read a table).
       - name: ruum_gateway
         ensure: present
         login: true
         inherit: false
-        # Two replicas and a surge pod in a rollout, 8 connections each (ruum-gateway main.rs).
-        connectionLimit: 32
+        # Two replicas and a surge pod in a rollout, 12 connections each: 8 for the host lookups
+        # and 4 for the report store (ruum-gateway main.rs, REPORT_POOL_SIZE; card GW-SHARED).
+        # 36, and a little room.
+        connectionLimit: 40
         passwordSecret: { name: pg-role-ruum-gateway }
       - name: zitadel
         ensure: present
