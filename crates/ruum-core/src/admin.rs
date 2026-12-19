@@ -44,9 +44,15 @@
 //! only platform admins get it, it is never used to match or merge accounts (design 4.2) and it
 //! is never logged.
 //!
+//! # Plans (card PLAN-ADMIN)
+//!
+//! A platform admin sets a space's plan with a reason ([`plan::set_plan`]); a smaller plan is
+//! refused while the space holds more than it allows, and its other lower limits need the
+//! admin's confirmation. See [`plan`].
+//!
 //! # Not here yet
 //!
-//! Plans, suspension of a tenant, blocking an app, abuse reports and system health (design 12.3),
+//! Suspension of a tenant, blocking an app, abuse reports and system health (design 12.3),
 //! the separate admin origin and Zitadel organisation with passkeys only (decision 0006 E-3), and
 //! a second admin's agreement: backlog ADMIN-2 to ADMIN-6.
 
@@ -501,6 +507,10 @@ pub async fn set_app_approval(
         owner_count,
     })
 }
+
+pub mod plan;
+
+pub use plan::{PLAN_CHANGED, PlanRequest, set_plan};
 
 #[cfg(test)]
 mod tests;

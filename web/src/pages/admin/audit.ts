@@ -46,6 +46,7 @@ const actions: Record<string, MessageKey> = {
   'node.purged': 'audit.action.node_purged',
   'node.exploded': 'audit.action.node_exploded',
   'node.sharing_updated': 'audit.action.node_sharing_updated',
+  'platform.plan_changed': 'audit.action.platform_plan_changed',
   'share_link.created': 'audit.action.share_link_created',
   'share_link.revoked': 'audit.action.share_link_revoked',
   'tag.attached': 'audit.action.tag_attached',
@@ -104,7 +105,10 @@ export function auditText(a: Schemas['AuditEntry']): string {
   const key = actions[a.action]
   const verb = key ? t(key) : a.action.replace(/[._]/g, ' ')
   const d = a.data ?? {}
+  // A Ruum admin's plan change (card PLAN-ADMIN): the new plan by its name.
+  const plan = a.action === 'platform.plan_changed' && str(d.after) ? t('limits.plan.name', { plan: str(d.after)! }) : null
   const object =
+    plan ??
     addressObject(a, d as Record<string, unknown>) ??
     str(d.name) ?? str(d.new_name) ?? str(d.node_name) ?? str(d.email) ?? str(d.agent_name) ?? str(d.tag_name) ?? str(d.label) ?? null
   const joins = joined.has(a.action)

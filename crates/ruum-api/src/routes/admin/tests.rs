@@ -156,6 +156,31 @@ async fn assert_not_admin(w: &World, headers: &[(&str, &str)], tenant: TenantId)
         .await;
         assert_refused(&r);
     }
+    // Card PLAN-ADMIN: the plan change too, with a good and a bad body.
+    let before = w.state.services.tenants.find(tenant).await.unwrap().plan;
+    let other = if before == ruum_core::tenants::Plan::Team {
+        "free"
+    } else {
+        "team"
+    };
+    for body in [
+        json!({ "plan": other, "reason": "mine" }),
+        json!({ "plan": "nope" }),
+    ] {
+        let r = call(
+            &w.app,
+            Method::PUT,
+            &format!("/v1/platform/tenants/{}/plan", tenant.0),
+            headers,
+            Some(body),
+        )
+        .await;
+        assert_refused(&r);
+    }
+    assert_eq!(
+        w.state.services.tenants.find(tenant).await.unwrap().plan,
+        before
+    );
 }
 
 async fn approval_of(w: &World, tenant: TenantId) -> bool {
@@ -682,4 +707,271 @@ async fn only_platform_admins_read_another_owners_email() {
             );
         }
     }
+}
+
+async fn plan_of(w: &World, tenant: TenantId) -> String {
+    serde_json::to_value(w.state.services.tenants.find(tenant).await.unwrap().plan)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn agent_named(name: &str) -> NewAgent {
+    NewAgent {
+        name: name.into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: Role::Manage,
+            expires_at: None,
+            budget: Default::default(),
+        },
+    }
+}
+
+/// Card PLAN-ADMIN: the admin sets a plan with a reason; the limit applies at once, the space
+/// sees the entry in its activity log, other spaces see nothing; a smaller plan is refused over
+/// a limit and needs the confirmation of its lower limits.
+#[tokio::test]
+async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
+    let w = world();
+    let neeme = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    let (admin_user, _) = me(&w, &neeme).await;
+    let mari = sign_in(&w, "mari", "mari@example.test").await;
+    let (mari_user, mari_home) = me(&w, &mari).await;
+    let jaan = sign_in(&w, "jaan", "jaan@example.test").await;
+    let (_, jaan_home) = me(&w, &jaan).await;
+    let uri = format!("/v1/platform/tenants/{}/plan", mari_home.0);
+    assert_eq!(plan_of(&w, mari_home).await, "free");
+
+    // Mari owns her space, but the plan is not hers to set.
+    assert_not_admin(&w, &mari.headers(), mari_home).await;
+
+    // The CSRF check holds.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &[("cookie", &neeme.cookie)],
+        Some(json!({ "plan": "personal", "reason": "x" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Bad bodies: 422 (400 for no JSON), nothing changes.
+    for bad in [
+        json!({ "plan": "personal" }),
+        json!({ "plan": "pro", "reason": "x" }),
+        json!({ "plan": "personal", "reason": "x", "public_apps": true }),
+        json!({ "plan": "personal", "reason": "  " }),
+        json!({ "reason": "x" }),
+    ] {
+        let r = call(
+            &w.app,
+            Method::PUT,
+            &uri,
+            &neeme.headers(),
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {:?}",
+            r.body
+        );
+    }
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &format!("/v1/platform/tenants/{}/plan", uuid::Uuid::now_v7()),
+        &neeme.headers(),
+        Some(json!({ "plan": "personal", "reason": "x" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(plan_of(&w, mari_home).await, "free");
+
+    // Free allows two agents.
+    let ctx = Context {
+        tenant: mari_home,
+        actor: Actor::user(mari_user),
+        scope: None,
+        idempotency_key: None,
+    };
+    let agents = &w.state.services.agents;
+    let first = agents.register(&ctx, agent_named("one")).await.unwrap();
+    agents.register(&ctx, agent_named("two")).await.unwrap();
+    assert!(agents.register(&ctx, agent_named("three")).await.is_err());
+
+    // Upgrade: only the version count per file gets lower (Free has none), so the change
+    // needs the confirmation; then it applies at once.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "personal", "reason": "Paying customer" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.body["error"]["hint"], "plan_lower_limits");
+    assert_eq!(
+        r.body["error"]["details"]["lower"],
+        json!([{ "limit": "version_count", "from": null, "to": 100 }])
+    );
+    assert_eq!(plan_of(&w, mari_home).await, "free");
+    let [cookie, csrf] = neeme.headers();
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &[cookie, csrf, ("user-agent", "AdminBrowser/1.0")],
+        Some(json!({ "plan": "personal", "reason": "Paying customer", "confirm_lower_limits": true })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["plan"], "personal");
+    assert_eq!(r.body["id"], mari_home.0.to_string());
+    agents.register(&ctx, agent_named("three")).await.unwrap();
+    let limits = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}/limits", mari_home.0),
+        &mari.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(limits.status, StatusCode::OK, "{:?}", limits.body);
+    assert_eq!(limits.body["plan"], "personal");
+    assert_eq!(limits.body["limits"]["agents"], 10);
+    assert_eq!(plan_of(&w, jaan_home).await, "free", "another space stays");
+
+    // Mari's activity log has the entry; Jaan's has none.
+    let audit = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}/audit?action=platform.", mari_home.0),
+        &mari.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, StatusCode::OK, "{:?}", audit.body);
+    let items = audit.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    let e = &items[0];
+    assert_eq!(e["action"], "platform.plan_changed");
+    assert_eq!(e["actor"]["id"], admin_user.0.to_string());
+    assert_eq!(e["target_id"], mari_home.0.to_string());
+    assert_eq!(e["data"]["before"], "free");
+    assert_eq!(e["data"]["after"], "personal");
+    assert_eq!(e["data"]["reason"], "Paying customer");
+    assert!(e.get("ip").is_none_or(|v| v.is_null()), "{e:?}");
+    assert!(e.get("user_agent").is_none_or(|v| v.is_null()), "{e:?}");
+    assert!(!e.to_string().contains(ADMIN_SUB), "{e:?}");
+    assert!(!e.to_string().contains("AdminBrowser"), "{e:?}");
+    let theirs = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}/audit?action=platform.", jaan_home.0),
+        &jaan.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(theirs.status, StatusCode::OK);
+    assert_eq!(theirs.body["items"], json!([]));
+    // Mari cannot read Jaan's log, nor Jaan Mari's (the entry stays in its tenant).
+    let cross = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}/audit?action=platform.", mari_home.0),
+        &jaan.headers(),
+        None,
+    )
+    .await;
+    assert!(
+        !cross.body.to_string().contains("Paying customer"),
+        "{:?}",
+        cross.body
+    );
+    assert_ne!(cross.status, StatusCode::OK);
+
+    // Back to free with three agents: refused, confirmed or not, with what is over.
+    for confirm in [false, true] {
+        let r = call(
+            &w.app,
+            Method::PUT,
+            &uri,
+            &neeme.headers(),
+            Some(json!({ "plan": "free", "reason": "ended", "confirm_lower_limits": confirm })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+        assert_eq!(r.body["error"]["code"], "conflict");
+        assert_eq!(r.body["error"]["hint"], "plan_over_limits");
+        assert_eq!(
+            r.body["error"]["details"]["over"],
+            json!([{ "limit": "agents", "used": 3, "max": 2 }])
+        );
+    }
+    assert_eq!(plan_of(&w, mari_home).await, "personal");
+    // Two agents: the lower limits first, then the confirmed change.
+    agents.set_disabled(&ctx, first.id, true).await.unwrap();
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "free", "reason": "ended" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{:?}", r.body);
+    assert_eq!(r.body["error"]["hint"], "plan_lower_limits");
+    let lower = r.body["error"]["details"]["lower"].as_array().unwrap();
+    assert!(
+        lower
+            .iter()
+            .any(|l| l["limit"] == "apps" && l["from"] == 10 && l["to"] == 3),
+        "{lower:?}"
+    );
+    assert_eq!(plan_of(&w, mari_home).await, "personal");
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "free", "reason": "ended", "confirm_lower_limits": true })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(plan_of(&w, mari_home).await, "free");
+    // The same plan again is a safe retry: 200, no new entry.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "free", "reason": "ended" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let audit = call(
+        &w.app,
+        Method::GET,
+        &format!(
+            "/v1/tenants/{}/audit?action=platform.plan_changed",
+            mari_home.0
+        ),
+        &mari.headers(),
+        None,
+    )
+    .await;
+    let items = audit.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["data"]["after"], "free");
+    assert!(
+        items[0]["data"]["lower_limits"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty())
+    );
 }

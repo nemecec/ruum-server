@@ -13,8 +13,8 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::routing::{get, patch};
-use ruum_core::admin::{self, AdminTenant, ApprovalRequest};
+use axum::routing::{get, patch, put};
+use ruum_core::admin::{self, AdminTenant, ApprovalRequest, PlanRequest};
 use ruum_core::{ApiError, Error, ErrorCode, TenantId};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1/platform/tenants/{tenant_id}/app-approval",
             patch(set_tenant_app_approval),
+        )
+        .route(
+            "/v1/platform/tenants/{tenant_id}/plan",
+            put(set_tenant_plan),
         )
 }
 
@@ -132,6 +136,51 @@ pub async fn set_tenant_app_approval(
     })?;
     Ok(Json(
         admin::set_app_approval(&state.services, &a, tenant, req, &current_client()).await?,
+    ))
+}
+
+/// Reads a JSON body of the console: `400` when it is not JSON, `422` when it does not fit `T`
+/// (`schema` names the contract schema in the hint).
+fn console_body<T: serde::de::DeserializeOwned>(
+    body: &Bytes,
+    schema: &str,
+) -> Result<T, HttpError> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|e| {
+        HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("the body is not valid JSON: {e}"),
+            )
+            .with_hint("send a JSON object with Content-Type: application/json"),
+        ))
+    })?;
+    serde_json::from_value(value).map_err(|e| {
+        HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("the body is not valid: {e}"),
+            )
+            .with_hint(format!("see {schema} in contracts/admin/openapi.yaml")),
+        ))
+    })
+}
+
+/// Sets the plan of a tenant, with a reason (card PLAN-ADMIN).
+/// `PUT /v1/platform/tenants/{tenant_id}/plan` (operationId `setTenantPlan`).
+pub async fn set_tenant_plan(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    Path(tenant): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<AdminTenant>> {
+    // The admin check comes first: a caller who is not an admin learns nothing from the body
+    // checks or from the tenant ID.
+    let a =
+        admin::require_platform_admin(&state.services, &state.config.platform_admins, &who).await?;
+    let tenant = tenant_id(&tenant)?;
+    let req: PlanRequest = console_body(&body, "PlanChange")?;
+    Ok(Json(
+        admin::set_plan(&state.services, &a, tenant, req, &current_client()).await?,
     ))
 }
 

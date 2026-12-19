@@ -5,7 +5,8 @@ info:
   summary: The console of Ruum platform admins (design 12.3, decision 22, card ADMIN-1).
   description: |
     The API of the Ruum admin console: platform admins turn public apps and custom domains on or
-    off per tenant (design 9.5 and 13, decision 22). It is a contract of its own (decision
+    off per tenant (design 9.5 and 13, decision 22), and set a tenant's plan (card PLAN-ADMIN,
+    design 4.3 and 12.3). It is a contract of its own (decision
     0006-17), apart from `contracts/openapi.yaml`, because it spans tenants by design: the tenant
     isolation suite of `crates/ruum-testkit` does not apply to it, and the MCP server offers no
     tool for it (agents never use the console; design 19.3).
@@ -21,8 +22,8 @@ info:
 
     The same rules as the main API apply otherwise: the CSRF header `Ruum-Csrf` on writes and
     the standard error body. The console keeps no `Idempotency-Key` answers (a stored answer
-    would be replayed without the admin check); its only write sets absolute values, so a retry
-    is safe without one, and a key that a client sends is ignored.
+    would be replayed without the admin check); its writes set absolute values, so a retry is
+    safe without one, and a key that a client sends is ignored.
 
     ## Audit
     Each change of approvals writes the entry `platform.app_approval_changed` into the audit log
@@ -33,6 +34,11 @@ info:
     `null`). The tenant reads the entry, so it holds no personal data of the admin beyond the
     actor: `ip` and `user_agent` are `null`, and the admin's sign-in identity
     (`<issuer>#<subject>`) is not in `data`.
+
+    Each plan change writes the entry `platform.plan_changed` the same way, in the same
+    transaction as the change: `data` has `plan` (the requested plan), `before` and `after` (the
+    plans, read under a row lock), `reason`, `admin_role_in_tenant` and `lower_limits` (the
+    `PlanLimitChange` list that the admin confirmed; empty when no limit got lower).
 
     ## Recent sign-in for changes
     A change needs a sign-in from the last 60 minutes (the start of the web session). An older
@@ -47,7 +53,7 @@ info:
     it, and never uses it to match or merge accounts (design 4.2).
 
     ## Not here yet
-    Plans, suspension of a tenant, blocking an app, abuse reports and system health (design
+    Suspension of a tenant, blocking an app, abuse reports and system health (design
     12.3), and the separate admin origin with its own Zitadel organisation and passkeys only
     (decision 0006 E-3): backlog ADMIN-2 to ADMIN-5.
 servers:
@@ -174,6 +180,68 @@ paths:
           $ref: '#/components/responses/PlatformAdminRequired'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '422':
+          $ref: '../openapi.yaml#/components/responses/ValidationFailed'
+  /v1/platform/tenants/{tenant_id}/plan:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    put:
+      operationId: setTenantPlan
+      tags: [platform]
+      summary: Set the plan of a tenant
+      description: |
+        Platform admins only (card PLAN-ADMIN). Give the plan and a reason. The change and its
+        audit entry (`platform.plan_changed` in the tenant's audit log) are written together, and
+        every limit check reads the new plan at once. The same plan again changes nothing and
+        writes no entry. The admin's sign-in must be at most 60 minutes old, else `403` with the
+        hint `platform_admin_sign_in_again`.
+
+        A change that makes limits lower (a smaller plan) has two checks, in this order:
+
+        1. When the tenant holds more than a lower limit allows (`apps`, `members`, `agents`,
+           `storage_bytes`, `databases.postgres.count`, `databases.sqlite.count`,
+           `databases.branches`), the answer is `409 conflict` with the hint `plan_over_limits`
+           and `details.over` (`PlanOverLimit` items). There is no override: the tenant's people
+           remove items first, so no data goes without their choice. A limit that does not get
+           lower never refuses.
+        2. Else, without `confirm_lower_limits: true`, the answer is `409 conflict` with the hint
+           `plan_lower_limits` and `details.lower` (`PlanLimitChange` items): the limits that act
+           later (older versions go at the next save of each file; app limits apply at the next
+           publish). The admin reads them and sends the change again with the confirmation.
+           A larger plan can have one too (from `free`, the version count per file of
+           `personal` and `team`).
+
+        A plan that changed between the check and the write is `409 conflict` with the hint
+        `plan_changed`; read the tenant and try again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanChange'
+      responses:
+        '200':
+          description: The tenant with its plan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenant'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PlatformAdminRequired'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: >-
+            The plan change was not made (`conflict`): hint `plan_over_limits` (`details.over`),
+            `plan_lower_limits` (`details.lower`) or `plan_changed`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanChangeConflict'
         '422':
           $ref: '../openapi.yaml#/components/responses/ValidationFailed'
 components:
@@ -309,3 +377,80 @@ components:
           description: |
             Why, for the audit log of the tenant (1 to 500 characters after trimming, no control
             characters or line breaks).
+    PlanChange:
+      type: object
+      additionalProperties: false
+      required: [plan, reason]
+      description: A change of a tenant's plan (card PLAN-ADMIN).
+      properties:
+        plan:
+          $ref: '../openapi.yaml#/components/schemas/Plan'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: |
+            Why, for the audit log of the tenant (1 to 500 characters after trimming, no control
+            characters or line breaks).
+        confirm_lower_limits:
+          type: boolean
+          default: false
+          description: The admin read the lower limits of the new plan (`details.lower` of the `409`).
+    PlanLimitChange:
+      type: object
+      description: |
+        A limit that the new plan makes lower, an item of `details.lower` of `setTenantPlan` and of
+        `data.lower_limits` of the audit entry. `limit` is one of `storage_bytes`,
+        `max_file_bytes`, `version_days`, `version_count`, `trash_days`, `admin_restore_days`,
+        `agents`, `members`, `databases.postgres.count`, `databases.postgres.size_bytes`,
+        `databases.sqlite.count`, `databases.sqlite.size_bytes`, `databases.branches`, `apps`,
+        `app_preview_days`, `app_max_archive_bytes`, `app_max_archive_files`, `app_memory_mb`,
+        `app_max_instances`, `app_telemetry_days` and `app_always_on`; an open list (clients show
+        an unknown name as it is). `from` and `to` are numbers in the unit of the name (bytes,
+        days, megabytes or counts; team values for the tenant's members), booleans for
+        `app_always_on`, or `null` for no limit.
+      required: [limit, from, to]
+      properties:
+        limit:
+          type: string
+          examples: [apps]
+        from:
+          type: [integer, boolean, 'null']
+        to:
+          type: [integer, boolean, 'null']
+    PlanOverLimit:
+      type: object
+      description: |
+        A count of the tenant over a lower limit of the new plan, an item of `details.over` of
+        `setTenantPlan`. `limit` is a name of `PlanLimitChange`.
+      required: [limit, used, max]
+      properties:
+        limit:
+          type: string
+          examples: [apps]
+        used:
+          type: integer
+          format: int64
+        max:
+          type: integer
+          format: int64
+    PlanChangeConflict:
+      description: The `409` of `setTenantPlan`, the standard error body with its details.
+      allOf:
+        - $ref: '../openapi.yaml#/components/schemas/Error'
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                details:
+                  type: object
+                  properties:
+                    over:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/PlanOverLimit'
+                    lower:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/PlanLimitChange'

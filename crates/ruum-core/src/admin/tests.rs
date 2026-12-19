@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const ISSUER: &str = "https://id.ruum.localhost";
 
-fn login(subject: &str, email: &str) -> VerifiedLogin {
+pub(super) fn login(subject: &str, email: &str) -> VerifiedLogin {
     VerifiedLogin {
         issuer: ISSUER.into(),
         subject: subject.into(),
@@ -23,12 +23,12 @@ fn login(subject: &str, email: &str) -> VerifiedLogin {
     }
 }
 
-fn unique(name: &str) -> String {
+pub(super) fn unique(name: &str) -> String {
     format!("{name}-{}", Uuid::now_v7().simple())
 }
 
 /// A person signed in with `login`: the request of their web session.
-async fn signed_in(s: &Services, login: &VerifiedLogin) -> Authenticated {
+pub(super) async fn signed_in(s: &Services, login: &VerifiedLogin) -> Authenticated {
     let user = s.identity.upsert_from_login(login).await.unwrap();
     let (_, secret) = s
         .identity
@@ -38,7 +38,7 @@ async fn signed_in(s: &Services, login: &VerifiedLogin) -> Authenticated {
     authenticate_session(s, &secret).await.unwrap()
 }
 
-fn admins(subject: &str) -> PlatformAdmins {
+pub(super) fn admins(subject: &str) -> PlatformAdmins {
     PlatformAdmins::parse(Some(&format!("{ISSUER}#{subject}"))).unwrap()
 }
 

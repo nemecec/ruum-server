@@ -923,6 +923,57 @@ impl TenantStore for MemoryTenantStore {
             databases: None,
         })
     }
+
+    async fn usage_of(&self, tenant: TenantId) -> Result<Usage> {
+        let st = self.area.lock();
+        if !st.tenants.contains_key(&tenant) {
+            return Err(Error::not_found("tenant"));
+        }
+        Ok(Usage {
+            storage_bytes: 0,
+            nodes: 0,
+            agents: st
+                .agents
+                .values()
+                .filter(|a| a.tenant_id == tenant && a.disabled_at.is_none())
+                .filter(|a| st.role_of(tenant, a.owner_id) != Some(MemberRole::Guest))
+                .count() as u32,
+            members: st.member_count(tenant),
+            databases: None,
+        })
+    }
+
+    async fn set_plan_audited(
+        &self,
+        ctx: &Context,
+        expected: Plan,
+        plan: Plan,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Tenant> {
+        let entry = with_plans(entry, expected, plan).normalized()?;
+        let t = {
+            let mut st = self.area.lock();
+            let t = st
+                .tenants
+                .get_mut(&ctx.tenant)
+                .ok_or_else(|| Error::not_found("tenant"))?;
+            if t.plan != expected {
+                return Err(plan_changed());
+            }
+            t.plan = plan;
+            t.clone()
+        };
+        // The memory store has no transaction: a failed audit entry puts the plan back.
+        if let Some(a) = &self.area.deps.audit
+            && let Err(e) = a.record(ctx, entry).await
+        {
+            if let Some(t) = self.area.lock().tenants.get_mut(&ctx.tenant) {
+                t.plan = expected;
+            }
+            return Err(e);
+        }
+        Ok(t)
+    }
 }
 
 /// The link of the invitation email: the accept page of the web UI.

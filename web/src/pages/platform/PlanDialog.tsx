@@ -1,0 +1,166 @@
+// The plan of one space in the Ruum admin console (card PLAN-ADMIN, contracts/admin/openapi.yaml
+// `setTenantPlan`). The admin picks the plan and gives a reason for the space's activity log. A
+// smaller plan is refused while the space holds more than it allows (`plan_over_limits`: the
+// dialog lists what is over, and there is no way past it); its other lower limits are listed
+// first (`plan_lower_limits`), and "Change anyway" sends the change again with the confirmation.
+
+import { useState, type FormEvent } from 'react'
+import { RuumApiError, unwrap } from '../../api/client'
+import { adminClient, type AdminSchemas, type AdminTenant } from '../../api/admin'
+import { loginUrl } from '../../app/auth'
+import { formatBytes, formatNumber } from '../../components/format'
+import { Actions, Button, ButtonAnchor, Dialog, ErrorNote, Field, Note, ProseList, Select, Stack, Text, TextInput, useToast } from '../../ui'
+import { t } from '../../i18n'
+
+type Plan = AdminTenant['plan']
+type LowerLimit = AdminSchemas['PlanLimitChange']
+type OverLimit = AdminSchemas['PlanOverLimit']
+
+/** The longest reason, as in the contract (`PlanChange.reason`). */
+const REASON_MAX = 500
+const PLANS: Plan[] = ['free', 'personal', 'team']
+
+/** The name of a limit in plain words; an unknown name (a newer server) as it is. */
+function limitName(limit: string): string {
+  return t('platform.plan.limit', { limit: limit.replace(/\./g, '_') })
+}
+
+/** A value of a limit in the unit its name says: bytes, days, megabytes, on or off, a count. */
+function limitValue(limit: string, v: number | boolean | null | undefined): string {
+  if (v === null || v === undefined) return t('platform.plan.noLimit')
+  if (typeof v === 'boolean') return v ? t('platform.on') : t('platform.off')
+  if (limit.endsWith('_bytes')) return formatBytes(v)
+  if (limit.endsWith('_mb')) return formatBytes(v * 1024 * 1024)
+  if (limit.endsWith('_days')) return t('limits.days', { n: v })
+  return formatNumber(v)
+}
+
+function lowerOf(e: unknown): LowerLimit[] | null {
+  if (!(e instanceof RuumApiError) || e.hint !== 'plan_lower_limits') return null
+  const lower = e.details?.lower
+  return Array.isArray(lower) ? (lower as LowerLimit[]) : []
+}
+
+function overOf(e: unknown): OverLimit[] | null {
+  if (!(e instanceof RuumApiError) || e.hint !== 'plan_over_limits') return null
+  const over = e.details?.over
+  return Array.isArray(over) ? (over as OverLimit[]) : []
+}
+
+export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; onClose: () => void; onSaved: () => void }) {
+  const { toast } = useToast()
+  const [plan, setPlan] = useState<Plan>(space.plan)
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  // The lower limits the server listed for this plan: shown, and "Change anyway" confirms them.
+  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[] } | null>(null)
+  const over = overOf(error)
+  const confirming = lower !== null && lower.plan === plan
+  const planName = (p: Plan) => t('limits.plan.name', { plan: p })
+
+  async function save(e: FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    setError(undefined)
+    try {
+      await unwrap(
+        adminClient.PUT('/v1/platform/tenants/{tenant_id}/plan', {
+          params: { path: { tenant_id: space.id } },
+          body: { plan, reason: reason.trim(), confirm_lower_limits: confirming },
+        }),
+      )
+      toast(t('platform.plan.saved', { space: space.name, plan: planName(plan) }))
+      onSaved()
+    } catch (err) {
+      const items = lowerOf(err)
+      if (items) setLower({ plan, items })
+      else setError(err)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={t('platform.plan.title', { space: space.name })} open onClose={() => !busy && onClose()}>
+      <Stack as="form" gap={4} onSubmit={save}>
+        <Text tone="muted" size="sm">
+          {t('platform.plan.intro', { plan: planName(space.plan) })}
+        </Text>
+        <Field label={t('platform.col.plan')}>
+          <Select
+            value={plan}
+            disabled={busy}
+            onChange={(e) => {
+              setPlan(e.target.value as Plan)
+              setError(undefined)
+            }}
+          >
+            {PLANS.map((p) => (
+              <option key={p} value={p}>
+                {planName(p)}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label={t('platform.dialog.reason')} hint={t('platform.plan.reason.hint')}>
+          <TextInput required maxLength={REASON_MAX} value={reason} onChange={(e) => setReason(e.target.value)} />
+        </Field>
+        {confirming && (
+          <Note role="alert" tone="warning">
+            <Stack gap={2}>
+              <span>{t('platform.plan.lower', { plan: planName(plan) })}</span>
+              <ProseList size="sm">
+                {lower.items.map((l) => (
+                  <li key={l.limit}>
+                    {t('platform.plan.lower.item', {
+                      limit: limitName(l.limit),
+                      from: limitValue(l.limit, l.from),
+                      to: limitValue(l.limit, l.to),
+                    })}
+                  </li>
+                ))}
+              </ProseList>
+            </Stack>
+          </Note>
+        )}
+        {over ? (
+          <Note role="alert" tone="danger">
+            <Stack gap={2}>
+              <span>{t('platform.plan.over', { space: space.name, plan: planName(plan) })}</span>
+              <ProseList size="sm">
+                {over.map((o) => (
+                  <li key={o.limit}>
+                    {t('platform.plan.over.item', {
+                      limit: limitName(o.limit),
+                      used: limitValue(o.limit, o.used),
+                      max: limitValue(o.limit, o.max),
+                    })}
+                  </li>
+                ))}
+              </ProseList>
+            </Stack>
+          </Note>
+        ) : error instanceof RuumApiError && error.hint === 'platform_admin_sign_in_again' ? (
+          // A change needs a sign-in from the last hour (Kimi review of ADMIN-1, finding 2).
+          <Note role="alert" tone="warning" action={<ButtonAnchor href={loginUrl('/platform')}>{t('platform.signInAgain.button')}</ButtonAnchor>}>
+            {t('platform.signInAgain')}
+          </Note>
+        ) : error instanceof RuumApiError && error.hint === 'plan_changed' ? (
+          <Note role="alert" tone="warning">
+            {t('platform.plan.changed')}
+          </Note>
+        ) : (
+          <ErrorNote error={error} />
+        )}
+        <Actions>
+          <Button onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="submit" variant="primary" busy={busy} disabled={busy || plan === space.plan || !reason.trim() || over !== null}>
+            {confirming ? t('platform.plan.confirm') : t('common.save')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
+  )
+}

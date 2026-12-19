@@ -98,6 +98,48 @@ export interface paths {
         patch: operations["setTenantAppApproval"];
         trace?: never;
     };
+    "/v1/platform/tenants/{tenant_id}/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the plan of a tenant
+         * @description Platform admins only (card PLAN-ADMIN). Give the plan and a reason. The change and its
+         *     audit entry (`platform.plan_changed` in the tenant's audit log) are written together, and
+         *     every limit check reads the new plan at once. The same plan again changes nothing and
+         *     writes no entry. The admin's sign-in must be at most 60 minutes old, else `403` with the
+         *     hint `platform_admin_sign_in_again`.
+         *
+         *     A change that makes limits lower (a smaller plan) has two checks, in this order:
+         *
+         *     1. When the tenant holds more than a lower limit allows (`apps`, `members`, `agents`,
+         *        `storage_bytes`, `databases.postgres.count`, `databases.sqlite.count`,
+         *        `databases.branches`), the answer is `409 conflict` with the hint `plan_over_limits`
+         *        and `details.over` (`PlanOverLimit` items). There is no override: the tenant's people
+         *        remove items first, so no data goes without their choice. A limit that does not get
+         *        lower never refuses.
+         *     2. Else, without `confirm_lower_limits: true`, the answer is `409 conflict` with the hint
+         *        `plan_lower_limits` and `details.lower` (`PlanLimitChange` items): the limits that act
+         *        later (older versions go at the next save of each file; app limits apply at the next
+         *        publish). The admin reads them and sends the change again with the confirmation.
+         *
+         *     A plan that changed between the check and the write is `409 conflict` with the hint
+         *     `plan_changed`; read the tenant and try again.
+         */
+        put: operations["setTenantPlan"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -167,6 +209,59 @@ export interface components {
              *     characters or line breaks).
              */
             reason: string;
+        };
+        /** @description A change of a tenant's plan (card PLAN-ADMIN). */
+        PlanChange: {
+            plan: components["schemas"]["Plan"];
+            /**
+             * @description Why, for the audit log of the tenant (1 to 500 characters after trimming, no control
+             *     characters or line breaks).
+             */
+            reason: string;
+            /**
+             * @description The admin read the lower limits of the new plan (`details.lower` of the `409`).
+             * @default false
+             */
+            confirm_lower_limits: boolean;
+        };
+        /**
+         * @description A limit that the new plan makes lower, an item of `details.lower` of `setTenantPlan` and of
+         *     `data.lower_limits` of the audit entry. `limit` is one of `storage_bytes`,
+         *     `max_file_bytes`, `version_days`, `version_count`, `trash_days`, `admin_restore_days`,
+         *     `agents`, `members`, `databases.postgres.count`, `databases.postgres.size_bytes`,
+         *     `databases.sqlite.count`, `databases.sqlite.size_bytes`, `databases.branches`, `apps`,
+         *     `app_preview_days`, `app_max_archive_bytes`, `app_max_archive_files`, `app_memory_mb`,
+         *     `app_max_instances`, `app_telemetry_days` and `app_always_on`; an open list (clients show
+         *     an unknown name as it is). `from` and `to` are numbers in the unit of the name (bytes,
+         *     days, megabytes or counts; team values for the tenant's members), booleans for
+         *     `app_always_on`, or `null` for no limit.
+         */
+        PlanLimitChange: {
+            /** @example apps */
+            limit: string;
+            from: number | boolean | null;
+            to: number | boolean | null;
+        };
+        /**
+         * @description A count of the tenant over a lower limit of the new plan, an item of `details.over` of
+         *     `setTenantPlan`. `limit` is a name of `PlanLimitChange`.
+         */
+        PlanOverLimit: {
+            /** @example apps */
+            limit: string;
+            /** Format: int64 */
+            used: number;
+            /** Format: int64 */
+            max: number;
+        };
+        /** @description The `409` of `setTenantPlan`, the standard error body with its details. */
+        PlanChangeConflict: components["schemas"]["Error"] & {
+            error?: {
+                details?: {
+                    over?: components["schemas"]["PlanOverLimit"][];
+                    lower?: components["schemas"]["PlanLimitChange"][];
+                };
+            };
         };
         /**
          * @description Stable, machine-readable error codes.
@@ -385,6 +480,46 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PlatformAdminRequired"];
             404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationFailed"];
+        };
+    };
+    setTenantPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanChange"];
+            };
+        };
+        responses: {
+            /** @description The tenant with its plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTenant"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PlatformAdminRequired"];
+            404: components["responses"]["NotFound"];
+            /** @description The plan change was not made (`conflict`): hint `plan_over_limits` (`details.over`), `plan_lower_limits` (`details.lower`) or `plan_changed`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanChangeConflict"];
+                };
+            };
             422: components["responses"]["ValidationFailed"];
         };
     };

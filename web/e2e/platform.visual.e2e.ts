@@ -129,3 +129,67 @@ for (const lang of [
     })
   })
 }
+
+// Card PLAN-ADMIN: the plan dialog lists the lower limits of a smaller plan before "Change
+// anyway", and what is over a smaller plan with no way past it; in English and Estonian, at
+// desktop and phone width, with axe.
+for (const v of [
+  {
+    name: 'desktop-en',
+    locale: 'en-GB',
+    viewport: { width: 1280, height: 800 },
+    table: 'All spaces',
+    change: (s: string) => `Change plan for ${s}`,
+    plan: 'Plan',
+    reason: 'Reason',
+    save: 'Save',
+    anyway: 'Change anyway',
+    lower: 'Apps: 50 → 10',
+    over: 'Members: 3, the plan allows 1',
+  },
+  {
+    name: 'phone-et',
+    locale: 'et-EE',
+    viewport: { width: 390, height: 844 },
+    table: 'Kõik ruumid',
+    change: (s: string) => `Muuda paketti: ${s}`,
+    plan: 'Pakett',
+    reason: 'Põhjus',
+    save: 'Salvesta',
+    anyway: 'Muuda ikkagi',
+    lower: 'Rakendused: 50 → 10',
+    over: 'Liikmed: 3, pakett lubab 1',
+  },
+]) {
+  test.describe(`plan dialog, ${v.name}`, () => {
+    test.use({ locale: v.locale, viewport: v.viewport })
+
+    test(`a smaller plan lists its lower limits, and what is over (${v.name})`, async ({ page }) => {
+      await page.goto(`${personal}/platform?mockPlatformAdmin=1`)
+      const table = page.getByRole('table', { name: v.table })
+      await expect(table).toBeVisible()
+      const team = table.getByRole('row').filter({ has: page.getByRole('rowheader', { name: /^Analytical Engines/ }) })
+      await team.getByRole('button', { name: v.change('Analytical Engines') }).filter({ visible: true }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('combobox', { name: v.plan }).selectOption('personal')
+      await dialog.getByRole('textbox', { name: v.reason }).fill('one person left')
+      await dialog.getByRole('button', { name: v.save }).click()
+      await expect(dialog.getByRole('alert')).toContainText(v.lower)
+      await expect(dialog.getByRole('button', { name: v.anyway })).toBeVisible()
+      await axe(page, `plan dialog lower ${v.name}`)
+      await shot(page, `plan-lower-${v.name}`)
+      await dialog.getByRole('button', { name: v.anyway }).click()
+      await expect(dialog).toBeHidden()
+
+      const bakery = table.getByRole('row').filter({ has: page.getByRole('rowheader', { name: /^Tallinn Bakery/ }) })
+      await bakery.getByRole('button', { name: v.change('Tallinn Bakery') }).filter({ visible: true }).click()
+      await dialog.getByRole('combobox', { name: v.plan }).selectOption('free')
+      await dialog.getByRole('textbox', { name: v.reason }).fill('stopped paying')
+      await dialog.getByRole('button', { name: v.save }).click()
+      await expect(dialog.getByRole('alert')).toContainText(v.over)
+      await expect(dialog.getByRole('button', { name: v.save })).toBeDisabled()
+      await axe(page, `plan dialog over ${v.name}`)
+      await shot(page, `plan-over-${v.name}`)
+    })
+  })
+}

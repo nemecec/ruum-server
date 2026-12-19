@@ -1282,7 +1282,86 @@ async fn owners_of_shows_owners_with_verified_emails_only(a: Area) {
     }
 }
 
+/// Card PLAN-ADMIN: the plan change of the platform admin console. The store writes the plan
+/// and its audit entry together, in that tenant only; a plan that changed since the caller's
+/// check is `409 plan_changed` and writes nothing. `usage_of` is the system read of the counts.
+async fn a_plan_change_carries_its_audit_entry(a: Area) {
+    use crate::audit::{AuditQuery, NewAuditEntry};
+    let t = team(&a).await;
+    let solo = user(&a, "solo").await;
+    // The platform admin is no member of the team.
+    let admin = user(&a, "admin").await;
+    let actx = ctx(t.tenant.id, admin.id);
+    let u = a.tenants.usage_of(t.tenant.id).await.unwrap();
+    assert_eq!((u.members, u.agents), (2, 0), "guests do not count");
+    assert_eq!(
+        code(a.tenants.usage_of(TenantId::new()).await),
+        ErrorCode::NotFound
+    );
+    let entry = || {
+        NewAuditEntry::new("platform.plan_changed")
+            .target("tenant", t.tenant.id)
+            .data(serde_json::json!({ "plan": "personal", "reason": "checked" }))
+    };
+    let e = a
+        .tenants
+        .set_plan_audited(&actx, Plan::Personal, Plan::Free, entry())
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 409);
+    assert_eq!(e.to_api().hint.as_deref(), Some("plan_changed"));
+    assert_eq!(a.tenants.find(t.tenant.id).await.unwrap().plan, Plan::Team);
+    let after = a
+        .tenants
+        .set_plan_audited(&actx, Plan::Team, Plan::Personal, entry())
+        .await
+        .unwrap();
+    assert_eq!(after.plan, Plan::Personal);
+    assert_eq!(after.id, t.tenant.id);
+    assert_eq!(
+        a.tenants.find(t.tenant.id).await.unwrap().plan,
+        Plan::Personal
+    );
+    assert_eq!(
+        a.tenants.find(solo.home_tenant_id).await.unwrap().plan,
+        Plan::Free,
+        "another tenant does not change"
+    );
+    let q = || AuditQuery {
+        action: Some("platform.".into()),
+        ..AuditQuery::default()
+    };
+    let page = a
+        .audit
+        .list(&ctx(t.tenant.id, t.owner.id), q())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1, "{:?}", page.items);
+    let e = &page.items[0];
+    assert_eq!(e.action, "platform.plan_changed");
+    assert_eq!(e.actor, Actor::user(admin.id));
+    assert_eq!(e.data["before"], "team");
+    assert_eq!(e.data["after"], "personal");
+    assert_eq!(e.data["reason"], "checked");
+    let theirs = a
+        .audit
+        .list(&ctx(solo.home_tenant_id, solo.id), q())
+        .await
+        .unwrap();
+    assert!(theirs.items.is_empty(), "{:?}", theirs.items);
+    let missing = ctx(TenantId::new(), admin.id);
+    assert_eq!(
+        code(
+            a.tenants
+                .set_plan_audited(&missing, Plan::Free, Plan::Team, entry())
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+}
+
 crate::conformance!(
+    a_plan_change_carries_its_audit_entry,
     owners_of_shows_owners_with_verified_emails_only,
     previewing_an_invitation_shows_what_it_is_for,
     principal_names_follow_the_tenant,
