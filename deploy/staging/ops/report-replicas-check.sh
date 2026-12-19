@@ -42,6 +42,7 @@ WORK="$(mktemp -d)"
 PIDS=()
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -56,20 +57,22 @@ if (( ${#PODS[@]} < 2 )); then
 fi
 pass "${#PODS[@]} ready ruum-gateway pods"
 
-# forward POD: a local port forwarded to the pod's 8494 (printed); the forwarder runs on.
+# forward POD: a local port forwarded to the pod's 8494, in PORT (empty when it did not start).
+# It runs in this shell (not in $(...)), so cleanup knows the forwarder (Kimi review of
+# GW-SHARED, finding 3).
 forward() {
-  local pod="$1" out="$WORK/pf-$1" port=""
+  local pod="$1" out="$WORK/pf-$1"
+  PORT=""
   kubectl -n ruum port-forward "pod/$pod" :8494 >"$out" 2>&1 </dev/null &
   PIDS+=($!)
   for _ in $(seq 1 75); do
-    port="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$out" | head -1)"
-    [[ -n "$port" ]] && break
+    PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$out" | head -1)"
+    [[ -n "$PORT" ]] && break
     sleep 0.2
   done
-  printf '%s' "$port"
 }
-A="$(forward "${PODS[0]}")"
-B="$(forward "${PODS[1]}")"
+forward "${PODS[0]}"; A="$PORT"
+forward "${PODS[1]}"; B="$PORT"
 if [[ -z "$A" || -z "$B" ]]; then
   fail "kubectl port-forward to the gateway pods did not start"
   exit 1

@@ -669,9 +669,11 @@ pub fn cases() -> Vec<GatewayCase> {
                 let s = scene(&cx, true).await?;
                 let state = "t6statet6statet6statet6statet6st";
                 for mode in ["cors", "no-cors", "same-origin"] {
+                    // The destination of a window, so only the mode is wrong.
                     let req =
                         Req::get(&s.host, &format!("/.ruum/v1/reports/handoff?state={state}"))
-                            .header("Sec-Fetch-Mode", mode);
+                            .header("Sec-Fetch-Mode", mode)
+                            .header("Sec-Fetch-Dest", "document");
                     let label = format!("{} with Sec-Fetch-Mode {mode}", req.label());
                     let resp = cx.send_jar(&mut s.jar.clone(), req).await?;
                     expect_refusal(&label, &resp, &[400])?;
