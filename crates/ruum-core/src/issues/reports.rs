@@ -535,6 +535,11 @@ pub const UNFINISHED_REPORT_AGE: Duration = Duration::minutes(15);
 /// A filing takes seconds; the gateway gives up on the core after 10 seconds.
 pub const REPORT_ROW_DEADLINE: Duration = Duration::minutes(5);
 
+/// The longest a statement of the report row's transaction may run, and the longest it may
+/// idle between statements (Postgres ends it then): with [`REPORT_ROW_DEADLINE`] well below
+/// [`UNFINISHED_REPORT_AGE`] (backlog T-231).
+pub const REPORT_ROW_TX_LIMIT: Duration = Duration::seconds(60);
+
 /// `409`: the issue of a report is gone, or older than [`REPORT_ROW_DEADLINE`].
 pub fn report_row_too_late() -> Error {
     Error::Api(

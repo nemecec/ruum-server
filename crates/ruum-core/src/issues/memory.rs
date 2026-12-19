@@ -591,8 +591,9 @@ impl IssueStore for MemoryIssueStore {
                     .entries(t)
                     .iter()
                     .any(|e| e.node_id == Some(n) && e.actor != app_actor);
+                // A node in the trash is one whose discard stopped before its purge (it is
+                // the app's own trash: `updated_by`); the discard goes on with the purge.
                 (node.tenant_id == t
-                    && node.trashed_at.is_none()
                     && node.created_at < before
                     && node.created_by == app_actor
                     && node.updated_by == app_actor

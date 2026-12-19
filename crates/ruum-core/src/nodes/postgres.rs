@@ -1713,6 +1713,12 @@ impl NodeStore for PgNodeStore {
 
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
         let row = self.row(ctx, id).await?;
+        // A discard of this actor that stopped between its trash and its purge (a crash, a
+        // failed purge) goes on with the purge.
+        if rules::discard_stopped_after_trash(&row.node, row.trash_root, ctx) {
+            self.purge_root_as(ctx, id, false, Some(ctx.actor)).await?;
+            return Ok(());
+        }
         let mut c = self.conn(ctx).await?;
         let has_children: bool = sqlx::query_scalar(
             "select exists (select 1 from nodes where tenant_id = $1 and parent_id = $2)",

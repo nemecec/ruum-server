@@ -640,11 +640,23 @@ impl IssueStore for PgIssueStore {
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // The issue must be live and new (backlog T-231): locked for share, so the report sweep's
-        // removal (which locks the node for update) and this row never both happen; an issue
-        // older than the filing deadline gets no row, so the sweep never races a filing.
+        // removal (which locks the node for update) waits for this row. The age is read by the
+        // clock (not the transaction's start), and Postgres ends this transaction when it waits
+        // or idles longer than the limits below: so a row commits within
+        // REPORT_ROW_DEADLINE + REPORT_ROW_TX_LIMIT of the issue's creation or not at all, and the
+        // sweep, which takes only issues older than UNFINISHED_REPORT_AGE, never removes an issue
+        // whose row is about to commit (Kimi re-check 2 of REPORT-4).
+        for limit in ["statement_timeout", "idle_in_transaction_session_timeout"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "set local {limit} = '{}s'",
+                super::reports::REPORT_ROW_TX_LIMIT.whole_seconds()
+            )))
+            .execute(&mut *tx)
+            .await?;
+        }
         let live: Option<i32> = sqlx::query_scalar(
             "select 1 from nodes where tenant_id = $1 and id = $2 and trashed_at is null \
-             and created_at > now() - make_interval(secs => $3) for share",
+             and created_at > clock_timestamp() - make_interval(secs => $3) for share",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -967,7 +979,7 @@ impl IssueStore for PgIssueStore {
             "select i.tenant_id, i.node_id, i.app_node_id from issues i \
              join nodes n on n.tenant_id = i.tenant_id and n.id = i.node_id \
              where i.source = 'report' and i.app_node_id is not null \
-             and n.trashed_at is null and n.created_at < $1 \
+             and (n.trashed_at is null or n.trash_root = n.id) and n.created_at < $1 \
              and n.created_kind = 'app' and n.created_by = i.app_node_id \
              and n.updated_kind = 'app' and n.updated_by = i.app_node_id \
              and not exists (select 1 from issue_reports r \
@@ -2171,6 +2183,31 @@ mod tests {
         assert_eq!(
             store.unfinished_reports(before, 10).await.unwrap(),
             vec![(tenant, issues[1], app)]
+        );
+        // The app's own trash (a discard that stopped before its purge) is still one; a node
+        // in the trash under another root (a purged tombstone, a folder's trash) is not.
+        system_exec(
+            &pool,
+            "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+            &[tenant.0, issues[1].0],
+        )
+        .await;
+        assert_eq!(
+            store.unfinished_reports(before, 10).await.unwrap(),
+            vec![(tenant, issues[1], app)]
+        );
+        system_exec(
+            &pool,
+            "update nodes set trash_root = $3 where tenant_id = $1 and id = $2",
+            &[tenant.0, issues[1].0, other.0],
+        )
+        .await;
+        assert!(
+            store
+                .unfinished_reports(before, 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
