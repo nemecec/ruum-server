@@ -421,9 +421,11 @@ pub trait NodeStore: Send + Sync {
     /// not written). Like that creation it checks no role: it trashes and purges the node in
     /// the usual way (`node.trashed`, `node.purged` and the `trashed` and `purged` hooks, with
     /// `ctx.actor` as actor). Only a node that nobody else touched: a typed node of the tenant,
-    /// made and last changed by `ctx.actor`, not in the trash, with nothing inside it; any other
-    /// node is `409` and stays as it is. Only a type's own service calls it, never a route. A
-    /// store without typed nodes fails.
+    /// made and last changed by `ctx.actor`, not in the trash, with nothing inside it and no
+    /// journal entry of another actor; any other node is `409` and stays as it is. One exception:
+    /// a node that is its own trash root and that `ctx.actor` made and changed last (a discard
+    /// that stopped between its trash and its purge) is purged. Only a type's own service calls
+    /// it, never a route. A store without typed nodes fails.
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
         let _ = (ctx, id);
         Err(crate::error::Error::Internal(

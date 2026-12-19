@@ -641,11 +641,12 @@ impl IssueStore for PgIssueStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // The issue must be live and new (backlog T-231): locked for share, so the report sweep's
         // removal (which locks the node for update) waits for this row. The age is read by the
-        // clock (not the transaction's start), and Postgres ends this transaction when it waits
-        // or idles longer than the limits below: so a row commits within
-        // REPORT_ROW_DEADLINE + REPORT_ROW_TX_LIMIT of the issue's creation or not at all, and the
-        // sweep, which takes only issues older than UNFINISHED_REPORT_AGE, never removes an issue
-        // whose row is about to commit (Kimi re-check 2 of REPORT-4).
+        // clock (not the transaction's start), and Postgres ends a statement of this transaction
+        // that runs, or an idle time between them that lasts, longer than REPORT_ROW_TX_LIMIT:
+        // so a row commits a few such limits after REPORT_ROW_DEADLINE from the issue's creation
+        // at the latest, or not at all, and the sweep, which takes only issues older than
+        // UNFINISHED_REPORT_AGE, never removes an issue whose row is about to commit (Kimi
+        // re-check 2 of REPORT-4).
         for limit in ["statement_timeout", "idle_in_transaction_session_timeout"] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "set local {limit} = '{}s'",
