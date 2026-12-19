@@ -70,9 +70,7 @@ spec:
         ensure: present
         login: true
         inherit: false
-        # Two replicas and a surge pod in a rollout, 12 connections each: 8 for the host lookups
-        # and 4 for the report store (ruum-gateway main.rs, REPORT_POOL_SIZE; card GW-SHARED).
-        # 36, and a little room.
+        # Two replicas and a surge pod, 12 connections each (8 lookups, 4 report store; GW-SHARED).
         connectionLimit: 40
         passwordSecret: { name: pg-role-ruum-gateway }
       - name: zitadel
