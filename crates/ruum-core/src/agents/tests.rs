@@ -470,6 +470,149 @@ async fn registrations_and_a_smaller_plan_never_end_over_the_limit(a: Area) {
     }
 }
 
+/// A team of a new owner with one guest, moved to Personal (no limit check: the hold is the
+/// whole plan change here). Returns the tenant, the owner's and the guest's contexts.
+async fn personal_team_with_guest(a: &Area, tag: &str) -> (TenantId, Context, Context) {
+    let owner = user(a, &format!("owner-{tag}")).await;
+    let tenant = a
+        .tenants
+        .create_team(&Actor::user(owner.id), format!("Guests {tag}"))
+        .await
+        .unwrap();
+    let oc = ctx(tenant.id, owner.id);
+    let guest = user(a, &format!("guest-{tag}")).await;
+    let (_i, token) = a
+        .tenants
+        .invite(&oc, guest.email.clone(), MemberRole::Guest, None)
+        .await
+        .unwrap();
+    a.tenants
+        .accept_invitation(&Actor::user(guest.id), &token)
+        .await
+        .unwrap();
+    let hold = a.tenants.hold_limits(tenant.id).await.unwrap();
+    a.tenants
+        .set_plan_audited(
+            &oc,
+            hold,
+            crate::tenants::Plan::Personal,
+            None,
+            crate::audit::NewAuditEntry::new("platform.plan_changed")
+                .target("tenant", tenant.id)
+                .data(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+    (tenant.id, oc, ctx(tenant.id, guest.id))
+}
+
+/// Kimi re-check of PLAN-2 on the run 38 main, finding 1: the plan change reads the most live
+/// agents of one guest (`TenantStore::most_guest_agents`), and a guest over the guest limit of
+/// the new plan blocks it (`admin::plan::over_limits`); at the limit it does not.
+async fn a_smaller_plan_sees_each_guests_agents(a: Area) {
+    use crate::admin::plan::{Counts, over_limits};
+    use crate::tenants::Plan;
+    let (tid, oc, gc) = personal_team_with_guest(&a, "count").await;
+    assert_eq!(a.tenants.most_guest_agents(tid).await.unwrap(), 0);
+    // The owner's agents are the tenant's, not a guest's.
+    a.agents
+        .register(&oc, new_agent("owner's", None))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            a.agents
+                .register(&gc, new_agent(&format!("guest {i}"), None))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    assert_eq!(a.tenants.most_guest_agents(tid).await.unwrap(), 3);
+    assert_eq!(a.tenants.usage_of(tid).await.unwrap().agents, 1);
+    let counts = |guest_agents| Counts {
+        usage_members: 1,
+        agents: 1,
+        guest_agents,
+        ..Counts::default()
+    };
+    let over = over_limits(Plan::Personal, Plan::Free, &counts(3));
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert_eq!(
+        (over[0].limit, over[0].used, over[0].max),
+        ("guest_agents", 3, 2)
+    );
+    // A disabled agent does not count: at the limit, nothing is over.
+    a.agents.set_disabled(&gc, ids[0], true).await.unwrap();
+    let most = a.tenants.most_guest_agents(tid).await.unwrap();
+    assert_eq!(most, 2);
+    assert_eq!(
+        over_limits(Plan::Personal, Plan::Free, &counts(most)),
+        vec![]
+    );
+}
+
+/// Kimi re-check of PLAN-2 on the run 38 main, finding 1, with real concurrency: a guest's
+/// registrations and a smaller plan race. The change reads the guests' agents under the limit
+/// lock and writes in it (as `admin::set_plan` does): either it is refused, or the guest ends
+/// with at most the new guest limit. Never above it.
+async fn guest_registrations_and_a_smaller_plan_never_end_over_the_limit(a: Area) {
+    use crate::tenants::Plan;
+    for round in 0..6 {
+        let (tenant, oc, gc) = personal_team_with_guest(&a, &format!("race{round}")).await;
+        a.agents
+            .register(&gc, new_agent("first", None))
+            .await
+            .unwrap();
+        let free_max = guest_agent_limit(Plan::Free);
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let (agents, rc) = (a.agents.clone(), gc.clone());
+            tasks.push(tokio::spawn(async move {
+                agents
+                    .register(&rc, new_agent(&format!("r{i}"), None))
+                    .await
+            }));
+        }
+        let (tenants, ac) = (a.tenants.clone(), oc.clone());
+        let change = tokio::spawn(async move {
+            let hold = tenants.hold_limits(tenant).await?;
+            if tenants.most_guest_agents(tenant).await? > free_max {
+                return Ok(false);
+            }
+            tenants
+                .set_plan_audited(
+                    &ac,
+                    hold,
+                    Plan::Free,
+                    None,
+                    crate::audit::NewAuditEntry::new("platform.plan_changed")
+                        .target("tenant", tenant)
+                        .data(serde_json::json!({})),
+                )
+                .await
+                .map(|_| true)
+        });
+        for t in tasks {
+            let _ = t.await.unwrap();
+        }
+        let changed: crate::error::Result<bool> = change.await.unwrap();
+        let changed = changed.unwrap();
+        let plan = a.tenants.find(tenant).await.unwrap().plan;
+        let most = a.tenants.most_guest_agents(tenant).await.unwrap();
+        if changed {
+            assert_eq!(plan, Plan::Free);
+            assert!(
+                most <= free_max,
+                "round {round}: {most} guest agents on Free"
+            );
+        } else {
+            assert_eq!(plan, Plan::Personal);
+        }
+    }
+}
+
 /// A guest's agents have their own limit and do not use up the tenant's (security review of
 /// 2026-11-06: a guest without grants filled the host's agent limit, and the owner got
 /// `plan_limit_reached`).
@@ -1167,6 +1310,8 @@ crate::conformance!(
     reenabling_counts_against_the_agent_limit,
     counted_agent_writes_wait_for_the_limit_lock,
     registrations_and_a_smaller_plan_never_end_over_the_limit,
+    a_smaller_plan_sees_each_guests_agents,
+    guest_registrations_and_a_smaller_plan_never_end_over_the_limit,
     guests_cannot_use_up_the_tenant_agent_limit,
     guests_register_no_agents_while_guests_are_off,
     keys_exchange_for_short_tokens,

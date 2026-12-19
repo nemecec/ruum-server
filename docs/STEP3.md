@@ -1467,9 +1467,17 @@ counts nothing (pre-existing, T-319). A lowered version limit gets **a grace of 
 policy keeps the plan before's version limits, then older versions go at the next save of each
 file; the `409 plan_lower_limits` carries `details.versions_kept_days`, the audit entry
 `data.versions_kept_until`, and the activity log and the dialog show the date (T-316). The
-dialog says when each lower limit acts (T-317). Release rule of migration 0044: no plan change
-that lowers a version limit during the rollout, and no rollback to the release before while a
-grace is active.
+dialog says when each lower limit acts (T-317). A smaller plan also checks each guest's own
+agent limit (`guest_agents`: the most live agents of one guest, read under the hold; Kimi
+re-check of PLAN-2 on the run 38 main, finding 1). **Release gate (migration 0044, finding 2):**
+a server of the release before PLAN-2 reads the plan before its lock, re-enables agents without
+a check and prunes versions without the grace, so while one may run, no change with a lower
+limit is safe. The server setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such
+change with `409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still
+goes through. The operator sets `on` after the rollout of this release has ended and `paused`
+before a rollback to the release before it; no rollback to that release while a grace is
+active. Later releases all hold the lock and the grace, so `on` stays safe across their
+rollouts.
 
 ## The areas
 

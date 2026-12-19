@@ -537,6 +537,19 @@ pub trait TenantStore: Send + Sync {
             "the usage of a tenant",
         ))
     }
+    /// The most live agents that one guest of `tenant` owns (0 without guests), without an
+    /// access check, for the plan change of the platform admin console only. Each guest has a
+    /// limit of their own (`agents::guest_agent_limit`), apart from the tenant's agent limit
+    /// that [`Usage::agents`] counts, so a smaller plan checks it too (Kimi re-check of
+    /// PLAN-2 on the run 38 main, finding 1). The caller holds the limit lock: a guest's
+    /// registration and re-enable take it too. The default refuses (`501`), so a store
+    /// without it can never let a smaller plan pass its check.
+    async fn most_guest_agents(&self, tenant: TenantId) -> Result<u32> {
+        let _ = tenant;
+        Err(crate::error::Error::not_implemented(
+            "the agents of the guests of a tenant",
+        ))
+    }
     /// Takes the limit lock of `tenant` (card PLAN-2, [`hold`]): the tenant row locked
     /// `for no key update` in a transaction of its own (Postgres), or the tenant's async mutex
     /// (in memory), with the plan read under it. Every operation that adds to a counted item

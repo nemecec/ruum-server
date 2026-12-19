@@ -1171,6 +1171,7 @@ mod tests {
             smtp_url: None,
             mail_from: None,
             plan_limits: None,
+            plan_downgrades: None,
         };
         let s = services_with(Some(pool.clone()), &settings).await.unwrap();
         let config = ApiConfig {

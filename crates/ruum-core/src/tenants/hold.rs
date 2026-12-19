@@ -55,8 +55,8 @@
 //! space's people see the entry at once, nothing is lost before the date, and named versions
 //! are never removed, so they can name what they want to keep (design 21.7: "never deletion
 //! without notice"). A server of the release before this one ignores the grace (migration
-//! 0044 has the release rule: no such plan change during the rollout, no rollback while a
-//! grace is active).
+//! 0044 has the release rule: such a plan change waits for `RUUM_PLAN_DOWNGRADES=on`, set
+//! after the rollout (`admin::plan`), and no rollback while a grace is active).
 
 use super::Plan;
 use crate::error::Result;

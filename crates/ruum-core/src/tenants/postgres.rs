@@ -1525,6 +1525,25 @@ impl TenantStore for PgTenantStore {
         Ok(u)
     }
 
+    async fn most_guest_agents(&self, tenant: TenantId) -> Result<u32> {
+        // A system lookup of one tenant, as `usage_of`: every query filters by its ID. A guest's
+        // agents are those whose owner has the role `guest` (the reverse of `MEMBER_AGENT`);
+        // the guest's own limit counts them per owner (`agents::guest_agent_limit`).
+        let mut tx = self.area.system().await?;
+        tenant_row(&mut tx, tenant).await?;
+        let most: i64 = sqlx::query_scalar(
+            "select coalesce(max(n), 0)::bigint from (select count(*) as n from agents a \
+             where a.tenant_id = $1 and a.disabled_at is null and exists (select 1 from \
+             memberships m where m.tenant_id = a.tenant_id and m.user_id = a.owner_id \
+             and m.role = 'guest') group by a.owner_id) per_guest",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(u32::try_from(most).unwrap_or(u32::MAX))
+    }
+
     async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
         use sqlx::ConnectOptions;
         // First the tenant's turn in this process (a fair queue), then a place, then a

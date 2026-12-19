@@ -121,6 +121,7 @@ fn only_counts_over_a_lower_limit_refuse() {
         apps: 12,
         usage_members: 2,
         agents: 4,
+        guest_agents: 0,
         storage_bytes: 1,
         databases: DatabaseUsage {
             postgres: EngineDatabaseUsage {
@@ -900,4 +901,233 @@ async fn a_lower_version_limit_keeps_the_history_until_a_stated_date() {
     assert!(g2.until >= g.until);
     assert_eq!((g2.days, g2.count), (Some(365), None));
     assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Personal);
+}
+
+/// Kimi re-check of PLAN-2 on the run 38 main, finding 1: each guest has an agent limit of
+/// their own, apart from the tenant's, and a smaller plan checks it too.
+#[test]
+fn a_guest_over_their_own_agent_limit_refuses() {
+    let c = Counts {
+        usage_members: 1,
+        agents: 0,
+        guest_agents: 3,
+        ..Counts::default()
+    };
+    let max = i64::from(guest_agent_limit(Plan::Free));
+    assert_eq!(
+        over_limits(Plan::Personal, Plan::Free, &c),
+        vec![OverLimit {
+            limit: "guest_agents",
+            used: 3,
+            max
+        }]
+    );
+    // At the limit is not over.
+    let at = Counts {
+        guest_agents: guest_agent_limit(Plan::Free),
+        ..c
+    };
+    assert_eq!(over_limits(Plan::Personal, Plan::Free, &at), vec![]);
+    // The guest limit is the allowance of one member, not per member on Team: Team to Personal
+    // does not lower it.
+    assert!(
+        lower_limits(Plan::Team, Plan::Personal, 4)
+            .iter()
+            .all(|l| l.limit != "guest_agents")
+    );
+    let lower = lower_limits(Plan::Personal, Plan::Free, 1);
+    let g = lower.iter().find(|l| l.limit == "guest_agents").unwrap();
+    assert_eq!((g.from.clone(), g.to.clone()), (json!(10), json!(2)));
+}
+
+/// A team of an owner and one guest, on Personal; the guest's context.
+async fn team_with_guest(s: &Services) -> (PlatformAdmin, TenantId, Context) {
+    let (admin, _home, owner_ctx) = admin_and_space(s).await;
+    let owner = owner_ctx.actor.effective_user().unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(owner), "Guests Inc".into())
+        .await
+        .unwrap();
+    let octx = Context {
+        tenant: team.id,
+        ..owner_ctx
+    };
+    let guest = s
+        .identity
+        .upsert_from_login(&login(
+            &unique("guest"),
+            &format!("{}@example.test", unique("guest")),
+        ))
+        .await
+        .unwrap();
+    let (_i, token) = s
+        .tenants
+        .invite(&octx, guest.email.clone(), MemberRole::Guest, None)
+        .await
+        .unwrap();
+    s.tenants
+        .accept_invitation(&Actor::user(guest.id), &token)
+        .await
+        .unwrap();
+    let hold = s.tenants.hold_limits(team.id).await.unwrap();
+    s.tenants
+        .set_plan_audited(
+            &octx,
+            hold,
+            Plan::Personal,
+            None,
+            NewAuditEntry::new(PLAN_CHANGED).data(json!({})),
+        )
+        .await
+        .unwrap();
+    let gctx = Context {
+        tenant: team.id,
+        actor: Actor::user(guest.id),
+        scope: None,
+        idempotency_key: None,
+    };
+    (admin, team.id, gctx)
+}
+
+/// Kimi re-check of PLAN-2 on the run 38 main, finding 1, through `set_plan`: a guest with more
+/// live agents than the new plan gives one guest blocks the change (no override); at the limit
+/// the change goes through with the confirmation.
+#[tokio::test]
+async fn a_smaller_plan_checks_each_guests_agents() {
+    let s = Services::in_memory();
+    let (admin, team, gctx) = team_with_guest(&s).await;
+    let client = ClientInfo::default();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            s.agents
+                .register(&gctx, agent(&format!("guest {i}")))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    // The tenant's own agents: none (the guest's do not count there).
+    assert_eq!(s.tenants.usage_of(team).await.unwrap().agents, 0);
+    assert_eq!(s.tenants.most_guest_agents(team).await.unwrap(), 3);
+    for confirm in [None, Some("anything")] {
+        let e = set_plan(&s, &admin, team, req(Plan::Free, "ended", confirm), &client)
+            .await
+            .unwrap_err();
+        assert_eq!(hint(&e), Some("plan_over_limits"), "{e:?}");
+        assert_eq!(
+            details(&e)["over"],
+            json!([{ "limit": "guest_agents", "used": 3, "max": 2 }])
+        );
+    }
+    assert_eq!(s.tenants.find(team).await.unwrap().plan, Plan::Personal);
+    // At the limit: the lower limits need the confirmation, then the change goes through.
+    s.agents.set_disabled(&gctx, ids[0], true).await.unwrap();
+    let e = set_plan(&s, &admin, team, req(Plan::Free, "ended", None), &client)
+        .await
+        .unwrap_err();
+    assert!(names(&details(&e), "lower").contains(&"guest_agents".to_string()));
+    let c = confirmation(&e);
+    set_plan(
+        &s,
+        &admin,
+        team,
+        req(Plan::Free, "ended", Some(&c)),
+        &client,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.tenants.find(team).await.unwrap().plan, Plan::Free);
+    // And the guest's limit is the new one at once.
+    let e = s
+        .agents
+        .register(&gctx, agent("one more"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 403, "{e:?}");
+}
+
+/// Kimi re-check of PLAN-2 on the run 38 main, finding 2: while the gate
+/// (`RUUM_PLAN_DOWNGRADES`) is paused, every change with a lower limit is refused before any
+/// lock, with nothing written; a change with no lower limit goes through.
+#[tokio::test]
+async fn a_paused_gate_refuses_every_lower_limit() {
+    let s = Services::in_memory();
+    let (admin, home, _ctx) = admin_and_space(&s).await;
+    let client = ClientInfo::default();
+    // From Free: only the version count gets lower, and that is refused too.
+    let e = change_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "x", None),
+        &client,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.http_status(), 409);
+    assert_eq!(hint(&e), Some("plan_downgrades_paused"), "{e:?}");
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Free);
+    // Open: the same change asks for its confirmation, then goes through.
+    let e = change_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "x", None),
+        &client,
+        true,
+    )
+    .await
+    .unwrap_err();
+    let c = confirmation(&e);
+    change_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "x", Some(&c)),
+        &client,
+        true,
+    )
+    .await
+    .unwrap();
+    // Paused: Personal to Team lowers nothing and goes through; back to Personal is refused,
+    // also with a confirmation of the open gate.
+    change_plan(&s, &admin, home, req(Plan::Team, "x", None), &client, false)
+        .await
+        .unwrap();
+    let e = change_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "x", None),
+        &client,
+        true,
+    )
+    .await
+    .unwrap_err();
+    let c = confirmation(&e);
+    let e = change_plan(
+        &s,
+        &admin,
+        home,
+        req(Plan::Personal, "x", Some(&c)),
+        &client,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(hint(&e), Some("plan_downgrades_paused"), "{e:?}");
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Team);
+}
+
+#[test]
+fn the_gate_setting_is_on_or_paused() {
+    assert!(!downgrades_setting(None).unwrap(), "unset: paused");
+    assert!(!downgrades_setting(Some("")).unwrap());
+    assert!(!downgrades_setting(Some("paused")).unwrap());
+    assert!(downgrades_setting(Some(" on ")).unwrap());
+    assert!(downgrades_setting(Some("yes")).is_err());
+    assert!(downgrades_setting(Some("off")).is_err());
 }

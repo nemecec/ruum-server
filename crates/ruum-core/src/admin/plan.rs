@@ -11,7 +11,8 @@
 //! limit of the new plan is lower). The rules, and why:
 //!
 //! - **Over a count: refused.** When the space holds more than a lower limit of the new plan
-//!   allows (apps, members, agents, storage, databases or branches), the change is
+//!   allows (apps, members, agents, the agents of one guest, storage, databases or branches),
+//!   the change is
 //!   `409 conflict` with the hint `plan_over_limits` and `details.over` (each `limit`, `used`
 //!   and `max`). There is no override. The code has no state "over the plan": nothing would be
 //!   deleted, but the space would hold what its plan does not allow, with no notice to its
@@ -42,6 +43,23 @@
 //! storage limit gets lower. So nothing that counts is added between the check and the write,
 //! and every operation after the change reads the new plan.
 //!
+//! # While servers of the release before PLAN-2 run
+//!
+//! A server of the release before card PLAN-2 reads the plan before it takes its lock, and it
+//! re-enables agents without a limit check, and it prunes versions by the plan alone (no
+//! grace). While such a server runs (the rollout of the release with PLAN-2, or a rollback to
+//! the release before it), a change that lowers any limit can leave a space above its new
+//! plan or lose versions before the stated date, whatever this release locks. So the server
+//! setting `RUUM_PLAN_DOWNGRADES` ([`downgrades_setting`]) gates every change with a lower
+//! limit: unset or `paused` refuses it with `409 conflict` and the hint
+//! `plan_downgrades_paused` ([`downgrades_paused`]); `on` allows it. A change with no lower
+//! limit (an upgrade from Personal to Team) always goes through: an old server that read the
+//! plan before it only refuses more than the new plan would. The operator sets `on` only when
+//! no server of the release before PLAN-2 runs any more (the release rule of migration 0044),
+//! and sets it back to `paused` before a rollback to that release. Every later release has the
+//! limit lock and the grace, so a rollout from this release on needs no pause (Kimi re-check
+//! of PLAN-2 on the run 38 main, finding 2).
+//!
 //! A lower version limit (`version_days`, `version_count`) does not remove versions at once:
 //! the history of the plan before stays for [`crate::tenants::hold::VERSION_GRACE_DAYS`] days
 //! ([`VersionGrace`]); the refusal `plan_lower_limits` says so (`details.versions_kept_days`)
@@ -51,6 +69,7 @@
 use super::{OWNERS_SHOWN, PlatformAdmin, REASON_MAX, WRITE_SIGN_IN_MINUTES, sign_in_again};
 use crate::Services;
 use crate::actor::{Actor, Context};
+use crate::agents::guest_agent_limit;
 use crate::apps::plan::AppPlanLimits;
 use crate::audit::NewAuditEntry;
 use crate::error::{ApiError, Error, ErrorCode, Result};
@@ -61,9 +80,61 @@ use crate::tenants::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The audit action of a plan change.
 pub const PLAN_CHANGED: &str = "platform.plan_changed";
+
+/// The gate of changes with a lower limit (`RUUM_PLAN_DOWNGRADES`, see the module docs): not
+/// set (a process that never read the setting, as unit tests), open, or paused.
+static DOWNGRADES: AtomicU8 = AtomicU8::new(DOWNGRADES_UNSET);
+const DOWNGRADES_UNSET: u8 = 0;
+const DOWNGRADES_OPEN: u8 = 1;
+const DOWNGRADES_PAUSED: u8 = 2;
+
+/// Reads `RUUM_PLAN_DOWNGRADES`: `on` opens the gate (`true`); unset, empty or `paused` keeps
+/// it closed (`false`), so a server that nobody configured refuses lower limits while a server
+/// of the release before PLAN-2 may still run. Any other value is an error at start.
+pub fn downgrades_setting(value: Option<&str>) -> Result<bool> {
+    match value.map(str::trim) {
+        None | Some("") | Some("paused") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(Error::Internal(
+            "RUUM_PLAN_DOWNGRADES must be `on` or `paused`".into(),
+        )),
+    }
+}
+
+/// Sets the gate of this process (`identity::setup::install`, from [`downgrades_setting`]).
+pub fn configure_downgrades(open: bool) {
+    DOWNGRADES.store(
+        if open {
+            DOWNGRADES_OPEN
+        } else {
+            DOWNGRADES_PAUSED
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether changes with a lower limit may run. A process that never set the gate (unit tests,
+/// tools) has it open; the server always sets it at start.
+fn downgrades_open() -> bool {
+    DOWNGRADES.load(Ordering::Relaxed) != DOWNGRADES_PAUSED
+}
+
+/// `409 conflict`, hint `plan_downgrades_paused`: changes with a lower limit wait until no
+/// server of the release before PLAN-2 runs (`RUUM_PLAN_DOWNGRADES`).
+pub fn downgrades_paused() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "plan changes that lower a limit are paused while servers of an older release may \
+             run",
+        )
+        .with_hint("plan_downgrades_paused"),
+    )
+}
 
 /// A change of plan (`PlanChange` of the admin contract).
 #[derive(Clone, Debug, Deserialize)]
@@ -100,16 +171,20 @@ pub struct Counts {
     pub apps: u32,
     pub usage_members: u32,
     pub agents: u32,
+    /// The most live agents that one guest owns: each guest has their own limit
+    /// (`agents::guest_agent_limit`, the limit `guest_agents`), apart from `agents`.
+    pub guest_agents: u32,
     pub storage_bytes: i64,
     pub databases: DatabaseUsage,
 }
 
 impl Counts {
-    fn of(usage: &Usage, apps: u32, databases: DatabaseUsage) -> Self {
+    fn of(usage: &Usage, guest_agents: u32, apps: u32, databases: DatabaseUsage) -> Self {
         Self {
             apps,
             usage_members: usage.members,
             agents: usage.agents,
+            guest_agents,
             storage_bytes: usage.storage_bytes,
             databases,
         }
@@ -168,6 +243,13 @@ fn pairs(from: Plan, to: Plan, members: u32) -> Vec<Pair> {
             Some(n.admin_restore_days),
         ),
         pair("agents", Some(o.agents), Some(n.agents)),
+        // Each guest's own agent limit: the allowance of one member, not per member on team
+        // (Kimi re-check of PLAN-2 on the run 38 main, finding 1).
+        pair(
+            "guest_agents",
+            Some(guest_agent_limit(from)),
+            Some(guest_agent_limit(to)),
+        ),
         pair("members", o.members, n.members),
         pair(
             "databases.postgres.count",
@@ -247,6 +329,7 @@ pub fn over_limits(from: Plan, to: Plan, c: &Counts) -> Vec<OverLimit> {
             "apps" => i64::from(c.apps),
             "members" => i64::from(c.usage_members),
             "agents" => i64::from(c.agents),
+            "guest_agents" => i64::from(c.guest_agents),
             "storage_bytes" => c.storage_bytes,
             "databases.postgres.count" => i64::from(c.databases.postgres.count),
             "databases.sqlite.count" => i64::from(c.databases.sqlite.count),
@@ -335,6 +418,18 @@ pub async fn set_plan(
     req: PlanRequest,
     client: &crate::audit::events::ClientInfo,
 ) -> Result<super::AdminTenant> {
+    change_plan(services, admin, tenant, req, client, downgrades_open()).await
+}
+
+/// [`set_plan`] with the gate of changes with a lower limit given (`downgrades`: open).
+async fn change_plan(
+    services: &Services,
+    admin: &PlatformAdmin,
+    tenant: TenantId,
+    req: PlanRequest,
+    client: &crate::audit::events::ClientInfo,
+    downgrades: bool,
+) -> Result<super::AdminTenant> {
     if crate::now() - admin.signed_in_at > time::Duration::minutes(WRITE_SIGN_IN_MINUTES) {
         return Err(sign_in_again());
     }
@@ -354,9 +449,12 @@ pub async fn set_plan(
     // Free lowers only the version count and must not wait for the object store (Kimi review
     // of PLAN-ADMIN, round 2).
     let members_before = services.tenants.usage_of(t.id).await?.members;
-    let sites_lower = lower_limits(t.plan, req.plan, members_before)
-        .iter()
-        .any(|l| l.limit == "storage_bytes");
+    let lower_before = lower_limits(t.plan, req.plan, members_before);
+    // The gate first, before any lock (see the module docs); checked again under the hold.
+    if !lower_before.is_empty() && !downgrades {
+        return Err(downgrades_paused());
+    }
+    let sites_lower = lower_before.iter().any(|l| l.limit == "storage_bytes");
     let _sites = if sites_lower {
         Some(
             services
@@ -392,10 +490,15 @@ pub async fn set_plan(
         // the site lock is not held. The admin sends the change again.
         return Err(crate::tenants::plan_changed());
     }
+    if !lower.is_empty() && !downgrades {
+        return Err(downgrades_paused());
+    }
     if !lower.is_empty() {
         let apps = services.apps.store().count_apps(t.id).await?;
         let databases = services.databases.usage(t.id).await?;
-        let mut counts = Counts::of(&usage, apps, databases);
+        // Read under the hold too: a guest's registration and re-enable take the limit lock.
+        let guest_agents = services.tenants.most_guest_agents(t.id).await?;
+        let mut counts = Counts::of(&usage, guest_agents, apps, databases);
         // The storage quota counts files and the objects of static sites, as
         // `AppService::static_free_bytes` does (Kimi review of PLAN-ADMIN, round 1, finding 2).
         if let Some(sites) = site_bytes {

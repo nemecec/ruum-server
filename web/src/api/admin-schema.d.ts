@@ -119,6 +119,7 @@ export interface paths {
          *     A change that makes limits lower (a smaller plan) has two checks, in this order:
          *
          *     1. When the tenant holds more than a lower limit allows (`apps`, `members`, `agents`,
+         *        `guest_agents` (the most live agents of one guest, against each guest's own limit),
          *        `storage_bytes`, `databases.postgres.count`, `databases.sqlite.count`,
          *        `databases.branches`), the answer is `409 conflict` with the hint `plan_over_limits`
          *        and `details.over` (`PlanOverLimit` items). There is no override: the tenant's people
@@ -144,6 +145,11 @@ export interface paths {
          *     is added in between, and every later limit check reads the new plan. A plan that
          *     changed since the request read it is `409 conflict` with the hint `plan_changed`; read
          *     the tenant and try again.
+         *
+         *     While a server of the release before the limit lock may still run (a rollout), the
+         *     server pauses every change with a lower limit: the answer is `409 conflict` with the
+         *     hint `plan_downgrades_paused`, before the checks above, and nothing changes. A change
+         *     with no lower limit goes through. Try again after the rollout.
          */
         put: operations["setTenantPlan"];
         post?: never;
@@ -242,7 +248,7 @@ export interface components {
          * @description A limit that the new plan makes lower, an item of `details.lower` of `setTenantPlan` and of
          *     `data.lower_limits` of the audit entry. `limit` is one of `storage_bytes`,
          *     `max_file_bytes`, `version_days`, `version_count`, `trash_days`, `admin_restore_days`,
-         *     `agents`, `members`, `databases.postgres.count`, `databases.postgres.size_bytes`,
+         *     `agents`, `guest_agents`, `members`, `databases.postgres.count`, `databases.postgres.size_bytes`,
          *     `databases.sqlite.count`, `databases.sqlite.size_bytes`, `databases.branches`, `apps`,
          *     `app_preview_days`, `app_max_archive_bytes`, `app_max_archive_files`, `app_memory_mb`,
          *     `app_max_instances`, `app_telemetry_days` and `app_always_on`; an open list (clients show
@@ -546,7 +552,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PlatformAdminRequired"];
             404: components["responses"]["NotFound"];
-            /** @description The plan change was not made (`conflict`): hint `plan_over_limits` (`details.over`), `plan_lower_limits` (`details.lower`) or `plan_changed`. */
+            /** @description The plan change was not made (`conflict`): hint `plan_over_limits` (`details.over`), `plan_lower_limits` (`details.lower`), `plan_changed` or `plan_downgrades_paused`. */
             409: {
                 headers: {
                     [name: string]: unknown;

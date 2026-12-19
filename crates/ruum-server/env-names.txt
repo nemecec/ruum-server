@@ -41,6 +41,7 @@ RUUM_TOKEN_SIGNING_KEY required
 SMTP_URL required
 RUUM_MAIL_FROM required
 RUUM_PLAN_LIMITS optional
+RUUM_PLAN_DOWNGRADES optional
 
 # Sign-up allow-list (config.rs, ruum-api signup.rs). Required until the public launch.
 RUUM_SIGNUP_ALLOWED_EMAILS required

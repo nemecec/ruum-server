@@ -11,13 +11,19 @@
 -- before the stated date. After it, the plan's own limits apply. A grace is active only while
 -- `version_grace_until` is set and in the future; the two limits are read only then.
 --
--- Release rule (Kimi review of PLAN-2, finding 2): a server of the previous release prunes by the
--- plan alone, as before this card. While servers of both releases run (the rollout of this
--- release), or after a rollback to the previous release while a grace is active, a save on an
--- old server can delete versions before the stated date. So: no plan change that lowers a
--- version limit during the rollout of this release, and no rollback to the previous release
--- while a tenant has an active grace (`select count(*) from tenants where version_grace_until >
--- now()`); the deploy notes of the integration say so.
+-- Release rule (Kimi review of PLAN-2, finding 2; Kimi re-check on the run 38 main, finding 2): a
+-- server of the previous release prunes versions by the plan alone, reads the plan before it
+-- takes its lock when it registers an agent, and re-enables agents with no limit check. While
+-- servers of both releases run (the rollout of this release), or after a rollback to the
+-- previous release, a plan change that lowers any limit can leave a space above its new plan
+-- (also a count-only change of a `RUUM_PLAN_LIMITS` table) or delete versions before the stated
+-- date. So this release gates every plan change with a lower limit in code: the server setting
+-- `RUUM_PLAN_DOWNGRADES` is `paused` when unset, and then such a change is `409` with the hint
+-- `plan_downgrades_paused` (`crates/ruum-core/src/admin/plan.rs`). The operator sets it to `on`
+-- only after the rollout of this release has ended (no server of the previous release runs),
+-- sets it back to `paused` before a rollback to the previous release, and does not roll back to
+-- the previous release while a tenant has an active grace (`select count(*) from tenants where
+-- version_grace_until > now()`); the deploy notes of the integration say so.
 
 alter table tenants add column version_grace_until timestamptz;
 alter table tenants add column version_grace_days integer;

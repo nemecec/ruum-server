@@ -962,6 +962,22 @@ impl TenantStore for MemoryTenantStore {
         })
     }
 
+    async fn most_guest_agents(&self, tenant: TenantId) -> Result<u32> {
+        let st = self.area.lock();
+        if !st.tenants.contains_key(&tenant) {
+            return Err(Error::not_found("tenant"));
+        }
+        let mut per_guest: HashMap<UserId, u32> = HashMap::new();
+        for a in st.agents.values().filter(|a| {
+            a.tenant_id == tenant
+                && a.disabled_at.is_none()
+                && st.role_of(tenant, a.owner_id) == Some(MemberRole::Guest)
+        }) {
+            *per_guest.entry(a.owner_id).or_default() += 1;
+        }
+        Ok(per_guest.into_values().max().unwrap_or(0))
+    }
+
     async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
         let guard = self.area.hold_limits(tenant).await;
         let plan = self

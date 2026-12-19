@@ -13,6 +13,7 @@
 //! | `SMTP_URL` | `smtp://host:port` of the mail relay (Mailpit on the laptop). Without it mails stay in memory. |
 //! | `RUUM_MAIL_FROM` | The sender address; default `no-reply@<host of RUUM_PUBLIC_URL>`. |
 //! | `RUUM_PLAN_LIMITS` | The plan table as JSON (`tenants::PlanTable`); default the numbers of design section 4.3. Each plan may hold `databases` (C-21): `{"postgres": {"count": 1, "size_bytes": 262144000}, "sqlite": {...}, "branches": null}`, where `null` is no limit; `count` and `branches` are per member on `team`. A plan without `databases` keeps the defaults of section 4.3. |
+//! | `RUUM_PLAN_DOWNGRADES` | `on` lets platform admins make plan changes that lower a limit; unset or `paused` refuses them (`409`, hint `plan_downgrades_paused`). Set `on` only when no server of the release before card PLAN-2 runs, and `paused` again before a rollback to it (`admin::plan`, migration 0044). |
 
 use super::memory::MemoryOidcClient;
 use super::oidc::HttpOidcClient;
@@ -59,6 +60,10 @@ pub struct IdentitySettings {
     pub smtp_url: Option<String>,
     pub mail_from: Option<String>,
     pub plan_limits: Option<String>,
+    /// The gate of plan changes with a lower limit (`RUUM_PLAN_DOWNGRADES`,
+    /// `admin::plan::downgrades_setting`). `None` (the default, for tests) leaves the gate of
+    /// the process as it is; [`IdentitySettings::from_env`] always sets it.
+    pub plan_downgrades: Option<bool>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -67,7 +72,8 @@ fn var(name: &str) -> Option<String> {
 
 impl IdentitySettings {
     /// Reads the settings of the table above. `public_url` is `RUUM_PUBLIC_URL`. An IdP ID that
-    /// is not valid is an error.
+    /// is not valid is an error, and so is a value of `RUUM_PLAN_DOWNGRADES` other than `on` or
+    /// `paused`.
     pub fn from_env(public_url: &str) -> Result<Self> {
         let public_url = public_url.trim_end_matches('/').to_string();
         let oidc = match (var("RUUM_OIDC_ISSUER"), var("RUUM_OIDC_CLIENT_ID")) {
@@ -89,6 +95,9 @@ impl IdentitySettings {
             smtp_url: var("SMTP_URL"),
             mail_from: var("RUUM_MAIL_FROM"),
             plan_limits: var("RUUM_PLAN_LIMITS"),
+            plan_downgrades: Some(crate::admin::plan::downgrades_setting(
+                var("RUUM_PLAN_DOWNGRADES").as_deref(),
+            )?),
         })
     }
 }
@@ -126,6 +135,9 @@ pub fn install(
         let table: PlanTable = serde_json::from_str(json)
             .map_err(|e| Error::Internal(format!("RUUM_PLAN_LIMITS: {e}")))?;
         configure_plans(table);
+    }
+    if let Some(open) = settings.plan_downgrades {
+        crate::admin::plan::configure_downgrades(open);
     }
     let origin = settings.public_url.as_str();
     let tokens: Arc<dyn TokenIssuer> = match &settings.token_signing_key {
