@@ -938,6 +938,42 @@ impl IssueStore for PgIssueStore {
         Ok(())
     }
 
+    async fn unfinished_reports(
+        &self,
+        before: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<(TenantId, NodeId, NodeId)>> {
+        // Every tenant: a system read, as the other sweeps.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(
+            "select i.tenant_id, i.node_id, i.app_node_id from issues i \
+             join nodes n on n.tenant_id = i.tenant_id and n.id = i.node_id \
+             where i.source = 'report' and i.app_node_id is not null \
+             and n.trashed_at is null and n.created_at < $1 \
+             and n.created_kind = 'app' and n.created_by = i.app_node_id \
+             and not exists (select 1 from issue_reports r \
+                 where r.tenant_id = i.tenant_id and r.issue_node_id = i.node_id) \
+             order by n.created_at limit $2",
+        )
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    TenantId(r.try_get("tenant_id")?),
+                    NodeId(r.try_get("node_id")?),
+                    NodeId(r.try_get("app_node_id")?),
+                ))
+            })
+            .collect()
+    }
+
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("set local ruum.system = 'on'")

@@ -134,5 +134,10 @@ answer /r 200 '<!doctype html>' "content-type: text/html" $'referrer-policy: no-
 run
 [[ $rc == 1 && "$out" != *$'\033'* ]] && ok "report-headers: a header value with an escape sequence fails and is not printed raw" || bad "report-headers: escape: exit $rc"
 
+good
+answer /.ruum-report/v1/preview 200 '<!doctype html>' $'content-type: text/html\033]0;owned\007' "referrer-policy: no-referrer" "cache-control: no-store"
+run
+[[ $rc == 1 && "$out" != *$'\033'* && "$out" != *$'\007'* ]] && ok "report-headers: a Content-Type with an escape sequence is not printed raw" || bad "report-headers: escape in Content-Type: exit $rc"
+
 [[ $failed == 0 ]] && echo "report-headers: all tests passed"
 exit "$failed"

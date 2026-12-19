@@ -3882,3 +3882,59 @@ async fn a_raw_copy_erased_between_exists_and_reveal_files_without_values() {
         ErrorCode::Conflict
     );
 }
+
+/// Backlog T-231 (Kimi review of REPORT-4, finding 1): a filing that stopped between the issue and
+/// its report row (a crash, an outage that its own undoing could not reach) leaves a `report`
+/// issue without its row. The report sweep removes it once it is older than a filing takes; it
+/// leaves a younger one, one with its row, and one that a person changed meanwhile.
+#[tokio::test]
+async fn the_report_sweep_removes_unfinished_report_issues() {
+    let w = world().await;
+    w.s.issues.set_raw_copy(Arc::new(MemoryRawCopy::new()));
+    let app = w.app().await;
+    let lone = w.report_issue(app).await.node.id;
+    let touched = w.report_issue(app).await.node.id;
+    w.update(&w.m(), touched, json!({ "status": "in_progress" }))
+        .await
+        .unwrap();
+    let filed =
+        w.s.issues
+            .file_report(
+                &w.s,
+                w.team.id,
+                app,
+                t231_report(
+                    &w,
+                    "0123456789abcdef0123456789abcde4",
+                    "Reporter_231234-abcdef",
+                ),
+            )
+            .await
+            .unwrap()
+            .issue
+            .value
+            .node
+            .id;
+    // Young: nothing yet.
+    let now = crate::now();
+    let s0 = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(s0.unfinished_removed, 0);
+    assert!(w.s.nodes.get(&w.o(), lone).await.is_ok());
+    // Older than a filing takes: the unfinished one goes, as the app, through the trash.
+    let later = now + reports::UNFINISHED_REPORT_AGE + time::Duration::minutes(1);
+    let s1 = w.s.issues.sweep_reports(&w.s, later).await.unwrap();
+    assert_eq!(s1.unfinished_removed, 1);
+    assert_eq!(code(w.s.nodes.get(&w.o(), lone).await), ErrorCode::NotFound);
+    assert!(w.s.nodes.get(&w.o(), touched).await.is_ok());
+    assert!(
+        w.s.issues
+            .get(&w.s, &w.m(), filed)
+            .await
+            .unwrap()
+            .report
+            .is_some()
+    );
+    // Again: nothing more to do (the changed one stays, quietly).
+    let s2 = w.s.issues.sweep_reports(&w.s, later).await.unwrap();
+    assert_eq!(s2.unfinished_removed, 0);
+}

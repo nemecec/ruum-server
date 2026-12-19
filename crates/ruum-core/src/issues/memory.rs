@@ -549,6 +549,42 @@ impl IssueStore for MemoryIssueStore {
         Ok(())
     }
 
+    async fn unfinished_reports(
+        &self,
+        before: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<(TenantId, NodeId, NodeId)>> {
+        let candidates: Vec<(TenantId, NodeId, NodeId)> = {
+            let inner = self.lock();
+            inner
+                .rows
+                .iter()
+                .filter(|(k, r)| {
+                    r.source == super::IssueSource::Report && !inner.reports.contains_key(k)
+                })
+                .filter_map(|((t, n), r)| r.app_node_id.map(|a| (*t, *n, a)))
+                .collect()
+        };
+        let mut out: Vec<(OffsetDateTime, (TenantId, NodeId, NodeId))> = candidates
+            .into_iter()
+            .filter_map(|(t, n, a)| {
+                let node = self.nodes.peek(n)?;
+                (node.tenant_id == t
+                    && node.trashed_at.is_none()
+                    && node.created_at < before
+                    && node.created_by.actor.kind == crate::actor::PrincipalKind::App
+                    && node.created_by.actor.id.0 == a.0)
+                    .then_some((node.created_at, (t, n, a)))
+            })
+            .collect();
+        out.sort_by_key(|(at, _)| *at);
+        Ok(out
+            .into_iter()
+            .take(limit.max(0) as usize)
+            .map(|(_, v)| v)
+            .collect())
+    }
+
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult> {
         let mut inner = self.lock();
         let mut emails_deleted = 0u64;

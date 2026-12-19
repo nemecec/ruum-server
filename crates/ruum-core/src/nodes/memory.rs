@@ -396,12 +396,16 @@ impl MemoryNodeStore {
         self.st().live(tenant, id).cloned()
     }
 
-    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`]).
+    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`], with
+    /// `discard`: then, under the write lock, the node must still be untouched by anyone but
+    /// `ctx.actor`: [`rules::check_discard`], nothing inside it, and no journal entry of the node
+    /// by another actor, such as a grant, a share link or a tag).
     async fn trash_unchecked(
         &self,
         ctx: &Context,
         id: NodeId,
         if_revision: Option<i64>,
+        discard: bool,
     ) -> Result<Written<Node>> {
         let row = self.row(ctx.tenant, id)?;
         if row.node.parent_id.is_none() {
@@ -425,6 +429,18 @@ impl MemoryNodeStore {
         let done = {
             let mut st = self.st();
             let row = st.row(ctx.tenant, id)?.clone();
+            if discard {
+                let has_children = st.children(ctx.tenant, id).next().is_some();
+                rules::check_discard(&row.node, ctx, has_children)?;
+                let touched = self
+                    .journal
+                    .entries(ctx.tenant)
+                    .iter()
+                    .any(|e| e.node_id == Some(id) && e.actor != ctx.actor);
+                if touched {
+                    return Err(rules::not_discardable());
+                }
+            }
             if row.node.trashed_at.is_some() {
                 Err(row.node)
             } else {
@@ -1483,7 +1499,7 @@ impl NodeStore for MemoryNodeStore {
     ) -> Result<Written<Node>> {
         self.row(ctx.tenant, id)?;
         self.require(ctx, id, Role::Manage).await?;
-        self.trash_unchecked(ctx, id, if_revision).await
+        self.trash_unchecked(ctx, id, if_revision, false).await
     }
 
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
@@ -1493,12 +1509,18 @@ impl NodeStore for MemoryNodeStore {
         // The revision read here: a change in between refuses the trash (`412`), and a node
         // that someone else trashed in between is not purged here.
         let trashed = self
-            .trash_unchecked(ctx, id, Some(row.node.revision))
+            .trash_unchecked(ctx, id, Some(row.node.revision), true)
             .await?;
         if trashed.change.seq.is_none() {
             return Err(rules::not_discardable());
         }
+        // Under the write lock: still the trash root of this discard, not restored (and trashed
+        // again) by someone in between.
         let _w = self.writes.lock().await;
+        let now = self.row(ctx.tenant, id)?;
+        if now.trash_root != Some(id) || now.node.updated_by != ctx.actor {
+            return Err(rules::not_discardable());
+        }
         self.purge_root(ctx, id, false).await?;
         Ok(())
     }
