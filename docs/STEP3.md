@@ -383,7 +383,14 @@ secret.
      run at its launch, and a new one at a token request once the current one is 5 minutes old,
      only for the launched pod of the live run of a deployment that serves (card RT-TOKEN,
      backlog T-277: before it, a run woken after 15 minutes got the instance's expired token).
-     A launch of a deployment that no longer serves is refused (`403`). A launch keeps a token
+     A launch of a deployment that no longer serves is refused (`403`). For run tokens, "serves"
+     is wider than for requests (card PREV-START, run 36b): a preview in state `running` that has
+     not expired gets them too (the pipeline launches it in its stages `start` and `check`), and
+     so does a live identity whose deployment has no row yet when its ID is a UUIDv7 made at most
+     10 minutes ago (60 s ahead allowed) and is not the app's live deployment (the start of a
+     release without bindings before its switch; backlog T-307). The runtime API still answers
+     only a deployment that serves (a `ready` preview, the app's live deployment), so these
+     tokens read nothing before the deployment is accepted. A launch keeps a token
      made less than 2 minutes before, so quick wakes do not make more valid tokens than the 16
      kept to redact. The launch answer also carries the run's **token key** (32 random bytes;
      the seal keeps its SHA-256). The supervisor keeps it in its own non-dumpable memory and
@@ -2603,6 +2610,27 @@ end-to-end run with a real gateway is open (T-241) and the report widget stays o
 36 adds nothing to M4. M2 on staging: node22 images are now bounded and erased (REG-CAP), and a
 sandbox older than 15 minutes keeps a valid workload token (RT-TOKEN). Apps calling apps: the
 token half of the sandbox checks is fixed in code; the first passing release closes T-280.
+
+Choices of run 36b (PREV-START, SWEEP-FIX; provisional, `docs/digests/2026-12-21-run36b.md`):
+
+- **No migration** (the files stay `0001` to `0043`), no contract change, no new setting or
+  secret.
+- **PREV-START**: run tokens use `may_run` (a deployment that serves, or a `running` preview
+  that has not expired) and, for a live identity with no row, `release_start` (a UUIDv7 ID of
+  the last 10 minutes, 60 s skew, not the app's live deployment). The runtime API's `serving`
+  stays ready only (P-226, T-307, T-308). See "The sandbox supervisor".
+- **SWEEP-FIX**: only an all-`NAME_UNKNOWN` `400` (or a `404`) of a repository means "not
+  there", never of the catalog; a failed delete is logged, counted and retried next run; the
+  brake is 3 failures in a row or 120 s per app (P-225); each run draws a new random delete
+  order with no state (T-311; the integration's Kimi rounds 4 to 8 rejected orders kept in
+  memory). See "Failed deletes (SWEEP-FIX, run 36b)".
+- **Not accepted**: none.
+
+Milestones after run 36b: M1 and M2 are done; on staging, new node22 previews and publishes start
+again after this release (run 36 broke them) and the image sweep reclaims again. **M3**:
+unchanged (the M3 benchmark over MCP needs M-2b and a person, P-173). **M4 reports**: **8 of 8
+parts built** (unchanged since run 30); the end-to-end run with a real gateway is open (T-241)
+and the report widget stays off (P-204); run 36b adds nothing to M4.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
