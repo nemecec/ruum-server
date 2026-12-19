@@ -3066,7 +3066,7 @@ grep -qF '[[ "$code" != 200 ]]' "$sa" && grep -qF 'STG_SMOKE_NODE22_BODY' "$sa" 
 # report host, no value printed, both orders and the frame refusal are there).
 rr="$STG/ops/report-replicas-check.sh"
 bash -n "$rr" && ok "report-replicas-check.sh parses" || bad "report-replicas-check.sh does not parse"
-out="$(RUUM_REPORT_HOST= RUUM_SECRETS_FILE=/nonexistent bash "$rr" 2>&1)"; rc=$?
+out="$(RUUM_REPORT_HOST='' RUUM_SECRETS_FILE=/nonexistent bash "$rr" 2>&1)"; rc=$?
 [[ $rc == 0 && "$out" == SKIP* ]] && ok "report-replicas-check.sh skips without a report host" || bad "report-replicas-check.sh without a report host: exit $rc, $out"
 grep -qF 'round "$A" "$B"' "$rr" && grep -qF 'round "$B" "$A"' "$rr" && grep -qF 'Sec-Fetch-Dest: ${3:-document}' "$rr" &&
   ok "report-replicas-check.sh checks both orders of the two pods and a frame" || bad "report-replicas-check.sh lost an order or the frame case"
