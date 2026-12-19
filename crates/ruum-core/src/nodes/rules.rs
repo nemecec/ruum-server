@@ -45,6 +45,30 @@ pub fn conflict(message: impl Into<String>, hint: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::Conflict, message).with_hint(hint))
 }
 
+/// The rule of [`super::NodeStore::discard_created`] (card REPORT-4, backlog T-231): only a
+/// typed node that `ctx.actor` made and changed last, not in the trash, with nothing inside it;
+/// any other node is `409`.
+pub fn check_discard(node: &Node, ctx: &Context, has_children: bool) -> Result<()> {
+    if node.tenant_id != ctx.tenant
+        || node.kind != NodeKind::Typed
+        || node.trashed_at.is_some()
+        || node.created_by != ctx.actor
+        || node.updated_by != ctx.actor
+        || has_children
+    {
+        return Err(not_discardable());
+    }
+    Ok(())
+}
+
+/// The `409` of [`check_discard`].
+pub fn not_discardable() -> Error {
+    conflict(
+        "the node is not an unfinished node of this caller",
+        "only a typed node that the caller just made, and that nobody changed since, is discarded",
+    )
+}
+
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Api(
         ApiError::new(ErrorCode::ValidationFailed, message)

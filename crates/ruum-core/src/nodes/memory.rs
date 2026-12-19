@@ -396,6 +396,89 @@ impl MemoryNodeStore {
         self.st().live(tenant, id).cloned()
     }
 
+    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`]).
+    async fn trash_unchecked(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
+        let row = self.row(ctx.tenant, id)?;
+        if row.node.parent_id.is_none() {
+            return Err(Error::Api(
+                crate::error::ApiError::new(
+                    crate::error::ErrorCode::PermissionDenied,
+                    "the root folder cannot be trashed",
+                )
+                .with_hint("trash the nodes inside it"),
+            ));
+        }
+        if row.node.trashed_at.is_some() {
+            return Ok(Written {
+                value: self.out(ctx, row.node).await?,
+                change: no_change(ctx),
+            });
+        }
+        let windows = self.windows(ctx.tenant).await?;
+        let _w = self.writes.lock().await;
+        let mut updates = Vec::new();
+        let done = {
+            let mut st = self.st();
+            let row = st.row(ctx.tenant, id)?.clone();
+            if row.node.trashed_at.is_some() {
+                Err(row.node)
+            } else {
+                rules::check_revision(&row.node, if_revision)?;
+                let now = crate::now();
+                let purge_after = windows.purge_after(now);
+                let ids = st.subtree(ctx.tenant, id, true);
+                let mut links = Vec::new();
+                for n in &ids {
+                    let r = st.row_mut(ctx.tenant, *n)?;
+                    r.node.trashed_at = Some(now);
+                    r.trash_root = Some(id);
+                    r.purge_after = Some(purge_after);
+                    touch(&mut r.node, ctx);
+                    if let (Some(t), Some(p)) = (rules::member_target(&r.node), r.node.parent_id) {
+                        links.push((t, p));
+                    }
+                }
+                for (t, p) in links {
+                    if !st.has_member_link(ctx.tenant, p, t) {
+                        updates.push(RelationshipUpdate::Delete(tuples::member_link(t, p)));
+                    }
+                }
+                let node = st.row(ctx.tenant, id)?.node.clone();
+                let data = rules::trashed_data(node.parent_id, &node.name, ids.len(), purge_after);
+                let change = self.append(
+                    ctx,
+                    id,
+                    Some(node.revision),
+                    EventType::NodeTrashed,
+                    data.clone(),
+                )?;
+                // Each typed node of the subtree gets its own `trashed` (decision 0004-18).
+                let ds = self.deliveries_of(&st, ctx, HookKind::Trashed, &ids, &change, &data);
+                self.enqueue(ds)?;
+                Ok((node, change, ids))
+            }
+        };
+        let (node, change, trashed_ids) = match done {
+            Ok(v) => v,
+            Err(node) => (node, no_change(ctx), Vec::new()),
+        };
+        if !trashed_ids.is_empty()
+            && let Some(pubs) = self.publications()
+        {
+            updates.extend(pubs.on_trashed(ctx, &trashed_ids).await?);
+        }
+        self.relate(updates).await?;
+        Ok(Written {
+            value: self.out(ctx, node).await?,
+            change,
+        })
+    }
+
     async fn require(
         &self,
         ctx: &Context,
@@ -1398,81 +1481,26 @@ impl NodeStore for MemoryNodeStore {
         id: NodeId,
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
-        let row = self.row(ctx.tenant, id)?;
+        self.row(ctx.tenant, id)?;
         self.require(ctx, id, Role::Manage).await?;
-        if row.node.parent_id.is_none() {
-            return Err(Error::Api(
-                crate::error::ApiError::new(
-                    crate::error::ErrorCode::PermissionDenied,
-                    "the root folder cannot be trashed",
-                )
-                .with_hint("trash the nodes inside it"),
-            ));
+        self.trash_unchecked(ctx, id, if_revision).await
+    }
+
+    async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
+        let row = self.row(ctx.tenant, id)?;
+        let has_children = self.st().children(ctx.tenant, id).next().is_some();
+        rules::check_discard(&row.node, ctx, has_children)?;
+        // The revision read here: a change in between refuses the trash (`412`), and a node
+        // that someone else trashed in between is not purged here.
+        let trashed = self
+            .trash_unchecked(ctx, id, Some(row.node.revision))
+            .await?;
+        if trashed.change.seq.is_none() {
+            return Err(rules::not_discardable());
         }
-        if row.node.trashed_at.is_some() {
-            return Ok(Written {
-                value: self.out(ctx, row.node).await?,
-                change: no_change(ctx),
-            });
-        }
-        let windows = self.windows(ctx.tenant).await?;
         let _w = self.writes.lock().await;
-        let mut updates = Vec::new();
-        let done = {
-            let mut st = self.st();
-            let row = st.row(ctx.tenant, id)?.clone();
-            if row.node.trashed_at.is_some() {
-                Err(row.node)
-            } else {
-                rules::check_revision(&row.node, if_revision)?;
-                let now = crate::now();
-                let purge_after = windows.purge_after(now);
-                let ids = st.subtree(ctx.tenant, id, true);
-                let mut links = Vec::new();
-                for n in &ids {
-                    let r = st.row_mut(ctx.tenant, *n)?;
-                    r.node.trashed_at = Some(now);
-                    r.trash_root = Some(id);
-                    r.purge_after = Some(purge_after);
-                    touch(&mut r.node, ctx);
-                    if let (Some(t), Some(p)) = (rules::member_target(&r.node), r.node.parent_id) {
-                        links.push((t, p));
-                    }
-                }
-                for (t, p) in links {
-                    if !st.has_member_link(ctx.tenant, p, t) {
-                        updates.push(RelationshipUpdate::Delete(tuples::member_link(t, p)));
-                    }
-                }
-                let node = st.row(ctx.tenant, id)?.node.clone();
-                let data = rules::trashed_data(node.parent_id, &node.name, ids.len(), purge_after);
-                let change = self.append(
-                    ctx,
-                    id,
-                    Some(node.revision),
-                    EventType::NodeTrashed,
-                    data.clone(),
-                )?;
-                // Each typed node of the subtree gets its own `trashed` (decision 0004-18).
-                let ds = self.deliveries_of(&st, ctx, HookKind::Trashed, &ids, &change, &data);
-                self.enqueue(ds)?;
-                Ok((node, change, ids))
-            }
-        };
-        let (node, change, trashed_ids) = match done {
-            Ok(v) => v,
-            Err(node) => (node, no_change(ctx), Vec::new()),
-        };
-        if !trashed_ids.is_empty()
-            && let Some(pubs) = self.publications()
-        {
-            updates.extend(pubs.on_trashed(ctx, &trashed_ids).await?);
-        }
-        self.relate(updates).await?;
-        Ok(Written {
-            value: self.out(ctx, node).await?,
-            change,
-        })
+        self.purge_root(ctx, id, false).await?;
+        Ok(())
     }
 
     async fn restore(

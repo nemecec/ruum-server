@@ -64,6 +64,7 @@ use crate::ids::NodeId;
 use crate::nodes::Node;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -199,6 +200,13 @@ pub struct IssueLinks {
     /// Crockford base32 characters; set by the platform only, card G-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reference: Option<String>,
+    /// The keys that a later release added to `links` and this release does not know (design
+    /// 12.7, backlog T-239). A rewrite by this release (a status change during a rolling deploy
+    /// or after a rollback, a regression, a copy) keeps them as they are, so the release before
+    /// never drops a link of the release after. Only read from a stored manifest; the platform
+    /// never sets one. [`check_schema`] bounds them ([`MAX_LATER_LINKS`], [`MAX_LATER_LINKS_BYTES`]).
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub later: BTreeMap<String, Value>,
 }
 
 impl IssueLinks {
@@ -259,9 +267,75 @@ fn schema_validator() -> &'static jsonschema::Validator {
     })
 }
 
+/// The most `links` keys of a later release that this release keeps (backlog T-239).
+pub const MAX_LATER_LINKS: usize = 16;
+/// The most bytes of those keys and their values (JSON) in all.
+pub const MAX_LATER_LINKS_BYTES: usize = 4096;
+
+/// The keys of `links` in this release's `issue.schema.json`.
+fn known_links() -> &'static BTreeSet<String> {
+    static K: OnceLock<BTreeSet<String>> = OnceLock::new();
+    K.get_or_init(|| {
+        let schema: Value = serde_json::from_str(SCHEMA_JSON).expect("issue.schema.json is JSON");
+        schema
+            .pointer("/properties/links/properties")
+            .and_then(Value::as_object)
+            .expect("issue.schema.json has links properties")
+            .keys()
+            .cloned()
+            .collect()
+    })
+}
+
+/// The form of a `links` key that a later release may add: snake_case, as every key of the schema.
+fn is_later_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
 /// Checks a manifest against `issue.schema.json`. The error names the pointer only, never a
 /// value (the text is untrusted).
+///
+/// `links` may hold keys that this release does not know (a later release added them; design
+/// 12.7, expand then contract, backlog T-239): they are checked for their form and size only
+/// (at most [`MAX_LATER_LINKS`] snake_case keys, [`MAX_LATER_LINKS_BYTES`] in all) and the rest
+/// of the manifest against the schema, so the release before still reads, rewrites and keeps an
+/// issue of the release after.
 pub fn check_schema(manifest: &Value) -> Result<()> {
+    let known = known_links();
+    let later_keys: Vec<&String> = manifest
+        .get("links")
+        .and_then(Value::as_object)
+        .map(|l| l.keys().filter(|k| !known.contains(*k)).collect())
+        .unwrap_or_default();
+    let stripped;
+    let manifest = if later_keys.is_empty() {
+        manifest
+    } else {
+        let links = &manifest["links"];
+        let bytes: usize = later_keys
+            .iter()
+            .map(|k| k.len() + links[k.as_str()].to_string().len())
+            .sum();
+        if later_keys.len() > MAX_LATER_LINKS
+            || bytes > MAX_LATER_LINKS_BYTES
+            || later_keys.iter().any(|k| !is_later_key(k))
+        {
+            return Err(invalid_at(
+                "the issue content does not match issue.schema.json",
+                "/links",
+            ));
+        }
+        let mut m = manifest.clone();
+        if let Some(l) = m.get_mut("links").and_then(Value::as_object_mut) {
+            l.retain(|k, _| known.contains(k));
+        }
+        stripped = m;
+        &stripped
+    };
     match schema_validator().iter_errors(manifest).next() {
         None => Ok(()),
         Some(e) => {

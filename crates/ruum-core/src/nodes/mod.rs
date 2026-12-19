@@ -416,6 +416,20 @@ pub trait NodeStore: Send + Sync {
             "this node store makes no typed nodes".into(),
         ))
     }
+    /// Removes a typed node that a type's own service made with [`Self::create_typed_checked`]
+    /// and could not finish (card REPORT-4, backlog T-231: a report issue whose report row was
+    /// not written). Like that creation it checks no role: it trashes and purges the node in
+    /// the usual way (`node.trashed`, `node.purged` and the `trashed` and `purged` hooks, with
+    /// `ctx.actor` as actor). Only a node that nobody else touched: a typed node of the tenant,
+    /// made and last changed by `ctx.actor`, not in the trash, with nothing inside it; any other
+    /// node is `409` and stays as it is. Only a type's own service calls it, never a route. A
+    /// store without typed nodes fails.
+    async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
+        let _ = (ctx, id);
+        Err(crate::error::Error::Internal(
+            "this node store makes no typed nodes".into(),
+        ))
+    }
     /// Creates a typed node as a child of the typed node `req.parent_id`, with the rules of
     /// [`Self::create_typed`] otherwise: a database branch is a child of its database
     /// (decision 0004-18). Needs `edit` on the parent. Only a type's own operation calls it
