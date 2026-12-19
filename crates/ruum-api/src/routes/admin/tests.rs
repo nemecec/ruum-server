@@ -145,7 +145,11 @@ async fn assert_not_admin(w: &World, headers: &[(&str, &str)], tenant: TenantId)
     .await;
     assert_refused(&r);
     // Refused before the body is read: a bad body says nothing to a non-admin.
-    for body in [approve("mine"), json!({ "nope": 1 })] {
+    for body in [
+        approve("mine"),
+        json!({ "nope": 1 }),
+        json!({ "public_apps": true, "reason": "x".repeat(3 * 1024 * 1024) }),
+    ] {
         let r = call(
             &w.app,
             Method::PATCH,
@@ -163,9 +167,12 @@ async fn assert_not_admin(w: &World, headers: &[(&str, &str)], tenant: TenantId)
     } else {
         "team"
     };
+    // A body over any limit gets the same 403: it is not read before the admin check (Kimi
+    // review of PLAN-ADMIN, finding 1).
     for body in [
         json!({ "plan": other, "reason": "mine" }),
         json!({ "plan": "nope" }),
+        json!({ "plan": other, "reason": "x".repeat(3 * 1024 * 1024) }),
     ] {
         let r = call(
             &w.app,
@@ -781,6 +788,16 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
             r.body
         );
     }
+    // An admin's body over the console's limit: 413.
+    let r = call(
+        &w.app,
+        Method::PUT,
+        &uri,
+        &neeme.headers(),
+        Some(json!({ "plan": "personal", "reason": "x".repeat(20 * 1024) })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", r.body);
     let r = call(
         &w.app,
         Method::PUT,

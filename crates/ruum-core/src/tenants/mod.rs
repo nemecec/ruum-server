@@ -525,6 +525,8 @@ pub trait TenantStore: Send + Sync {
     async fn usage(&self, ctx: &Context) -> Result<Usage>;
     /// The current usage of `tenant` without an access check (`databases` stays `None`), for
     /// the plan change of the platform admin console only (`crate::admin`, card PLAN-ADMIN).
+    /// `storage_bytes` is the bytes of files (the in-memory store, for unit tests, counts none,
+    /// as its `usage` does); the caller adds the objects of static sites.
     /// The default refuses (`501`), so a store without it can never let a smaller plan pass
     /// its check.
     async fn usage_of(&self, tenant: TenantId) -> Result<Usage> {

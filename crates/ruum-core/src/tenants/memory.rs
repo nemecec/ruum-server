@@ -20,6 +20,9 @@ use uuid::Uuid;
 pub struct MemoryTenantStore {
     area: Arc<MemoryArea>,
     raw_cleanup: Arc<std::sync::RwLock<Option<Arc<dyn MemberCleanup>>>>,
+    /// Serializes plan changes (`set_plan_audited`): the change and its audit entry are one
+    /// unit, as the Postgres transaction is (Kimi review of PLAN-ADMIN, finding 4).
+    plan_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryTenantStore {
@@ -27,6 +30,7 @@ impl MemoryTenantStore {
         Self {
             area,
             raw_cleanup: Default::default(),
+            plan_changes: Default::default(),
         }
     }
 
@@ -951,6 +955,8 @@ impl TenantStore for MemoryTenantStore {
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Tenant> {
         let entry = with_plans(entry, expected, plan).normalized()?;
+        // One plan change at a time, so a rollback never undoes a later change.
+        let _serial = self.plan_changes.lock().await;
         let t = {
             let mut st = self.area.lock();
             let t = st
@@ -963,15 +969,19 @@ impl TenantStore for MemoryTenantStore {
             t.plan = plan;
             t.clone()
         };
-        // The memory store has no transaction: a failed audit entry puts the plan back.
-        if let Some(a) = &self.area.deps.audit
-            && let Err(e) = a.record(ctx, entry).await
-        {
-            if let Some(t) = self.area.lock().tenants.get_mut(&ctx.tenant) {
-                t.plan = expected;
-            }
-            return Err(e);
+        // The memory store has no transaction: until the audit entry is written, a guard puts
+        // the plan back when the entry fails or the future is dropped.
+        let mut undo = PlanUndo {
+            area: &self.area,
+            tenant: ctx.tenant,
+            from: plan,
+            to: expected,
+            armed: true,
+        };
+        if let Some(a) = &self.area.deps.audit {
+            a.record(ctx, entry).await?;
         }
+        undo.armed = false;
         Ok(t)
     }
 }
@@ -983,4 +993,27 @@ pub fn accept_url(public_url: &str, token: &str) -> String {
         public_url.trim_end_matches('/'),
         token
     )
+}
+
+/// Puts a tenant's plan back from `from` to `to` when dropped while armed, and only when the plan
+/// is still `from` (`MemoryTenantStore::set_plan_audited`).
+struct PlanUndo<'a> {
+    area: &'a MemoryArea,
+    tenant: TenantId,
+    from: Plan,
+    to: Plan,
+    armed: bool,
+}
+
+impl Drop for PlanUndo<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(t) = self.area.lock().tenants.get_mut(&self.tenant)
+            && t.plan == self.from
+        {
+            t.plan = self.to;
+        }
+    }
 }
