@@ -39,7 +39,7 @@
 //! `max_pending / pending_per_tenant` tenants must each hold their whole share at once. The
 //! codes, the sessions and the windows live in a [`ReportStore`] that every gateway replica
 //! shares (card GW-SHARED, backlog T-235): in
-//! production the platform's Postgres through the narrow functions of migration 0044
+//! production the platform's Postgres through the narrow functions of migration 0045
 //! ([`PgReportStore`]), so a code made on one replica is redeemed on another and the limits
 //! count the requests of all replicas together. The visit-to-trace map and the raw-copy
 //! locators of a visit ([`session::Visits`]) still live in each process (see `visit_wire`).

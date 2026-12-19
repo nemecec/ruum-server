@@ -734,7 +734,7 @@ async fn codes_and_sessions_expire_on_every_replica() {
     );
 }
 
-/// The same on Postgres (migration 0044): two stores on two pools of one database, as two
+/// The same on Postgres (migration 0045): two stores on two pools of one database, as two
 /// replicas with two processes have.
 #[sqlx::test(migrations = "../../migrations")]
 async fn replicas_share_reports_through_postgres(pool: sqlx::PgPool) {

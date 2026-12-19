@@ -3101,11 +3101,11 @@ if [[ $have_docker == 1 ]]; then
     expect 3 "the gateway grants fail when ruum_gateway may execute another security definer function" ggrants
     pq -d ruum -c "set role ruum" -c "revoke all on function other_definer() from public" >/dev/null
     expect 0 "... and pass again once only the host lookup is left" ggrants
-    # Card GW-SHARED (migration 0044): the report state functions are the gateway's too.
+    # Card GW-SHARED (migration 0045): the report state functions are the gateway's too.
     pq -d ruum -c "set role ruum" \
       -c "create function ruum_gateway_report_sweep(p integer) returns bigint language sql security definer set search_path = pg_catalog, pg_temp as \$\$ select 0::bigint \$\$" \
       -c "revoke all on function ruum_gateway_report_sweep(integer) from public" >/dev/null
-    expect 0 "the gateway grants apply with a report state function (migration 0044)" ggrants
+    expect 0 "the gateway grants apply with a report state function (migration 0045)" ggrants
     expect 0 "ruum_gateway executes ruum_gateway_report_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_report_sweep(1)"
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants

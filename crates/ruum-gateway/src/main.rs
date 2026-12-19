@@ -14,7 +14,7 @@
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
 //!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
-//!   the nine `ruum_gateway_report_*` functions of the report state (migration 0044). Two
+//!   the nine `ruum_gateway_report_*` functions of the report state (migration 0045). Two
 //!   pools of this URL: one of 8 connections for the lookups, and the report store's own of 4
 //!   (`PgReportStore::pool`: a 2 s wait for a connection, `statement_timeout` 5 s,
 //!   `lock_timeout` 2 s), so reports can never take the connections that app requests need
@@ -43,7 +43,7 @@
 //!   `/report/callback` gets the handoff code. The report calls to the core use the credential of
 //!   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`; without it they fail closed (`503`). The handoff codes,
 //!   report sessions and report limit windows live in Postgres (card GW-SHARED: the functions
-//!   of migration 0044 through `RUUM_GATEWAY_DATABASE_URL`), so every replica shares them;
+//!   of migration 0045 through `RUUM_GATEWAY_DATABASE_URL`), so every replica shares them;
 //!   their payloads are sealed with a key derived from the user-token key, which every replica
 //!   holds. A sweep every minute deletes what expired.
 //! - Custom domains (card W-5): `RUUM_GATEWAY_CUSTOM_DOMAINS` (`on`/`off`, default `off`): the

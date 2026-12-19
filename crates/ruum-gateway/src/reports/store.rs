@@ -4,7 +4,7 @@
 //! The state must be the same on every gateway replica: a handoff code that one replica makes is
 //! redeemed on whichever replica the next request reaches, and the limits count the requests of
 //! all replicas together. [`PgReportStore`] keeps it in the platform's Postgres through the
-//! narrow functions of migration 0044, which the gateway's role (`ruum_gateway`) may execute (and
+//! narrow functions of migration 0045, which the gateway's role (`ruum_gateway`) may execute (and
 //! no table). [`MemoryReportStore`] keeps it in this process: for tests and for a gateway without
 //! a database.
 //!
@@ -644,7 +644,7 @@ impl ReportStore for MemoryReportStore {
 
 // ---------------------------------------------------------------------------- Postgres
 
-/// The report state in Postgres, shared by every gateway replica (migration 0044). The pool
+/// The report state in Postgres, shared by every gateway replica (migration 0045). The pool
 /// connects as the gateway's role, which may execute only the narrow functions.
 pub struct PgReportStore {
     pool: sqlx::PgPool,
@@ -652,7 +652,7 @@ pub struct PgReportStore {
     key: [u8; 32],
 }
 
-/// The most milliseconds that the functions of migration 0044 accept as a life or a window.
+/// The most milliseconds that the functions of migration 0045 accept as a life or a window.
 const MAX_TTL_MS: u128 = 3_600_000;
 
 fn millis(d: Duration, max: u128) -> i32 {
@@ -684,7 +684,7 @@ pub const REPORT_POOL_WAIT: Duration = Duration::from_secs(2);
 /// The longest statement of the report store (`statement_timeout`).
 pub const REPORT_STATEMENT_TIMEOUT: &str = "5s";
 /// The longest wait of the report store for a lock (`lock_timeout`; the functions of migration
-/// 0044 that take the advisory locks set it too).
+/// 0045 that take the advisory locks set it too).
 pub const REPORT_LOCK_TIMEOUT: &str = "2s";
 
 impl PgReportStore {

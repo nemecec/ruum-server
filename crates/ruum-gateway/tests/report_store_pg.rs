@@ -1,4 +1,4 @@
-//! The shared report store on Postgres (card GW-SHARED, backlog T-235; migration 0044): two
+//! The shared report store on Postgres (card GW-SHARED, backlog T-235; migration 0045): two
 //! [`PgReportStore`]s on two pools of one database stand for two gateway replicas. They run the
 //! conformance suite of `reports::store`, as the gateway's role `ruum_gateway` when the cluster
 //! has it (CI: `RUUM_REQUIRE_GATEWAY_ROLE=1`). The table holds no code, cookie, secret or visit,

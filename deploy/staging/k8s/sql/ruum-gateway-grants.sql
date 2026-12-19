@@ -7,7 +7,7 @@
 -- card ADDR-1: the "moved" page of a former app address), ruum_partner_key_lookup(bytea)
 -- (migration 0034, card B-3a: partner API keys), ruum_app_domain_lookup(text) (migration 0038,
 -- card W-5: active custom domains) and the nine ruum_gateway_report_* functions of the shared
--- report state (migration 0044, card GW-SHARED: handoff codes, report sessions and limit
+-- report state (migration 0045, card GW-SHARED: handoff codes, report sessions and limit
 -- windows of all gateway replicas) and nothing else. CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before
