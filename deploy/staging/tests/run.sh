@@ -80,6 +80,9 @@
 # - (card RT-DEPLOY) ops/runtime-api-check.sh: the sandbox found by the app's identity only, the
 #   copied-token check with its pipe status and log line, the binding check with forged Hosts,
 #   with a fake kubectl and curl (tests/runtime-api-check.sh);
+# - (backlog T-242) ops/report-headers-check.sh: the report pages' Referrer-Policy and
+#   frame-ancestors, the gateway's answer on /.ruum-report/*, the site-wide header, a failed
+#   request and no certificate, with a fake curl and openssl (tests/report-headers.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
 #   (RUUM_RUNTIME_CALLER_NETWORK other than core, its test-only value, the old
 #   setting of R-3 that only refused to start; tests/runtime-network.sh with its self-test);
@@ -3117,6 +3120,9 @@ bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh fail
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
+# Backlog T-242 (card REPORT-4): the live report headers of the edge (ops/report-headers-check.sh).
+echo "== report headers check (backlog T-242)"
+bash "$HERE/report-headers.sh" || bad "report-headers: tests/report-headers.sh failed (above)"
 # Card OPS-8: the gVisor check on a flaky admin tunnel (leftover pods, retried reads, read errors).
 echo "== gvisor check on a flaky tunnel (card OPS-8)"
 bash "$HERE/gvisor-check.sh" || bad "gvisor-check: tests/gvisor-check.sh failed (above)"

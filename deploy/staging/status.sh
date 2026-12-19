@@ -11,7 +11,9 @@
 #                                       and the ERROR lines of ruum-server, gateway and egress
 #                                       since the last deploy (ops/error-log-check.sh, card ERR-1:
 #                                       counts per message kind, no values; FAIL above
-#                                       RUUM_STAGING_ERRORS_MAX, default 10)
+#                                       RUUM_STAGING_ERRORS_MAX, default 10), and the report
+#                                       headers of the edge (ops/report-headers-check.sh, backlog
+#                                       T-242: /report, /r, /.ruum-report/*, the site-wide header)
 #   deploy/staging/status.sh --netpol   only the network policy probe (ops/netpol-probe.sh; not
 #                                       read-only: a temporary namespace and ephemeral containers)
 set -euo pipefail
@@ -37,6 +39,10 @@ if [[ "${1:-}" == --checks ]]; then
   bash "$STG_HERE/ops/smoke.sh" || true
   # The app runtime (card I-6): DNS, on-demand TLS of app hosts, the smoke apps.
   bash "$STG_HERE/ops/smoke-apps.sh" || true
+  # The report pages and the report origin (backlog T-242): Referrer-Policy and frame-ancestors
+  # on /report, /report/* and /r, the gateway's own answer on /.ruum-report/*, the site-wide
+  # Referrer-Policy elsewhere. Public paths only.
+  bash "$STG_HERE/ops/report-headers-check.sh" || true
   # Errors are surfaced, not reported by users (card ERR-1): the ERROR lines since the last
   # deploy, per message kind, read with the observer's kubeconfig through the admin tunnel.
   bash "$STG_HERE/tool.sh" env RUUM_STAGING_ERRORS_MAX="${RUUM_STAGING_ERRORS_MAX:-10}" \
