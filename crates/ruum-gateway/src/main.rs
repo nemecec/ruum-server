@@ -14,7 +14,11 @@
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
 //!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
-//!   the nine `ruum_gateway_report_*` functions of the report state (migration 0044).
+//!   the nine `ruum_gateway_report_*` functions of the report state (migration 0044). Two
+//!   pools of this URL: one of 8 connections for the lookups, and the report store's own of 4
+//!   (`PgReportStore::pool`: a 2 s wait for a connection, `statement_timeout` 5 s,
+//!   `lock_timeout` 2 s), so reports can never take the connections that app requests need
+//!   (review of GW-SHARED, finding 1). At most 12 connections per replica.
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.
@@ -141,9 +145,13 @@ async fn run() -> Result<(), String> {
         let jwks = serde_json::to_vec_pretty(&tokens.jwks()).map_err(|e| e.to_string())?;
         std::fs::write(&out, jwks).map_err(|e| format!("cannot write {out}: {}", e.kind()))?;
     }
+    let database_url = required("RUUM_GATEWAY_DATABASE_URL")?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
-        .connect_lazy(&required("RUUM_GATEWAY_DATABASE_URL")?)
+        .connect_lazy(&database_url)
+        .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
+    // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1).
+    let report_pool = PgReportStore::pool(&database_url)
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
     let internal = required("RUUM_GATEWAY_INTERNAL_URL")?;
     let core = HttpCore::new(&internal).map_err(|e| e.to_string())?;
@@ -170,7 +178,7 @@ async fn run() -> Result<(), String> {
     let report_config = ReportConfig::of_platform_url(&report_origin)
         .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
     let report_core = HttpReportCore::new(&internal, report_token).map_err(|e| e.to_string())?;
-    let report_store = Arc::new(PgReportStore::new(pool.clone(), &tokens));
+    let report_store = Arc::new(PgReportStore::new(report_pool, &tokens));
     let telemetry_config = TelemetryConfig {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
         ..TelemetryConfig::default()

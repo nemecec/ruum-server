@@ -764,3 +764,65 @@ async fn replicas_share_reports_through_postgres(pool: sqlx::PgPool) {
         201
     );
 }
+
+/// Review of GW-SHARED, finding 1: while another session holds the lock of the report windows
+/// (a stuck or flooded store), a handoff answers `503` within a few seconds through the
+/// store's own pool with its bounded waits, and the app itself still answers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stuck_report_store_fails_the_handoff_fast(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [6u8; 32])
+            .unwrap();
+    let report_pool = PgReportStore::pool_options()
+        .connect_with(PgReportStore::connect_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    let w = World::with(Opts {
+        report_store: Some(Arc::new(PgReportStore::new(report_pool, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    assert_eq!(bare_handoff(&w, &host).await, 302);
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(7262401, 3)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let flood: Vec<_> = (0..12)
+        .map(|_| {
+            let (addr, host) = (w.gateway, host.clone());
+            tokio::spawn(async move {
+                let st = state();
+                send_at(
+                    addr,
+                    Req::get(&host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+                        .header("Sec-Fetch-Mode", "navigate")
+                        .header("Sec-Fetch-Dest", "document"),
+                )
+                .await
+                .status
+            })
+        })
+        .collect();
+    // The app answers while the handoffs wait.
+    let page = send(&w, Req::get(&host, "/")).await;
+    assert_eq!(page.status, 200, "{}", page.text());
+    for f in flood {
+        assert_eq!(f.await.unwrap(), 503, "a handoff passed a held lock");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the handoffs waited {:?}",
+        started.elapsed()
+    );
+    sqlx::query("select pg_advisory_unlock_all()")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(bare_handoff(&w, &host).await, 302);
+}
