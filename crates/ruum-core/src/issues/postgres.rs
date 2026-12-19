@@ -639,6 +639,21 @@ impl IssueStore for PgIssueStore {
         r: NewFullReport,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The issue must be live and new (backlog T-231): locked for share, so the report sweep's
+        // removal (which locks the node for update) and this row never both happen; an issue
+        // older than the filing deadline gets no row, so the sweep never races a filing.
+        let live: Option<i32> = sqlx::query_scalar(
+            "select 1 from nodes where tenant_id = $1 and id = $2 and trashed_at is null \
+             and created_at > now() - make_interval(secs => $3) for share",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(super::reports::REPORT_ROW_DEADLINE.whole_seconds() as f64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Err(super::reports::report_row_too_late());
+        }
         sqlx::query(
             "insert into issue_reports (tenant_id, issue_node_id, visit_id, reporter, \
              reporter_member, reporter_email, reporter_email_delete_at, choices, context, \
@@ -954,8 +969,13 @@ impl IssueStore for PgIssueStore {
              where i.source = 'report' and i.app_node_id is not null \
              and n.trashed_at is null and n.created_at < $1 \
              and n.created_kind = 'app' and n.created_by = i.app_node_id \
+             and n.updated_kind = 'app' and n.updated_by = i.app_node_id \
              and not exists (select 1 from issue_reports r \
                  where r.tenant_id = i.tenant_id and r.issue_node_id = i.node_id) \
+             and not exists (select 1 from journal j \
+                 where j.tenant_id = i.tenant_id and j.node_id = i.node_id \
+                 and (j.actor_kind <> 'app' or j.actor <> i.app_node_id \
+                      or j.on_behalf_of is not null)) \
              order by n.created_at limit $2",
         )
         .bind(before)
@@ -1978,6 +1998,180 @@ mod tests {
 
     async fn system_exec(pool: &PgPool, sql: &str, binds: &[Uuid]) {
         system_batch(pool, &[(sql, binds)]).await;
+    }
+
+    fn t231_row(now: OffsetDateTime) -> NewFullReport {
+        NewFullReport {
+            visit_id: "0123456789abcdef0123456789abcdef".into(),
+            reporter: "p_pgreporter01".into(),
+            reporter_member: true,
+            reporter_email: None,
+            reporter_email_delete_at: None,
+            choices: json!({}),
+            context: json!({}),
+            report_title: "Late".into(),
+            screenshot_node_id: None,
+            records: 0,
+            raw_records: json!([]),
+            raw_copy_hold_until: None,
+            receipt_token_hash: None,
+            receipt_expires_at: None,
+            revealed: json!({}),
+            refused_fields: Vec::new(),
+            created_at: now,
+        }
+    }
+
+    /// Backlog T-231 (Kimi re-check of REPORT-4): a report row is written only for a live issue
+    /// younger than the filing deadline, so the report sweep, which removes issues three times
+    /// older, never races a filing; a trashed issue gets no row either.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_a_report_row_needs_a_live_new_issue(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let mut seeded = Vec::new();
+        for _ in 0..3 {
+            let (tenant, user, node) = (TenantId::new(), UserId::new(), NodeId::new());
+            seed_pg_issue(&pool, tenant, user, node).await;
+            seeded.push((tenant, node));
+        }
+        let [(t_late, late), (t_trashed, trashed), (t_fresh, fresh)] = seeded[..] else {
+            unreachable!()
+        };
+        system_exec(
+            &pool,
+            "update nodes set created_at = now() - interval '6 minutes' \
+             where tenant_id = $1 and id = $2",
+            &[t_late.0, late.0],
+        )
+        .await;
+        system_exec(
+            &pool,
+            "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+            &[t_trashed.0, trashed.0],
+        )
+        .await;
+        let now = crate::now();
+        for (t, n) in [(t_late, late), (t_trashed, trashed)] {
+            let e = store
+                .insert_full_report(t, n, t231_row(now))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&e, Error::Api(a) if a.code == crate::error::ErrorCode::Conflict),
+                "{e:?}"
+            );
+            assert!(store.report_full(t, n).await.unwrap().is_none());
+        }
+        store
+            .insert_full_report(t_fresh, fresh, t231_row(now))
+            .await
+            .unwrap();
+        assert!(store.report_full(t_fresh, fresh).await.unwrap().is_some());
+    }
+
+    /// Backlog T-231: the report sweep's candidates are `report` issues without their row that
+    /// their app made and nobody else changed (node and journal), older than `before`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_unfinished_reports_are_only_untouched_app_issues(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let (tenant, user, other) = (TenantId::new(), UserId::new(), NodeId::new());
+        seed_pg_issue(&pool, tenant, user, other).await;
+        let app = NodeId::new();
+        let ver = Uuid::now_v7();
+        system_batch(
+            &pool,
+            &[
+                (
+                    "insert into nodes (id, tenant_id, parent_id, name, kind, type, owner_id, \
+                     created_kind, created_by, updated_kind, updated_by) \
+                     values ($2, $1, $4, 'app', 'typed', 'webapp', $3, 'user', $3, 'user', $3)",
+                    &[tenant.0, app.0, user.0, other.0],
+                ),
+                (
+                    "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+                     content_hash, content_type, actor_kind, actor) \
+                     values ($3, $1, $2, '\\x7b7d', 'typed_manifest_v1', 2, \
+                     '\\x0000000000000000000000000000000000000000000000000000000000000000', \
+                     'application/json', 'user', $4)",
+                    &[tenant.0, app.0, ver, user.0],
+                ),
+                (
+                    "insert into typed_nodes (tenant_id, node_id, type, provider, desired_version, \
+                     state, generation) values ($1, $2, 'webapp', 'ruum.webapp', $3, 'ready', 1)",
+                    &[tenant.0, app.0, ver],
+                ),
+                (
+                    "insert into apps (tenant_id, node_id, slug) values ($1, $2, 'pg-reported')",
+                    &[tenant.0, app.0],
+                ),
+            ],
+        )
+        .await;
+        let mut issues = Vec::new();
+        for _ in 0..2 {
+            let n = NodeId::new();
+            let v = Uuid::now_v7();
+            system_batch(
+                &pool,
+                &[
+                    (
+                        "insert into nodes (id, tenant_id, parent_id, name, kind, type, owner_id, \
+                         created_kind, created_by, updated_kind, updated_by, created_at) \
+                         values ($2, $1, $4, $2::text, 'typed', 'issue', $5, 'app', $3, 'app', $3, \
+                         now() - interval '1 hour')",
+                        &[tenant.0, n.0, app.0, other.0, user.0],
+                    ),
+                    (
+                        "insert into versions (id, tenant_id, node_id, manifest, encoding, \
+                         size_bytes, content_hash, content_type, actor_kind, actor) \
+                         values ($3, $1, $2, '\\x7b7d', 'typed_manifest_v1', 2, \
+                         '\\x0000000000000000000000000000000000000000000000000000000000000000', \
+                         'application/json', 'app', $4)",
+                        &[tenant.0, n.0, v, app.0],
+                    ),
+                    (
+                        "insert into typed_nodes (tenant_id, node_id, type, provider, \
+                         desired_version, state, generation) \
+                         values ($1, $2, 'issue', 'ruum.issue', $3, 'ready', 1)",
+                        &[tenant.0, n.0, v],
+                    ),
+                    (
+                        "insert into issues (tenant_id, node_id, status, source, template_id, \
+                         template_version, app_node_id) \
+                         values ($1, $2, 'open', 'report', 'gallery:issue-bug', '1.0.0', $3)",
+                        &[tenant.0, n.0, app.0],
+                    ),
+                ],
+            )
+            .await;
+            issues.push(n);
+        }
+        let before = crate::now() - time::Duration::minutes(15);
+        let mut got = store.unfinished_reports(before, 10).await.unwrap();
+        got.sort();
+        let mut want = vec![(tenant, issues[0], app), (tenant, issues[1], app)];
+        want.sort();
+        assert_eq!(got, want);
+        // Not yet old enough.
+        assert!(
+            store
+                .unfinished_reports(crate::now() - time::Duration::hours(2), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A person changed one of them (a journal entry of the node): it is no candidate.
+        system_exec(
+            &pool,
+            "insert into journal (tenant_id, seq, node_id, type, actor_kind, actor) \
+             values ($1, 1, $2, 'tag.attached', 'user', $3)",
+            &[tenant.0, issues[0].0, user.0],
+        )
+        .await;
+        assert_eq!(
+            store.unfinished_reports(before, 10).await.unwrap(),
+            vec![(tenant, issues[1], app)]
+        );
     }
 
     fn counts(n: i64, users: &[&str]) -> super::super::errors::Counts {

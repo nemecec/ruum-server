@@ -345,6 +345,14 @@ impl IssueStore for MemoryIssueStore {
         node: NodeId,
         r: NewFullReport,
     ) -> Result<()> {
+        // Live and new (backlog T-231), as the Postgres store.
+        let live = self.issue_node(tenant, node).is_some_and(|n| {
+            n.trashed_at.is_none()
+                && n.created_at > crate::now() - super::reports::REPORT_ROW_DEADLINE
+        });
+        if !live {
+            return Err(super::reports::report_row_too_late());
+        }
         let mut inner = self.lock();
         if !inner.rows.contains_key(&(tenant, node)) {
             return Err(super::not_found());
@@ -569,11 +577,26 @@ impl IssueStore for MemoryIssueStore {
             .into_iter()
             .filter_map(|(t, n, a)| {
                 let node = self.nodes.peek(n)?;
+                let app_actor = crate::actor::Actor {
+                    actor: crate::actor::PrincipalRef {
+                        kind: crate::actor::PrincipalKind::App,
+                        id: crate::ids::PrincipalId(a.0),
+                    },
+                    on_behalf_of: None,
+                };
+                // Only what a discard can remove: nobody else changed it (the node, its
+                // journal), so a changed issue never blocks the page (Kimi re-check of REPORT-4).
+                let touched = self
+                    .journal
+                    .entries(t)
+                    .iter()
+                    .any(|e| e.node_id == Some(n) && e.actor != app_actor);
                 (node.tenant_id == t
                     && node.trashed_at.is_none()
                     && node.created_at < before
-                    && node.created_by.actor.kind == crate::actor::PrincipalKind::App
-                    && node.created_by.actor.id.0 == a.0)
+                    && node.created_by == app_actor
+                    && node.updated_by == app_actor
+                    && !touched)
                     .then_some((node.created_at, (t, n, a)))
             })
             .collect();

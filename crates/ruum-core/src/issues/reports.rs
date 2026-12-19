@@ -525,9 +525,26 @@ pub struct ReportSweep {
     pub unfinished_removed: u64,
 }
 
-/// How old a `report` issue without its report row must be before the sweep removes it: far
-/// longer than a filing takes (backlog T-231).
+/// How old a `report` issue without its report row must be before the sweep removes it: three
+/// times [`REPORT_ROW_DEADLINE`] (backlog T-231).
 pub const UNFINISHED_REPORT_AGE: Duration = Duration::minutes(15);
+
+/// The report row of an issue is written within this time of the issue node, or never: the
+/// stores refuse a later row (`IssueStore::insert_full_report`), so the report sweep never
+/// removes an issue whose filing is still under way (backlog T-231, Kimi re-check of REPORT-4).
+/// A filing takes seconds; the gateway gives up on the core after 10 seconds.
+pub const REPORT_ROW_DEADLINE: Duration = Duration::minutes(5);
+
+/// `409`: the issue of a report is gone, or older than [`REPORT_ROW_DEADLINE`].
+pub fn report_row_too_late() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the issue of this report is gone or was made too long ago for its report",
+        )
+        .with_hint("send the report again"),
+    )
+}
 
 /// Whether a failed filing may have made the issue node (backlog T-231): a refusal (`4xx`) comes
 /// before it; any other error may come after its commit.
@@ -988,11 +1005,17 @@ impl IssueService {
         // undoing of `file_report` did not run or did not reach the database. Only issues older
         // than a filing can take, and only those nobody else touched (`discard_created`).
         let mut unfinished_removed = 0;
-        for (tenant, issue, app) in self
+        // A failure here never stops the sweep's other work: the next sweep tries again.
+        let unfinished = self
             .store()
             .unfinished_reports(now - UNFINISHED_REPORT_AGE, SYNC_PAGE)
-            .await?
-        {
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %crate::providers::store::error_text(&e),
+                    "reading unfinished report issues failed; the next sweep tries again");
+                Vec::new()
+            });
+        for (tenant, issue, app) in unfinished {
             if self.discard_report_issue(s, tenant, app, issue).await {
                 unfinished_removed += 1;
             }

@@ -573,6 +573,8 @@ pub trait IssueStore: Send + Sync {
     async fn insert_report(&self, tenant: TenantId, node: NodeId, r: NewReport) -> Result<()>;
 
     /// Writes a full report row (receipt hash, email, hold, reporter title, revealed values).
+    /// Only for an issue node that is live and younger than
+    /// [`super::reports::REPORT_ROW_DEADLINE`] (`409` otherwise; backlog T-231).
     async fn insert_full_report(
         &self,
         tenant: TenantId,

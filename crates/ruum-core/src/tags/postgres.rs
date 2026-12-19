@@ -144,7 +144,9 @@ impl PgTagStore {
     ) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
-        let n = load(&mut tx, ctx.tenant, node, false).await?.node;
+        // Locked: a discard of the node (`NodeStore::discard_created`, which checks the node's
+        // journal in its trash) and this tag never both happen (Kimi re-check of REPORT-4).
+        let n = load(&mut tx, ctx.tenant, node, true).await?.node;
         if n.trashed_at.is_some() {
             return Err(node_rules::node_not_found());
         }
