@@ -34,13 +34,19 @@
 //!   A larger plan can have one too: Free keeps versions for 30 days with no count, Personal
 //!   and Team at most 100 or 500 per file, so a move from Free lists `version_count`.
 //!
-//! The counts are read before the write; the write checks only that the plan did not change in
-//! between (`409`, hint `plan_changed`). A space can add an item in that moment and be over its
-//! new plan by that item: it keeps it (nothing is deleted), and the limit checks refuse new ones.
-//! Closing this needs every operation that adds to a count (agents, members, apps, databases,
-//! branches, files, static sites) to take the tenant row lock and read the plan under it; that
-//! is a change of those areas, not of this one (backlog row proposed in the review fix of
-//! PLAN-ADMIN).
+//! The counts are read under the limit lock of the tenant (card PLAN-2, `tenants::hold`), and
+//! the write runs in the transaction of that lock: every operation that adds to a counted item
+//! (agents, also on re-enable; members; apps; databases; branches) and every commit of file
+//! content takes the same lock and reads the plan under it, and static-site writers check
+//! their quota under the site lock of the tenant, which the change takes exclusively when the
+//! storage limit gets lower. So nothing that counts is added between the check and the write,
+//! and every operation after the change reads the new plan.
+//!
+//! A lower version limit (`version_days`, `version_count`) does not remove versions at once:
+//! the history of the plan before stays for [`crate::tenants::hold::VERSION_GRACE_DAYS`] days
+//! ([`VersionGrace`]); the refusal `plan_lower_limits` says so (`details.versions_kept_days`)
+//! and the audit entry names the date (`data.versions_kept_until`). See `tenants::hold` for
+//! why.
 
 use super::{OWNERS_SHOWN, PlatformAdmin, REASON_MAX, WRITE_SIGN_IN_MINUTES, sign_in_again};
 use crate::Services;
@@ -50,7 +56,9 @@ use crate::audit::NewAuditEntry;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::identity::check_name;
 use crate::ids::TenantId;
-use crate::tenants::{DatabaseUsage, MemberRole, Plan, Usage, database_limits, tenant_limits};
+use crate::tenants::{
+    DatabaseUsage, MemberRole, Plan, Usage, VersionGrace, database_limits, tenant_limits,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -287,16 +295,31 @@ pub fn confirmation_of(from: Plan, to: Plan, lower: &[LowerLimit]) -> String {
     hex::encode(Sha256::digest(body.to_string().as_bytes()))
 }
 
+/// A time as RFC 3339 (UTC), as the answers write it.
+fn rfc3339(t: time::OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// `409 conflict`, hint `plan_lower_limits`: the new plan has lower limits; send the change
 /// again with `confirmation` set to `details.confirmation`.
+/// When a version limit is in `lower`, `details.versions_kept_days` says how long the old
+/// version history stays after the change ([`VersionGrace`], card PLAN-2).
 fn lower_error(lower: &[LowerLimit], confirmation: String) -> Error {
+    let mut details = json!({ "lower": lower, "confirmation": confirmation });
+    if lower
+        .iter()
+        .any(|l| l.limit == "version_days" || l.limit == "version_count")
+    {
+        details["versions_kept_days"] = json!(crate::tenants::hold::VERSION_GRACE_DAYS);
+    }
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
             "the new plan has lower limits; read them and confirm the change",
         )
         .with_hint("plan_lower_limits")
-        .with_details(json!({ "lower": lower, "confirmation": confirmation })),
+        .with_details(details),
     )
 }
 
@@ -325,8 +348,39 @@ pub async fn set_plan(
             .remove(&t.id);
         return super::admin_tenant(services, t, owners).await;
     }
+    // Lock order: the site lock of the tenant (exclusive), then its limit lock. The site lock
+    // is needed only when the storage limit gets lower: static-site writers check their quota
+    // under it (shared), so none writes between the count below and the change. A move from
+    // Free lowers only the version count and must not wait for the object store (Kimi review
+    // of PLAN-ADMIN, round 2).
+    let members_before = services.tenants.usage_of(t.id).await?.members;
+    let sites_lower = lower_limits(t.plan, req.plan, members_before)
+        .iter()
+        .any(|l| l.limit == "storage_bytes");
+    let _sites = if sites_lower {
+        Some(
+            services
+                .apps
+                .lock_sites(t.id, true, crate::apps::static_gc::SITE_LOCK_WAIT)
+                .await?,
+        )
+    } else {
+        None
+    };
+    // The limit lock (card PLAN-2, T-314): no count of the space grows, and no other plan
+    // change runs, from here to the write. The plan read under it must be the one read above
+    // (the confirmation names it).
+    let hold = services.tenants.hold_limits(t.id).await?;
+    if hold.plan != t.plan {
+        return Err(crate::tenants::plan_changed());
+    }
     let usage = services.tenants.usage_of(t.id).await?;
     let lower = lower_limits(t.plan, req.plan, usage.members);
+    if lower.iter().any(|l| l.limit == "storage_bytes") && !sites_lower {
+        // The member count changed between the two reads, and with it the storage limits:
+        // the site lock is not held. The admin sends the change again.
+        return Err(crate::tenants::plan_changed());
+    }
     if !lower.is_empty() {
         let apps = services.apps.store().count_apps(t.id).await?;
         let databases = services.databases.usage(t.id).await?;
@@ -336,7 +390,7 @@ pub async fn set_plan(
         // The listing of the objects runs only when the storage limit gets lower (round 2): a
         // move from Free lowers only the version count, and an object store that does not
         // answer must not block it.
-        if lower.iter().any(|l| l.limit == "storage_bytes") {
+        if sites_lower {
             let sites = services.apps.sites().stored_bytes(t.id).await?;
             counts.storage_bytes = counts
                 .storage_bytes
@@ -352,6 +406,13 @@ pub async fn set_plan(
             return Err(lower_error(&lower, confirmation));
         }
     }
+    // A lower version limit keeps the old history until a stated date (card PLAN-2, T-316).
+    let grace = VersionGrace::after_change(
+        &tenant_limits(t.plan, usage.members),
+        &tenant_limits(req.plan, usage.members),
+        services.tenants.version_grace(t.id).await?.as_ref(),
+        crate::now(),
+    );
     // Recorded, not refused, as for approvals: the only admin may change a space they belong to.
     let role: Option<MemberRole> = services.tenants.role_of(t.id, admin.user).await?;
     let ctx = Context {
@@ -361,17 +422,21 @@ pub async fn set_plan(
         idempotency_key: None,
     };
     // No `.client(..)` and no sign-in identity: the tenant reads the entry (design 8.5).
+    let mut data = json!({
+        "plan": req.plan,
+        "reason": reason,
+        "admin_role_in_tenant": role,
+        "lower_limits": lower,
+    });
+    if let Some(g) = &grace {
+        data["versions_kept_until"] = json!(rfc3339(g.until));
+    }
     let entry = NewAuditEntry::new(PLAN_CHANGED)
         .target("tenant", t.id)
-        .data(json!({
-            "plan": req.plan,
-            "reason": reason,
-            "admin_role_in_tenant": role,
-            "lower_limits": lower,
-        }));
+        .data(data);
     let after = services
         .tenants
-        .set_plan_audited(&ctx, t.plan, req.plan, entry)
+        .set_plan_audited(&ctx, hold, req.plan, grace, entry)
         .await?;
     tracing::info!(
         tenant = %t.id,

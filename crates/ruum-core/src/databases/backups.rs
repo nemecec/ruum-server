@@ -613,7 +613,8 @@ impl DatabaseService {
                 Some(self.prepare_in_place(ctx, &row, &*engine).await?),
             ),
             Target::NewNode => {
-                self.check_plan(ctx.tenant, row.engine).await?;
+                // Held until the new node counts (the end of this arm, card PLAN-2).
+                let _limits = self.check_plan(ctx.tenant, row.engine).await?;
                 let typed = self.typed_row(ctx.tenant, id).await?;
                 let manifest = d
                     .store

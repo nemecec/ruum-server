@@ -4,6 +4,7 @@
 //! A private person is a tenant with one member. A user can be a member of many tenants. People
 //! from other tenants get access as guests of the owner tenant.
 
+pub mod hold;
 pub mod limits;
 pub mod mail;
 pub mod memory;
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub use hold::{LimitHold, VersionGrace};
 pub use limits::{
     DatabasePlanLimits, EngineDatabaseLimits, Limits, PlanTable, configure_plans, database_limits,
     plan_limits, tenant_limits,
@@ -535,21 +537,44 @@ pub trait TenantStore: Send + Sync {
             "the usage of a tenant",
         ))
     }
-    /// Sets the plan of `ctx.tenant` to `plan`, for the platform admin console only
-    /// (`crate::admin`, card PLAN-ADMIN). No access check: the caller checked the platform
-    /// admin. The tenant row is locked; when its plan is no longer `expected` (another change
-    /// came first), nothing changes and the answer is `409 conflict` with the hint
-    /// `plan_changed`. `entry` goes into the tenant's audit log, with `before` and `after` (the
-    /// plans) added to its data, in the same transaction as the change. The default refuses
-    /// (`501`).
+    /// Takes the limit lock of `tenant` (card PLAN-2, [`hold`]): the tenant row locked
+    /// `for no key update` in a transaction of its own (Postgres), or the tenant's async mutex
+    /// (in memory), with the plan read under it. Every operation that adds to a counted item
+    /// and writes through more than one store (apps, databases, branches) holds it from its
+    /// count to its write; the plan change holds it from its counts to its write. Waits at most
+    /// [`hold::LIMIT_LOCK_WAIT`]. `404` for an unknown tenant. The default refuses (`501`), so
+    /// a store without it never lets a counted write pass unlocked.
+    async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
+        let _ = tenant;
+        Err(crate::error::Error::not_implemented(
+            "the limit lock of a tenant",
+        ))
+    }
+    /// The grace period of version history of `tenant` (card PLAN-2, T-316): set by a plan
+    /// change that lowered a version limit; `None` when none was ever set. The caller checks
+    /// whether it still holds ([`VersionGrace::widen`]). The default has none.
+    async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
+        let _ = tenant;
+        Ok(None)
+    }
+    /// Sets the plan of `hold.tenant` (= `ctx.tenant`) to `plan`, for the platform admin
+    /// console only (`crate::admin`, cards PLAN-ADMIN and PLAN-2). No access check: the caller
+    /// checked the platform admin. The write runs under the limit lock of `hold` (in its
+    /// transaction for Postgres), so no count changed since the caller read it and the plan is
+    /// still `hold.plan`; a store that finds another plan answers `409 conflict` with the hint
+    /// `plan_changed` and changes nothing. `grace`, when set, becomes the tenant's grace period
+    /// of version history. `entry` goes into the tenant's audit log, with `before` and `after`
+    /// (the plans) added to its data, in the same transaction as the change. The hold ends with
+    /// the call. The default refuses (`501`).
     async fn set_plan_audited(
         &self,
         ctx: &Context,
-        expected: Plan,
+        hold: LimitHold,
         plan: Plan,
+        grace: Option<VersionGrace>,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Tenant> {
-        let _ = (ctx, expected, plan, entry);
+        let _ = (ctx, hold, plan, grace, entry);
         Err(crate::error::Error::not_implemented("the plan change"))
     }
 }

@@ -426,6 +426,8 @@ impl TenantStore for MemoryTenantStore {
         content_role: Option<crate::authz::Role>,
     ) -> Result<Member> {
         let caller = require_user_actor(ctx)?;
+        // The limit lock of the tenant: a guest who becomes a member counts (card PLAN-2).
+        let _limits = self.area.hold_limits(ctx.tenant).await;
         let (old, new, tuples) = {
             let mut st = self.area.lock();
             let caller_role = require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
@@ -740,6 +742,19 @@ impl TenantStore for MemoryTenantStore {
         let user = UserId(actor.actor.id.0);
         let hash = secret::sha256(token.trim());
         let now = crate::now();
+        // The limit lock of the invitation's tenant (card PLAN-2): a new member counts. An
+        // unknown token takes none; the lookup below answers it.
+        let invited_to = self
+            .area
+            .lock()
+            .invitations
+            .values()
+            .find(|r| secret::constant_time_eq(&r.token_hash, &hash))
+            .map(|r| r.inv.tenant_id);
+        let _limits = match invited_to {
+            Some(t) => Some(self.area.hold_limits(t).await),
+            None => None,
+        };
         let (tenant, old, new, new_content, email, already) = {
             let mut st = self.area.lock();
             let (id, inv, accepted_by) = st
@@ -947,17 +962,48 @@ impl TenantStore for MemoryTenantStore {
         })
     }
 
+    async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
+        let guard = self.area.hold_limits(tenant).await;
+        let plan = self
+            .area
+            .lock()
+            .tenants
+            .get(&tenant)
+            .map(|t| t.plan)
+            .ok_or_else(|| Error::not_found("tenant"))?;
+        Ok(LimitHold::new(tenant, plan, Box::new(guard)))
+    }
+
+    async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
+        let st = self.area.lock();
+        if !st.tenants.contains_key(&tenant) {
+            return Err(Error::not_found("tenant"));
+        }
+        Ok(st.version_graces.get(&tenant).copied())
+    }
+
     async fn set_plan_audited(
         &self,
         ctx: &Context,
-        expected: Plan,
+        hold: LimitHold,
         plan: Plan,
+        grace: Option<VersionGrace>,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Tenant> {
+        if hold.tenant != ctx.tenant {
+            return Err(Error::Internal(
+                "a plan change under the limit lock of another tenant".into(),
+            ));
+        }
+        let expected = hold.plan;
+        // The limit lock stays held until the change and its entry are written.
+        let _limits = hold
+            .into_inner::<tokio::sync::OwnedMutexGuard<()>>()
+            .ok_or_else(|| Error::Internal("a limit lock of another store".into()))?;
         let entry = with_plans(entry, expected, plan).normalized()?;
         // One plan change at a time, so a rollback never undoes a later change.
         let _serial = self.plan_changes.lock().await;
-        let t = {
+        let (t, old_grace) = {
             let mut st = self.area.lock();
             let t = st
                 .tenants
@@ -967,15 +1013,21 @@ impl TenantStore for MemoryTenantStore {
                 return Err(plan_changed());
             }
             t.plan = plan;
-            t.clone()
+            let t = t.clone();
+            let old_grace = st.version_graces.get(&ctx.tenant).copied();
+            if let Some(g) = grace {
+                st.version_graces.insert(ctx.tenant, g);
+            }
+            (t, old_grace)
         };
         // The memory store has no transaction: until the audit entry is written, a guard puts
-        // the plan back when the entry fails or the future is dropped.
+        // the plan (and the grace) back when the entry fails or the future is dropped.
         let mut undo = PlanUndo {
             area: &self.area,
             tenant: ctx.tenant,
             from: plan,
             to: expected,
+            grace: grace.map(|_| old_grace),
             armed: true,
         };
         if let Some(a) = &self.area.deps.audit {
@@ -1002,6 +1054,8 @@ struct PlanUndo<'a> {
     tenant: TenantId,
     from: Plan,
     to: Plan,
+    /// The grace to put back, when the change set one (`Some(None)`: none before).
+    grace: Option<Option<VersionGrace>>,
     armed: bool,
 }
 
@@ -1010,10 +1064,20 @@ impl Drop for PlanUndo<'_> {
         if !self.armed {
             return;
         }
-        if let Some(t) = self.area.lock().tenants.get_mut(&self.tenant)
+        let mut st = self.area.lock();
+        if let Some(t) = st.tenants.get_mut(&self.tenant)
             && t.plan == self.from
         {
             t.plan = self.to;
+            match self.grace {
+                Some(Some(g)) => {
+                    st.version_graces.insert(self.tenant, g);
+                }
+                Some(None) => {
+                    st.version_graces.remove(&self.tenant);
+                }
+                None => {}
+            }
         }
     }
 }

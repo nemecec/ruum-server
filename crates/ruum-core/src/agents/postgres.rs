@@ -117,41 +117,35 @@ fn subtree_error(e: sqlx::Error) -> Error {
     }
 }
 
-/// Inserts an agent of `owner` in `ctx.tenant`, with the limit check, the tuples and the audit
-/// entry, in the caller's transaction. Returns the agent and the outbox row.
-pub(crate) async fn insert_agent(
+/// Whether `owner` is a guest of `tenant`.
+async fn owner_is_guest(conn: &mut PgConnection, tenant: TenantId, owner: UserId) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2 \
+         and role = 'guest')",
+    )
+    .bind(tenant)
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// `plan_limit_reached` when one more live agent of `owner` would go over the agent limit of
+/// `plan`: a guest's agents against the guest limit, the others against the tenant's. The
+/// caller holds the limit lock of the tenant (`tenants::hold::lock_for_count`) and read `plan`
+/// under it.
+async fn check_agent_room(
     conn: &mut PgConnection,
-    ctx: &Context,
+    t: TenantId,
     owner: UserId,
-    req: NewAgent,
-) -> Result<(Agent, Option<(TenantId, i64)>)> {
-    let t = ctx.tenant;
-    let (plan, settings): (Plan, serde_json::Value) =
-        sqlx::query_as("select plan, settings from tenants where id = $1")
-            .bind(t)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| Error::not_found("tenant"))?;
-    let policy: crate::tenants::TenantPolicy = serde_json::from_value(settings).unwrap_or_default();
+    plan: Plan,
+    guest: bool,
+) -> Result<()> {
     let members: i64 = sqlx::query_scalar(
         "select count(*) from memberships where tenant_id = $1 and role <> 'guest'",
     )
     .bind(t)
     .fetch_one(&mut *conn)
     .await?;
-    let guest: bool = sqlx::query_scalar(
-        "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2 \
-         and role = 'guest')",
-    )
-    .bind(t)
-    .bind(owner)
-    .fetch_one(&mut *conn)
-    .await?;
-    // While the tenant policy has `allow_guests: false`, a guest registers no new agent
-    // (decision 0002-2).
-    if guest && !policy.allow_guests {
-        return Err(guest_agents_refused());
-    }
     // A guest's agents have their own limit, so guests cannot use up the tenant's
     // (`guest_agent_limit`).
     let limit = if guest {
@@ -159,11 +153,6 @@ pub(crate) async fn insert_agent(
     } else {
         tenant_limits(plan, members as u32).agents
     };
-    // Lock the tenant's agents while counting, so two requests do not both pass the limit.
-    sqlx::query("select 1 from tenants where id = $1 for update")
-        .bind(t)
-        .execute(&mut *conn)
-        .await?;
     let live: i64 = if guest {
         sqlx::query_scalar(
             "select count(*) from agents where tenant_id = $1 and owner_id = $2 \
@@ -185,6 +174,35 @@ pub(crate) async fn insert_agent(
     if live as u32 >= limit {
         return Err(agent_limit_reached(limit));
     }
+    Ok(())
+}
+
+/// Inserts an agent of `owner` in `ctx.tenant`, with the limit check, the tuples and the audit
+/// entry, in the caller's transaction. Returns the agent and the outbox row.
+pub(crate) async fn insert_agent(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    owner: UserId,
+    req: NewAgent,
+) -> Result<(Agent, Option<(TenantId, i64)>)> {
+    let t = ctx.tenant;
+    // The limit lock first, and the plan read under it: two registrations, a re-enable and a
+    // plan change of this tenant wait for each other (cards PLAN-ADMIN and PLAN-2, T-314).
+    let plan = crate::tenants::hold::lock_for_count(conn, t).await?;
+    let settings: serde_json::Value =
+        sqlx::query_scalar("select settings from tenants where id = $1")
+            .bind(t)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| Error::not_found("tenant"))?;
+    let policy: crate::tenants::TenantPolicy = serde_json::from_value(settings).unwrap_or_default();
+    let guest = owner_is_guest(conn, t, owner).await?;
+    // While the tenant policy has `allow_guests: false`, a guest registers no new agent
+    // (decision 0002-2).
+    if guest && !policy.allow_guests {
+        return Err(guest_agents_refused());
+    }
+    check_agent_room(conn, t, owner, plan, guest).await?;
     // The tenant row is locked above, so two registrations cannot pick the same name.
     let name = unique_agent_name(
         &req.name,
@@ -461,6 +479,11 @@ impl AgentStore for PgAgentStore {
                     ));
                 }
                 Some(_) => {
+                    // A re-enabled agent counts against the agent limit as a new one does,
+                    // under the limit lock (card PLAN-2, T-315).
+                    let plan = crate::tenants::hold::lock_for_count(&mut tx, ctx.tenant).await?;
+                    let guest = owner_is_guest(&mut tx, ctx.tenant, agent.owner_id).await?;
+                    check_agent_room(&mut tx, ctx.tenant, agent.owner_id, plan, guest).await?;
                     let r = sqlx::query(crate::sql!(
                         "update agents set disabled_at = null, disabled_reason = null, \
                          updated_at = now() where tenant_id = $1 and id = $2 \

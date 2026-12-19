@@ -1748,7 +1748,7 @@ impl DatabaseService {
         if d.engines.get(spec.engine).is_none() {
             return Err(engine_not_available(spec.engine));
         }
-        self.check_plan(ctx.tenant, spec.engine).await?;
+        let limits_hold = self.check_plan(ctx.tenant, spec.engine).await?;
         let written = d
             .nodes
             .create_typed(
@@ -1769,6 +1769,8 @@ impl DatabaseService {
             .head_version
             .ok_or_else(|| Error::Internal("a new typed node has no version".into()))?;
         d.store.created(&written.value, version, &manifest);
+        // The node counts now: another new database or a plan change may go on.
+        drop(limits_hold);
         // Start provisioning. A failure here leaves the row `provisioning`; the reconciler
         // sends `createTypedNode` again with the same delivery ID.
         let req = CreateTypedNodeRequest {
@@ -2041,12 +2043,18 @@ impl DatabaseService {
         }
     }
 
-    /// `plan_limit_reached` when the engine's count of the plan is reached (C-21).
-    async fn check_plan(&self, tenant: TenantId, engine: EngineKind) -> Result<()> {
+    /// `plan_limit_reached` when the engine's count of the plan is reached (C-21). Takes the
+    /// limit lock of the tenant first; the caller holds the returned lock until the new node
+    /// counts, so another new database or a plan change waits (card PLAN-2, T-314).
+    async fn check_plan(
+        &self,
+        tenant: TenantId,
+        engine: EngineKind,
+    ) -> Result<crate::tenants::LimitHold> {
         let d = &self.deps;
-        let t = d.tenants.find(tenant).await?;
+        let hold = d.tenants.hold_limits(tenant).await?;
         let members = d.tenants.member_count(tenant).await?;
-        let limits = database_limits(t.plan, members);
+        let limits = database_limits(hold.plan, members);
         let usage = d.store.usage(tenant).await?;
         let (limit, used) = match engine {
             EngineKind::Postgres => (limits.postgres.count, usage.postgres.count),
@@ -2063,7 +2071,7 @@ impl DatabaseService {
                 )
                 .with_hint("delete a database or move to a larger plan"),
             )),
-            _ => Ok(()),
+            _ => Ok(hold),
         }
     }
 
@@ -2715,6 +2723,36 @@ mod tests {
             w.s.databases.usage(w.team.id).await.unwrap().sqlite.count,
             2
         );
+    }
+
+    /// Card PLAN-2, T-314: a new database waits while the limit lock of its space is held
+    /// (by a plan change or another counted write), and then checks the plan written under it.
+    #[tokio::test]
+    async fn a_new_database_waits_for_the_limit_lock() {
+        use std::time::Duration;
+        let w = world().await;
+        let dora =
+            w.s.identity
+                .upsert_from_login(&login("dora"))
+                .await
+                .unwrap();
+        let tenant = dora.home_tenant_id;
+        let c = ctx(tenant, dora.id);
+        let root = w.s.nodes.root(&c).await.unwrap().id;
+        // Free allows one SQLite database; it has none yet.
+        let hold = w.s.tenants.hold_limits(tenant).await.unwrap();
+        let (dbs, cc) = (w.s.databases.clone(), c.clone());
+        let first =
+            tokio::spawn(async move { dbs.create(&cc, create(root, "one", sqlite())).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!first.is_finished(), "a new database waits for the lock");
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the create goes on")
+            .unwrap()
+            .unwrap();
+        assert_eq!(w.s.databases.usage(tenant).await.unwrap().sqlite.count, 1);
     }
 
     #[tokio::test]

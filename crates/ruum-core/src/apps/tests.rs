@@ -1630,3 +1630,36 @@ async fn a_reuse_whose_node_creation_fails_after_the_commit_leaves_no_node() {
     assert_eq!(again.slug, "planner");
     assert_eq!(again.node.name, "Planner");
 }
+
+/// Card PLAN-2, T-314: a new app waits while the limit lock of its space is held (by a plan
+/// change or another counted write), so its count and its row never interleave with them.
+#[tokio::test]
+async fn a_new_app_waits_for_the_limit_lock() {
+    use std::time::Duration;
+    let w = world().await;
+    let hold = w.s.tenants.hold_limits(w.team.id).await.unwrap();
+    let (apps, c, folder) = (w.s.apps.clone(), w.o(), w.folder);
+    let made = tokio::spawn(async move {
+        apps.create(
+            &c,
+            CreateApp {
+                reuse_retired_address: false,
+                parent_id: folder,
+                name: "Waiting app".into(),
+                settings: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!made.is_finished(), "a new app waits for the lock");
+    assert_eq!(w.s.apps.store().count_apps(w.team.id).await.unwrap(), 0);
+    drop(hold);
+    tokio::time::timeout(Duration::from_secs(10), made)
+        .await
+        .expect("the create goes on")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.s.apps.store().count_apps(w.team.id).await.unwrap(), 1);
+}

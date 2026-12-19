@@ -162,6 +162,8 @@ pub(crate) struct State {
     pub app_codes: HashMap<(TenantId, [u8; 32]), AppCodeRow>,
     /// Sessions of app origins, by tenant and SHA-256 of the secret.
     pub app_sessions: HashMap<(TenantId, [u8; 32]), AppSessionRow>,
+    /// The grace periods of version history after a smaller plan (card PLAN-2, T-316).
+    pub version_graces: HashMap<TenantId, crate::tenants::VersionGrace>,
     pub order: u64,
 }
 
@@ -202,6 +204,10 @@ pub struct MemoryArea {
     /// The app role part of `removeMember` (backlog S-43), set by the apps area; the newest
     /// apps area wins.
     role_cleanup: std::sync::RwLock<Option<Arc<dyn MemberCleanup>>>,
+    /// The limit locks of the tenants (card PLAN-2, `tenants::hold`): one async mutex per
+    /// tenant, held by an operation that adds to a counted item from its count to its write,
+    /// and by a plan change from its counts to its write.
+    limit_locks: std::sync::Mutex<HashMap<TenantId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Default for MemoryArea {
@@ -218,7 +224,21 @@ impl MemoryArea {
             late_root: std::sync::OnceLock::new(),
             late_cleanup: std::sync::OnceLock::new(),
             role_cleanup: std::sync::RwLock::new(None),
+            limit_locks: Default::default(),
         }
+    }
+
+    /// Takes the limit lock of `tenant` (card PLAN-2): waits for its other holders. Never take
+    /// it while holding the state lock.
+    pub(crate) async fn hold_limits(&self, tenant: TenantId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .limit_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(tenant)
+            .or_default()
+            .clone();
+        lock.lock_owned().await
     }
 
     /// Sets the root hook after construction (when `MemoryDeps::root_created` was `None`).

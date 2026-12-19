@@ -126,16 +126,24 @@ export interface paths {
          *        lower never refuses.
          *     2. Else, without the matching `confirmation`, the answer is `409 conflict` with the hint
          *        `plan_lower_limits`, `details.lower` (`PlanLimitChange` items) and
-         *        `details.confirmation`: the limits that act later (older versions go at the next save
-         *        of each file; app limits apply at the next publish or clean-up). The admin reads them
+         *        `details.confirmation`: the limits that act later. Lower version limits keep the
+         *        version history of the plan before for `details.versions_kept_days` days (30), then
+         *        older versions go at the next save of each file; app memory, instances, archive size
+         *        and previews apply at the next publish; app telemetry at the next clean-up; trash
+         *        and restore days apply to what is trashed after the change (a lower
+         *        `admin_restore_days` only hides older trash from admins, nothing goes earlier); the
+         *        largest file at the next upload, and the largest database is the new limit at once
+         *        (nothing is removed). The admin reads them
          *        and sends the change again with `confirmation` set to `details.confirmation`. The
          *        value is bound to the tenant's plan at the refusal, the new plan and the exact list:
          *        when any of them changed in between, the answer is the same refusal with the new
          *        list and value, so an admin never confirms a list they were not shown. A larger plan
          *        can have one too (from `free`, the version count per file of `personal` and `team`).
          *
-         *     A plan that changed between the check and the write is `409 conflict` with the hint
-         *     `plan_changed`; read the tenant and try again.
+         *     The counts and the write run under the limit lock of the tenant: no item that counts
+         *     is added in between, and every later limit check reads the new plan. A plan that
+         *     changed since the request read it is `409 conflict` with the hint `plan_changed`; read
+         *     the tenant and try again.
          */
         put: operations["setTenantPlan"];
         post?: never;
@@ -271,6 +279,12 @@ export interface components {
                      *     change with exactly these lower limits.
                      */
                     confirmation?: string;
+                    /**
+                     * @description With `lower`, when a version limit gets lower: how many days after the
+                     *     change the tenant keeps the version history of its plan before (card
+                     *     PLAN-2). No version goes before that.
+                     */
+                    versions_kept_days?: number;
                 };
             };
         };

@@ -1303,19 +1303,48 @@ async fn a_plan_change_carries_its_audit_entry(a: Area) {
             .target("tenant", t.tenant.id)
             .data(serde_json::json!({ "plan": "personal", "reason": "checked" }))
     };
+    let hold = a.tenants.hold_limits(t.tenant.id).await.unwrap();
+    assert_eq!(hold.plan, Plan::Team);
     let e = a
         .tenants
-        .set_plan_audited(&actx, Plan::Personal, Plan::Free, entry())
+        .set_plan_audited(
+            &actx,
+            hold.with_plan(Plan::Personal),
+            Plan::Free,
+            None,
+            entry(),
+        )
         .await
         .unwrap_err();
     assert_eq!(e.http_status(), 409);
     assert_eq!(e.to_api().hint.as_deref(), Some("plan_changed"));
     assert_eq!(a.tenants.find(t.tenant.id).await.unwrap().plan, Plan::Team);
+    assert_eq!(a.tenants.version_grace(t.tenant.id).await.unwrap(), None);
+    // A lower version limit: the grace is written with the change (card PLAN-2, T-316).
+    let now = crate::now();
+    let grace = crate::tenants::VersionGrace::after_change(
+        &tenant_limits(Plan::Team, 2),
+        &tenant_limits(Plan::Personal, 2),
+        None,
+        now,
+    );
+    assert!(grace.is_some());
+    let hold = a.tenants.hold_limits(t.tenant.id).await.unwrap();
     let after = a
         .tenants
-        .set_plan_audited(&actx, Plan::Team, Plan::Personal, entry())
+        .set_plan_audited(&actx, hold, Plan::Personal, grace, entry())
         .await
         .unwrap();
+    let stored = a.tenants.version_grace(t.tenant.id).await.unwrap().unwrap();
+    let g = grace.unwrap();
+    // Postgres keeps microseconds.
+    assert!((stored.until - g.until).abs() < time::Duration::milliseconds(1));
+    assert_eq!((stored.days, stored.count), (g.days, g.count));
+    assert_eq!(
+        a.tenants.version_grace(solo.home_tenant_id).await.unwrap(),
+        None,
+        "another tenant has none"
+    );
     assert_eq!(after.plan, Plan::Personal);
     assert_eq!(after.id, t.tenant.id);
     assert_eq!(
@@ -1349,18 +1378,138 @@ async fn a_plan_change_carries_its_audit_entry(a: Area) {
         .await
         .unwrap();
     assert!(theirs.items.is_empty(), "{:?}", theirs.items);
-    let missing = ctx(TenantId::new(), admin.id);
     assert_eq!(
-        code(
-            a.tenants
-                .set_plan_audited(&missing, Plan::Free, Plan::Team, entry())
-                .await
-        ),
+        code(a.tenants.hold_limits(TenantId::new()).await),
         ErrorCode::NotFound
+    );
+    // A hold of one tenant never changes another.
+    let hold = a.tenants.hold_limits(solo.home_tenant_id).await.unwrap();
+    assert_eq!(
+        a.tenants
+            .set_plan_audited(&actx, hold, Plan::Team, None, entry())
+            .await
+            .unwrap_err()
+            .http_status(),
+        500
+    );
+    assert_eq!(
+        a.tenants.find(solo.home_tenant_id).await.unwrap().plan,
+        Plan::Free
     );
 }
 
+/// Card PLAN-2, T-314: while the limit lock of a tenant is held (here by a plan change to a
+/// plan with one member), accepting an invitation as a member and making a guest a member
+/// wait, and then check the plan written under the lock.
+async fn new_members_wait_for_the_limit_lock(a: Area) {
+    use std::time::Duration;
+    let t = team(&a).await;
+    let oc = ctx(t.tenant.id, t.owner.id);
+    let newcomer = user(&a, "newcomer").await;
+    let (_inv, token) = a
+        .tenants
+        .invite(&oc, newcomer.email.clone(), MemberRole::Member, None)
+        .await
+        .unwrap();
+    let hold = a.tenants.hold_limits(t.tenant.id).await.unwrap();
+    assert_eq!(hold.plan, Plan::Team);
+    let (tenants, who) = (a.tenants.clone(), Actor::user(newcomer.id));
+    let accept = tokio::spawn(async move { tenants.accept_invitation(&who, &token).await });
+    let (tenants, c, guest) = (a.tenants.clone(), oc.clone(), t.guest.id);
+    let promote = tokio::spawn(async move {
+        tenants
+            .update_member(&c, guest, MemberRole::Member, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!accept.is_finished(), "an accept waits for the lock");
+    assert!(!promote.is_finished(), "a promotion waits for the lock");
+    let entry = crate::audit::NewAuditEntry::new("platform.plan_changed")
+        .target("tenant", t.tenant.id)
+        .data(serde_json::json!({}));
+    a.tenants
+        .set_plan_audited(&oc, hold, Plan::Personal, None, entry)
+        .await
+        .unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(10), accept)
+        .await
+        .expect("the accept goes on")
+        .unwrap();
+    let promoted = tokio::time::timeout(Duration::from_secs(10), promote)
+        .await
+        .expect("the promotion goes on")
+        .unwrap();
+    assert_eq!(code(accepted), ErrorCode::PlanLimitReached);
+    assert_eq!(code(promoted), ErrorCode::PlanLimitReached);
+    assert_eq!(a.tenants.usage_of(t.tenant.id).await.unwrap().members, 2);
+}
+
+/// Card PLAN-2, T-314, with real concurrency: three people accept invitations of a team while
+/// a move to Personal (one member) runs. Either the move is refused because the team has more
+/// than one member, or nobody joined and the space ends with its owner alone.
+async fn accepts_and_a_smaller_plan_never_end_over_the_limit(a: Area) {
+    for round in 0..4 {
+        let owner = user(&a, &format!("owner{round}")).await;
+        let tenant = a
+            .tenants
+            .create_team(&Actor::user(owner.id), "Race".into())
+            .await
+            .unwrap();
+        let oc = ctx(tenant.id, owner.id);
+        let mut tokens = Vec::new();
+        for i in 0..3 {
+            let u = user(&a, &format!("joiner{round}-{i}")).await;
+            let (_inv, token) = a
+                .tenants
+                .invite(&oc, u.email.clone(), MemberRole::Member, None)
+                .await
+                .unwrap();
+            tokens.push((u.id, token));
+        }
+        let mut tasks = Vec::new();
+        for (u, token) in tokens {
+            let tenants = a.tenants.clone();
+            tasks.push(tokio::spawn(async move {
+                tenants.accept_invitation(&Actor::user(u), &token).await
+            }));
+        }
+        let (tenants, c) = (a.tenants.clone(), oc.clone());
+        let change = tokio::spawn(async move {
+            let hold = tenants.hold_limits(c.tenant).await?;
+            if tenants.usage_of(c.tenant).await?.members > 1 {
+                return Ok(false);
+            }
+            tenants
+                .set_plan_audited(
+                    &c,
+                    hold,
+                    Plan::Personal,
+                    None,
+                    crate::audit::NewAuditEntry::new("platform.plan_changed")
+                        .target("tenant", c.tenant)
+                        .data(serde_json::json!({})),
+                )
+                .await
+                .map(|_| true)
+        });
+        let mut joined = 0;
+        for t in tasks {
+            if t.await.unwrap().is_ok() {
+                joined += 1;
+            }
+        }
+        let changed: crate::error::Result<bool> = change.await.unwrap();
+        let members = a.tenants.usage_of(tenant.id).await.unwrap().members;
+        assert_eq!(members, 1 + joined);
+        if changed.unwrap() {
+            assert_eq!(members, 1, "round {round}: {members} members on Personal");
+        }
+    }
+}
+
 crate::conformance!(
+    new_members_wait_for_the_limit_lock,
+    accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,
     owners_of_shows_owners_with_verified_emails_only,
     previewing_an_invitation_shows_what_it_is_for,

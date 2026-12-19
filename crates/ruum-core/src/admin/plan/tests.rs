@@ -435,12 +435,14 @@ async fn a_stale_plan_is_a_conflict() {
         scope: None,
         idempotency_key: None,
     };
+    let hold = s.tenants.hold_limits(home).await.unwrap();
     let e = s
         .tenants
         .set_plan_audited(
             &ctx,
-            Plan::Personal,
+            hold.with_plan(Plan::Personal),
             Plan::Team,
+            None,
             NewAuditEntry::new(PLAN_CHANGED).data(json!({})),
         )
         .await
@@ -700,11 +702,13 @@ async fn static_sites_alone_can_be_over_a_smaller_plan() {
     use std::sync::atomic::Ordering;
     let (s, sites) = with_sites();
     let (admin, home, ctx) = admin_and_space(&s).await;
+    let hold = s.tenants.hold_limits(home).await.unwrap();
     s.tenants
         .set_plan_audited(
             &ctx,
-            Plan::Free,
+            hold,
             Plan::Personal,
+            None,
             NewAuditEntry::new(PLAN_CHANGED).data(json!({})),
         )
         .await
@@ -821,4 +825,79 @@ async fn a_larger_plan_never_lists_static_sites() {
     .unwrap();
     assert_eq!(t.plan, Plan::Personal);
     assert_eq!(sites.lists.load(Ordering::SeqCst), 0, "no listing");
+}
+
+/// Card PLAN-2, T-316: a change that lowers a version limit keeps the version history of the
+/// plan before for 30 days. The refusal says so, the audit entry names the date, and a second
+/// smaller plan within the grace keeps the first plan's history too.
+#[tokio::test]
+async fn a_lower_version_limit_keeps_the_history_until_a_stated_date() {
+    let s = Services::in_memory();
+    let (admin, home, ctx) = admin_and_space(&s).await;
+    let client = ClientInfo {
+        ip: None,
+        user_agent: None,
+    };
+    let change = |plan: Plan| {
+        let (s, admin, client) = (&s, &admin, &client);
+        async move {
+            let e = set_plan(s, admin, home, req(plan, "test", None), client)
+                .await
+                .unwrap_err();
+            assert_eq!(hint(&e), Some("plan_lower_limits"));
+            let d = details(&e);
+            let c = confirmation(&e);
+            set_plan(s, admin, home, req(plan, "test", Some(&c)), client)
+                .await
+                .unwrap();
+            d
+        }
+    };
+    assert_eq!(s.tenants.version_grace(home).await.unwrap(), None);
+    // Free to Personal lowers the version count (none to 100).
+    let before = crate::now();
+    let d = change(Plan::Personal).await;
+    assert_eq!(d["versions_kept_days"], 30);
+    let g = s.tenants.version_grace(home).await.unwrap().unwrap();
+    assert!(g.until >= before + time::Duration::days(30));
+    assert!(g.until <= crate::now() + time::Duration::days(30));
+    assert_eq!((g.days, g.count), (Some(30), None), "Free's history");
+    let entry = |n: usize| {
+        let s = &s;
+        let ctx = ctx.clone();
+        async move {
+            let page = s
+                .audit
+                .list(
+                    &ctx,
+                    AuditQuery {
+                        action: Some(PLAN_CHANGED.into()),
+                        ..AuditQuery::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.items.len(), n, "{:?}", page.items);
+            page.items[0].data.clone()
+        }
+    };
+    let data = entry(1).await;
+    let until = time::OffsetDateTime::parse(
+        data["versions_kept_until"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!((until - g.until).abs() < time::Duration::seconds(1));
+    // Personal to Team lowers nothing: no confirmation, the grace stays.
+    set_plan(&s, &admin, home, req(Plan::Team, "test", None), &client)
+        .await
+        .unwrap();
+    assert_eq!(s.tenants.version_grace(home).await.unwrap(), Some(g));
+    assert!(entry(2).await.get("versions_kept_until").is_none());
+    // Team to Personal within the grace: Team's days, and Free's count (no limit).
+    change(Plan::Personal).await;
+    let g2 = s.tenants.version_grace(home).await.unwrap().unwrap();
+    assert!(g2.until >= g.until);
+    assert_eq!((g2.days, g2.count), (Some(365), None));
+    assert_eq!(s.tenants.find(home).await.unwrap().plan, Plan::Personal);
 }

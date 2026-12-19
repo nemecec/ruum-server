@@ -167,7 +167,13 @@ impl MemoryContentStore {
     async fn limits(&self, tenant: TenantId) -> Limits {
         match &self.deps.tenants {
             Some(t) => match t.find(tenant).await {
-                Ok(t) => plan_limits(t.plan),
+                // The version limits widened by a grace period after a smaller plan (card
+                // PLAN-2, T-316).
+                Ok(found) => crate::tenants::VersionGrace::widen(
+                    t.version_grace(tenant).await.ok().flatten().as_ref(),
+                    plan_limits(found.plan),
+                    crate::now(),
+                ),
                 Err(_) => plan_limits(crate::tenants::Plan::Free),
             },
             None => plan_limits(crate::tenants::Plan::Free),

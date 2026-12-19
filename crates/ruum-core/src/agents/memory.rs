@@ -6,7 +6,7 @@ use crate::actor::{PrincipalKind, require_user_actor};
 use crate::identity::memory::{KeyRow, MemoryArea, State, page_of};
 use crate::identity::{AccessClaims, TokenType, unauthenticated};
 use crate::tenants::rules::caller_user;
-use crate::tenants::{MemberRole, tenant_limits};
+use crate::tenants::{MemberRole, Plan, tenant_limits};
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -88,6 +88,34 @@ fn caller_role(st: &State, ctx: &Context) -> Option<MemberRole> {
         .and_then(|u| st.role_of(ctx.tenant, u))
 }
 
+/// `plan_limit_reached` when one more live agent of `owner` would go over the agent limit of
+/// `plan` in `tenant` (a guest's agents against the guest limit, the others against the
+/// tenant's).
+fn check_room(st: &State, tenant: TenantId, owner: UserId, plan: Plan, guest: bool) -> Result<()> {
+    let limit = if guest {
+        guest_agent_limit(plan)
+    } else {
+        tenant_limits(plan, st.member_count(tenant)).agents
+    };
+    let live = st
+        .agents
+        .values()
+        .filter(|a| a.tenant_id == tenant && a.disabled_at.is_none())
+        .filter(|a| {
+            let owner_is_guest = st.role_of(tenant, a.owner_id) == Some(MemberRole::Guest);
+            if guest {
+                a.owner_id == owner
+            } else {
+                !owner_is_guest
+            }
+        })
+        .count() as u32;
+    if live >= limit {
+        return Err(agent_limit_reached(limit));
+    }
+    Ok(())
+}
+
 impl MemoryAgentStore {
     /// Registers an agent in the state (also for the OAuth consent). The caller has checked the
     /// request and the subtree.
@@ -97,6 +125,9 @@ impl MemoryAgentStore {
         owner: UserId,
         req: NewAgent,
     ) -> Result<Agent> {
+        // The limit lock of the tenant, as the Postgres store's row lock: a plan change waits
+        // (card PLAN-2, T-314).
+        let _limits = area.hold_limits(ctx.tenant).await;
         let agent = {
             let mut st = area.lock();
             let t = st
@@ -113,28 +144,7 @@ impl MemoryAgentStore {
             if guest && !t.policy.allow_guests {
                 return Err(guest_agents_refused());
             }
-            let limit = if guest {
-                guest_agent_limit(t.plan)
-            } else {
-                tenant_limits(t.plan, st.member_count(ctx.tenant)).agents
-            };
-            let live = st
-                .agents
-                .values()
-                .filter(|a| a.tenant_id == ctx.tenant && a.disabled_at.is_none())
-                .filter(|a| {
-                    let owner_is_guest =
-                        st.role_of(ctx.tenant, a.owner_id) == Some(MemberRole::Guest);
-                    if guest {
-                        a.owner_id == owner
-                    } else {
-                        !owner_is_guest
-                    }
-                })
-                .count() as u32;
-            if live >= limit {
-                return Err(agent_limit_reached(limit));
-            }
+            check_room(&st, ctx.tenant, owner, t.plan, guest)?;
             let name = unique_agent_name(
                 &req.name,
                 st.agents
@@ -340,6 +350,12 @@ impl AgentStore for MemoryAgentStore {
 
     async fn set_disabled(&self, ctx: &Context, id: AgentId, disabled: bool) -> Result<Agent> {
         require_user_actor(ctx)?;
+        // The limit lock of the tenant for a re-enable (card PLAN-2, T-315).
+        let _limits = if disabled {
+            None
+        } else {
+            Some(self.area.hold_limits(ctx.tenant).await)
+        };
         let (agent, changed) = {
             let mut st = self.area.lock();
             let agent = agent_of(&st, ctx, id)?;
@@ -370,6 +386,16 @@ impl AgentStore for MemoryAgentStore {
                         ));
                     }
                     Some(_) => {
+                        // A re-enabled agent counts against the agent limit as a new one does
+                        // (card PLAN-2, T-315).
+                        let plan = st
+                            .tenants
+                            .get(&ctx.tenant)
+                            .map(|t| t.plan)
+                            .ok_or_else(|| Error::not_found("tenant"))?;
+                        let guest =
+                            st.role_of(ctx.tenant, agent.owner_id) == Some(MemberRole::Guest);
+                        check_room(&st, ctx.tenant, agent.owner_id, plan, guest)?;
                         if let Some(a) = st.agents.get_mut(&id) {
                             a.disabled_at = None;
                             a.disabled_reason = None;

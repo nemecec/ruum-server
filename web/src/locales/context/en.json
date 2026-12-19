@@ -6199,6 +6199,11 @@
       "tone": "calm",
       "maxLength": 260
     },
+    "platform.plan.lower.when": {
+      "description": "Ruum admin console, plan dialog. After one lower limit in the list: when that limit starts to act. {limit} is the limit name key; {date} is the end of the grace period of version history (a date, for example 18 Jan 2027).",
+      "tone": "neutral",
+      "maxLength": 140
+    },
     "platform.plan.lower.item": {
       "description": "Ruum admin console, plan dialog. One lower limit: its name, the old value and the new value (for example Apps: 10 → 3).",
       "tone": "neutral",

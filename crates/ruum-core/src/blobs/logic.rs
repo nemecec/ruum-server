@@ -230,6 +230,14 @@ pub fn check_limits(limits: &Limits, used: i64, old_size: i64, new_size: u64) ->
     if new_size > limits.max_file_bytes {
         return Err(payload_too_large(limits.max_file_bytes));
     }
+    check_storage(limits, used, old_size, new_size.max(0) as u64)
+}
+
+/// Checks only the storage quota (`403 quota_exceeded`) for content of `new_size` bytes that
+/// replaces `old_size` bytes, when the tenant uses `used` bytes now. The commit of a write runs
+/// it again under the limit lock (card PLAN-2, `tenants::hold`).
+pub fn check_storage(limits: &Limits, used: i64, old_size: i64, new_size: u64) -> Result<()> {
+    let new_size = i64::try_from(new_size).unwrap_or(i64::MAX);
     if used.saturating_sub(old_size).saturating_add(new_size) > limits.storage_bytes {
         return Err(quota_exceeded());
     }

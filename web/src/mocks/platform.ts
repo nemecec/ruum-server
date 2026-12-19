@@ -223,9 +223,12 @@ export function platformHandlers(): HttpHandler[] {
       // The server's value is a hash of the plans and the list; the mock's names them.
       const confirmation = `${t.plan}>${body.plan}:${lower.map((l) => `${l.limit}=${l.from}>${l.to}`).join(',')}`
       if (lower.length > 0 && body.confirmation !== confirmation) {
+        // A lower version limit keeps the old history for 30 days (card PLAN-2).
+        const versions = lower.some((l) => l.limit === 'version_days' || l.limit === 'version_count')
         return fail(409, 'conflict', 'The new plan has lower limits; read them and confirm the change.', 'plan_lower_limits', {
           lower,
           confirmation,
+          ...(versions ? { versions_kept_days: 30 } : {}),
         })
       }
       t.plan = body.plan

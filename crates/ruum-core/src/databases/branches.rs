@@ -470,7 +470,7 @@ impl DatabaseService {
         if size > max {
             return Err(too_large(size, max));
         }
-        self.check_branch_plan(ctx.tenant).await?;
+        let limits_hold = self.check_branch_plan(ctx.tenant).await?;
         let source_manifest = d
             .store
             .manifest(ctx.tenant, typed.desired_version)
@@ -497,6 +497,8 @@ impl DatabaseService {
             .head_version
             .ok_or_else(|| Error::Internal("a new typed node has no version".into()))?;
         d.store.created(&written.value, version, &manifest);
+        // The branch counts now: another new branch or a plan change may go on.
+        drop(limits_hold);
         // Start the copy. A failure here leaves the row `provisioning`; after a restart the
         // reconciler's create of the node is refused (`branch_source_lost`), so it ends
         // `failed`.
@@ -531,12 +533,14 @@ impl DatabaseService {
         })
     }
 
-    /// `plan_limit_reached` when the plan's branch count is reached (C-21).
-    async fn check_branch_plan(&self, tenant: TenantId) -> Result<()> {
+    /// `plan_limit_reached` when the plan's branch count is reached (C-21). Takes the limit
+    /// lock of the tenant first; the caller holds the returned lock until the branch node
+    /// counts (card PLAN-2, T-314).
+    async fn check_branch_plan(&self, tenant: TenantId) -> Result<crate::tenants::LimitHold> {
         let d = &self.deps;
-        let t = d.tenants.find(tenant).await?;
+        let hold = d.tenants.hold_limits(tenant).await?;
         let members = d.tenants.member_count(tenant).await?;
-        let limits = database_limits(t.plan, members);
+        let limits = database_limits(hold.plan, members);
         let usage = d.store.usage(tenant).await?;
         match limits.branches {
             Some(max) if usage.branches >= max => Err(Error::Api(
@@ -549,7 +553,7 @@ impl DatabaseService {
                 )
                 .with_hint("delete a branch or move to a larger plan"),
             )),
-            _ => Ok(()),
+            _ => Ok(hold),
         }
     }
 }

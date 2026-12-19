@@ -1,0 +1,274 @@
+//! The limit lock of a tenant (card PLAN-2, backlog T-314 and T-315) and the grace period of
+//! version history after a smaller plan (T-316).
+//!
+//! # The limit lock
+//!
+//! A plan limit is a count (apps, members, agents, databases, branches) or bytes (storage).
+//! The check of a count and the write that adds to it must not interleave with another such
+//! write or with a plan change, or a space ends above its limit. Every such pair holds the
+//! limit lock of the tenant, which is the tenant row in Postgres:
+//!
+//! - **Counts**: an operation that adds to a counted item locks the tenant row with
+//!   `for no key update` ([`lock_for_count`]), reads the plan under the lock, counts, and
+//!   writes, before it lets the lock go. Two of them (of one tenant) wait for each other. An
+//!   operation that runs in one transaction takes the lock in it (agent registration and
+//!   re-enable, member accept and promote). An operation whose write spans several stores
+//!   (apps, databases, branches: a node and its typed row) takes a [`LimitHold`]
+//!   ([`super::TenantStore::hold_limits`]): the same lock in a transaction of its own, held
+//!   until the hold is dropped.
+//! - **Storage**: a write of file content checks the quota again just before it commits, with
+//!   the tenant row locked `for share` ([`lock_for_storage`]): writes of one tenant do not wait
+//!   for each other, but they wait for a holder of the count lock (above) and a plan change.
+//!   Static sites check their quota under the site lock of the tenant (`apps::static_gc`);
+//!   the plan change takes that lock too, exclusively.
+//! - **The plan change** (`admin::plan`) takes a [`LimitHold`], reads the plan, counts every
+//!   limit and writes the new plan with its audit entry in the transaction of the hold. So no
+//!   count grows between the check and the write, and every operation after the change reads
+//!   the new plan.
+//!
+//! `for no key update` and `for share` do not conflict with the `for key share` lock that a
+//! foreign key check of an insert takes, so the many writes of a tenant that only reference the
+//! tenant row never wait for the limit lock.
+//!
+//! The lock is the first row lock of each transaction that takes it in its own work (storage
+//! and the one-transaction counts), and the holder of a [`LimitHold`] takes no other lock that
+//! such a transaction holds before it, so the lock cannot be part of a cycle. A wait for the
+//! lock ends after [`LIMIT_LOCK_WAIT`] with an error, never longer.
+//!
+//! # The grace period of versions
+//!
+//! A plan change that lowers `version_days` or `version_count` keeps the old limits for
+//! version history for [`VERSION_GRACE_DAYS`] days ([`VersionGrace`]). Older versions go only
+//! after that date (at the next save of each file, as before), and the audit entry of the
+//! change names the date. Why a grace period and not a notice that the change waits for: the
+//! space's people see the entry at once, nothing is lost before the date, and named versions
+//! are never removed, so they can name what they want to keep (design 21.7: "never deletion
+//! without notice").
+
+use super::Plan;
+use crate::error::Result;
+use crate::ids::TenantId;
+use crate::tenants::limits::Limits;
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+
+/// How long a wait for the limit lock of a tenant may take, then the operation fails
+/// (`lock_timeout`).
+pub const LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How many days a smaller plan keeps the version history of the plan before it.
+pub const VERSION_GRACE_DAYS: i64 = 30;
+
+/// The limit lock of one tenant, held until dropped (see the module docs). `plan` is the plan
+/// of the tenant read under the lock; it cannot change while the hold lives.
+pub struct LimitHold {
+    pub tenant: TenantId,
+    pub plan: Plan,
+    /// The store's part: for Postgres the open transaction that holds the row lock, for the
+    /// in-memory store the guard of the tenant's async mutex.
+    inner: Box<dyn std::any::Any + Send>,
+}
+
+impl LimitHold {
+    pub fn new(tenant: TenantId, plan: Plan, inner: Box<dyn std::any::Any + Send>) -> Self {
+        Self {
+            tenant,
+            plan,
+            inner,
+        }
+    }
+
+    /// The same hold with another plan (tests of the stores' check of `plan`).
+    #[cfg(test)]
+    pub(crate) fn with_plan(mut self, plan: Plan) -> Self {
+        self.plan = plan;
+        self
+    }
+
+    /// The store's part, when it has the type `T` (the store that made the hold).
+    pub fn into_inner<T: 'static>(self) -> Option<Box<T>> {
+        self.inner.downcast::<T>().ok()
+    }
+}
+
+impl std::fmt::Debug for LimitHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LimitHold")
+            .field("tenant", &self.tenant)
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sets the `lock_timeout` of the transaction to [`LIMIT_LOCK_WAIT`] (transaction-local).
+async fn bound_wait(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("select set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", LIMIT_LOCK_WAIT.as_millis()))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Locks the tenant row for an operation that adds to a counted item, and returns the plan
+/// read under the lock (`404` for an unknown tenant). Sets the transaction's `lock_timeout`
+/// to [`LIMIT_LOCK_WAIT`]. The caller counts and writes in the same transaction.
+pub async fn lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result<Plan> {
+    bound_wait(conn).await?;
+    sqlx::query_scalar("select plan from tenants where id = $1 for no key update")
+        .bind(tenant)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| crate::error::Error::not_found("tenant"))
+}
+
+/// Locks the tenant row shared for a write of file content (the storage quota). Sets the
+/// transaction's `lock_timeout` to [`LIMIT_LOCK_WAIT`]. The caller reads the plan and the usage
+/// after it, in the same transaction.
+pub async fn lock_for_storage(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+    bound_wait(conn).await?;
+    sqlx::query("select 1 from tenants where id = $1 for share")
+        .bind(tenant)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| crate::error::Error::not_found("tenant"))?;
+    Ok(())
+}
+
+/// The version limits that a smaller plan keeps until `until` (see the module docs). `None`
+/// is no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionGrace {
+    pub until: OffsetDateTime,
+    pub days: Option<u32>,
+    pub count: Option<u32>,
+}
+
+/// The larger of two limits, where `None` is no limit.
+fn larger(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+impl VersionGrace {
+    /// Whether the grace still holds at `now`.
+    pub fn active(&self, now: OffsetDateTime) -> bool {
+        now < self.until
+    }
+
+    /// `limits` with the version limits widened by the grace while it holds at `now`.
+    pub fn widen(grace: Option<&Self>, mut limits: Limits, now: OffsetDateTime) -> Limits {
+        if let Some(g) = grace.filter(|g| g.active(now)) {
+            limits.version_days = larger(limits.version_days, g.days);
+            limits.version_count = larger(limits.version_count, g.count);
+        }
+        limits
+    }
+
+    /// The grace that a change from limits `before` to limits `after` at `now` sets, when it
+    /// lowers a version limit; `current` is the grace the tenant has now (an active one is
+    /// kept in the new one, so a second smaller plan within the grace keeps the first
+    /// plan's history too). `None` when no version limit gets lower.
+    pub fn after_change(
+        before: &Limits,
+        after: &Limits,
+        current: Option<&Self>,
+        now: OffsetDateTime,
+    ) -> Option<Self> {
+        let lower = |from: Option<u32>, to: Option<u32>| match (from, to) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(f), Some(t)) => t < f,
+        };
+        if !lower(before.version_days, after.version_days)
+            && !lower(before.version_count, after.version_count)
+        {
+            return None;
+        }
+        let (mut days, mut count) = (before.version_days, before.version_count);
+        if let Some(c) = current.filter(|c| c.active(now)) {
+            days = larger(days, c.days);
+            count = larger(count, c.count);
+        }
+        Some(Self {
+            until: now + time::Duration::days(VERSION_GRACE_DAYS),
+            days,
+            count,
+        })
+    }
+
+    /// Reads the grace of a `tenants` row (`version_grace_until`, `version_grace_days`,
+    /// `version_grace_count`).
+    pub fn from_columns(
+        until: Option<OffsetDateTime>,
+        days: Option<i32>,
+        count: Option<i32>,
+    ) -> Option<Self> {
+        let to_u32 = |v: Option<i32>| v.map(|v| u32::try_from(v.max(0)).unwrap_or(0));
+        until.map(|until| Self {
+            until,
+            days: to_u32(days),
+            count: to_u32(count),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tenants::plan_limits;
+
+    #[test]
+    fn a_grace_widens_only_while_it_holds() {
+        let now = crate::now();
+        let personal = plan_limits(Plan::Personal);
+        let team = plan_limits(Plan::Team);
+        let g = VersionGrace::after_change(&team, &personal, None, now).expect("lower");
+        assert_eq!(g.until, now + time::Duration::days(VERSION_GRACE_DAYS));
+        assert_eq!((g.days, g.count), (team.version_days, team.version_count));
+        let w = VersionGrace::widen(Some(&g), personal.clone(), now);
+        assert_eq!(
+            (w.version_days, w.version_count),
+            (team.version_days, team.version_count)
+        );
+        // At the stated time the plan's own limits apply.
+        let w = VersionGrace::widen(Some(&g), personal.clone(), g.until);
+        assert_eq!(
+            (w.version_days, w.version_count),
+            (personal.version_days, personal.version_count)
+        );
+        // A larger plan sets none.
+        assert_eq!(
+            VersionGrace::after_change(&personal, &team, None, now),
+            None
+        );
+    }
+
+    #[test]
+    fn a_second_smaller_plan_keeps_the_first_history() {
+        let now = crate::now();
+        let (free, personal, team) = (
+            plan_limits(Plan::Free),
+            plan_limits(Plan::Personal),
+            plan_limits(Plan::Team),
+        );
+        let first = VersionGrace::after_change(&team, &personal, None, now).unwrap();
+        let later = now + time::Duration::days(10);
+        let second = VersionGrace::after_change(&personal, &free, Some(&first), later).unwrap();
+        assert_eq!(
+            second.until,
+            later + time::Duration::days(VERSION_GRACE_DAYS)
+        );
+        assert_eq!(
+            (second.days, second.count),
+            (team.version_days, team.version_count)
+        );
+        // From Free (no count) to Personal: the count was no limit, and stays so in the grace.
+        let g = VersionGrace::after_change(&free, &personal, None, now).unwrap();
+        assert_eq!(g.count, None);
+        let w = VersionGrace::widen(Some(&g), personal.clone(), now);
+        assert_eq!(w.version_count, None);
+        assert_eq!(w.version_days, personal.version_days);
+    }
+}

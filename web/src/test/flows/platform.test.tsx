@@ -165,6 +165,12 @@ describe('Ruum admin console', () => {
     // Free keeps versions without a count; Personal keeps at most 100 per file: the dialog says so first.
     const alert = await within(d).findByRole('alert')
     expect(within(alert).getByText('Versions kept per file: no limit → 100')).toBeInTheDocument()
+    // Card PLAN-2: the old history stays for 30 days, and the dialog names the date.
+    const kept = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+    const day = new Intl.DateTimeFormat('en', { year: 'numeric', month: 'short', day: 'numeric' }).format(kept)
+    expect(
+      within(alert).getByText(`Older versions stay until ${day}; after that date, they are deleted at the next save of each file.`),
+    ).toBeInTheDocument()
     expect(platformPlanChanges()).toEqual([])
     await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
     expect(await screen.findByText('Saved: Jaan Kask is on the Personal plan now.')).toBeInTheDocument()
@@ -211,6 +217,9 @@ describe('Ruum admin console', () => {
     expect(within(alert).getByText('Apps: 50 → 10')).toBeInTheDocument()
     expect(within(alert).getByText('Version history: 365 days → 180 days')).toBeInTheDocument()
     expect(within(alert).getByText('Members: no limit → 1')).toBeInTheDocument()
+    // Card PLAN-2, T-317: each lower limit says when it acts.
+    expect(alert).toHaveTextContent('Apps: 50 → 10 At once: new items over the limit are refused.')
+    expect(alert).toHaveTextContent(/Version history: 365 days → 180 days Older versions stay until .+; after that date, they are deleted/)
     expect(platformPlanChanges()).toEqual([])
     await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
     expect(await screen.findByText('Saved: Analytical Engines is on the Personal plan now.')).toBeInTheDocument()

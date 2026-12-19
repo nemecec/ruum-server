@@ -969,9 +969,12 @@ impl AppService {
         }
     }
 
-    async fn check_plan(&self, tenant: TenantId) -> Result<()> {
-        let t = self.deps.tenants.find(tenant).await?;
-        let limits = AppPlanLimits::of(t.plan);
+    /// Takes the limit lock of the tenant and refuses a new app over the plan's count
+    /// (`plan_limit_reached`). The caller holds the returned lock until its app row is written,
+    /// so another new app or a plan change waits (card PLAN-2, T-314).
+    async fn check_plan(&self, tenant: TenantId) -> Result<crate::tenants::LimitHold> {
+        let hold = self.deps.tenants.hold_limits(tenant).await?;
+        let limits = AppPlanLimits::of(hold.plan);
         let used = self.deps.store.count_apps(tenant).await?;
         match limits.apps {
             Some(max) if used >= max => Err(Error::Api(
@@ -981,7 +984,7 @@ impl AppService {
                 )
                 .with_hint("delete an app or move to a larger plan"),
             )),
-            _ => Ok(()),
+            _ => Ok(hold),
         }
     }
 
@@ -1156,7 +1159,7 @@ impl AppService {
             ));
         }
         let name = crate::nodes::validate_name(&req.name)?;
-        self.check_plan(ctx.tenant).await?;
+        let limits_hold = self.check_plan(ctx.tenant).await?;
         // The slug is chosen before the node exists, so a refusal leaves nothing behind. The
         // node ID is not known yet: no node had a slug before, so any node stands in.
         let placeholder = NodeId::new();
@@ -1189,7 +1192,10 @@ impl AppService {
                     Error::Internal("a reuse of an app address needs the audit log".into())
                 })?;
                 let (store, nodes, c) = (d.store.clone(), d.nodes.clone(), ctx.clone());
+                // The task holds the limit lock until the app row is written (or the node is
+                // gone again), also when the request is dropped (card PLAN-2).
                 let task = tokio::spawn(async move {
+                    let _limits = limits_hold;
                     // The node ID is chosen here, so a creation that fails after its commit
                     // (the row read, the response) leaves no node that this task cannot name
                     // and remove (Kimi finding 13 of ADDR-1). Never look a node up by its name:
@@ -1264,6 +1270,8 @@ impl AppService {
                         )
                         .await?;
                 }
+                // The app row counts now: another new app or a plan change may go on.
+                drop(limits_hold);
                 (written, row.expect("the loop ends with a row"))
             }
         };

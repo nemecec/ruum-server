@@ -263,9 +263,11 @@ async fn version_or_head(
 }
 
 /// The limits of the tenant's plan, and the bytes it uses now (the sum of its file sizes).
+/// The version limits are widened by the tenant's grace period after a smaller plan while it
+/// holds (card PLAN-2, T-316).
 async fn limits_and_usage(conn: &mut PgConnection, tenant: TenantId) -> Result<(Limits, i64)> {
     let row = sqlx::query(
-        "select t.plan, \
+        "select t.plan, t.version_grace_until, t.version_grace_days, t.version_grace_count, \
            (select count(*) from memberships m where m.tenant_id = t.id and m.role <> 'guest') \
              as members, \
            (select coalesce(sum(n.size_bytes), 0)::bigint from nodes n where n.tenant_id = t.id) \
@@ -278,8 +280,17 @@ async fn limits_and_usage(conn: &mut PgConnection, tenant: TenantId) -> Result<(
     .ok_or_else(|| Error::not_found("tenant"))?;
     let plan: Plan = row.try_get("plan")?;
     let members: i64 = row.try_get("members")?;
+    let grace = crate::tenants::VersionGrace::from_columns(
+        row.try_get("version_grace_until")?,
+        row.try_get("version_grace_days")?,
+        row.try_get("version_grace_count")?,
+    );
     Ok((
-        tenant_limits(plan, members.max(1) as u32),
+        crate::tenants::VersionGrace::widen(
+            grace.as_ref(),
+            tenant_limits(plan, members.max(1) as u32),
+            crate::now(),
+        ),
         row.try_get("used")?,
     ))
 }
@@ -1173,6 +1184,9 @@ impl Transfers for PgContentStore {
         };
         self.require(ctx, target_node, Role::Edit).await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
+        // The limit lock first (shared): the quota is checked again below, and a plan change
+        // waits for this commit or this commit reads its plan (card PLAN-2, T-314).
+        crate::tenants::hold::lock_for_storage(&mut tx, ctx.tenant).await?;
         // Lock the upload row, so two completions of one upload never both make a version.
         let status: String = sqlx::query_scalar(
             "select status::text from uploads where tenant_id = $1 and id = $2 for update",
@@ -1184,7 +1198,7 @@ impl Transfers for PgContentStore {
         if status != "open" {
             return Err(logic::upload_not_open(UploadStatus::Completed));
         }
-        let (policy, _, _) = Self::policy(&mut tx, ctx.tenant).await?;
+        let (policy, limits, used) = Self::policy(&mut tx, ctx.tenant).await?;
         let mut outbox = None;
         let n = match &up.target {
             UploadTarget::NewVersion {
@@ -1221,6 +1235,9 @@ impl Transfers for PgContentStore {
                 n
             }
         };
+        // The quota again, under the limit lock: the check of `create_upload` ran before the
+        // bytes came, maybe under another plan.
+        logic::check_storage(&limits, used, n.size_bytes, manifest.size)?;
         let (version, change) = Self::commit_version(
             &mut tx,
             ctx,
@@ -1328,13 +1345,16 @@ impl Transfers for PgContentStore {
         let (manifest, stored) =
             logic::store_data(&*self.blobs, ctx.tenant, &data, content_type.as_deref()).await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
+        // The limit lock first (shared), then the quota again (card PLAN-2, T-314).
+        crate::tenants::hold::lock_for_storage(&mut tx, ctx.tenant).await?;
         record_chunks(&mut tx, ctx.tenant, &stored).await?;
-        let (policy, _, _) = Self::policy(&mut tx, ctx.tenant).await?;
+        let (policy, limits, used) = Self::policy(&mut tx, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, true).await?;
         check_file(&n, true)?;
         if if_version.is_some() && if_version != n.head_version {
             return Err(logic::precondition_failed());
         }
+        logic::check_storage(&limits, used, n.size_bytes, data.len() as u64)?;
         let (version, change) = Self::commit_version(
             &mut tx,
             ctx,

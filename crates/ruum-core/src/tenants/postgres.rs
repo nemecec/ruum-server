@@ -871,9 +871,10 @@ impl TenantStore for PgTenantStore {
         )?;
         let content = content_role_after(old, old_content, role, content_role)?;
         if old == MemberRole::Guest && role != MemberRole::Guest {
-            let t = tenant_row(&mut tx, ctx.tenant).await?;
+            // Under the limit lock: a plan change or another new member waits (card PLAN-2).
+            let plan = hold::lock_for_count(&mut tx, ctx.tenant).await?;
             let members = member_count(&mut tx, ctx.tenant).await?;
-            check_member_limit(tenant_limits(t.plan, members).members, members)?;
+            check_member_limit(tenant_limits(plan, members).members, members)?;
         }
         let mut outbox = None;
         let (old, new) = ((old, old_content), (role, content));
@@ -1346,8 +1347,11 @@ impl TenantStore for PgTenantStore {
             ));
         }
         if new != MemberRole::Guest && old.is_none_or(|o| o == MemberRole::Guest) {
+            // Under the limit lock, with the plan read under it: a plan change or another new
+            // member waits (card PLAN-2, T-314).
+            let plan = hold::lock_for_count(&mut tx, t).await?;
             let members = member_count(&mut tx, t).await?;
-            check_member_limit(tenant_limits(tenant.plan, members).members, members)?;
+            check_member_limit(tenant_limits(plan, members).members, members)?;
         }
         sqlx::query(
             "insert into memberships (tenant_id, user_id, role, content_role, created_kind, \
@@ -1468,21 +1472,64 @@ impl TenantStore for PgTenantStore {
         Ok(u)
     }
 
+    async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
+        // In the tenant (row-level security on `ruum.tenant_id`): the lock and, for a plan
+        // change, the update and the audit entry can reach only this tenant's rows.
+        let mut tx = self.area.tenant(tenant, None).await?;
+        let plan = hold::lock_for_count(&mut tx, tenant).await?;
+        Ok(LimitHold::new(tenant, plan, Box::new(tx)))
+    }
+
+    async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
+        let mut tx = self.area.system().await?;
+        let r = sqlx::query(
+            "select version_grace_until, version_grace_days, version_grace_count from tenants \
+             where id = $1",
+        )
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::not_found("tenant"))?;
+        tx.commit().await?;
+        Ok(VersionGrace::from_columns(
+            r.try_get("version_grace_until")?,
+            r.try_get("version_grace_days")?,
+            r.try_get("version_grace_count")?,
+        ))
+    }
+
     async fn set_plan_audited(
         &self,
         ctx: &Context,
-        expected: Plan,
+        hold: LimitHold,
         plan: Plan,
+        grace: Option<VersionGrace>,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Tenant> {
-        // In the tenant (row-level security on `ruum.tenant_id`), not a system transaction: the
-        // update and the audit entry can reach only this tenant's rows.
-        let mut tx = self.area.ctx(ctx).await?;
-        let now: Option<Plan> =
-            sqlx::query_scalar("select plan from tenants where id = $1 for update")
-                .bind(ctx.tenant)
-                .fetch_optional(&mut *tx)
-                .await?;
+        if hold.tenant != ctx.tenant {
+            return Err(Error::Internal(
+                "a plan change under the limit lock of another tenant".into(),
+            ));
+        }
+        let expected = hold.plan;
+        // The transaction of the hold: the tenant row is locked `for no key update` since the
+        // caller read the plan and the counts.
+        let mut tx = *hold
+            .into_inner::<sqlx::Transaction<'static, sqlx::Postgres>>()
+            .ok_or_else(|| Error::Internal("a limit lock of another store".into()))?;
+        sqlx::query("select set_config('ruum.user_id', $1, true)")
+            .bind(
+                ctx.actor
+                    .effective_user()
+                    .map(|u| u.to_string())
+                    .unwrap_or_default(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        let now: Option<Plan> = sqlx::query_scalar("select plan from tenants where id = $1")
+            .bind(ctx.tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
         match now {
             None => return Err(Error::not_found("tenant")),
             Some(p) if p != expected => return Err(plan_changed()),
@@ -1493,6 +1540,19 @@ impl TenantStore for PgTenantStore {
             .bind(plan)
             .execute(&mut *tx)
             .await?;
+        if let Some(g) = grace {
+            let to_i32 = |v: Option<u32>| v.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+            sqlx::query(
+                "update tenants set version_grace_until = $2, version_grace_days = $3, \
+                 version_grace_count = $4 where id = $1",
+            )
+            .bind(ctx.tenant)
+            .bind(g.until)
+            .bind(to_i32(g.days))
+            .bind(to_i32(g.count))
+            .execute(&mut *tx)
+            .await?;
+        }
         let t = tenant_row(&mut tx, ctx.tenant).await?;
         crate::audit::postgres::record_in(&mut tx, ctx, with_plans(entry, expected, plan)).await?;
         tx.commit().await?;

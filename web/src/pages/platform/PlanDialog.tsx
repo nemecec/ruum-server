@@ -4,13 +4,15 @@
 // dialog lists what is over, and there is no way past it); its other lower limits are listed
 // first (`plan_lower_limits`), and "Change anyway" sends the change again with the confirmation
 // value of that list. The value names exactly the list shown: when the plan or the list changed
-// in between, the server answers with the new list, which the dialog shows instead.
+// in between, the server answers with the new list, which the dialog shows instead. Each lower
+// limit says when it acts (card PLAN-2, T-317); lower version limits keep the old history for
+// `details.versions_kept_days` days (T-316), so the dialog names that date.
 
 import { useState, type FormEvent } from 'react'
 import { RuumApiError, unwrap } from '../../api/client'
 import { adminClient, type AdminSchemas, type AdminTenant } from '../../api/admin'
 import { loginUrl } from '../../app/auth'
-import { formatBytes, formatNumber } from '../../components/format'
+import { formatBytes, formatDay, formatNumber } from '../../components/format'
 import { Actions, Button, ButtonAnchor, Dialog, ErrorNote, Field, Note, ProseList, Select, Stack, Text, TextInput, useToast } from '../../ui'
 import { t } from '../../i18n'
 
@@ -37,11 +39,25 @@ function limitValue(limit: string, v: number | boolean | null | undefined): stri
   return formatNumber(v)
 }
 
-function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string } | null {
+/** How many days lower version limits keep the old history when the server does not say. */
+const VERSIONS_KEPT_DAYS = 30
+
+function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string; keptDays: number } | null {
   if (!(e instanceof RuumApiError) || e.hint !== 'plan_lower_limits') return null
   const lower = e.details?.lower
   const confirmation = e.details?.confirmation
-  return { items: Array.isArray(lower) ? (lower as LowerLimit[]) : [], confirmation: typeof confirmation === 'string' ? confirmation : '' }
+  const kept = e.details?.versions_kept_days
+  return {
+    items: Array.isArray(lower) ? (lower as LowerLimit[]) : [],
+    confirmation: typeof confirmation === 'string' ? confirmation : '',
+    keptDays: typeof kept === 'number' && kept >= 0 ? kept : VERSIONS_KEPT_DAYS,
+  }
+}
+
+/** When a lower limit acts, in plain words; `keptDays` dates the version history. */
+function limitWhen(limit: string, keptDays: number): string {
+  const date = new Date(Date.now() + keptDays * 24 * 60 * 60 * 1000)
+  return t('platform.plan.lower.when', { limit: limit.replace(/\./g, '_'), date: formatDay(date) })
 }
 
 function overOf(e: unknown): OverLimit[] | null {
@@ -57,7 +73,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   // The lower limits the server listed for this plan: shown, and "Change anyway" confirms them.
-  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string } | null>(null)
+  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string; keptDays: number } | null>(null)
   const over = overOf(error)
   const confirming = lower !== null && lower.plan === plan
   const planName = (p: Plan) => t('limits.plan.name', { plan: p })
@@ -119,11 +135,14 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
               <ProseList size="sm">
                 {lower.items.map((l) => (
                   <li key={l.limit}>
-                    {t('platform.plan.lower.item', {
-                      limit: limitName(l.limit),
-                      from: limitValue(l.limit, l.from),
-                      to: limitValue(l.limit, l.to),
-                    })}
+                    <span>
+                      {t('platform.plan.lower.item', {
+                        limit: limitName(l.limit),
+                        from: limitValue(l.limit, l.from),
+                        to: limitValue(l.limit, l.to),
+                      })}
+                    </span>{' '}
+                    <span>{limitWhen(l.limit, lower.keptDays)}</span>
                   </li>
                 ))}
               </ProseList>

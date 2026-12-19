@@ -284,6 +284,192 @@ async fn the_agent_limit_holds(a: Area) {
         .unwrap();
 }
 
+/// Card PLAN-2, T-315: a re-enabled agent counts against the agent limit as a new one does,
+/// so disable, register and re-enable never go over the limit. The guest's own limit holds the
+/// same way.
+async fn reenabling_counts_against_the_agent_limit(a: Area) {
+    let solo = user(&a, "solo").await;
+    let c = ctx(solo.home_tenant_id, solo.id);
+    // The free plan allows two agents.
+    a.agents.register(&c, new_agent("one", None)).await.unwrap();
+    let two = a.agents.register(&c, new_agent("two", None)).await.unwrap();
+    a.agents.set_disabled(&c, two.id, true).await.unwrap();
+    let three = a
+        .agents
+        .register(&c, new_agent("three", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        code(a.agents.set_disabled(&c, two.id, false).await),
+        ErrorCode::PlanLimitReached
+    );
+    let still = a.agents.get(&c, two.id).await.unwrap();
+    assert!(
+        still.disabled_at.is_some(),
+        "the refused agent stays disabled"
+    );
+    assert_eq!(a.tenants.usage(&c).await.unwrap().agents, 2);
+    // With a free place, the agent comes back.
+    a.agents.set_disabled(&c, three.id, true).await.unwrap();
+    let back = a.agents.set_disabled(&c, two.id, false).await.unwrap();
+    assert!(back.disabled_at.is_none());
+    // Enabling an agent that is not disabled needs no place.
+    a.agents.set_disabled(&c, two.id, false).await.unwrap();
+
+    // A guest: the guest limit counts the guest's own agents.
+    let t = team(&a).await;
+    let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+    let guest = user(&a, "guest").await;
+    let (_i, token) = a
+        .tenants
+        .invite(&oc, guest.email.clone(), MemberRole::Guest, None)
+        .await
+        .unwrap();
+    a.tenants
+        .accept_invitation(&Actor::user(guest.id), &token)
+        .await
+        .unwrap();
+    let gc = ctx(tid, guest.id);
+    let own = guest_agent_limit(t.tenant.plan);
+    let mut ids = Vec::new();
+    for i in 0..own {
+        let ag = a
+            .agents
+            .register(&gc, new_agent(&format!("guest {i}"), None))
+            .await
+            .unwrap();
+        ids.push(ag.id);
+    }
+    a.agents.set_disabled(&gc, ids[0], true).await.unwrap();
+    a.agents
+        .register(&gc, new_agent("guest again", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        code(a.agents.set_disabled(&gc, ids[0], false).await),
+        ErrorCode::PlanLimitReached
+    );
+}
+
+/// Card PLAN-2, T-314: while the limit lock of a tenant is held (a plan change, or another
+/// counted write), a registration and a re-enable wait, and they read the plan only after it:
+/// a plan written under the lock is the one they check.
+async fn counted_agent_writes_wait_for_the_limit_lock(a: Area) {
+    use std::time::Duration;
+    let solo = user(&a, "solo").await;
+    let tenant = solo.home_tenant_id;
+    let c = ctx(tenant, solo.id);
+    a.agents.register(&c, new_agent("one", None)).await.unwrap();
+    let two = a.agents.register(&c, new_agent("two", None)).await.unwrap();
+    a.agents.set_disabled(&c, two.id, true).await.unwrap();
+    // The space moves to Personal under the lock; a registration and a re-enable wait.
+    let hold = a.tenants.hold_limits(tenant).await.unwrap();
+    assert_eq!(hold.plan, crate::tenants::Plan::Free);
+    let (agents, rc) = (a.agents.clone(), c.clone());
+    let register =
+        tokio::spawn(async move { agents.register(&rc, new_agent("three", None)).await });
+    let (agents, ec) = (a.agents.clone(), c.clone());
+    let enable = tokio::spawn(async move { agents.set_disabled(&ec, two.id, false).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!register.is_finished(), "a registration waits for the lock");
+    assert!(!enable.is_finished(), "a re-enable waits for the lock");
+    let entry = crate::audit::NewAuditEntry::new("platform.plan_changed")
+        .target("tenant", tenant)
+        .data(serde_json::json!({ "plan": "personal" }));
+    a.tenants
+        .set_plan_audited(&c, hold, crate::tenants::Plan::Personal, None, entry)
+        .await
+        .unwrap();
+    // Both read Personal (more than two agents), so both go through.
+    let registered = tokio::time::timeout(Duration::from_secs(10), register)
+        .await
+        .expect("the registration goes on")
+        .unwrap();
+    let enabled = tokio::time::timeout(Duration::from_secs(10), enable)
+        .await
+        .expect("the re-enable goes on")
+        .unwrap();
+    registered.unwrap();
+    enabled.unwrap();
+    assert_eq!(a.tenants.usage(&c).await.unwrap().agents, 3);
+}
+
+/// Card PLAN-2, T-314, with real concurrency: registrations and a smaller plan race. The plan
+/// change counts under the limit lock and writes in it (as `admin::set_plan` does): either it
+/// is refused because the space holds too many agents, or the space ends with at most the
+/// new limit. Never above it.
+async fn registrations_and_a_smaller_plan_never_end_over_the_limit(a: Area) {
+    use crate::tenants::{Plan, tenant_limits};
+    for round in 0..6 {
+        let solo = user(&a, &format!("racer{round}")).await;
+        let tenant = solo.home_tenant_id;
+        let c = ctx(tenant, solo.id);
+        let admin = user(&a, &format!("admin{round}")).await;
+        let actx = ctx(tenant, admin.id);
+        // Personal first (no limit check: the hold is the whole plan change here).
+        let hold = a.tenants.hold_limits(tenant).await.unwrap();
+        a.tenants
+            .set_plan_audited(
+                &actx,
+                hold,
+                Plan::Personal,
+                None,
+                crate::audit::NewAuditEntry::new("platform.plan_changed")
+                    .target("tenant", tenant)
+                    .data(serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        a.agents
+            .register(&c, new_agent("first", None))
+            .await
+            .unwrap();
+        let free_max = tenant_limits(Plan::Free, 1).agents;
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let (agents, rc) = (a.agents.clone(), c.clone());
+            tasks.push(tokio::spawn(async move {
+                agents
+                    .register(&rc, new_agent(&format!("r{i}"), None))
+                    .await
+            }));
+        }
+        let (tenants, ac) = (a.tenants.clone(), actx.clone());
+        let change = tokio::spawn(async move {
+            let hold = tenants.hold_limits(tenant).await?;
+            let used = tenants.usage_of(tenant).await?.agents;
+            if used > free_max {
+                return Ok(false);
+            }
+            tenants
+                .set_plan_audited(
+                    &ac,
+                    hold,
+                    Plan::Free,
+                    None,
+                    crate::audit::NewAuditEntry::new("platform.plan_changed")
+                        .target("tenant", tenant)
+                        .data(serde_json::json!({})),
+                )
+                .await
+                .map(|_| true)
+        });
+        for t in tasks {
+            let _ = t.await.unwrap();
+        }
+        let changed: crate::error::Result<bool> = change.await.unwrap();
+        let changed = changed.unwrap();
+        let plan = a.tenants.find(tenant).await.unwrap().plan;
+        let live = a.tenants.usage_of(tenant).await.unwrap().agents;
+        if changed {
+            assert_eq!(plan, Plan::Free);
+            assert!(live <= free_max, "round {round}: {live} agents on Free");
+        } else {
+            assert_eq!(plan, Plan::Personal);
+        }
+    }
+}
+
 /// A guest's agents have their own limit and do not use up the tenant's (security review of
 /// 2026-11-06: a guest without grants filled the host's agent limit, and the owner got
 /// `plan_limit_reached`).
@@ -978,6 +1164,9 @@ crate::conformance!(
     agents_belong_to_their_owner,
     a_scope_subtree_stays_in_the_tenant,
     the_agent_limit_holds,
+    reenabling_counts_against_the_agent_limit,
+    counted_agent_writes_wait_for_the_limit_lock,
+    registrations_and_a_smaller_plan_never_end_over_the_limit,
     guests_cannot_use_up_the_tenant_agent_limit,
     guests_register_no_agents_while_guests_are_off,
     keys_exchange_for_short_tokens,

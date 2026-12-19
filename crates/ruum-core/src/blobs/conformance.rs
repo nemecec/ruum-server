@@ -1001,3 +1001,73 @@ async fn postgres_content_store_conforms(pool: PgPool) {
         .await
         .unwrap();
 }
+
+/// Card PLAN-2, T-314: the commit of an upload waits while the limit lock of the tenant is held
+/// (a plan change or a counted write), and then checks the storage quota again under the plan
+/// written meanwhile: an upload admitted on a larger plan is refused at its commit when the
+/// smaller plan has no room for it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_file_commit_waits_for_the_limit_lock(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    // The space uses exactly the storage of the free plan (5 GiB), on the personal plan.
+    let free = crate::tenants::tenant_limits(crate::tenants::Plan::Free, 1).storage_bytes;
+    sqlx::query("update nodes set size_bytes = $2 where id = $1")
+        .bind(h.docs.0)
+        .bind(free)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let start = |name: &'static str| {
+        let (t, owner) = (t.clone(), owner.clone());
+        let docs = h.docs;
+        async move {
+            let data = name.as_bytes();
+            let req = request(new_file(docs, name, OnConflict::Fail), data);
+            let up = t.create_upload(&owner, req.clone()).await.unwrap();
+            let mut off = 0usize;
+            for c in &req.chunks {
+                let part = Bytes::copy_from_slice(&data[off..off + c.size as usize]);
+                off += c.size as usize;
+                if up.missing.contains(&c.hash) {
+                    t.put_chunk(&owner, up.id, c.hash, part).await.unwrap();
+                }
+            }
+            up.id
+        }
+    };
+    let held = start("held.txt").await;
+    let later = start("later.txt").await;
+    // A plan change holds the lock and moves the space to Free.
+    let mut lock = h.pool.begin().await.unwrap();
+    sqlx::query("select 1 from tenants where id = $1 for no key update")
+        .bind(h.tenant.0)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let (tt, o) = (t.clone(), owner.clone());
+    let done = tokio::spawn(async move { tt.complete_upload(&o, held).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!done.is_finished(), "the commit waits for the lock");
+    sqlx::query("update tenants set plan = 'free' where id = $1")
+        .bind(h.tenant.0)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), done)
+        .await
+        .expect("the commit goes on")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded, "{e:?}");
+    // Back on Personal, an upload commits.
+    sqlx::query("update tenants set plan = 'personal' where id = $1")
+        .bind(h.tenant.0)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    t.complete_upload(&owner, later).await.unwrap();
+}
