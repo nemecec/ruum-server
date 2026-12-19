@@ -61,6 +61,18 @@ pub fn check_discard(node: &Node, ctx: &Context, has_children: bool) -> Result<(
     Ok(())
 }
 
+/// Whether a trashed node is the trash of a discard of `ctx.actor` that stopped before its purge
+/// (card REPORT-4, Kimi re-check 2): its own trash root, made and changed last by `ctx.actor`
+/// (a restore or a trash by anyone else changes `updated_by`).
+pub fn discard_stopped_after_trash(node: &Node, trash_root: Option<NodeId>, ctx: &Context) -> bool {
+    node.tenant_id == ctx.tenant
+        && node.kind == NodeKind::Typed
+        && node.trashed_at.is_some()
+        && trash_root == Some(node.id)
+        && node.created_by == ctx.actor
+        && node.updated_by == ctx.actor
+}
+
 /// The `409` of [`check_discard`].
 pub fn not_discardable() -> Error {
     conflict(

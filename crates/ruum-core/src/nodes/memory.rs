@@ -1504,6 +1504,16 @@ impl NodeStore for MemoryNodeStore {
 
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
         let row = self.row(ctx.tenant, id)?;
+        // A discard of this actor that stopped between its trash and its purge goes on.
+        if rules::discard_stopped_after_trash(&row.node, row.trash_root, ctx) {
+            let _w = self.writes.lock().await;
+            let now = self.row(ctx.tenant, id)?;
+            if !rules::discard_stopped_after_trash(&now.node, now.trash_root, ctx) {
+                return Err(rules::not_discardable());
+            }
+            self.purge_root(ctx, id, false).await?;
+            return Ok(());
+        }
         let has_children = self.st().children(ctx.tenant, id).next().is_some();
         rules::check_discard(&row.node, ctx, has_children)?;
         // The revision read here: a change in between refuses the trash (`412`), and a node
