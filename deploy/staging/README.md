@@ -1321,6 +1321,9 @@ The report widget button stays **off by default** (`reports.widgetEnabled: false
 `ruum-gateway`). The staging edge already routes `https://staging.ruum.space/.ruum-report/*` to
 `ruum-gateway` and serves `/report`, `/report/*` and `/r` with `Referrer-Policy: no-referrer` and
 `Content-Security-Policy: frame-ancestors 'none'` (cards G-4 and U-4b, backlog T-238).
+`ops/report-headers-check.sh` checks these headers on the live edge, and that the gateway answers
+`/.ruum-report/*` with its own `no-referrer` and `no-store`; `status.sh --checks` runs it (backlog
+T-242, card REPORT-4).
 
 Before turning the widget on for a test app on staging:
 
