@@ -288,6 +288,11 @@ struct Cold {
 }
 
 async fn cold_world(caps: Caps) -> Cold {
+    cold_world_with(caps, CORE_WAIT).await
+}
+
+/// [`cold_world`] whose core waits `core_wait` for a wake before it answers `starting`.
+async fn cold_world_with(caps: Caps, core_wait: Duration) -> Cold {
     let registry = MemoryRegistry::new();
     let driver = Arc::new(SlowDriver::new(registry.clone()));
     let ports = Arc::new(Ports::default());
@@ -303,7 +308,7 @@ async fn cold_world(caps: Caps) -> Cold {
         s.sandboxes = Some(Arc::new(
             SandboxDirectory::new(s.apps.store().clone(), driver, locator)
                 .with_spec_maker(spec)
-                .with_wait(CORE_WAIT),
+                .with_wait(core_wait),
         ));
     });
     let w = World::with_services(
@@ -486,7 +491,7 @@ async fn a_wake_past_the_deadline_fails_cleanly() {
     assert!(r.text().contains("starting"), "{}", r.text());
     assert!(r.header("retry-after").is_some());
     assert!(
-        took >= Duration::from_millis(1000) && took < Duration::from_millis(4500),
+        took >= Duration::from_millis(1000) && took < Duration::from_millis(2600),
         "held {took:?} for a 2 s deadline"
     );
     assert_eq!(c.ports.hits(), 0);
@@ -504,6 +509,39 @@ async fn a_wake_past_the_deadline_fails_cleanly() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(ok, "the app never came up");
+}
+
+/// Kimi review of INT-COLD, finding 1: a question to the core that is still waiting for the
+/// wake at the call's deadline is cut there. The core waits 1.5 s before it answers `starting`;
+/// with a 2 s deadline the second question would end at about 3.1 s. The caller gets the
+/// `503` "starting" at the deadline, with no audit record, no telemetry row and no held call
+/// left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_core_question_in_flight_ends_at_the_deadline() {
+    let c = cold_world_with(
+        Caps {
+            call_deadline: Duration::from_secs(2),
+            ..Caps::default()
+        },
+        Duration::from_millis(1500),
+    )
+    .await;
+    let (sa, sb, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    c.driver.set_delay(Duration::from_secs(10));
+    let t = Instant::now();
+    let r = w.send(call(w, &sa, "/slow")).await.unwrap();
+    let took = t.elapsed();
+    refused_with(&r, 503, "unavailable", "a core question past the deadline");
+    assert!(r.text().contains("starting"), "{}", r.text());
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_millis(2600),
+        "held {took:?} for a 2 s deadline"
+    );
+    assert_eq!(c.ports.hits(), 0);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert!(call_rows(w, &sb, &sa).await.is_empty());
+    assert!(targeting(&hops(w, &sa, None).await, sb.app).is_empty());
 }
 
 /// Card INT-COLD, item 2: a called app that does not listen within the call's deadline gives

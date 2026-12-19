@@ -36,7 +36,9 @@
 //! - While the core answers `starting`, it asks again after a pause that grows from
 //!   [`WAKE_RETRY_FIRST`] to [`WAKE_RETRY_MAX`]. The core writes no audit record and gives no
 //!   ticket for a `starting` answer, so the call still has one audit record and one telemetry
-//!   row. Each question counts against the caller's rate of checks (`apps::call_rates`).
+//!   row. Each question counts against the caller's rate of checks (`apps::call_rates`). A
+//!   question after the first is cut at the deadline (the core waits up to its own `WAKE_WAIT`
+//!   before it answers `starting`).
 //! - A called app whose instance runs but does not listen yet refuses the connection. A
 //!   refused connection sent nothing to the app, so the gateway connects again after a pause
 //!   that grows from [`CONNECT_RETRY_FIRST`] to [`CONNECT_RETRY_MAX`]. Any other failure is not
@@ -405,11 +407,24 @@ async fn handle_inner(
     let mut hold: Option<crate::limits::CallHeld> = None;
     let mut pause = WAKE_RETRY_FIRST;
     let answer = loop {
-        let answer = rt
-            .core
-            .call_api(&a.token, &query)
-            .await
-            .map_err(api::core_failed)?;
+        let question = rt.core.call_api(&a.token, &query);
+        let answer = if hold.is_none() {
+            // The first question: bounded by the core client's timeout, as before card INT-COLD.
+            question.await.map_err(api::core_failed)?
+        } else {
+            // A held call asks again only within its deadline (Kimi review of INT-COLD, finding
+            // 1): the core may wait up to its own `WAKE_WAIT` before it answers `starting`. A
+            // question cut at the deadline is the `starting` answer it was waiting for; the core
+            // may have recorded the hop just before (the same as a core answer that comes too
+            // late for the core client's timeout), but the called app gets no request.
+            match tokio::time::timeout_at(started + deadline, question).await {
+                Ok(answer) => answer.map_err(api::core_failed)?,
+                Err(_) => {
+                    wake_past_deadline(&a, started);
+                    break ApiCallAnswer::Starting;
+                }
+            }
+        };
         if !matches!(answer, ApiCallAnswer::Starting) {
             break answer;
         }
@@ -426,13 +441,7 @@ async fn handle_inner(
             }
         }
         if tokio::time::Instant::now() + pause >= started + deadline {
-            tracing::info!(
-                target: "ruum::runtime_api",
-                tenant = %a.caller.tenant_id,
-                caller_app = %a.caller.app_id,
-                waited_ms = started.elapsed().as_millis() as u64,
-                "the called app did not wake within the call's deadline"
-            );
+            wake_past_deadline(&a, started);
             break answer;
         }
         tokio::time::sleep(pause).await;
@@ -635,6 +644,18 @@ struct Allowed {
     deadline: Duration,
     /// The call's place among the held calls, when it was held while the app woke.
     hold: Option<crate::limits::CallHeld>,
+}
+
+/// The called app did not wake within the call's deadline (card INT-COLD): the caller gets the
+/// `starting` error.
+fn wake_past_deadline(a: &api::Authed, started: tokio::time::Instant) {
+    tracing::info!(
+        target: "ruum::runtime_api",
+        tenant = %a.caller.tenant_id,
+        caller_app = %a.caller.app_id,
+        waited_ms = started.elapsed().as_millis() as u64,
+        "the called app did not wake within the call's deadline"
+    );
 }
 
 /// The bound of held calls refused to hold one more (card INT-COLD): the call gets the error
