@@ -6176,7 +6176,7 @@
     },
     "platform.plan.changed": {
       "description": "Ruum admin console, plan dialog. Warning when another change of the plan came first.",
-      "tone": "warning",
+      "tone": "calm",
       "maxLength": 120
     },
     "platform.plan.confirm": {
@@ -6196,7 +6196,7 @@
     },
     "platform.plan.lower": {
       "description": "Ruum admin console, plan dialog. Warning above the list of limits that the smaller plan makes lower; the admin can still confirm.",
-      "tone": "warning",
+      "tone": "calm",
       "maxLength": 260
     },
     "platform.plan.lower.item": {
@@ -6211,7 +6211,7 @@
     },
     "platform.plan.over": {
       "description": "Ruum admin console, plan dialog. Error above the list of counts over the smaller plan; the change is refused.",
-      "tone": "error",
+      "tone": "calm",
       "maxLength": 160
     },
     "platform.plan.over.item": {
