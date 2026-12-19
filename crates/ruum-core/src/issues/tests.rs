@@ -3648,6 +3648,37 @@ fn later_links_are_bounded_and_known_links_still_checked() {
     assert!(c.to_manifest().unwrap()["links"].get("later").is_none());
 }
 
+/// Review of REPORT-4: the shipped `issue.schema.json` itself (not only `check_schema`, which
+/// strips later keys first) accepts a stored manifest with later `links` keys, so a reader that
+/// validates against the contract agrees with this release; a key that is not snake_case is
+/// still refused by the contract.
+#[test]
+fn the_issue_contract_accepts_later_links() {
+    let with = |links: Value| {
+        json!({
+            "title": "t",
+            "status": "open",
+            "source": "report",
+            "template_ref": { "template_id": "gallery:bug", "version": "1.0.0" },
+            "links": links,
+        })
+    };
+    let good =
+        with(json!({ "error_reference": "7K3QX9M2AB", "next_link": "x", "later_2": {"a": 1} }));
+    check_schema(&good).unwrap();
+    assert!(schema_validator().is_valid(&good));
+    for k in ["Next", "next-link", "1st", &"k".repeat(65)] {
+        let mut l = Map::new();
+        l.insert(k.to_string(), json!("x"));
+        assert!(
+            !schema_validator().is_valid(&with(Value::Object(l))),
+            "key {k:?}"
+        );
+    }
+    // The known keys keep their rules in the contract too.
+    assert!(!schema_validator().is_valid(&with(json!({ "fingerprint": 7, "next_link": "x" }))));
+}
+
 /// A report of `reporter` on `visit_id` that includes the field `customer` and holds the raw copy.
 fn t231_report(w: &World, visit_id: &str, reporter: &str) -> FileReport {
     let mut fields = Map::new();
