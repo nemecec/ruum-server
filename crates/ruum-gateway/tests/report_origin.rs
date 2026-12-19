@@ -9,9 +9,10 @@ mod support;
 use support::*;
 
 use ruum_core::apps::settings::SettingsInput;
-use ruum_gateway::reports::ReportLimits;
+use ruum_gateway::reports::{MemoryReportStore, PgReportStore, ReportLimits, ReportStore};
 use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Req};
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 const PLATFORM: &str = "ruum.localhost";
@@ -51,7 +52,8 @@ fn state() -> String {
 async fn report_session(w: &World, host: &str, cookies: &str) -> (String, String, String) {
     let st = state();
     let mut req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
-        .header("Sec-Fetch-Mode", "navigate");
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document");
     if !cookies.is_empty() {
         req = req.header("Cookie", cookies);
     }
@@ -385,7 +387,8 @@ async fn bare_handoff(w: &World, host: &str) -> u16 {
     send(
         w,
         Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
-            .header("Sec-Fetch-Mode", "navigate"),
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document"),
     )
     .await
     .status
@@ -535,4 +538,229 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
     let r = file(&w, &report, &csrf, &[("description", "fourth")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
     assert_eq!(w.app_reports(&a).await.unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------- replicas
+
+/// A request to the gateway replica at `addr`.
+async fn send_at(addr: std::net::SocketAddr, req: Req) -> gateway::Resp {
+    gateway::http::send(addr, &req, Duration::from_secs(20))
+        .await
+        .expect("gateway response")
+}
+
+/// The handoff on the replica `first`: the code, the state and the visit cookie header.
+async fn handoff_at(first: std::net::SocketAddr, host: &str) -> (String, String, String) {
+    let st = state();
+    let h = send_at(
+        first,
+        Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document"),
+    )
+    .await;
+    assert_eq!(h.status, 302, "{}", h.text());
+    let location = url::Url::parse(h.header("location").unwrap()).unwrap();
+    let code = location
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let visit = cookie_value(&h, "__Host-ruum_visit")
+        .map(|v| format!("__Host-ruum_visit={v}"))
+        .unwrap_or_default();
+    (code, st, visit)
+}
+
+/// `createReportSession` on the replica `at`.
+async fn redeem_at(at: std::net::SocketAddr, code: &str, st: &str) -> gateway::Resp {
+    send_at(
+        at,
+        Req::post(PLATFORM, "/.ruum-report/v1/session")
+            .header("Cookie", &format!("__Host-ruum_report_state={st}"))
+            .json(&json!({ "code": code, "state": st })),
+    )
+    .await
+}
+
+/// A report session made by a handoff on `first` and redeemed on `second`: the report cookie
+/// header and the CSRF token.
+async fn session_across(
+    first: std::net::SocketAddr,
+    second: std::net::SocketAddr,
+    host: &str,
+) -> (String, String) {
+    let (code, st, _) = handoff_at(first, host).await;
+    let r = redeem_at(second, &code, &st).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let cookie = cookie_value(&r, "__Host-ruum_report").unwrap();
+    let csrf = r.json().unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (format!("__Host-ruum_report={cookie}"), csrf)
+}
+
+async fn preview_at(at: std::net::SocketAddr, cookie: &str, csrf: &str) -> gateway::Resp {
+    send_at(
+        at,
+        Req::get(PLATFORM, "/.ruum-report/v1/preview")
+            .header("Cookie", cookie)
+            .header("Ruum-Report-Csrf", csrf),
+    )
+    .await
+}
+
+async fn file_at(
+    at: std::net::SocketAddr,
+    cookie: &str,
+    csrf: &str,
+    description: &str,
+) -> gateway::Resp {
+    let (ct, body) = form(&[("description", description)]);
+    send_at(
+        at,
+        Req::post(PLATFORM, "/.ruum-report/v1/reports")
+            .header("Cookie", cookie)
+            .header("Ruum-Report-Csrf", csrf)
+            .header("Content-Type", &ct)
+            .body(body),
+    )
+    .await
+}
+
+/// Card GW-SHARED (backlog T-235): a report that starts on one gateway replica goes on and ends
+/// on the other: the code made on A is redeemed on B (once), the session made on B previews and
+/// files on A, and the filed report ends the session on both. The app's limit counts the
+/// reports of both replicas together.
+async fn replicas_share_reports(w: &World) {
+    let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
+    let (app, host) = public_app(w, "plaza", "board").await;
+    // The code of A, redeemed on B; a second try on A finds it spent.
+    let (code, st, _) = handoff_at(a, &host).await;
+    let r = redeem_at(b, &code, &st).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(redeem_at(a, &code, &st).await.status, 400, "a spent code");
+    // The session of B previews on A and on B, and files on A.
+    let (cookie, csrf) = session_across(a, b, &host).await;
+    let p = preview_at(a, &cookie, &csrf).await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    assert_eq!(preview_at(b, &cookie, &csrf).await.status, 200);
+    // The CSRF token is checked on every replica.
+    assert_eq!(preview_at(b, &cookie, "guess").await.status, 403);
+    let r = file_at(a, &cookie, &csrf, "filed across replicas").await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // The report ended the session on both replicas.
+    assert_eq!(preview_at(b, &cookie, &csrf).await.status, 401);
+    assert_eq!(preview_at(a, &cookie, &csrf).await.status, 401);
+    // The app's bucket (2 reports) counts both replicas: one more on B, then A refuses.
+    let (cookie, csrf) = session_across(b, a, &host).await;
+    assert_eq!(file_at(b, &cookie, &csrf, "second").await.status, 201);
+    let (cookie, csrf) = session_across(a, b, &host).await;
+    let r = file_at(a, &cookie, &csrf, "third").await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    let (cookie, csrf) = session_across(b, a, &host).await;
+    assert_eq!(file_at(b, &cookie, &csrf, "fourth").await.status, 429);
+    assert_eq!(w.app_reports(&app).await.unwrap().len(), 2);
+}
+
+fn two_replica_limits() -> ReportLimits {
+    ReportLimits {
+        reports_per_app: 2,
+        ..ReportLimits::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_starts_on_one_replica_and_ends_on_another() {
+    let store: Arc<dyn ReportStore> = Arc::new(MemoryReportStore::new());
+    let w = World::with(Opts {
+        report_limits: Some(two_replica_limits()),
+        report_store: Some(store.clone()),
+        replica_store: Some(store),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    replicas_share_reports(&w).await;
+}
+
+/// The control of the case above: two replicas that keep the state each in their own process
+/// (the state before card GW-SHARED) lose the code of the other replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicas_without_a_shared_store_lose_the_handoff() {
+    let w = World::with(Opts {
+        replica_store: Some(Arc::new(MemoryReportStore::new())),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.unwrap());
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let (code, st, _) = handoff_at(a, &host).await;
+    assert_eq!(redeem_at(b, &code, &st).await.status, 400);
+}
+
+/// Codes and sessions expire on every replica: a code of A is refused on B after its life, and
+/// a session of A answers 401 on B after its life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codes_and_sessions_expire_on_every_replica() {
+    let store: Arc<dyn ReportStore> = Arc::new(MemoryReportStore::new());
+    let w = World::with(Opts {
+        report_store: Some(store.clone()),
+        replica_store: Some(store),
+        report_session_ttl: Some(Duration::from_secs(2)),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.unwrap());
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let (code, st, _) = handoff_at(a, &host).await;
+    let (cookie, csrf) = session_across(a, b, &host).await;
+    assert_eq!(preview_at(b, &cookie, &csrf).await.status, 200);
+    // The world's codes live 2 s, its sessions 2 s here.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        redeem_at(b, &code, &st).await.status,
+        400,
+        "an expired code"
+    );
+    assert_eq!(
+        preview_at(a, &cookie, &csrf).await.status,
+        401,
+        "an expired session"
+    );
+}
+
+/// The same on Postgres (migration 0044): two stores on two pools of one database, as two
+/// replicas with two processes have.
+#[sqlx::test(migrations = "../../migrations")]
+async fn replicas_share_reports_through_postgres(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [5u8; 32])
+            .unwrap();
+    let second = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let w = World::with(Opts {
+        report_limits: Some(two_replica_limits()),
+        report_store: Some(Arc::new(PgReportStore::new(pool.clone(), &tokens))),
+        replica_store: Some(Arc::new(PgReportStore::new(second, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    replicas_share_reports(&w).await;
+    // Another tenant's buckets are its own: its report goes through on the full store.
+    let (a, b) = (w.gateway, w.gateway2.unwrap());
+    let (_, other) = public_app(&w, "market", "stall").await;
+    let (cookie, csrf) = session_across(b, a, &other).await;
+    assert_eq!(
+        file_at(a, &cookie, &csrf, "another tenant").await.status,
+        201
+    );
 }

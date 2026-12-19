@@ -3,6 +3,6 @@
 # report page set before the handoff (a code that leaks through a referrer or a log is useless).
 DESCRIPTION="createReportSession ignores the state cookie"
 FILE="crates/ruum-gateway/src/reports.rs"
-PERL='s/        \|\| !cookie_ok\n/        || (false && !cookie_ok)\n/'
+PERL='s/\|\| !cookie_ok \{/|| (false \&\& !cookie_ok) {/'
 TESTS="-p ruum-gateway --test t6_world"
 PLACEHOLDER=0

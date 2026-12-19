@@ -3,6 +3,6 @@
 # app cannot collect a code (Sec-Fetch-Mode navigate only).
 DESCRIPTION="the report handoff answers a fetch of an app script"
 FILE="crates/ruum-gateway/src/reports.rs"
-PERL='s/    if navigate != \["navigate"\] \{/    if false && navigate != ["navigate"] {/'
+PERL='s/    if only\("sec-fetch-mode"\) != \["navigate"\] \{/    if false \&\& only("sec-fetch-mode") != ["navigate"] {/'
 TESTS="-p ruum-gateway --test t6_world"
 PLACEHOLDER=0

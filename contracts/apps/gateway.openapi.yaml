@@ -227,7 +227,9 @@ paths:
         session (or, on a public app, the visit cookie), makes a one-time code bound to the app,
         the deployment, the session or visit and `state`, and redirects to
         `<platform origin>/report/callback?code=...&state=...`. A request with `Sec-Fetch-Mode`
-        other than `navigate` is refused, so a script of the app cannot collect a code.
+        other than `navigate` is refused, so a script of the app cannot collect a code; so is a
+        request with `Sec-Fetch-Dest` other than `document`, so a frame cannot collect one
+        either. Any gateway replica redeems the code.
       security:
         - appSession: []
         - {}

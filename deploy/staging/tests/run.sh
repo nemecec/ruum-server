@@ -3062,6 +3062,15 @@ grep -qF '[[ "$hsts" == max-age=*includeSubDomains* && "$hsts" != *preload* ]]' 
 # redirect to the sign-in fails); the check reads only public endpoints, so no live run here.
 grep -qF '[[ "$code" != 200 ]]' "$sa" && grep -qF 'STG_SMOKE_NODE22_BODY' "$sa" && grep -qF 'STG_SMOKE_NODE22_PUBLIC' "$sa" &&
   ok "the node22 smoke check wants 200 and the expected text from a public test app" || bad "the node22 smoke check does not check a public app's answer"
+# Card GW-SHARED: the report handoff across two gateway pods (offline: syntax, the SKIP without a
+# report host, no value printed, both orders and the frame refusal are there).
+rr="$STG/ops/report-replicas-check.sh"
+bash -n "$rr" && ok "report-replicas-check.sh parses" || bad "report-replicas-check.sh does not parse"
+out="$(RUUM_REPORT_HOST= RUUM_SECRETS_FILE=/nonexistent bash "$rr" 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" == SKIP* ]] && ok "report-replicas-check.sh skips without a report host" || bad "report-replicas-check.sh without a report host: exit $rc, $out"
+grep -qF 'round "$A" "$B"' "$rr" && grep -qF 'round "$B" "$A"' "$rr" && grep -qF 'Sec-Fetch-Dest: ${3:-document}' "$rr" &&
+  ok "report-replicas-check.sh checks both orders of the two pods and a frame" || bad "report-replicas-check.sh lost an order or the frame case"
+grep -nE 'echo .*\$(code|cookie|csrf)|printf .*\$(code|cookie|csrf)' "$rr" >/dev/null && bad "report-replicas-check.sh prints a code, cookie or token" || ok "report-replicas-check.sh prints no code, cookie or token"
 if [[ $have_docker == 1 ]]; then
   gg="$STG/k8s/sql/ruum-gateway-grants.sql"
   pgc="ruum-stg-gw-grants-$$"
@@ -3089,6 +3098,12 @@ if [[ $have_docker == 1 ]]; then
     expect 3 "the gateway grants fail when ruum_gateway may execute another security definer function" ggrants
     pq -d ruum -c "set role ruum" -c "revoke all on function other_definer() from public" >/dev/null
     expect 0 "... and pass again once only the host lookup is left" ggrants
+    # Card GW-SHARED (migration 0044): the report state functions are the gateway's too.
+    pq -d ruum -c "set role ruum" \
+      -c "create function ruum_gateway_report_sweep(p integer) returns bigint language sql security definer set search_path = pg_catalog, pg_temp as \$\$ select 0::bigint \$\$" \
+      -c "revoke all on function ruum_gateway_report_sweep(integer) from public" >/dev/null
+    expect 0 "the gateway grants apply with a report state function (migration 0044)" ggrants
+    expect 0 "ruum_gateway executes ruum_gateway_report_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_report_sweep(1)"
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants
     docker rm -f "$pgc" >/dev/null 2>&1

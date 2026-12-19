@@ -13,7 +13,8 @@
 //!   of `ruum-server`), never reachable from the internet.
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
-//!   `ruum_partner_key_lookup` (migration 0034) and `ruum_app_domain_lookup` (migration 0038).
+//!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
+//!   the seven `ruum_gateway_report_*` functions of the report state (migration 0044).
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.
@@ -36,7 +37,11 @@
 //! - The report origin (card G-4): `RUUM_GATEWAY_REPORT_ORIGIN` (default the platform URL): the
 //!   platform origin whose `/.ruum-report/v1/` paths Caddy routes to the gateway and whose
 //!   `/report/callback` gets the handoff code. The report calls to the core use the credential of
-//!   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`; without it they fail closed (`503`).
+//!   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`; without it they fail closed (`503`). The handoff codes,
+//!   report sessions and report limit windows live in Postgres (card GW-SHARED: the functions
+//!   of migration 0044 through `RUUM_GATEWAY_DATABASE_URL`), so every replica shares them;
+//!   their payloads are sealed with a key derived from the user-token key, which every replica
+//!   holds. A sweep every minute deletes what expired.
 //! - Custom domains (card W-5): `RUUM_GATEWAY_CUSTOM_DOMAINS` (`on`/`off`, default `off`): the
 //!   gateway resolves hosts outside the apps domain through `ruum_app_domain_lookup`. Off, every
 //!   such host gets the gateway's `404` at once, with no lookup (the chart turns it on with
@@ -47,7 +52,7 @@ use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::partner::PgPartnerKeyLookup;
 use ruum_gateway::proxy::ProxyConfig;
-use ruum_gateway::reports::{HttpReportCore, ReportConfig};
+use ruum_gateway::reports::{HttpReportCore, PgReportStore, ReportConfig};
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::static_files::HttpSiteFiles;
 use ruum_gateway::telemetry::{HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink};
@@ -165,6 +170,7 @@ async fn run() -> Result<(), String> {
     let report_config = ReportConfig::of_platform_url(&report_origin)
         .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
     let report_core = HttpReportCore::new(&internal, report_token).map_err(|e| e.to_string())?;
+    let report_store = Arc::new(PgReportStore::new(pool.clone(), &tokens));
     let telemetry_config = TelemetryConfig {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
         ..TelemetryConfig::default()
@@ -185,12 +191,14 @@ async fn run() -> Result<(), String> {
             .with_sandboxes(Arc::new(sandboxes), hold_config()?)
             .with_proxy(proxy_config()?)
             .with_telemetry(telemetry_sink, telemetry_config)
-            .with_reports(report_config, Arc::new(report_core)),
+            .with_reports(report_config, Arc::new(report_core))
+            .with_report_store(report_store),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
     ruum_gateway::spawn_metrics_flusher(gw.clone(), Duration::from_secs(5));
+    ruum_gateway::reports::spawn_report_sweeper(gw.clone(), Duration::from_secs(60));
     tracing::info!(addr = %bind, "the app gateway listens");
     ruum_gateway::serve(listener, gw)
         .await
