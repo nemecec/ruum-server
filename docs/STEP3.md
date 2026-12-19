@@ -890,7 +890,33 @@ do not federate in the first version of federation (typed nodes are read-only pl
   sets `Referrer-Policy: no-referrer` and `frame-ancestors 'none'` on `/report`, `/report/*` and
   `/r`; the Vite dev and preview servers do the same (`web/report-headers.ts`). The report widget
   stays off (`reports.widgetEnabled: false`, `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` default off;
-  P-204) until T-235, T-241 and T-242 are done.
+  P-204) until the rest of T-235 is done (the visit map per replica, T-325; the error-group
+  link); T-241 and T-242 are done (run 38).
+- **Reports across gateway replicas (GW-SHARED, run 38; provisional, P-232)**: the handoff
+  codes (60 s), the report sessions (15 min) and the report limit windows live in the platform's
+  Postgres (migration 0045, tables `gateway_report_pending` and `gateway_report_windows`), which
+  every gateway replica reaches through nine `SECURITY DEFINER` functions `ruum_gateway_report_*`;
+  the role `ruum_gateway` still reads and writes no table. Keys are BLAKE3 hashes of the code or
+  the cookie; the payload is sealed (AES-256-GCM, a key derived from the user-token seed, bound
+  to kind, key and tenant). Each map is bounded in all and per tenant; a full map lets go only
+  the requesting tenant's own oldest entry or window, or refuses that tenant (`429` for a
+  window) when it holds none (T-234 now also for windows). A session is claimed while its report
+  is filed, so it files once on any replica. The store has its own pool (4 connections, 2 s
+  waits; the functions that take the advisory locks set `lock_timeout` 2 s); a stuck store gives
+  `503` on report paths and never slows the host lookups. The handoff needs
+  `Sec-Fetch-Dest: document` as well as `Sec-Fetch-Mode: navigate`. `MemoryReportStore` keeps
+  the same rules for tests and a gateway without a database. Still per replica: the visit map
+  (T-325).
+- **Atomic report filing (REPORT-4, run 38; provisional, P-233)**: `file_report` picks the issue
+  ID first, holds the raw copy, writes the issue and then its `issue_reports` row; on a failure
+  it removes the issue again (`NodeStore::discard_created`: only a typed node of the tenant that
+  the app made, nobody else touched and that has no children) and releases the hold. A row is
+  written only for a live issue younger than 5 minutes; the report sweep removes `report` issues
+  without a row after 15 minutes when nobody else touched them. `links` keys of a later release
+  are kept through every rewrite (at most 16 snake_case keys, 4 KiB; `issue.schema.json` allows
+  them, T-239). The e2e stack runs a real gateway, and `web/e2e/reportGateway.e2e.ts` walks the
+  real handoff (T-241); `deploy/staging/ops/report-headers-check.sh` checks the live report
+  headers in `status.sh --checks` (T-242).
 - **Revealed values and agents** (review S2): a reporter's `include` or reveal shows the value to
   people with `edit`; agents that work on the issue see the pseudonym, unless the consent text
   says otherwise.
@@ -1423,10 +1449,27 @@ limits** (versions kept, trash and preview days, app memory and instances, telem
 later, so they need a confirmation: the first answer is `409 plan_lower_limits` with the list and
 `details.confirmation` (SHA-256 of the plans and the exact list), and the admin sends that value
 back. A move from Free lists `version_count` (Free keeps versions 30 days with no count). The
-same plan again is `200` with no write. The count check is not atomic with the write (T-314);
-agent re-enable skips the agent limit (T-315, pre-existing); a confirmed downgrade deletes
-versions over the new limits at the next save of each file with only the audit entry as notice
-(T-316).
+same plan again is `200` with no write.
+
+**Plan limits under races (card PLAN-2, run 38; provisional, P-231).** The tenant row is the
+limit lock. Every count-increasing write that a plan limits takes it and reads the plan under
+it: agent registration and re-enable (a re-enabled agent now counts against the limit, T-315),
+member accept and role change in one transaction (`for no key update`); app, database, branch
+and restore-as-new create hold it in a transaction of its own (`LimitHold`: its own connection,
+at most 8 per process, one turn per tenant, a 20 s wait, then `409` "busy" with
+`Retry-After: 5`; idle 60 s and statement 30 s backstops) from the count until the row is
+written, never during provisioning; file commits take it `for share` and check the storage
+quota again under it. The plan change takes the site lock (only when storage gets lower), then
+the hold, and counts, checks and writes under it, so no space ends above a limit after a
+concurrent create (T-314). **Not yet for typed copies**: `copyNode` of an app or a database
+counts nothing (pre-existing, T-319). A lowered version limit gets **a grace of 30 days**
+(migration 0044, `tenants.version_grace_until`, `_days`, `_count`): until the date the version
+policy keeps the plan before's version limits, then older versions go at the next save of each
+file; the `409 plan_lower_limits` carries `details.versions_kept_days`, the audit entry
+`data.versions_kept_until`, and the activity log and the dialog show the date (T-316). The
+dialog says when each lower limit acts (T-317). Release rule of migration 0044: no plan change
+that lowers a version limit during the rollout, and no rollback to the release before while a
+grace is active.
 
 ## The areas
 
@@ -2690,6 +2733,33 @@ is held while it wakes (live proof after the test caller is deployed again, T-31
 unchanged (the M3 benchmark over MCP needs M-2b and a person, P-173). **M4 reports**: **8 of 8
 parts built** (unchanged since run 30); the end-to-end run with a real gateway is open (T-241)
 and the report widget stays off (P-204); run 37 adds nothing to M4.
+
+Choices of run 38 (PLAN-2, REPORT-4, GW-SHARED; provisional, `docs/digests/2026-12-23-run38.md`):
+
+- **Migrations 0044** (PLAN-2, `0044_tenant_version_grace.sql`: three nullable columns on
+  `tenants`) and **0045** (GW-SHARED, `0045_gateway_report_state.sql`: two tables and nine
+  functions; numbered 0044 on its branch, renumbered at the integration). Both expand only.
+  Contract changes are additive: `409` on `registerAgent`, `enableAgent`, `oauthConsent` and
+  `putContent`; `details.versions_kept_days` in the admin contract; later `links` keys in
+  `issue.schema.json`; one sentence on `handOffAppReport`.
+- **PLAN-2**: the tenant row is the limit lock; a grace of 30 days for version history after a
+  downgrade (P-231). See "Plan limits under races" in "Costs and metering".
+- **REPORT-4**: atomic filing by a preallocated ID and a compensating path (P-233). See "Atomic
+  report filing" in "Issues and reports".
+- **GW-SHARED**: the shared report store is the platform's Postgres through narrow functions of
+  the gateway's role, not a core route and no new service (P-232). The integration raised the
+  role's `connectionLimit` from 32 to 40 (12 connections per pod, T-327).
+- **Not accepted**: none. PLAN-2's and GW-SHARED's last Kimi re-checks owe a verdict (Kimi
+  monthly limit, T-324): they run on the integrated `main` before the release.
+
+Milestones after run 38: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (since run 30); run 38 closes
+four of the widget's preconditions: atomic filing (T-231), the release before keeps later links
+(T-239), the real-gateway browser run (T-241) and the live header check (T-242), and most of
+T-235 (codes, sessions and windows shared by the replicas). Left before the widget switch
+(P-204): the visit map per replica (T-325), the replica check on staging (T-326), measured
+limits (T-232 to T-234), and the open questions P-202 and P-203. Plan limits (C-4) now hold
+under races, except typed copies (T-319).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
