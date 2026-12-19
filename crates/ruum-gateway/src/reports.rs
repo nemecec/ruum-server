@@ -28,15 +28,17 @@
 //! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
 //! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
 //! request that a bucket refuses counts nowhere. A new anonymous visit (no visit cookie yet)
-//! gets no entry of its own, so a client without cookies cannot make an entry per request. A
-//! full window map lets its oldest entry go (review of G-4, finding 2). The codes and sessions
-//! of one tenant may take only [`ReportLimits::pending_per_tenant`] of their map, and a request
-//! never ends a live code or session of another tenant (Kimi review of G-4, round 4, finding
-//! 1): a full map lets go the requesting tenant's own oldest entry, or refuses only that
-//! tenant when it holds none. So the visitors of one tenant can never cancel the reports of
-//! another tenant; to fill a map, at least `max_pending / pending_per_tenant` tenants must
-//! each hold their whole share at once. The codes, the sessions and the windows live in a
-//! [`ReportStore`] that every gateway replica shares (card GW-SHARED, backlog T-235): in
+//! gets no entry of its own, so a client without cookies cannot make an entry per request. The
+//! codes, the sessions and the windows of one tenant may take only
+//! [`ReportLimits::pending_per_tenant`] of their map, and a request never ends a live code,
+//! session or window of another tenant (Kimi review of G-4, round 4, finding 1; Kimi review of
+//! GW-SHARED, round 3): a new window of a tenant that holds its share lets go its own oldest
+//! window, and a full map lets go the requesting tenant's own oldest entry, or refuses only
+//! that tenant when it holds none. So the visitors of one tenant can never cancel the reports
+//! or reset the limits of another tenant; to fill a map, at least
+//! `max_pending / pending_per_tenant` tenants must each hold their whole share at once. The
+//! codes, the sessions and the windows live in a [`ReportStore`] that every gateway replica
+//! shares (card GW-SHARED, backlog T-235): in
 //! production the platform's Postgres through the narrow functions of migration 0044
 //! ([`PgReportStore`]), so a code made on one replica is redeemed on another and the limits
 //! count the requests of all replicas together. The visit-to-trace map and the raw-copy
@@ -247,12 +249,14 @@ pub struct ReportLimits {
     pub reports_per_tenant: u32,
     /// Previews per report session.
     pub previews_per_session: u32,
-    /// The most codes, sessions and window entries the gateway keeps (each map). A full
-    /// window map lets its oldest entry go; a full code or session map lets go the requesting
-    /// tenant's own oldest entry, or refuses only that tenant when it holds none.
+    /// The most codes, sessions and window entries the gateway keeps (each map). A full map
+    /// lets go the requesting tenant's own oldest entry (code, session or window), or refuses
+    /// only that tenant when it holds none.
     pub max_pending: usize,
     /// The most codes (and the most sessions) of one tenant at once: above it only that
-    /// tenant's handoffs and sessions are refused.
+    /// tenant's handoffs and sessions are refused. Also the most windows of one tenant in each
+    /// window map: above it a new window of that tenant lets go its own oldest window (Kimi
+    /// review of GW-SHARED, round 3).
     pub pending_per_tenant: usize,
 }
 
@@ -427,7 +431,14 @@ impl ReportState {
     ) -> StoreResult<bool> {
         let limits = self.limits();
         self.store
-            .admit(tenant, scopes, visitor, limits.window, limits.max_pending)
+            .admit(
+                tenant,
+                scopes,
+                visitor,
+                limits.window,
+                limits.max_pending,
+                limits.pending_per_tenant,
+            )
             .await
     }
 

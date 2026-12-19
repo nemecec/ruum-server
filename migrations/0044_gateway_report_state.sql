@@ -23,8 +23,10 @@
 -- 2. `gateway_report_windows`: the fixed-window counters of the report limits (per visitor, per
 --    app and per tenant). `bucket` is a BLAKE3 hash (of the visit, the pairwise subject, the app
 --    or the tenant), never a cookie or subject. Two maps (`map` 0: apps and tenants, 1:
---    visitors), each bounded by `p_cap`: a full map lets its oldest window go. A request that one
---    bucket refuses counts in none.
+--    visitors), each bounded in all (`p_cap`) and per tenant (`p_tenant_cap`): a new window of a
+--    tenant that holds its share, or of a full map, lets go only that tenant's own oldest window,
+--    or refuses that tenant when it holds none (Kimi review of GW-SHARED, round 3). A request
+--    that one bucket refuses counts in none.
 --
 -- No foreign key to `tenants`: the rows live at most one window (an hour) and every function
 -- and the gateway's sweep delete expired rows; a key would make each handoff lock the tenant
@@ -97,6 +99,9 @@ language plpgsql
 volatile
 security definer
 set search_path = pg_catalog, pg_temp
+-- A wait for the lock below ends with an error after 2 s, so a flood of handoffs cannot hold
+-- the gateway's connections (review of GW-SHARED, finding 1).
+set lock_timeout = '2s'
 as $$
 declare
     v_before text := current_setting('ruum.system', true);
@@ -336,7 +341,12 @@ $$;
 
 -- Counts one request in each bucket (`p_kinds[i]`, `p_buckets[i]`, at most `p_maxes[i]` per
 -- window, in map `p_maps[i]`) only when every bucket has room: `false` and nothing counted
--- otherwise. A new bucket in a full map lets the map's oldest window go.
+-- otherwise. Each map holds at most `p_cap` windows, and at most `p_tenant_cap` of one tenant.
+-- A new bucket of a tenant that holds its share, or of a full map, lets go the requesting
+-- tenant's own oldest window (never one of this request's buckets); when the tenant holds none
+-- to let go, the request is refused. So a tenant never ends another tenant's window (Kimi
+-- review of GW-SHARED, round 3), and to fill a map at least `p_cap / p_tenant_cap` tenants
+-- must each hold their whole share (as for codes and sessions, backlog T-234).
 create function ruum_gateway_report_admit(
     p_tenant uuid,
     p_kinds smallint[],
@@ -344,13 +354,17 @@ create function ruum_gateway_report_admit(
     p_maxes integer[],
     p_maps smallint[],
     p_window_ms integer,
-    p_cap integer
+    p_cap integer,
+    p_tenant_cap integer
 )
 returns boolean
 language plpgsql
 volatile
 security definer
 set search_path = pg_catalog, pg_temp
+-- A wait for the lock below ends with an error after 2 s, so a flood of handoffs cannot hold
+-- the gateway's connections (review of GW-SHARED, finding 1).
+set lock_timeout = '2s'
 as $$
 declare
     v_before text := current_setting('ruum.system', true);
@@ -358,17 +372,21 @@ declare
     v_n integer := coalesce(array_length(p_kinds, 1), 0);
     v_since timestamptz;
     v_cap integer;
-    v_start timestamptz;
+    v_tenant_cap integer;
     v_count integer;
     v_all integer;
+    v_mine integer;
+    v_new integer;
+    v_kept integer;
+    v_evict integer[] := array[0, 0];
     v_done integer;
 begin
     if p_tenant is null or v_n > 8
        or coalesce(array_length(p_buckets, 1), 0) <> v_n
        or coalesce(array_length(p_maxes, 1), 0) <> v_n
        or coalesce(array_length(p_maps, 1), 0) <> v_n
-       or p_window_ms is null or p_window_ms not between 1 and 86400000
-       or p_cap is null then
+       or p_window_ms is null or p_window_ms not between 1 and 3600000
+       or p_cap is null or p_tenant_cap is null then
         raise exception 'ruum_gateway_report_admit: bad input' using errcode = '22023';
     end if;
     for i in 1 .. v_n loop
@@ -377,20 +395,30 @@ begin
            or p_maxes[i] is null or p_maps[i] is null or p_maps[i] not in (0, 1) then
             raise exception 'ruum_gateway_report_admit: bad input' using errcode = '22023';
         end if;
+        -- One bucket once per request.
+        for j in 1 .. i - 1 loop
+            if p_kinds[j] = p_kinds[i] and p_buckets[j] = p_buckets[i] then
+                raise exception 'ruum_gateway_report_admit: bad input' using errcode = '22023';
+            end if;
+        end loop;
     end loop;
     -- At most 100,000 windows in each map, whatever the caller asks.
     v_cap := least(greatest(p_cap, 1), 100000);
+    v_tenant_cap := least(greatest(p_tenant_cap, 1), v_cap);
     perform set_config('ruum.system', 'on', true);
     perform pg_advisory_xact_lock(7262401, 3);
     -- The time after the wait for the lock (Kimi review of GW-SHARED, finding 2).
     v_now := clock_timestamp();
     v_since := v_now - make_interval(secs => p_window_ms::double precision / 1000);
+    -- Expired windows of the request's maps go first.
+    delete from public.gateway_report_windows w
+        where w.map = any (p_maps) and w.window_start <= v_since;
     -- Room in every bucket first: a refused request counts nowhere.
     for i in 1 .. v_n loop
-        select w.window_start, w.count into v_start, v_count
+        select w.count into v_count
             from public.gateway_report_windows w
             where w.tenant_id = p_tenant and w.kind = p_kinds[i] and w.bucket = p_buckets[i];
-        if found and v_start > v_since then
+        if found then
             if v_count >= p_maxes[i] then
                 perform set_config('ruum.system', coalesce(v_before, ''), true);
                 return false;
@@ -400,26 +428,51 @@ begin
             return false;
         end if;
     end loop;
+    -- Room in each map for the request's new buckets, from the tenant's own windows only.
+    for m in 0 .. 1 loop
+        v_new := 0;
+        v_kept := 0;
+        for i in 1 .. v_n loop
+            if p_maps[i] = m then
+                if exists (select 1 from public.gateway_report_windows w
+                           where w.tenant_id = p_tenant and w.kind = p_kinds[i]
+                             and w.bucket = p_buckets[i]) then
+                    v_kept := v_kept + 1;
+                else
+                    v_new := v_new + 1;
+                end if;
+            end if;
+        end loop;
+        continue when v_new = 0;
+        select count(*), count(*) filter (where w.tenant_id = p_tenant)
+            into v_all, v_mine
+            from public.gateway_report_windows w where w.map = m;
+        v_evict[m + 1] := greatest(v_all + v_new - v_cap, v_mine + v_new - v_tenant_cap, 0);
+        if v_evict[m + 1] > v_mine - v_kept then
+            perform set_config('ruum.system', coalesce(v_before, ''), true);
+            return false;
+        end if;
+    end loop;
+    for m in 0 .. 1 loop
+        if v_evict[m + 1] > 0 then
+            -- The requesting tenant's own oldest windows, never this request's buckets.
+            delete from public.gateway_report_windows w
+                where (w.tenant_id, w.kind, w.bucket) in (
+                    select o.tenant_id, o.kind, o.bucket
+                    from public.gateway_report_windows o
+                    where o.map = m and o.tenant_id = p_tenant
+                      and not exists (select 1 from unnest(p_kinds, p_buckets) as r(k, b)
+                                      where r.k = o.kind and r.b = o.bucket)
+                    order by o.window_start, o.kind, o.bucket
+                    limit v_evict[m + 1]);
+        end if;
+    end loop;
     for i in 1 .. v_n loop
         update public.gateway_report_windows w
-            set window_start = case when w.window_start > v_since then w.window_start else v_now end,
-                count = case when w.window_start > v_since then w.count + 1 else 1 end
+            set count = w.count + 1
             where w.tenant_id = p_tenant and w.kind = p_kinds[i] and w.bucket = p_buckets[i];
         get diagnostics v_done = row_count;
         if v_done = 0 then
-            delete from public.gateway_report_windows w
-                where w.map = p_maps[i] and w.window_start <= v_since;
-            select count(*) into v_all from public.gateway_report_windows w
-                where w.map = p_maps[i];
-            if v_all >= v_cap then
-                delete from public.gateway_report_windows w
-                    where (w.tenant_id, w.kind, w.bucket) in (
-                        select o.tenant_id, o.kind, o.bucket
-                        from public.gateway_report_windows o
-                        where o.map = p_maps[i]
-                        order by o.window_start, o.tenant_id, o.kind, o.bucket
-                        limit v_all - v_cap + 1);
-            end if;
             insert into public.gateway_report_windows
                 (tenant_id, kind, bucket, map, window_start, count)
                 values (p_tenant, p_kinds[i], p_buckets[i], p_maps[i], v_now, 1);
@@ -475,7 +528,7 @@ revoke all on function ruum_gateway_report_preview(bytea, integer) from public;
 revoke all on function ruum_gateway_report_claim(bytea) from public;
 revoke all on function ruum_gateway_report_release(bytea) from public;
 revoke all on function ruum_gateway_report_end(bytea) from public;
-revoke all on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer) from public;
+revoke all on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer) from public;
 revoke all on function ruum_gateway_report_sweep(integer) from public;
 
 -- The gateway's role may execute the nine functions (and still no table). A migration runner
@@ -490,7 +543,7 @@ begin
         execute 'grant execute on function ruum_gateway_report_claim(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_release(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_end(bytea) to ruum_gateway';
-        execute 'grant execute on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer) to ruum_gateway';
+        execute 'grant execute on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_sweep(integer) to ruum_gateway';
     end if;
 end

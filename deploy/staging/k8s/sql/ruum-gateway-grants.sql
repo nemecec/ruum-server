@@ -52,8 +52,8 @@ BEGIN
   IF to_regprocedure('public.ruum_gateway_report_end(bytea)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_end(bytea) TO ruum_gateway;
   END IF;
-  IF to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer)') IS NOT NULL THEN
-    GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer) TO ruum_gateway;
+  IF to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer) TO ruum_gateway;
   END IF;
   IF to_regprocedure('public.ruum_gateway_report_sweep(integer)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_sweep(integer) TO ruum_gateway;
@@ -105,7 +105,7 @@ BEGIN
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_claim(bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_release(bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_end(bytea)')::oid, 0)
-    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_sweep(integer)')::oid, 0)
     AND has_function_privilege('ruum_gateway', p.oid, 'EXECUTE');
   IF n > 0 THEN

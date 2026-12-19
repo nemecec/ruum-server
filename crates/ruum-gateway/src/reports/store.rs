@@ -15,8 +15,13 @@
 //!   entry, or refuses that tenant when it holds none: a request never ends another tenant's
 //!   entry (backlog T-234).
 //! - A code is spent by any try ([`ReportStore::take_code`]); an expired code or session is gone.
-//! - The windows count one request in each bucket only when every bucket has room; a full map of
-//!   windows lets its oldest window go.
+//! - The windows count one request in each bucket only when every bucket has room. The window
+//!   maps are bounded in all (`cap`) and per tenant (`tenant_cap`) too: a new window of a tenant
+//!   that holds its share, or of a full map, lets go only that tenant's own oldest window, or
+//!   refuses that tenant when it holds none (Kimi review of GW-SHARED, round 3).
+//! - [`PgReportStore`] has a small pool of its own ([`PgReportStore::pool`]) whose waits are
+//!   bounded, so a flood of reports never takes the connections of the host lookup (review of
+//!   GW-SHARED, finding 1).
 //!
 //! The store gets the payload of a code or session as text (the visit, the hash of the state or of
 //! the CSRF token). [`PgReportStore`] seals it (AES-256-GCM with a key derived from the gateway's
@@ -124,7 +129,10 @@ pub trait ReportStore: Send + Sync {
 
     /// Counts one request of `tenant` in each of `scopes` (apps, tenants) and in `visitor`, only
     /// when every one has room in its `window`: `false` and nothing counted otherwise. Each of
-    /// the two maps holds at most `cap` windows.
+    /// the two maps holds at most `cap` windows, and at most `tenant_cap` of one tenant. A new
+    /// window of a tenant that holds its share, or of a full map, lets go that tenant's own
+    /// oldest window (never one of this request's); when the tenant holds none, the request is
+    /// refused (Kimi review of GW-SHARED, round 3).
     async fn admit(
         &self,
         tenant: TenantId,
@@ -132,6 +140,7 @@ pub trait ReportStore: Send + Sync {
         visitor: Option<Bucket>,
         window: Duration,
         cap: usize,
+        tenant_cap: usize,
     ) -> StoreResult<bool>;
 
     /// Deletes expired codes and sessions and windows older than `window`.
@@ -298,55 +307,134 @@ impl<V> Pending<V> {
 /// The key of a window: the tenant, the kind and the bucket.
 type WindowKey = (TenantId, u8, [u8; 32]);
 
-/// Fixed-window counters, bounded: a full map lets its oldest entry go.
+/// Fixed-window counters, bounded in all (`cap`) and per tenant (`tenant_cap`). A new window of
+/// a tenant that holds its share, or of a full map, lets go only that tenant's own oldest
+/// window, or is refused when the tenant holds none: a request never ends another tenant's
+/// window (Kimi review of GW-SHARED, round 3).
 #[derive(Default)]
 struct Counts {
     counts: HashMap<WindowKey, (Instant, u32)>,
-    /// Keys in the order they came (every key of `counts` once).
+    /// Keys in the order their windows started (every key of `counts` once).
     order: VecDeque<WindowKey>,
+    /// How many windows each tenant holds.
+    per_tenant: HashMap<TenantId, usize>,
 }
 
 impl Counts {
+    /// The count of the live window `key`.
+    fn live(&self, key: &WindowKey, now: Instant, window: Duration) -> Option<u32> {
+        self.counts
+            .get(key)
+            .filter(|(start, _)| now.duration_since(*start) < window)
+            .map(|(_, n)| *n)
+    }
+
     /// Whether one more under `key` is within `max` in `window`.
     fn room(&self, key: &WindowKey, max: u32, now: Instant, window: Duration) -> bool {
-        match self.counts.get(key) {
-            Some((start, n)) if now.duration_since(*start) < window => *n < max,
-            _ => max > 0,
+        match self.live(key, now, window) {
+            Some(n) => n < max,
+            None => max > 0,
         }
     }
 
-    /// Counts one under `key`.
-    fn count(&mut self, key: WindowKey, now: Instant, window: Duration, cap: usize) {
-        if let Some(e) = self.counts.get_mut(&key) {
-            if now.duration_since(e.0) >= window {
-                *e = (now, 1);
-            } else {
-                e.1 += 1;
-            }
+    fn mine(&self, tenant: TenantId) -> usize {
+        self.per_tenant.get(&tenant).copied().unwrap_or(0)
+    }
+
+    /// How many of `tenant`'s own windows must go so that `keys` (all of `tenant`) may be
+    /// counted; `None` when the tenant holds too few. Expired windows go first.
+    fn plan(
+        &mut self,
+        tenant: TenantId,
+        keys: &[WindowKey],
+        now: Instant,
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
+    ) -> Option<usize> {
+        let new = keys
+            .iter()
+            .filter(|k| self.live(k, now, window).is_none())
+            .count();
+        if new == 0 {
+            return Some(0);
+        }
+        let cap = cap.max(1);
+        let tenant_cap = tenant_cap.clamp(1, cap);
+        if self.counts.len() + new > cap || self.mine(tenant) + new > tenant_cap {
+            self.sweep(now, window);
+        }
+        let mine = self.mine(tenant);
+        let need = (self.counts.len() + new)
+            .saturating_sub(cap)
+            .max((mine + new).saturating_sub(tenant_cap));
+        (need <= mine.saturating_sub(keys.len() - new)).then_some(need)
+    }
+
+    /// Removes the `n` oldest windows of `tenant`, never one of `keep`.
+    fn evict_own(&mut self, tenant: TenantId, n: usize, keep: &[WindowKey]) {
+        if n == 0 {
             return;
         }
-        while let Some(front) = self.order.front() {
-            let expired = self
-                .counts
-                .get(front)
-                .is_none_or(|(start, _)| now.duration_since(*start) >= window);
-            if !expired && self.counts.len() < cap.max(1) {
-                break;
+        let counts = &mut self.counts;
+        let mut gone = 0;
+        self.order.retain(|k| {
+            if gone < n && k.0 == tenant && !keep.contains(k) {
+                counts.remove(k);
+                gone += 1;
+                false
+            } else {
+                true
             }
-            let k = *front;
-            self.order.pop_front();
-            self.counts.remove(&k);
+        });
+        self.forget(tenant, gone);
+    }
+
+    fn forget(&mut self, tenant: TenantId, n: usize) {
+        if let Some(c) = self.per_tenant.get_mut(&tenant) {
+            *c = c.saturating_sub(n);
+            if *c == 0 {
+                self.per_tenant.remove(&tenant);
+            }
         }
-        self.counts.insert(key, (now, 1));
-        self.order.push_back(key);
+    }
+
+    /// Counts one under `key` (room was made by [`Counts::plan`] and [`Counts::evict_own`]).
+    fn count(&mut self, key: WindowKey, now: Instant, window: Duration) {
+        match self.counts.get_mut(&key) {
+            Some(e) if now.duration_since(e.0) < window => e.1 += 1,
+            Some(e) => {
+                // A new window: the key goes to the back of the order.
+                *e = (now, 1);
+                if let Some(i) = self.order.iter().position(|k| *k == key) {
+                    self.order.remove(i);
+                }
+                self.order.push_back(key);
+            }
+            None => {
+                self.counts.insert(key, (now, 1));
+                self.order.push_back(key);
+                *self.per_tenant.entry(key.0).or_default() += 1;
+            }
+        }
     }
 
     fn sweep(&mut self, now: Instant, window: Duration) -> u64 {
         let before = self.counts.len();
-        self.counts
-            .retain(|_, (start, _)| now.duration_since(*start) < window);
-        let counts = &self.counts;
-        self.order.retain(|k| counts.contains_key(k));
+        let counts = &mut self.counts;
+        let mut gone: Vec<TenantId> = Vec::new();
+        self.order.retain(|k| match counts.get(k) {
+            Some((start, _)) if now.duration_since(*start) < window => true,
+            _ => {
+                if counts.remove(k).is_some() {
+                    gone.push(k.0);
+                }
+                false
+            }
+        });
+        for t in gone {
+            self.forget(t, 1);
+        }
         (before - self.counts.len()) as u64
     }
 }
@@ -367,6 +455,7 @@ impl Windows {
         visitor: Option<Bucket>,
         window: Duration,
         cap: usize,
+        tenant_cap: usize,
     ) -> bool {
         let now = Instant::now();
         let all_room = scopes
@@ -378,11 +467,35 @@ impl Windows {
         if !all_room {
             return false;
         }
-        for (k, key, _) in scopes {
-            self.scopes.count((tenant, *k, *key), now, window, cap);
+        let scope_keys: Vec<WindowKey> = scopes
+            .iter()
+            .map(|(k, key, _)| (tenant, *k, *key))
+            .collect();
+        let visitor_keys: Vec<WindowKey> = visitor
+            .iter()
+            .map(|(k, key, _)| (tenant, *k, *key))
+            .collect();
+        // Room in each map from the tenant's own windows only; a refused request counts nowhere.
+        let Some(scope_evict) = self
+            .scopes
+            .plan(tenant, &scope_keys, now, window, cap, tenant_cap)
+        else {
+            return false;
+        };
+        let Some(visitor_evict) =
+            self.visitors
+                .plan(tenant, &visitor_keys, now, window, cap, tenant_cap)
+        else {
+            return false;
+        };
+        self.scopes.evict_own(tenant, scope_evict, &scope_keys);
+        self.visitors
+            .evict_own(tenant, visitor_evict, &visitor_keys);
+        for k in scope_keys {
+            self.scopes.count(k, now, window);
         }
-        if let Some((k, key, _)) = visitor {
-            self.visitors.count((tenant, k, key), now, window, cap);
+        for k in visitor_keys {
+            self.visitors.count(k, now, window);
         }
         true
     }
@@ -495,12 +608,13 @@ impl ReportStore for MemoryReportStore {
         visitor: Option<Bucket>,
         window: Duration,
         cap: usize,
+        tenant_cap: usize,
     ) -> StoreResult<bool> {
         Ok(self
             .windows
             .lock()
             .expect("report windows")
-            .admit(tenant, scopes, visitor, window, cap))
+            .admit(tenant, scopes, visitor, window, cap, tenant_cap))
     }
 
     async fn sweep(&self, window: Duration) -> StoreResult<u64> {
@@ -538,7 +652,7 @@ pub struct PgReportStore {
     key: [u8; 32],
 }
 
-/// The most milliseconds that the functions of migration 0044 accept as a life.
+/// The most milliseconds that the functions of migration 0044 accept as a life or a window.
 const MAX_TTL_MS: u128 = 3_600_000;
 
 fn millis(d: Duration, max: u128) -> i32 {
@@ -563,9 +677,48 @@ fn db_error(op: &str, e: sqlx::Error) -> StoreError {
     StoreError(format!("report store {op}: {what}"))
 }
 
+/// The most connections of the report store's own pool (review of GW-SHARED, finding 1).
+pub const REPORT_POOL_SIZE: u32 = 4;
+/// The longest wait of a report for a connection of that pool.
+pub const REPORT_POOL_WAIT: Duration = Duration::from_secs(2);
+/// The longest statement of the report store (`statement_timeout`).
+pub const REPORT_STATEMENT_TIMEOUT: &str = "5s";
+/// The longest wait of the report store for a lock (`lock_timeout`; the functions of migration
+/// 0044 that take the advisory locks set it too).
+pub const REPORT_LOCK_TIMEOUT: &str = "2s";
+
 impl PgReportStore {
-    /// A store over `pool` (the gateway's role) that seals payloads with a key derived from
-    /// `tokens` (the same on every replica).
+    /// The settings of the report store's own pool: at most [`REPORT_POOL_SIZE`] connections,
+    /// and a report that gets none within [`REPORT_POOL_WAIT`] fails (the visitor gets `503`).
+    /// The gateway gives the store this pool, never the pool of its host lookups: a flood of
+    /// handoffs (which wait for one advisory lock of all tenants) then cannot hold the
+    /// connections that every app request needs (review of GW-SHARED, finding 1).
+    pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(REPORT_POOL_SIZE)
+            .acquire_timeout(REPORT_POOL_WAIT)
+    }
+
+    /// `base` with the store's bounded waits: a statement ends after
+    /// [`REPORT_STATEMENT_TIMEOUT`], a wait for a lock after [`REPORT_LOCK_TIMEOUT`] (both with
+    /// an error, so the visitor gets `503`).
+    pub fn connect_options(
+        base: sqlx::postgres::PgConnectOptions,
+    ) -> sqlx::postgres::PgConnectOptions {
+        base.options([
+            ("statement_timeout", REPORT_STATEMENT_TIMEOUT),
+            ("lock_timeout", REPORT_LOCK_TIMEOUT),
+        ])
+    }
+
+    /// The store's own pool of the database `url` (connected when first used).
+    pub fn pool(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+        let base: sqlx::postgres::PgConnectOptions = url.parse()?;
+        Ok(Self::pool_options().connect_lazy_with(Self::connect_options(base)))
+    }
+
+    /// A store over `pool` (the gateway's role; [`PgReportStore::pool`] in production) that
+    /// seals payloads with a key derived from `tokens` (the same on every replica).
     pub fn new(pool: sqlx::PgPool, tokens: &UserTokenSigner) -> Self {
         PgReportStore {
             pool,
@@ -701,6 +854,7 @@ impl ReportStore for PgReportStore {
         visitor: Option<Bucket>,
         window: Duration,
         cap: usize,
+        tenant_cap: usize,
     ) -> StoreResult<bool> {
         let all: Vec<(Bucket, i16)> = scopes
             .iter()
@@ -715,15 +869,16 @@ impl ReportStore for PgReportStore {
             .collect();
         let maps: Vec<i16> = all.iter().map(|(_, m)| *m).collect();
         sqlx::query_scalar::<_, bool>(
-            "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, $7)",
+            "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(tenant.0)
         .bind(kinds)
         .bind(buckets)
         .bind(maxes)
         .bind(maps)
-        .bind(millis(window, 86_400_000))
+        .bind(millis(window, MAX_TTL_MS))
         .bind(int(cap))
+        .bind(int(tenant_cap))
         .fetch_one(&self.pool)
         .await
         .map_err(|e| db_error("admit", e))
@@ -731,7 +886,7 @@ impl ReportStore for PgReportStore {
 
     async fn sweep(&self, window: Duration) -> StoreResult<u64> {
         let n = sqlx::query_scalar::<_, i64>("select ruum_gateway_report_sweep($1)")
-            .bind(millis(window, 86_400_000))
+            .bind(millis(window, MAX_TTL_MS))
             .fetch_one(&self.pool)
             .await
             .map_err(|e| db_error("sweep", e))?;
@@ -763,6 +918,7 @@ pub mod conformance {
         entries_are_bounded_per_tenant_and_in_all(a, b).await;
         limits_are_shared_across_replicas(a, b).await;
         a_full_window_map_never_refuses_everybody(a, b).await;
+        a_full_window_map_never_ends_another_tenants_window(a, b).await;
         the_sweep_deletes_what_expired(a, b).await;
     }
 
@@ -982,50 +1138,85 @@ pub mod conformance {
         let window = Duration::from_millis(600);
         let app = (2u8, key(30), 3u32);
         let visitor = |i: u32| Some((1u8, key(40 + i), 2u32));
-        assert!(a.admit(t, &[app], visitor(0), window, 100).await.unwrap());
-        assert!(b.admit(t, &[app], visitor(0), window, 100).await.unwrap());
+        assert!(
+            a.admit(t, &[app], visitor(0), window, 100, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            b.admit(t, &[app], visitor(0), window, 100, 100)
+                .await
+                .unwrap()
+        );
         // The visitor's bucket (2) is full across both replicas; the app's did not count it.
-        assert!(!a.admit(t, &[app], visitor(0), window, 100).await.unwrap());
-        assert!(b.admit(t, &[app], visitor(1), window, 100).await.unwrap());
+        assert!(
+            !a.admit(t, &[app], visitor(0), window, 100, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            b.admit(t, &[app], visitor(1), window, 100, 100)
+                .await
+                .unwrap()
+        );
         // The app's bucket (3) is full: other visitors are refused on both replicas.
-        assert!(!a.admit(t, &[app], visitor(2), window, 100).await.unwrap());
-        assert!(!b.admit(t, &[app], visitor(3), window, 100).await.unwrap());
+        assert!(
+            !a.admit(t, &[app], visitor(2), window, 100, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !b.admit(t, &[app], visitor(3), window, 100, 100)
+                .await
+                .unwrap()
+        );
         // The refused visitors were not counted: alone, each still has its 2.
         for i in [2, 3] {
-            assert!(a.admit(t, &[], visitor(i), window, 100).await.unwrap());
-            assert!(b.admit(t, &[], visitor(i), window, 100).await.unwrap());
-            assert!(!a.admit(t, &[], visitor(i), window, 100).await.unwrap());
+            assert!(a.admit(t, &[], visitor(i), window, 100, 100).await.unwrap());
+            assert!(b.admit(t, &[], visitor(i), window, 100, 100).await.unwrap());
+            assert!(!a.admit(t, &[], visitor(i), window, 100, 100).await.unwrap());
         }
         // Another tenant has its own buckets under the same keys.
         let other = TenantId::new();
         assert!(
-            b.admit(other, &[app], visitor(0), window, 100)
+            b.admit(other, &[app], visitor(0), window, 100, 100)
                 .await
                 .unwrap()
         );
         // A bucket of 0 refuses.
         assert!(
-            !a.admit(t, &[(5u8, key(50), 0)], None, window, 100)
+            !a.admit(t, &[(5u8, key(50), 0)], None, window, 100, 100)
                 .await
                 .unwrap()
         );
         tokio::time::sleep(Duration::from_millis(700)).await;
-        assert!(b.admit(t, &[app], visitor(0), window, 100).await.unwrap());
+        assert!(
+            b.admit(t, &[app], visitor(0), window, 100, 100)
+                .await
+                .unwrap()
+        );
     }
 
-    /// Review of G-4, finding 2: a full window map lets its oldest window go; it never refuses a
-    /// new visitor.
+    /// Deletes every window of the stores (the windows of the cases before).
+    async fn no_windows(s: &dyn ReportStore) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        s.sweep(Duration::from_millis(1)).await.unwrap();
+    }
+
+    /// Review of G-4, finding 2: a full window map lets the tenant's own oldest window go; it
+    /// never refuses a new visitor of a tenant that holds windows.
     pub async fn a_full_window_map_never_refuses_everybody(
         a: &dyn ReportStore,
         b: &dyn ReportStore,
     ) {
+        no_windows(a).await;
         let t = TenantId::new();
         let window = Duration::from_secs(60);
         let app = (2u8, key(60), 1000u32);
         for i in 0..40u32 {
             let s = if i % 2 == 0 { a } else { b };
             assert!(
-                s.admit(t, &[app], Some((1u8, key(100 + i), 1)), window, 8)
+                s.admit(t, &[app], Some((1u8, key(100 + i), 1)), window, 8, 8)
                     .await
                     .unwrap(),
                 "visitor {i} was refused"
@@ -1033,17 +1224,139 @@ pub mod conformance {
         }
         // The newest visitors still hold their window; the app's bucket counted every one.
         assert!(
-            !a.admit(t, &[], Some((1u8, key(139), 1)), window, 8)
+            !a.admit(t, &[], Some((1u8, key(139), 1)), window, 8, 8)
                 .await
                 .unwrap()
         );
         assert!(
-            !b.admit(t, &[(2u8, key(60), 40)], None, window, 8)
+            !b.admit(t, &[(2u8, key(60), 40)], None, window, 8, 8)
                 .await
                 .unwrap()
         );
         if let Some(s) = a.sizes() {
             assert!(s.visitor_windows <= 8, "{s:?}");
+        }
+    }
+
+    /// Kimi review of GW-SHARED, round 3: a full window map, or a tenant at its share, never
+    /// ends another tenant's window, on any replica. The victim's windows keep their counts
+    /// while another tenant's new visitors come and go; a tenant that holds no window in a
+    /// full map is refused, and its request counts nowhere.
+    pub async fn a_full_window_map_never_ends_another_tenants_window(
+        a: &dyn ReportStore,
+        b: &dyn ReportStore,
+    ) {
+        no_windows(a).await;
+        let window = Duration::from_secs(60);
+        // At most 10 windows in each map, at most 4 of one tenant.
+        let (cap, share) = (10usize, 4usize);
+        let visitor = |i: u32, max: u32| Some((1u8, key(200 + i), max));
+        let victim = TenantId::new();
+        for i in 0..3 {
+            assert!(
+                a.admit(victim, &[], visitor(i, 2), window, cap, share)
+                    .await
+                    .unwrap()
+            );
+        }
+        // The attacker's new visitors take the place of its own oldest windows (its share).
+        let attacker = TenantId::new();
+        for i in 10..60u32 {
+            let s = if i % 2 == 0 { a } else { b };
+            assert!(
+                s.admit(attacker, &[], visitor(i, 1), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the attacker's visitor {i}"
+            );
+        }
+        assert!(
+            !a.admit(attacker, &[], visitor(59, 1), window, cap, share)
+                .await
+                .unwrap(),
+            "the attacker's newest window went"
+        );
+        if let Some(s) = a.sizes() {
+            assert_eq!(s.visitor_windows, 3 + share, "{s:?}");
+        }
+        // The victim's windows kept their counts (1 of 2): one more each, then refused.
+        for i in 0..3 {
+            assert!(
+                b.admit(victim, &[], visitor(i, 2), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the victim's visitor {i}"
+            );
+            assert!(
+                !a.admit(victim, &[], visitor(i, 2), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the victim's window {i} went"
+            );
+        }
+        // A third tenant fills the map (3 + 4 + 3 = 10).
+        let third = TenantId::new();
+        for i in 100..103 {
+            assert!(
+                b.admit(third, &[], visitor(i, 5), window, cap, share)
+                    .await
+                    .unwrap()
+            );
+        }
+        // Full: a tenant that holds no visitor window is refused, and its request counts in
+        // none of its buckets.
+        let newcomer = TenantId::new();
+        let app = (2u8, key(150), 1u32);
+        assert!(
+            !a.admit(newcomer, &[app], visitor(120, 5), window, cap, share)
+                .await
+                .unwrap(),
+            "a full map took a newcomer"
+        );
+        assert!(
+            b.admit(newcomer, &[app], None, window, cap, share)
+                .await
+                .unwrap(),
+            "the refused request counted in the app's bucket"
+        );
+        assert!(
+            !a.admit(newcomer, &[app], None, window, cap, share)
+                .await
+                .unwrap()
+        );
+        // The attacker and the victim still get new windows, from their own.
+        for i in 60..80u32 {
+            assert!(
+                a.admit(attacker, &[], visitor(i, 1), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the attacker's visitor {i}"
+            );
+        }
+        for i in 0..3 {
+            assert!(
+                !b.admit(victim, &[], visitor(i, 2), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the victim's window {i} went in a full map"
+            );
+        }
+        for i in 100..103 {
+            assert!(
+                a.admit(third, &[], visitor(i, 5), window, cap, share)
+                    .await
+                    .unwrap(),
+                "the third tenant's window {i} went"
+            );
+        }
+        assert!(
+            b.admit(victim, &[], visitor(3, 2), window, cap, share)
+                .await
+                .unwrap(),
+            "the victim's new visitor"
+        );
+        if let Some(s) = a.sizes() {
+            assert!(s.visitor_windows <= cap, "{s:?}");
         }
     }
 
@@ -1062,7 +1375,7 @@ pub mod conformance {
                 .unwrap()
         );
         assert!(
-            a.admit(t, &[], Some((3u8, key(72), 5)), short, 100)
+            a.admit(t, &[], Some((3u8, key(72), 5)), short, 100, 100)
                 .await
                 .unwrap()
         );
@@ -1091,14 +1404,14 @@ mod tests {
         let k = [1u8; 32];
         let window = Duration::from_millis(50);
         let v = |kind, key| Some((kind, key, 2));
-        assert!(w.admit(t, &[], v(1, k), window, 100));
-        assert!(w.admit(t, &[], v(1, k), window, 100));
-        assert!(!w.admit(t, &[], v(1, k), window, 100));
+        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
+        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
+        assert!(!w.admit(t, &[], v(1, k), window, 100, 100));
         // Another kind or key has its own count.
-        assert!(w.admit(t, &[], v(2, k), window, 100));
-        assert!(w.admit(t, &[], v(1, [2u8; 32]), window, 100));
+        assert!(w.admit(t, &[], v(2, k), window, 100, 100));
+        assert!(w.admit(t, &[], v(1, [2u8; 32]), window, 100, 100));
         std::thread::sleep(Duration::from_millis(60));
-        assert!(w.admit(t, &[], v(1, k), window, 100));
+        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
     }
 
     /// Review of G-4, finding 2: the app's bucket is checked first, and a request that a
@@ -1109,11 +1422,11 @@ mod tests {
         let t = TenantId::new();
         let window = Duration::from_secs(60);
         let app = (2u8, [7u8; 32], 1);
-        assert!(w.admit(t, &[app], Some((1u8, [1u8; 32], 5)), window, 100));
+        assert!(w.admit(t, &[app], Some((1u8, [1u8; 32], 5)), window, 100, 100));
         assert_eq!(w.visitors.counts.len(), 1);
         // The app is full: other visitors are refused and get no entry.
         for i in 2..50u8 {
-            assert!(!w.admit(t, &[app], Some((1u8, [i; 32], 5)), window, 100));
+            assert!(!w.admit(t, &[app], Some((1u8, [i; 32], 5)), window, 100, 100));
         }
         assert_eq!(w.visitors.counts.len(), 1, "a refused request made entries");
         // The visitor's own bucket refuses: the app's bucket did not count it.
@@ -1121,13 +1434,13 @@ mod tests {
         let t = TenantId::new();
         let visitor = Some((1u8, [1u8; 32], 1));
         let app = (2u8, [7u8; 32], 2);
-        assert!(w.admit(t, &[app], visitor, window, 100));
-        assert!(!w.admit(t, &[app], visitor, window, 100));
-        assert!(w.admit(t, &[app], Some((1u8, [2u8; 32], 1)), window, 100));
+        assert!(w.admit(t, &[app], visitor, window, 100, 100));
+        assert!(!w.admit(t, &[app], visitor, window, 100, 100));
+        assert!(w.admit(t, &[app], Some((1u8, [2u8; 32], 1)), window, 100, 100));
     }
 
-    /// Review of G-4, finding 2: a full window map lets its oldest entry go; it never refuses
-    /// a new visitor.
+    /// Review of G-4, finding 2: a full window map lets the tenant's own oldest entry go; it
+    /// never refuses a new visitor of a tenant that holds windows.
     #[test]
     fn a_full_window_map_never_refuses_everybody() {
         let mut w = Windows::default();
@@ -1135,7 +1448,7 @@ mod tests {
         let window = Duration::from_secs(60);
         for i in 0..=255u8 {
             assert!(
-                w.admit(t, &[], Some((1u8, [i; 32], 1)), window, 16),
+                w.admit(t, &[], Some((1u8, [i; 32], 1)), window, 16, 16),
                 "visitor {i} was refused"
             );
         }

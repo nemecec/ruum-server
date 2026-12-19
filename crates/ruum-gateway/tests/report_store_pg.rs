@@ -6,12 +6,13 @@
 //! (`DATABASE_URL`).
 
 use ruum_core::TenantId;
+use ruum_gateway::host::{AppHost, HostLookup, PgHostLookup};
 use ruum_gateway::reports::store::conformance;
 use ruum_gateway::reports::{Kind, PgReportStore, ReportStore};
 use ruum_gateway::token::UserTokenSigner;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn require_role() -> bool {
     std::env::var("RUUM_REQUIRE_GATEWAY_ROLE").is_ok_and(|v| v == "1")
@@ -226,7 +227,7 @@ async fn the_store_keeps_no_value_and_the_role_no_table(pool: PgPool) {
         "ruum_gateway_report_claim(bytea)",
         "ruum_gateway_report_release(bytea)",
         "ruum_gateway_report_end(bytea)",
-        "ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer)",
+        "ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)",
         "ruum_gateway_report_sweep(integer)",
     ] {
         let public: bool =
@@ -282,7 +283,7 @@ async fn the_functions_bound_their_inputs(pool: PgPool) {
         async move {
             let n = buckets.len();
             sqlx::query_scalar::<_, bool>(
-                "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, 1000000)",
+                "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, 1000000, 1000000)",
             )
             .bind(t)
             .bind(vec![1i16; n])
@@ -297,15 +298,151 @@ async fn the_functions_bound_their_inputs(pool: PgPool) {
     assert!(admit(vec![vec![2u8; 16]], 1000).await.is_err());
     assert!(admit(vec![vec![2u8; 32]; 9], 1000).await.is_err());
     assert!(admit(vec![vec![2u8; 32]], 0).await.is_err());
+    // No window over an hour (the sweep keeps none longer; review of GW-SHARED, note 4).
+    assert!(admit(vec![vec![2u8; 32]], 3_600_001).await.is_err());
+    // One bucket once per request.
+    assert!(admit(vec![vec![2u8; 32]; 2], 1000).await.is_err());
     assert!(admit(vec![vec![2u8; 32]], 1000).await.unwrap());
     // Mismatched arrays are refused.
     let r = sqlx::query_scalar::<_, bool>(
         "select ruum_gateway_report_admit($1, array[1, 2]::smallint[], array[$2]::bytea[], \
-         array[5]::int[], array[0]::smallint[], 1000, 10)",
+         array[5]::int[], array[0]::smallint[], 1000, 10, 10)",
     )
     .bind(t)
     .bind(vec![3u8; 32])
     .fetch_one(&pool)
     .await;
     assert!(r.is_err());
+}
+
+/// Review of GW-SHARED, finding 1: a report waits at most a few seconds for the advisory lock
+/// of its map or for a connection of the store's own pool, so a flood of handoffs fails fast
+/// (the visitor gets `503`) and never holds the connections of the host lookups, which are in
+/// another pool. The functions that take the locks set their own `lock_timeout`, so they end
+/// even on a connection without the store's settings.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_held_lock_fails_reports_fast_and_leaves_the_lookups_alone(pool: PgPool) {
+    let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32]).unwrap();
+    let report_pool = PgReportStore::pool_options()
+        .connect_with(PgReportStore::connect_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    let store = std::sync::Arc::new(PgReportStore::new(report_pool, &tokens));
+    let lookups = PgHostLookup::new(pool.clone());
+    let t = TenantId::new();
+    let window = Duration::from_secs(60);
+    let key = |i: u32| ruum_gateway::core_api::credential_key(&format!("flood-{i}"));
+    // Another session holds the lock of the windows and of the codes (a stuck writer).
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(7262401, 3), pg_advisory_lock(7262401, 1)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    // A flood of three times the store's pool at once.
+    let started = Instant::now();
+    let flood: Vec<_> = (0..3 * ruum_gateway::reports::store::REPORT_POOL_SIZE)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .admit(t, &[], Some((1u8, key(i), 5)), window, 100, 100)
+                    .await
+            })
+        })
+        .collect();
+    // Meanwhile the lookups answer at once from their own pool.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lookup_started = Instant::now();
+    let found = lookups
+        .lookup(&AppHost {
+            tenant_slug: "nobody".into(),
+            app_slug: "nothing".into(),
+            short_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(found.is_none());
+    assert!(
+        lookup_started.elapsed() < Duration::from_secs(1),
+        "a host lookup waited {:?} during a report flood",
+        lookup_started.elapsed()
+    );
+    for f in flood {
+        let r = tokio::time::timeout(Duration::from_secs(10), f).await;
+        assert!(
+            matches!(r, Ok(Ok(Err(_)))),
+            "a report passed or waited out a held lock"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the flood held the store for {:?}",
+        started.elapsed()
+    );
+    // The function's own lock_timeout: a pool without the store's settings ends too.
+    let plain = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let plain = PgReportStore::new(plain, &tokens);
+    let started = Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        plain.put(
+            Kind::Code,
+            key(1000),
+            t,
+            "p".into(),
+            Duration::from_secs(60),
+            100,
+            10,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(r, Ok(Err(_))),
+        "a put passed or waited out a held lock"
+    );
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        plain.admit(t, &[], Some((1u8, key(1001), 5)), window, 100, 100),
+    )
+    .await;
+    assert!(
+        matches!(r, Ok(Err(_))),
+        "an admit passed or waited out a held lock"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the functions waited {:?} for their locks",
+        started.elapsed()
+    );
+    // Released: reports work again.
+    sqlx::query("select pg_advisory_unlock_all()")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .admit(t, &[], Some((1u8, key(0), 5)), window, 100, 100)
+            .await
+            .unwrap()
+    );
+    assert!(
+        plain
+            .put(
+                Kind::Code,
+                key(1000),
+                t,
+                "p".into(),
+                Duration::from_secs(60),
+                100,
+                10
+            )
+            .await
+            .unwrap()
+    );
 }
