@@ -331,10 +331,15 @@ async fn cold_world_with(caps: Caps, core_wait: Duration) -> Cold {
 /// `garden` of `acme` with the API binding `orders` to `orchard`, whose live deployment is a
 /// sandbox (`node22`) of the world's driver. The caller, the called app and its live identity.
 async fn sandbox_scene(c: &Cold) -> (AppSeed, AppSeed, WorkloadIdentity) {
+    sandbox_scene_of(c, "acme").await
+}
+
+/// [`sandbox_scene`] in the tenant `tenant`.
+async fn sandbox_scene_of(c: &Cold, tenant: &str) -> (AppSeed, AppSeed, WorkloadIdentity) {
     let w = &c.w;
-    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    let b = w.seed_app(tenant, "orchard", &[]).await.unwrap();
     let a = w
-        .seed_app("acme", "garden", &[api_binding("orders", false)])
+        .seed_app(tenant, "garden", &[api_binding("orders", false)])
         .await
         .unwrap();
     let (sa, sb) = (w.seed(&a).unwrap(), w.seed(&b).unwrap());
@@ -652,4 +657,60 @@ async fn held_calls_are_bounded_per_tenant() {
     assert_eq!(b.status, 200, "{}", b.text());
     assert_eq!(app.hits(), 2);
     assert_eq!(w.rt.limiter.held_calls(), 0);
+}
+
+/// Review of INT-COLD, required change 1: the bound of held calls also holds while the core
+/// wakes the called app (`starting` answers). With a bound of one, the first call of `acme` is
+/// held during a slow start; a second call of `acme` gets `503 unavailable` "starting" with
+/// `Retry-After` at once (one core wait, no hold), with no audit record and no row; a call of
+/// `beta` is held, and both held calls answer `200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_calls_are_bounded_per_tenant_while_the_app_wakes() {
+    let c = Arc::new(
+        cold_world(Caps {
+            held_calls_per_tenant: 1,
+            call_deadline: Duration::from_secs(10),
+            ..Caps::default()
+        })
+        .await,
+    );
+    let (sa, sb, _) = sandbox_scene_of(&c, "acme").await;
+    let (ta, _, _) = sandbox_scene_of(&c, "beta").await;
+    // Each start takes 2.5 s, much longer than the core's wait (0.3 s): `starting` answers.
+    c.driver.set_delay(Duration::from_millis(2500));
+    let started = Instant::now();
+    let (ca, a1) = (c.clone(), sa.clone());
+    let held_a = tokio::spawn(async move { ca.w.send(call(&ca.w, &a1, "/a1")).await.unwrap() });
+    // The first call of `acme` is held before the others come.
+    let end = Instant::now() + Duration::from_secs(5);
+    while c.w.rt.limiter.held_calls() < 1 {
+        assert!(Instant::now() < end, "the first call was not held");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (cb, b1) = (c.clone(), ta.clone());
+    let held_b = tokio::spawn(async move { cb.w.send(call(&cb.w, &b1, "/b1")).await.unwrap() });
+    // A second call of `acme` is over the tenant's bound: refused after one core wait.
+    let t = Instant::now();
+    let over = c.w.send(call(&c.w, &sa, "/a2")).await.unwrap();
+    let took = t.elapsed();
+    refused_with(&over, 503, "unavailable", "a call over the tenant's bound");
+    assert!(over.text().contains("starting"), "{}", over.text());
+    assert!(over.header("retry-after").is_some());
+    assert!(
+        took < Duration::from_millis(1000),
+        "the call over the bound waited {took:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "the app started before the check"
+    );
+    // The held calls of both tenants are answered once the apps listen.
+    let (a, b) = (held_a.await.unwrap(), held_b.await.unwrap());
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert_eq!(b.status, 200, "{}", b.text());
+    assert_eq!(c.ports.hits(), 2);
+    assert_eq!(c.w.rt.limiter.held_calls(), 0);
+    // The refused call has no audit record and no row: only the held call of `acme` has them.
+    assert_eq!(call_rows(&c.w, &sb, &sa).await, vec![Some(200)]);
+    assert_eq!(targeting(&hops(&c.w, &sa, None).await, sb.app).len(), 1);
 }
