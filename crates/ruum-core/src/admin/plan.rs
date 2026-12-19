@@ -311,7 +311,14 @@ pub async fn set_plan(
     if !lower.is_empty() {
         let apps = services.apps.store().count_apps(t.id).await?;
         let databases = services.databases.usage(t.id).await?;
-        let over = over_limits(t.plan, req.plan, &Counts::of(&usage, apps, databases));
+        let mut counts = Counts::of(&usage, apps, databases);
+        // The storage quota counts files and the objects of static sites, as
+        // `AppService::static_free_bytes` does (Kimi review of PLAN-ADMIN, finding 2).
+        let sites = services.apps.sites().stored_bytes(t.id).await?;
+        counts.storage_bytes = counts
+            .storage_bytes
+            .saturating_add(i64::try_from(sites).unwrap_or(i64::MAX));
+        let over = over_limits(t.plan, req.plan, &counts);
         if !over.is_empty() {
             return Err(over_error(&over));
         }
