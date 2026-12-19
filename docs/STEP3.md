@@ -1049,6 +1049,23 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   binding to the caller's own sandbox. `contracts/apps/README.md` says that a `503` after the
   called app acted means the effect is unknown (retry only idempotent calls, or with an
   idempotency key) and that the hints are reason tokens.
+- **A called app that sleeps is woken (INT-COLD, run 37)**: the core's `/call` already woke a
+  scaled-to-zero app (the same `SandboxDirectory::upstream` as the app gateway, single flight,
+  up to 4 s per question) and answered `starting`; the runtime API now holds the call. It asks
+  `/call` again after a pause of 100 ms that doubles up to 1 s, and tries a refused connection
+  to the woken app again after 10 ms doubling to 250 ms (only a connect error, so nothing was
+  sent). One deadline covers it all: the call deadline (30 s) runs from the first question;
+  every question after the first is cut at it, and the exchange gets only what is left (the
+  ticket math is unchanged). A held call takes a place, at most 16 per tenant and 128 in all
+  (provisional, P-229); over the bound it gets the earlier error at once. Past the deadline the
+  caller gets `503 unavailable` "the called app is starting" with `Retry-After` (no audit record,
+  no row) or, while the app does not listen, `504` with hint `upstream_timeout` (one record, one
+  row). The binding check runs at every question, so a revoked binding stops a held call. Every
+  question counts against the caller's rate (T-312). A called app that refuses connections now
+  gives `504` after the deadline instead of `502` at once. `contracts/apps/README.md` tells app
+  authors to give a bound call a client timeout above 35 s, and that a binding path is relative
+  to the app node (the web UI puts it inside the app's folder; an API binding targets the called
+  app's node, for example `../../billing/billing`; one `binding_not_allowed` for every cause).
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
   Ruum's own events for nodes in a binding's scope come the same way.
@@ -1389,6 +1406,27 @@ workspace_limit_reached` (`Retry-After: 30`). A lost build lease stops the work.
 freed when the pod deletion was accepted (backlog T-143). The defaults are provisional (backlog
 O-63). The trash has no scan cap (decision 0009-3): `listTrash` pages with
 `rules::TRASH_SCAN_PAGE` (1000 checked rows a call) and never answers a lasting `503`.
+
+**Plan changes by a platform admin** (card PLAN-ADMIN, run 37; part of C-4; provisional, P-230).
+The plan limits are code constants (`apps/plan.rs`, `versions/policy.rs`); a space's plan is
+`tenants.plan`. `setTenantPlan` (`PUT /v1/platform/tenants/{tenant_id}/plan` in
+`contracts/admin/openapi.yaml`) sets it to `free`, `personal` or `team` with a required reason;
+only a platform admin with a sign-in from the last hour may (the same `403` for everyone else,
+read before the body). The write and its audit entry `platform.plan_changed` (plan before and
+after, reason, the admin's role in the space, the lowered limits; no IP, user agent or sign-in
+identity) are one transaction in the space's context, with a compare-and-set on the plan read at
+the start (`409 plan_changed`). Every limit reads the plan when it runs, so the new limits apply
+at once. **A downgrade over a count is refused** (`409 plan_over_limits`, `details.over`: apps,
+members, agents, storage with static-site objects, database counts, branches; no override): the
+space's people choose what goes (design 21.7, "never drop user data silently"). **Other lower
+limits** (versions kept, trash and preview days, app memory and instances, telemetry days) act
+later, so they need a confirmation: the first answer is `409 plan_lower_limits` with the list and
+`details.confirmation` (SHA-256 of the plans and the exact list), and the admin sends that value
+back. A move from Free lists `version_count` (Free keeps versions 30 days with no count). The
+same plan again is `200` with no write. The count check is not atomic with the write (T-314);
+agent re-enable skips the agent limit (T-315, pre-existing); a confirmed downgrade deletes
+versions over the new limits at the next save of each file with only the audit entry as notice
+(T-316).
 
 ## The areas
 
@@ -2631,6 +2669,27 @@ again after this release (run 36 broke them) and the image sweep reclaims again.
 unchanged (the M3 benchmark over MCP needs M-2b and a person, P-173). **M4 reports**: **8 of 8
 parts built** (unchanged since run 30); the end-to-end run with a real gateway is open (T-241)
 and the report widget stays off (P-204); run 36b adds nothing to M4.
+
+Choices of run 37 (INT-COLD, PLAN-ADMIN; provisional, `docs/digests/2026-12-22-run37.md`):
+
+- **No migration** (the files stay `0001` to `0043`), no new setting or secret. One additive
+  contract change: `setTenantPlan` and its schemas in `contracts/admin/openapi.yaml`, and `413`
+  on both console writes. `contracts/openapi.yaml` is unchanged.
+- **INT-COLD**: the internal gateway holds a call while the called app wakes, inside the call
+  deadline of 30 s; held calls 16 per tenant and 128 in all (P-229); a called app that refuses
+  connections now gives `504` after the deadline instead of `502` at once. See "Apps calling
+  apps".
+- **PLAN-ADMIN**: a downgrade over a count is refused with no override; other lower limits need
+  a confirmation bound to the exact list (not to the tenant); a move from Free lists the version
+  count (P-230). See "Plan changes by a platform admin" in "Costs and metering". C-4 gains the
+  plan control; its own admin origin and Zitadel organisation are still open.
+- **Not accepted**: none.
+
+Milestones after run 37: M1 and M2 are done; apps calling apps: a bound call to a sleeping app
+is held while it wakes (live proof after the test caller is deployed again, T-313). **M3**:
+unchanged (the M3 benchmark over MCP needs M-2b and a person, P-173). **M4 reports**: **8 of 8
+parts built** (unchanged since run 30); the end-to-end run with a real gateway is open (T-241)
+and the report widget stays off (P-204); run 37 adds nothing to M4.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
