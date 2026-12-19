@@ -8,9 +8,10 @@
 //    and passes WCAG 2.2 A/AA.
 // 3. Exercises the full interactive report -> preview -> explicit per-field choices -> confirmation
 //    -> `/r#<token>` receipt -> reveal request decision flow in real Chromium (intercepting the
-//    gateway's `/.ruum-report/v1/*` endpoints because `scripts/e2e_browser.sh` starts `ruum-server`
-//    and Vite without a separate `ruum-gateway` process), checking URL `code` stripping,
-//    `no-referrer`, no screenshot/drawing parts sent, and WCAG 2.2 A/AA on every screen.
+//    gateway's `/.ruum-report/v1/*` endpoints, so the preview can show records with personal
+//    fields and the receipt a reveal request), checking URL `code` stripping, `no-referrer`, no
+//    screenshot/drawing parts sent, and WCAG 2.2 A/AA on every screen. The same handoff through
+//    the real gateway, with nothing intercepted, is in reportGateway.e2e.ts (backlog T-241).
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
 
