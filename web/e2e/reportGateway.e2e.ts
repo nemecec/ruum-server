@@ -149,6 +149,12 @@ test('a report through the real gateway: state cookie, Origin check, cookie clea
       })
     }
   })
+  const previews: { status: number; json: boolean }[] = []
+  visitor.on('response', (r) => {
+    if (r.url() === `${web}/.ruum-report/v1/preview`) {
+      previews.push({ status: r.status(), json: (r.headers()['content-type'] ?? '').startsWith('application/json') })
+    }
+  })
   const redeems: Request[] = []
   visitor.on('request', (r) => {
     if (r.url() === `${web}/.ruum-report/v1/session`) redeems.push(r)
@@ -206,7 +212,20 @@ test('a report through the real gateway: state cookie, Origin check, cookie clea
   const description = `The list of plants is empty ${run}`
   await visitor.getByLabel('What were you doing, and what went wrong?').fill(description)
   const send = visitor.getByRole('button', { name: 'Send report' })
-  await expect(send).toBeEnabled({ timeout: 30_000 })
+  // The preview goes through the gateway with the report session and its CSRF token. It reads the
+  // visit's records in the stack's telemetry store; where that store does not answer (CI starts
+  // no Loki), the gateway passes the core's failure on as a JSON error, and the visitor sends the
+  // report without the records.
+  await expect.poll(() => previews.length, { timeout: 30_000 }).toBeGreaterThan(0)
+  expect(previews[0].json).toBe(true)
+  if (previews[0].status === 200) {
+    await expect(send).toBeEnabled({ timeout: 30_000 })
+  } else {
+    expect(previews[0].status).toBeGreaterThanOrEqual(500)
+    await expect(send).toBeDisabled()
+    await visitor.getByRole('button', { name: 'Remove records of this visit' }).click()
+    await expect(send).toBeEnabled()
+  }
   const filed = visitor.waitForResponse((r) => r.url() === `${web}/.ruum-report/v1/reports`)
   await send.click()
   expect((await filed).status()).toBe(201)
