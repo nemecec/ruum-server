@@ -8,8 +8,8 @@
 #   `Referrer-Policy: no-referrer` and `Content-Security-Policy: frame-ancestors 'none'`, each
 #   header once (backlog P-201, T-238).
 # - `/.ruum-report/v1/preview` without a report session: the app gateway answers (a JSON error,
-#   not the web UI's index.html), with `Referrer-Policy: no-referrer` and `Cache-Control:
-#   no-store`. The edge sets the site-wide header only when the upstream set none
+#   not the web UI's index.html), with `Referrer-Policy: no-referrer`, `Content-Security-Policy:
+#   frame-ancestors 'none'` and `Cache-Control: no-store`. The edge sets the site-wide header only when the upstream set none
 #   (`?Referrer-Policy`), so this also proves that the gateway's stricter value wins.
 # - `/healthz` (the API) and `/` (the web UI): the site-wide `Referrer-Policy:
 #   strict-origin-when-cross-origin` is still there.
@@ -83,6 +83,7 @@ else
   fail "/.ruum-report/v1/preview answers $code ($ctype), not a JSON error of the app gateway: is the route on the public site?"
 fi
 one Referrer-Policy no-referrer /.ruum-report/v1/preview
+one Content-Security-Policy "frame-ancestors 'none'" /.ruum-report/v1/preview
 one Cache-Control no-store /.ruum-report/v1/preview
 
 for p in /healthz /; do

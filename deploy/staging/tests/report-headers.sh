@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of ops/report-headers-check.sh (backlog T-242, card REPORT-4), offline with a fake curl and
 # openssl: the good edge passes; a missing, doubled or wrong header, a /.ruum-report/* path that the
-# web UI answers, the site-wide header gone, a failed request and no certificate each fail.
+# web UI answers, the gateway route without frame-ancestors, the site-wide header gone, a failed request and no certificate each fail.
 # Exit 1 on any failure; prints ok/FAIL per check.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,7 +60,8 @@ good() {
   echo "issuer=C = US, O = Let's Encrypt, CN = R11" >"$TMP/issuer"
   for p in /report /report/callback /r; do answer "$p" 200 '<!doctype html>' "${PAGE[@]}"; done
   answer /.ruum-report/v1/preview 401 '{"error":{"code":"unauthenticated","message":"There is no report session."}}' \
-    "content-type: application/json" "cache-control: no-store" "Referrer-Policy: no-referrer"
+    "content-type: application/json" "cache-control: no-store" "Referrer-Policy: no-referrer" \
+    "content-security-policy: frame-ancestors 'none'"
   answer /healthz 200 ok "content-type: text/plain" "referrer-policy: strict-origin-when-cross-origin"
   answer / 200 '<!doctype html>' "content-type: text/html" "referrer-policy: strict-origin-when-cross-origin"
 }
@@ -72,6 +73,7 @@ good
 run
 [[ $rc == 0 ]] && has "report headers: all checks passed" "a good edge passes" || bad "report-headers: a good edge: exit $rc: $out"
 has "PASS /r: Content-Security-Policy: frame-ancestors 'none'" "the receipt page's frame-ancestors is checked"
+has "PASS /.ruum-report/v1/preview: Content-Security-Policy: frame-ancestors 'none'" "the gateway route's frame-ancestors is checked"
 has "PASS /.ruum-report/v1/preview: the app gateway answers (401, a JSON error)" "the gateway route is checked by its answer"
 has "PASS /healthz (the site-wide header): Referrer-Policy: strict-origin-when-cross-origin" "the site-wide header is checked on the API"
 [[ "$(grep -c '^https://staging.ruum.space/' "$TMP/calls")" == 6 ]] && ok "report-headers: six GETs on the public host, nothing else" || bad "report-headers: calls: $(cat "$TMP/calls")"
@@ -102,6 +104,11 @@ good
 answer /.ruum-report/v1/preview 401 '{"error":{"code":"unauthenticated"}}' "content-type: application/json" "cache-control: no-store" "referrer-policy: strict-origin-when-cross-origin"
 run
 fails "FAIL /.ruum-report/v1/preview: Referrer-Policy is 'strict-origin-when-cross-origin'" "the edge's value over the gateway's fails"
+
+good
+answer /.ruum-report/v1/preview 401 '{"error":{"code":"unauthenticated"}}' "content-type: application/json" "cache-control: no-store" "referrer-policy: no-referrer"
+run
+fails "FAIL /.ruum-report/v1/preview: no Content-Security-Policy header" "the gateway route without frame-ancestors fails"
 
 good
 answer /healthz 200 ok "content-type: text/plain"

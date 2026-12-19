@@ -38,7 +38,9 @@
     },
     "links": {
       "type": "object",
+      "description": "Links of the issue to other things. A later release may add keys that this release does not know (design 12.7, expand then contract; backlog T-239): such a key is snake_case (`patternProperties`), and this release keeps it and its value as they are through every rewrite, never sets one, and refuses more than 16 such keys or more than 4096 bytes of them in all (keys and their values as JSON; JSON Schema cannot state that bound). The value of such a key is untrusted: a release that adds the key checks the values that a release before kept.",
       "additionalProperties": false,
+      "patternProperties": { "^[a-z][a-z0-9_]{0,63}$": {} },
       "properties": {
         "app_id": { "type": "string", "format": "uuid" },
         "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
