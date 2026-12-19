@@ -42,8 +42,10 @@
 #    hello.hello.ruum.internal at the runtime API's Service address. Without the setting:
 #    BLOCKED, and the last line says so (release.sh shows it as a warning; once the setting is
 #    in secrets.env the binding path is required).
-# Steps 2, 3 and 5 need sandboxes younger than 15 minutes (backlog T-277: workload tokens are not
-# renewed yet); a FAIL with an older sandbox says so. status.sh --checks runs steps 2 to 5 (it
+# Workload tokens are renewed (backlog T-277, run 36), so a sandbox of any age passes; a FAIL of a
+# 401 names the sandbox's age only. Step 5 passes with a cold called app: the internal gateway
+# holds the call while the called app wakes (card INT-COLD), and the caller's bound call waits at
+# most the call's deadline (30 s) plus 5 s, once, with no retry. status.sh --checks runs steps 2 to 5 (it
 # sets RUUM_STAGING_SMOKE_NODE22_READY=1, card APPS-STG; their first real run is backlog T-280).
 # A 401 of the sandbox's own request names the reason the runtime API logged for it (for example
 # "exp has passed"), when its log can be read (card OPS-8).
@@ -52,7 +54,7 @@
 # answer is a network error runs again; a read that keeps failing (the runtime API's log, the
 # leftover stand-in) prints an ERROR line "(a cluster read, not a check result)", never a FAIL,
 # and no success line.
-# Prints PASS/FAIL/BLOCKED/NOTE/ERROR lines and "runtime-api-check: all checks passed" when
+# Prints PASS/FAIL/BLOCKED/ERROR lines and "runtime-api-check: all checks passed" when
 # nothing failed (with " (binding path BLOCKED)" before the person's step). Without the runtime
 # API's Service but with the app runtime: FAIL. Exit 1 on a FAIL, else 2 on an ERROR line. Writes
 # nothing but the stand-in pod (deleted at once) and one request to each app; reads two rows of
@@ -70,7 +72,6 @@ failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
 blocked() { printf 'BLOCKED %s\n' "$*"; }
-note() { printf 'NOTE %s\n' "$*"; }
 readerr=0
 # unread WHAT: a cluster read that kept failing (card OPS-8): not a result about the system.
 unread() { printf 'ERROR %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
@@ -217,19 +218,10 @@ if ! pod_ip="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.sta
   unread "could not read the address of the sandbox $pod, so the runtime API checks of steps 2 to 4 did not run: $(kread_err)"
   finish
 fi
-# These checks need a young sandbox (backlog T-277, card APPS-STG): a workload token lives 15
-# minutes and ruum-server renews none yet (card I-4), so the token of a pod older than that has
-# run out. Then the pod's own request gets 401 and the copied token gets 401 without the peer
-# check's log line: both FAIL, and the FAIL says why. A node22 instance scales to zero after 15
-# minutes without a request (Node22Settings::idle_timeout), so a release whose smoke check wakes
-# the app normally gets a new pod; an app kept busy from outside keeps an old one. Then wait until
-# nothing calls it for 15 minutes and run the check again.
+# The sandbox's age, for the message of a 401 (card INT-COLD: workload tokens are renewed since
+# backlog T-277, so an old sandbox is no reason to fail; the age is a fact for the person only).
 age=$(( $(date +%s) - $(date -d "$(kubectl -n $NS get pod "$pod" -o jsonpath='{.status.startTime}')" +%s 2>/dev/null || date +%s) ))
-t277=""
-if (( age >= 840 )); then
-  t277=" (the sandbox $pod started ${age}s ago: its workload token may have run out or be about to, 15 minutes and no renewal yet, backlog T-277; the check needs a sandbox younger than 14 minutes: let the app idle for 15 minutes so it scales to zero, then run it again)"
-  note "the sandbox $pod started ${age}s ago: its workload token may have run out (15 minutes, no renewal yet, backlog T-277)"
-fi
+aged=" (the sandbox $pod started ${age}s ago)"
 if ! image="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')"; then
   unread "could not read the image of the sandbox $pod, so the runtime API checks of steps 2 to 4 did not run: $(kread_err)"
   finish
@@ -271,7 +263,7 @@ else
       why=" (the runtime API's log could not be read for its reason: $(kread_err))"
     fi
   fi
-  fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)$why$([[ "$got" == "status 401" ]] && printf '%s' "$t277")"
+  fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)$why$([[ "$got" == "status 401" ]] && printf '%s' "$aged")"
 fi
 
 # 3./4. The copied token from a stand-in of the sandbox shape (the admission rules of ruum-apps:
@@ -356,7 +348,7 @@ elif [[ $pipe_net == 1 ]]; then
 elif [[ $log_read == 0 ]]; then
   unread "could not read the runtime API's log for the runtime_peer_refused line of the stand-in's address $standin_ip: $(kread_err)"
 else
-  fail "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}': the 401 is not shown to be the peer check's$([[ "$answer" == "status 401" ]] && printf '%s' "$t277")"
+  fail "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}': the 401 is not shown to be the peer check's$([[ "$answer" == "status 401" ]] && printf '%s' "$aged")"
 fi
 if net_error "$listen"; then
   unread "could not open the sandbox's own port through kubectl exec in $pod: $listen"
@@ -376,13 +368,15 @@ if [[ -z "$CALLER" ]]; then
   binding=blocked
   finish
 fi
-body="$(curl -s --max-time 60 "https://$CALLER/rtdeploy" || true)"
+# The caller's page waits for its five calls: the bound call at most 35 s (the call's deadline of
+# 30 s while a cold called app wakes, card INT-COLD), the others at most 10 s each.
+body="$(curl -s --max-time 90 "https://$CALLER/rtdeploy" || true)"
 if ! jq -e . >/dev/null 2>&1 <<<"$body"; then
   fail "https://$CALLER/rtdeploy did not answer JSON (is testapps/node22-caller deployed there?)"
   finish
 fi
 [[ "$(jq -r '.self.status // .self.error' <<<"$body")" == 200 ]] && pass "the caller reaches ruum.internal by its hosts line (GET /v1/self 200)" ||
-  fail "the caller's GET http://ruum.internal/v1/self: $(jq -c .self <<<"$body")$([[ "$(jq -r '.self.status // empty' <<<"$body")" == 401 ]] && printf '%s' " (if the caller's sandbox is older than 15 minutes, its workload token may have run out, backlog T-277: let the caller idle for 15 minutes, then run the check again)")"
+  fail "the caller's GET http://ruum.internal/v1/self: $(jq -c .self <<<"$body")"
 jq -e '.bound.status == 200 and (.bound.body | fromjson? | .app == "ruum-rtdeploy-api" and .ruum_user == true)' >/dev/null 2>&1 <<<"$body" &&
   pass "the caller reaches the bound API through the internal gateway ($(jq -r .binding_address <<<"$body"): 200, with a Ruum-User)" ||
   fail "the caller's call of the bound API: $(jq -c '{binding_address, bound: {status: .bound.status, error: .bound.error}}' <<<"$body")"

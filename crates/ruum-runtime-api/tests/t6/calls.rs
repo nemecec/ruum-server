@@ -23,20 +23,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-fn code(r: &Resp) -> String {
+pub(super) fn code(r: &Resp) -> String {
     r.json()
         .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
         .unwrap_or_default()
 }
 
-fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
+pub(super) fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
     assert_eq!(r.status, status, "{what}: {}", r.text());
     assert_eq!(code(r), error, "{what}");
 }
 
 /// As [`refused_with`], and the error's `hint` is `hint` (the codes are a closed enum; review
 /// of G-3c, required change 1).
-fn refused_with_hint(r: &Resp, status: u16, error: &str, hint: &str, what: &str) {
+pub(super) fn refused_with_hint(r: &Resp, status: u16, error: &str, hint: &str, what: &str) {
     refused_with(r, status, error, what);
     let got = r
         .json()
@@ -46,7 +46,7 @@ fn refused_with_hint(r: &Resp, status: u16, error: &str, hint: &str, what: &str)
 }
 
 /// The binding `name` to `orchard`'s API `api`, with `delegate`.
-fn api_binding(name: &str, delegate: bool) -> Binding {
+pub(super) fn api_binding(name: &str, delegate: bool) -> Binding {
     Binding {
         name: name.into(),
         kind: BindingKind::App {
@@ -60,7 +60,7 @@ fn api_binding(name: &str, delegate: bool) -> Binding {
 }
 
 /// Reads one request head (the calls of these tests have no body).
-async fn read_head(s: &mut TcpStream) {
+pub(super) async fn read_head(s: &mut TcpStream) {
     let mut buf = Vec::new();
     let mut b = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -73,7 +73,7 @@ async fn read_head(s: &mut TcpStream) {
 
 /// An upstream on 127.0.0.1 that runs `serve` for each connection, with the connection's
 /// number (from 0). Its URL.
-async fn upstream<F, Fut>(serve: F) -> String
+pub(super) async fn upstream<F, Fut>(serve: F) -> String
 where
     F: Fn(usize, TcpStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -128,7 +128,7 @@ async fn apps(w: &World, upstream_url: &str) -> (AppSeed, AppSeed) {
 
 /// The statuses of the called app's telemetry rows of calls by `caller`, sorted (`None`: a row
 /// without a status, as the app gateway's).
-async fn call_rows(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<i64>> {
+pub(super) async fn call_rows(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<i64>> {
     let logs = w
         .state
         .services
@@ -204,7 +204,7 @@ fn audit_calls(all: &[AuditEntry]) -> Vec<Option<String>> {
 
 /// The audit records of app-to-app hops in the tenant of `seed`, newest first. `actor`: only
 /// those of this principal (the caller's view).
-async fn hops(w: &World, seed: &AppSeed, actor: Option<Uuid>) -> Vec<AuditEntry> {
+pub(super) async fn hops(w: &World, seed: &AppSeed, actor: Option<Uuid>) -> Vec<AuditEntry> {
     w.state
         .services
         .audit
@@ -222,7 +222,7 @@ async fn hops(w: &World, seed: &AppSeed, actor: Option<Uuid>) -> Vec<AuditEntry>
 }
 
 /// The view of the called app: the records whose target is the app.
-fn targeting(all: &[AuditEntry], app: NodeId) -> Vec<&AuditEntry> {
+pub(super) fn targeting(all: &[AuditEntry], app: NodeId) -> Vec<&AuditEntry> {
     all.iter()
         .filter(|e| e.target_type.as_deref() == Some("app") && e.target_id == Some(app.to_string()))
         .collect()

@@ -1,0 +1,617 @@
+//! Card INT-COLD: the internal gateway holds a call while the called app wakes. A call to a
+//! called app that scaled to zero wakes it through the core's sandbox directory (the same wake
+//! as the app gateway's) and is held until the app listens, within the call's deadline; the
+//! call keeps one audit record and one telemetry row. A wake past the deadline gives the error
+//! of an earlier release, with no audit record and no row. The held calls of one tenant are
+//! bounded; a call over the bound gets its error at once, and other tenants are not touched.
+
+use super::calls::{
+    api_binding, call_rows, hops, read_head, refused_with, refused_with_hint, targeting,
+};
+use super::support::*;
+use async_trait::async_trait;
+use ruum_core::TenantId;
+use ruum_core::apps::sandboxes::{Locator, SandboxDirectory, SpecMaker, Upstream};
+use ruum_core::apps::store::{
+    Archive, DeploymentRow, DeploymentSource, DeploymentState, Environment as RecordEnv,
+    NewDeployment,
+};
+use ruum_core::runtime::{
+    Environment, ImageRef, InstanceId, InstanceState, InstanceStatus, Limits, LogLine,
+    MemoryDriver, MemoryRegistry, MemoryUsage, OciDigest, RuntimeDriver, RuntimeError, SecretValue,
+    ServiceSpec, WorkloadIdentity, WorkloadKind, WorkloadSpec,
+};
+use ruum_runtime_api::limits::Caps;
+use ruum_testkit::gateway::{Env, Req, RuntimeApiWorld};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+/// How long the core's sandbox directory waits for a wake before it answers `starting`
+/// (production: 4 s), so a slow wake gives `starting` answers.
+const CORE_WAIT: Duration = Duration::from_millis(300);
+/// The idle time after which an instance of the world scales to zero.
+const IDLE: Duration = Duration::from_millis(800);
+
+fn image() -> OciDigest {
+    OciDigest::of(b"int-cold node22 image")
+}
+
+fn identity_of(row: &DeploymentRow) -> WorkloadIdentity {
+    WorkloadIdentity {
+        tenant: row.tenant_id,
+        app: row.app_node_id,
+        deployment: row.id,
+        environment: match row.environment {
+            RecordEnv::Live => Environment::Live,
+            RecordEnv::Preview => Environment::Preview,
+        },
+    }
+}
+
+/// The workload of a sandbox deployment: it serves, and scales to zero after [`IDLE`].
+fn spec_of(identity: WorkloadIdentity) -> WorkloadSpec {
+    WorkloadSpec {
+        identity,
+        kind: WorkloadKind::Service(ServiceSpec {
+            port: 3000,
+            health: None,
+            idle_timeout: Some(IDLE),
+        }),
+        image: ImageRef::Oci(image()),
+        command: Vec::new(),
+        env: Vec::new(),
+        previous_secrets: Vec::new(),
+        workload_token: SecretValue::new(format!("int-cold-{}", Uuid::now_v7().simple())),
+        limits: Limits {
+            cpu_millis: 250,
+            memory_bytes: 64 << 20,
+            disk_bytes: 64 << 20,
+        },
+        routes: Vec::new(),
+    }
+}
+
+/// The memory driver with a delay before each start and wake, counting the wakes.
+struct SlowDriver {
+    inner: MemoryDriver,
+    wakes: AtomicUsize,
+    delay: Mutex<Duration>,
+    last: Mutex<Option<(TenantId, InstanceId)>>,
+}
+
+impl SlowDriver {
+    fn new(registry: Arc<MemoryRegistry>) -> Self {
+        Self {
+            inner: MemoryDriver::new(registry, Arc::new(MemoryUsage::new())),
+            wakes: AtomicUsize::new(0),
+            delay: Mutex::new(Duration::ZERO),
+            last: Mutex::new(None),
+        }
+    }
+
+    fn set_delay(&self, d: Duration) {
+        *self.delay.lock().unwrap() = d;
+    }
+
+    fn wakes(&self) -> usize {
+        self.wakes.load(Ordering::SeqCst)
+    }
+
+    async fn pause(&self) {
+        let d = *self.delay.lock().unwrap();
+        if !d.is_zero() {
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    fn started(
+        &self,
+        r: Result<InstanceStatus, RuntimeError>,
+    ) -> Result<InstanceStatus, RuntimeError> {
+        if let Ok(st) = &r {
+            *self.last.lock().unwrap() = Some((st.identity.tenant, st.id));
+        }
+        r
+    }
+}
+
+#[async_trait]
+impl RuntimeDriver for SlowDriver {
+    fn name(&self) -> &str {
+        "slow-memory"
+    }
+    async fn start(&self, spec: WorkloadSpec) -> Result<InstanceStatus, RuntimeError> {
+        self.pause().await;
+        let r = self.inner.start(spec).await;
+        self.started(r)
+    }
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> Result<InstanceStatus, RuntimeError> {
+        self.pause().await;
+        let r = self.inner.start_as(spec, id).await;
+        self.started(r)
+    }
+    async fn status(&self, t: TenantId, i: InstanceId) -> Result<InstanceStatus, RuntimeError> {
+        self.inner.status(t, i).await
+    }
+    async fn stop(&self, t: TenantId, i: InstanceId) -> Result<(), RuntimeError> {
+        self.inner.stop(t, i).await
+    }
+    async fn instances_of(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        self.inner.instances_of(identity).await
+    }
+    async fn touch(&self, t: TenantId, i: InstanceId) -> Result<(), RuntimeError> {
+        self.inner.touch(t, i).await
+    }
+    async fn wake(&self, t: TenantId, i: InstanceId) -> Result<InstanceStatus, RuntimeError> {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.pause().await;
+        self.inner.wake(t, i).await
+    }
+    async fn logs(
+        &self,
+        t: TenantId,
+        i: InstanceId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<LogLine>, RuntimeError> {
+        self.inner.logs(t, i, after, limit).await
+    }
+    async fn rotate_token(
+        &self,
+        t: TenantId,
+        i: InstanceId,
+        token: SecretValue,
+    ) -> Result<(), RuntimeError> {
+        self.inner.rotate_token(t, i, token).await
+    }
+}
+
+/// A free port on 127.0.0.1 (nothing listens on it when this returns).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// After `delay`, listens on `port` and answers each request `200 ok`, counting them in `hits`.
+async fn serve_after(port: u16, delay: Duration, hits: Arc<AtomicUsize>) {
+    tokio::time::sleep(delay).await;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    while let Ok((mut s, _)) = listener.accept().await {
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            read_head(&mut s).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+    }
+}
+
+/// A called app on 127.0.0.1 that does not listen yet: its URL, and [`Later::listen_after`]
+/// makes it listen.
+struct Later {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Later {
+    fn new() -> Self {
+        Self {
+            port: free_port(),
+            hits: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The app listens after `delay` from now.
+    fn listen_after(&self, delay: Duration) {
+        tokio::spawn(serve_after(self.port, delay, self.hits.clone()));
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+/// The address of the called app's running instance: a new port for each run, which listens
+/// after the listen delay (an app that still boots), and goes away at [`Ports::close`].
+#[derive(Default)]
+struct Ports {
+    run: Mutex<Option<(u16, tokio::task::JoinHandle<()>)>>,
+    listen_delay: Mutex<Duration>,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Ports {
+    fn locate(&self, st: &InstanceStatus) -> Option<Upstream> {
+        if st.state != InstanceState::Running {
+            return None;
+        }
+        let mut run = self.run.lock().unwrap();
+        if let Some((port, _)) = &*run {
+            return Some(Upstream {
+                host: "127.0.0.1".into(),
+                port: *port,
+            });
+        }
+        let port = free_port();
+        let delay = *self.listen_delay.lock().unwrap();
+        let task = tokio::spawn(serve_after(port, delay, self.hits.clone()));
+        *run = Some((port, task));
+        Some(Upstream {
+            host: "127.0.0.1".into(),
+            port,
+        })
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    /// The run's address goes away (its listener is closed).
+    async fn close(&self) {
+        let run = self.run.lock().unwrap().take();
+        if let Some((_, task)) = run {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+/// A world whose core runs sandboxes on [`SlowDriver`] (card G-1b's directory, the wake of the
+/// app gateway).
+struct Cold {
+    w: World,
+    driver: Arc<SlowDriver>,
+    ports: Arc<Ports>,
+    registry: Arc<MemoryRegistry>,
+}
+
+async fn cold_world(caps: Caps) -> Cold {
+    let registry = MemoryRegistry::new();
+    let driver = Arc::new(SlowDriver::new(registry.clone()));
+    let ports = Arc::new(Ports::default());
+    let (d, p) = (driver.clone(), ports.clone());
+    let tweak: Tweak = Arc::new(move |s: &mut ruum_core::Services| {
+        let p = p.clone();
+        let locator: Locator = Arc::new(move |st: &InstanceStatus| p.locate(st));
+        let spec: SpecMaker = Arc::new(|row: DeploymentRow| {
+            let spec = Some(spec_of(identity_of(&row)));
+            Box::pin(async move { spec })
+        });
+        let driver: Arc<dyn RuntimeDriver> = d.clone();
+        s.sandboxes = Some(Arc::new(
+            SandboxDirectory::new(s.apps.store().clone(), driver, locator)
+                .with_spec_maker(spec)
+                .with_wait(CORE_WAIT),
+        ));
+    });
+    let w = World::with_services(
+        Opts {
+            caps: Some(caps),
+            ..Opts::default()
+        },
+        Some(tweak),
+    )
+    .await
+    .unwrap();
+    Cold {
+        w,
+        driver,
+        ports,
+        registry,
+    }
+}
+
+/// `garden` of `acme` with the API binding `orders` to `orchard`, whose live deployment is a
+/// sandbox (`node22`) of the world's driver. The caller, the called app and its live identity.
+async fn sandbox_scene(c: &Cold) -> (AppSeed, AppSeed, WorkloadIdentity) {
+    let w = &c.w;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[api_binding("orders", false)])
+        .await
+        .unwrap();
+    let (sa, sb) = (w.seed(&a).unwrap(), w.seed(&b).unwrap());
+    // The called app's live deployment becomes a sandbox with the same API.
+    let id = Uuid::now_v7();
+    let manifest = serde_json::json!({
+        "runtime": "node22",
+        "start": "node server.js",
+        "roles": {
+            "member": { "description": "Member", "default": true },
+            "approver": { "description": "Approver" },
+        },
+        "apis": {
+            "api": {
+                "visibility": "external",
+                "protocol": "http",
+                "spec": "events.yaml",
+                "scopes": ["read", "write"],
+                "preview_scopes": ["read"],
+            }
+        },
+    });
+    w.state
+        .services
+        .apps
+        .store()
+        .insert_deployment(
+            &World::ctx(sb.tenant, sb.owner),
+            NewDeployment {
+                image_digest: None,
+                id,
+                app_node_id: sb.app,
+                environment: RecordEnv::Live,
+                state: DeploymentState::Live,
+                short_id: ruum_core::apps::slugs::short_id(),
+                label: None,
+                draft: None,
+                new_chunks: Vec::new(),
+                source: DeploymentSource {
+                    kind: "folder".into(),
+                    node_id: None,
+                    version_id: None,
+                    files: Some(Vec::new()),
+                },
+                archive: Archive {
+                    content_hash: [7u8; 32],
+                    size: 1,
+                    chunks: Vec::new(),
+                },
+                manifest: Some(manifest),
+                stages: serde_json::json!([]),
+                migrations: serde_json::json!([]),
+                published_from: None,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let identity = WorkloadIdentity {
+        tenant: sb.tenant,
+        app: sb.app,
+        deployment: id,
+        environment: Environment::Live,
+    };
+    c.registry.push(&identity, &image());
+    (sa, sb, identity)
+}
+
+/// Waits until the called app's instance scaled to zero, then closes its address.
+async fn scaled_to_zero(c: &Cold) {
+    let (tenant, id) = c.driver.last.lock().unwrap().expect("an instance ran");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = c.driver.status(tenant, id).await.unwrap();
+        if st.state == InstanceState::ScaledToZero {
+            break;
+        }
+        assert!(Instant::now() < end, "the instance did not scale to zero");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.ports.close().await;
+}
+
+fn call(w: &World, caller: &AppSeed, path: &str) -> Req {
+    let wt = w.token_for(caller, caller.live, Env::Live);
+    Req::get(&format!("orders.api.{INTERNAL_HOST}"), path)
+        .header("Authorization", &format!("Bearer {wt}"))
+}
+
+/// Card INT-COLD, item 2: a call to a called app that scaled to zero is held while the core
+/// wakes it (`starting` answers first) and while the woken app does not listen yet, then
+/// answers `200`. Two such calls at once cause one wake. Each call has one audit record and
+/// one telemetry row with its status, and no held call stays counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_to_a_scaled_to_zero_app_is_held_and_answers_200() {
+    let c = cold_world(Caps::default()).await;
+    let (sa, sb, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    // Positive control: the first call starts the app and is answered.
+    let r = w.send(call(w, &sa, "/first")).await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.text(), "ok");
+    assert_eq!(c.ports.hits(), 1);
+    scaled_to_zero(&c).await;
+
+    // The wake takes longer than the core's wait, and the woken app listens later still.
+    c.driver.set_delay(Duration::from_millis(1500));
+    *c.ports.listen_delay.lock().unwrap() = Duration::from_millis(600);
+    let wakes = c.driver.wakes();
+    let t = Instant::now();
+    let (one, two) = tokio::join!(
+        w.send(call(w, &sa, "/cold-1")),
+        w.send(call(w, &sa, "/cold-2"))
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one.status, 200, "{}", one.text());
+    assert_eq!(two.status, 200, "{}", two.text());
+    assert_eq!(one.text(), "ok");
+    assert!(
+        t.elapsed() >= Duration::from_millis(1900),
+        "answered before the app woke and listened: {:?}",
+        t.elapsed()
+    );
+    assert_eq!(c.driver.wakes() - wakes, 1, "one wake for both held calls");
+    assert_eq!(c.ports.hits(), 3);
+    assert_eq!(w.rt.limiter.held_calls(), 0, "a held call stays counted");
+    // One row and one audit record per call, as before card INT-COLD.
+    assert_eq!(
+        call_rows(w, &sb, &sa).await,
+        vec![Some(200), Some(200), Some(200)]
+    );
+    let all = hops(w, &sa, None).await;
+    assert_eq!(targeting(&all, sb.app).len(), 3, "{all:?}");
+}
+
+/// Card INT-COLD, item 2: a wake that runs past the call's deadline gives the caller the
+/// error of an earlier release (`503 unavailable`, "starting", `Retry-After`) at the deadline,
+/// with no audit record, no telemetry row and no request to the called app. The wake goes on:
+/// a later call is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_past_the_deadline_fails_cleanly() {
+    let c = cold_world(Caps {
+        call_deadline: Duration::from_secs(2),
+        ..Caps::default()
+    })
+    .await;
+    let (sa, sb, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    c.driver.set_delay(Duration::from_secs(5));
+    let t = Instant::now();
+    let r = w.send(call(w, &sa, "/slow")).await.unwrap();
+    let took = t.elapsed();
+    refused_with(&r, 503, "unavailable", "a wake past the deadline");
+    assert!(r.text().contains("starting"), "{}", r.text());
+    assert!(r.header("retry-after").is_some());
+    assert!(
+        took >= Duration::from_millis(1000) && took < Duration::from_millis(4500),
+        "held {took:?} for a 2 s deadline"
+    );
+    assert_eq!(c.ports.hits(), 0);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert!(call_rows(w, &sb, &sa).await.is_empty());
+    assert!(targeting(&hops(w, &sa, None).await, sb.app).is_empty());
+    // Positive control: the start goes on in the background; a later call is answered.
+    let mut ok = false;
+    for _ in 0..40 {
+        let r = w.send(call(w, &sa, "/later")).await.unwrap();
+        if r.status == 200 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(ok, "the app never came up");
+}
+
+/// Card INT-COLD, item 2: a called app that does not listen within the call's deadline gives
+/// `504 unavailable` (`upstream_timeout`) at the deadline, with one audit record and one row of
+/// status `504`; once it listens, calls are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_does_not_listen_within_the_deadline_times_out() {
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            call_deadline: Duration::from_secs(1),
+            ..Caps::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let app = Later::new();
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &app.url()).await.unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[api_binding("orders", false)])
+        .await
+        .unwrap();
+    let (sa, sb) = (w.seed(&a).unwrap(), w.seed(&b).unwrap());
+    app.listen_after(Duration::from_secs(3));
+    let t = Instant::now();
+    let r = w.send(call(&w, &sa, "/early")).await.unwrap();
+    let took = t.elapsed();
+    refused_with_hint(
+        &r,
+        504,
+        "unavailable",
+        "upstream_timeout",
+        "an app that does not listen in time",
+    );
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(2500),
+        "held {took:?} for a 1 s deadline"
+    );
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(504)]);
+    assert_eq!(targeting(&hops(&w, &sa, None).await, sb.app).len(), 1);
+    // Positive control: once the app listens, a call is answered.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = w.send(call(&w, &sa, "/later")).await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(app.hits(), 1);
+}
+
+/// Card INT-COLD, item 2: at most `held_calls_per_tenant` calls of one tenant are held. A call
+/// over the bound gets the error of an earlier release at once (`502` "did not answer"); a
+/// held call of another tenant is not touched, and the held calls are answered once the app
+/// listens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_calls_are_bounded_per_tenant() {
+    let w = Arc::new(
+        World::with(Opts {
+            caps: Some(Caps {
+                held_calls_per_tenant: 1,
+                call_deadline: Duration::from_secs(10),
+                ..Caps::default()
+            }),
+            ..Opts::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let app = Later::new();
+    let mut callers = Vec::new();
+    for tenant in ["acme", "beta"] {
+        let b = w.seed_app(tenant, "orchard", &[]).await.unwrap();
+        w.set_upstream(&b, &app.url()).await.unwrap();
+        let a = w
+            .seed_app(tenant, "garden", &[api_binding("orders", false)])
+            .await
+            .unwrap();
+        callers.push(w.seed(&a).unwrap());
+    }
+    app.listen_after(Duration::from_millis(2000));
+    let started = Instant::now();
+    let (wa, ca) = (w.clone(), callers[0].clone());
+    let held_a = tokio::spawn(async move { wa.send(call(&wa, &ca, "/a1")).await.unwrap() });
+    // The first call of `acme` is held before the others come.
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.rt.limiter.held_calls() < 1 {
+        assert!(Instant::now() < end, "the first call was not held");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (wb, cb) = (w.clone(), callers[1].clone());
+    let held_b = tokio::spawn(async move { wb.send(call(&wb, &cb, "/b1")).await.unwrap() });
+    // A second call of `acme` is over the tenant's bound: refused at once.
+    let t = Instant::now();
+    let over = w.send(call(&w, &callers[0], "/a2")).await.unwrap();
+    refused_with(&over, 502, "unavailable", "a call over the tenant's bound");
+    assert!(over.text().contains("did not answer"), "{}", over.text());
+    assert!(
+        t.elapsed() < Duration::from_millis(1000),
+        "the call over the bound waited {:?}",
+        t.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2000),
+        "the app listened before the check"
+    );
+    // The held calls of both tenants are answered once the app listens.
+    let (a, b) = (held_a.await.unwrap(), held_b.await.unwrap());
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert_eq!(b.status, 200, "{}", b.text());
+    assert_eq!(app.hits(), 2);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+}

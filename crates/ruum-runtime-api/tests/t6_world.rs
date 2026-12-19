@@ -37,3 +37,6 @@ mod security;
 
 #[path = "t6/calls.rs"]
 mod calls;
+
+#[path = "t6/cold.rs"]
+mod cold;

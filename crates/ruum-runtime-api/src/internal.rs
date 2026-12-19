@@ -27,6 +27,27 @@
 //! 6. Sends the call's final status with its ticket to the core (`POST .../call-done`), which
 //!    writes the called app's one telemetry row of the call (card G-3c). Steps 5 and 6 run in a
 //!    task of their own, so a caller that goes away mid-call cannot skip the row.
+//!
+//! **Cold starts** (card INT-COLD). The core's `/call` resolves the called app's upstream with
+//! the same sandbox directory as the app gateway's `/upstream`, so a called app that scaled to
+//! zero or is not started yet is woken there (one wake for many calls). The internal gateway
+//! holds the call while the app wakes, as the app gateway does, all within the call's deadline
+//! (`Caps::call_deadline`):
+//! - While the core answers `starting`, it asks again after a pause that grows from
+//!   [`WAKE_RETRY_FIRST`] to [`WAKE_RETRY_MAX`]. The core writes no audit record and gives no
+//!   ticket for a `starting` answer, so the call still has one audit record and one telemetry
+//!   row. Each question counts against the caller's rate of checks (`apps::call_rates`).
+//! - A called app whose instance runs but does not listen yet refuses the connection. A
+//!   refused connection sent nothing to the app, so the gateway connects again after a pause
+//!   that grows from [`CONNECT_RETRY_FIRST`] to [`CONNECT_RETRY_MAX`]. Any other failure is not
+//!   tried again.
+//! - At most `Caps::held_calls_per_tenant` calls of a tenant and `Caps::held_calls_global` in
+//!   all are held at a time (`crate::limits::Limiter::hold_call`). A call over either bound is
+//!   not held: it gets the error of an earlier release at once.
+//! - The time spent while the core answered `starting` is taken from the call's deadline. Past
+//!   the deadline the caller gets the error of an earlier release: `503 unavailable` "the
+//!   called app is starting" before the ticket, or `504 unavailable` (`upstream_timeout`)
+//!   while the gateway waits for the app to listen.
 
 use crate::RuntimeApi;
 use crate::api::{self, ApiError};
@@ -100,6 +121,25 @@ pub const HELD_BYTES_PER_TENANT: usize = 64 * 1024 * 1024;
 /// The call body bytes the internal gateway holds in all at a time: 512 MiB, eight tenants at
 /// their budget. PROVISIONAL, not measured; `Caps::held_bytes_global`.
 pub const HELD_BYTES_GLOBAL: usize = 512 * 1024 * 1024;
+
+/// The internal gateway calls of one tenant held at a time while their called app wakes (card
+/// INT-COLD): PROVISIONAL, not measured; `Caps::held_calls_per_tenant`.
+pub const HELD_CALLS_PER_TENANT: usize = 16;
+/// The internal gateway calls held in all at a time while their called app wakes (card
+/// INT-COLD): eight tenants at their bound. PROVISIONAL, not measured;
+/// `Caps::held_calls_global`.
+pub const HELD_CALLS_GLOBAL: usize = 128;
+/// The first pause before a held call asks the core again after `starting` (card INT-COLD).
+/// The core itself waits up to its `WAKE_WAIT` (4 s) before it answers `starting`.
+pub const WAKE_RETRY_FIRST: Duration = Duration::from_millis(100);
+/// The longest pause before a held call asks the core again (card INT-COLD).
+pub const WAKE_RETRY_MAX: Duration = Duration::from_secs(1);
+/// The first pause before a held call connects again to a called app that does not listen yet
+/// (card INT-COLD).
+pub const CONNECT_RETRY_FIRST: Duration = Duration::from_millis(10);
+/// The longest pause before a held call connects again (card INT-COLD; the app gateway's
+/// `HoldConfig::retry` is 100 ms).
+pub const CONNECT_RETRY_MAX: Duration = Duration::from_millis(250);
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1 plus legacy `Proxy-Connection`).
 pub const HOP_BY_HOP: &[&str] = &[
@@ -351,20 +391,55 @@ async fn handle_inner(
         return Err(api::too_large(MAX_CALL_BODY_BYTES));
     }
 
-    let answer = rt
-        .core
-        .call_api(
-            &a.token,
-            &ApiCallQuery {
-                caller: a.caller.clone(),
-                binding: binding.clone(),
-                api: api.clone(),
-                delegation: a.delegation(),
-                status_after: rt.config.call_status_after,
-            },
-        )
-        .await
-        .map_err(api::core_failed)?;
+    // The call's deadline starts at its first question to the core: the time a held call
+    // waits while the called app wakes is taken from it (card INT-COLD).
+    let started = tokio::time::Instant::now();
+    let deadline = rt.config.caps.call_deadline.min(MAX_CALL_DEADLINE);
+    let query = ApiCallQuery {
+        caller: a.caller.clone(),
+        binding: binding.clone(),
+        api: api.clone(),
+        delegation: a.delegation(),
+        status_after: rt.config.call_status_after,
+    };
+    let mut hold: Option<crate::limits::CallHeld> = None;
+    let mut pause = WAKE_RETRY_FIRST;
+    let answer = loop {
+        let answer = rt
+            .core
+            .call_api(&a.token, &query)
+            .await
+            .map_err(api::core_failed)?;
+        if !matches!(answer, ApiCallAnswer::Starting) {
+            break answer;
+        }
+        // The called app wakes or starts (card INT-COLD): the call is held, within its deadline
+        // and the bound of held calls, and asks again. A `starting` answer has no audit record
+        // and no ticket.
+        if hold.is_none() {
+            match rt.limiter.hold_call(a.caller.tenant_id) {
+                Ok(h) => hold = Some(h),
+                Err(which) => {
+                    held_calls_full(&a, which);
+                    break answer;
+                }
+            }
+        }
+        if tokio::time::Instant::now() + pause >= started + deadline {
+            tracing::info!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                caller_app = %a.caller.app_id,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "the called app did not wake within the call's deadline"
+            );
+            break answer;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(WAKE_RETRY_MAX);
+    };
+    // What is left of the deadline for the call to the called app.
+    let left = deadline.saturating_sub(started.elapsed());
 
     let (target_app_id, resolved_api, upstream_url, user_token, ticket) = match answer {
         ApiCallAnswer::Allowed {
@@ -421,6 +496,8 @@ async fn handle_inner(
         target_app_id,
         upstream_url,
         user_token,
+        deadline: left,
+        hold,
     };
     // The call runs to its end in a task of its own: when the caller goes away mid-call, hyper
     // drops this handler, but the called app may already act on the request, so the call still
@@ -553,6 +630,23 @@ struct Allowed {
     target_app_id: NodeId,
     upstream_url: Option<String>,
     user_token: Option<SignedUserToken>,
+    /// What is left of the call's deadline (card INT-COLD: the wait while the core answered
+    /// `starting` is taken from it).
+    deadline: Duration,
+    /// The call's place among the held calls, when it was held while the app woke.
+    hold: Option<crate::limits::CallHeld>,
+}
+
+/// The bound of held calls refused to hold one more (card INT-COLD): the call gets the error
+/// of an earlier release at once.
+fn held_calls_full(a: &api::Authed, which: crate::limits::Refused) {
+    tracing::warn!(
+        target: "ruum::runtime_api",
+        tenant = %a.caller.tenant_id,
+        caller_app = %a.caller.app_id,
+        bound = which.as_str(),
+        "internal gateway did not hold a call while its called app wakes: the bound of held calls is reached"
+    );
 }
 
 /// Why the called app's answer did not reach the caller (card G-3c).
@@ -680,15 +774,25 @@ async fn forward(
     let target_url = format!("{}{}", base_upstream.trim_end_matches('/'), path_and_query);
     // A `HEAD` answer has no body: its `Content-Length` is the called app's (card G-3d).
     let is_head = parts.method == axum::http::Method::HEAD;
-    let mut upstream_req = rt
-        .upstream_http
-        .request(parts.method, target_url)
-        .headers(out_headers);
-    if !req_bytes.is_empty() {
-        upstream_req = upstream_req.body(req_bytes);
-    }
+    let method = parts.method;
+    // A new request for each connection try (card INT-COLD): the body is in memory.
+    let upstream_req = || {
+        let r = rt
+            .upstream_http
+            .request(method.clone(), target_url.as_str())
+            .headers(out_headers.clone());
+        if req_bytes.is_empty() {
+            r
+        } else {
+            r.body(req_bytes.clone())
+        }
+    };
 
-    let deadline = rt.config.caps.call_deadline.min(MAX_CALL_DEADLINE);
+    let deadline = call.deadline;
+    // The configured deadline, for the caller's message.
+    let full_deadline = rt.config.caps.call_deadline.min(MAX_CALL_DEADLINE);
+    let mut call_hold = call.hold;
+    let tenant = a.caller.tenant_id;
     let cap = rt.config.caps.call_response_bytes;
     // The request, the answer's head and its whole body, within one deadline. When the future
     // ends early (over the cap, past the deadline), the answer is dropped before its end, so
@@ -696,7 +800,30 @@ async fn forward(
     // The called app's `Content-Length` of a `HEAD` answer (card G-3d).
     let mut head_length: Option<u64> = None;
     let exchange = async {
-        let up = upstream_req.send().await.map_err(Upstream::Failed)?;
+        // A called app that runs but does not listen yet refuses the connection: nothing was
+        // sent, so the call is held and connects again (card INT-COLD).
+        let mut pause = CONNECT_RETRY_FIRST;
+        let up = loop {
+            match upstream_req().send().await {
+                Ok(up) => break up,
+                Err(e) if e.is_connect() => {
+                    if call_hold.is_none() {
+                        match rt.limiter.hold_call(tenant) {
+                            Ok(h) => call_hold = Some(h),
+                            Err(which) => {
+                                held_calls_full(a, which);
+                                return Err(Upstream::Failed(e));
+                            }
+                        }
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(CONNECT_RETRY_MAX);
+                }
+                Err(e) => return Err(Upstream::Failed(e)),
+            }
+        };
+        // The app listens: the call is no longer held.
+        drop(call_hold.take());
         if !is_head && up.content_length().is_some_and(|n| n > cap as u64) {
             return Err(Upstream::TooLarge);
         }
@@ -749,7 +876,7 @@ async fn forward(
                 "internal gateway upstream call failed"
             );
             if timed_out {
-                return Err(call_timed_out(deadline));
+                return Err(call_timed_out(full_deadline));
             }
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
@@ -774,7 +901,7 @@ async fn forward(
                 deadline_ms = deadline.as_millis() as u64,
                 "internal gateway call passed its deadline"
             );
-            return Err(call_timed_out(deadline));
+            return Err(call_timed_out(full_deadline));
         }
     };
 

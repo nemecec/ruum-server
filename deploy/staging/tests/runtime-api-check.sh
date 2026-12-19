@@ -176,17 +176,17 @@ reset; jq -c '.forged_binding.status = 200' <<<"$GOOD_BODY" >"$F/rtdeploy"; run 
 reset; jq -c '.forged_api.status = 401' <<<"$GOOD_BODY" >"$F/rtdeploy"; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 1 && "$out" == *"(forged_api)"* ]] && ok "rtapi-check: a forged Host refused by the token check (401), not the binding check, fails" || bad "rtapi-check forged 401: $rc $out"
 
-# Backlog T-277 (card APPS-STG): a workload token lives 15 minutes and is not renewed, so the
-# checks need a young sandbox; a FAIL with an old one says so, a young one's FAIL does not.
+# Card INT-COLD: workload tokens are renewed since backlog T-277, so a 401 of the sandbox's own
+# request names the sandbox's age only, never the stale "no renewal yet" hint.
 if date -d 2026-12-16T10:00:00Z +%s >/dev/null 2>&1; then
   reset; touch "$F/self-401"; FAKE_START=2026-12-16T10:00:00Z run
-  [[ $rc == 1 && "$out" == *"want 'status 200'"*"backlog T-277"* ]] &&
-    ok "rtapi-check: a 401 of an old sandbox's own request names the token's 15 minutes (T-277)" || bad "rtapi-check old sandbox: $rc $out"
+  [[ $rc == 1 && "$out" == *"want 'status 200'"*"s ago)"* && "$out" != *"T-277"* && "$out" != *"no renewal"* ]] &&
+    ok "rtapi-check: a 401 of an old sandbox's own request names the sandbox's age only" || bad "rtapi-check old sandbox: $rc $out"
   reset; touch "$F/self-401"; FAKE_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)" run
   [[ $rc == 1 && "$out" == *"want 'status 200'"* && "$out" != *"T-277"* ]] &&
-    ok "rtapi-check: a 401 of a young sandbox's own request fails without the T-277 hint" || bad "rtapi-check young sandbox: $rc $out"
+    ok "rtapi-check: a 401 of a young sandbox's own request fails without a token hint" || bad "rtapi-check young sandbox: $rc $out"
 else
-  echo "skip rtapi-check T-277 cases: date -d is not GNU date here"
+  echo "skip rtapi-check sandbox age cases: date -d is not GNU date here"
 fi
 
 # Card OPS-8: the runtime API's logged reason of a 401, a leftover stand-in, a lost log read.

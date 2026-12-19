@@ -26,6 +26,12 @@
 //!   ([`Limiter::hold`]); a call that would go over gets `503 unavailable` with
 //!   `Retry-After: 1`, and the called app's connection is dropped. One tenant holds at most 1/8
 //!   of the global budget by default.
+//! - **Held calls** of the internal gateway (card INT-COLD): a call whose called app wakes from
+//!   zero or starts is held until the app listens, within the call's deadline. At most
+//!   [`Caps::held_calls_per_tenant`] calls of one tenant and [`Caps::held_calls_global`] in all
+//!   wait so at a time ([`Limiter::hold_call`]); a call over either bound is not held and gets
+//!   the error it got before card INT-COLD at once (`503` "starting", or `502` "did not
+//!   answer"). One tenant holds at most 1/8 of the global bound by default.
 //! - **Request bodies** (exchange, event) must arrive in full within [`Caps::body_timeout`],
 //!   else `408`: a peer that trickles bytes holds its permit and connection no longer.
 //! - **Connections** (see `crate::serve`; backlog S-71): a header read timeout (hyper also
@@ -75,6 +81,12 @@ pub struct Caps {
     pub held_bytes_per_tenant: usize,
     /// The bytes of call bodies the internal gateway holds in all at a time (card G-3c).
     pub held_bytes_global: usize,
+    /// The internal gateway calls of one tenant held at a time while their called app wakes
+    /// or starts (card INT-COLD).
+    pub held_calls_per_tenant: usize,
+    /// The internal gateway calls held in all at a time while their called app wakes or starts
+    /// (card INT-COLD).
+    pub held_calls_global: usize,
 }
 
 impl Default for Caps {
@@ -95,6 +107,8 @@ impl Default for Caps {
             call_response_bytes: crate::internal::MAX_CALL_RESPONSE_BYTES,
             held_bytes_per_tenant: crate::internal::HELD_BYTES_PER_TENANT,
             held_bytes_global: crate::internal::HELD_BYTES_GLOBAL,
+            held_calls_per_tenant: crate::internal::HELD_CALLS_PER_TENANT,
+            held_calls_global: crate::internal::HELD_CALLS_GLOBAL,
         }
     }
 }
@@ -115,6 +129,13 @@ impl Refused {
             Refused::Global => "global",
         }
     }
+}
+
+/// The calls held per tenant and in all while their called app wakes (card INT-COLD).
+#[derive(Default)]
+struct HeldCalls {
+    global: usize,
+    tenant: HashMap<TenantId, usize>,
 }
 
 /// The call body bytes held per tenant and in all.
@@ -183,6 +204,27 @@ pub struct Limiter {
     counts: Mutex<Counts>,
     buckets: Mutex<Buckets>,
     held: Mutex<Held>,
+    held_calls: Mutex<HeldCalls>,
+}
+
+/// One internal gateway call held while its called app wakes (card INT-COLD); dropping it
+/// frees its place.
+pub struct CallHeld {
+    limiter: Arc<Limiter>,
+    tenant: TenantId,
+}
+
+impl Drop for CallHeld {
+    fn drop(&mut self) {
+        let mut h = self.limiter.lock_held_calls();
+        h.global = h.global.saturating_sub(1);
+        if let Some(t) = h.tenant.get_mut(&self.tenant) {
+            *t = t.saturating_sub(1);
+            if *t == 0 {
+                h.tenant.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 /// Call body bytes of one tenant held in memory; dropping it gives them back.
@@ -274,7 +316,34 @@ impl Limiter {
             counts: Mutex::default(),
             buckets: Mutex::default(),
             held: Mutex::default(),
+            held_calls: Mutex::default(),
         })
+    }
+
+    fn lock_held_calls(&self) -> std::sync::MutexGuard<'_, HeldCalls> {
+        self.held_calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place for one held call of `tenant` (card INT-COLD), or the bound that refused it.
+    pub fn hold_call(self: &Arc<Self>, tenant: TenantId) -> Result<CallHeld, Refused> {
+        let mut h = self.lock_held_calls();
+        if h.tenant.get(&tenant).copied().unwrap_or(0) >= self.caps.held_calls_per_tenant {
+            return Err(Refused::Tenant);
+        }
+        if h.global >= self.caps.held_calls_global {
+            return Err(Refused::Global);
+        }
+        h.global += 1;
+        *h.tenant.entry(tenant).or_default() += 1;
+        Ok(CallHeld {
+            limiter: self.clone(),
+            tenant,
+        })
+    }
+
+    /// The calls held now (tests).
+    pub fn held_calls(&self) -> usize {
+        self.lock_held_calls().global
     }
 
     fn lock_held(&self) -> std::sync::MutexGuard<'_, Held> {
@@ -486,6 +555,31 @@ mod tests {
         assert_eq!(l.acquire(u, c).err(), Some(Refused::Global));
         drop(p1);
         assert!(l.acquire(u, c).is_ok());
+    }
+
+    /// Card INT-COLD: held calls are bounded per tenant and in all; a freed place is taken
+    /// again.
+    #[test]
+    fn held_calls_are_bounded_per_tenant_and_in_all() {
+        let l = Limiter::new(Caps {
+            held_calls_per_tenant: 2,
+            held_calls_global: 3,
+            ..Caps::default()
+        });
+        let (t, _) = ids();
+        let (u, _) = ids();
+        let (v, _) = ids();
+        let h1 = l.hold_call(t).unwrap();
+        let _h2 = l.hold_call(t).unwrap();
+        assert_eq!(l.hold_call(t).err(), Some(Refused::Tenant));
+        // Another tenant is not touched by the first tenant's bound.
+        let _h3 = l.hold_call(u).unwrap();
+        assert_eq!(l.hold_call(v).err(), Some(Refused::Global));
+        assert_eq!(l.held_calls(), 3);
+        drop(h1);
+        assert_eq!(l.held_calls(), 2);
+        let _h4 = l.hold_call(v).unwrap();
+        assert_eq!(l.hold_call(t).err(), Some(Refused::Global));
     }
 
     #[test]

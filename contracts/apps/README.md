@@ -63,5 +63,45 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   deadline is `504 unavailable` with `hint: upstream_timeout`. For these two, `hint` is a
   token that names the reason; it is not a next step as in other errors. The called app may
   also have acted in these two cases.
+- **A called app that sleeps is woken.** An app with a server runtime scales to zero when no one
+  uses it. A call through the internal gateway wakes it and waits until it listens, within the
+  call's deadline (30 s), as the app gateway does for a visitor. When the app is not up by the
+  deadline, the caller gets `503 unavailable` ("the called app is starting", with
+  `Retry-After`) or `504 unavailable` with `hint: upstream_timeout`. Give a call to another
+  app a client timeout longer than the deadline, for example 35 s.
 - **App tokens never work against the REST API** (another `aud` and `typ`), and API tokens never
   work against the runtime API.
+
+## Binding paths
+
+A binding's `node` in `app.yaml` is a path relative to the app **node**, an absolute path in the
+tenant (`/Photos/Garden`), or `node:<uuid>`. The app node is not the folder that holds the app's
+files:
+
+- An app made in the web UI from a folder is a node **inside** that folder. The app `orders`
+  made from the folder `/Shop/orders` is the node `/Shop/orders/orders`.
+- In a relative path, `..` is the folder that holds the app node, and `../..` is the folder
+  above it.
+- An API binding targets the called app's **node**, not its folder.
+
+Example: the apps `orders` and `billing` were made in the web UI from the folders
+`/Shop/orders` and `/Shop/billing`. The app nodes are `/Shop/orders/orders` and
+`/Shop/billing/billing`. In the `app.yaml` of `orders`:
+
+```yaml
+bindings:
+  billing:
+    node: ../../billing/billing   # from /Shop/orders/orders: up to /Shop, then billing/billing
+    api: invoices
+    scopes: [invoices.read]
+```
+
+The absolute path `/Shop/billing/billing` gives the same node.
+
+When a binding is refused at deploy time, the error is always `403 permission_denied` with
+`hint: binding_not_allowed` and `error.details.binding`. The answer is the same for every
+cause, by design: a path that does not resolve, a node that does not exist or that the deployer
+cannot see, a node in another tenant or in the trash, a link, or a deployer without the role on
+the target. The same answer for each cause means that the error does not tell which nodes exist.
+So when you get this error, check each of these: the path from the app node (count the `..`),
+the target app's node (not its folder), and your own role on the target.
