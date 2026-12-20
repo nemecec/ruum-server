@@ -3,6 +3,6 @@
 # within the call's deadline, and answers.
 DESCRIPTION="internal gateway answers 503 at once while the called app wakes"
 FILE="crates/ruum-runtime-api/src/internal.rs"
-PERL='s/if !matches!\(answer, ApiCallAnswer::Starting\) \{/if true {/'
+PERL='s/let ApiCallAnswer::Starting \{ held \} = &answer else \{/let ApiCallAnswer::Starting { held } = \&ApiCallAnswer::Denied else {/'
 TESTS="-p ruum-runtime-api --test t6_world cold::a_call_to_a_scaled_to_zero_app_is_held_and_answers_200 -- --exact"
 PLACEHOLDER=0

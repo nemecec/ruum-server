@@ -36,9 +36,11 @@
 //! - While the core answers `starting`, it asks again after a pause that grows from
 //!   [`WAKE_RETRY_FIRST`] to [`WAKE_RETRY_MAX`]. The core writes no audit record and gives no
 //!   ticket for a `starting` answer, so the call still has one audit record and one telemetry
-//!   row. Each question counts against the caller's rate of checks (`apps::call_rates`). A
-//!   question after the first is cut at the deadline (the core waits up to its own `WAKE_WAIT`
-//!   before it answers `starting`).
+//!   row. The first question counts against the caller's rate of checks
+//!   (`apps::call_rates`); the core's `starting` answer carries a held-call mark bound to that
+//!   check, and each later question sends it, so it does not count again (card LIMITS-3,
+//!   backlog T-312; `ruum_core::apps::runtime_api::held`). A question after the first is cut
+//!   at the deadline (the core waits up to its own `WAKE_WAIT` before it answers `starting`).
 //! - A called app whose instance runs but does not listen yet refuses the connection. A
 //!   refused connection sent nothing to the app, so the gateway connects again after a pause
 //!   that grows from [`CONNECT_RETRY_FIRST`] to [`CONNECT_RETRY_MAX`]. Any other failure is not
@@ -397,12 +399,13 @@ async fn handle_inner(
     // waits while the called app wakes is taken from it (card INT-COLD).
     let started = tokio::time::Instant::now();
     let deadline = rt.config.caps.call_deadline.min(MAX_CALL_DEADLINE);
-    let query = ApiCallQuery {
+    let mut query = ApiCallQuery {
         caller: a.caller.clone(),
         binding: binding.clone(),
         api: api.clone(),
         delegation: a.delegation(),
         status_after: rt.config.call_status_after,
+        held: None,
     };
     let mut hold: Option<crate::limits::CallHeld> = None;
     let mut pause = WAKE_RETRY_FIRST;
@@ -421,13 +424,16 @@ async fn handle_inner(
                 Ok(answer) => answer.map_err(api::core_failed)?,
                 Err(_) => {
                     wake_past_deadline(&a, started);
-                    break ApiCallAnswer::Starting;
+                    break ApiCallAnswer::Starting { held: None };
                 }
             }
         };
-        if !matches!(answer, ApiCallAnswer::Starting) {
+        let ApiCallAnswer::Starting { held } = &answer else {
             break answer;
-        }
+        };
+        // The next question carries the core's held-call mark, so it does not count against
+        // the caller's rate again (card LIMITS-3, T-312). A core without marks sends none.
+        query.held = held.clone();
         // The called app wakes or starts (card INT-COLD): the call is held, within its deadline
         // and the bound of held calls, and asks again. A `starting` answer has no audit record
         // and no ticket.
@@ -474,7 +480,7 @@ async fn handle_inner(
         ApiCallAnswer::Gone => {
             return Err(api::refused("the principal no longer serves"));
         }
-        ApiCallAnswer::Starting => {
+        ApiCallAnswer::Starting { .. } => {
             let mut e = ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",

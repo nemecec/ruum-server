@@ -22,7 +22,7 @@ use ruum_core::runtime::{
     ServiceSpec, WorkloadIdentity, WorkloadKind, WorkloadSpec,
 };
 use ruum_runtime_api::limits::Caps;
-use ruum_testkit::gateway::{Env, Req, RuntimeApiWorld};
+use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, RuntimeApiWorld};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -336,12 +336,18 @@ async fn sandbox_scene(c: &Cold) -> (AppSeed, AppSeed, WorkloadIdentity) {
 
 /// [`sandbox_scene`] in the tenant `tenant`.
 async fn sandbox_scene_of(c: &Cold, tenant: &str) -> (AppSeed, AppSeed, WorkloadIdentity) {
+    sandbox_scene_with(c, tenant, &[api_binding("orders", false)]).await
+}
+
+/// [`sandbox_scene_of`] where `garden` has the bindings `bindings`.
+async fn sandbox_scene_with(
+    c: &Cold,
+    tenant: &str,
+    bindings: &[Binding],
+) -> (AppSeed, AppSeed, WorkloadIdentity) {
     let w = &c.w;
     let b = w.seed_app(tenant, "orchard", &[]).await.unwrap();
-    let a = w
-        .seed_app(tenant, "garden", &[api_binding("orders", false)])
-        .await
-        .unwrap();
+    let a = w.seed_app(tenant, "garden", bindings).await.unwrap();
     let (sa, sb) = (w.seed(&a).unwrap(), w.seed(&b).unwrap());
     // The called app's live deployment becomes a sandbox with the same API.
     let id = Uuid::now_v7();
@@ -713,4 +719,192 @@ async fn held_calls_are_bounded_per_tenant_while_the_app_wakes() {
     // The refused call has no audit record and no row: only the held call of `acme` has them.
     assert_eq!(call_rows(&c.w, &sb, &sa).await, vec![Some(200)]);
     assert_eq!(targeting(&hops(&c.w, &sa, None).await, sb.app).len(), 1);
+}
+
+/// The binding `stock` of `garden` to the API `api` of `pantry`, an app that is not a sandbox.
+fn stock_binding() -> Binding {
+    Binding {
+        name: "stock".into(),
+        kind: BindingKind::App {
+            app_slug: "pantry".into(),
+            api: "api".into(),
+            tenant_slug: None,
+        },
+        on_behalf_of_user: false,
+        delegate: false,
+    }
+}
+
+/// Card LIMITS-3 (backlog T-312): the questions of a held call to the core count against the
+/// caller's rate only once, at the first check. Sixteen held calls of `garden` (the tenant's
+/// bound) wait during a 3 s start of `orchard`, asking the core again and again; meanwhile
+/// `garden`'s calls to `pantry` (running) still pass. With a rate of 20 checks, the 16 held
+/// calls and 4 other calls use exactly 20: all are answered, and the next call is `429`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_calls_do_not_use_up_the_callers_rate() {
+    let c = Arc::new(
+        cold_world(Caps {
+            call_deadline: Duration::from_secs(20),
+            ..Caps::default()
+        })
+        .await,
+    );
+    let w = &c.w;
+    let pantry = Later::new();
+    pantry.listen_after(Duration::ZERO);
+    let p = w.seed_app("acme", "pantry", &[]).await.unwrap();
+    w.set_upstream(&p, &pantry.url()).await.unwrap();
+    let (sa, sb, _) =
+        sandbox_scene_with(&c, "acme", &[api_binding("orders", false), stock_binding()]).await;
+    let held = Caps::default().held_calls_per_tenant;
+    assert_eq!(held, 16);
+    let others = 4;
+    w.state
+        .services
+        .app_calls
+        .set_limit(u32::try_from(held + others).unwrap());
+    // The first start takes 3 s, ten times the core's wait: many `starting` answers.
+    c.driver.set_delay(Duration::from_secs(3));
+    let mut calls = Vec::new();
+    for i in 0..held {
+        let (cc, a) = (c.clone(), sa.clone());
+        calls.push(tokio::spawn(async move {
+            cc.w.send(call(&cc.w, &a, &format!("/held-{i}")))
+                .await
+                .unwrap()
+        }));
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.rt.limiter.held_calls() < held {
+        assert!(
+            Instant::now() < end,
+            "only {} calls were held",
+            w.rt.limiter.held_calls()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The caller's other calls pass while its held calls ask the core again.
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    for i in 0..others {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let r = w
+            .send(
+                Req::get(
+                    &format!("stock.api.{INTERNAL_HOST}"),
+                    &format!("/other-{i}"),
+                )
+                .header("Authorization", &format!("Bearer {wt}")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status,
+            200,
+            "other call {i} during the wake: {}",
+            r.text()
+        );
+    }
+    assert!(
+        w.rt.limiter.held_calls() > 0,
+        "the wake ended before the other calls: the test shows nothing"
+    );
+    for (i, h) in calls.into_iter().enumerate() {
+        let r = h.await.unwrap();
+        assert_eq!(r.status, 200, "held call {i}: {}", r.text());
+    }
+    assert_eq!(c.ports.hits(), held);
+    assert_eq!(pantry.hits(), others);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert_eq!(call_rows(w, &sb, &sa).await.len(), held);
+    // The rate still holds: the 16 + 4 checks were all of it.
+    let r = w
+        .send(
+            Req::get(&format!("stock.api.{INTERNAL_HOST}"), "/over")
+                .header("Authorization", &format!("Bearer {wt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 429, "rate_limited", "the 21st check of the minute");
+    assert_eq!(pantry.hits(), others);
+}
+
+/// Card LIMITS-3 (backlog T-312), the core's side: a `starting` answer carries a held-call
+/// mark; a question with that mark does not count against the rate again and gets the same
+/// mark back, also when the rate is used up. A question with a forged mark, or with the mark
+/// of another API, counts as a new check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_mark_counts_only_for_its_own_call() {
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::held::HeldCallMark;
+    use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery, Caller};
+    use ruum_core::identity::app_sign_in::AppEnv;
+    let c = cold_world(Caps::default()).await;
+    let (sa, _, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    w.state.services.app_calls.set_limit(3);
+    c.driver.set_delay(Duration::from_secs(5));
+    let core = RuntimeApiService::new(&w.state.services);
+    let question = |held: Option<HeldCallMark>, api: &str| ApiCallQuery {
+        caller: Caller {
+            tenant_id: sa.tenant,
+            app_id: sa.app,
+            principal: sa.app.0,
+            deployment_id: sa.live,
+            environment: AppEnv::Live,
+        },
+        binding: "orders".into(),
+        api: api.into(),
+        delegation: None,
+        status_after: true,
+        held,
+    };
+    // The first check (1 of 3).
+    let mark = match core.call_api(&question(None, "api")).await.unwrap() {
+        ApiCallAnswer::Starting { held: Some(m) } => m,
+        other => panic!("the first question: {other:?}"),
+    };
+    // Questions with the mark: none counts, each gets the same mark.
+    for i in 0..5 {
+        match core
+            .call_api(&question(Some(mark.clone()), "api"))
+            .await
+            .unwrap()
+        {
+            ApiCallAnswer::Starting { held: Some(m) } => assert!(m == mark, "question {i}"),
+            other => panic!("question {i} with the mark: {other:?}"),
+        }
+    }
+    // A forged mark counts (2 of 3), and so does the mark with another API (3 of 3; the
+    // binding has no such API).
+    let forged = HeldCallMark("AQAAAAAAAAAA".into());
+    assert!(matches!(
+        core.call_api(&question(Some(forged.clone()), "api"))
+            .await
+            .unwrap(),
+        ApiCallAnswer::Starting { .. }
+    ));
+    assert!(matches!(
+        core.call_api(&question(Some(mark.clone()), "other"))
+            .await
+            .unwrap(),
+        ApiCallAnswer::Denied
+    ));
+    // The rate is used up: a new call and a forged mark are refused, the held call goes on.
+    for q in [question(None, "api"), question(Some(forged), "api")] {
+        assert!(
+            matches!(
+                core.call_api(&q).await.unwrap(),
+                ApiCallAnswer::RateLimited { .. }
+            ),
+            "over the rate"
+        );
+    }
+    let last = core.call_api(&question(Some(mark), "api")).await.unwrap();
+    assert!(
+        matches!(
+            last,
+            ApiCallAnswer::Starting { .. } | ApiCallAnswer::Allowed { .. }
+        ),
+        "the held call with its mark: {last:?}"
+    );
 }
