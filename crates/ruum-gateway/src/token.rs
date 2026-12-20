@@ -91,6 +91,9 @@ pub struct UserTokenSigner {
     /// The key that seals the report state in the shared store (card GW-SHARED), derived from
     /// the seed, so every replica with the same key file has it.
     report_state_key: [u8; 32],
+    /// The key of the report limits' address buckets (card REPORT-LIM, backlog T-233), derived
+    /// from the seed in its own domain.
+    report_address_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -135,6 +138,7 @@ impl UserTokenSigner {
             decoding,
             jwk,
             report_state_key: blake3::derive_key("ruum-gateway 2026-12 report state v1", &seed),
+            report_address_key: blake3::derive_key("ruum-gateway 2026-12 report address v1", &seed),
         })
     }
 
@@ -167,6 +171,12 @@ impl UserTokenSigner {
     /// The key that seals the report state (card GW-SHARED): never the signing key itself.
     pub(crate) fn report_state_key(&self) -> [u8; 32] {
         self.report_state_key
+    }
+
+    /// The key of the report limits' address buckets (card REPORT-LIM): never the signing key
+    /// and never the sealing key.
+    pub(crate) fn report_address_key(&self) -> [u8; 32] {
+        self.report_address_key
     }
 
     pub fn issuer(&self) -> &str {

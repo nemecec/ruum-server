@@ -1,0 +1,214 @@
+//! The client address of a report request and its buckets (card REPORT-LIM, backlog T-233).
+//!
+//! An anonymous visitor's own allowance was a per-cookie allowance: the gateway accepts any
+//! well-formed `__Host-ruum_visit` value, and it gives a new one to every request without it, so a
+//! client that sends a fresh cookie each time got a fresh allowance and could use up the public
+//! app's report budget alone. A client cannot choose its address so freely. So an anonymous
+//! visitor of an app also counts in the buckets of its address:
+//!
+//! - an IPv4 address alone (an IPv4-mapped IPv6 address is the IPv4 address), or an IPv6 address
+//!   by its `/64` prefix (one host or one home network);
+//! - for IPv6 also its `/48` prefix with a larger allowance, because a home or a small office
+//!   often gets a `/56` or a `/48` (256 or 65,536 `/64` prefixes).
+//!
+//! The client address is the peer of the connection. When the peer is a local proxy (a loopback
+//! or private address: Caddy in front of the gateway), it is the last address of
+//! `X-Forwarded-For`, the one that proxy added (the rule of `ruum_api::limits::client_ip`).
+//!
+//! Privacy (design 9.6 "no IP addresses stored", 21.2): the store never gets the address. A
+//! bucket is a BLAKE3 hash keyed with a key derived from the gateway's user-token key (so nobody
+//! without that key can find an address by trying all of them), in its own domain, bound to the
+//! tenant (so two tenants' buckets of one address cannot be linked) and to the prefix length. A
+//! bucket lives one window (an hour) and the sweep deletes it.
+
+use axum::http::HeaderMap;
+use ruum_core::TenantId;
+use std::net::{IpAddr, Ipv6Addr};
+
+/// Whether `ip` is a local proxy in front of the gateway (loopback or private).
+fn is_proxy(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// The client address of a request whose connection peer is `peer` (`None` when the gateway
+/// does not know the peer: a router without connection info).
+pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+    let peer = peer?;
+    if !is_proxy(peer) {
+        return Some(peer.to_canonical());
+    }
+    let forwarded = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .next_back();
+    Some(forwarded.unwrap_or(peer).to_canonical())
+}
+
+/// A prefix of an address that a bucket counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// An IPv4 address or an IPv6 `/64`.
+    Host,
+    /// An IPv6 `/48` (none for IPv4).
+    Network,
+}
+
+fn masked(v6: Ipv6Addr, bits: u32) -> [u8; 16] {
+    let mask = if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits)
+    };
+    (u128::from(v6) & mask).to_be_bytes()
+}
+
+/// The key of `addr`'s bucket of `prefix` for `tenant`: a keyed hash, never the address.
+/// `None` for [`Prefix::Network`] of an IPv4 address.
+pub fn bucket_key(
+    key: &[u8; 32],
+    tenant: TenantId,
+    addr: IpAddr,
+    prefix: Prefix,
+) -> Option<[u8; 32]> {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"ruum-gateway report address v1\0");
+    h.update(tenant.0.as_bytes());
+    match (addr.to_canonical(), prefix) {
+        (IpAddr::V4(v4), Prefix::Host) => {
+            h.update(&[4, 32]);
+            h.update(&v4.octets());
+        }
+        (IpAddr::V4(_), Prefix::Network) => return None,
+        (IpAddr::V6(v6), Prefix::Host) => {
+            h.update(&[6, 64]);
+            h.update(&masked(v6, 64));
+        }
+        (IpAddr::V6(v6), Prefix::Network) => {
+            h.update(&[6, 48]);
+            h.update(&masked(v6, 48));
+        }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn xff(v: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
+        h
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_client_is_the_peer_or_what_a_local_proxy_added() {
+        // A public peer is the client; its X-Forwarded-For is a client value and ignored.
+        assert_eq!(
+            client_addr(Some(ip("203.0.113.9")), &xff("198.51.100.1")),
+            Some(ip("203.0.113.9"))
+        );
+        // A local proxy (Caddy): the last address, the one the proxy added.
+        for proxy in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.5",
+            "192.168.1.1",
+            "::1",
+            "fd00::5",
+        ] {
+            assert_eq!(
+                client_addr(Some(ip(proxy)), &xff("198.51.100.1, 203.0.113.7")),
+                Some(ip("203.0.113.7")),
+                "{proxy}"
+            );
+        }
+        // Two headers: the last one counts.
+        let mut h = xff("198.51.100.1");
+        h.append("x-forwarded-for", HeaderValue::from_static("2001:db8::9"));
+        assert_eq!(
+            client_addr(Some(ip("10.0.0.1")), &h),
+            Some(ip("2001:db8::9"))
+        );
+        // A proxy without the header, or with garbage: the proxy itself.
+        assert_eq!(
+            client_addr(Some(ip("10.0.0.1")), &HeaderMap::new()),
+            Some(ip("10.0.0.1"))
+        );
+        assert_eq!(
+            client_addr(Some(ip("10.0.0.1")), &xff("not-an-address")),
+            Some(ip("10.0.0.1"))
+        );
+        // An IPv4-mapped address is the IPv4 address.
+        assert_eq!(
+            client_addr(Some(ip("10.0.0.1")), &xff("::ffff:203.0.113.7")),
+            Some(ip("203.0.113.7"))
+        );
+        assert_eq!(client_addr(None, &xff("203.0.113.7")), None);
+    }
+
+    #[test]
+    fn buckets_group_prefixes_and_hide_the_address() {
+        let k = [7u8; 32];
+        let t = TenantId::new();
+        let b = |a: &str, p| bucket_key(&k, t, ip(a), p);
+        // IPv4: the address alone; no network bucket.
+        assert_ne!(
+            b("203.0.113.7", Prefix::Host),
+            b("203.0.113.8", Prefix::Host)
+        );
+        assert_eq!(
+            b("203.0.113.7", Prefix::Host),
+            b("::ffff:203.0.113.7", Prefix::Host)
+        );
+        assert_eq!(b("203.0.113.7", Prefix::Network), None);
+        // IPv6: one bucket per /64, one network bucket per /48.
+        assert_eq!(
+            b("2001:db8:1:2::1", Prefix::Host),
+            b("2001:db8:1:2:ffff::9", Prefix::Host)
+        );
+        assert_ne!(
+            b("2001:db8:1:2::1", Prefix::Host),
+            b("2001:db8:1:3::1", Prefix::Host)
+        );
+        assert_eq!(
+            b("2001:db8:1:2::1", Prefix::Network),
+            b("2001:db8:1:ff00::1", Prefix::Network)
+        );
+        assert_ne!(
+            b("2001:db8:1:2::1", Prefix::Network),
+            b("2001:db8:2:2::1", Prefix::Network)
+        );
+        // A /64 bucket is not the /48 bucket of the same prefix.
+        assert_ne!(
+            b("2001:db8:1::", Prefix::Host),
+            b("2001:db8:1::", Prefix::Network)
+        );
+        // Bound to the tenant and to the key.
+        let other = TenantId::new();
+        assert_ne!(
+            b("203.0.113.7", Prefix::Host),
+            bucket_key(&k, other, ip("203.0.113.7"), Prefix::Host)
+        );
+        assert_ne!(
+            b("203.0.113.7", Prefix::Host),
+            bucket_key(&[8u8; 32], t, ip("203.0.113.7"), Prefix::Host)
+        );
+        // Not the plain hash of the address in any form.
+        let key = b("203.0.113.7", Prefix::Host).unwrap();
+        for plain in [&b"203.0.113.7"[..], &[203, 0, 113, 7][..]] {
+            assert_ne!(key, *blake3::hash(plain).as_bytes());
+        }
+    }
+}

@@ -424,7 +424,9 @@ async fn one_tenants_visitors_never_stop_another_tenants_reports() {
     // The tenant's share of the codes (4, while they live) is all the flood gets.
     assert!(refused > 0, "the tenant's share of the codes did not hold");
     let sizes = w.gw.reports.sizes();
-    assert_eq!(sizes.visitor_windows, 0, "a new visit made a window entry");
+    // No window per request: the only visitor window is the client address's (card
+    // REPORT-LIM, backlog T-233; IPv4 has no network window).
+    assert_eq!(sizes.visitor_windows, 1, "a new visit made a window entry");
     assert!(sizes.codes <= 4, "{sizes:?}");
     // A visitor of another tenant still gets a code, a session and files a report.
     assert_eq!(bare_handoff(&w, &other).await, 302);
@@ -454,7 +456,8 @@ async fn a_handoff_refused_by_the_app_counts_nowhere() {
         assert_eq!(bare_handoff(&w, &host).await, 429);
     }
     let sizes = w.gw.reports.sizes();
-    assert_eq!(sizes.visitor_windows, 0, "{sizes:?}");
+    // The client address's window only (card REPORT-LIM): the refused handoffs made none.
+    assert_eq!(sizes.visitor_windows, 1, "{sizes:?}");
     assert_eq!(sizes.codes, 2, "{sizes:?}");
 }
 
@@ -538,6 +541,211 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
     let r = file(&w, &report, &csrf, &[("description", "fourth")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
     assert_eq!(w.app_reports(&a).await.unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------- addresses
+
+/// A handoff from the client address `from` (the gateway's peer in the tests is the loopback
+/// address, a local proxy, so it takes the last `X-Forwarded-For` address, as behind Caddy),
+/// with the cookie header `cookies`: the answer.
+async fn handoff_from(w: &World, host: &str, from: &str, cookies: &str) -> gateway::Resp {
+    let st = state();
+    let mut req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("X-Forwarded-For", from);
+    if !cookies.is_empty() {
+        req = req.header("Cookie", cookies);
+    }
+    send(w, req).await
+}
+
+/// A fresh, well-formed visit cookie header (what a client that mints its own sends).
+fn fresh_visit() -> String {
+    format!(
+        "__Host-ruum_visit={}",
+        ruum_gateway::session::random_value()
+    )
+}
+
+/// A report session from the client address `from` with a fresh visit cookie, and the filing
+/// from `files_from`: the filing's status.
+async fn report_from(w: &World, host: &str, from: &str, files_from: &str) -> u16 {
+    let h = handoff_from(w, host, from, &fresh_visit()).await;
+    assert_eq!(h.status, 302, "{}", h.text());
+    let location = url::Url::parse(h.header("location").unwrap()).unwrap();
+    let code = location
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let st = location
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let r = send(
+        w,
+        Req::post(PLATFORM, "/.ruum-report/v1/session")
+            .header("Cookie", &format!("__Host-ruum_report_state={st}"))
+            .header("X-Forwarded-For", files_from)
+            .json(&json!({ "code": code, "state": st })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let cookie = cookie_value(&r, "__Host-ruum_report").unwrap();
+    let csrf = r.json().unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (ct, body) = form(&[("description", "from an address")]);
+    send(
+        w,
+        Req::post(PLATFORM, "/.ruum-report/v1/reports")
+            .header("Cookie", &format!("__Host-ruum_report={cookie}"))
+            .header("Ruum-Report-Csrf", &csrf)
+            .header("Content-Type", &ct)
+            .header("X-Forwarded-For", files_from)
+            .body(body),
+    )
+    .await
+    .status
+}
+
+/// Backlog T-233 (card REPORT-LIM): an anonymous client that sends a fresh visit cookie (or
+/// none) on each request gets no fresh allowance: its client address has a bucket of its own,
+/// for handoffs and for reports. Another address still has its own allowance, and the app's
+/// budget is not used up by the one client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_visit_cookie_gives_no_fresh_allowance() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_address: 6,
+            reports_per_address: 2,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, host) = public_app(&w, "plaza", "board").await;
+    // Reports: two from one address (each with a fresh cookie), then 429.
+    assert_eq!(
+        report_from(&w, &host, "203.0.113.7", "203.0.113.7").await,
+        201
+    );
+    assert_eq!(
+        report_from(&w, &host, "203.0.113.7", "203.0.113.7").await,
+        201
+    );
+    assert_eq!(
+        report_from(&w, &host, "203.0.113.7", "203.0.113.7").await,
+        429
+    );
+    // The filing counts the address that files: another address files on.
+    assert_eq!(
+        report_from(&w, &host, "203.0.113.7", "198.51.100.4").await,
+        201
+    );
+    assert_eq!(w.app_reports(&a).await.unwrap().len(), 3);
+    // Handoffs: the address made 4 so far; 2 more with fresh cookies or none, then 429.
+    assert_eq!(
+        handoff_from(&w, &host, "203.0.113.7", &fresh_visit())
+            .await
+            .status,
+        302
+    );
+    assert_eq!(handoff_from(&w, &host, "203.0.113.7", "").await.status, 302);
+    for cookies in [fresh_visit(), String::new(), fresh_visit()] {
+        assert_eq!(
+            handoff_from(&w, &host, "203.0.113.7", &cookies)
+                .await
+                .status,
+            429,
+            "a fresh cookie got past the address's bucket"
+        );
+    }
+    // The address is the one that the local proxy added last; an address the client put in
+    // front of it is not.
+    assert_eq!(
+        handoff_from(&w, &host, "198.51.100.9, 203.0.113.7", "")
+            .await
+            .status,
+        429
+    );
+    assert_eq!(
+        handoff_from(&w, &host, "203.0.113.7, 198.51.100.9", "")
+            .await
+            .status,
+        302
+    );
+}
+
+/// Backlog T-233 (card REPORT-LIM): an IPv6 client counts by its `/64`, and the prefixes of one
+/// `/48` share a larger bucket, so a home network with many `/64` prefixes gets no allowance
+/// per prefix. Another `/48` has its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_clients_count_by_prefix() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_address: 2,
+            handoffs_per_network: 3,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let h = |from: &'static str| {
+        let (w, host) = (&w, host.clone());
+        async move { handoff_from(w, &host, from, &fresh_visit()).await.status }
+    };
+    // One /64: two hosts share its bucket of 2.
+    assert_eq!(h("2001:db8:1:1::1").await, 302);
+    assert_eq!(h("2001:db8:1:1:ffff::2").await, 302);
+    assert_eq!(h("2001:db8:1:1::3").await, 429);
+    // Another /64 of the same /48: the /48's bucket of 3 holds.
+    assert_eq!(h("2001:db8:1:2::1").await, 302);
+    assert_eq!(h("2001:db8:1:3::1").await, 429);
+    assert_eq!(h("2001:db8:1:ff::1").await, 429);
+    // Another /48 has its own buckets.
+    assert_eq!(h("2001:db8:2:1::1").await, 302);
+    // An IPv4-mapped address counts as its IPv4 address (no /48 bucket).
+    assert_eq!(h("::ffff:203.0.113.7").await, 302);
+    assert_eq!(h("203.0.113.7").await, 302);
+    assert_eq!(h("203.0.113.7").await, 429);
+}
+
+/// Card REPORT-LIM: a signed-in visitor counts by the pairwise subject, not by the address, so
+/// the people of one office (one address) do not share one allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_in_visitors_do_not_count_by_address() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_address: 1,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let elsewhere = w.seed_tenant("globex").await.unwrap();
+    let u = w.seed_user(&elsewhere, "ines").await.unwrap();
+    let (cookies, _) = signed_in(&w, &u, &host).await;
+    assert_eq!(handoff_from(&w, &host, "203.0.113.7", "").await.status, 302);
+    assert_eq!(handoff_from(&w, &host, "203.0.113.7", "").await.status, 429);
+    for _ in 0..3 {
+        assert_eq!(
+            handoff_from(&w, &host, "203.0.113.7", &cookies)
+                .await
+                .status,
+            302
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------- replicas
@@ -825,4 +1033,190 @@ async fn a_stuck_report_store_fails_the_handoff_fast(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(bare_handoff(&w, &host).await, 302);
+}
+
+// ---------------------------------------------------------------------------- full shared store
+
+/// A handoff on the replica `at` without cookies: the code and the state, or `None` for `429`.
+async fn try_handoff_at(at: std::net::SocketAddr, host: &str) -> Option<(String, String)> {
+    let st = state();
+    let h = send_at(
+        at,
+        Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document"),
+    )
+    .await;
+    match h.status {
+        429 => None,
+        302 => {
+            let location = url::Url::parse(h.header("location").unwrap()).unwrap();
+            let code = location
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            Some((code, st))
+        }
+        s => panic!("a handoff answered {s}: {}", h.text()),
+    }
+}
+
+/// Backlog T-234 (card REPORT-LIM): the full-map cases on the shared store, with two replicas
+/// on two pools of one database. A tenant at its share is refused; a full map lets go only the
+/// requesting tenant's own oldest code, or refuses a tenant that holds none; no request of one
+/// tenant ends another tenant's code or session, whichever replica it reaches.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_shared_store_degrades_per_tenant(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [7u8; 32])
+            .unwrap();
+    let second = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            // Six entries a map, four of one tenant (the window maps too: three tenants hold
+            // two scope windows each).
+            max_pending: 6,
+            pending_per_tenant: 4,
+            ..ReportLimits::default()
+        }),
+        report_store: Some(Arc::new(PgReportStore::new(pool.clone(), &tokens))),
+        replica_store: Some(Arc::new(PgReportStore::new(second, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.unwrap());
+    let (_, first) = public_app(&w, "plaza", "board").await;
+    let (_, second_host) = public_app(&w, "market", "stall").await;
+    let (_, third) = public_app(&w, "bazaar", "kiosk").await;
+    // The first tenant has a live report session (in the session map) before the flood.
+    let (cookie, csrf) = session_across(a, b, &first).await;
+    // The first tenant takes its share (4) of the codes, on both replicas; a fifth is refused.
+    let mut held = Vec::new();
+    for (i, at) in [a, b, a, b].into_iter().enumerate() {
+        held.push(
+            try_handoff_at(at, &first)
+                .await
+                .unwrap_or_else(|| panic!("code {i}")),
+        );
+    }
+    assert!(try_handoff_at(b, &first).await.is_none(), "past the share");
+    // The second tenant takes the last two places: the map is full (6).
+    let (old_code, old_state) = try_handoff_at(b, &second_host).await.unwrap();
+    let (kept_code, kept_state) = try_handoff_at(a, &second_host).await.unwrap();
+    // A tenant that holds no code is refused on both replicas, and only it.
+    assert!(
+        try_handoff_at(a, &third).await.is_none(),
+        "a tenant with no code"
+    );
+    assert!(
+        try_handoff_at(b, &third).await.is_none(),
+        "a tenant with no code"
+    );
+    // The second tenant's new code lets go its own oldest code, never the first tenant's.
+    let (new_code, new_state) = try_handoff_at(a, &second_host).await.unwrap();
+    assert_eq!(
+        redeem_at(b, &old_code, &old_state).await.status,
+        400,
+        "its own oldest"
+    );
+    // The first tenant's report session lived through it all, and files (which ends it, so the
+    // session map has room for the sessions of the codes below).
+    assert_eq!(preview_at(b, &cookie, &csrf).await.status, 200);
+    assert_eq!(
+        file_at(a, &cookie, &csrf, "after the flood").await.status,
+        201
+    );
+    // Every code of the first tenant is still good, on the other replica.
+    for (i, (code, st)) in held.iter().enumerate() {
+        let r = redeem_at(if i % 2 == 0 { b } else { a }, code, st).await;
+        assert_eq!(r.status, 201, "code {i} of the first tenant: {}", r.text());
+    }
+    for (code, st) in [(kept_code, kept_state), (new_code, new_state)] {
+        let r = redeem_at(b, &code, &st).await;
+        assert_eq!(r.status, 201, "{}", r.text());
+    }
+    // With codes free again, the third tenant gets one.
+    assert!(try_handoff_at(a, &third).await.is_some());
+}
+
+/// Card REPORT-LIM (backlog T-233), on Postgres: the address buckets of an anonymous visitor
+/// (an IPv6 `/64` and `/48`, with the visit cookie: five buckets in one call) count across both
+/// replicas, and the table holds keyed hashes, never the address.
+#[sqlx::test(migrations = "../../migrations")]
+async fn address_buckets_are_shared_and_hold_no_address(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [8u8; 32])
+            .unwrap();
+    let second = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_address: 3,
+            ..ReportLimits::default()
+        }),
+        report_store: Some(Arc::new(PgReportStore::new(pool.clone(), &tokens))),
+        replica_store: Some(Arc::new(PgReportStore::new(second, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.unwrap());
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let from = "2001:db8:7:7::42";
+    let at = |r: std::net::SocketAddr| {
+        let host = host.clone();
+        async move {
+            let st = state();
+            send_at(
+                r,
+                Req::get(&host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+                    .header("Sec-Fetch-Mode", "navigate")
+                    .header("Sec-Fetch-Dest", "document")
+                    .header("X-Forwarded-For", from)
+                    .header("Cookie", &fresh_visit()),
+            )
+            .await
+            .status
+        }
+    };
+    assert_eq!(at(a).await, 302);
+    assert_eq!(at(b).await, 302);
+    assert_eq!(at(a).await, 302);
+    assert_eq!(at(b).await, 429, "a fresh cookie on the other replica");
+    assert_eq!(at(a).await, 429);
+    // The rows: buckets of 32 bytes; none is the address, a prefix of it or a plain hash.
+    // Row-level security is forced: read with the system flag, as the functions do.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let buckets: Vec<Vec<u8>> = sqlx::query_scalar("select bucket from gateway_report_windows")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(buckets.len() >= 5, "{}", buckets.len());
+    let ip: std::net::Ipv6Addr = from.parse().unwrap();
+    let octets = ip.octets();
+    for b in &buckets {
+        assert_eq!(b.len(), 32);
+        assert!(
+            !b.windows(6).any(|w| w == &octets[..6]),
+            "a bucket holds the address prefix"
+        );
+        for plain in [from.as_bytes(), &octets[..], &octets[..8], &octets[..6]] {
+            assert_ne!(&b[..], blake3::hash(plain).as_bytes());
+        }
+    }
 }
