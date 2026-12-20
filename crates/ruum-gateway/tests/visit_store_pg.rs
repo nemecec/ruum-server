@@ -147,8 +147,8 @@ async fn the_shared_map_keeps_no_value_and_the_role_no_table(pool: PgPool) {
     };
     let visits = Visits::default();
     visits.share();
-    visits.record(&cookie, Some(session), site, trace.into());
-    visits.record_raw(&cookie, Some(session), site, vec![record.clone()]);
+    visits.record(&cookie, Some(session), site, trace.into(), true);
+    visits.record_raw(&cookie, Some(session), site, vec![record.clone()], true);
     assert_eq!(sa.flush(&visits).await.unwrap(), 2);
     let (traces, records) = sb.fetch(&cookie, site.tenant).await.unwrap();
     assert_eq!(traces.len(), 1);
@@ -193,7 +193,7 @@ async fn the_shared_map_keeps_no_value_and_the_role_no_table(pool: PgPool) {
     let other = random_value();
     let probe = Visits::default();
     probe.share();
-    probe.record(&other, None, site, format!("{:032x}", 1));
+    probe.record(&other, None, site, format!("{:032x}", 1), true);
     sa.flush(&probe).await.unwrap();
     let other_key: Vec<u8> =
         sqlx::query_scalar("select visit from gateway_visit_entries order by seq desc limit 1")
@@ -404,7 +404,7 @@ async fn a_held_lock_fails_the_flush_fast_and_reads_go_on(pool: PgPool) {
         deployment: uuid::Uuid::now_v7(),
     };
     let cookie = random_value();
-    visits.record(&cookie, None, site, format!("{:032x}", 5));
+    visits.record(&cookie, None, site, format!("{:032x}", 5), true);
     let started = Instant::now();
     assert!(shared.flush(&visits).await.is_err());
     assert!(
@@ -420,6 +420,6 @@ async fn a_held_lock_fails_the_flush_fast_and_reads_go_on(pool: PgPool) {
         .execute(&mut *holder)
         .await
         .unwrap();
-    visits.record(&cookie, None, site, format!("{:032x}", 6));
+    visits.record(&cookie, None, site, format!("{:032x}", 6), true);
     assert_eq!(shared.flush(&visits).await.unwrap(), 1);
 }

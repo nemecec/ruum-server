@@ -443,7 +443,18 @@ pub struct Visits {
 }
 
 impl Visits {
-    pub fn record(&self, visit: &str, session: Option<&str>, site: VisitSite, trace_id: String) {
+    /// Notes a trace that the gateway started for a visit. With `share` (the app's reports are
+    /// on: [`crate::telemetry::reports_on`]) and the shared visit map on, the trace also waits
+    /// in the outbox; without it the trace stays in this replica's own map only (review of
+    /// REPORT-5: no shared row for data that no report reads).
+    pub fn record(
+        &self,
+        visit: &str,
+        session: Option<&str>,
+        site: VisitSite,
+        trace_id: String,
+        share: bool,
+    ) {
         let key = credential_key(visit);
         let trace = VisitTrace {
             trace_id,
@@ -458,6 +469,9 @@ impl Visits {
                 list.pop_front();
             }
             list.push_back(trace.clone());
+        }
+        if !share {
+            return;
         }
         self.outbox.lock().expect("outbox lock").push(Outgoing {
             visit: key,
@@ -490,13 +504,15 @@ impl Visits {
     }
 
     /// Notes the records of a visit that got a raw copy (card G-4), with the session and the
-    /// site they were recorded in. Bounded: the oldest records go first.
+    /// site they were recorded in. Bounded: the oldest records go first. `share` as for
+    /// [`Visits::record`].
     pub fn record_raw(
         &self,
         visit: &str,
         session: Option<&str>,
         site: VisitSite,
         records: Vec<ruum_core::telemetry::raw_copy::RecordId>,
+        share: bool,
     ) {
         if records.is_empty() {
             return;
@@ -521,6 +537,9 @@ impl Visits {
                 }
                 list.push_back(r.clone());
             }
+        }
+        if !share {
+            return;
         }
         let mut o = self.outbox.lock().expect("outbox lock");
         for r in added {
@@ -635,7 +654,7 @@ mod tests {
             deployment: uuid::Uuid::now_v7(),
         };
         for i in 0..(TRACES_PER_VISIT + 5) {
-            m.record(&v, Some("s"), site, format!("{i:032x}"));
+            m.record(&v, Some("s"), site, format!("{i:032x}"), true);
         }
         let t = m.traces(&v);
         assert_eq!(t.len(), TRACES_PER_VISIT);
@@ -656,10 +675,10 @@ mod tests {
             app: ruum_core::NodeId::new(),
             deployment: uuid::Uuid::now_v7(),
         };
-        m.record(&v, None, site, format!("{:032x}", 1));
+        m.record(&v, None, site, format!("{:032x}", 1), true);
         assert!(m.take_outgoing(10).is_empty(), "off: nothing waits");
         m.share();
-        m.record(&v, Some("s"), site, format!("{:032x}", 2));
+        m.record(&v, Some("s"), site, format!("{:032x}", 2), true);
         let out = m.take_outgoing(10);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].visit, credential_key(&v));
@@ -672,14 +691,14 @@ mod tests {
         }
         // One tenant holds at most its share; another tenant still gets in.
         for i in 0..(OUTBOX_PER_TENANT + 3) {
-            m.record(&v, None, site, format!("{i:032x}"));
+            m.record(&v, None, site, format!("{i:032x}"), true);
         }
         assert_eq!(m.outgoing_dropped(), 3);
         let other = VisitSite {
             tenant: ruum_core::TenantId::new(),
             ..site
         };
-        m.record(&v, None, other, format!("{:032x}", 1));
+        m.record(&v, None, other, format!("{:032x}", 1), true);
         assert_eq!(m.outgoing_dropped(), 3);
         assert_eq!(m.take_outgoing(usize::MAX).len(), OUTBOX_PER_TENANT + 1);
         // Taken entries free the share again; the whole outbox is bounded too.
@@ -689,10 +708,42 @@ mod tests {
                 ..site
             };
             for i in 0..OUTBOX_PER_TENANT {
-                m.record(&v, None, s, format!("{:032x}", t * OUTBOX_PER_TENANT + i));
+                m.record(
+                    &v,
+                    None,
+                    s,
+                    format!("{:032x}", t * OUTBOX_PER_TENANT + i),
+                    true,
+                );
             }
         }
         assert_eq!(m.outgoing_dropped(), 3 + OUTBOX_PER_TENANT as u64);
         assert_eq!(m.take_outgoing(usize::MAX).len(), OUTBOX_MAX);
+    }
+
+    /// Review of REPORT-5: without `share` (the app's reports are off) a trace or a locator
+    /// stays in this replica's own map and never waits for the shared visit map.
+    #[test]
+    fn an_entry_without_share_stays_in_the_own_map() {
+        let m = Visits::default();
+        m.share();
+        let v = random_value();
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        let record = ruum_core::telemetry::raw_copy::RecordId {
+            id: uuid::Uuid::now_v7(),
+            time: time::OffsetDateTime::UNIX_EPOCH,
+            trace_id: None,
+            available_fields: vec!["field".into()],
+        };
+        m.record(&v, Some("s"), site, format!("{:032x}", 1), false);
+        m.record_raw(&v, Some("s"), site, vec![record], false);
+        assert_eq!(m.traces(&v).len(), 1);
+        assert_eq!(m.records(&v).len(), 1);
+        assert!(m.take_outgoing(usize::MAX).is_empty());
+        assert_eq!(m.outgoing_dropped(), 0);
     }
 }

@@ -638,6 +638,7 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
         Some(&session_secret),
         here,
         known_trace.to_owned(),
+        true,
     );
     // The same visit cookie traced on another app proves nothing here.
     let elsewhere = VisitSite {
@@ -649,6 +650,7 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
         Some(&session_secret),
         elsewhere,
         other_app_trace.to_owned(),
+        true,
     );
 
     let now = ruum_core::now()
@@ -834,6 +836,7 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
         Some(&session_secret),
         here,
         known_trace.to_owned(),
+        true,
     );
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
@@ -941,6 +944,7 @@ async fn minted_visit_cookies_share_one_app_bucket() {
             None,
             elsewhere,
             format!("{:032x}", u128::from(i) + 1),
+            true,
         );
         let r = send_req(
             &w,
@@ -997,8 +1001,13 @@ async fn a_visit_primed_on_the_same_app_still_shares_the_anonymous_bucket() {
     for i in 0..5u8 {
         let minted = format!("{:A<42}{}", "primed", (b'a' + i) as char);
         // As the proxy records it after a GET of this app with the chosen cookie.
-        w.gw.visits
-            .record(&minted, None, here, format!("{:032x}", u128::from(i) + 1));
+        w.gw.visits.record(
+            &minted,
+            None,
+            here,
+            format!("{:032x}", u128::from(i) + 1),
+            true,
+        );
         let r = send_req(
             &w,
             Req::post(&host, "/.ruum/v1/telemetry")

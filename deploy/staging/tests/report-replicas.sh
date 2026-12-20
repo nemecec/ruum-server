@@ -3,7 +3,9 @@
 # kubectl (pods, port-forward) and a fake curl (two gateway pods): pods that share the report
 # state pass in both orders; pods that keep it to themselves fail; the session's 503 without the
 # gateway's credential fails (staging 2026-12-20, card REPORT-5); a frame that gets a code fails;
-# fewer than two ready pods fail; no code, cookie or token is printed; no host SKIPs.
+# fewer than two ready pods fail; no code, cookie or token is printed; no state, code, cookie or
+# token is in a curl's arguments or (with the names exported by the caller) in its environment
+# (Kimi review of REPORT-5); no host SKIPs.
 # Exit 1 on any failure; prints ok/FAIL per check.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,8 +30,13 @@ case " \$* " in
   *) echo "kubectl: unexpected \$*" >&2; exit 1 ;;
 esac
 FAKE
+# The fake curl logs its arguments to $TMP/argv and the variables of the check's names in its
+# environment to $TMP/env; it reads url, header and data from a config on stdin (-K -) as curl
+# does (values in double quotes, \" for a quote).
 cat >"$TMP/bin/curl" <<FAKE
 #!/usr/bin/env bash
+printf '%s\n' "\$@" >>"$TMP/argv"
+env | grep -E '^(state|code|loc|cookie|csrf)=' >>"$TMP/env"
 out=/dev/null hdr=/dev/null data="" url="" headers=""
 while [[ \$# -gt 0 ]]; do
   case "\$1" in
@@ -37,6 +44,19 @@ while [[ \$# -gt 0 ]]; do
     -D) hdr="\$2"; shift 2 ;;
     -H) headers+="\$2"\$'\n'; shift 2 ;;
     --data) data="\$2"; shift 2 ;;
+    -K)
+      [[ "\$2" == - ]] || { echo "curl: only -K - is faked" >&2; exit 2; }
+      while IFS= read -r line; do
+        key="\${line%% = *}" val="\${line#* = \"}"
+        val="\${val%\"}" val="\${val//\\\\/}"
+        case "\$key" in
+          url) url="\$val" ;;
+          header) headers+="\$val"\$'\n' ;;
+          data) data="\$val" ;;
+          *) echo "curl: unexpected config \$key" >&2; exit 2 ;;
+        esac
+      done
+      shift 2 ;;
     -w | --max-time) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
@@ -76,7 +96,7 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl"
 
 run() {
   rc=0
-  rm -rf "$TMP/codes"
+  rm -rf "$TMP/codes" "$TMP/argv" "$TMP/env"
   out="$(PATH="$TMP/bin:$PATH" RUUM_REPORT_HOST=board.plaza.apps.staging.ruumapps.net \
     RUUM_SECRETS_FILE=/nonexistent bash "$CHECK" 2>&1)" || rc=$?
 }
@@ -91,6 +111,22 @@ has "PASS gw-b -> gw-a: handoff, session and preview across the two pods" "the o
 has "PASS a handoff from a frame answers 400" "the frame is checked"
 [[ "$out" != *code[0-9]* && "$out" != *sessvalue42* && "$out" != *csrfvalue42* ]] &&
   ok "report-replicas: no code, cookie or token in the output" || bad "report-replicas: a value is printed: $out"
+# The values: the state (48 hex digits), a code, the session cookie, the CSRF token.
+leaks='state=|[0-9a-f]{48}|code[0-9]|sessvalue42|csrfvalue42'
+[[ -s "$TMP/argv" ]] && ! grep -Eq "$leaks" "$TMP/argv" &&
+  ok "report-replicas: no state, code, cookie or token in a curl's arguments" ||
+  bad "report-replicas: a value is in a curl's arguments: $(grep -Ec "$leaks" "$TMP/argv" 2>/dev/null) lines"
+
+# The caller exported the names of the check's variables: no curl sees a generated value.
+rc=0
+rm -rf "$TMP/codes" "$TMP/argv" "$TMP/env"
+out="$(export state=callerstate code=callercode loc=callerloc cookie=callercookie csrf=callercsrf
+  PATH="$TMP/bin:$PATH" RUUM_REPORT_HOST=board.plaza.apps.staging.ruumapps.net \
+  RUUM_SECRETS_FILE=/nonexistent bash "$CHECK" 2>&1)" || rc=$?
+callers='^(state=callerstate|code=callercode|loc=callerloc|cookie=callercookie|csrf=callercsrf)$'
+[[ $rc == 0 ]] && grep -q '^state=callerstate$' "$TMP/env" && ! grep -Evq "$callers" "$TMP/env" &&
+  ok "report-replicas: no generated value in a curl's environment" ||
+  bad "report-replicas: exported names: exit $rc: $(grep -Evc "$callers" "$TMP/env" 2>/dev/null) other lines"
 
 echo perpod >"$TMP/mode"
 run

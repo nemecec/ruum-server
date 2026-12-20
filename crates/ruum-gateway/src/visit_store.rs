@@ -889,9 +889,9 @@ mod tests {
         b.share();
         let s = site();
         let visit = crate::session::random_value();
-        a.record(&visit, Some("sess"), s, format!("{:032x}", 7));
+        a.record(&visit, Some("sess"), s, format!("{:032x}", 7), true);
         let r = record(1);
-        b.record_raw(&visit, Some("sess"), s, vec![r.clone()]);
+        b.record_raw(&visit, Some("sess"), s, vec![r.clone()], true);
         assert_eq!(shared.flush(&a).await.unwrap(), 1);
         assert_eq!(shared.flush(&b).await.unwrap(), 1);
         let (traces, records) = shared.fetch(&visit, s.tenant).await.unwrap();
@@ -931,7 +931,7 @@ mod tests {
         let s = site();
         let visit = crate::session::random_value();
         for i in 0..(TRACES_PER_VISIT + 10) {
-            v.record(&visit, None, s, format!("{i:032x}"));
+            v.record(&visit, None, s, format!("{i:032x}"), true);
         }
         assert_eq!(shared.flush(&v).await.unwrap(), TRACES_PER_VISIT as u64);
         let (traces, _) = shared.fetch(&visit, s.tenant).await.unwrap();

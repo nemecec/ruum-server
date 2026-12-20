@@ -3118,7 +3118,8 @@ rr="$STG/ops/report-replicas-check.sh"
 bash -n "$rr" && ok "report-replicas-check.sh parses" || bad "report-replicas-check.sh does not parse"
 out="$(RUUM_REPORT_HOST='' RUUM_SECRETS_FILE=/nonexistent bash "$rr" 2>&1)"; rc=$?
 [[ $rc == 0 && "$out" == SKIP* ]] && ok "report-replicas-check.sh skips without a report host" || bad "report-replicas-check.sh without a report host: exit $rc, $out"
-grep -qF 'round "$A" "$B"' "$rr" && grep -qF 'round "$B" "$A"' "$rr" && grep -qF 'Sec-Fetch-Dest: ${3:-document}' "$rr" &&
+grep -qF 'round "$A" "$B"' "$rr" && grep -qF 'round "$B" "$A"' "$rr" && grep -qF 'header = "Sec-Fetch-Dest: %s' "$rr" &&
+  grep -qF '"$1" "$2" "$HOST" "${3:-document}"' "$rr" &&
   ok "report-replicas-check.sh checks both orders of the two pods and a frame" || bad "report-replicas-check.sh lost an order or the frame case"
 grep -nE 'echo .*\$(code|cookie|csrf)|printf .*\$(code|cookie|csrf)' "$rr" >/dev/null && bad "report-replicas-check.sh prints a code, cookie or token" || ok "report-replicas-check.sh prints no code, cookie or token"
 # Backlog T-326 (card REPORT-5): status.sh --checks runs it with STG_SMOKE_REPORT_HOST, and its

@@ -584,6 +584,7 @@ pub async fn send(
             session,
             crate::session::VisitSite::of(site),
             trace_id,
+            crate::telemetry::reports_on(gw, site),
         );
     }
     let mut headers = clean_request(&out.headers, from.strip_authorization);
