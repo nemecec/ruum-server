@@ -775,6 +775,8 @@ async fn without_a_client_address_anonymous_reports_fail_closed() {
     assert_eq!(w.gw.reports.sizes(), before, "the refused handoff counted");
     // A session made with an address; its filing without one is refused and releases it.
     let (cookie, csrf, _) = report_session(&w, &host, "").await;
+    // No report window exists yet: a refused filing that counted would make some (Kimi round 2).
+    let before = w.gw.reports.sizes();
     let (ct, body) = form(&[("description", "no address")]);
     let r = direct(
         axum::http::Request::post("/.ruum-report/v1/reports")
@@ -787,6 +789,7 @@ async fn without_a_client_address_anonymous_reports_fail_closed() {
     )
     .await;
     assert_eq!(r.status(), 503, "a filing without a client address");
+    assert_eq!(w.gw.reports.sizes(), before, "the refused filing counted");
     assert!(w.app_reports(&a).await.unwrap().is_empty());
     let r = file(&w, &cookie, &csrf, &[("description", "with an address")]).await;
     assert_eq!(r.status, 201, "the session was not released: {}", r.text());
