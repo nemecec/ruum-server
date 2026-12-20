@@ -72,6 +72,10 @@ spec:
             - { name: RUUM_GATEWAY_HOLD_PER_TENANT, value: {{ int .Values.gateway.holdPerTenant | quote }} }
             - { name: RUUM_GATEWAY_WS_GLOBAL, value: {{ int .Values.gateway.wsGlobal | quote }} }
             - { name: RUUM_GATEWAY_WS_PER_TENANT, value: {{ int .Values.gateway.wsPerTenant | quote }} }
+            # The gateway's credential for the core's internal browser-telemetry and report
+            # routes (card REPORT-5, backlog O-65; Secret ruum-gateway-telemetry, k8s/apply.sh):
+            # a file, never an environment value. It does not turn the report widget on.
+            - { name: RUUM_GATEWAY_TELEMETRY_TOKEN_FILE, value: /telemetry/token }
             - { name: RUUM_GATEWAY_REPORTS_WIDGET_ENABLED, value: {{ ternary "on" "off" (.Values.reports.widgetEnabled | default false) | quote }} }
             # Custom domains (card W-5): on only with apps.customDomains.enabled.
             - { name: RUUM_GATEWAY_CUSTOM_DOMAINS, value: {{ ternary "on" "off" (.Values.apps.customDomains.enabled | default false) | quote }} }
@@ -95,11 +99,15 @@ spec:
           volumeMounts:
             - { name: keys, mountPath: /keys, readOnly: true }
             - { name: pg-ca, mountPath: /pg-ca, readOnly: true }
+            - { name: telemetry, mountPath: /telemetry, readOnly: true }
       volumes:
         - name: keys
           secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }] }
         - name: pg-ca
           secret: { secretName: pg-ca, items: [{ key: ca.crt, path: ca.crt }] }
+        # No `optional`: without the credential the gateway's report calls would fail closed.
+        - name: telemetry
+          secret: { secretName: ruum-gateway-telemetry, items: [{ key: token, path: token }], defaultMode: 0440 }
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

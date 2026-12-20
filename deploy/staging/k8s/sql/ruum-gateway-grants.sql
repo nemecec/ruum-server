@@ -8,7 +8,9 @@
 -- (migration 0034, card B-3a: partner API keys), ruum_app_domain_lookup(text) (migration 0038,
 -- card W-5: active custom domains) and the nine ruum_gateway_report_* functions of the shared
 -- report state (migration 0045, card GW-SHARED: handoff codes, report sessions and limit
--- windows of all gateway replicas) and nothing else. CNPG makes the role (managed roles,
+-- windows of all gateway replicas) and the three ruum_gateway_visit_* functions of the shared visit
+-- map (migration 0046, card REPORT-5: the traces and raw-copy locators of visits) and nothing else.
+-- CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before
 -- the role existed. On a fresh database (no function yet) the grant is skipped here, and 0013
@@ -57,6 +59,15 @@ BEGIN
   END IF;
   IF to_regprocedure('public.ruum_gateway_report_sweep(integer)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_sweep(integer) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_gateway_visit_get(uuid, bytea)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_visit_get(uuid, bytea) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_gateway_visit_sweep()') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_visit_sweep() TO ruum_gateway;
   END IF;
 END
 $$;
@@ -107,6 +118,9 @@ BEGIN
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_end(bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_sweep(integer)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_get(uuid, bytea)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_sweep()')::oid, 0)
     AND has_function_privilege('ruum_gateway', p.oid, 'EXECUTE');
   IF n > 0 THEN
     RAISE EXCEPTION 'ruum_gateway may execute % other security definer functions', n;

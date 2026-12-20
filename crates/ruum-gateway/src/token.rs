@@ -91,6 +91,9 @@ pub struct UserTokenSigner {
     /// The key that seals the report state in the shared store (card GW-SHARED), derived from
     /// the seed, so every replica with the same key file has it.
     report_state_key: [u8; 32],
+    /// The keys of the shared visit map (card REPORT-5): one seals its entries, one hashes the
+    /// visit into the row key. Derived from the seed, as `report_state_key`.
+    visit_map_keys: ([u8; 32], [u8; 32]),
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -135,6 +138,10 @@ impl UserTokenSigner {
             decoding,
             jwk,
             report_state_key: blake3::derive_key("ruum-gateway 2026-12 report state v1", &seed),
+            visit_map_keys: (
+                blake3::derive_key("ruum-gateway 2026-12 visit map seal v1", &seed),
+                blake3::derive_key("ruum-gateway 2026-12 visit map key v1", &seed),
+            ),
         })
     }
 
@@ -167,6 +174,12 @@ impl UserTokenSigner {
     /// The key that seals the report state (card GW-SHARED): never the signing key itself.
     pub(crate) fn report_state_key(&self) -> [u8; 32] {
         self.report_state_key
+    }
+
+    /// The keys of the shared visit map (card REPORT-5): the sealing key and the key of the
+    /// keyed hash of a visit. Never the signing key itself.
+    pub(crate) fn visit_map_keys(&self) -> ([u8; 32], [u8; 32]) {
+        self.visit_map_keys
     }
 
     pub fn issuer(&self) -> &str {

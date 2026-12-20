@@ -49,6 +49,7 @@ pub mod session;
 pub mod static_files;
 pub mod telemetry;
 pub mod token;
+pub mod visit_store;
 
 use axum::Router;
 use axum::body::Body;
@@ -129,6 +130,8 @@ pub struct Gateway {
     pub sites: Arc<dyn static_files::SiteFiles>,
     pub upstreams: proxy::TestUpstreams,
     pub visits: session::Visits,
+    /// The visit map shared by every replica (card REPORT-5, backlog T-325): off without a store.
+    pub shared_visits: visit_store::SharedVisits,
     /// Narrow partner API key hash lookup with short TTL cache (card B-3a).
     pub partner_keys: partner::PartnerKeyCache,
     /// Per-key 1-minute rate limiter for partner API keys (card B-3a).
@@ -165,6 +168,7 @@ impl Gateway {
             sites,
             upstreams: proxy::TestUpstreams::default(),
             visits: session::Visits::default(),
+            shared_visits: visit_store::SharedVisits::off(),
             partner_keys: partner::PartnerKeyCache::new(Arc::new(partner::NoPartnerKeys)),
             partner_rates: partner::PartnerRateLimiter::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
@@ -362,6 +366,25 @@ impl Gateway {
     /// [`Gateway::with_reports`].
     pub fn with_report_store(mut self, store: Arc<dyn reports::ReportStore>) -> Self {
         self.reports = self.reports.with_store(store);
+        self
+    }
+
+    /// Shares the visit map through `store` (card REPORT-5, backlog T-325: `PgVisitStore` in
+    /// production, `MemoryVisitStore` in tests): new traces and locators wait in the outbox of
+    /// [`session::Visits`] for `visit_store::spawn_visit_flusher`, and reports read the entries
+    /// of every replica. Without it a report sees this replica's map only.
+    pub fn with_visit_store(self, store: Arc<dyn visit_store::VisitStore>) -> Self {
+        let shared = visit_store::SharedVisits::new(store, &self.tokens);
+        self.with_shared_visits(shared)
+    }
+
+    /// As [`Gateway::with_visit_store`], with a handle made by the caller (other bounds in
+    /// tests).
+    pub fn with_shared_visits(mut self, shared: visit_store::SharedVisits) -> Self {
+        if shared.is_on() {
+            self.visits.share();
+        }
+        self.shared_visits = shared;
         self
     }
 }
