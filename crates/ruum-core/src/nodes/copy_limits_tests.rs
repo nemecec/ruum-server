@@ -346,9 +346,10 @@ async fn a_copy_and_a_downgrade_are_serialized(s: Services) {
 
 /// Review of LIMITS-3, required change 2: a folder copy with an app and a file with content
 /// goes through on both stores. The in-memory node store drops the limit lock before it copies
-/// the content (the in-memory content store takes the same lock for the storage quota, and it
-/// cannot be taken twice); the Postgres node store copies the content in the copy's own
-/// transaction, under the lock. Expect the copy, the file's content in it, and one more app.
+/// the content (`MemoryContentStore::copy_head` takes no lock today: the storage recheck
+/// belongs to uploads and `putContent`); the Postgres node store copies the content in the
+/// copy's own transaction, under the lock (`blobs::postgres::copy_head` takes no lock either).
+/// Expect the copy, the file's content in it, and one more app.
 async fn a_folder_copy_with_content_and_an_app(s: Services) {
     let space = Space::new(&s, "content").await;
     let site = space.folder(&s, space.root, "Site").await;
