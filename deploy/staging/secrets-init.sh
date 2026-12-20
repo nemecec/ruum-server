@@ -69,4 +69,9 @@ add STG_REGISTRY_SWEEP_PASSWORD "$(rand_alnum 40)"
 # The workload token key of ruum-server (card RT-DEPLOY): an Ed25519 seed, 32 bytes, base64url.
 # The runtime API checks workload and delegated tokens with its public key (k8s/apply.sh).
 add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"
+# The gateway's credential for the core's internal browser-telemetry and report routes (card
+# REPORT-5, backlog O-65): 48 random letters and digits, the same file in the gateway and the
+# server pods (Secret ruum/ruum-gateway-telemetry, k8s/apply.sh). It does not turn the report
+# widget on (reports.widgetEnabled of charts/ruum, decision P-204).
+add STG_GATEWAY_TELEMETRY_TOKEN "$(rand_alnum 48)"
 echo "secrets-init: done (names only above; keep a copy of TOFU_STATE_PASSPHRASE in the password manager)"

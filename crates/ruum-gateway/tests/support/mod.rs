@@ -155,6 +155,10 @@ pub struct Opts {
     pub replica_store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>,
     /// Card GW-SHARED: the life of a report session (15 minutes when `None`).
     pub report_session_ttl: Option<Duration>,
+    /// Card REPORT-5: the shared visit map of the world's gateway (off when `None`).
+    pub visit_store: Option<Arc<dyn ruum_gateway::visit_store::VisitStore>>,
+    /// Card REPORT-5: the shared visit map of the second replica (off when `None`).
+    pub replica_visit_store: Option<Arc<dyn ruum_gateway::visit_store::VisitStore>>,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -613,74 +617,81 @@ impl World {
         // One gateway replica: the same key (seed) and settings on every replica (card
         // GW-SHARED), each with its own clients and its report store.
         let seed: [u8; 32] = rand_seed();
-        let build =
-            |store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>| -> WorldResult<Gateway> {
-                let site_files =
-                    ruum_gateway::static_files::HttpSiteFiles::new(&format!("http://{internal}"))
-                        .map_err(|e| failed("the static file client", e))?;
-                let core = ruum_gateway::core_api::HttpCore::new(&format!("http://{internal}"))
-                    .map_err(|e| failed("the core client", e))?;
-                let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
-                    .map_err(|e| failed("the sandbox client", e))?;
-                let report_core = ruum_gateway::reports::HttpReportCore::new(
-                    &format!("http://{internal}"),
-                    Some(SecretValue::new(gw_telemetry_token.clone())),
-                )
-                .map_err(|e| failed("the report client", e))?;
-                let telemetry_sink = HttpTelemetrySink::new(
-                    &format!("http://{internal}"),
-                    Some(SecretValue::new(gw_telemetry_token.clone())),
-                )
-                .map_err(|e| failed("the telemetry sink", e))?;
-                let tokens = UserTokenSigner::from_seed(ISSUER, seed)
-                    .map_err(|e| failed("the user token key", e))?;
-                let mut gateway_value = Gateway::new(
-                    Config {
-                        apps_domain: APPS_DOMAIN.into(),
-                        platform_url: format!("http://{platform}"),
-                        ui_origin: ISSUER.into(),
-                    },
-                    hosts.clone(),
-                    Arc::new(core),
-                    tokens,
-                    Arc::new(site_files),
-                )
-                .with_partner_keys(partner_keys.clone())
-                .with_sandboxes(Arc::new(sandboxes), opts.hold.clone())
-                .with_proxy(opts.proxy.clone())
-                .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
-                // The report origin (card G-4) on the platform host of the cases, with a short code
-                // life so a case can see an expired code.
-                .with_reports(
-                    ruum_gateway::reports::ReportConfig {
-                        platform_host: PLATFORM_HOST.into(),
-                        platform_origin: format!("https://{PLATFORM_HOST}"),
-                        limits: opts.report_limits.unwrap_or_default(),
-                    },
-                    Arc::new(report_core),
-                )
-                .with_report_code_ttl(REPORT_CODE_TTL);
-                if let Some(ttl) = opts.report_session_ttl {
-                    gateway_value = gateway_value.with_report_session_ttl(ttl);
-                }
-                if let Some(store) = store {
-                    gateway_value = gateway_value.with_report_store(store);
-                }
-                if opts.custom_domains {
-                    gateway_value = gateway_value.with_custom_domains(Arc::new(
-                        ruum_gateway::domains::StoreCustomDomainLookup::new(
-                            state.services.apps.domains().clone(),
-                        ),
-                    ));
-                }
-                Ok(gateway_value)
-            };
+        let build = |store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>,
+                     visit_store: Option<Arc<dyn ruum_gateway::visit_store::VisitStore>>|
+         -> WorldResult<Gateway> {
+            let site_files =
+                ruum_gateway::static_files::HttpSiteFiles::new(&format!("http://{internal}"))
+                    .map_err(|e| failed("the static file client", e))?;
+            let core = ruum_gateway::core_api::HttpCore::new(&format!("http://{internal}"))
+                .map_err(|e| failed("the core client", e))?;
+            let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
+                .map_err(|e| failed("the sandbox client", e))?;
+            let report_core = ruum_gateway::reports::HttpReportCore::new(
+                &format!("http://{internal}"),
+                Some(SecretValue::new(gw_telemetry_token.clone())),
+            )
+            .map_err(|e| failed("the report client", e))?;
+            let telemetry_sink = HttpTelemetrySink::new(
+                &format!("http://{internal}"),
+                Some(SecretValue::new(gw_telemetry_token.clone())),
+            )
+            .map_err(|e| failed("the telemetry sink", e))?;
+            let tokens = UserTokenSigner::from_seed(ISSUER, seed)
+                .map_err(|e| failed("the user token key", e))?;
+            let mut gateway_value = Gateway::new(
+                Config {
+                    apps_domain: APPS_DOMAIN.into(),
+                    platform_url: format!("http://{platform}"),
+                    ui_origin: ISSUER.into(),
+                },
+                hosts.clone(),
+                Arc::new(core),
+                tokens,
+                Arc::new(site_files),
+            )
+            .with_partner_keys(partner_keys.clone())
+            .with_sandboxes(Arc::new(sandboxes), opts.hold.clone())
+            .with_proxy(opts.proxy.clone())
+            .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
+            // The report origin (card G-4) on the platform host of the cases, with a short code
+            // life so a case can see an expired code.
+            .with_reports(
+                ruum_gateway::reports::ReportConfig {
+                    platform_host: PLATFORM_HOST.into(),
+                    platform_origin: format!("https://{PLATFORM_HOST}"),
+                    limits: opts.report_limits.unwrap_or_default(),
+                },
+                Arc::new(report_core),
+            )
+            .with_report_code_ttl(REPORT_CODE_TTL);
+            if let Some(ttl) = opts.report_session_ttl {
+                gateway_value = gateway_value.with_report_session_ttl(ttl);
+            }
+            if let Some(store) = store {
+                gateway_value = gateway_value.with_report_store(store);
+            }
+            if let Some(store) = visit_store {
+                gateway_value = gateway_value.with_visit_store(store);
+            }
+            if opts.custom_domains {
+                gateway_value = gateway_value.with_custom_domains(Arc::new(
+                    ruum_gateway::domains::StoreCustomDomainLookup::new(
+                        state.services.apps.domains().clone(),
+                    ),
+                ));
+            }
+            Ok(gateway_value)
+        };
         if opts.custom_domains {
             state.services.apps.set_custom_domains_enabled(true);
         }
-        let gateway_value = build(opts.report_store.clone())?;
+        let gateway_value = build(opts.report_store.clone(), opts.visit_store.clone())?;
         let replica = match opts.replica_store.clone() {
-            Some(store) => Some(Arc::new(build(Some(store))?)),
+            Some(store) => Some(Arc::new(build(
+                Some(store),
+                opts.replica_visit_store.clone(),
+            )?)),
             None => None,
         };
         let gw = Arc::new(gateway_value);

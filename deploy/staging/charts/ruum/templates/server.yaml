@@ -189,6 +189,12 @@ spec:
             # (k8s/apply.sh, secrets-init.sh STG_RUUM_LOCAL_KEK), the same on every replica.
             # The value is a path; the key is never in an env value. Backlog KEK-1: OpenBao.
             - { name: RUUM_LOCAL_KEK_FILE, value: /var/run/secrets/ruum-kek/kek }
+            {{- if include "ruum.apps" . }}
+            # The gateway's credential (card REPORT-5, backlog O-65): the internal listener
+            # accepts browser telemetry and the report calls only with it (Secret
+            # ruum-gateway-telemetry, k8s/apply.sh; a file, the same as the gateway's).
+            - { name: RUUM_GATEWAY_TELEMETRY_TOKEN_FILE, value: /var/run/secrets/ruum-gateway-telemetry/token }
+            {{- end }}
             {{- if $kube }}
             # The runtime driver of the sandboxes (backlog I6-1): gVisor pods in ruum-apps; the
             # egress proxy's Service is their only way out (network policies). No egress control
@@ -295,6 +301,9 @@ spec:
             - { name: spool, mountPath: /spool }
             - { name: tmp, mountPath: /tmp }
             - { name: local-kek, mountPath: /var/run/secrets/ruum-kek, readOnly: true }
+            {{- if include "ruum.apps" . }}
+            - { name: gateway-telemetry, mountPath: /var/run/secrets/ruum-gateway-telemetry, readOnly: true }
+            {{- end }}
             {{- if $kube }}
             - { name: kube-api, mountPath: /var/run/secrets/ruum-kube, readOnly: true }
             - { name: record-key, mountPath: /var/run/secrets/ruum-runtime, readOnly: true }
@@ -318,6 +327,11 @@ spec:
         # the Secret the pod does not start, as the server would not.
         - name: local-kek
           secret: { secretName: ruum-local-kek, items: [{ key: kek, path: kek }], defaultMode: 0440 }
+        {{- if include "ruum.apps" . }}
+        # The gateway's credential (card REPORT-5): only the server and the gateway pods hold it.
+        - name: gateway-telemetry
+          secret: { secretName: ruum-gateway-telemetry, items: [{ key: token, path: token }], defaultMode: 0440 }
+        {{- end }}
         {{- if $kube }}
         # A token of ruum/ruum-server for the API server only (one hour, renewed by the kubelet;
         # the driver reads the file for every call) and the cluster CA.

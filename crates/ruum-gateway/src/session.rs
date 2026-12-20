@@ -356,28 +356,97 @@ impl VisitMap {
     }
 }
 
+/// The most entries that wait in [`Visits`] for the shared visit map (card REPORT-5): more are
+/// dropped (counted), so a stuck store never grows the gateway's memory.
+pub const OUTBOX_MAX: usize = 8192;
+
+/// One entry of a visit for the shared visit map (card REPORT-5, backlog T-325): the hash of the
+/// visit cookie ([`credential_key`]), never the cookie, and a trace or a raw-copy locator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outgoing {
+    pub visit: [u8; 32],
+    pub entry: VisitEntry,
+}
+
+/// A trace or a raw-copy locator of a visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisitEntry {
+    Trace(VisitTrace),
+    Record(VisitRecord),
+}
+
+/// The entries that wait for the shared visit map (only while it is on).
+#[derive(Default)]
+struct Outbox {
+    on: bool,
+    queue: VecDeque<Outgoing>,
+    dropped: u64,
+}
+
+impl Outbox {
+    fn push(&mut self, item: Outgoing) {
+        if !self.on {
+            return;
+        }
+        if self.queue.len() >= OUTBOX_MAX {
+            self.dropped += 1;
+            return;
+        }
+        self.queue.push_back(item);
+    }
+}
+
 /// The server-side map of the trace IDs that the gateway started per visit (and session).
 /// Telemetry and reports attach records only through it, never through a visit or trace ID that
 /// the client sends (review R1). Bounded: the oldest visits and traces go first.
+///
+/// With the shared visit map on ([`Visits::share`], card REPORT-5), every new trace and locator
+/// also waits in a bounded outbox until `crate::visit_store` writes it to the store that every
+/// replica reads.
 #[derive(Default)]
 pub struct Visits {
     inner: Mutex<VisitMap>,
+    outbox: Mutex<Outbox>,
 }
 
 impl Visits {
     pub fn record(&self, visit: &str, session: Option<&str>, site: VisitSite, trace_id: String) {
         let key = credential_key(visit);
-        let mut m = self.inner.lock().expect("visits lock");
-        m.admit(key);
-        let list = m.traces.entry(key).or_default();
-        if list.len() >= TRACES_PER_VISIT {
-            list.pop_front();
-        }
-        list.push_back(VisitTrace {
+        let trace = VisitTrace {
             trace_id,
             session: session.map(credential_key),
             site,
+        };
+        {
+            let mut m = self.inner.lock().expect("visits lock");
+            m.admit(key);
+            let list = m.traces.entry(key).or_default();
+            if list.len() >= TRACES_PER_VISIT {
+                list.pop_front();
+            }
+            list.push_back(trace.clone());
+        }
+        self.outbox.lock().expect("outbox lock").push(Outgoing {
+            visit: key,
+            entry: VisitEntry::Trace(trace),
         });
+    }
+
+    /// Turns the outbox of the shared visit map on (card REPORT-5).
+    pub fn share(&self) {
+        self.outbox.lock().expect("outbox lock").on = true;
+    }
+
+    /// Takes at most `n` waiting entries, oldest first.
+    pub fn take_outgoing(&self, n: usize) -> Vec<Outgoing> {
+        let mut o = self.outbox.lock().expect("outbox lock");
+        let n = n.min(o.queue.len());
+        o.queue.drain(..n).collect()
+    }
+
+    /// How many entries the outbox dropped because it was full.
+    pub fn outgoing_dropped(&self) -> u64 {
+        self.outbox.lock().expect("outbox lock").dropped
     }
 
     /// The traces of a visit, oldest first.
@@ -403,17 +472,30 @@ impl Visits {
         }
         let key = credential_key(visit);
         let session = session.map(credential_key);
-        let mut m = self.inner.lock().expect("visits lock");
-        m.admit(key);
-        let list = m.records.entry(key).or_default();
-        for record in records {
-            if list.len() >= RECORDS_PER_VISIT {
-                list.pop_front();
-            }
-            list.push_back(VisitRecord {
+        let added: Vec<VisitRecord> = records
+            .into_iter()
+            .map(|record| VisitRecord {
                 record,
                 session,
                 site,
+            })
+            .collect();
+        {
+            let mut m = self.inner.lock().expect("visits lock");
+            m.admit(key);
+            let list = m.records.entry(key).or_default();
+            for r in &added {
+                if list.len() >= RECORDS_PER_VISIT {
+                    list.pop_front();
+                }
+                list.push_back(r.clone());
+            }
+        }
+        let mut o = self.outbox.lock().expect("outbox lock");
+        for r in added {
+            o.push(Outgoing {
+                visit: key,
+                entry: VisitEntry::Record(r),
             });
         }
     }
@@ -530,5 +612,37 @@ mod tests {
         assert_eq!(t[0].session, Some(credential_key("s")));
         assert_eq!(m.len(), 1);
         assert!(m.traces("other").is_empty());
+    }
+
+    /// Card REPORT-5: the outbox of the shared visit map fills only while it is on, holds the
+    /// hash of the visit (never the cookie), and is bounded.
+    #[test]
+    fn the_outbox_of_the_shared_map_is_off_by_default_and_bounded() {
+        let m = Visits::default();
+        let v = random_value();
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        m.record(&v, None, site, format!("{:032x}", 1));
+        assert!(m.take_outgoing(10).is_empty(), "off: nothing waits");
+        m.share();
+        m.record(&v, Some("s"), site, format!("{:032x}", 2));
+        let out = m.take_outgoing(10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].visit, credential_key(&v));
+        match &out[0].entry {
+            VisitEntry::Trace(t) => {
+                assert_eq!(t.trace_id, format!("{:032x}", 2));
+                assert_eq!(t.session, Some(credential_key("s")));
+            }
+            other => panic!("a trace, not {other:?}"),
+        }
+        for i in 0..(OUTBOX_MAX + 3) {
+            m.record(&v, None, site, format!("{i:032x}"));
+        }
+        assert_eq!(m.outgoing_dropped(), 3);
+        assert_eq!(m.take_outgoing(usize::MAX).len(), OUTBOX_MAX);
     }
 }

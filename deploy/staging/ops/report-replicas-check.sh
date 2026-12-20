@@ -20,6 +20,10 @@
 # Before card GW-SHARED step 2 failed: a code was known only to the pod that made it. The check
 # files no report (no issue is made) and prints no code, cookie or token. Without a report host:
 # SKIP (exit 0). RUUM_STAGING_PUBLIC: the platform host (default staging.ruum.space).
+# status.sh --checks runs it (backlog T-326) with STG_SMOKE_REPORT_HOST of secrets.env;
+# tests/report-replicas.sh tests it offline with a fake kubectl and curl. Step 2 needs the
+# gateway's credential for the core's report routes (Secret ruum/ruum-gateway-telemetry, card
+# REPORT-5): without it the session answers 503 ("no gateway credential for reports").
 set -uo pipefail
 PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
@@ -132,4 +136,5 @@ round "$B" "$A" "${PODS[1]} -> ${PODS[0]}"
 status="$(handoff "$A" "$(openssl rand -hex 24)" iframe)"
 [[ "$status" == 400 ]] && pass "a handoff from a frame answers 400" || fail "a handoff from a frame answered $status (want 400)"
 
+[[ $failed == 0 ]] && echo "report replicas: all checks passed"
 exit "$failed"

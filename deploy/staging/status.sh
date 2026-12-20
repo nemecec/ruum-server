@@ -13,7 +13,9 @@
 #                                       counts per message kind, no values; FAIL above
 #                                       RUUM_STAGING_ERRORS_MAX, default 10), and the report
 #                                       headers of the edge (ops/report-headers-check.sh, backlog
-#                                       T-242: /report, /r, /.ruum-report/*, the site-wide header)
+#                                       T-242: /report, /r, /.ruum-report/*, the site-wide header),
+#                                       and the report handoff across the two gateway pods
+#                                       (ops/report-replicas-check.sh, backlog T-326)
 #   deploy/staging/status.sh --netpol   only the network policy probe (ops/netpol-probe.sh; not
 #                                       read-only: a temporary namespace and ephemeral containers)
 set -euo pipefail
@@ -54,4 +56,9 @@ if [[ "${1:-}" == --checks ]]; then
   bash "$STG_HERE/tool.sh" env RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY:-}" RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
     RUUM_RTAPI_CALLER_HOST="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)" \
     bash "$STG_HERE/ops/runtime-api-check.sh" || true
+  # The report handoff across the two gateway replicas (card GW-SHARED, backlog T-326): a code
+  # of one pod works once on the other, both orders, and a frame gets none. STG_SMOKE_REPORT_HOST
+  # is the host of a public live app (a host name, not a secret); without it the check SKIPs.
+  bash "$STG_HERE/tool.sh" env RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)" \
+    bash "$STG_HERE/ops/report-replicas-check.sh" || true
 fi

@@ -83,6 +83,11 @@
 # - (backlog T-242) ops/report-headers-check.sh: the report pages' Referrer-Policy and
 #   frame-ancestors, the gateway's answer on /.ruum-report/*, the site-wide header, a failed
 #   request and no certificate, with a fake curl and openssl (tests/report-headers.sh);
+# - (backlog T-326, card REPORT-5) ops/report-replicas-check.sh: both orders of the two gateway
+#   pods, a per-pod store, the missing credential, a frame, one ready pod, no value printed, with
+#   a fake kubectl and curl (tests/report-replicas.sh);
+# - (backlog T-327, card REPORT-5) the connection budget of the platform cluster in README.md
+#   against the charts and the code (tests/connection-budget.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
 #   (RUUM_RUNTIME_CALLER_NETWORK other than core, its test-only value, the old
 #   setting of R-3 that only refused to start; tests/runtime-network.sh with its self-test);
@@ -3074,6 +3079,14 @@ out="$(RUUM_REPORT_HOST='' RUUM_SECRETS_FILE=/nonexistent bash "$rr" 2>&1)"; rc=
 grep -qF 'round "$A" "$B"' "$rr" && grep -qF 'round "$B" "$A"' "$rr" && grep -qF 'Sec-Fetch-Dest: ${3:-document}' "$rr" &&
   ok "report-replicas-check.sh checks both orders of the two pods and a frame" || bad "report-replicas-check.sh lost an order or the frame case"
 grep -nE 'echo .*\$(code|cookie|csrf)|printf .*\$(code|cookie|csrf)' "$rr" >/dev/null && bad "report-replicas-check.sh prints a code, cookie or token" || ok "report-replicas-check.sh prints no code, cookie or token"
+# Backlog T-326 (card REPORT-5): status.sh --checks runs it with STG_SMOKE_REPORT_HOST, and its
+# offline test runs both orders, the per-pod store, the missing credential and the frame.
+grep -qF 'RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)"' "$STG/status.sh" && grep -qF 'ops/report-replicas-check.sh' "$STG/status.sh" &&
+  ok "status.sh --checks runs report-replicas-check.sh with STG_SMOKE_REPORT_HOST" || bad "status.sh --checks does not run report-replicas-check.sh"
+echo "== report replicas check (backlog T-326)"
+bash "$HERE/report-replicas.sh" || bad "report-replicas: tests/report-replicas.sh failed (above)"
+echo "== connection budget of the platform cluster (backlog T-327)"
+bash "$HERE/connection-budget.sh" || bad "connection-budget: tests/connection-budget.sh failed (above)"
 if [[ $have_docker == 1 ]]; then
   gg="$STG/k8s/sql/ruum-gateway-grants.sql"
   pgc="ruum-stg-gw-grants-$$"
@@ -3107,6 +3120,12 @@ if [[ $have_docker == 1 ]]; then
       -c "revoke all on function ruum_gateway_report_sweep(integer) from public" >/dev/null
     expect 0 "the gateway grants apply with a report state function (migration 0045)" ggrants
     expect 0 "ruum_gateway executes ruum_gateway_report_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_report_sweep(1)"
+    # Card REPORT-5 (migration 0046): the shared visit map's functions are the gateway's too.
+    pq -d ruum -c "set role ruum" \
+      -c "create function ruum_gateway_visit_sweep() returns bigint language sql security definer set search_path = pg_catalog, pg_temp as \$\$ select 0::bigint \$\$" \
+      -c "revoke all on function ruum_gateway_visit_sweep() from public" >/dev/null
+    expect 0 "the gateway grants apply with a visit map function (migration 0046)" ggrants
+    expect 0 "ruum_gateway executes ruum_gateway_visit_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_visit_sweep()"
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants
     docker rm -f "$pgc" >/dev/null 2>&1

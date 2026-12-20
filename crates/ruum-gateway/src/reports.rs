@@ -42,7 +42,8 @@
 //! production the platform's Postgres through the narrow functions of migration 0045
 //! ([`PgReportStore`]), so a code made on one replica is redeemed on another and the limits
 //! count the requests of all replicas together. The visit-to-trace map and the raw-copy
-//! locators of a visit ([`session::Visits`]) still live in each process (see `visit_wire`).
+//! locators of a visit ([`session::Visits`]) live in each process and, with the shared visit map
+//! on, in `crate::visit_store` too (card REPORT-5, backlog T-325; see `visit_wire`).
 //!
 //! The screenshot and the drawing are not stored yet (U-4b stores them): a report with a
 //! non-empty `screenshot` or `drawing` part is refused with `422`, never accepted and dropped.
@@ -903,35 +904,66 @@ async fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visi
 }
 
 /// What the core gets about the visit: the gateway's cookies and visit map only. The visit map
-/// is this replica's (the traces and raw-copy locators of the batches that reached it); the
-/// batches that reached another replica are not in it (backlog row of card GW-SHARED).
-fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
-    visit_wire_of(&gw.visits, v)
+/// is this replica's (the traces and raw-copy locators of the requests and batches that reached
+/// it) and, with the shared visit map on (card REPORT-5, backlog T-325), the entries that every
+/// other replica wrote. When the shared map fails, the report has this replica's entries only
+/// (fewer records, never another visit's).
+async fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
+    let shared = match gw.shared_visits.fetch(&v.visit, v.tenant).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the shared visit map read failed");
+            (Vec::new(), Vec::new())
+        }
+    };
+    visit_wire_of(&gw.visits, v, shared)
 }
 
-fn visit_wire_of(visits: &session::Visits, v: &Visit) -> ReportVisitWire {
+/// The last `n` of `items`.
+fn newest<T>(mut items: Vec<T>, n: usize) -> Vec<T> {
+    let extra = items.len().saturating_sub(n);
+    items.drain(..extra);
+    items
+}
+
+fn visit_wire_of(
+    visits: &session::Visits,
+    v: &Visit,
+    shared: (Vec<session::VisitTrace>, Vec<session::VisitRecord>),
+) -> ReportVisitWire {
     let site = VisitSite {
         tenant: v.tenant,
         app: v.app,
         deployment: v.deployment,
     };
     let session_hash = v.session.as_deref().map(credential_key);
-    let traces = visits
-        .traces(&v.visit)
+    let (shared_traces, shared_records) = shared;
+    // The shared entries first (every replica's, in the order they were written), then this
+    // replica's own that are not there yet; each once.
+    let mut seen = std::collections::HashSet::new();
+    let traces = shared_traces
         .into_iter()
+        .chain(visits.traces(&v.visit))
         // The traces of this session only: an anonymous report never takes the traces that
         // a signed-in session of the same browser started, and the other way round.
         .filter(|t| t.site == site && t.session == session_hash)
         .map(|t| t.trace_id)
+        .filter(|id| seen.insert(id.clone()))
         .collect();
+    let traces = newest(traces, session::TRACES_PER_VISIT);
     // Raw copies exist only for a signed-in visitor, and only of this session and site.
     let records = match session_hash {
-        Some(h) => visits
-            .records(&v.visit)
-            .into_iter()
-            .filter(|r| r.site == site && r.session == Some(h))
-            .map(|r| r.record)
-            .collect(),
+        Some(h) => {
+            let mut seen = std::collections::HashSet::new();
+            let records = shared_records
+                .into_iter()
+                .chain(visits.records(&v.visit))
+                .filter(|r| r.site == site && r.session == Some(h))
+                .map(|r| r.record)
+                .filter(|r| seen.insert(r.id))
+                .collect();
+            newest(records, session::RECORDS_PER_VISIT)
+        }
         None => Vec::new(),
     };
     ReportVisitWire {
@@ -969,7 +1001,7 @@ async fn preview(gw: &Gateway, headers: &HeaderMap) -> Response {
         Ok(Preview::Missing) => return unauthenticated(),
         Err(e) => return store_failed(e),
     }
-    match gw.reports.core.preview(&visit_wire(gw, &visit)).await {
+    match gw.reports.core.preview(&visit_wire(gw, &visit).await).await {
         Ok(Ok(p)) => json_answer(
             StatusCode::OK,
             &serde_json::to_value(&p).unwrap_or(Value::Null),
@@ -1209,7 +1241,7 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         }
     }
     let report = AppReportWire {
-        visit: visit_wire(gw, &visit),
+        visit: visit_wire(gw, &visit).await,
         description,
         context,
         choices,
@@ -1351,16 +1383,112 @@ mod tests {
                 .flat_map(|r| r.available_fields.clone())
                 .collect::<Vec<_>>()
         };
-        let anonymous = visit_wire_of(&visits, &visit(None));
+        let anonymous = visit_wire_of(&visits, &visit(None), (Vec::new(), Vec::new()));
         assert_eq!(anonymous.traces, vec![trace(1)]);
         assert!(anonymous.records.is_empty());
         assert!(anonymous.anonymous.is_some());
-        let first = visit_wire_of(&visits, &visit(Some(&s1)));
+        let first = visit_wire_of(&visits, &visit(Some(&s1)), (Vec::new(), Vec::new()));
         assert_eq!(first.traces, vec![trace(2)]);
         assert_eq!(fields(&first), vec!["field1".to_string()]);
-        let second = visit_wire_of(&visits, &visit(Some(&s2)));
+        let second = visit_wire_of(&visits, &visit(Some(&s2)), (Vec::new(), Vec::new()));
         assert_eq!(second.traces, vec![trace(3)]);
         assert_eq!(fields(&second), vec!["field2".to_string()]);
+    }
+
+    /// Card REPORT-5 (backlog T-325): the entries of the shared visit map join this replica's
+    /// own, with the same filters (site and session), each once, and at most 64 traces and 256
+    /// records, the newest.
+    #[test]
+    fn a_report_merges_the_shared_visit_map_with_its_own() {
+        use ruum_core::telemetry::raw_copy::RecordId;
+        let visits = session::Visits::default();
+        let (tenant, app, deployment) = (TenantId::new(), NodeId::new(), Uuid::now_v7());
+        let site = VisitSite {
+            tenant,
+            app,
+            deployment,
+        };
+        let other_site = VisitSite {
+            deployment: Uuid::now_v7(),
+            ..site
+        };
+        let cookie = session::random_value();
+        let s1 = session::random_value();
+        let h1 = Some(credential_key(&s1));
+        let trace = |n: u32| format!("{n:032x}");
+        let record = |n: u32| RecordId {
+            id: Uuid::now_v7(),
+            time: time::OffsetDateTime::now_utc(),
+            trace_id: None,
+            available_fields: vec![format!("field{n}")],
+        };
+        let st = |n: u32, session: Option<[u8; 32]>, site: VisitSite| session::VisitTrace {
+            trace_id: trace(n),
+            session,
+            site,
+        };
+        // This replica: trace 2 (also shared) and trace 9 (not flushed yet), record 9.
+        visits.record(&cookie, Some(&s1), site, trace(2));
+        visits.record(&cookie, Some(&s1), site, trace(9));
+        let own = record(9);
+        visits.record_raw(&cookie, Some(&s1), site, vec![own.clone()]);
+        let shared_record = record(1);
+        let shared = (
+            vec![
+                st(1, h1, site),
+                st(2, h1, site),
+                // Another session and another deployment of the same visit: never taken.
+                st(3, None, site),
+                st(4, h1, other_site),
+            ],
+            vec![
+                session::VisitRecord {
+                    record: shared_record.clone(),
+                    session: h1,
+                    site,
+                },
+                session::VisitRecord {
+                    record: record(5),
+                    session: None,
+                    site,
+                },
+                session::VisitRecord {
+                    record: own.clone(),
+                    session: h1,
+                    site,
+                },
+            ],
+        );
+        let v = Visit {
+            tenant,
+            app,
+            deployment,
+            environment: AppEnv::Live,
+            session: Some(s1.clone()),
+            visit: cookie.clone(),
+            public: false,
+            subject: None,
+        };
+        let w = visit_wire_of(&visits, &v, shared);
+        assert_eq!(w.traces, vec![trace(1), trace(2), trace(9)]);
+        let ids: Vec<Uuid> = w.records.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![shared_record.id, own.id]);
+        // Bounded: the newest 64 traces and 256 records of both.
+        let many = (
+            (0..100).map(|n| st(100 + n, h1, site)).collect(),
+            (0..300)
+                .map(|n| session::VisitRecord {
+                    record: record(n),
+                    session: h1,
+                    site,
+                })
+                .collect(),
+        );
+        let w = visit_wire_of(&visits, &v, many);
+        assert_eq!(w.traces.len(), session::TRACES_PER_VISIT);
+        assert_eq!(w.traces.last(), Some(&trace(9)));
+        assert_eq!(w.records.len(), session::RECORDS_PER_VISIT);
+        assert_eq!(w.records.last().map(|r| r.id), Some(own.id));
     }
 
     #[test]

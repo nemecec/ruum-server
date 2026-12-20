@@ -214,6 +214,7 @@ check the files).
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |
+| `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry and report routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
 | `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
 **Who can read the server Secrets (a documented gap, KEK-5).** The chart mounts
@@ -584,6 +585,45 @@ pods (sandboxes come on top, each with the runtime class overhead of 64 MiB),
 against about 6.5 GiB allocatable on two cx23. `ops/check-capacity.sh` measures it on the live
 cluster; run it in the first week with one node cordoned. If it does not fit, set
 `NODE_COUNT=4` before the first upgrade.
+
+## Connection budget of the platform cluster (backlog T-327)
+
+The CNPG cluster `pg` has `max_connections` 100 (`charts/platform/templates/cnpg.yaml`); Postgres
+keeps 3 of them for superusers (`superuser_reserved_connections`, the default), which CNPG's
+instance manager and the backup plugin use. The roles share the other 97. Every pool is lazy: it
+opens a connection only when a request needs one, and the side pools close idle connections after
+60 s. "Pods" counts a rollout too: the replicas plus `maxSurge` 1 of the Deployment.
+`tests/connection-budget.sh` reads every number of this table from the charts and the code and
+fails when one changes without this table (run it at every pool or replica change).
+
+| Role | Who | Pods | Main pool per pod | Side pools per pod | Worst case | Role limit |
+|---|---|---|---|---|---|---|
+| `ruum_gateway` | ruum-gateway | 3 | 8 | 4 | 36 | 40 |
+| `ruum_app` | ruum-server | 3 | 10 | 28 | 114 | none |
+| `ruum` | the migration Job | 1 | 2 | 0 | 2 | none |
+| `zitadel` | Zitadel | 2 | 10 | 0 | 20 | none |
+| `spicedb` | SpiceDB | 2 | 30 | 0 | 60 | none |
+
+- `ruum_gateway`: the host lookups (8, `crates/ruum-gateway/src/main.rs`) and the report store's own
+  pool (4, `REPORT_POOL_SIZE`), which the shared report state and the shared visit map use (cards
+  GW-SHARED and REPORT-5). The role's `connectionLimit` 40 covers two replicas and a surge pod.
+- `ruum_app`: the core pool (`RUUM_DB_MAX_CONNECTIONS`, 10 by default; the chart does not set it)
+  and four lazy side pools of the core: the plan-limit holds (8, `LIMIT_LOCK_CONNECTIONS`), the
+  error-group admission (8, `ADMISSION_CONNECTIONS`), the site locks (8, `SITE_LOCK_CONNECTIONS`)
+  and the live switch (4, `LIVE_SWITCH_CONNECTIONS`).
+- `ruum`: the migration Job of a release (`RUUM_DB_MAX_CONNECTIONS` 2, `migrate-job.yaml`).
+- `zitadel`: `MaxOpenConns` 10, Zitadel's default (v4.19.5, `ZITADEL_DATABASE_POSTGRES_MAXOPENCONNS`
+  is not set); one replica.
+- `spicedb`: SpiceDB's default read pool (20) and write pool (10) (v1.56.2, the
+  `SPICEDB_DATASTORE_CONN_POOL_*` settings are not set); one replica.
+
+**Steady state** (no rollout, every main pool full): 2 x 12 + 2 x 10 + 10 + 30 = 84 of 97. A
+release of the ruum chart with every main pool full: 3 x 12 + 3 x 10 + 2 + 10 + 30 = 108, and the
+server's side pools can add up to 3 x 28 = 84 more. So the worst case does not fit: the budget
+counts on lazy pools and a short rollout. Only the gateway's role has a limit. When the cluster
+is out of connections, a new connection of any role fails ("too many clients"), Zitadel and
+SpiceDB included. Backlog row (ops owner): limit `ruum_app` and pin SpiceDB's pools, or raise
+`max_connections` with a measured memory budget (limits come from measurements).
 
 ## The app runtime (card I-6)
 
@@ -1329,13 +1369,19 @@ T-242, card REPORT-4).
 
 Before turning the widget on for a test app on staging:
 
-1. **Gateway telemetry credential (backlog O-65):** mount the shared token file as
-   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` on `ruum-gateway` (and the matching server setting); without
-   it, the gateway fails closed (`503`) on `/.ruum-report/v1/*`.
-2. **Replica note (backlog T-235):** handoff codes and report sessions live in the memory of each
-   gateway process, and the chart runs at least two `ruum-gateway` replicas. A handoff code made
-   on one replica is unknown to the other, so about half of the handoffs fail until T-235 moves
-   them to a shared store. Expect retries in a test, or test on the laptop stack.
+1. **Gateway telemetry credential (backlog O-65, card REPORT-5):** provisioned. `secrets-init.sh`
+   makes `STG_GATEWAY_TELEMETRY_TOKEN`, the platform step writes it into the Secret
+   `ruum/ruum-gateway-telemetry`, and the chart mounts it as `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`
+   on `ruum-gateway` and `ruum-server`. A cluster whose `secrets.env` predates it: run
+   `deploy/staging/secrets-init.sh`, then `RUUM_STAGING_APPLY=yes deploy/staging/secrets-push.sh
+   platform`, before the release (the gateway pods do not start without the Secret). With it,
+   the gateway's browser telemetry batches and report calls reach the core; without it they
+   answer `503`. The credential does not turn the widget on.
+2. **Replicas (backlog T-235, T-325, T-326):** the handoff codes, report sessions and limit
+   windows (migration 0045) and the visit map (migration 0046: the traces and raw-copy locators
+   of a visit) are shared by every gateway replica. `ops/report-replicas-check.sh` checks the
+   handoff across the two pods in `status.sh --checks` (with `STG_SMOKE_REPORT_HOST` in
+   `secrets.env`, the host of a public live app).
 3. **Enable the chart switch:** deploy with `reports.widgetEnabled: true` in the values file
    (sets `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`).
 4. **Check the widget setting of the test app:** `report_widget.enabled` (default `true`) in the

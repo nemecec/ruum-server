@@ -66,7 +66,8 @@ for n in SCW_BACKUP_ACCESS_KEY SCW_BACKUP_SECRET_KEY HETZNER_S3_ACCESS_KEY HETZN
   STG_SPICEDB_PRESHARED_KEY STG_RUUM_TOKEN_SIGNING_KEY STG_RUUM_CONTENT_SIGNING_KEY \
   STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_NATS_RUUM_PASSWORD STG_ALLOWED_EMAILS \
   SCW_DEFAULT_PROJECT_ID SCW_SMTP_SECRET_KEY \
-  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
+  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY \
+  STG_GATEWAY_TELEMETRY_TOKEN; do
   [[ -n "${!n:-}" ]] || die "$n is missing (secrets-push.sh sends it; steps.sh platform computes STG_EGRESS_DENY)"
 done
 # EGRESS_DENY of the egress proxy: comma-separated addresses or CIDR prefixes, nothing else.
@@ -242,6 +243,14 @@ k -n data exec -i "$primary" -c postgres -- psql -q -d ruum -f - <"$HERE/sql/ruu
 # The gateway: its DSN and the user-token key (an Ed25519 seed, base64url; a file in the pod).
 printf 'database-url=postgres://ruum_gateway:%s@pg-rw.data.svc.cluster.local:5432/ruum?sslmode=verify-full&sslrootcert=/pg-ca/ca.crt\ntoken-key=%s\n' \
   "$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway
+# The gateway's credential for the core's internal browser-telemetry and report routes (card
+# REPORT-5, backlog O-65): one file in the gateway pods (RUUM_GATEWAY_TELEMETRY_TOKEN_FILE) and the
+# same file in the server pods (the server's RUUM_GATEWAY_TELEMETRY_TOKEN_FILE checks it). Without
+# it the gateway's report calls fail closed ("no gateway credential for reports"). It does not
+# turn the report widget on: that is reports.widgetEnabled of charts/ruum (decision P-204).
+[[ "$STG_GATEWAY_TELEMETRY_TOKEN" =~ ^[A-Za-z0-9]{32,128}$ ]] ||
+  die "STG_GATEWAY_TELEMETRY_TOKEN is not 32 to 128 letters and digits (deploy/staging/secrets-init.sh makes it)"
+printf 'token=%s\n' "$STG_GATEWAY_TELEMETRY_TOKEN" | secret ruum ruum-gateway-telemetry
 # The gateway holds no object store key (decision 0008-4): the core signs short-lived links to
 # static files. A Secret ruum/ruum-gateway-s3 of an earlier release goes.
 k -n ruum delete secret ruum-gateway-s3 --ignore-not-found >/dev/null

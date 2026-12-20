@@ -1,0 +1,223 @@
+//! Card REPORT-5 (backlog T-325): the visit map shared by the gateway replicas. Two real
+//! `ruum-gateway` listeners (two replicas with one key) -> the real `ruum-api` internal listener ->
+//! `ruum-core` on the in-memory services. A signed-in visitor's browser batch reaches replica B
+//! (its raw copy's locator lands in B's own map), and the report is made, previewed and filed on
+//! replica A: with the shared visit map the preview shows the reporter's raw value and the report
+//! attaches the raw copy; without it (the control, the state before this card) neither.
+
+mod support;
+
+use support::*;
+
+use ruum_core::apps::settings::SettingsInput;
+use ruum_gateway::reports::{MemoryReportStore, ReportStore};
+use ruum_gateway::visit_store::{MemoryVisitStore, PgVisitStore, VisitStore};
+use ruum_testkit::gateway::{self, GatewayWorld, Req};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+const PLATFORM: &str = "ruum.localhost";
+
+async fn send_at(at: SocketAddr, req: Req) -> gateway::Resp {
+    gateway::http::send(at, &req, Duration::from_secs(20))
+        .await
+        .expect("gateway response")
+}
+
+/// Signs `u` in on `host` (replica A): the cookie header (session and visit) and the visit.
+async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String) {
+    let (target, nonce) = code_for(w, u, host).await;
+    let cb = w
+        .gateway_get(host, &target, Some(&format!("__Host-ruum_auth={nonce}")))
+        .await
+        .unwrap();
+    assert_eq!(cb.status, 302);
+    let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
+    let first = w
+        .gateway_get(host, "/", Some(&format!("__Host-ruum_app={session}")))
+        .await
+        .unwrap();
+    let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
+    (
+        format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}"),
+        visit,
+    )
+}
+
+/// The handoff and `createReportSession` on `at`: the report cookie header and the CSRF token.
+async fn report_session(at: SocketAddr, host: &str, cookies: &str) -> (String, String) {
+    let st = format!("{}{}", uuid::Uuid::now_v7().simple(), "statestate");
+    let h = send_at(
+        at,
+        Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Cookie", cookies),
+    )
+    .await;
+    assert_eq!(h.status, 302, "{}", h.text());
+    let location = url::Url::parse(h.header("location").unwrap()).unwrap();
+    let code = location
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let r = send_at(
+        at,
+        Req::post(PLATFORM, "/.ruum-report/v1/session")
+            .header("Cookie", &format!("__Host-ruum_report_state={st}"))
+            .json(&json!({ "code": code, "state": st })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let cookie = cookie_value(&r, "__Host-ruum_report").unwrap();
+    let csrf = r.json().unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (format!("__Host-ruum_report={cookie}"), csrf)
+}
+
+/// A signed-in visit whose batch reached replica B, and a report previewed and filed on A: the
+/// reporter's raw value in the preview and the number of raw records of the filed report.
+async fn report_across(w: &World) -> (serde_json::Value, i64) {
+    let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
+    let gw2 = w.gw2.clone().expect("a second replica");
+    let (t, app, u, host) = app_scene(w).await;
+    let ctx = w.owner_ctx(World::tenant_id(&t).unwrap()).unwrap();
+    w.state
+        .services
+        .apps
+        .update_settings(
+            &ctx,
+            World::node_id(&app.id).unwrap(),
+            SettingsInput {
+                raw_copy_days: Some(7),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (cookies, visit) = signed_in(w, &u, &host).await;
+    let r = send_at(
+        b,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(
+                &json!({ "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                "template": "Cannot save {order}", "fields": { "order": "r5-order-7" } }] }),
+            ),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    // The locator is in B's own map, not in A's.
+    assert_eq!(gw2.visits.records(&visit).len(), 1);
+    assert!(w.gw.visits.records(&visit).is_empty());
+    // What the flushers of both replicas do about once a second.
+    w.gw.shared_visits.flush(&w.gw.visits).await.unwrap();
+    gw2.shared_visits.flush(&gw2.visits).await.unwrap();
+
+    let (report, csrf) = report_session(a, &host, &cookies).await;
+    let p = send_at(
+        a,
+        Req::get(PLATFORM, "/.ruum-report/v1/preview")
+            .header("Cookie", &report)
+            .header("Ruum-Report-Csrf", &csrf),
+    )
+    .await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    let preview = p.json().unwrap();
+    // The core finds the visit's records either way; the reporter's own raw value needs the
+    // raw copy's locator, which only the visit map gives.
+    assert_eq!(
+        preview["records"].as_array().map(Vec::len),
+        Some(1),
+        "{preview}"
+    );
+    let raw_value = preview["records"][0]["personal_fields"][0]["value"].clone();
+    let body = "--r5\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n\
+                Saving fails\r\n--r5--\r\n";
+    let filed = send_at(
+        a,
+        Req::post(PLATFORM, "/.ruum-report/v1/reports")
+            .header("Cookie", &report)
+            .header("Ruum-Report-Csrf", &csrf)
+            .header("Content-Type", "multipart/form-data; boundary=r5")
+            .body(body.to_string()),
+    )
+    .await;
+    assert_eq!(filed.status, 201, "{}", filed.text());
+    let reports = w.app_reports(&app).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    (raw_value, reports[0]["raw_records"].as_i64().unwrap_or(-1))
+}
+
+type Stores = (Option<Arc<dyn ReportStore>>, Option<Arc<dyn ReportStore>>);
+
+/// One report store for both replicas.
+fn shared_report_store() -> Stores {
+    let s: Arc<dyn ReportStore> = Arc::new(MemoryReportStore::new());
+    (Some(s.clone()), Some(s))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_on_one_replica_attaches_the_records_of_another() {
+    let (report_store, replica_store) = shared_report_store();
+    let visits: Arc<dyn VisitStore> = Arc::new(MemoryVisitStore::new());
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(visits.clone()),
+        replica_visit_store: Some(visits),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report_across(&w).await, (json!("r5-order-7"), 1));
+}
+
+/// The control: two replicas without the shared visit map (the state before this card) file
+/// the report without the record whose batch reached the other replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_shared_map_a_report_misses_the_other_replicas_records() {
+    let (report_store, replica_store) = shared_report_store();
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report_across(&w).await, (serde_json::Value::Null, 0));
+}
+
+/// The same on Postgres (migration 0046): two visit stores on two pools of one database, as two
+/// replicas with two processes have.
+#[sqlx::test(migrations = "../../migrations")]
+async fn replicas_share_the_visit_map_through_postgres(pool: sqlx::PgPool) {
+    // The world's gateways get their key from the world; the stores' sealing key must be the
+    // same on both replicas, which two stores of one key give.
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [6u8; 32])
+            .unwrap();
+    let second = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let (report_store, replica_store) = shared_report_store();
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(Arc::new(PgVisitStore::new(pool.clone(), &tokens))),
+        replica_visit_store: Some(Arc::new(PgVisitStore::new(second, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report_across(&w).await, (json!("r5-order-7"), 1));
+}
