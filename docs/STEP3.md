@@ -1474,12 +1474,12 @@ a server of the release before PLAN-2 reads the plan before its lock, re-enables
 a check and prunes versions without the grace, so while one may run, no change with a lower
 limit is safe. Old servers serve the plan route too: a trigger of migration 0044 refuses every
 change of `tenants.plan` by a transaction that did not set `ruum.plan_change` (only this
-release's gated plan change does), so an old server changes no plan at all. The server setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such
-change with `409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still
-goes through. The operator sets `on` after the rollout of this release has ended and `paused`
-before a rollback to the release before it; no rollback to that release while a grace is
-active. Later releases all hold the lock and the grace, so `on` stays safe across their
-rollouts.
+release's gated plan change does), so an old server changes no plan at all. The server
+setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such change with
+`409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still goes through.
+The operator sets `on` after the rollout of this release has ended and `paused` before a
+rollback to the release before it; no rollback to that release while a grace is active. Later
+releases all hold the lock and the grace, so `on` stays safe across their rollouts.
 
 ## The areas
 

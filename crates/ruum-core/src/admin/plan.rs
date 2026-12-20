@@ -12,14 +12,13 @@
 //!
 //! - **Over a count: refused.** When the space holds more than a lower limit of the new plan
 //!   allows (apps, members, agents, the agents of one guest, storage, databases or branches),
-//!   the change is
-//!   `409 conflict` with the hint `plan_over_limits` and `details.over` (each `limit`, `used`
-//!   and `max`). There is no override. The code has no state "over the plan": nothing would be
-//!   deleted, but the space would hold what its plan does not allow, with no notice to its
-//!   people and no way out but deletion. Design 21.7 (dunning: "read-only, never deletion
-//!   without notice") and the rule that user data is never dropped silently ask for the
-//!   space's people to choose what goes, first. A limit that does not get lower never refuses:
-//!   an upgrade of a space that is already over its plan goes through.
+//!   the change is `409 conflict` with the hint `plan_over_limits` and `details.over` (each
+//!   `limit`, `used` and `max`). There is no override. The code has no state "over the plan":
+//!   nothing would be deleted, but the space would hold what its plan does not allow, with no
+//!   notice to its people and no way out but deletion. Design 21.7 (dunning: "read-only, never
+//!   deletion without notice") and the rule that user data is never dropped silently ask for
+//!   the space's people to choose what goes, first. A limit that does not get lower never
+//!   refuses: an upgrade of a space that is already over its plan goes through.
 //! - **Other lower limits: confirmed.** Lower limits that act later (version history and the
 //!   trash: older versions go at the next save of each file; the largest file and database;
 //!   memory, instances, archive size, previews and telemetry of apps: at the next publish or
