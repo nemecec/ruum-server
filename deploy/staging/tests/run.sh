@@ -892,6 +892,12 @@ if has helm; then
   want "$TMP/server.yaml" "the rolling update never goes below the replicas (maxUnavailable 0)" "maxUnavailable: 0"
   has_line "$TMP/server.yaml" "Recreate" && bad "ruum-server still uses Recreate" || ok "no Recreate strategy for ruum-server"
   want "$TMP/server.yaml" "the serving pods do not migrate (RUUM_MIGRATE=false)" '{ name: RUUM_MIGRATE, value: "false" }'
+  # Card LIMITS-3 (backlog T-331): the chart sets the plan gate, so a deploy keeps it.
+  want "$TMP/server.yaml" "plan changes with a lower limit are on in the chart (RUUM_PLAN_DOWNGRADES)" '{ name: RUUM_PLAN_DOWNGRADES, value: "on" }'
+  expect 0 "charts/ruum renders server.planDowngrades=paused" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set-string server.planDowngrades=paused --show-only templates/server.yaml
+  has_line "$TMP/out" '{ name: RUUM_PLAN_DOWNGRADES, value: "paused" }' && ok "server.planDowngrades=paused pauses the plan gate" || bad "server.planDowngrades=paused does not reach RUUM_PLAN_DOWNGRADES"
+  expect 1 "charts/ruum refuses a bare on (YAML true) as server.planDowngrades" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set server.planDowngrades=true
+  expect 1 "charts/ruum refuses another server.planDowngrades" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set-string server.planDowngrades=maybe
   want "$TMP/server.yaml" "the server drains for RUUM_SHUTDOWN_GRACE_SECONDS" '{ name: RUUM_SHUTDOWN_GRACE_SECONDS, value: "35" }'
   want "$TMP/server.yaml" "a preStop pause takes the pod out of the Service before SIGTERM" "sleep: { seconds: 10 }"
   want "$TMP/server.yaml" "ruum-server has a disruption budget" "kind: PodDisruptionBudget"

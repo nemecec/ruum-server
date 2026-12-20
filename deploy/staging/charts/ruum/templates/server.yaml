@@ -18,6 +18,9 @@
 {{- if lt (int .Values.server.replicas) 2 }}
 {{- fail "server.replicas must be at least 2 (design 12.7)" }}
 {{- end }}
+{{- if not (has .Values.server.planDowngrades (list "on" "paused")) }}
+{{- fail "server.planDowngrades must be the string \"on\" or \"paused\" (RUUM_PLAN_DOWNGRADES)" }}
+{{- end }}
 {{- /* The ask limit is counted in each process (review of O-25, change 4; backlog O-28): each
        replica gets its share, so all of them together allow about tlsAskNewHostsPerHour. */}}
 {{- $askPerReplica := max 1 (div (int .Values.server.tlsAskNewHostsPerHour) (int .Values.server.replicas)) }}
@@ -189,6 +192,10 @@ spec:
             # (k8s/apply.sh, secrets-init.sh STG_RUUM_LOCAL_KEK), the same on every replica.
             # The value is a path; the key is never in an env value. Backlog KEK-1: OpenBao.
             - { name: RUUM_LOCAL_KEK_FILE, value: /var/run/secrets/ruum-kek/kek }
+            # The gate of plan changes that lower a limit (card PLAN-2c, admin::plan; card
+            # LIMITS-3, backlog T-331): server.planDowngrades. The chart sets it, so a deploy
+            # never drops a value that `kubectl set env` gave (unset in the code is `paused`).
+            - { name: RUUM_PLAN_DOWNGRADES, value: {{ .Values.server.planDowngrades | quote }} }
             {{- if $kube }}
             # The runtime driver of the sandboxes (backlog I6-1): gVisor pods in ruum-apps; the
             # egress proxy's Service is their only way out (network policies). No egress control

@@ -70,6 +70,15 @@ server:
   # one more share, and a host allowed by one replica counts again on another. A shared counter
   # is backlog O-28.
   tlsAskNewHostsPerHour: 20
+  # RUUM_PLAN_DOWNGRADES (card PLAN-2c; card LIMITS-3, backlog T-331): "on" lets platform
+  # admins make plan changes that lower a limit; "paused" refuses them (409
+  # plan_downgrades_paused). A string, quoted: YAML reads a bare on as true, and the chart
+  # refuses anything but "on" or "paused". "on" is safe from the release after run 38: its
+  # previous release (run 38) has the limit lock, the version grace and the plan gate
+  # (migration 0044), so a server of either release changes a plan safely during the
+  # rollout. A rollback to the run 38 release goes back to its chart, which does not set the
+  # value: plan changes with a lower limit pause again (fail closed) until a roll forward.
+  planDowngrades: "on"
 
 edge:
   # A DaemonSet: one edge on every node (design 12.7, backlog O-26; see edge.yaml).
