@@ -502,6 +502,13 @@ pub fn effective_mode(site: &Site) -> &'static str {
     }
 }
 
+/// Whether reports are on for `site`: the server switch (`reports.widgetEnabled`) and the app's
+/// `report_widget.enabled` setting. The browser script shows the widget only then, and only then
+/// do the visit's traces and raw-copy locators go to the shared visit map (review of REPORT-5).
+pub fn reports_on(gw: &Gateway, site: &Site) -> bool {
+    gw.telemetry.config.report_widget_enabled && site.info.report_widget_enabled
+}
+
 /// `GET /.ruum/v1/script.js`: serves the browser script with the app's effective mode and
 /// widget setting. Sets no cookies.
 pub fn serve_script(gw: &Gateway, site: &Site, method: &Method) -> Response {
@@ -517,7 +524,7 @@ pub fn serve_script(gw: &Gateway, site: &Site, method: &Method) -> Response {
         return r;
     }
     let mode = effective_mode(site);
-    let widget = gw.telemetry.config.report_widget_enabled && site.info.report_widget_enabled;
+    let widget = reports_on(gw, site);
     let body = render_script(
         mode,
         widget,
@@ -1281,6 +1288,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
                 session_secret,
                 session::VisitSite::of(site),
                 answer.records,
+                reports_on(gw, site),
             ),
             Err(e) => {
                 tracing::warn!(

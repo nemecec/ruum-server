@@ -4,12 +4,16 @@
 //! (its raw copy's locator lands in B's own map), and the report is made, previewed and filed on
 //! replica A: with the shared visit map the preview shows the reporter's raw value and the report
 //! attaches the raw copy; without it (the control, the state before this card) neither.
+//!
+//! The review of REPORT-5: only an app whose reports are on (the server switch and the app's
+//! `report_widget.enabled`) writes to the shared visit map; another app keeps its traces and
+//! locators in the serving replica's own map, as before this card.
 
 mod support;
 
 use support::*;
 
-use ruum_core::apps::settings::SettingsInput;
+use ruum_core::apps::settings::{SettingsInput, WidgetInput};
 use ruum_gateway::reports::{MemoryReportStore, ReportStore};
 use ruum_gateway::visit_store::{MemoryVisitStore, PgVisitStore, VisitStore};
 use ruum_testkit::gateway::{self, GatewayWorld, Req};
@@ -81,9 +85,14 @@ async fn report_session(at: SocketAddr, host: &str, cookies: &str) -> (String, S
     (format!("__Host-ruum_report={cookie}"), csrf)
 }
 
-/// A signed-in visit whose batch reached replica B, and a report previewed and filed on A: the
-/// reporter's raw value in the preview and the number of raw records of the filed report.
-async fn report_across(w: &World) -> (serde_json::Value, i64) {
+/// What [`report_across`] saw: the reporter's raw value in the preview, the number of raw
+/// records of the filed report, and the entries that the flushes of replicas A and B stored in
+/// the shared visit map.
+type Across = (serde_json::Value, i64, (u64, u64));
+
+/// A signed-in visit with one proxied request on replica A, a batch that reached replica B,
+/// and a report previewed and filed on A. `app_widget`: the app's `report_widget.enabled`.
+async fn report_across(w: &World, app_widget: bool) -> Across {
     let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
     let gw2 = w.gw2.clone().expect("a second replica");
     let (t, app, u, host) = app_scene(w).await;
@@ -96,13 +105,37 @@ async fn report_across(w: &World) -> (serde_json::Value, i64) {
             World::node_id(&app.id).unwrap(),
             SettingsInput {
                 raw_copy_days: Some(7),
+                report_widget: Some(WidgetInput {
+                    enabled: Some(app_widget),
+                    position: None,
+                }),
                 ..Default::default()
             },
             None,
         )
         .await
         .unwrap();
+    // A live deployment that replica A proxies to an upstream, so a request starts a trace.
+    let live = w
+        .seed_deployment(
+            &app,
+            gateway::Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+    // The first page of the visit (in `signed_in`) is that proxied request.
     let (cookies, visit) = signed_in(w, &u, &host).await;
+    assert_eq!(
+        w.gw.visits.traces(&visit).len(),
+        1,
+        "the proxied request's trace"
+    );
+    assert_eq!(echo.hits(), 1);
     let r = send_at(
         b,
         Req::post(&host, "/.ruum/v1/telemetry")
@@ -118,8 +151,10 @@ async fn report_across(w: &World) -> (serde_json::Value, i64) {
     assert_eq!(gw2.visits.records(&visit).len(), 1);
     assert!(w.gw.visits.records(&visit).is_empty());
     // What the flushers of both replicas do about once a second.
-    w.gw.shared_visits.flush(&w.gw.visits).await.unwrap();
-    gw2.shared_visits.flush(&gw2.visits).await.unwrap();
+    let stored = (
+        w.gw.shared_visits.flush(&w.gw.visits).await.unwrap(),
+        gw2.shared_visits.flush(&gw2.visits).await.unwrap(),
+    );
 
     let (report, csrf) = report_session(a, &host, &cookies).await;
     let p = send_at(
@@ -153,7 +188,19 @@ async fn report_across(w: &World) -> (serde_json::Value, i64) {
     assert_eq!(filed.status, 201, "{}", filed.text());
     let reports = w.app_reports(&app).await.unwrap();
     assert_eq!(reports.len(), 1);
-    (raw_value, reports[0]["raw_records"].as_i64().unwrap_or(-1))
+    (
+        raw_value,
+        reports[0]["raw_records"].as_i64().unwrap_or(-1),
+        stored,
+    )
+}
+
+/// The server switch of the report widget (`reports.widgetEnabled`) on.
+fn reports_switch_on() -> ruum_gateway::telemetry::TelemetryConfig {
+    ruum_gateway::telemetry::TelemetryConfig {
+        report_widget_enabled: true,
+        ..Default::default()
+    }
 }
 
 type Stores = (Option<Arc<dyn ReportStore>>, Option<Arc<dyn ReportStore>>);
@@ -173,11 +220,15 @@ async fn a_report_on_one_replica_attaches_the_records_of_another() {
         replica_store,
         visit_store: Some(visits.clone()),
         replica_visit_store: Some(visits),
+        telemetry: reports_switch_on(),
         ..Opts::default()
     })
     .await
     .unwrap();
-    assert_eq!(report_across(&w).await, (json!("r5-order-7"), 1));
+    assert_eq!(
+        report_across(&w, true).await,
+        (json!("r5-order-7"), 1, (1, 1))
+    );
 }
 
 /// The control: two replicas without the shared visit map (the state before this card) file
@@ -188,11 +239,62 @@ async fn without_the_shared_map_a_report_misses_the_other_replicas_records() {
     let w = World::with(Opts {
         report_store,
         replica_store,
+        telemetry: reports_switch_on(),
         ..Opts::default()
     })
     .await
     .unwrap();
-    assert_eq!(report_across(&w).await, (serde_json::Value::Null, 0));
+    assert_eq!(
+        report_across(&w, true).await,
+        (serde_json::Value::Null, 0, (0, 0))
+    );
+}
+
+/// The review of REPORT-5: with the server switch off (the default, and staging's state), the
+/// shared visit map stores nothing of the app, so the report has the serving replica's records
+/// only, as before this card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_reports_switch_off_nothing_goes_to_the_shared_map() {
+    let (report_store, replica_store) = shared_report_store();
+    let memory = Arc::new(MemoryVisitStore::new());
+    let visits: Arc<dyn VisitStore> = memory.clone();
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(visits.clone()),
+        replica_visit_store: Some(visits),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        report_across(&w, true).await,
+        (serde_json::Value::Null, 0, (0, 0))
+    );
+    assert!(memory.is_empty());
+}
+
+/// The same when the switch is on and the app's own `report_widget.enabled` is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_apps_widget_off_nothing_goes_to_the_shared_map() {
+    let (report_store, replica_store) = shared_report_store();
+    let memory = Arc::new(MemoryVisitStore::new());
+    let visits: Arc<dyn VisitStore> = memory.clone();
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(visits.clone()),
+        replica_visit_store: Some(visits),
+        telemetry: reports_switch_on(),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        report_across(&w, false).await,
+        (serde_json::Value::Null, 0, (0, 0))
+    );
+    assert!(memory.is_empty());
 }
 
 /// The same on Postgres (migration 0046): two visit stores on two pools of one database, as two
@@ -215,9 +317,13 @@ async fn replicas_share_the_visit_map_through_postgres(pool: sqlx::PgPool) {
         replica_store,
         visit_store: Some(Arc::new(PgVisitStore::new(pool.clone(), &tokens))),
         replica_visit_store: Some(Arc::new(PgVisitStore::new(second, &tokens))),
+        telemetry: reports_switch_on(),
         ..Opts::default()
     })
     .await
     .unwrap();
-    assert_eq!(report_across(&w).await, (json!("r5-order-7"), 1));
+    assert_eq!(
+        report_across(&w, true).await,
+        (json!("r5-order-7"), 1, (1, 1))
+    );
 }

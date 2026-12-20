@@ -1360,13 +1360,13 @@ mod tests {
             trace_id: None,
             available_fields: vec![format!("field{n}")],
         };
-        visits.record(&cookie, None, site, trace(1));
-        visits.record(&cookie, Some(&s1), site, trace(2));
-        visits.record(&cookie, Some(&s2), site, trace(3));
-        visits.record(&cookie, Some(&s1), other_site, trace(4));
-        visits.record_raw(&cookie, Some(&s1), site, vec![record(1)]);
-        visits.record_raw(&cookie, Some(&s2), site, vec![record(2)]);
-        visits.record_raw(&cookie, Some(&s1), other_site, vec![record(3)]);
+        visits.record(&cookie, None, site, trace(1), true);
+        visits.record(&cookie, Some(&s1), site, trace(2), true);
+        visits.record(&cookie, Some(&s2), site, trace(3), true);
+        visits.record(&cookie, Some(&s1), other_site, trace(4), true);
+        visits.record_raw(&cookie, Some(&s1), site, vec![record(1)], true);
+        visits.record_raw(&cookie, Some(&s2), site, vec![record(2)], true);
+        visits.record_raw(&cookie, Some(&s1), other_site, vec![record(3)], true);
         let visit = |session: Option<&String>| Visit {
             tenant,
             app,
@@ -1428,10 +1428,10 @@ mod tests {
             site,
         };
         // This replica: trace 2 (also shared) and trace 9 (not flushed yet), record 9.
-        visits.record(&cookie, Some(&s1), site, trace(2));
-        visits.record(&cookie, Some(&s1), site, trace(9));
+        visits.record(&cookie, Some(&s1), site, trace(2), true);
+        visits.record(&cookie, Some(&s1), site, trace(9), true);
         let own = record(9);
-        visits.record_raw(&cookie, Some(&s1), site, vec![own.clone()]);
+        visits.record_raw(&cookie, Some(&s1), site, vec![own.clone()], true);
         let shared_record = record(1);
         let shared = (
             vec![

@@ -24,6 +24,9 @@
 # tests/report-replicas.sh tests it offline with a fake kubectl and curl. Step 2 needs the
 # gateway's credential for the core's report routes (Secret ruum/ruum-gateway-telemetry, card
 # REPORT-5): without it the session answers 503 ("no gateway credential for reports").
+# The state, the code, the report cookie and the CSRF token go to curl on stdin (-K -), never in
+# a process's arguments, and live in variables that no child process inherits (`local +x`;
+# Kimi review of REPORT-5).
 set -uo pipefail
 PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
@@ -82,16 +85,34 @@ if [[ -z "$A" || -z "$B" ]]; then
   exit 1
 fi
 
+# The values that go into curl's config (all of them plain tokens; a config line quotes them).
+plain() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
+
 # handoff PORT STATE [DEST]: the status and Location header of a handoff (headers in $WORK/h).
+# printf is a builtin: the URL with the state reaches curl on stdin only.
 handoff() {
-  curl -s -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 20 \
-    -H "Host: $HOST" -H 'Sec-Fetch-Mode: navigate' -H "Sec-Fetch-Dest: ${3:-document}" \
-    "http://127.0.0.1:$1/.ruum/v1/reports/handoff?state=$2"
+  printf 'url = "http://127.0.0.1:%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Host: %s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: %s"\n' \
+    "$1" "$2" "$HOST" "${3:-document}" |
+    curl -s -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 20 -K -
+}
+
+# session PORT STATE CODE BODY HEADERS: createReportSession with the state cookie; the status.
+session() {
+  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/session"\nheader = "Host: %s"\nheader = "Origin: https://%s"\nheader = "Content-Type: application/json"\nheader = "Cookie: __Host-ruum_report_state=%s"\ndata = "{\\"code\\":\\"%s\\",\\"state\\":\\"%s\\"}"\n' \
+    "$1" "$PUBLIC" "$PUBLIC" "$2" "$3" "$2" |
+    curl -s -o "$4" -D "$5" -w '%{http_code}' --max-time 20 -K -
+}
+
+# preview PORT COOKIE CSRF: the preview with a report session; the status.
+preview() {
+  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/preview"\nheader = "Host: %s"\nheader = "Origin: https://%s"\nheader = "Ruum-Report-Csrf: %s"\nheader = "Cookie: __Host-ruum_report=%s"\n' \
+    "$1" "$PUBLIC" "$PUBLIC" "$3" "$2" |
+    curl -s -o /dev/null -w '%{http_code}' --max-time 30 -K -
 }
 
 # round FIRST SECOND NAME: the handoff on FIRST, the session on SECOND, the preview on FIRST.
 round() {
-  local first="$1" second="$2" name="$3" state code loc status cookie csrf
+  local +x first="$1" second="$2" name="$3" state code loc status cookie csrf
   state="$(openssl rand -hex 24)"
   status="$(handoff "$first" "$state")"
   loc="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Ll]ocation: //p' | head -1)"
@@ -101,30 +122,20 @@ round() {
   fi
   code="$(sed -n 's/.*[?&]code=\([A-Za-z0-9_-]*\).*/\1/p' <<<"$loc")"
   [[ -n "$code" ]] || { fail "$name: the handoff gave no code"; return; }
-  status="$(curl -s -o "$WORK/s" -D "$WORK/sh" -w '%{http_code}' --max-time 20 \
-    -H "Host: $PUBLIC" -H "Origin: https://$PUBLIC" -H 'Content-Type: application/json' \
-    -H "Cookie: __Host-ruum_report_state=$state" \
-    --data "{\"code\":\"$code\",\"state\":\"$state\"}" \
-    "http://127.0.0.1:$second/.ruum-report/v1/session")"
+  status="$(session "$second" "$state" "$code" "$WORK/s" "$WORK/sh")"
   if [[ "$status" != 201 ]]; then
     fail "$name: the code of one pod answered $status on the other pod (want 201)"
     return
   fi
   cookie="$(tr -d '\r' <"$WORK/sh" | sed -n 's/^[Ss]et-[Cc]ookie: __Host-ruum_report=\([^;]*\);.*/\1/p' | head -1)"
   csrf="$(sed -n 's/.*"csrf_token":"\([A-Za-z0-9_-]*\)".*/\1/p' "$WORK/s")"
-  if [[ -z "$cookie" || -z "$csrf" ]]; then
-    fail "$name: the session answer has no report cookie or CSRF token"
+  if ! plain "$cookie" || ! plain "$csrf"; then
+    fail "$name: the session answer has no plain report cookie or CSRF token"
     return
   fi
-  status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
-    -H "Host: $PUBLIC" -H "Origin: https://$PUBLIC" -H "Ruum-Report-Csrf: $csrf" \
-    -H "Cookie: __Host-ruum_report=$cookie" "http://127.0.0.1:$first/.ruum-report/v1/preview")"
+  status="$(preview "$first" "$cookie" "$csrf")"
   [[ "$status" == 200 ]] || { fail "$name: the preview on the first pod answered $status (want 200)"; return; }
-  status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
-    -H "Host: $PUBLIC" -H "Origin: https://$PUBLIC" -H 'Content-Type: application/json' \
-    -H "Cookie: __Host-ruum_report_state=$state" \
-    --data "{\"code\":\"$code\",\"state\":\"$state\"}" \
-    "http://127.0.0.1:$first/.ruum-report/v1/session")"
+  status="$(session "$first" "$state" "$code" /dev/null /dev/null)"
   [[ "$status" == 400 ]] || { fail "$name: a spent code answered $status on the first pod (want 400)"; return; }
   pass "$name: handoff, session and preview across the two pods; the code works once"
 }
