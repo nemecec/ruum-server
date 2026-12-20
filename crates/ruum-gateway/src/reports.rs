@@ -33,14 +33,16 @@
 //! its IPv6 `/48`; [`address`]), so a client that sends a fresh visit cookie (or none) on each
 //! request gets no fresh allowance (card REPORT-LIM, backlog T-233). The store keeps only a
 //! keyed hash of the address, never the address. The
-//! codes, the sessions and the windows of one tenant may take only
-//! [`ReportLimits::pending_per_tenant`] of their map, and a request never ends a live code,
+//! codes and the sessions of one tenant may take only [`ReportLimits::pending_per_tenant`] of
+//! their map, its windows only [`ReportLimits::windows_per_tenant`] of theirs, and a request
+//! never ends a live code,
 //! session or window of another tenant (Kimi review of G-4, round 4, finding 1; Kimi review of
 //! GW-SHARED, round 3): a new window of a tenant that holds its share lets go its own oldest
 //! window, and a full map lets go the requesting tenant's own oldest entry, or refuses only
 //! that tenant when it holds none. So the visitors of one tenant can never cancel the reports
 //! or reset the limits of another tenant; to fill a map, at least
-//! `max_pending / pending_per_tenant` tenants must each hold their whole share at once. The
+//! `max_pending / pending_per_tenant` tenants (20 with the defaults, card REPORT-LIM) must each
+//! hold their whole share at once. The
 //! codes, the sessions and the windows live in a [`ReportStore`] that every gateway replica
 //! shares (card GW-SHARED, backlog T-235): in
 //! production the platform's Postgres through the narrow functions of migration 0045
@@ -271,10 +273,15 @@ pub struct ReportLimits {
     /// only that tenant when it holds none.
     pub max_pending: usize,
     /// The most codes (and the most sessions) of one tenant at once: above it only that
-    /// tenant's handoffs and sessions are refused. Also the most windows of one tenant in each
-    /// window map: above it a new window of that tenant lets go its own oldest window (Kimi
-    /// review of GW-SHARED, round 3).
+    /// tenant's handoffs and sessions are refused. Twice the reports a tenant may file in a
+    /// window is enough for its sessions, and then 20 tenants (not 8) must hold their whole
+    /// share to fill a map (card REPORT-LIM, backlog T-234).
     pub pending_per_tenant: usize,
+    /// The most windows of one tenant in each window map: above it a new window of that tenant
+    /// lets go its own oldest window (Kimi review of GW-SHARED, round 3). Larger than
+    /// [`ReportLimits::pending_per_tenant`]: an anonymous visitor has up to three windows (its
+    /// cookie, its address and its IPv6 `/48`).
+    pub windows_per_tenant: usize,
 }
 
 impl Default for ReportLimits {
@@ -288,12 +295,13 @@ impl Default for ReportLimits {
             reports_per_app: 100,
             reports_per_tenant: 500,
             handoffs_per_address: 60,
-            handoffs_per_network: 240,
+            handoffs_per_network: 120,
             reports_per_address: 20,
-            reports_per_network: 80,
+            reports_per_network: 40,
             previews_per_session: 60,
             max_pending: MAX_PENDING,
-            pending_per_tenant: MAX_PENDING / 8,
+            pending_per_tenant: 1000,
+            windows_per_tenant: MAX_PENDING / 8,
         }
     }
 }
@@ -462,7 +470,7 @@ impl ReportState {
                 visitors,
                 limits.window,
                 limits.max_pending,
-                limits.pending_per_tenant,
+                limits.windows_per_tenant,
             )
             .await
     }
@@ -1348,6 +1356,29 @@ pub fn app_origin_refusal(site: &Site) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relations behind the defaults chosen from the measurements of card REPORT-LIM
+    /// (`panel/impl-reportlim.md`): change a default only with new numbers.
+    #[test]
+    fn the_default_limits_keep_their_measured_margins() {
+        let l = ReportLimits::default();
+        // One address or IPv6 /48 never takes the whole budget of an app.
+        assert!(l.handoffs_per_address * 10 <= l.handoffs_per_app);
+        assert!(l.reports_per_address * 5 <= l.reports_per_app);
+        assert!(l.handoffs_per_network * 5 <= l.handoffs_per_app);
+        assert!(l.reports_per_network * 5 <= l.reports_per_app * 2);
+        // An address (shared by the people behind one NAT) allows more than one visitor.
+        assert!(l.handoffs_per_address >= 2 * l.handoffs_per_visitor);
+        assert!(l.reports_per_address >= 2 * l.reports_per_visitor);
+        // T-234: 20 tenants must hold their whole share to fill a map of codes or sessions,
+        // and a tenant's share holds the sessions of twice its reports in a window.
+        assert!(l.max_pending / l.pending_per_tenant >= 20);
+        assert!(l.pending_per_tenant >= 2 * l.reports_per_tenant as usize);
+        // The store's cost grows with its rows (each write counts its map): the measured
+        // capacity holds up to 20,000 rows a map, not more.
+        assert!(l.max_pending <= 20_000);
+        assert!(l.windows_per_tenant <= l.max_pending);
+    }
 
     #[test]
     fn states_follow_the_contract() {

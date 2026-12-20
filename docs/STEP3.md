@@ -844,13 +844,19 @@ do not federate in the first version of federation (typed nodes are read-only pl
   (`/.ruum-report/v1/` and the `/report/callback` code on the report origin,
   `RUUM_GATEWAY_REPORT_ORIGIN`, default the platform URL), `createReportSession`,
   `previewAppReport` and `createAppReport`; the core calls use the credential of
-  `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` and fail closed (`503`) without it. Limits (first guesses,
-  backlog T-232): per visitor (30 handoffs, 10 reports an hour), per app (600 handoffs, 100 reports an hour) and per workspace (3000
-  handoffs, 500 reports an hour); the app and workspace buckets are checked first and a refused
-  request counts nowhere; a new anonymous visit gets no bucket of its own; a signed-in visitor's
-  bucket follows the pairwise subject. Codes and report sessions have a share per workspace
-  (`max_pending / 8`); a full map lets go only the requester's own oldest entry, or refuses only
-  the requester (`429`), never another workspace's entry (T-234). A non-empty `screenshot` or
+  `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` and fail closed (`503`) without it. Limits (chosen from
+  measurements by card REPORT-LIM, provisional until the person confirms them, backlog T-232):
+  per visitor (30 handoffs, 10 reports an hour), per app (600 handoffs, 100 reports an hour) and
+  per workspace (3000 handoffs, 500 reports an hour); the app and workspace buckets are checked
+  first and a refused request counts nowhere; a new anonymous visit gets no bucket of its own; a
+  signed-in visitor's bucket follows the pairwise subject. An anonymous visitor also counts by
+  its client address (60 handoffs and 20 reports an hour per IPv4 address or IPv6 /64, 120 and
+  40 per IPv6 /48; the peer, or the last `X-Forwarded-For` address of a local proxy), so a fresh
+  visit cookie gives no fresh allowance (T-233); the store keeps a keyed hash of the address,
+  never the address. Codes and report sessions have a share per workspace (1,000 of 20,000, so
+  20 workspaces must hold their whole share to fill a map); a full map lets go only the
+  requester's own oldest entry, or refuses only the requester (`429`), never another workspace's
+  entry (T-234). A non-empty `screenshot` or
   `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue
   (`view` on the app's issues folder) gets a receipt token and no issue ID. A signed-in outsider
   may report on a public, live and approved app (with the pairwise subject). A report takes only
