@@ -501,7 +501,8 @@ async fn change_plan(
         return Err(downgrades_paused());
     }
     if !lower.is_empty() {
-        let apps = services.apps.store().count_apps(t.id).await?;
+        // Copies whose app row is not written yet count too (card LIMITS-3, T-319).
+        let apps = services.apps.plan_count(t.id).await?;
         let databases = services.databases.usage(t.id).await?;
         // Read under the hold too: a guest's registration and re-enable take the limit lock.
         let guest_agents = services.tenants.most_guest_agents(t.id).await?;

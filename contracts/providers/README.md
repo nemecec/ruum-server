@@ -162,6 +162,13 @@ guest, may create a typed node (create, branch, restore into a new node, copy) o
 tenant policy `guests_create_resources` is true (default false). Otherwise the platform answers
 `403 permission_denied` before it calls the provider (decision 0002-2).
 
+A copy is a new typed node of the plan, as a create is. Before it writes the copy, the
+platform counts each copied node of a counted type (apps, databases; a folder copy counts all
+its copies together) against the plan of the tenant, under the same limit lock as a create, and
+answers `403 plan_limit_reached` when the copy would go over the plan; then no node is made and
+no `copied` hook is sent. The provider's `copied` hook never decides about the plan: a copy that
+reaches it already counts against the plan (card LIMITS-3).
+
 ## Rules for every provider
 
 - Idempotent: the same `Ruum-Delivery-Id` twice does the work once.

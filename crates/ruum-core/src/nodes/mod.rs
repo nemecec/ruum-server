@@ -41,6 +41,9 @@ pub mod rules;
 pub mod typed;
 
 #[cfg(test)]
+mod copy_limits_tests;
+
+#[cfg(test)]
 mod conformance;
 
 use crate::actor::{Actor, Context};
@@ -353,6 +356,24 @@ pub trait TypedHooks: Send + Sync {
     /// `guests_create_resources` is true (`403 permission_denied`, hint
     /// `guests_create_resources`; `contracts/providers/README.md`, "Guests and the host plan").
     async fn check_new_typed(&self, ctx: &Context, type_name: &str) -> Result<()>;
+
+    /// The plan admission of the typed copies of one `copyNode` (card LIMITS-3, backlog
+    /// T-319): the same count and limit lock as a create of each counted type. Called after
+    /// [`TypedHooks::check_new_typed`] for every source and before the copy's transaction, with
+    /// all typed `sources` of the copy, so a folder copy counts in aggregate. Takes the limit
+    /// lock of the tenant ([`crate::tenants::TenantStore::hold_limits`]) and refuses with
+    /// `403 plan_limit_reached` when the copies would take a counted type over the plan read
+    /// under it. The caller keeps the returned hold until the copy has committed, so another
+    /// create, another copy or a plan change waits. `None` when no type of `sources` is
+    /// counted (then no lock is taken).
+    async fn admit_copies(
+        &self,
+        ctx: &Context,
+        sources: &[Node],
+    ) -> Result<Option<crate::tenants::LimitHold>> {
+        let _ = (ctx, sources);
+        Ok(None)
+    }
 }
 
 /// The node tree. Every method filters by `ctx.tenant` and checks permissions through

@@ -11,10 +11,11 @@
 //! - each `child_types` entry is a type of the same provider (decision 0004-18);
 //! - a first-party provider has `base_url: null`.
 
+use super::hooks::CopyAdmission;
 use super::{Feature, HookKind, Provider, ProviderDescriptor, TypeDescriptor, bad_request};
 use crate::error::Result;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 /// The registered providers, by provider ID and by node type.
 ///
@@ -32,6 +33,9 @@ struct Inner {
     providers: BTreeMap<String, Registered>,
     /// node type -> provider ID
     types: BTreeMap<String, String>,
+    /// node type -> the plan count of its copies (card LIMITS-3). Weak: the area that counts
+    /// (its service) holds the node store, whose hooks hold this registry.
+    admissions: BTreeMap<String, Weak<dyn CopyAdmission>>,
 }
 
 struct Registered {
@@ -126,6 +130,22 @@ impl ProviderRegistry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .add(provider, true)
+    }
+
+    /// Sets the plan count of copies of the node type `type_name` (card LIMITS-3, see
+    /// [`super::hooks`]): the area of a counted type (apps, databases) calls it when it is
+    /// built; a later call (an area installed again) replaces it.
+    pub fn set_copy_admission(&self, type_name: &str, admission: Weak<dyn CopyAdmission>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .admissions
+            .insert(type_name.to_string(), admission);
+    }
+
+    /// The plan count of copies of a node type; `None` when the type is not counted.
+    pub fn copy_admission(&self, type_name: &str) -> Option<Weak<dyn CopyAdmission>> {
+        self.read().admissions.get(type_name).cloned()
     }
 
     /// The provider with this ID.

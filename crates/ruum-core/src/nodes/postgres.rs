@@ -1483,6 +1483,20 @@ impl NodeStore for PgNodeStore {
             .filter(|(_, v)| v.can_share)
             .map(|(t, _)| *t)
             .collect();
+        // The plan counts of the typed copies (card LIMITS-3, T-319): the limit lock of the
+        // tenant, taken after the reads above and kept until the copy has committed, so the
+        // count and the new typed nodes do not interleave with a create or a plan change.
+        let limits = match self.hooks.get() {
+            Some(hooks) if !copies.is_empty() => {
+                let typed: Vec<Node> = sources
+                    .iter()
+                    .filter(|n| typed::is_typed(n))
+                    .cloned()
+                    .collect();
+                hooks.admit_copies(ctx, &typed).await?
+            }
+            _ => None,
+        };
 
         let mut t = self.begin(ctx).await?;
         load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
@@ -1693,6 +1707,8 @@ impl NodeStore for PgNodeStore {
             t.updates.extend(rules::created_tuples(node));
         }
         self.commit(ctx, t).await?;
+        // The typed copies count from here (card LIMITS-3): the lock may go.
+        drop(limits);
         let node = self.row(ctx, root_id).await?.node;
         Ok(Written {
             value: self.out(ctx, node).await?,

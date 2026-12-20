@@ -1271,7 +1271,13 @@ export interface paths {
          *     a copy never gives its maker more than they could read in the source. A guest, or an
          *     agent of a guest, cannot copy a typed node while the tenant policy
          *     `guests_create_resources` is false (`403 permission_denied`), because the copy counts
-         *     against the host tenant's plan. A copy of a database does not copy its branches (a copy
+         *     against the host tenant's plan. Each copied app and each copied database (also inside a
+         *     folder copy, where all copies count together) is one more app or database of the plan,
+         *     as a create is: a copy over a count of the plan fails with `403 plan_limit_reached` and
+         *     makes nothing; it counts from the moment the copy returns, before the provider has
+         *     copied the content. `409 conflict` (`Retry-After`) when the limit lock of the space
+         *     stays busy for 20 seconds (a plan change or other new items at the same time); try
+         *     again. A copy of a database does not copy its branches (a copy
          *     is a new live database); a copy into a typed node fails with `409 conflict`. A Postgres
          *     database is copied on the same path as a branch (`createDatabaseBranch`: a short pause
          *     of the source while the engine takes the copy). A copy of a branch with `masked` or

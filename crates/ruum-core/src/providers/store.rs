@@ -351,6 +351,12 @@ pub trait TypedNodeStore: Send + Sync {
     /// True when a `copied` delivery of this tenant has `node` as its target: the node is a
     /// copy, and its content comes with that hook, never with `createTypedNode` (card P-3).
     async fn is_copy_target(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
+
+    /// How many typed nodes of `type_name` this tenant has whose state is not `deleted`: also
+    /// those still `provisioning`, those in the trash and those that failed. A copy's node
+    /// counts here from the commit of the copy, before its provider wrote its own row (the
+    /// `copied` hook runs later), so the plan counts of apps see it (card LIMITS-3, T-319).
+    async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32>;
 }
 
 // ----------------------------------------------------------------------------- the platform
@@ -501,6 +507,21 @@ impl MemoryTypedNodeStore {
         );
         inner.rows.insert(key, row.clone());
         Ok(row)
+    }
+
+    /// The rows of `type_name` in this tenant whose state is not `deleted` (the in-memory
+    /// database store counts copies with them, card LIMITS-3).
+    pub fn live_rows(&self, tenant: TenantId, type_name: &str) -> Vec<TypedNodeRow> {
+        self.lock()
+            .rows
+            .values()
+            .filter(|r| {
+                r.tenant_id == tenant
+                    && r.type_name == type_name
+                    && r.state != ProviderState::Deleted
+            })
+            .cloned()
+            .collect()
     }
 
     /// The manifest of a version of a typed node in this tenant.
@@ -735,6 +756,20 @@ impl TypedNodeStore for MemoryTypedNodeStore {
         Ok(self.lock().deliveries.iter().any(|((t, _), d)| {
             *t == tenant && d.hook.hook == HookKind::Copied && d.hook.target_node_id == Some(node)
         }))
+    }
+
+    async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
+        let n = self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| {
+                r.tenant_id == tenant
+                    && r.type_name == type_name
+                    && r.state != ProviderState::Deleted
+            })
+            .count();
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 }
 

@@ -1312,6 +1312,20 @@ impl NodeStore for MemoryNodeStore {
             .filter(|(_, v)| v.can_share)
             .map(|(t, _)| *t)
             .collect();
+        // The plan counts of the typed copies (card LIMITS-3, T-319): the limit lock of the
+        // tenant, before the write lock (the order of a create), kept until the copies are
+        // written.
+        let limits = match self.hooks.get() {
+            Some(hooks) if !copies.is_empty() => {
+                let typed: Vec<Node> = sources
+                    .iter()
+                    .filter(|n| typed::is_typed(n))
+                    .cloned()
+                    .collect();
+                hooks.admit_copies(ctx, &typed).await?
+            }
+            _ => None,
+        };
 
         let _w = self.writes.lock().await;
         let now = crate::now();
@@ -1472,6 +1486,8 @@ impl NodeStore for MemoryNodeStore {
             }
         }
         self.relate(updates).await?;
+        // The typed copies count from here (card LIMITS-3): the lock may go.
+        drop(limits);
         // The content after the node entries: each copied file gets one version with the head
         // of its source (shared chunks) and its own `version.created` entry.
         if let Some(content) = content {

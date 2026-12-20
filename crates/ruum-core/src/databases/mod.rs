@@ -936,6 +936,36 @@ impl DatabaseStore for MemoryDatabaseStore {
             e.count += 1;
             e.size_bytes += row.map(|r| r.size_bytes).unwrap_or(0);
         }
+        // Copies whose provider has not written them yet (the `copied` hook runs later): their
+        // typed rows, as the Postgres store counts them (card LIMITS-3, T-319). The engine comes
+        // from the manifest; a node whose manifest names a `template` that is its parent is a
+        // branch.
+        for t in self.typed.live_rows(tenant, NODE_TYPE) {
+            if inner.nodes.contains_key(&(tenant, t.node_id)) {
+                continue;
+            }
+            let Some(manifest) = self.typed.manifest(tenant, t.desired_version) else {
+                continue;
+            };
+            let parent = self
+                .nodes
+                .peek(t.node_id)
+                .filter(|n| n.tenant_id == tenant)
+                .and_then(|n| n.parent_id);
+            let template = manifest
+                .pointer("/template/node_id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<NodeId>().ok());
+            if template.is_some() && template == parent {
+                u.branches += 1;
+                continue;
+            }
+            match engine_of(&manifest) {
+                Some(EngineKind::Postgres) => u.postgres.count += 1,
+                Some(EngineKind::Sqlite) => u.sqlite.count += 1,
+                None => {}
+            }
+        }
         Ok(u)
     }
 
@@ -1681,6 +1711,34 @@ pub struct DatabaseDeps {
     pub queries: query::QueryDeps,
 }
 
+/// The database count of copies (card LIMITS-3, `providers::hooks`): each copied database
+/// (also a copied branch) is a new database of its engine.
+#[async_trait]
+impl crate::providers::hooks::CopyAdmission for DatabaseService {
+    async fn admit_copies(
+        &self,
+        ctx: &Context,
+        plan: crate::tenants::Plan,
+        sources: &[Node],
+    ) -> Result<()> {
+        let mut adding: Vec<(EngineKind, u32)> = Vec::new();
+        for n in sources {
+            let manifest = match n.head_version {
+                Some(v) => self.deps.store.manifest(ctx.tenant, v).await?,
+                None => None,
+            };
+            let engine = manifest.as_ref().and_then(engine_of).ok_or_else(|| {
+                Error::Internal("databases: a copied database without its engine".into())
+            })?;
+            match adding.iter_mut().find(|(e, _)| *e == engine) {
+                Some((_, count)) => *count += 1,
+                None => adding.push((engine, 1)),
+            }
+        }
+        self.database_room(ctx.tenant, plan, &adding).await
+    }
+}
+
 /// `createDatabase`, `getDatabase`, `updateDatabaseManifest` and the usage of `getLimits`.
 #[derive(Clone)]
 pub struct DatabaseService {
@@ -2053,26 +2111,46 @@ impl DatabaseService {
     ) -> Result<crate::tenants::LimitHold> {
         let d = &self.deps;
         let hold = d.tenants.hold_limits(tenant).await?;
+        self.database_room(tenant, hold.plan, &[(engine, 1)])
+            .await?;
+        Ok(hold)
+    }
+
+    /// `403 plan_limit_reached` when `adding` more databases of an engine (a create adds one,
+    /// a copy each database it copies, card LIMITS-3) go over the engine's count of `plan`.
+    /// The caller holds the limit lock of the tenant, and `plan` was read under it.
+    async fn database_room(
+        &self,
+        tenant: TenantId,
+        plan: crate::tenants::Plan,
+        adding: &[(EngineKind, u32)],
+    ) -> Result<()> {
+        let d = &self.deps;
         let members = d.tenants.member_count(tenant).await?;
-        let limits = database_limits(hold.plan, members);
+        let limits = database_limits(plan, members);
         let usage = d.store.usage(tenant).await?;
-        let (limit, used) = match engine {
-            EngineKind::Postgres => (limits.postgres.count, usage.postgres.count),
-            EngineKind::Sqlite => (limits.sqlite.count, usage.sqlite.count),
-        };
-        match limit {
-            Some(max) if used >= max => Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::PlanLimitReached,
+        for &(engine, n) in adding {
+            let (limit, used) = match engine {
+                EngineKind::Postgres => (limits.postgres.count, usage.postgres.count),
+                EngineKind::Sqlite => (limits.sqlite.count, usage.sqlite.count),
+            };
+            let Some(max) = limit else { continue };
+            if n > 0 && used.saturating_add(n) > max {
+                let name = manifest::engine_name(engine);
+                let message = if n == 1 {
+                    format!("the plan allows {max} {name} database(s); the space has {used}")
+                } else {
                     format!(
-                        "the plan allows {max} {} database(s); the space has {used}",
-                        manifest::engine_name(engine)
-                    ),
-                )
-                .with_hint("delete a database or move to a larger plan"),
-            )),
-            _ => Ok(hold),
+                        "the plan allows {max} {name} database(s); the space has {used} and the copy makes {n}"
+                    )
+                };
+                return Err(Error::Api(
+                    ApiError::new(ErrorCode::PlanLimitReached, message)
+                        .with_hint("delete a database or move to a larger plan"),
+                ));
+            }
         }
+        Ok(())
     }
 
     /// The `Database` answer of a database node the caller sees.
@@ -2215,6 +2293,9 @@ pub fn build(
     });
     let service = Arc::new(service);
     postgres_rules.bind(&service);
+    // A copy of a database counts against the plan's database count (card LIMITS-3, T-319).
+    let admission: std::sync::Weak<DatabaseService> = Arc::downgrade(&service);
+    registry.set_copy_admission(NODE_TYPE, admission);
     Ok((registry, service))
 }
 

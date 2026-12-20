@@ -500,6 +500,20 @@ impl TypedNodeStore for PgTypedNodeStore {
         Ok(found)
     }
 
+    async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from typed_nodes where tenant_id = $1 and type = $2 \
+             and state <> 'deleted'",
+        )
+        .bind(tenant)
+        .bind(type_name)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+    }
+
     async fn retry_now(&self, tenant: TenantId, delivery: DeliveryId) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let done = sqlx::query(

@@ -531,7 +531,46 @@ pub fn build(
         .deps
         .tenants
         .set_app_role_cleanup(Arc::new(service.role_member_cleanup()));
+    // A copy of an app counts against the plan's app count (card LIMITS-3, T-319).
+    let admission: std::sync::Weak<AppService> = Arc::downgrade(&service);
+    registry.set_copy_admission(NODE_TYPE, admission);
     Ok(service)
+}
+
+/// `403 plan_limit_reached` when `adding` more apps on top of `used` go over the app count of
+/// `plan` (a create adds one, a copy each app it copies, card LIMITS-3).
+fn apps_room(plan: crate::tenants::Plan, used: u32, adding: u32) -> Result<()> {
+    match AppPlanLimits::of(plan).apps {
+        Some(max) if used.saturating_add(adding) > max => {
+            let message = if adding == 1 {
+                format!("the plan allows {max} app(s); the space has {used}")
+            } else {
+                format!(
+                    "the plan allows {max} app(s); the space has {used} and the copy makes {adding}"
+                )
+            };
+            Err(Error::Api(
+                ApiError::new(ErrorCode::PlanLimitReached, message)
+                    .with_hint("delete an app or move to a larger plan"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The app count of copies (card LIMITS-3, `providers::hooks`): each copied app is a new app.
+#[async_trait::async_trait]
+impl crate::providers::hooks::CopyAdmission for AppService {
+    async fn admit_copies(
+        &self,
+        ctx: &Context,
+        plan: crate::tenants::Plan,
+        sources: &[Node],
+    ) -> Result<()> {
+        let adding = u32::try_from(sources.len()).unwrap_or(u32::MAX);
+        let used = self.plan_count(ctx.tenant).await?;
+        apps_room(plan, used, adding)
+    }
 }
 
 /// `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments`, `getAppDeployment`.
@@ -974,18 +1013,19 @@ impl AppService {
     /// so another new app or a plan change waits (card PLAN-2, T-314).
     async fn check_plan(&self, tenant: TenantId) -> Result<crate::tenants::LimitHold> {
         let hold = self.deps.tenants.hold_limits(tenant).await?;
-        let limits = AppPlanLimits::of(hold.plan);
-        let used = self.deps.store.count_apps(tenant).await?;
-        match limits.apps {
-            Some(max) if used >= max => Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::PlanLimitReached,
-                    format!("the plan allows {max} app(s); the space has {used}"),
-                )
-                .with_hint("delete an app or move to a larger plan"),
-            )),
-            _ => Ok(hold),
-        }
+        let used = self.plan_count(tenant).await?;
+        apps_room(hold.plan, used, 1)?;
+        Ok(hold)
+    }
+
+    /// The apps of the tenant for the plan's app count (`createApp`, `copyNode`, a plan
+    /// change): the `webapp` typed nodes that are not deleted, which include copies whose app
+    /// row the `copied` hook has not written yet (card LIMITS-3, T-319), and at least the app
+    /// rows (a row stays until the `purged` hook of its purged node has run).
+    pub async fn plan_count(&self, tenant: TenantId) -> Result<u32> {
+        let rows = self.deps.store.count_apps(tenant).await?;
+        let nodes = self.deps.typed.count_live(tenant, NODE_TYPE).await?;
+        Ok(rows.max(nodes))
     }
 
     /// What `slug` is for the app node `node`. A slug held by the app row of a purged node is
