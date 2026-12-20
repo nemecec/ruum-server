@@ -1086,8 +1086,12 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   (provisional, P-229); over the bound it gets the earlier error at once. Past the deadline the
   caller gets `503 unavailable` "the called app is starting" with `Retry-After` (no audit record,
   no row) or, while the app does not listen, `504` with hint `upstream_timeout` (one record, one
-  row). The binding check runs at every question, so a revoked binding stops a held call. Every
-  question counts against the caller's rate (T-312). A called app that refuses connections now
+  row). The binding check runs at every question, so a revoked binding stops a held call. Only
+  the first question counts against the caller's rate (card LIMITS-3, T-312): the core's
+  `starting` answer carries a held-call mark (a keyed MAC bound to that check: tenant, caller
+  app, principal, deployment, binding and API; valid 35 s, key derived from the tenant key), the
+  runtime API sends it with the later questions of the call, and a question with a valid mark
+  is not counted again; any other question counts. A called app that refuses connections now
   gives `504` after the deadline instead of `502` at once. `contracts/apps/README.md` tells app
   authors to give a bound call a client timeout above 35 s, and that a binding path is relative
   to the app node (the web UI puts it inside the app's folder; an API binding targets the called
@@ -1461,8 +1465,12 @@ at most 8 per process, one turn per tenant, a 20 s wait, then `409` "busy" with
 written, never during provisioning; file commits take it `for share` and check the storage
 quota again under it. The plan change takes the site lock (only when storage gets lower), then
 the hold, and counts, checks and writes under it, so no space ends above a limit after a
-concurrent create (T-314). **Not yet for typed copies**: `copyNode` of an app or a database
-counts nothing (pre-existing, T-319). A lowered version limit gets **a grace of 30 days**
+concurrent create (T-314). **Typed copies count too** (card LIMITS-3, T-319): `copyNode` of an
+app or a database, alone or inside a folder copy (all its copies together), takes the hold
+before its transaction, counts each copied app and database against the plan read under it
+(`403 plan_limit_reached`, nothing made), and keeps the hold until the copy has committed; the
+app count (`AppService::plan_count`, also read by the plan change) counts the live `webapp`
+typed nodes, so a copy counts before the `copied` hook writes its app row. A lowered version limit gets **a grace of 30 days**
 (migration 0044, `tenants.version_grace_until`, `_days`, `_count`): until the date the version
 policy keeps the plan before's version limits, then older versions go at the next save of each
 file; the `409 plan_lower_limits` carries `details.versions_kept_days`, the audit entry
@@ -1479,7 +1487,9 @@ setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such change with
 `409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still goes through.
 The operator sets `on` after the rollout of this release has ended and `paused` before a
 rollback to the release before it; no rollback to that release while a grace is active. Later
-releases all hold the lock and the grace, so `on` stays safe across their rollouts.
+releases all hold the lock and the grace, so `on` stays safe across their rollouts: from the
+release after run 38 the staging chart sets `on` (`server.planDowngrades`, card LIMITS-3,
+T-331), and a rollback to the run 38 chart pauses the gate again (fail closed).
 
 ## The areas
 
