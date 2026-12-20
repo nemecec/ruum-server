@@ -28,7 +28,11 @@
 //! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
 //! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
 //! request that a bucket refuses counts nowhere. A new anonymous visit (no visit cookie yet)
-//! gets no entry of its own, so a client without cookies cannot make an entry per request. The
+//! gets no entry of its own, so a client without cookies cannot make an entry per request. An
+//! anonymous visitor also counts by its client address (an IPv4 address or an IPv6 `/64`, and
+//! its IPv6 `/48`; [`address`]), so a client that sends a fresh visit cookie (or none) on each
+//! request gets no fresh allowance (card REPORT-LIM, backlog T-233). The store keeps only a
+//! keyed hash of the address, never the address. The
 //! codes, the sessions and the windows of one tenant may take only
 //! [`ReportLimits::pending_per_tenant`] of their map, and a request never ends a live code,
 //! session or window of another tenant (Kimi review of G-4, round 4, finding 1; Kimi review of
@@ -68,10 +72,12 @@ use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
+pub mod address;
 pub mod store;
 
 pub use store::{
@@ -231,8 +237,9 @@ impl ReportCore for HttpReportCore {
 
 // ---------------------------------------------------------------------------- settings
 
-/// Limits of reports, per fixed window. Not measured yet: first guesses (backlog row of this
-/// card, to choose with the person from load tests).
+/// Limits of reports, per fixed window. The defaults are chosen from the measurements of card
+/// REPORT-LIM (`panel/impl-reportlim.md`, backlog T-232), provisional until the person
+/// confirms them.
 #[derive(Clone, Copy, Debug)]
 pub struct ReportLimits {
     pub window: Duration,
@@ -248,6 +255,16 @@ pub struct ReportLimits {
     pub reports_per_app: u32,
     /// Reports per tenant from anonymous visitors of its public apps.
     pub reports_per_tenant: u32,
+    /// Handoffs per client address (an IPv4 address or an IPv6 `/64`) of anonymous visitors of
+    /// an app's tenant: a fresh visit cookie gives no fresh allowance (backlog T-233).
+    pub handoffs_per_address: u32,
+    /// Handoffs per IPv6 `/48` of anonymous visitors of a tenant.
+    pub handoffs_per_network: u32,
+    /// Reports per client address (an IPv4 address or an IPv6 `/64`) of anonymous visitors of
+    /// a tenant (backlog T-233).
+    pub reports_per_address: u32,
+    /// Reports per IPv6 `/48` of anonymous visitors of a tenant.
+    pub reports_per_network: u32,
     /// Previews per report session.
     pub previews_per_session: u32,
     /// The most codes, sessions and window entries the gateway keeps (each map). A full map
@@ -271,6 +288,10 @@ impl Default for ReportLimits {
             reports_per_visitor: 10,
             reports_per_app: 100,
             reports_per_tenant: 500,
+            handoffs_per_address: 60,
+            handoffs_per_network: 240,
+            reports_per_address: 20,
+            reports_per_network: 80,
             previews_per_session: 60,
             max_pending: MAX_PENDING,
             pending_per_tenant: MAX_PENDING / 8,
@@ -369,6 +390,10 @@ const REPORT_VISITOR: u8 = 3;
 const REPORT_APP: u8 = 4;
 const HANDOFF_TENANT: u8 = 5;
 const REPORT_TENANT: u8 = 6;
+const HANDOFF_ADDRESS: u8 = 7;
+const HANDOFF_NETWORK: u8 = 8;
+const REPORT_ADDRESS: u8 = 9;
+const REPORT_NETWORK: u8 = 10;
 
 /// The reports part of a gateway.
 pub struct ReportState {
@@ -424,18 +449,18 @@ impl ReportState {
         self.config.as_ref().map(|c| c.platform_host.as_str())
     }
 
-    async fn admit(
+    async fn admit_all(
         &self,
         tenant: TenantId,
         scopes: &[Bucket],
-        visitor: Option<Bucket>,
+        visitors: &[Bucket],
     ) -> StoreResult<bool> {
         let limits = self.limits();
         self.store
-            .admit(
+            .admit_all(
                 tenant,
                 scopes,
-                visitor,
+                visitors,
                 limits.window,
                 limits.max_pending,
                 limits.pending_per_tenant,
@@ -516,6 +541,33 @@ fn public_buckets(
     ]
 }
 
+/// The buckets of an anonymous visitor's client address (card REPORT-LIM, backlog T-233): its
+/// IPv4 address or IPv6 `/64`, and its IPv6 `/48`, as keyed hashes ([`address::bucket_key`]).
+/// None for a signed-in visitor (counted by the pairwise subject). `None` when the visitor is
+/// anonymous and the gateway does not know the client address: the request is refused (fails
+/// closed), never let through without the bucket.
+fn address_buckets(
+    gw: &Gateway,
+    v: &Visit,
+    addr: Option<IpAddr>,
+    (host_kind, host_max): (u8, u32),
+    (net_kind, net_max): (u8, u32),
+) -> Option<Vec<Bucket>> {
+    if v.session.is_some() {
+        return Some(Vec::new());
+    }
+    let addr = addr?;
+    let key = gw.tokens.report_address_key();
+    let mut out = Vec::with_capacity(2);
+    if let Some(b) = address::bucket_key(&key, v.tenant, addr, address::Prefix::Host) {
+        out.push((host_kind, b, host_max));
+    }
+    if let Some(b) = address::bucket_key(&key, v.tenant, addr, address::Prefix::Network) {
+        out.push((net_kind, b, net_max));
+    }
+    Some(out)
+}
+
 /// Whether `state` has the form of the contract (`^[A-Za-z0-9_-]{32,64}$`).
 fn valid_state(state: &str) -> bool {
     (32..=64).contains(&state.len())
@@ -542,6 +594,7 @@ pub async fn handoff(
     method: &Method,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
+    peer: Option<IpAddr>,
 ) -> Response {
     let Some(config) = &gw.reports.config else {
         return pages::not_found(site.look());
@@ -630,15 +683,31 @@ pub async fn handoff(
         HANDOFF_APP,
         limits.handoffs_per_app,
     );
-    let visitor = (visit.session.is_some() || !new_visit).then(|| {
-        (
-            HANDOFF_VISITOR,
-            visit.visitor_key(),
-            limits.handoffs_per_visitor,
-        )
-    });
+    let mut visitors: Vec<Bucket> = (visit.session.is_some() || !new_visit)
+        .then(|| {
+            (
+                HANDOFF_VISITOR,
+                visit.visitor_key(),
+                limits.handoffs_per_visitor,
+            )
+        })
+        .into_iter()
+        .collect();
+    // An anonymous visitor also counts by its client address, so a fresh cookie (or none) on
+    // each request gives no fresh allowance (backlog T-233).
+    let Some(by_address) = address_buckets(
+        gw,
+        &visit,
+        address::client_addr(peer, headers),
+        (HANDOFF_ADDRESS, limits.handoffs_per_address),
+        (HANDOFF_NETWORK, limits.handoffs_per_network),
+    ) else {
+        tracing::warn!(target: "ruum::gateway", "a report handoff without a client address");
+        return pages::unavailable(site.look());
+    };
+    visitors.extend(by_address);
     let tenant = visit.tenant;
-    match gw.reports.admit(tenant, &scopes, visitor).await {
+    match gw.reports.admit_all(tenant, &scopes, &visitors).await {
         Ok(true) => {}
         Ok(false) => return pages::rate_limited(site.look(), limits.window.as_secs()),
         Err(e) => {
@@ -749,6 +818,13 @@ fn set_cookie(r: &mut Response, name: &str, value: &str, max_age: u64) {
     if let Ok(v) = HeaderValue::from_str(&c) {
         r.headers_mut().append(header::SET_COOKIE, v);
     }
+}
+
+/// The peer address of a request's connection (set by [`crate::serve`]), `None` without it.
+pub fn peer_of<B>(req: &axum::http::Request<B>) -> Option<IpAddr> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip())
 }
 
 /// A request to the platform origin: only the paths under `/.ruum-report/v1/` are the gateway's.
@@ -1101,6 +1177,7 @@ fn invalid(message: &str) -> Response {
 
 async fn create_report(gw: &Gateway, req: Request) -> Response {
     let headers = req.headers().clone();
+    let client = address::client_addr(peer_of(&req), &headers);
     let (key, visit) = match session_of(gw, &headers).await {
         Ok(s) => s,
         Err(r) => return *r,
@@ -1209,18 +1286,30 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         REPORT_APP,
         limits.reports_per_app,
     );
-    let admitted = gw
-        .reports
-        .admit(
-            visit.tenant,
-            &scopes,
-            Some((
-                REPORT_VISITOR,
-                visit.visitor_key(),
-                limits.reports_per_visitor,
-            )),
-        )
-        .await;
+    // An anonymous visitor also counts by its client address (backlog T-233): the address of
+    // this request, which files the report.
+    let Some(by_address) = address_buckets(
+        gw,
+        &visit,
+        client,
+        (REPORT_ADDRESS, limits.reports_per_address),
+        (REPORT_NETWORK, limits.reports_per_network),
+    ) else {
+        release().await;
+        tracing::warn!(target: "ruum::gateway", "a report without a client address");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Reports are not available now.",
+        );
+    };
+    let mut visitors = vec![(
+        REPORT_VISITOR,
+        visit.visitor_key(),
+        limits.reports_per_visitor,
+    )];
+    visitors.extend(by_address);
+    let admitted = gw.reports.admit_all(visit.tenant, &scopes, &visitors).await;
     match admitted {
         Ok(true) => {}
         Ok(false) => {

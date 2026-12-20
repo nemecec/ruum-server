@@ -590,7 +590,8 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     };
     let path = req.uri().path().to_string();
     if path == reports::HANDOFF_PATH {
-        return reports::handoff(&gw, &site, req.method(), req.uri(), req.headers()).await;
+        let peer = reports::peer_of(&req);
+        return reports::handoff(&gw, &site, req.method(), req.uri(), req.headers(), peer).await;
     }
     // The report origin's paths never reach an app (card G-4).
     if path == "/.ruum-report" || path.starts_with(reports::REPORT_PREFIX) {
@@ -902,9 +903,15 @@ pub(crate) async fn still_allowed(
     }
 }
 
-/// Serves `gw` on `listener` until the future ends.
+/// Serves `gw` on `listener` until the future ends. Every request knows the peer address of its connection
+/// (`ConnectInfo`): the report limits count an anonymous visitor by its client address (card
+/// REPORT-LIM, backlog T-233).
 pub async fn serve(listener: tokio::net::TcpListener, gw: Arc<Gateway>) -> std::io::Result<()> {
-    axum::serve(listener, router(gw)).await
+    axum::serve(
+        listener,
+        router(gw).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]

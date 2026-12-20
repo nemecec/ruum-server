@@ -141,6 +141,22 @@ pub trait ReportStore: Send + Sync {
         window: Duration,
         cap: usize,
         tenant_cap: usize,
+    ) -> StoreResult<bool> {
+        self.admit_all(tenant, scopes, visitor.as_slice(), window, cap, tenant_cap)
+            .await
+    }
+
+    /// [`ReportStore::admit`] with several buckets in the visitors' map: the visitor's own and
+    /// the buckets of an anonymous visitor's address (card REPORT-LIM, backlog T-233). At most 8
+    /// buckets in all; each bucket once.
+    async fn admit_all(
+        &self,
+        tenant: TenantId,
+        scopes: &[Bucket],
+        visitors: &[Bucket],
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
     ) -> StoreResult<bool>;
 
     /// Deletes expired codes and sessions and windows older than `window`.
@@ -452,18 +468,27 @@ impl Windows {
         &mut self,
         tenant: TenantId,
         scopes: &[Bucket],
-        visitor: Option<Bucket>,
+        visitors: &[Bucket],
         window: Duration,
         cap: usize,
         tenant_cap: usize,
     ) -> bool {
         let now = Instant::now();
+        // At most 8 buckets, each once (as `ruum_gateway_report_admit`).
+        let all: Vec<(u8, [u8; 32])> = scopes
+            .iter()
+            .chain(visitors)
+            .map(|(k, key, _)| (*k, *key))
+            .collect();
+        if all.len() > 8 || (1..all.len()).any(|i| all[..i].contains(&all[i])) {
+            return false;
+        }
         let all_room = scopes
             .iter()
             .all(|(k, key, max)| self.scopes.room(&(tenant, *k, *key), *max, now, window))
-            && visitor.is_none_or(|(k, key, max)| {
-                self.visitors.room(&(tenant, k, key), max, now, window)
-            });
+            && visitors
+                .iter()
+                .all(|(k, key, max)| self.visitors.room(&(tenant, *k, *key), *max, now, window));
         if !all_room {
             return false;
         }
@@ -471,7 +496,7 @@ impl Windows {
             .iter()
             .map(|(k, key, _)| (tenant, *k, *key))
             .collect();
-        let visitor_keys: Vec<WindowKey> = visitor
+        let visitor_keys: Vec<WindowKey> = visitors
             .iter()
             .map(|(k, key, _)| (tenant, *k, *key))
             .collect();
@@ -601,11 +626,11 @@ impl ReportStore for MemoryReportStore {
         Ok(())
     }
 
-    async fn admit(
+    async fn admit_all(
         &self,
         tenant: TenantId,
         scopes: &[Bucket],
-        visitor: Option<Bucket>,
+        visitors: &[Bucket],
         window: Duration,
         cap: usize,
         tenant_cap: usize,
@@ -614,7 +639,7 @@ impl ReportStore for MemoryReportStore {
             .windows
             .lock()
             .expect("report windows")
-            .admit(tenant, scopes, visitor, window, cap, tenant_cap))
+            .admit(tenant, scopes, visitors, window, cap, tenant_cap))
     }
 
     async fn sweep(&self, window: Duration) -> StoreResult<u64> {
@@ -847,11 +872,11 @@ impl ReportStore for PgReportStore {
         Ok(())
     }
 
-    async fn admit(
+    async fn admit_all(
         &self,
         tenant: TenantId,
         scopes: &[Bucket],
-        visitor: Option<Bucket>,
+        visitors: &[Bucket],
         window: Duration,
         cap: usize,
         tenant_cap: usize,
@@ -859,7 +884,7 @@ impl ReportStore for PgReportStore {
         let all: Vec<(Bucket, i16)> = scopes
             .iter()
             .map(|b| (*b, 0i16))
-            .chain(visitor.map(|b| (b, 1i16)))
+            .chain(visitors.iter().map(|b| (*b, 1i16)))
             .collect();
         let kinds: Vec<i16> = all.iter().map(|((k, _, _), _)| i16::from(*k)).collect();
         let buckets: Vec<Vec<u8>> = all.iter().map(|((_, b, _), _)| b.to_vec()).collect();
@@ -917,6 +942,7 @@ pub mod conformance {
         a_claimed_session_is_used_once(a, b).await;
         entries_are_bounded_per_tenant_and_in_all(a, b).await;
         limits_are_shared_across_replicas(a, b).await;
+        every_visitor_bucket_must_have_room(a, b).await;
         a_full_window_map_never_refuses_everybody(a, b).await;
         a_full_window_map_never_ends_another_tenants_window(a, b).await;
         the_sweep_deletes_what_expired(a, b).await;
@@ -1197,6 +1223,60 @@ pub mod conformance {
         );
     }
 
+    /// T-233 (card REPORT-LIM): a request counts in several buckets of the visitors' map (a
+    /// fresh visit cookie and the bucket of its address) only when each has room, on every
+    /// replica, and a refused request counts in none of them.
+    pub async fn every_visitor_bucket_must_have_room(a: &dyn ReportStore, b: &dyn ReportStore) {
+        let t = TenantId::new();
+        let window = Duration::from_secs(60);
+        let app = (2u8, key(70), 4u32);
+        let address = |i: u32| (7u8, key(71 + i), 3u32);
+        let cookie = |i: u32| (1u8, key(80 + i), 10u32);
+        // A fresh cookie each time: the address's bucket (3) holds across both replicas.
+        for i in 0..3u32 {
+            let s = if i % 2 == 0 { a } else { b };
+            assert!(
+                s.admit_all(t, &[app], &[cookie(i), address(0)], window, 100, 100)
+                    .await
+                    .unwrap(),
+                "request {i}"
+            );
+        }
+        for (i, s) in [(3u32, a), (4, b)] {
+            assert!(
+                !s.admit_all(t, &[app], &[cookie(i), address(0)], window, 100, 100)
+                    .await
+                    .unwrap(),
+                "a fresh cookie {i} got past the address's bucket"
+            );
+        }
+        // The refused requests counted nowhere: the app's bucket has room for one more (4),
+        // and a refused cookie still has all of its own.
+        assert!(
+            b.admit_all(t, &[app], &[cookie(3), address(1)], window, 100, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !a.admit_all(t, &[app], &[cookie(4), address(2)], window, 100, 100)
+                .await
+                .unwrap(),
+            "the app's bucket did not hold"
+        );
+        for _ in 0..10 {
+            assert!(
+                a.admit_all(t, &[], &[cookie(4)], window, 100, 100)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !b.admit_all(t, &[], &[cookie(4)], window, 100, 100)
+                .await
+                .unwrap()
+        );
+    }
+
     /// Deletes every window of the stores (the windows of the cases before).
     async fn no_windows(s: &dyn ReportStore) {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1403,15 +1483,15 @@ mod tests {
         let t = TenantId::new();
         let k = [1u8; 32];
         let window = Duration::from_millis(50);
-        let v = |kind, key| Some((kind, key, 2));
-        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
-        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
-        assert!(!w.admit(t, &[], v(1, k), window, 100, 100));
+        let v = |kind, key| [(kind, key, 2)];
+        assert!(w.admit(t, &[], &v(1, k), window, 100, 100));
+        assert!(w.admit(t, &[], &v(1, k), window, 100, 100));
+        assert!(!w.admit(t, &[], &v(1, k), window, 100, 100));
         // Another kind or key has its own count.
-        assert!(w.admit(t, &[], v(2, k), window, 100, 100));
-        assert!(w.admit(t, &[], v(1, [2u8; 32]), window, 100, 100));
+        assert!(w.admit(t, &[], &v(2, k), window, 100, 100));
+        assert!(w.admit(t, &[], &v(1, [2u8; 32]), window, 100, 100));
         std::thread::sleep(Duration::from_millis(60));
-        assert!(w.admit(t, &[], v(1, k), window, 100, 100));
+        assert!(w.admit(t, &[], &v(1, k), window, 100, 100));
     }
 
     /// Review of G-4, finding 2: the app's bucket is checked first, and a request that a
@@ -1422,21 +1502,21 @@ mod tests {
         let t = TenantId::new();
         let window = Duration::from_secs(60);
         let app = (2u8, [7u8; 32], 1);
-        assert!(w.admit(t, &[app], Some((1u8, [1u8; 32], 5)), window, 100, 100));
+        assert!(w.admit(t, &[app], &[(1u8, [1u8; 32], 5)], window, 100, 100));
         assert_eq!(w.visitors.counts.len(), 1);
         // The app is full: other visitors are refused and get no entry.
         for i in 2..50u8 {
-            assert!(!w.admit(t, &[app], Some((1u8, [i; 32], 5)), window, 100, 100));
+            assert!(!w.admit(t, &[app], &[(1u8, [i; 32], 5)], window, 100, 100));
         }
         assert_eq!(w.visitors.counts.len(), 1, "a refused request made entries");
         // The visitor's own bucket refuses: the app's bucket did not count it.
         let mut w = Windows::default();
         let t = TenantId::new();
-        let visitor = Some((1u8, [1u8; 32], 1));
+        let visitor = [(1u8, [1u8; 32], 1)];
         let app = (2u8, [7u8; 32], 2);
-        assert!(w.admit(t, &[app], visitor, window, 100, 100));
-        assert!(!w.admit(t, &[app], visitor, window, 100, 100));
-        assert!(w.admit(t, &[app], Some((1u8, [2u8; 32], 1)), window, 100, 100));
+        assert!(w.admit(t, &[app], &visitor, window, 100, 100));
+        assert!(!w.admit(t, &[app], &visitor, window, 100, 100));
+        assert!(w.admit(t, &[app], &[(1u8, [2u8; 32], 1)], window, 100, 100));
     }
 
     /// Review of G-4, finding 2: a full window map lets the tenant's own oldest entry go; it
@@ -1448,7 +1528,7 @@ mod tests {
         let window = Duration::from_secs(60);
         for i in 0..=255u8 {
             assert!(
-                w.admit(t, &[], Some((1u8, [i; 32], 1)), window, 16, 16),
+                w.admit(t, &[], &[(1u8, [i; 32], 1)], window, 16, 16),
                 "visitor {i} was refused"
             );
         }

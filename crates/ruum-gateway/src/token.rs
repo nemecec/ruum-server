@@ -94,6 +94,9 @@ pub struct UserTokenSigner {
     /// The keys of the shared visit map (card REPORT-5): one seals its entries, one hashes the
     /// visit into the row key. Derived from the seed, as `report_state_key`.
     visit_map_keys: ([u8; 32], [u8; 32]),
+    /// The key of the report limits' address buckets (card REPORT-LIM, backlog T-233), derived
+    /// from the seed in its own domain.
+    report_address_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -142,6 +145,7 @@ impl UserTokenSigner {
                 blake3::derive_key("ruum-gateway 2026-12 visit map seal v1", &seed),
                 blake3::derive_key("ruum-gateway 2026-12 visit map key v1", &seed),
             ),
+            report_address_key: blake3::derive_key("ruum-gateway 2026-12 report address v1", &seed),
         })
     }
 
@@ -180,6 +184,12 @@ impl UserTokenSigner {
     /// keyed hash of a visit. Never the signing key itself.
     pub(crate) fn visit_map_keys(&self) -> ([u8; 32], [u8; 32]) {
         self.visit_map_keys
+    }
+
+    /// The key of the report limits' address buckets (card REPORT-LIM): never the signing key
+    /// and never the sealing key.
+    pub(crate) fn report_address_key(&self) -> [u8; 32] {
+        self.report_address_key
     }
 
     pub fn issuer(&self) -> &str {
