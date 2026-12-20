@@ -74,7 +74,7 @@ use ruum_core::identity::secret::constant_time_eq;
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,7 +284,17 @@ pub struct ReportLimits {
     /// [`ReportLimits::pending_per_tenant`]: an anonymous visitor has up to three windows (its
     /// cookie, its address and its IPv6 `/48`).
     pub windows_per_tenant: usize,
+    /// The most admissions (calls of [`ReportStore::admit_all`]) of one tenant at once in this
+    /// replica; another waits at most [`ADMIT_WAIT`] for its turn, then is answered `503`. A
+    /// flood of refused requests of one tenant (each still takes a connection of the report
+    /// pool and the store's lock of the windows) so holds at most this many of the
+    /// [`store::REPORT_POOL_SIZE`] connections, and the other tenants keep the rest (Kimi review
+    /// of REPORT-LIM).
+    pub admits_per_tenant_at_once: usize,
 }
+
+/// How long an admission waits for its tenant's turn ([`ReportLimits::admits_per_tenant_at_once`]).
+pub const ADMIT_WAIT: Duration = Duration::from_secs(1);
 
 impl Default for ReportLimits {
     fn default() -> Self {
@@ -304,6 +314,7 @@ impl Default for ReportLimits {
             max_pending: MAX_PENDING,
             pending_per_tenant: 1000,
             windows_per_tenant: MAX_PENDING / 8,
+            admits_per_tenant_at_once: 1,
         }
     }
 }
@@ -411,8 +422,89 @@ pub struct ReportState {
     /// The codes, sessions and windows: shared by every replica in production (card
     /// GW-SHARED), in this process in tests.
     store: Arc<dyn ReportStore>,
+    /// The admissions of each tenant in progress in this replica.
+    admitting: Arc<InFlight>,
     code_ttl: Duration,
     session_ttl: Duration,
+}
+
+/// The answer of [`ReportState::admit_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// Counted in every bucket.
+    Counted,
+    /// A bucket (or a map) had no room: counted nowhere (`429`).
+    Limited,
+    /// The tenant's other admissions in this replica did not end within [`ADMIT_WAIT`]: not
+    /// asked, counted nowhere (`503`).
+    Busy,
+}
+
+/// The admissions in progress per tenant in this replica: a semaphore of each tenant that has
+/// one in progress or waiting. A tenant's entry goes when its last one ends, so the map holds
+/// only tenants with requests in progress.
+#[derive(Default)]
+struct InFlight(std::sync::Mutex<HashMap<TenantId, Arc<tokio::sync::Semaphore>>>);
+
+/// A turn of a tenant in [`InFlight`]; its end lets the next one in.
+struct Turn<'a> {
+    of: &'a InFlight,
+    tenant: TenantId,
+    semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl InFlight {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Arc<tokio::sync::Semaphore>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A turn of `tenant` when fewer than `at_once` of its turns are in progress, after a wait
+    /// of at most `wait`; `None` when no turn came.
+    async fn turn(&self, tenant: TenantId, at_once: usize, wait: Duration) -> Option<Turn<'_>> {
+        let semaphore = self
+            .map()
+            .entry(tenant)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(at_once.max(1))))
+            .clone();
+        let mut turn = Turn {
+            of: self,
+            tenant,
+            semaphore: Some(semaphore.clone()),
+            permit: None,
+        };
+        // On a timeout `turn` drops here, and with it the tenant's entry when nobody else
+        // holds it.
+        let permit = tokio::time::timeout(wait, semaphore.acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        turn.permit = Some(permit);
+        Some(turn)
+    }
+
+    /// The tenants with an entry (tests).
+    #[cfg(test)]
+    fn tenants(&self) -> usize {
+        self.map().len()
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.permit.take();
+        if let Some(semaphore) = self.semaphore.take() {
+            let mut map = self.of.map();
+            // Every holder and waiter clones the entry under the lock: only the map's and this
+            // turn's are left when nobody else is in progress or waiting.
+            if map
+                .get(&self.tenant)
+                .is_some_and(|s| Arc::ptr_eq(s, &semaphore) && Arc::strong_count(s) == 2)
+            {
+                map.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 impl ReportState {
@@ -422,6 +514,7 @@ impl ReportState {
             config: None,
             core: Arc::new(NoReportCore),
             store: Arc::new(MemoryReportStore::new()),
+            admitting: Arc::default(),
             code_ttl: CODE_TTL,
             session_ttl: SESSION_TTL,
         }
@@ -458,14 +551,24 @@ impl ReportState {
         self.config.as_ref().map(|c| c.platform_host.as_str())
     }
 
+    /// Counts one request of `tenant` in `scopes` and `visitors` ([`ReportStore::admit_all`]),
+    /// when the tenant's turn comes within [`ADMIT_WAIT`] ([`ReportLimits::admits_per_tenant_at_once`]).
     async fn admit_all(
         &self,
         tenant: TenantId,
         scopes: &[Bucket],
         visitors: &[Bucket],
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<Admit> {
         let limits = self.limits();
-        self.store
+        let Some(_turn) = self
+            .admitting
+            .turn(tenant, limits.admits_per_tenant_at_once, ADMIT_WAIT)
+            .await
+        else {
+            return Ok(Admit::Busy);
+        };
+        let counted = self
+            .store
             .admit_all(
                 tenant,
                 scopes,
@@ -474,7 +577,12 @@ impl ReportState {
                 limits.max_pending,
                 limits.windows_per_tenant,
             )
-            .await
+            .await?;
+        Ok(if counted {
+            Admit::Counted
+        } else {
+            Admit::Limited
+        })
     }
 
     fn limits(&self) -> ReportLimits {
@@ -717,8 +825,9 @@ pub async fn handoff(
     visitors.extend(by_address);
     let tenant = visit.tenant;
     match gw.reports.admit_all(tenant, &scopes, &visitors).await {
-        Ok(true) => {}
-        Ok(false) => return pages::rate_limited(site.look(), limits.window.as_secs()),
+        Ok(Admit::Counted) => {}
+        Ok(Admit::Limited) => return pages::rate_limited(site.look(), limits.window.as_secs()),
+        Ok(Admit::Busy) => return pages::unavailable(site.look()),
         Err(e) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the report store failed");
             return pages::unavailable(site.look());
@@ -1320,8 +1429,16 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
     visitors.extend(by_address);
     let admitted = gw.reports.admit_all(visit.tenant, &scopes, &visitors).await;
     match admitted {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(Admit::Counted) => {}
+        Ok(Admit::Busy) => {
+            release().await;
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "Reports are not available now.",
+            );
+        }
+        Ok(Admit::Limited) => {
             release().await;
             let mut r = error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1411,6 +1528,131 @@ mod tests {
         // capacity holds up to 20,000 rows a map, not more.
         assert!(l.max_pending <= 20_000);
         assert!(l.windows_per_tenant <= l.max_pending);
+        // An anonymous visitor has up to three windows, a code or a session one entry (review
+        // of REPORT-LIM, change 2).
+        assert!(l.windows_per_tenant >= l.pending_per_tenant);
+        // A flood of one tenant holds at most half the report pool of a replica (Kimi review
+        // of REPORT-LIM).
+        assert!(l.admits_per_tenant_at_once >= 1);
+        assert!(l.admits_per_tenant_at_once * 2 <= store::REPORT_POOL_SIZE as usize);
+    }
+
+    /// A store whose admissions take `delay` and that records how many of each tenant run at
+    /// once.
+    struct SlowStore {
+        delay: Duration,
+        running: std::sync::Mutex<HashMap<TenantId, usize>>,
+        most: std::sync::Mutex<HashMap<TenantId, usize>>,
+    }
+
+    #[async_trait]
+    impl ReportStore for SlowStore {
+        async fn put(
+            &self,
+            _: Kind,
+            _: [u8; 32],
+            _: TenantId,
+            _: String,
+            _: Duration,
+            _: usize,
+            _: usize,
+        ) -> StoreResult<bool> {
+            unreachable!()
+        }
+        async fn take_code(&self, _: [u8; 32]) -> StoreResult<Option<(TenantId, String)>> {
+            unreachable!()
+        }
+        async fn session(&self, _: [u8; 32]) -> StoreResult<Option<(TenantId, String)>> {
+            unreachable!()
+        }
+        async fn count_preview(&self, _: [u8; 32], _: u32) -> StoreResult<Preview> {
+            unreachable!()
+        }
+        async fn claim_session(&self, _: [u8; 32]) -> StoreResult<bool> {
+            unreachable!()
+        }
+        async fn release_session(&self, _: [u8; 32]) -> StoreResult<()> {
+            unreachable!()
+        }
+        async fn end_session(&self, _: [u8; 32]) -> StoreResult<()> {
+            unreachable!()
+        }
+        async fn admit_all(
+            &self,
+            tenant: TenantId,
+            _: &[Bucket],
+            _: &[Bucket],
+            _: Duration,
+            _: usize,
+            _: usize,
+        ) -> StoreResult<bool> {
+            {
+                let mut running = self.running.lock().unwrap();
+                let n = running.entry(tenant).or_default();
+                *n += 1;
+                let mut most = self.most.lock().unwrap();
+                let m = most.entry(tenant).or_default();
+                *m = (*m).max(*n);
+            }
+            tokio::time::sleep(self.delay).await;
+            *self.running.lock().unwrap().get_mut(&tenant).unwrap() -= 1;
+            // A flooded tenant is over its limit: refused, as a flood of refused requests.
+            Ok(false)
+        }
+        async fn sweep(&self, _: Duration) -> StoreResult<u64> {
+            Ok(0)
+        }
+    }
+
+    /// Kimi review of REPORT-LIM: a flood of one tenant's requests (refused by the limits, but
+    /// each one a call of the store) runs one at a time in a replica; the rest wait at most
+    /// [`ADMIT_WAIT`] and are answered `Busy` without a call of the store, and another tenant's
+    /// admission does not wait for the flood.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_tenants_flood_takes_one_turn_at_a_time() {
+        let store = Arc::new(SlowStore {
+            delay: ADMIT_WAIT * 3,
+            running: Default::default(),
+            most: Default::default(),
+        });
+        let config = ReportConfig::of_platform_url("https://ruum.localhost").unwrap();
+        let state =
+            Arc::new(ReportState::new(config, Arc::new(NoReportCore)).with_store(store.clone()));
+        let (flooded, other) = (TenantId::new(), TenantId::new());
+        let flood: Vec<_> = (0..16)
+            .map(|_| {
+                let state = state.clone();
+                tokio::spawn(async move { state.admit_all(flooded, &[], &[]).await.unwrap() })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            state.admit_all(other, &[], &[]).await.unwrap(),
+            Admit::Limited,
+            "the other tenant's store call"
+        );
+        assert!(
+            started.elapsed() < ADMIT_WAIT * 3 + ADMIT_WAIT / 2,
+            "the other tenant waited for the flood: {:?}",
+            started.elapsed()
+        );
+        let mut answers = Vec::new();
+        for f in flood {
+            answers.push(f.await.unwrap());
+        }
+        let asked = answers.iter().filter(|a| **a == Admit::Limited).count();
+        let busy = answers.iter().filter(|a| **a == Admit::Busy).count();
+        assert_eq!((asked, busy), (1, 15), "{answers:?}");
+        assert_eq!(store.most.lock().unwrap().get(&flooded), Some(&1));
+        // No entry is left when no admission is in progress.
+        assert_eq!(state.admitting.tenants(), 0);
+        // The tenant's turn comes again.
+        assert_eq!(
+            state.admit_all(flooded, &[], &[]).await.unwrap(),
+            Admit::Limited
+        );
+        assert_eq!(state.admitting.tenants(), 0);
     }
 
     #[test]

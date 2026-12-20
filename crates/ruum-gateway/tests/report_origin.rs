@@ -1267,3 +1267,90 @@ async fn address_buckets_are_shared_and_hold_no_address(pool: sqlx::PgPool) {
         }
     }
 }
+
+/// Kimi review of REPORT-LIM: one client floods a tenant's handoff past its address limit
+/// (every request is refused, but each one is a call of the shared store and takes its lock),
+/// while a visitor of another tenant gets a handoff, a session and files a report on the same
+/// replica, through the store's own small pool. The flood holds at most one of the pool's
+/// connections at a time (`ReportLimits::admits_per_tenant_at_once`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_flood_of_one_tenant_never_stops_another_tenants_reports(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32])
+            .unwrap();
+    let report_pool = PgReportStore::pool_options()
+        .connect_with(PgReportStore::connect_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_address: 1,
+            ..ReportLimits::default()
+        }),
+        report_store: Some(Arc::new(PgReportStore::new(report_pool, &tokens))),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, flooded) = public_app(&w, "plaza", "board").await;
+    let (b, other) = public_app(&w, "market", "stall").await;
+    // The flooding client uses up its address's allowance first.
+    assert_eq!(
+        handoff_from(&w, &flooded, "198.51.100.66", "").await.status,
+        302
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood: Vec<_> = (0..32)
+        .map(|_| {
+            let (addr, host, stop) = (w.gateway, flooded.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let st = state();
+                    let r = send_at(
+                        addr,
+                        Req::get(&host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+                            .header("Sec-Fetch-Mode", "navigate")
+                            .header("Sec-Fetch-Dest", "document")
+                            .header("X-Forwarded-For", "198.51.100.66"),
+                    )
+                    .await;
+                    seen.push(r.status);
+                }
+                seen
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Another tenant's visitor reports while the flood goes on.
+    let started = std::time::Instant::now();
+    assert_eq!(
+        report_from(&w, &other, "203.0.113.5", "203.0.113.5").await,
+        201
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the other tenant's report waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        flood.iter().any(|f| !f.is_finished()),
+        "the flood ended before the report"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut refused = 0;
+    for f in flood {
+        for status in f.await.unwrap() {
+            // Refused by the address limit (429) or not given a turn (503); never let through.
+            assert!(
+                matches!(status, 429 | 503),
+                "a flooded handoff answered {status}"
+            );
+            refused += 1;
+        }
+    }
+    assert!(refused > 32, "the flood sent {refused} requests");
+    assert_eq!(w.app_reports(&b).await.unwrap().len(), 1);
+}

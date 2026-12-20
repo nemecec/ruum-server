@@ -24,6 +24,7 @@
 use axum::http::HeaderMap;
 use ruum_core::TenantId;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether `ip` is a local proxy in front of the gateway (loopback or private).
 fn is_proxy(ip: IpAddr) -> bool {
@@ -33,12 +34,25 @@ fn is_proxy(ip: IpAddr) -> bool {
     }
 }
 
-/// The client address of a request whose connection peer is `peer` (`None` when the gateway
-/// does not know the peer: a router without connection info).
-pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+/// Where the client address of a request came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The connection's peer, a public address: the client itself.
+    Peer,
+    /// The last `X-Forwarded-For` address that a local proxy added.
+    Forwarded,
+    /// A local proxy sent no usable `X-Forwarded-For`, so the proxy's own address counts. On
+    /// the laptop stack (no proxy) that is right; behind the edge it means every anonymous
+    /// client of a tenant shares one bucket (review of REPORT-LIM, change 1).
+    ProxyItself,
+}
+
+/// The client address of a request whose connection peer is `peer` and where it came from
+/// (`None` when the gateway does not know the peer: a router without connection info).
+pub fn client(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Source)> {
     let peer = peer?;
     if !is_proxy(peer) {
-        return Some(peer.to_canonical());
+        return Some((peer.to_canonical(), Source::Peer));
     }
     let forwarded = headers
         .get_all("x-forwarded-for")
@@ -47,7 +61,47 @@ pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> 
         .flat_map(|v| v.split(','))
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
         .next_back();
-    Some(forwarded.unwrap_or(peer).to_canonical())
+    Some(match forwarded {
+        Some(addr) => (addr.to_canonical(), Source::Forwarded),
+        None => (peer.to_canonical(), Source::ProxyItself),
+    })
+}
+
+/// The seconds since the Unix epoch of the last warning of [`Source::ProxyItself`].
+static LAST_PROXY_WARNING: AtomicU64 = AtomicU64::new(0);
+
+/// How often [`client_addr`] warns of [`Source::ProxyItself`] at most.
+pub const PROXY_WARNING_EVERY: u64 = 60;
+
+/// Whether a warning is due at `now` (seconds) when the last one was at `*last`: at most one
+/// each [`PROXY_WARNING_EVERY`] seconds, also with many threads.
+fn warning_due(last: &AtomicU64, now: u64) -> bool {
+    let before = last.load(Ordering::Relaxed);
+    (before == 0 || now >= before.saturating_add(PROXY_WARNING_EVERY))
+        && last
+            .compare_exchange(before, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// The text of the warning of [`Source::ProxyItself`] (no address). The staging checks look for
+/// it in the gateway's log (`panel/review-reportlim-fix.md`).
+pub const PROXY_WARNING: &str = "a report request came from a local proxy without a usable \
+    X-Forwarded-For: anonymous clients share the proxy's address buckets";
+
+/// [`client`] without the source. It logs [`PROXY_WARNING`] (at most once a minute, no
+/// address) when a local proxy sent no usable `X-Forwarded-For`.
+pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+    let (addr, source) = client(peer, headers)?;
+    if source == Source::ProxyItself {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if warning_due(&LAST_PROXY_WARNING, now) {
+            tracing::warn!(target: "ruum::gateway", "{PROXY_WARNING}");
+        }
+    }
+    Some(addr)
 }
 
 /// A prefix of an address that a bucket counts.
@@ -156,6 +210,52 @@ mod tests {
             Some(ip("203.0.113.7"))
         );
         assert_eq!(client_addr(None, &xff("203.0.113.7")), None);
+    }
+
+    /// Review of REPORT-LIM, change 1: which path gives the address. Only a local proxy
+    /// without a usable header falls back to the proxy itself (and warns).
+    #[test]
+    fn the_source_of_the_address_is_known() {
+        assert_eq!(
+            client(Some(ip("203.0.113.9")), &xff("198.51.100.1")),
+            Some((ip("203.0.113.9"), Source::Peer))
+        );
+        assert_eq!(
+            client(Some(ip("203.0.113.9")), &HeaderMap::new()),
+            Some((ip("203.0.113.9"), Source::Peer))
+        );
+        assert_eq!(
+            client(Some(ip("10.0.0.1")), &xff("203.0.113.7")),
+            Some((ip("203.0.113.7"), Source::Forwarded))
+        );
+        // A client's garbage before the proxy's entry: still the proxy's entry.
+        assert_eq!(
+            client(Some(ip("10.0.0.1")), &xff("unknown, 203.0.113.7")),
+            Some((ip("203.0.113.7"), Source::Forwarded))
+        );
+        for headers in [HeaderMap::new(), xff("not-an-address"), xff("")] {
+            assert_eq!(
+                client(Some(ip("10.0.0.1")), &headers),
+                Some((ip("10.0.0.1"), Source::ProxyItself))
+            );
+        }
+        assert_eq!(
+            client(Some(ip("::1")), &HeaderMap::new()),
+            Some((ip("::1"), Source::ProxyItself))
+        );
+        assert_eq!(client(None, &HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_proxy_warning_comes_at_most_once_a_minute() {
+        let last = AtomicU64::new(0);
+        assert!(warning_due(&last, 1_000));
+        assert!(!warning_due(&last, 1_000));
+        assert!(!warning_due(&last, 1_000 + PROXY_WARNING_EVERY - 1));
+        assert!(warning_due(&last, 1_000 + PROXY_WARNING_EVERY));
+        assert!(!warning_due(&last, 1_000 + PROXY_WARNING_EVERY + 1));
+        // The message names no address.
+        assert!(!PROXY_WARNING.chars().any(|c| c.is_ascii_digit()));
     }
 
     #[test]

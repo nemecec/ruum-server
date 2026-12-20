@@ -856,7 +856,11 @@ do not federate in the first version of federation (typed nodes are read-only pl
   never the address. Codes and report sessions have a share per workspace (1,000 of 20,000, so
   20 workspaces must hold their whole share to fill a map); a full map lets go only the
   requester's own oldest entry, or refuses only the requester (`429`), never another workspace's
-  entry (T-234). A non-empty `screenshot` or
+  entry (T-234). A replica runs one admission of a workspace at a time (another waits at most
+  1 s, then `503`), so a flood of refused requests of one workspace holds at most one of the
+  report pool's four connections. A local proxy without a usable `X-Forwarded-For` makes the
+  gateway log "a report request came from a local proxy without a usable X-Forwarded-For"
+  (at most once a minute): then all anonymous clients share one address bucket. A non-empty `screenshot` or
   `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue
   (`view` on the app's issues folder) gets a receipt token and no issue ID. A signed-in outsider
   may report on a public, live and approved app (with the pairwise subject). A report takes only
