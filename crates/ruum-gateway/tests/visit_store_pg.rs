@@ -347,6 +347,27 @@ async fn the_visit_put_bounds_its_inputs(pool: PgPool) {
     .fetch_one(&pool)
     .await;
     assert!(r.is_err(), "mismatched arrays");
+    // Kimi review of REPORT-5, finding 2: only under read committed, where each count sees the
+    // rows of the writer before (an older snapshot would let the bounds slip).
+    for level in ["repeatable read", "serializable"] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "set transaction isolation level {level}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query_scalar::<_, i32>(
+            "select ruum_gateway_visit_put(array[$1]::uuid[], array[$2]::bytea[], \
+             array[1]::smallint[], array['\\x01'::bytea], 1000, 10, 10)",
+        )
+        .bind(t)
+        .bind(vec![4u8; 32])
+        .fetch_one(&mut *tx)
+        .await;
+        assert_eq!(code(r).as_deref(), Some("25001"), "{level}");
+        tx.rollback().await.unwrap();
+    }
     assert_eq!(put(512, v.clone(), 1, vec![1; 8], 1000).await.unwrap(), 512);
     // The visit kept its newest 64 traces only.
     let n: i64 = sqlx::query_scalar("select count(*) from ruum_gateway_visit_get($1, $2)")

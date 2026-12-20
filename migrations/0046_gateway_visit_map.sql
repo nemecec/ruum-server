@@ -96,6 +96,12 @@ begin
        or p_max is null or p_tenant_max is null then
         raise exception 'ruum_gateway_visit_put: bad input' using errcode = '22023';
     end if;
+    -- The counts below hold only when each statement sees the rows that the writer before it
+    -- committed: under repeatable read or serializable the caller's snapshot is older than the
+    -- lock, and the bounds would not hold (Kimi review of REPORT-5, finding 2).
+    if current_setting('transaction_isolation') <> 'read committed' then
+        raise exception 'ruum_gateway_visit_put: read committed only' using errcode = '25001';
+    end if;
     -- At most 200,000 rows in all, whatever the caller asks.
     v_max := least(greatest(p_max, 1), 200000);
     v_tenant_max := least(greatest(p_tenant_max, 1), v_max);

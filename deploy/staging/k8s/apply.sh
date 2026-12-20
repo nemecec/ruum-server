@@ -32,6 +32,18 @@ if { : <&3; } 2>/dev/null; then
   IFS= read -r -u 3 kek_in || true
   exec 3<&-
 fi
+# The gateway's telemetry credential comes on file descriptor 4 (steps.sh platform), never in the
+# environment, for the same reason (Kimi review of REPORT-5, finding 1). fd 4 is closed at once.
+if [[ -n "${STG_GATEWAY_TELEMETRY_TOKEN+x}" ]]; then
+  printf 'error: %s\n' "STG_GATEWAY_TELEMETRY_TOKEN is set in the environment; it must come on file descriptor 4 (steps.sh platform)" >&2
+  exit 1
+fi
+unset gwt_in
+gwt_in=""
+if { : <&4; } 2>/dev/null; then
+  IFS= read -r -u 4 gwt_in || true
+  exec 4<&-
+fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STG="$(cd "$HERE/.." && pwd)"
 # shellcheck source=../versions.env
@@ -66,8 +78,7 @@ for n in SCW_BACKUP_ACCESS_KEY SCW_BACKUP_SECRET_KEY HETZNER_S3_ACCESS_KEY HETZN
   STG_SPICEDB_PRESHARED_KEY STG_RUUM_TOKEN_SIGNING_KEY STG_RUUM_CONTENT_SIGNING_KEY \
   STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_NATS_RUUM_PASSWORD STG_ALLOWED_EMAILS \
   SCW_DEFAULT_PROJECT_ID SCW_SMTP_SECRET_KEY \
-  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY \
-  STG_GATEWAY_TELEMETRY_TOKEN; do
+  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
   [[ -n "${!n:-}" ]] || die "$n is missing (secrets-push.sh sends it; steps.sh platform computes STG_EGRESS_DENY)"
 done
 # EGRESS_DENY of the egress proxy: comma-separated addresses or CIDR prefixes, nothing else.
@@ -247,10 +258,14 @@ printf 'database-url=postgres://ruum_gateway:%s@pg-rw.data.svc.cluster.local:543
 # REPORT-5, backlog O-65): one file in the gateway pods (RUUM_GATEWAY_TELEMETRY_TOKEN_FILE) and the
 # same file in the server pods (the server's RUUM_GATEWAY_TELEMETRY_TOKEN_FILE checks it). Without
 # it the gateway's report calls fail closed ("no gateway credential for reports"). It does not
-# turn the report widget on: that is reports.widgetEnabled of charts/ruum (decision P-204).
-[[ "$STG_GATEWAY_TELEMETRY_TOKEN" =~ ^[A-Za-z0-9]{32,128}$ ]] ||
+# turn the report widget on: that is reports.widgetEnabled of charts/ruum (decision P-204). The
+# value came on fd 4 (gwt_in, above); printf is a builtin, so it is in no argument list.
+[[ -n "$gwt_in" ]] ||
+  die "STG_GATEWAY_TELEMETRY_TOKEN did not come on file descriptor 4 (deploy/staging/secrets-init.sh makes it; secrets-push.sh platform sends it)"
+[[ "$gwt_in" =~ ^[A-Za-z0-9]{32,128}$ ]] ||
   die "STG_GATEWAY_TELEMETRY_TOKEN is not 32 to 128 letters and digits (deploy/staging/secrets-init.sh makes it)"
-printf 'token=%s\n' "$STG_GATEWAY_TELEMETRY_TOKEN" | secret ruum ruum-gateway-telemetry
+printf 'token=%s\n' "$gwt_in" | secret ruum ruum-gateway-telemetry
+unset gwt_in
 # The gateway holds no object store key (decision 0008-4): the core signs short-lived links to
 # static files. A Secret ruum/ruum-gateway-s3 of an earlier release goes.
 k -n ruum delete secret ruum-gateway-s3 --ignore-not-found >/dev/null

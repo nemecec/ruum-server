@@ -359,6 +359,9 @@ impl VisitMap {
 /// The most entries that wait in [`Visits`] for the shared visit map (card REPORT-5): more are
 /// dropped (counted), so a stuck store never grows the gateway's memory.
 pub const OUTBOX_MAX: usize = 8192;
+/// The most waiting entries of one tenant (an eighth of [`OUTBOX_MAX`]), so one busy tenant
+/// cannot fill the outbox for the others (Kimi review of REPORT-5).
+pub const OUTBOX_PER_TENANT: usize = OUTBOX_MAX / 8;
 
 /// One entry of a visit for the shared visit map (card REPORT-5, backlog T-325): the hash of the
 /// visit cookie ([`credential_key`]), never the cookie, and a trace or a raw-copy locator.
@@ -375,11 +378,23 @@ pub enum VisitEntry {
     Record(VisitRecord),
 }
 
-/// The entries that wait for the shared visit map (only while it is on).
+impl VisitEntry {
+    /// The tenant the entry was recorded for.
+    pub fn tenant(&self) -> ruum_core::TenantId {
+        match self {
+            VisitEntry::Trace(t) => t.site.tenant,
+            VisitEntry::Record(r) => r.site.tenant,
+        }
+    }
+}
+
+/// The entries that wait for the shared visit map (only while it is on), bounded in all and per
+/// tenant.
 #[derive(Default)]
 struct Outbox {
     on: bool,
     queue: VecDeque<Outgoing>,
+    per_tenant: HashMap<ruum_core::TenantId, usize>,
     dropped: u64,
 }
 
@@ -388,11 +403,29 @@ impl Outbox {
         if !self.on {
             return;
         }
-        if self.queue.len() >= OUTBOX_MAX {
+        let tenant = item.entry.tenant();
+        let mine = self.per_tenant.get(&tenant).copied().unwrap_or(0);
+        if self.queue.len() >= OUTBOX_MAX || mine >= OUTBOX_PER_TENANT {
             self.dropped += 1;
             return;
         }
+        self.per_tenant.insert(tenant, mine + 1);
         self.queue.push_back(item);
+    }
+
+    fn take(&mut self, n: usize) -> Vec<Outgoing> {
+        let n = n.min(self.queue.len());
+        let out: Vec<Outgoing> = self.queue.drain(..n).collect();
+        for o in &out {
+            let tenant = o.entry.tenant();
+            if let Some(c) = self.per_tenant.get_mut(&tenant) {
+                *c -= 1;
+                if *c == 0 {
+                    self.per_tenant.remove(&tenant);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -439,9 +472,7 @@ impl Visits {
 
     /// Takes at most `n` waiting entries, oldest first.
     pub fn take_outgoing(&self, n: usize) -> Vec<Outgoing> {
-        let mut o = self.outbox.lock().expect("outbox lock");
-        let n = n.min(o.queue.len());
-        o.queue.drain(..n).collect()
+        self.outbox.lock().expect("outbox lock").take(n)
     }
 
     /// How many entries the outbox dropped because it was full.
@@ -639,10 +670,29 @@ mod tests {
             }
             other => panic!("a trace, not {other:?}"),
         }
-        for i in 0..(OUTBOX_MAX + 3) {
+        // One tenant holds at most its share; another tenant still gets in.
+        for i in 0..(OUTBOX_PER_TENANT + 3) {
             m.record(&v, None, site, format!("{i:032x}"));
         }
         assert_eq!(m.outgoing_dropped(), 3);
+        let other = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            ..site
+        };
+        m.record(&v, None, other, format!("{:032x}", 1));
+        assert_eq!(m.outgoing_dropped(), 3);
+        assert_eq!(m.take_outgoing(usize::MAX).len(), OUTBOX_PER_TENANT + 1);
+        // Taken entries free the share again; the whole outbox is bounded too.
+        for t in 0..9 {
+            let s = VisitSite {
+                tenant: ruum_core::TenantId::new(),
+                ..site
+            };
+            for i in 0..OUTBOX_PER_TENANT {
+                m.record(&v, None, s, format!("{:032x}", t * OUTBOX_PER_TENANT + i));
+            }
+        }
+        assert_eq!(m.outgoing_dropped(), 3 + OUTBOX_PER_TENANT as u64);
         assert_eq!(m.take_outgoing(usize::MAX).len(), OUTBOX_MAX);
     }
 }
