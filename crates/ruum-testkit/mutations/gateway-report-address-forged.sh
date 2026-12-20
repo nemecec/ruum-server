@@ -2,6 +2,6 @@
 # request (card REPORT-LIM, backlog T-233). Security rule: only a local proxy's header counts.
 DESCRIPTION="the report client address trusts a client's X-Forwarded-For"
 FILE="crates/ruum-gateway/src/reports/address.rs"
-PERL='s/    if !is_proxy\(peer\) \{\n        return Some\(peer\.to_canonical\(\)\);/    if false \&\& !is_proxy(peer) {\n        return Some(peer.to_canonical());/'
+PERL='s/    if !is_proxy\(peer\) \{\n        return Some\(\(peer\.to_canonical\(\), Source::Peer\)\);/    if false \&\& !is_proxy(peer) {\n        return Some((peer.to_canonical(), Source::Peer));/'
 TESTS="-p ruum-gateway --lib"
 PLACEHOLDER=0
