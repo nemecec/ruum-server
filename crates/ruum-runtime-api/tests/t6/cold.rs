@@ -925,3 +925,87 @@ async fn a_held_call_mark_counts_only_for_its_own_call() {
         "the held call with its mark: {last:?}"
     );
 }
+
+/// Two core replicas (Kimi review of LIMITS-3, round 3, finding 2): the runtime API's
+/// questions of one held call may reach either replica. Both read the same stores and tenant
+/// keys, and each has its own rate windows and taken marks (as two processes). The call's
+/// questions alternate between the replicas, with a rate of 1 per replica: only the first
+/// question counts. Both replicas give the same next mark for a mark, each takes a mark once,
+/// and a mark taken on both counts on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_goes_on_across_core_replicas() {
+    use ruum_core::apps::call_rates::AppCallLimiter;
+    use ruum_core::apps::call_rates::held::HeldCallMark;
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery, Caller};
+    use ruum_core::identity::app_sign_in::AppEnv;
+    let c = cold_world(Caps::default()).await;
+    let (sa, _, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    c.driver.set_delay(Duration::from_secs(30));
+    let mut sa_services = w.state.services.clone();
+    sa_services.app_calls = Arc::new(AppCallLimiter::new(1));
+    let mut sb_services = w.state.services.clone();
+    sb_services.app_calls = Arc::new(AppCallLimiter::new(1));
+    let a = RuntimeApiService::new(&sa_services);
+    let b = RuntimeApiService::new(&sb_services);
+    let question = |held: Option<HeldCallMark>| ApiCallQuery {
+        caller: Caller {
+            tenant_id: sa.tenant,
+            app_id: sa.app,
+            principal: sa.app.0,
+            deployment_id: sa.live,
+            environment: AppEnv::Live,
+        },
+        binding: "orders".into(),
+        api: "api".into(),
+        delegation: None,
+        status_after: true,
+        held,
+    };
+    let starting = |a: ApiCallAnswer, what: &str| match a {
+        ApiCallAnswer::Starting { held: Some(m) } => m,
+        other => panic!("{what}: {other:?}"),
+    };
+    // The first check counts on replica a (1 of 1).
+    let first = starting(a.call_api(&question(None)).await.unwrap(), "the first");
+    // The chain alternates b, a, b, a, b: no question counts on either replica.
+    let mut marks = vec![first.clone()];
+    for i in 0..5 {
+        let core = if i % 2 == 0 { &b } else { &a };
+        let last = marks.last().unwrap().clone();
+        let next = starting(
+            core.call_api(&question(Some(last))).await.unwrap(),
+            &format!("question {i} with the mark"),
+        );
+        marks.push(next);
+    }
+    // Replica a never took the first mark: it takes it once and gives the same next mark as
+    // replica b gave.
+    let again = starting(
+        a.call_api(&question(Some(first.clone()))).await.unwrap(),
+        "the first mark on a",
+    );
+    assert!(again == marks[1], "both replicas give the same next mark");
+    // Taken on both replicas: it counts on each, and both rates are used up.
+    let a2 = a.call_api(&question(Some(first.clone()))).await.unwrap();
+    assert!(
+        matches!(a2, ApiCallAnswer::RateLimited { .. }),
+        "the first mark again on a: {a2:?}"
+    );
+    starting(
+        b.call_api(&question(Some(first.clone()))).await.unwrap(),
+        "the first mark again on b (counts: 1 of 1)",
+    );
+    let b2 = b.call_api(&question(Some(first))).await.unwrap();
+    assert!(
+        matches!(b2, ApiCallAnswer::RateLimited { .. }),
+        "the first mark a third time on b: {b2:?}"
+    );
+    // The held call goes on with its last mark on either replica.
+    let last = marks.last().unwrap().clone();
+    starting(
+        a.call_api(&question(Some(last))).await.unwrap(),
+        "the held call on a with its last mark",
+    );
+}

@@ -344,6 +344,76 @@ async fn a_copy_and_a_downgrade_are_serialized(s: Services) {
     );
 }
 
+/// Review of LIMITS-3, required change 2: a folder copy with an app and a file with content
+/// goes through on both stores. The in-memory node store drops the limit lock before it copies
+/// the content (the in-memory content store takes the same lock for the storage quota, and it
+/// cannot be taken twice); the Postgres node store copies the content in the copy's own
+/// transaction, under the lock. Expect the copy, the file's content in it, and one more app.
+async fn a_folder_copy_with_content_and_an_app(s: Services) {
+    let space = Space::new(&s, "content").await;
+    let site = space.folder(&s, space.root, "Site").await;
+    space.app(&s, site, "Shop").await;
+    let notes = s
+        .nodes
+        .create(
+            &space.ctx(),
+            NewNode {
+                parent_id: site,
+                name: "notes.txt".into(),
+                kind: NodeKind::File,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    s.transfers
+        .put_content(
+            &space.ctx(),
+            notes,
+            bytes::Bytes::from_static(b"water the lilies"),
+            Some("text/plain".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let before = s.apps.plan_count(space.tenant).await.unwrap();
+    let copied = tokio::time::timeout(Duration::from_secs(25), space.copy(&s, site, "Site copy"))
+        .await
+        .expect("the copy does not wait for its own limit lock")
+        .expect("a folder copy with an app and a file fits Free");
+    assert_eq!(s.apps.plan_count(space.tenant).await.unwrap(), before + 1);
+    let children = s
+        .nodes
+        .list_children(&space.ctx(), copied, Default::default(), Default::default())
+        .await
+        .unwrap()
+        .items;
+    let file = children
+        .iter()
+        .find(|n| n.name == "notes.txt")
+        .expect("the file is in the copy");
+    assert!(file.head_version.is_some(), "the copied file has a head");
+    let c = s
+        .transfers
+        .open_content(&space.ctx(), file.id, None, None)
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut body = c.body;
+    while let Some(p) = futures::StreamExt::next(&mut body).await {
+        out.extend_from_slice(&p.unwrap());
+    }
+    assert_eq!(out, b"water the lilies");
+    assert!(
+        children.iter().any(|n| n.name == "Shop"),
+        "the app is in the copy: {children:?}"
+    );
+}
+
 /// The Postgres stores of nodes, typed nodes, journal, identity and tenants, apps and
 /// databases over `pool` (the in-memory engines and authz), wired as `ruum-server` wires them:
 /// the database area builds the provider registry and gives the node store its hooks, then the
@@ -370,6 +440,20 @@ fn pg_services_with(pool: sqlx::PgPool, hooks: Option<Arc<HooksAfter>>) -> Servi
         crate::nodes::NodeStore::set_typed_hooks(&*nodes, h.clone());
     }
     s.nodes = nodes;
+    // The Postgres content store, as `blobs::setup::install_postgres` wires it: the Postgres
+    // node store copies file content in its own transaction (`blobs::postgres::copy_head`).
+    let blobs: Arc<dyn crate::blobs::BlobStore> =
+        Arc::new(crate::blobs::memory::MemoryBlobStore::default());
+    let content = Arc::new(crate::blobs::postgres::PgContentStore::new(
+        pool.clone(),
+        s.authz.clone(),
+        s.nodes.clone(),
+        blobs.clone(),
+        crate::blobs::ContentSigner::random(),
+    ));
+    s.blobs = blobs;
+    s.transfers = content.clone();
+    s.versions = content;
     let typed = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
         pool.clone(),
     ));
@@ -531,6 +615,11 @@ mod memory_impl {
     async fn a_copy_and_a_downgrade_are_serialized() {
         super::a_copy_and_a_downgrade_are_serialized(super::memory_services()).await;
     }
+
+    #[tokio::test]
+    async fn a_folder_copy_with_content_and_an_app() {
+        super::a_folder_copy_with_content_and_an_app(super::memory_services()).await;
+    }
 }
 
 mod postgres_impl {
@@ -564,6 +653,17 @@ mod postgres_impl {
     ) {
         crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
             super::a_copy_and_a_downgrade_are_serialized(super::pg_services(pool)).await
+        })
+        .await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_folder_copy_with_content_and_an_app(
+        _opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+            super::a_folder_copy_with_content_and_an_app(super::pg_services(pool)).await
         })
         .await;
     }

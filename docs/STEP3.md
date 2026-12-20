@@ -1089,9 +1089,16 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   row). The binding check runs at every question, so a revoked binding stops a held call. Only
   the first question counts against the caller's rate (card LIMITS-3, T-312): the core's
   `starting` answer carries a held-call mark (a keyed MAC bound to that check: tenant, caller
-  app, principal, deployment, binding and API; valid 35 s, key derived from the tenant key), the
-  runtime API sends it with the later questions of the call, and a question with a valid mark
-  is not counted again; any other question counts. A called app that refuses connections now
+  app, principal, deployment, binding and API; valid 35 s from the first check), the runtime
+  API sends it with the next question of the call, and a question with a valid mark is not
+  counted again; any other question counts. Each mark has a nonce and is single use in each
+  core process: a `starting` answer to a marked question gives the next mark of the chain (the
+  next question number, the same end of life, a nonce derived from the last one with the key),
+  at most 40 uncounted questions per counted check (`MAX_HELD_QUESTIONS`). The MAC key is
+  derived from the tenant key and the caller app, so every core replica checks the marks of the
+  others and gives the same next mark; each replica keeps the nonces it took (at most 65,536,
+  fail closed when full), so a chain gives at most 40 uncounted questions per replica. A mark
+  used again in the same process, forged, expired or for another call counts. A called app that refuses connections now
   gives `504` after the deadline instead of `502` at once. `contracts/apps/README.md` tells app
   authors to give a bound call a client timeout above 35 s, and that a binding path is relative
   to the app node (the web UI puts it inside the app's folder; an API binding targets the called

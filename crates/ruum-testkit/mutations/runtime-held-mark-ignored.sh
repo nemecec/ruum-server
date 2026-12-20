@@ -3,6 +3,6 @@
 # calls during a long wake do not use up the caller's rate for its other calls.
 DESCRIPTION="the core ignores the held-call mark"
 FILE="crates/ruum-core/src/apps/runtime_api.rs"
-PERL='s/\.and_then\(\|mark\| marks\.take\(&bound, mark, crate::now\(\)\)\);/.and_then(|_| None::<crate::apps::call_rates::held::Taken>);/'
+PERL='s/\(Some\(mark\), Some\(key\)\) => marks\.take\(key, &bound, mark, crate::now\(\)\),/(Some(_), Some(_)) => None,/'
 TESTS="-p ruum-runtime-api --test t6_world cold::held_calls_do_not_use_up_the_callers_rate -- --exact"
 PLACEHOLDER=0

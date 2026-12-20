@@ -19,7 +19,7 @@
 //! replaced by a measured limit chosen with the person (a backlog row of run 32).
 //!
 //! A held call (card INT-COLD) counts once: the later questions of the call carry a held-call
-//! mark of this process ([`held`], card LIMITS-3, backlog T-312).
+//! mark that every replica checks ([`held`], card LIMITS-3, backlog T-312).
 
 pub mod held;
 
@@ -50,7 +50,7 @@ struct Window {
 pub struct AppCallLimiter {
     limit: AtomicU32,
     windows: Mutex<HashMap<(TenantId, Uuid), Window>>,
-    /// The held-call marks of this process (card LIMITS-3).
+    /// The held-call marks that this process took (card LIMITS-3).
     held: held::HeldCalls,
 }
 
@@ -69,7 +69,7 @@ impl AppCallLimiter {
         }
     }
 
-    /// The held-call marks of this process ([`held`]).
+    /// The held-call marks that this process took ([`held`]).
     pub fn held(&self) -> &held::HeldCalls {
         &self.held
     }

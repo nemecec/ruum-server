@@ -1856,24 +1856,48 @@ impl RuntimeApiService {
     /// audit log (no record, no call; card G-3c), and gives the runtime API the call's ticket.
     /// The called app's telemetry row is written when the runtime API sends the ticket back with
     /// the call's final status ([`Self::call_done`]).
+    /// The key of the held-call marks of the caller (card LIMITS-3,
+    /// [`crate::apps::call_rates::held::mark_key`]): the same on every core replica. `None`
+    /// when the tenant key cannot be read: the question counts, and the `starting` answer has
+    /// no mark (the next question counts too, as before the card).
+    async fn held_mark_key(&self, c: &Caller) -> Option<[u8; 32]> {
+        use crate::apps::call_rates::held::mark_key;
+        match self.s.tenant_keys.tenant_key(c.tenant_id).await {
+            Ok(k) => Some(mark_key(k.as_bytes(), c.app_id)),
+            Err(e) => {
+                tracing::warn!(
+                    target: "ruum::runtime_api",
+                    tenant = %c.tenant_id,
+                    error = %e,
+                    "held-call mark: the tenant key could not be read; the question counts"
+                );
+                None
+            }
+        }
+    }
+
     pub async fn call_api(&self, q: &ApiCallQuery) -> Result<ApiCallAnswer> {
         use crate::apps::runtime_tokens::CallTicketClaims;
         use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
         use crate::runtime::Environment as RuntimeEnv;
         use crate::telemetry::SourceIdentity;
-        // A question of a held call with a mark of this process, for this call, not used
-        // before, does not count against the rate again (card LIMITS-3, T-312); any other
-        // question counts.
+        // A question of a held call with a mark of the caller's key, for this call, that this
+        // process did not take before, does not count against the rate again (card LIMITS-3,
+        // T-312); any other question counts. The tenant key is read only for a mark.
         let bound = crate::apps::call_rates::held::Bound {
             caller: &q.caller,
             binding: &q.binding,
             api: &q.api,
         };
         let marks = self.s.app_calls.held();
-        let taken = q
-            .held
-            .as_ref()
-            .and_then(|mark| marks.take(&bound, mark, crate::now()));
+        let mut mark_key = None;
+        if q.held.is_some() {
+            mark_key = self.held_mark_key(&q.caller).await;
+        }
+        let taken = match (&q.held, &mark_key) {
+            (Some(mark), Some(key)) => marks.take(key, &bound, mark, crate::now()),
+            _ => None,
+        };
         let held = taken.is_some();
         let auth = match self
             .authorize_api_binding(
@@ -1910,10 +1934,13 @@ impl RuntimeApiService {
                         UpstreamAnswer::Starting => {
                             // The next question sends a mark (card LIMITS-3): the next of
                             // this call's chain, or the first one after a counted check.
-                            let held = match taken {
-                                Some(t) => marks.next(&bound, t),
-                                None => Some(marks.first(&bound, crate::now())),
-                            };
+                            if mark_key.is_none() {
+                                mark_key = self.held_mark_key(&q.caller).await;
+                            }
+                            let held = mark_key.and_then(|key| match taken {
+                                Some(t) => marks.next(&key, &bound, t),
+                                None => Some(marks.first(&key, &bound, crate::now())),
+                            });
                             return Ok(ApiCallAnswer::Starting { held });
                         }
                         UpstreamAnswer::OverLimit => return Ok(ApiCallAnswer::OverLimit),
