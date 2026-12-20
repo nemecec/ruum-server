@@ -70,8 +70,9 @@ require_apply() {
 # Names whose value never goes into an environment: read_secrets keeps them in a shell variable
 # that is not exported, and the step hands the value to its script on file descriptor 3. An
 # exported value would reach every child process (tofu, kubectl, helm, cosign) and
-# /proc/<pid>/environ. The KEK of the tenant keys is one (Kimi review of fix/kek-hsts, finding 1).
-UNEXPORTED_SECRET_NAMES="STG_RUUM_LOCAL_KEK"
+# /proc/<pid>/environ. The KEK of the tenant keys is one (Kimi review of fix/kek-hsts, finding 1);
+# the gateway's telemetry credential is another, on file descriptor 4 (Kimi review of REPORT-5).
+UNEXPORTED_SECRET_NAMES="STG_RUUM_LOCAL_KEK STG_GATEWAY_TELEMETRY_TOKEN"
 
 # Read NAME=value lines from stdin until __END__. Only names in the allow-list are kept; they are
 # exported, except UNEXPORTED_SECRET_NAMES.
@@ -507,11 +508,12 @@ case "$STEP" in
     [[ -n "$controller" ]] || die "the platform step needs --controller <commit> (the deploy controller image; secrets-push.sh passes it)"
     STG_EGRESS_DENY="$(egress_deny)"
     export STG_EGRESS_DENY
-    # The KEK goes on file descriptor 3 (printf is a builtin: the value is in no argument list);
-    # STG_RUUM_LOCAL_KEK is not exported (UNEXPORTED_SECRET_NAMES).
+    # The KEK goes on file descriptor 3, the gateway's telemetry credential on 4 (printf is a
+    # builtin: the values are in no argument list); neither is exported (UNEXPORTED_SECRET_NAMES).
     KUBECONFIG="$KUBECONFIG_FILE" DEPLOY_CONTROLLER_COMMIT="$controller" RUUM_APPLY_IGNORE_RUNNING_DEPLOY="$ignore_running" \
-      bash "$HERE/k8s/apply.sh" "$generation" "$restore_from" 3< <(printf '%s\n' "${STG_RUUM_LOCAL_KEK:-}")
-    unset STG_RUUM_LOCAL_KEK
+      bash "$HERE/k8s/apply.sh" "$generation" "$restore_from" 3< <(printf '%s\n' "${STG_RUUM_LOCAL_KEK:-}") \
+      4< <(printf '%s\n' "${STG_GATEWAY_TELEMETRY_TOKEN:-}")
+    unset STG_RUUM_LOCAL_KEK STG_GATEWAY_TELEMETRY_TOKEN
     ;;
   zitadel-bootstrap)
     read_secrets GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET MS_OAUTH_CLIENT_ID MS_OAUTH_CLIENT_SECRET

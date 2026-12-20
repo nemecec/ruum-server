@@ -2943,6 +2943,48 @@ rs_out="$(STG_RUUM_LOCAL_KEK=stale line=stale name=stale allowed=stale bash -c '
   printf "STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n__END__\n" "$2" | { read_secrets STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD; [[ "$STG_RUUM_LOCAL_KEK" == "$2" ]] && echo held; env | grep -c -e "$2" -e "^STG_RUUM_LOCAL_KEK=" -e "$3" || true; env | grep -c "^STG_NATS_RUUM_PASSWORD=pw$" || true; }' _ "$TMP/rs.sh" "$kv" "$kraw")"
 [[ "$rs_out" == $'held\n0\n1' ]] && ok "steps.sh read_secrets holds the KEK unexported (no child environment has it) and still exports the others" ||
   bad "steps.sh read_secrets: the KEK is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
+# Kimi review of REPORT-5, finding 1: the gateway's telemetry credential reaches apply.sh on file
+# descriptor 4 and the Secret ruum/ruum-gateway-telemetry, never a process environment.
+sed -n "/^# The gateway's telemetry credential comes on file descriptor 4/,/^fi$/p" "$STG/k8s/apply.sh" >"$TMP/gwt-fd.sh"
+sed -n '/^unset gwt_in$/,/^fi$/p' "$STG/k8s/apply.sh" | head -n 6 >>"$TMP/gwt-fd.sh"
+sed -n "/^# The gateway's credential for the core's internal browser-telemetry/,/^unset gwt_in$/p" "$STG/k8s/apply.sh" >"$TMP/gwt-apply.sh"
+# gwt_run <value on fd 4, or -none->: GWT_ENV=<value> also puts it in the environment.
+gwt_run() {
+  rm -f "$TMP"/gwt-env.* "$TMP/gwt-secret"
+  local script='
+    set -euo pipefail
+    TMP="$3"
+    die() { echo "die: $*" >&2; exit 1; }
+    secret() { env >"$TMP/gwt-env.$RANDOM"; [[ "$1 $2" == "ruum ruum-gateway-telemetry" ]] || exit 9; cat >"$TMP/gwt-secret"; }
+    . "$1"
+    env >"$TMP/gwt-env.self"
+    . "$2"'
+  if [[ "$1" == -none- ]]; then
+    env gwt_in=exported-by-the-caller ${GWT_ENV:+STG_GATEWAY_TELEMETRY_TOKEN="$GWT_ENV"} bash -c "$script" _ "$TMP/gwt-fd.sh" "$TMP/gwt-apply.sh" "$TMP" 4<&-
+  else
+    env gwt_in=exported-by-the-caller bash -c "$script" _ "$TMP/gwt-fd.sh" "$TMP/gwt-apply.sh" "$TMP" 4< <(printf '%s\n' "$1")
+  fi
+}
+gwt="$(openssl rand -hex 24)"
+if [[ -s "$TMP/gwt-fd.sh" && -s "$TMP/gwt-apply.sh" ]] && gwt_run "$gwt" >"$TMP/gwt.out" 2>&1 && grep -qx "token=$gwt" "$TMP/gwt-secret"; then
+  ok "apply.sh writes the telemetry credential from fd 4 into ruum/ruum-gateway-telemetry"
+else bad "apply.sh does not write the telemetry credential from fd 4"; sed 's/^/     /' "$TMP/gwt.out" | head -5; fi
+grep -lF "$gwt" "$TMP"/gwt-env.* >/dev/null 2>&1 && bad "the telemetry credential is in a process environment" ||
+  ok "neither apply.sh nor the Secret writer has the telemetry credential in its environment"
+expect 1 "apply.sh refuses a run without the telemetry credential on fd 4" gwt_run -none-
+grep -qF 'did not come on file descriptor 4' "$TMP/out" || bad "apply.sh stopped without the telemetry credential for another reason"
+GWT_ENV="$gwt" expect 1 "apply.sh refuses STG_GATEWAY_TELEMETRY_TOKEN in its environment" gwt_run -none-
+grep -qF 'is set in the environment' "$TMP/out" || bad "apply.sh stopped on the credential in its environment for another reason"
+expect 1 "apply.sh refuses a short telemetry credential" gwt_run "short"
+grep -qF -e "$gwt" "$TMP/gwt.out" "$TMP/out" && bad "the telemetry credential is printed"
+grep -q 'STG_GATEWAY_TELEMETRY_TOKEN' <<<"$(sed -n '/^set -euo pipefail$/,/^HERE=/p' "$STG/k8s/apply.sh")" &&
+  ok "apply.sh reads the telemetry credential before its first child process" || bad "apply.sh does not read the telemetry credential at its top"
+rs_out="$(bash -c '. "$1"
+  printf "STG_GATEWAY_TELEMETRY_TOKEN=%s\n__END__\n" "$2" | { read_secrets STG_GATEWAY_TELEMETRY_TOKEN; [[ "$STG_GATEWAY_TELEMETRY_TOKEN" == "$2" ]] && echo held; env | grep -c -e "$2" || true; }' _ "$TMP/rs.sh" "$gwt")"
+[[ "$rs_out" == $'held\n0' ]] && ok "steps.sh read_secrets holds the telemetry credential unexported" ||
+  bad "steps.sh read_secrets: the telemetry credential is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
+grep -qF "4< <(printf '%s\n' \"\${STG_GATEWAY_TELEMETRY_TOKEN:-}\")" "$STG/steps.sh" &&
+  ok "the platform step hands the telemetry credential to apply.sh on fd 4" || bad "the platform step does not pass the telemetry credential on fd 4"
 # Kimi re-check of fix/kek-hsts, finding 1: a variable that holds the KEK must not inherit a
 # caller's export (a plain assignment keeps it, a local inherits it). An env spy on PATH saves the
 # environment of every grep, tail, tr, head and openssl that lib.sh stg_secret_stream and

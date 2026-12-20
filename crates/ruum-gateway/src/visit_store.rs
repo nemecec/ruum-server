@@ -8,7 +8,8 @@
 //!
 //! Now each replica also writes its new entries to a [`VisitStore`] that every replica reads:
 //!
-//! - [`Visits`] keeps a bounded outbox of new entries (only when the shared map is on), and
+//! - [`Visits`] keeps an outbox of new entries (only when the shared map is on), bounded in all
+//!   and per tenant (`session::OUTBOX_PER_TENANT`: one busy tenant cannot fill it), and
 //!   [`spawn_visit_flusher`] writes it in batches about once a second ([`SharedVisits::flush`]).
 //!   No request waits for the store; a full outbox or a failed write drops entries (counted and
 //!   logged without values), so a stuck store never slows an app or grows the memory.
