@@ -17,6 +17,11 @@
 //!
 //! The default ([`DEFAULT_CALLS_PER_MINUTE`]) is not measured: it is a provisional bound, to be
 //! replaced by a measured limit chosen with the person (a backlog row of run 32).
+//!
+//! A held call (card INT-COLD) counts once: the later questions of the call carry a held-call
+//! mark of this process ([`held`], card LIMITS-3, backlog T-312).
+
+pub mod held;
 
 use crate::TenantId;
 use std::collections::HashMap;
@@ -45,6 +50,8 @@ struct Window {
 pub struct AppCallLimiter {
     limit: AtomicU32,
     windows: Mutex<HashMap<(TenantId, Uuid), Window>>,
+    /// The held-call marks of this process (card LIMITS-3).
+    held: held::HeldCalls,
 }
 
 impl Default for AppCallLimiter {
@@ -58,7 +65,13 @@ impl AppCallLimiter {
         Self {
             limit: AtomicU32::new(per_minute),
             windows: Mutex::new(HashMap::new()),
+            held: held::HeldCalls::new(),
         }
+    }
+
+    /// The held-call marks of this process ([`held`]).
+    pub fn held(&self) -> &held::HeldCalls {
+        &self.held
     }
 
     /// The checks per minute of one caller.

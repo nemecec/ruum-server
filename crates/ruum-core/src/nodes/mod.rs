@@ -374,6 +374,14 @@ pub trait TypedHooks: Send + Sync {
         let _ = (ctx, sources);
         Ok(None)
     }
+
+    /// Checks that the hold of [`TypedHooks::admit_copies`] still holds, just before the copy
+    /// commits ([`crate::tenants::TenantStore::confirm_limits`]; Kimi review of LIMITS-3,
+    /// finding 1). An error ends the copy: its transaction rolls back.
+    async fn confirm_copies(&self, hold: &mut crate::tenants::LimitHold) -> Result<()> {
+        let _ = hold;
+        Ok(())
+    }
 }
 
 /// The node tree. Every method filters by `ctx.tenant` and checks permissions through

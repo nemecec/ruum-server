@@ -37,10 +37,11 @@
 //!   [`WAKE_RETRY_FIRST`] to [`WAKE_RETRY_MAX`]. The core writes no audit record and gives no
 //!   ticket for a `starting` answer, so the call still has one audit record and one telemetry
 //!   row. The first question counts against the caller's rate of checks
-//!   (`apps::call_rates`); the core's `starting` answer carries a held-call mark bound to that
-//!   check, and each later question sends it, so it does not count again (card LIMITS-3,
-//!   backlog T-312; `ruum_core::apps::runtime_api::held`). A question after the first is cut
-//!   at the deadline (the core waits up to its own `WAKE_WAIT` before it answers `starting`).
+//!   (`apps::call_rates`); each `starting` answer carries a held-call mark of that call, and
+//!   the next question sends it, so it does not count again (card LIMITS-3, backlog T-312;
+//!   `ruum_core::apps::call_rates::held`: one use per mark, a bounded chain). A question after
+//!   the first is cut at the deadline (the core waits up to its own `WAKE_WAIT` before it
+//!   answers `starting`).
 //! - A called app whose instance runs but does not listen yet refuses the connection. A
 //!   refused connection sent nothing to the app, so the gateway connects again after a pause
 //!   that grows from [`CONNECT_RETRY_FIRST`] to [`CONNECT_RETRY_MAX`]. Any other failure is not

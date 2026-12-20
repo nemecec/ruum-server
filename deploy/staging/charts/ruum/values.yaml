@@ -73,11 +73,15 @@ server:
   # RUUM_PLAN_DOWNGRADES (card PLAN-2c; card LIMITS-3, backlog T-331): "on" lets platform
   # admins make plan changes that lower a limit; "paused" refuses them (409
   # plan_downgrades_paused). A string, quoted: YAML reads a bare on as true, and the chart
-  # refuses anything but "on" or "paused". "on" is safe from the release after run 38: its
-  # previous release (run 38) has the limit lock, the version grace and the plan gate
-  # (migration 0044), so a server of either release changes a plan safely during the
-  # rollout. A rollback to the run 38 release goes back to its chart, which does not set the
-  # value: plan changes with a lower limit pause again (fail closed) until a roll forward.
+  # refuses anything but "on" or "paused". Why "on" is safe from the release after run 38:
+  # the gate exists for servers without the limit lock, the version grace and the plan gate
+  # (the releases before PLAN-2), and run 38, the previous release, has all three; run 38's
+  # own deploy notes set "on" by hand after its rollout. The chart and the values always come
+  # from the deploy controller's image, so a rollback (deploy.sh --rollback, one release back,
+  # to run 38) keeps "on" for run 38's servers too, which is run 38's intended state. Run 38
+  # does not count typed copies (T-319, fixed in the release after it): its servers can put a
+  # space over a count by a copy with the gate on or paused, so the gate does not change that
+  # gap of a mixed rollout. Set "paused" before any deploy whose target is older than run 38.
   planDowngrades: "on"
 
 edge:

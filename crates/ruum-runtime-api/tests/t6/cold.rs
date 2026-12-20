@@ -828,21 +828,21 @@ async fn held_calls_do_not_use_up_the_callers_rate() {
     assert_eq!(pantry.hits(), others);
 }
 
-/// Card LIMITS-3 (backlog T-312), the core's side: a `starting` answer carries a held-call
-/// mark; a question with that mark does not count against the rate again and gets the same
-/// mark back, also when the rate is used up. A question with a forged mark, or with the mark
-/// of another API, counts as a new check.
+/// Card LIMITS-3 (backlog T-312; Kimi review of LIMITS-3, finding 2), the core's side: a
+/// `starting` answer carries a held-call mark; a question with it does not count against the
+/// rate and gets the next mark of the chain, also when the rate is used up. Each mark passes
+/// once: a mark used again counts, and so do a forged mark and a mark used with another API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_call_mark_counts_only_for_its_own_call() {
+    use ruum_core::apps::call_rates::held::HeldCallMark;
     use ruum_core::apps::runtime_api::RuntimeApiService;
-    use ruum_core::apps::runtime_api::held::HeldCallMark;
     use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery, Caller};
     use ruum_core::identity::app_sign_in::AppEnv;
     let c = cold_world(Caps::default()).await;
     let (sa, _, _) = sandbox_scene(&c).await;
     let w = &c.w;
-    w.state.services.app_calls.set_limit(3);
-    c.driver.set_delay(Duration::from_secs(5));
+    w.state.services.app_calls.set_limit(4);
+    c.driver.set_delay(Duration::from_secs(8));
     let core = RuntimeApiService::new(&w.state.services);
     let question = |held: Option<HeldCallMark>, api: &str| ApiCallQuery {
         caller: Caller {
@@ -858,47 +858,64 @@ async fn a_held_call_mark_counts_only_for_its_own_call() {
         status_after: true,
         held,
     };
-    // The first check (1 of 3).
-    let mark = match core.call_api(&question(None, "api")).await.unwrap() {
+    let starting = |a: ApiCallAnswer, what: &str| match a {
         ApiCallAnswer::Starting { held: Some(m) } => m,
-        other => panic!("the first question: {other:?}"),
+        other => panic!("{what}: {other:?}"),
     };
-    // Questions with the mark: none counts, each gets the same mark.
+    // The first check (1 of 4).
+    let first = starting(
+        core.call_api(&question(None, "api")).await.unwrap(),
+        "the first question",
+    );
+    // The chain: no question counts, each gets a new mark.
+    let mut mark = first.clone();
     for i in 0..5 {
-        match core
-            .call_api(&question(Some(mark.clone()), "api"))
-            .await
-            .unwrap()
-        {
-            ApiCallAnswer::Starting { held: Some(m) } => assert!(m == mark, "question {i}"),
-            other => panic!("question {i} with the mark: {other:?}"),
-        }
+        let next = starting(
+            core.call_api(&question(Some(mark.clone()), "api"))
+                .await
+                .unwrap(),
+            &format!("question {i} with the mark"),
+        );
+        assert!(next != mark, "question {i}: the same mark again");
+        mark = next;
     }
-    // A forged mark counts (2 of 3), and so does the mark with another API (3 of 3; the
-    // binding has no such API).
-    let forged = HeldCallMark("AQAAAAAAAAAA".into());
-    assert!(matches!(
+    // A used mark counts (2 of 4).
+    starting(
+        core.call_api(&question(Some(first.clone()), "api"))
+            .await
+            .unwrap(),
+        "a used mark",
+    );
+    // A forged mark (the last mark with a changed MAC) counts (3 of 4).
+    let mut forged: Vec<char> = mark.0.chars().collect();
+    forged[70] = if forged[70] == 'A' { 'B' } else { 'A' };
+    let forged = HeldCallMark(forged.into_iter().collect());
+    starting(
         core.call_api(&question(Some(forged.clone()), "api"))
             .await
             .unwrap(),
-        ApiCallAnswer::Starting { .. }
-    ));
+        "a forged mark",
+    );
+    // The last mark with another API counts (4 of 4); the binding has no such API.
     assert!(matches!(
         core.call_api(&question(Some(mark.clone()), "other"))
             .await
             .unwrap(),
         ApiCallAnswer::Denied
     ));
-    // The rate is used up: a new call and a forged mark are refused, the held call goes on.
-    for q in [question(None, "api"), question(Some(forged), "api")] {
+    // The rate is used up: a new call, a used mark and a forged mark are refused.
+    for (q, what) in [
+        (question(None, "api"), "a new call"),
+        (question(Some(first), "api"), "a used mark"),
+        (question(Some(forged), "api"), "a forged mark"),
+    ] {
+        let a = core.call_api(&q).await.unwrap();
         assert!(
-            matches!(
-                core.call_api(&q).await.unwrap(),
-                ApiCallAnswer::RateLimited { .. }
-            ),
-            "over the rate"
+            matches!(a, ApiCallAnswer::RateLimited { .. }),
+            "{what} over the rate: {a:?}"
         );
     }
+    // The held call goes on with its last mark.
     let last = core.call_api(&question(Some(mark), "api")).await.unwrap();
     assert!(
         matches!(

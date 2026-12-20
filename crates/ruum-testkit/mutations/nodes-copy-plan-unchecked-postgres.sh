@@ -4,6 +4,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="the Postgres node store copies typed nodes without the plan count"
 FILE="crates/ruum-core/src/nodes/postgres.rs"
-PERL='s/hooks\.admit_copies\(ctx, &typed\)\.await\?/{ let _ = \&typed; None }/'
+PERL='s/hooks\.admit_copies\(ctx, &typed\)\.await\?/{ let _ = \&typed; None::<crate::tenants::LimitHold> }/'
 TESTS="-p ruum-core --lib nodes::copy_limits_tests::postgres_impl::copies_count_against_the_plan -- --exact"
 PLACEHOLDER=0

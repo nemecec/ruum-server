@@ -1489,7 +1489,8 @@ The operator sets `on` after the rollout of this release has ended and `paused` 
 rollback to the release before it; no rollback to that release while a grace is active. Later
 releases all hold the lock and the grace, so `on` stays safe across their rollouts: from the
 release after run 38 the staging chart sets `on` (`server.planDowngrades`, card LIMITS-3,
-T-331), and a rollback to the run 38 chart pauses the gate again (fail closed).
+T-331); a rollback to run 38 keeps it (the chart comes from the deploy controller's image),
+which is run 38's own intended state.
 
 ## The areas
 

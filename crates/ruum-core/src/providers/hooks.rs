@@ -8,7 +8,9 @@
 //! transaction, [`RegistryHooks::admit_copies`] takes the limit lock of the tenant once
 //! ([`TenantStore::hold_limits`]), and each admission counts its type with all copies of this
 //! copy together (a folder copy in aggregate) against the plan read under the lock. The node
-//! store keeps the hold until the copy has committed: the copy's typed nodes then count (an
+//! store keeps the hold until the copy has committed, and checks just before the commit that
+//! the hold still holds ([`TypedHooks::confirm_copies`]: Postgres ends a hold that sat idle for
+//! 60 s, and a long copy must then not commit). The copy's typed nodes then count (an
 //! app copy before its provider wrote the app row, [`crate::providers::store::TypedNodeStore::count_live`]),
 //! so a create, another copy or a plan change after it sees them.
 
@@ -110,5 +112,9 @@ impl TypedHooks for RegistryHooks {
             admission.admit_copies(ctx, hold.plan, nodes).await?;
         }
         Ok(Some(hold))
+    }
+
+    async fn confirm_copies(&self, hold: &mut LimitHold) -> Result<()> {
+        self.tenants.confirm_limits(hold).await
     }
 }

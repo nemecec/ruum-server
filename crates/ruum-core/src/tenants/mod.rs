@@ -564,6 +564,18 @@ pub trait TenantStore: Send + Sync {
             "the limit lock of a tenant",
         ))
     }
+    /// Checks that `hold` (of this store) still holds the limit lock, just before the holder
+    /// commits the counted write in another transaction (card LIMITS-3; Kimi review of
+    /// LIMITS-3, finding 1). Postgres ends a hold whose connection sat idle for
+    /// `LIMIT_HOLD_IDLE` and frees the row: then another change may have counted and written
+    /// meanwhile, and the holder must not commit (`409` [`hold::limits_busy`], retryable). A
+    /// check that passes also restarts the idle time of the hold, so the commit right after it
+    /// runs under the lock. The default (the in-memory store: its hold does not end by
+    /// itself) passes.
+    async fn confirm_limits(&self, hold: &mut LimitHold) -> Result<()> {
+        let _ = hold;
+        Ok(())
+    }
     /// The grace period of version history of `tenant` (card PLAN-2, T-316): set by a plan
     /// change that lowered a version limit; `None` when none was ever set. The caller checks
     /// whether it still holds ([`VersionGrace::widen`]). The default has none.

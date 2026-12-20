@@ -106,6 +106,11 @@ impl LimitHold {
     pub fn into_inner<T: 'static>(self) -> Option<Box<T>> {
         self.inner.downcast::<T>().ok()
     }
+
+    /// The store's part in place, when it has the type `T`.
+    pub fn inner_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.inner.downcast_mut::<T>()
+    }
 }
 
 impl std::fmt::Debug for LimitHold {

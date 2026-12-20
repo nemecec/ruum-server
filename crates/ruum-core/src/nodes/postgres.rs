@@ -1706,6 +1706,13 @@ impl NodeStore for PgNodeStore {
         for (node, _) in &made {
             t.updates.extend(rules::created_tuples(node));
         }
+        // The limit lock must still hold when the copy commits: Postgres ends a hold that sat
+        // idle for 60 s, and a long copy could then commit after another change counted
+        // without it (Kimi review of LIMITS-3, finding 1). The check restarts its idle time.
+        let mut limits = limits;
+        if let (Some(hold), Some(hooks)) = (limits.as_mut(), self.hooks.get()) {
+            hooks.confirm_copies(hold).await?;
+        }
         self.commit(ctx, t).await?;
         // The typed copies count from here (card LIMITS-3): the lock may go.
         drop(limits);

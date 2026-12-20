@@ -1597,6 +1597,27 @@ impl TenantStore for PgTenantStore {
         ))
     }
 
+    async fn confirm_limits(&self, hold: &mut LimitHold) -> Result<()> {
+        let tenant = hold.tenant;
+        let Some(h) = hold.inner_mut::<PgHold>() else {
+            return Err(Error::Internal("a limit lock of another store".into()));
+        };
+        // A statement on the hold's own connection: it fails when Postgres ended the session
+        // (`idle_in_transaction_session_timeout`) or the transaction, and it restarts the idle
+        // time (card LIMITS-3).
+        match sqlx::query("select 1").execute(&mut h.conn).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    %tenant,
+                    error = %e,
+                    "a limit lock ended before its holder committed"
+                );
+                Err(hold::limits_busy())
+            }
+        }
+    }
+
     async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
         let mut tx = self.area.system().await?;
         let r = sqlx::query(

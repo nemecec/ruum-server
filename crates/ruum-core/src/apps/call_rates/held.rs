@@ -1,0 +1,375 @@
+//! Held-call marks (card LIMITS-3, backlog T-312).
+//!
+//! The internal gateway holds an app-to-app call while the called app wakes (card INT-COLD):
+//! while the core's `POST /call` answers `starting`, the runtime API asks again after a pause.
+//! Before this card each question counted one check of the caller's rate
+//! ([`super::AppCallLimiter`]), so 16 held calls of one caller during a long wake could use up
+//! the caller's rate, and its other calls got `429`.
+//!
+//! Now the first question of a call counts as before, and the core's `starting` answer carries
+//! a **held-call mark**. The runtime API sends it with the next question of the same call. A
+//! question with a mark that this core process made, for the same caller (tenant, app,
+//! principal, deployment), binding and API, within the life of the call's first check
+//! ([`HELD_CALL_MARK_LIFE`]), that was not used before and that is not past
+//! [`MAX_HELD_QUESTIONS`], does not count against the rate again. Every other question counts.
+//!
+//! - **One use** (Kimi review of LIMITS-3, finding 2): each mark has a random nonce, and the
+//!   process keeps the nonces it took until their life ends. A mark used a second time counts.
+//!   A `starting` answer to a question with a mark gives the next mark of the chain: a new
+//!   nonce, the next question number, the same end of life. So one counted check gives at
+//!   most [`MAX_HELD_QUESTIONS`] uncounted questions, one after the other, within its life,
+//!   and only while the answers are `starting` (an `allowed` answer gives no mark).
+//! - **This process only**: the MAC key is random per core process, like the rate windows,
+//!   which are per process too. A mark that another replica made counts (it is not valid
+//!   here). The runtime API keeps its connections to the core open, so the questions of one
+//!   call mostly reach the same replica.
+//! - **Bounded memory**: at most [`MAX_HELD_MARKS`] nonces; when that many live ones are kept,
+//!   a mark counts (fail closed).
+//!
+//! A mark is `base64url(version || expires || question || nonce || mac)`: version 1, the end of
+//! the life in Unix milliseconds (8 bytes, big endian), the question number (1 byte), the nonce
+//! (16 bytes) and a keyed BLAKE3 MAC (32 bytes) over the bound values and the rest, compared in
+//! constant time.
+
+use crate::apps::runtime_api::wire::Caller;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// How long the marks of a call are valid after its first check: the longest call deadline of
+/// the runtime API (30 s, `ruum_runtime_api::internal::MAX_CALL_DEADLINE`) and a margin for
+/// the last question in flight.
+pub const HELD_CALL_MARK_LIFE: Duration = Duration::from_secs(35);
+
+/// The most uncounted questions after one counted check. The runtime API pauses at least
+/// 100 ms, doubling to 1 s, and the core waits up to 4 s for a wake before it answers
+/// `starting`, so a held call asks about 8 to 30 times in 30 s.
+pub const MAX_HELD_QUESTIONS: u8 = 40;
+
+/// The most nonces of used marks that one process keeps (each until its mark's life ends).
+pub const MAX_HELD_MARKS: usize = 65_536;
+
+const VERSION: u8 = 1;
+const LEN: usize = 1 + 8 + 1 + 16 + 32;
+/// A mark is 78 characters; anything longer is not one (and is not decoded).
+const MAX_TEXT: usize = 96;
+
+/// A held-call mark on the wire between the core and the runtime API. Never printed by
+/// `Debug`: it lets one question pass the rate.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HeldCallMark(pub String);
+
+impl std::fmt::Debug for HeldCallMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldCallMark([redacted])")
+    }
+}
+
+/// What a mark is bound to: the first check of one call.
+#[derive(Clone, Copy)]
+pub struct Bound<'a> {
+    pub caller: &'a Caller,
+    pub binding: &'a str,
+    pub api: &'a str,
+}
+
+/// A mark that [`HeldCalls::take`] accepted: the chain it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    expires_ms: u64,
+    question: u8,
+}
+
+/// The key and the used nonces of the marks of one core process.
+pub struct HeldCalls {
+    key: [u8; 32],
+    used: Mutex<HashMap<[u8; 16], u64>>,
+}
+
+impl Default for HeldCalls {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn now_ms(now: time::OffsetDateTime) -> u64 {
+    u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+}
+
+impl HeldCalls {
+    pub fn new() -> Self {
+        Self {
+            key: rand::random(),
+            used: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn mac(&self, b: &Bound<'_>, expires_ms: u64, question: u8, nonce: &[u8; 16]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_keyed(&self.key);
+        h.update(b"ruum held call mark v1");
+        h.update(b.caller.tenant_id.0.as_bytes());
+        h.update(b.caller.app_id.0.as_bytes());
+        h.update(b.caller.principal.as_bytes());
+        h.update(b.caller.deployment_id.as_bytes());
+        for part in [b.binding, b.api] {
+            h.update(&(part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        h.update(&expires_ms.to_be_bytes());
+        h.update(&[question]);
+        h.update(nonce);
+        *h.finalize().as_bytes()
+    }
+
+    fn make(&self, b: &Bound<'_>, expires_ms: u64, question: u8) -> HeldCallMark {
+        let nonce: [u8; 16] = rand::random();
+        let mut raw = Vec::with_capacity(LEN);
+        raw.push(VERSION);
+        raw.extend_from_slice(&expires_ms.to_be_bytes());
+        raw.push(question);
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&self.mac(b, expires_ms, question, &nonce));
+        HeldCallMark(URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// The mark for the `starting` answer to a counted question (the first check of a call)
+    /// at `now`.
+    pub fn first(&self, b: &Bound<'_>, now: time::OffsetDateTime) -> HeldCallMark {
+        let expires = now_ms(now).saturating_add(HELD_CALL_MARK_LIFE.as_millis() as u64);
+        self.make(b, expires, 0)
+    }
+
+    /// The mark for the `starting` answer to a question whose mark [`Self::take`] accepted: the
+    /// next of the chain, with the same end of life. `None` past [`MAX_HELD_QUESTIONS`] (the
+    /// next question counts).
+    pub fn next(&self, b: &Bound<'_>, taken: Taken) -> Option<HeldCallMark> {
+        let question = taken.question.checked_add(1)?;
+        (question < MAX_HELD_QUESTIONS).then(|| self.make(b, taken.expires_ms, question))
+    }
+
+    /// Takes `mark` for a question of the call `b` at `now`: `Some` when this process made it
+    /// for `b`, its life has not ended, its question number is under [`MAX_HELD_QUESTIONS`]
+    /// and it was not taken before (it cannot be taken again). `None` otherwise: the question
+    /// counts.
+    pub fn take(
+        &self,
+        b: &Bound<'_>,
+        mark: &HeldCallMark,
+        now: time::OffsetDateTime,
+    ) -> Option<Taken> {
+        if mark.0.len() > MAX_TEXT {
+            return None;
+        }
+        let raw = URL_SAFE_NO_PAD.decode(mark.0.as_bytes()).ok()?;
+        if raw.len() != LEN || raw[0] != VERSION {
+            return None;
+        }
+        let expires_ms = u64::from_be_bytes(raw[1..9].try_into().ok()?);
+        let question = raw[9];
+        let nonce: [u8; 16] = raw[10..26].try_into().ok()?;
+        let got: [u8; 32] = raw[26..].try_into().ok()?;
+        let now = now_ms(now);
+        let longest = HELD_CALL_MARK_LIFE.as_millis() as u64;
+        if expires_ms <= now || expires_ms > now.saturating_add(longest) {
+            return None;
+        }
+        if question >= MAX_HELD_QUESTIONS {
+            return None;
+        }
+        if blake3::Hash::from(got) != blake3::Hash::from(self.mac(b, expires_ms, question, &nonce))
+        {
+            return None;
+        }
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if used.len() >= MAX_HELD_MARKS {
+            used.retain(|_, end| *end > now);
+            if used.len() >= MAX_HELD_MARKS {
+                return None;
+            }
+        }
+        if used.insert(nonce, expires_ms).is_some() {
+            return None;
+        }
+        Some(Taken {
+            expires_ms,
+            question,
+        })
+    }
+
+    /// How many nonces the process keeps (tests).
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::app_sign_in::AppEnv;
+    use crate::ids::{NodeId, TenantId};
+    use uuid::Uuid;
+
+    fn caller() -> Caller {
+        Caller {
+            tenant_id: TenantId(Uuid::now_v7()),
+            app_id: NodeId(Uuid::now_v7()),
+            principal: Uuid::now_v7(),
+            deployment_id: Uuid::now_v7(),
+            environment: AppEnv::Live,
+        }
+    }
+
+    #[test]
+    fn a_mark_holds_once_for_its_call_and_only_for_its_life() {
+        let held = HeldCalls::new();
+        let c = caller();
+        let b = Bound {
+            caller: &c,
+            binding: "orders",
+            api: "api",
+        };
+        let t0 = time::OffsetDateTime::now_utc();
+        // Another binding, API, principal, deployment, app or tenant, another process: not
+        // valid, and not used up by the attempts.
+        let m = held.first(&b, t0);
+        for (binding, api) in [("other", "api"), ("orders", "other"), ("orders\0", "api")] {
+            let o = Bound {
+                caller: &c,
+                binding,
+                api,
+            };
+            assert!(held.take(&o, &m, t0).is_none(), "{binding} {api}");
+        }
+        for change in 0..4 {
+            let mut o = c.clone();
+            match change {
+                0 => o.principal = Uuid::now_v7(),
+                1 => o.deployment_id = Uuid::now_v7(),
+                2 => o.app_id = NodeId(Uuid::now_v7()),
+                _ => o.tenant_id = TenantId(Uuid::now_v7()),
+            }
+            assert!(held.take(&Bound { caller: &o, ..b }, &m, t0).is_none());
+        }
+        assert!(
+            HeldCalls::new().take(&b, &m, t0).is_none(),
+            "another process"
+        );
+        assert!(
+            held.take(&b, &m, t0 + HELD_CALL_MARK_LIFE).is_none(),
+            "past its life"
+        );
+        // Taken once; a second use counts.
+        let taken = held.take(&b, &m, t0 + Duration::from_secs(1)).unwrap();
+        assert!(held.take(&b, &m, t0 + Duration::from_secs(2)).is_none());
+        // The chain: each next mark once, the same end of life, at most MAX_HELD_QUESTIONS.
+        let mut last = taken;
+        let mut count = 1;
+        while let Some(n) = held.next(&b, last) {
+            last = held.take(&b, &n, t0 + Duration::from_secs(3)).unwrap();
+            assert!(held.take(&b, &n, t0 + Duration::from_secs(3)).is_none());
+            count += 1;
+        }
+        assert_eq!(count, usize::from(MAX_HELD_QUESTIONS));
+        assert!(
+            held.take(
+                &b,
+                &held.first(&b, t0),
+                t0 + HELD_CALL_MARK_LIFE - Duration::from_millis(1)
+            )
+            .is_some(),
+            "a new first mark starts a new chain"
+        );
+        let n = held.next(&b, taken);
+        assert!(n.is_some_and(|n| held.take(&b, &n, t0 + HELD_CALL_MARK_LIFE).is_none()));
+        // Changed bytes, garbage and a long value: not valid.
+        for at in [1, 9, 12, 40] {
+            let m = held.first(&b, t0);
+            let mut raw = URL_SAFE_NO_PAD.decode(m.0.as_bytes()).unwrap();
+            raw[at] ^= 1;
+            let changed = HeldCallMark(URL_SAFE_NO_PAD.encode(&raw));
+            assert!(held.take(&b, &changed, t0).is_none(), "byte {at}");
+            assert!(
+                held.take(&b, &m, t0).is_some(),
+                "the unchanged mark, byte {at}"
+            );
+        }
+        assert!(
+            held.take(&b, &HeldCallMark("not a mark".into()), t0)
+                .is_none()
+        );
+        assert!(held.take(&b, &HeldCallMark("A".repeat(200)), t0).is_none());
+        // A mark whose life is longer than allowed (a clock far ahead) is not valid.
+        let ahead = held.first(&b, t0 + Duration::from_secs(60));
+        assert!(held.take(&b, &ahead, t0).is_none());
+        assert_eq!(format!("{m:?}"), "HeldCallMark([redacted])");
+    }
+
+    #[test]
+    fn the_used_marks_are_bounded_and_fail_closed() {
+        let held = HeldCalls::new();
+        let c = caller();
+        let b = Bound {
+            caller: &c,
+            binding: "orders",
+            api: "api",
+        };
+        let t0 = time::OffsetDateTime::now_utc();
+        {
+            let mut used = held.used.lock().unwrap();
+            let end = now_ms(t0) + 10_000;
+            for i in 0..MAX_HELD_MARKS {
+                let mut n = [0u8; 16];
+                n[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                used.insert(n, end);
+            }
+        }
+        assert!(
+            held.take(&b, &held.first(&b, t0), t0).is_none(),
+            "full: counts"
+        );
+        // Once those end, a mark is taken again.
+        let later = t0 + Duration::from_secs(11);
+        assert!(held.take(&b, &held.first(&b, later), later).is_some());
+        assert_eq!(held.kept(), 1);
+    }
+
+    /// The wire change is additive: a runtime API of the earlier release (a unit `starting`)
+    /// reads the new answer, this release reads the earlier answer and the earlier question.
+    #[test]
+    fn the_mark_is_additive_on_the_wire() {
+        use crate::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery};
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum Earlier {
+            Starting,
+            Denied,
+        }
+        let new = ApiCallAnswer::Starting {
+            held: Some(HeldCallMark("abc".into())),
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(text, r#"{"state":"starting","held":"abc"}"#);
+        assert_eq!(
+            serde_json::from_str::<Earlier>(&text).unwrap(),
+            Earlier::Starting
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiCallAnswer>(r#"{"state":"starting"}"#).unwrap(),
+            ApiCallAnswer::Starting { held: None }
+        );
+        assert_eq!(
+            serde_json::to_string(&ApiCallAnswer::Starting { held: None }).unwrap(),
+            r#"{"state":"starting"}"#
+        );
+        let c = caller();
+        let q = serde_json::json!({ "caller": c, "binding": "orders", "api": "api" });
+        let q: ApiCallQuery = serde_json::from_value(q).unwrap();
+        assert!(q.held.is_none());
+        assert!(!serde_json::to_string(&q).unwrap().contains("held"));
+    }
+}

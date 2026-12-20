@@ -90,8 +90,6 @@ use wire::*;
 #[cfg(test)]
 mod tests;
 
-pub mod held;
-
 /// The most items of a page of holders or children (the contract's `maximum`).
 pub const MAX_PAGE: u32 = 200;
 /// The binding rows of one principal that one read looks at (a manifest has at most 30).
@@ -265,12 +263,12 @@ pub mod wire {
         /// as before (rolling deploy, review of G-3c finding 3).
         #[serde(default)]
         pub status_after: bool,
-        /// The held-call mark of the core's `starting` answer to an earlier question of the
-        /// same call (card LIMITS-3, T-312, [`super::held`]): a question with a valid mark
-        /// does not count against the caller's rate again. A runtime API of an earlier release
-        /// sends none (every question counts, as before).
+        /// The held-call mark of the core's `starting` answer to the last question of the
+        /// same call (card LIMITS-3, T-312, [`crate::apps::call_rates::held`]): a question
+        /// with a valid mark does not count against the caller's rate again. A runtime API of
+        /// an earlier release sends none (every question counts, as before).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub held: Option<super::held::HeldCallMark>,
+        pub held: Option<crate::apps::call_rates::held::HeldCallMark>,
     }
 
     /// The answer of `POST /call`. A wire type, made once per call: the size of `Allowed` is
@@ -307,12 +305,12 @@ pub mod wire {
             ticket: Option<SignedCallTicket>,
         },
         /// The called app wakes or starts: ask again. `held` is the mark that the next
-        /// question of this call sends (card LIMITS-3, [`super::held`]); `None` from a core of
-        /// an earlier release, or when the core could not make one (the next question counts
-        /// against the rate, as before).
+        /// question of this call sends (card LIMITS-3, [`crate::apps::call_rates::held`]);
+        /// `None` from a core of an earlier release, or at the end of a chain (the next
+        /// question counts against the rate, as before).
         Starting {
             #[serde(default, skip_serializing_if = "Option::is_none")]
-            held: Option<super::held::HeldCallMark>,
+            held: Option<crate::apps::call_rates::held::HeldCallMark>,
         },
         OverLimit,
         NotRunning,
@@ -1858,55 +1856,25 @@ impl RuntimeApiService {
     /// audit log (no record, no call; card G-3c), and gives the runtime API the call's ticket.
     /// The called app's telemetry row is written when the runtime API sends the ticket back with
     /// the call's final status ([`Self::call_done`]).
-    /// True when `mark` is a valid held-call mark of the first check of the call `q`
-    /// ([`held::valid`]).
-    async fn held_mark_valid(&self, q: &ApiCallQuery, mark: &held::HeldCallMark) -> Result<bool> {
-        let key = self.s.tenant_keys.tenant_key(q.caller.tenant_id).await?;
-        let key = held::mark_key(key.as_bytes(), q.caller.app_id);
-        let bound = held::Bound {
-            caller: &q.caller,
-            binding: &q.binding,
-            api: &q.api,
-        };
-        Ok(held::valid(&key, &bound, mark, crate::now()))
-    }
-
-    /// A new held-call mark for the call `q` ([`held::mint`]). `None` when the tenant key
-    /// cannot be read: the next question then counts against the rate, as before.
-    async fn mint_held_mark(&self, q: &ApiCallQuery) -> Option<held::HeldCallMark> {
-        let key = match self.s.tenant_keys.tenant_key(q.caller.tenant_id).await {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::warn!(
-                    target: "ruum::runtime_api",
-                    tenant = %q.caller.tenant_id,
-                    error = %e,
-                    "no held-call mark: the tenant key could not be read"
-                );
-                return None;
-            }
-        };
-        let key = held::mark_key(key.as_bytes(), q.caller.app_id);
-        let bound = held::Bound {
-            caller: &q.caller,
-            binding: &q.binding,
-            api: &q.api,
-        };
-        Some(held::mint(&key, &bound, crate::now()))
-    }
-
     pub async fn call_api(&self, q: &ApiCallQuery) -> Result<ApiCallAnswer> {
         use crate::apps::runtime_tokens::CallTicketClaims;
         use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
         use crate::runtime::Environment as RuntimeEnv;
         use crate::telemetry::SourceIdentity;
-        // A question of a held call with a valid mark does not count against the rate again
-        // (card LIMITS-3, T-312); any other question counts. The tenant key is read only when
-        // the question has a mark.
-        let held = match &q.held {
-            Some(mark) => self.held_mark_valid(q, mark).await?,
-            None => false,
+        // A question of a held call with a mark of this process, for this call, not used
+        // before, does not count against the rate again (card LIMITS-3, T-312); any other
+        // question counts.
+        let bound = crate::apps::call_rates::held::Bound {
+            caller: &q.caller,
+            binding: &q.binding,
+            api: &q.api,
         };
+        let marks = self.s.app_calls.held();
+        let taken = q
+            .held
+            .as_ref()
+            .and_then(|mark| marks.take(&bound, mark, crate::now()));
+        let held = taken.is_some();
         let auth = match self
             .authorize_api_binding(
                 &q.caller,
@@ -1940,12 +1908,11 @@ impl RuntimeApiService {
                     {
                         UpstreamAnswer::Ready { url } => Some(url),
                         UpstreamAnswer::Starting => {
-                            // The next question sends the mark of the first check (card
-                            // LIMITS-3): the same mark again, or a new one now.
-                            let held = if held {
-                                q.held.clone()
-                            } else {
-                                self.mint_held_mark(q).await
+                            // The next question sends a mark (card LIMITS-3): the next of
+                            // this call's chain, or the first one after a counted check.
+                            let held = match taken {
+                                Some(t) => marks.next(&bound, t),
+                                None => Some(marks.first(&bound, crate::now())),
                             };
                             return Ok(ApiCallAnswer::Starting { held });
                         }

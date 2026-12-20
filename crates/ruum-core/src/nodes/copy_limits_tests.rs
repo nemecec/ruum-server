@@ -349,6 +349,12 @@ async fn a_copy_and_a_downgrade_are_serialized(s: Services) {
 /// the database area builds the provider registry and gives the node store its hooks, then the
 /// apps area registers its provider.
 fn pg_services(pool: sqlx::PgPool) -> Services {
+    pg_services_with(pool, None)
+}
+
+/// [`pg_services`] whose node store takes `hooks` (they must hand on to the registry's hooks
+/// of the services, [`HooksAfter`]).
+fn pg_services_with(pool: sqlx::PgPool, hooks: Option<Arc<HooksAfter>>) -> Services {
     use crate::databases::{self, DatabaseParts, PgDatabaseStore};
     use crate::privacy::keys::{PgTenantKeyStore, TenantKeys};
     let mut s = Services::in_memory();
@@ -356,10 +362,14 @@ fn pg_services(pool: sqlx::PgPool) -> Services {
     s.authz = authz.clone();
     s.freshness = Arc::new(crate::authz::outbox::PgFreshness::new(pool.clone()));
     s.journal = Arc::new(crate::journal::postgres::PgJournal::new(pool.clone()));
-    s.nodes = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+    let nodes = Arc::new(crate::nodes::postgres::PgNodeStore::new(
         pool.clone(),
         authz,
     ));
+    if let Some(h) = &hooks {
+        crate::nodes::NodeStore::set_typed_hooks(&*nodes, h.clone());
+    }
+    s.nodes = nodes;
     let typed = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
         pool.clone(),
     ));
@@ -383,7 +393,113 @@ fn pg_services(pool: sqlx::PgPool) -> Services {
     };
     databases::install(&mut s, parts).unwrap();
     crate::apps::install(&mut s, crate::apps::AppParts::postgres(pool)).unwrap();
+    if let Some(h) = hooks {
+        let inner =
+            crate::providers::hooks::RegistryHooks::new(s.providers.clone(), s.tenants.clone());
+        assert!(h.inner.set(Arc::new(inner)).is_ok());
+    }
     s
+}
+
+/// The registry's hooks, and after the plan count of a copy the end of its limit lock: the
+/// hold's session is ended, as Postgres ends a hold that sat idle for `LIMIT_HOLD_IDLE`.
+struct HooksAfter {
+    inner: std::sync::OnceLock<Arc<dyn crate::nodes::TypedHooks>>,
+    pool: sqlx::PgPool,
+}
+
+impl HooksAfter {
+    fn inner(&self) -> &dyn crate::nodes::TypedHooks {
+        &**self.inner.get().expect("the registry's hooks")
+    }
+
+    /// Ends the session of the one hold of this test's database (the only connection idle in
+    /// a transaction with a transaction ID: the row lock), and waits until it is gone.
+    async fn end_the_hold(&self) {
+        let ended: Vec<bool> = sqlx::query_scalar(
+            "select pg_terminate_backend(pid) from pg_stat_activity \
+             where datname = current_database() and pid <> pg_backend_pid() \
+             and state = 'idle in transaction' and backend_xid is not null",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(ended, vec![true], "one hold to end");
+        for _ in 0..100 {
+            let left: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity where datname = current_database() \
+                 and pid <> pg_backend_pid() and backend_xid is not null",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            if left == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the hold did not end");
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::nodes::TypedHooks for HooksAfter {
+    fn provider_for(&self, type_name: &str, hook: crate::providers::HookKind) -> Option<String> {
+        self.inner().provider_for(type_name, hook)
+    }
+
+    async fn check_new_typed(&self, ctx: &Context, type_name: &str) -> crate::error::Result<()> {
+        self.inner().check_new_typed(ctx, type_name).await
+    }
+
+    async fn admit_copies(
+        &self,
+        ctx: &Context,
+        sources: &[crate::nodes::Node],
+    ) -> crate::error::Result<Option<crate::tenants::LimitHold>> {
+        let hold = self.inner().admit_copies(ctx, sources).await?;
+        assert!(hold.is_some(), "the copy of an app takes the limit lock");
+        self.end_the_hold().await;
+        Ok(hold)
+    }
+
+    async fn confirm_copies(
+        &self,
+        hold: &mut crate::tenants::LimitHold,
+    ) -> crate::error::Result<()> {
+        self.inner().confirm_copies(hold).await
+    }
+}
+
+/// Kimi review of LIMITS-3, finding 1: Postgres ends a limit lock whose connection sat idle
+/// for 60 s, so a long copy could commit after a plan change or a create counted without it.
+/// The copy checks its hold just before it commits: here the hold ends right after the count,
+/// and the copy is refused (`409`, retryable) and makes nothing. A copy with a live hold
+/// passes (positive control).
+async fn a_copy_whose_limit_lock_ended_does_not_commit(pool: sqlx::PgPool) {
+    let hooks = Arc::new(HooksAfter {
+        inner: std::sync::OnceLock::new(),
+        pool: pool.clone(),
+    });
+    let s = pg_services_with(pool.clone(), Some(hooks));
+    let space = Space::new(&s, "ended").await;
+    let app = space.app(&s, space.root, "Lonely").await;
+    match space.copy(&s, app, "Lonely copy").await {
+        Err(e @ Error::Api(_)) => {
+            assert_eq!(e.http_status(), 409, "{e:?}");
+            assert_eq!(e.to_api().code, ErrorCode::Conflict, "{e:?}");
+        }
+        other => panic!("a copy without its limit lock: {other:?}"),
+    }
+    assert_eq!(
+        space.typed(&s, crate::apps::NODE_TYPE).await,
+        1,
+        "nothing made"
+    );
+    let plain = pg_services(pool);
+    let again = Space::new(&plain, "alive").await;
+    let app = again.app(&plain, again.root, "Busy").await;
+    assert!(again.copy(&plain, app, "Busy copy").await.is_ok());
 }
 
 /// The in-memory services, wired as `Services::in_memory` wires them.
@@ -418,6 +534,18 @@ mod memory_impl {
 }
 
 mod postgres_impl {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_copy_whose_limit_lock_ended_does_not_commit(
+        _opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        crate::identity::tests::with_detached_test_pool(
+            connect,
+            super::a_copy_whose_limit_lock_ended_does_not_commit,
+        )
+        .await;
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn copies_count_against_the_plan(
         _opts: sqlx::postgres::PgPoolOptions,
