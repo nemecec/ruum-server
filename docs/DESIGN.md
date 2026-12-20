@@ -2004,6 +2004,10 @@ every restart); this section is the target before real users.
   (Kimi review of P-57). New types that change no access need only the rule above.
 - Migrations only go forward. A migration that drops data (the contract step) needs the
   backup before it, and is reviewed as risky (section 18).
+- One exception (provisional, P-234): a migration may refuse on purpose one write of the previous
+  release when that write is unsafe while both releases run, and only fail closed (an error,
+  nothing written). Migration 0044 does this for the previous release's plan change (the trigger
+  `tenants_plan_gate`, card PLAN-2c). The deploy notes of the release name the refused write.
 - **CI checks the rule**: the test suite of the previous release (the commit live on staging, or the
   last tag) runs against the database after the new migrations. A failure blocks the merge.
   Agents that write migrations get the rule in their brief; reviewers check the split.
