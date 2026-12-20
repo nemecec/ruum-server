@@ -1263,6 +1263,20 @@ pub mod conformance {
                 .unwrap(),
             "the app's bucket did not hold"
         );
+        // The address of the refused request did not count (Kimi round 1 of REPORT-LIM,
+        // finding 2): alone, with room for one, it is admitted once.
+        let (kind, k, _) = address(2);
+        assert!(
+            b.admit_all(t, &[], &[(kind, k, 1)], window, 100, 100)
+                .await
+                .unwrap(),
+            "a refused request counted in its address's bucket"
+        );
+        assert!(
+            !a.admit_all(t, &[], &[(kind, k, 1)], window, 100, 100)
+                .await
+                .unwrap()
+        );
         for _ in 0..10 {
             assert!(
                 a.admit_all(t, &[], &[cookie(4)], window, 100, 100)

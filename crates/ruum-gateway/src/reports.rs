@@ -41,8 +41,9 @@
 //! window, and a full map lets go the requesting tenant's own oldest entry, or refuses only
 //! that tenant when it holds none. So the visitors of one tenant can never cancel the reports
 //! or reset the limits of another tenant; to fill a map, at least
-//! `max_pending / pending_per_tenant` tenants (20 with the defaults, card REPORT-LIM) must each
-//! hold their whole share at once. The
+//! `max_pending / pending_per_tenant` tenants (20 for codes and sessions with the defaults, card
+//! REPORT-LIM) or `max_pending / windows_per_tenant` tenants (8 for windows) must each hold their
+//! whole share at once. The
 //! codes, the sessions and the windows live in a [`ReportStore`] that every gateway replica
 //! shares (card GW-SHARED, backlog T-235): in
 //! production the platform's Postgres through the narrow functions of migration 0045

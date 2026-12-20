@@ -748,6 +748,50 @@ async fn signed_in_visitors_do_not_count_by_address() {
     }
 }
 
+/// Card REPORT-LIM (Kimi round 1, finding 3): without the connection's peer the gateway does not
+/// know the client address, so an anonymous handoff and an anonymous filing fail closed (`503`)
+/// and count nowhere, and the refused filing releases its session. (`ruum_gateway::serve` always
+/// sets the peer; the request here goes to the handler without it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_client_address_anonymous_reports_fail_closed() {
+    let w = World::new().await.unwrap();
+    let (a, host) = public_app(&w, "plaza", "board").await;
+    let direct = |req: axum::http::Request<axum::body::Body>| {
+        ruum_gateway::handle(axum::extract::State(w.gw.clone()), req)
+    };
+    let before = w.gw.reports.sizes();
+    let st = state();
+    let r = direct(
+        axum::http::Request::get(format!("/.ruum/v1/reports/handoff?state={st}"))
+            .header("host", &host)
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 503, "a handoff without a client address");
+    assert_eq!(w.gw.reports.sizes(), before, "the refused handoff counted");
+    // A session made with an address; its filing without one is refused and releases it.
+    let (cookie, csrf, _) = report_session(&w, &host, "").await;
+    let (ct, body) = form(&[("description", "no address")]);
+    let r = direct(
+        axum::http::Request::post("/.ruum-report/v1/reports")
+            .header("host", PLATFORM)
+            .header("cookie", &cookie)
+            .header("ruum-report-csrf", &csrf)
+            .header("content-type", &ct)
+            .body(axum::body::Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 503, "a filing without a client address");
+    assert!(w.app_reports(&a).await.unwrap().is_empty());
+    let r = file(&w, &cookie, &csrf, &[("description", "with an address")]).await;
+    assert_eq!(r.status, 201, "the session was not released: {}", r.text());
+}
+
 // ---------------------------------------------------------------------------- replicas
 
 /// A request to the gateway replica at `addr`.
