@@ -857,8 +857,9 @@ do not federate in the first version of federation (typed nodes are read-only pl
   20 workspaces must hold their whole share to fill a map); a full map lets go only the
   requester's own oldest entry, or refuses only the requester (`429`), never another workspace's
   entry (T-234). A replica runs one admission of a workspace at a time (another waits at most
-  1 s, then `503`), so a flood of refused requests of one workspace holds at most one of the
-  report pool's four connections. A local proxy without a usable `X-Forwarded-For` makes the
+  1 s, then `503`), and at most three admissions of all workspaces at once, in one
+  first-come queue: a flood of refused requests of one workspace holds at most one of the
+  report pool's four connections, many flooded workspaces at most three. A local proxy without a usable `X-Forwarded-For` makes the
   gateway log "a report request came from a local proxy without a usable X-Forwarded-For"
   (at most once a minute): then all anonymous clients share one address bucket. A non-empty `screenshot` or
   `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue

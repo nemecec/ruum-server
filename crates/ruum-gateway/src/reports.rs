@@ -291,6 +291,14 @@ pub struct ReportLimits {
     /// [`store::REPORT_POOL_SIZE`] connections, and the other tenants keep the rest (Kimi review
     /// of REPORT-LIM).
     pub admits_per_tenant_at_once: usize,
+    /// The most admissions of all tenants at once in this replica: fewer than the
+    /// [`store::REPORT_POOL_SIZE`] connections of the report pool, so the codes and sessions
+    /// (and the sweep) always have a connection, and the store's lock of the windows has at
+    /// most this many admissions of a replica waiting for it. A request waits in one queue
+    /// (first come, first served) with at most [`ReportLimits::admits_per_tenant_at_once`] of
+    /// each tenant, so many flooded tenants do not stop another one either (Kimi re-check of
+    /// REPORT-LIM, finding 1).
+    pub admits_at_once: usize,
 }
 
 /// How long an admission waits for its tenant's turn ([`ReportLimits::admits_per_tenant_at_once`]).
@@ -315,6 +323,7 @@ impl Default for ReportLimits {
             pending_per_tenant: 1000,
             windows_per_tenant: MAX_PENDING / 8,
             admits_per_tenant_at_once: 1,
+            admits_at_once: store::REPORT_POOL_SIZE as usize - 1,
         }
     }
 }
@@ -440,46 +449,77 @@ enum Admit {
     Busy,
 }
 
-/// The admissions in progress per tenant in this replica: a semaphore of each tenant that has
-/// one in progress or waiting. A tenant's entry goes when its last one ends, so the map holds
-/// only tenants with requests in progress.
-#[derive(Default)]
-struct InFlight(std::sync::Mutex<HashMap<TenantId, Arc<tokio::sync::Semaphore>>>);
+/// The admissions in progress in this replica: in all at most `at_once`
+/// ([`ReportLimits::admits_at_once`]), and per tenant a semaphore of each tenant that has one in
+/// progress or waiting, with the number of its turns that use it. A tenant's entry goes when
+/// that number falls to zero (counted under the lock, so two last turns that end at once never
+/// both keep it; Kimi re-check of REPORT-LIM, finding 2): the map holds only tenants with
+/// requests in progress or waiting.
+struct InFlight {
+    all: Arc<tokio::sync::Semaphore>,
+    tenants: std::sync::Mutex<HashMap<TenantId, TenantTurns>>,
+}
 
-/// A turn of a tenant in [`InFlight`]; its end lets the next one in.
+/// The turns of one tenant in [`InFlight`].
+struct TenantTurns {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// The turns that hold or wait for a permit of `semaphore`.
+    users: usize,
+}
+
+/// A turn of a tenant in [`InFlight`]; its end lets the next one in. It holds a permit of its
+/// tenant and one of all admissions.
 struct Turn<'a> {
     of: &'a InFlight,
     tenant: TenantId,
-    semaphore: Option<Arc<tokio::sync::Semaphore>>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl InFlight {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Arc<tokio::sync::Semaphore>>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn new(at_once: usize) -> Self {
+        InFlight {
+            all: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))),
+            tenants: std::sync::Mutex::default(),
+        }
     }
 
-    /// A turn of `tenant` when fewer than `at_once` of its turns are in progress, after a wait
-    /// of at most `wait`; `None` when no turn came.
-    async fn turn(&self, tenant: TenantId, at_once: usize, wait: Duration) -> Option<Turn<'_>> {
-        let semaphore = self
-            .map()
-            .entry(tenant)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(at_once.max(1))))
-            .clone();
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, TenantTurns>> {
+        self.tenants.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A turn of `tenant` when fewer than `per_tenant` of its turns (and fewer than the
+    /// replica's `at_once` of all turns) are in progress, after a wait of at most `wait`;
+    /// `None` when no turn came. The tenant's own permit comes first, so one tenant waits for
+    /// the replica's permits with at most `per_tenant` of its requests: each tenant has a
+    /// place in the (first come, first served) queue of all admissions.
+    async fn turn(&self, tenant: TenantId, per_tenant: usize, wait: Duration) -> Option<Turn<'_>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let semaphore = {
+            let mut map = self.map();
+            let entry = map.entry(tenant).or_insert_with(|| TenantTurns {
+                semaphore: Arc::new(tokio::sync::Semaphore::new(per_tenant.max(1))),
+                users: 0,
+            });
+            entry.users += 1;
+            entry.semaphore.clone()
+        };
+        // From here on a drop of `turn` (a timeout, or the request's cancellation) counts the
+        // tenant's use down again.
         let mut turn = Turn {
             of: self,
             tenant,
-            semaphore: Some(semaphore.clone()),
-            permit: None,
+            permits: Vec::with_capacity(2),
         };
-        // On a timeout `turn` drops here, and with it the tenant's entry when nobody else
-        // holds it.
-        let permit = tokio::time::timeout(wait, semaphore.acquire_owned())
+        let own = tokio::time::timeout_at(deadline, semaphore.acquire_owned())
             .await
             .ok()?
             .ok()?;
-        turn.permit = Some(permit);
+        turn.permits.push(own);
+        let all = tokio::time::timeout_at(deadline, self.all.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        turn.permits.push(all);
         Some(turn)
     }
 
@@ -490,17 +530,19 @@ impl InFlight {
     }
 }
 
+impl Default for InFlight {
+    fn default() -> Self {
+        InFlight::new(ReportLimits::default().admits_at_once)
+    }
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        self.permit.take();
-        if let Some(semaphore) = self.semaphore.take() {
-            let mut map = self.of.map();
-            // Every holder and waiter clones the entry under the lock: only the map's and this
-            // turn's are left when nobody else is in progress or waiting.
-            if map
-                .get(&self.tenant)
-                .is_some_and(|s| Arc::ptr_eq(s, &semaphore) && Arc::strong_count(s) == 2)
-            {
+        self.permits.clear();
+        let mut map = self.of.map();
+        if let Some(entry) = map.get_mut(&self.tenant) {
+            entry.users = entry.users.saturating_sub(1);
+            if entry.users == 0 {
                 map.remove(&self.tenant);
             }
         }
@@ -522,6 +564,7 @@ impl ReportState {
 
     pub fn new(config: ReportConfig, core: Arc<dyn ReportCore>) -> Self {
         ReportState {
+            admitting: Arc::new(InFlight::new(config.limits.admits_at_once)),
             config: Some(config),
             core,
             ..Self::disabled()
@@ -1535,14 +1578,20 @@ mod tests {
         // of REPORT-LIM).
         assert!(l.admits_per_tenant_at_once >= 1);
         assert!(l.admits_per_tenant_at_once * 2 <= store::REPORT_POOL_SIZE as usize);
+        // Admissions of all tenants leave a connection of the pool for the codes and sessions.
+        assert!(l.admits_at_once >= l.admits_per_tenant_at_once);
+        assert!(l.admits_at_once < store::REPORT_POOL_SIZE as usize);
     }
 
     /// A store whose admissions take `delay` and that records how many of each tenant run at
     /// once.
+    #[derive(Default)]
     struct SlowStore {
         delay: Duration,
         running: std::sync::Mutex<HashMap<TenantId, usize>>,
         most: std::sync::Mutex<HashMap<TenantId, usize>>,
+        /// The most admissions of all tenants at once.
+        most_in_all: std::sync::Mutex<(usize, usize)>,
     }
 
     #[async_trait]
@@ -1593,9 +1642,13 @@ mod tests {
                 let mut most = self.most.lock().unwrap();
                 let m = most.entry(tenant).or_default();
                 *m = (*m).max(*n);
+                let mut all = self.most_in_all.lock().unwrap();
+                all.0 += 1;
+                all.1 = all.1.max(all.0);
             }
             tokio::time::sleep(self.delay).await;
             *self.running.lock().unwrap().get_mut(&tenant).unwrap() -= 1;
+            self.most_in_all.lock().unwrap().0 -= 1;
             // A flooded tenant is over its limit: refused, as a flood of refused requests.
             Ok(false)
         }
@@ -1612,8 +1665,7 @@ mod tests {
     async fn one_tenants_flood_takes_one_turn_at_a_time() {
         let store = Arc::new(SlowStore {
             delay: ADMIT_WAIT * 3,
-            running: Default::default(),
-            most: Default::default(),
+            ..SlowStore::default()
         });
         let config = ReportConfig::of_platform_url("https://ruum.localhost").unwrap();
         let state =
@@ -1653,6 +1705,85 @@ mod tests {
             Admit::Limited
         );
         assert_eq!(state.admitting.tenants(), 0);
+    }
+
+    /// Kimi re-check of REPORT-LIM, finding 1: many flooded tenants at once hold at most
+    /// `admits_at_once` connections of the report pool (one stays for the codes and sessions),
+    /// and each waits in one first-come queue with one request, so every tenant gets its turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_tenants_share_the_admissions_of_a_replica() {
+        let store = Arc::new(SlowStore {
+            delay: ADMIT_WAIT / 5,
+            ..SlowStore::default()
+        });
+        let config = ReportConfig::of_platform_url("https://ruum.localhost").unwrap();
+        let at_once = config.limits.admits_at_once;
+        let state =
+            Arc::new(ReportState::new(config, Arc::new(NoReportCore)).with_store(store.clone()));
+        // Six tenants, each with a flood of four requests at once.
+        let tenants: Vec<TenantId> = (0..6).map(|_| TenantId::new()).collect();
+        let mut calls = Vec::new();
+        for t in &tenants {
+            for _ in 0..4 {
+                let (state, t) = (state.clone(), *t);
+                calls.push(tokio::spawn(async move {
+                    (t, state.admit_all(t, &[], &[]).await.unwrap())
+                }));
+            }
+        }
+        let mut asked: HashMap<TenantId, usize> = HashMap::new();
+        for c in calls {
+            let (t, a) = c.await.unwrap();
+            if a == Admit::Limited {
+                *asked.entry(t).or_default() += 1;
+            }
+        }
+        let most_in_all = store.most_in_all.lock().unwrap().1;
+        assert_eq!(most_in_all, at_once, "admissions of all tenants at once");
+        assert!(at_once < store::REPORT_POOL_SIZE as usize);
+        // Every tenant had its turn (six tenants, three at once, 200 ms each, 1 s of wait).
+        for t in &tenants {
+            assert!(asked.get(t).is_some_and(|n| *n >= 1), "{asked:?}");
+            assert_eq!(store.most.lock().unwrap().get(t), Some(&1));
+        }
+        assert_eq!(state.admitting.tenants(), 0);
+    }
+
+    /// Kimi re-check of REPORT-LIM, finding 2: turns that end at once, time out or are
+    /// cancelled leave no entry of their tenant behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ended_and_cancelled_turns_leave_no_entry() {
+        let inflight = Arc::new(InFlight::new(2));
+        let tenants: Vec<TenantId> = (0..8).map(|_| TenantId::new()).collect();
+        for round in 0..20u64 {
+            let mut tasks = Vec::new();
+            for (i, t) in tenants.iter().enumerate() {
+                for j in 0..4u64 {
+                    let (inflight, t) = (inflight.clone(), *t);
+                    tasks.push(tokio::spawn(async move {
+                        let wait = Duration::from_millis((round + j) % 3);
+                        if let Some(_turn) = inflight.turn(t, 1, wait).await {
+                            tokio::time::sleep(Duration::from_millis((i as u64 + j) % 2)).await;
+                        }
+                    }));
+                }
+            }
+            // Some requests are cancelled while they wait or hold a turn.
+            for (k, task) in tasks.iter().enumerate() {
+                if k % 5 == 0 {
+                    task.abort();
+                }
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+            assert_eq!(inflight.tenants(), 0, "round {round}");
+        }
+        // The permits came back: a turn of each tenant comes at once.
+        for t in &tenants {
+            assert!(inflight.turn(*t, 1, Duration::ZERO).await.is_some());
+        }
+        assert_eq!(inflight.tenants(), 0);
     }
 
     #[test]
