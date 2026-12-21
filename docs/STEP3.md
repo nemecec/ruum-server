@@ -859,10 +859,10 @@ do not federate in the first version of federation (typed nodes are read-only pl
   entry (T-234). A replica runs one admission of a workspace at a time (another waits at most
   1 s, then `503`), and at most three admissions of all workspaces at once, in one
   first-come queue: a flood of refused requests of one workspace holds at most one of the
-  report pool's four connections, many flooded workspaces at most three. A local proxy without a usable `X-Forwarded-For` makes the
-  gateway log "a report request came from a local proxy without a usable X-Forwarded-For"
-  (at most once a minute): then all anonymous clients share one address bucket. A non-empty `screenshot` or
-  `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue
+  report pool's four connections, many flooded workspaces at most three. A local proxy without a
+  usable `X-Forwarded-For` makes the gateway log "a report request came from a local proxy
+  without a usable X-Forwarded-For" (at most once a minute): then all anonymous clients share
+  one address bucket. A non-empty `screenshot` or `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue
   (`view` on the app's issues folder) gets a receipt token and no issue ID. A signed-in outsider
   may report on a public, live and approved app (with the pairwise subject). A report takes only
   its own session's traces and records, and holds only the reporter's own raw-copy keys of the
@@ -901,8 +901,9 @@ do not federate in the first version of federation (typed nodes are read-only pl
   sets `Referrer-Policy: no-referrer` and `frame-ancestors 'none'` on `/report`, `/report/*` and
   `/r`; the Vite dev and preview servers do the same (`web/report-headers.ts`). The report widget
   stays off (`reports.widgetEnabled: false`, `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` default off;
-  P-204) until the rest of T-235 is done (the visit map per replica, T-325; the error-group
-  link); T-241 and T-242 are done (run 38).
+  P-204) until the rest of T-235 is done (the error-group link); T-241 and T-242 are done (run
+  38), the visit map is shared (T-325, run 39) and the replica check runs in `status.sh
+  --checks` (T-326, run 39; its first live pass is the release's).
 - **Reports across gateway replicas (GW-SHARED, run 38; provisional, P-232)**: the handoff
   codes (60 s), the report sessions (15 min) and the report limit windows live in the platform's
   Postgres (migration 0045, tables `gateway_report_pending` and `gateway_report_windows`), which
@@ -916,8 +917,25 @@ do not federate in the first version of federation (typed nodes are read-only pl
   waits; the functions that take the advisory locks set `lock_timeout` 2 s); a stuck store gives
   `503` on report paths and never slows the host lookups. The handoff needs
   `Sec-Fetch-Dest: document` as well as `Sec-Fetch-Mode: navigate`. `MemoryReportStore` keeps
-  the same rules for tests and a gateway without a database. Still per replica: the visit map
-  (T-325).
+  the same rules for tests and a gateway without a database.
+- **The visit map across gateway replicas (REPORT-5, run 39; provisional, P-236)**: a replica
+  keeps its own visit map and, only for an app with reports on (the server switch and the app's
+  `report_widget.enabled`, `telemetry::reports_on`, the same predicate as the widget), puts new
+  traces and raw-copy locators in a bounded outbox (8,192 entries, 1,024 per tenant; full means
+  dropped and counted) that a flusher writes every second into `gateway_visit_entries`
+  (migration 0046, forced RLS) through three `SECURITY DEFINER` functions
+  `ruum_gateway_visit_put`, `_get`, `_sweep`. The row key is a keyed hash of the visit's cookie
+  hash; the payload is sealed (AES-256-GCM, its own key derived from the user-token seed, bound
+  to kind, row key and tenant). Bounds: 64 traces and 256 locators a visit, rows live at most
+  1 h, 100,000 rows in all, 12,500 a tenant; a tenant at its share or in a full table lets go
+  only its own oldest row, and a tenant with none stores nothing (fewer records, never another
+  visit's). The put refuses any isolation level but read committed. A report merges the shared
+  entries of its visit with the replica's own map (same site and session filters, newest 64 /
+  256); a store error falls back to the own map. The visit store has a pool of its own (one
+  connection, a 1 s wait; the integration's fix of Kimi's final re-check of run 39), so its
+  flushes, sweeps and reads never take the report state's four connections; a gateway pod
+  opens at most 13 connections (8 + 4 + 1). Still per replica: the trace check of the
+  telemetry route (`verified_trace_id`, T-341).
 - **Atomic report filing (REPORT-4, run 38; provisional, P-233)**: `file_report` picks the issue
   ID first, holds the raw copy, writes the issue and then its `issue_reports` row; on a failure
   it removes the issue again (`NodeStore::discard_created`: only a typed node of the tenant that
@@ -1100,7 +1118,8 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   row). The binding check runs at every question, so a revoked binding stops a held call. Only
   the first question counts against the caller's rate (card LIMITS-3, T-312): the core's
   `starting` answer carries a held-call mark (a keyed MAC bound to that check: tenant, caller
-  app, principal, deployment, binding and API; valid 35 s from the first check), the runtime
+  app, principal, deployment, binding and API; valid 35 s from the first check, with 5 s
+  allowed for clock skew between replicas), the runtime
   API sends it with the next question of the call, and a question with a valid mark is not
   counted again; any other question counts. Each mark has a nonce and is single use in each
   core process: a `starting` answer to a marked question gives the next mark of the chain (the
@@ -1109,8 +1128,8 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   derived from the tenant key and the caller app, so every core replica checks the marks of the
   others and gives the same next mark; each replica keeps the nonces it took (at most 65,536,
   fail closed when full), so a chain gives at most 40 uncounted questions per replica. A mark
-  used again in the same process, forged, expired or for another call counts. A called app that refuses connections now
-  gives `504` after the deadline instead of `502` at once. `contracts/apps/README.md` tells app
+  used again in the same process, forged, expired or for another call counts. A called app that
+  refuses connections now gives `504` after the deadline instead of `502` at once. `contracts/apps/README.md` tells app
   authors to give a bound call a client timeout above 35 s, and that a binding path is relative
   to the app node (the web UI puts it inside the app's folder; an API binding targets the called
   app's node, for example `../../billing/billing`; one `binding_not_allowed` for every cause).
@@ -1488,7 +1507,8 @@ app or a database, alone or inside a folder copy (all its copies together), take
 before its transaction, counts each copied app and database against the plan read under it
 (`403 plan_limit_reached`, nothing made), and keeps the hold until the copy has committed; the
 app count (`AppService::plan_count`, also read by the plan change) counts the live `webapp`
-typed nodes, so a copy counts before the `copied` hook writes its app row. A lowered version limit gets **a grace of 30 days**
+typed nodes, so a copy counts before the `copied` hook writes its app row. A lowered version
+limit gets **a grace of 30 days**
 (migration 0044, `tenants.version_grace_until`, `_days`, `_count`): until the date the version
 policy keeps the plan before's version limits, then older versions go at the next save of each
 file; the `409 plan_lower_limits` carries `details.versions_kept_days`, the audit entry
@@ -2799,6 +2819,31 @@ T-235 (codes, sessions and windows shared by the replicas). Left before the widg
 (P-204): the visit map per replica (T-325), the replica check on staging (T-326), measured
 limits (T-232 to T-234), and the open questions P-202 and P-203. Plan limits (C-4) now hold
 under races, except typed copies (T-319).
+
+Choices of run 39 (LIMITS-3, REPORT-5, REPORT-LIM; provisional, `docs/digests/2026-12-24-run39.md`):
+
+- **Migration 0046** (REPORT-5, `0046_gateway_visit_map.sql`: one table and three functions of
+  the gateway's role), expand only. Contract changes are additive text only (`copyNode`, the
+  providers README). One new staging secret (`STG_GATEWAY_TELEMETRY_TOKEN`); the chart sets
+  `RUUM_PLAN_DOWNGRADES=on`.
+- **LIMITS-3**: typed copies count against the plan under the limit lock (T-319); a held call
+  counts once, with at most 40 uncounted questions per counted check and core replica (T-312);
+  the chart sets `on` (T-331; P-235). See "Plan limits under races" and "Apps calling apps".
+- **REPORT-5**: the visit map shared by the gateway replicas, written only for apps with reports
+  on (T-325; P-236); the replica check in the release (T-326); the connection budget (T-327).
+  See "The visit map across gateway replicas".
+- **REPORT-LIM**: the measured report limits and the address buckets (T-232 to T-234; P-237).
+- **The integration**: the visit store got a pool of its own (one connection), so the report
+  state keeps its four (Kimi's final re-check of run 39); a gateway pod opens at most 13.
+- **Not accepted**: none.
+
+Milestones after run 39: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (since run 30), and run 39
+closes the widget's preconditions T-325, T-232 to T-234 and O-65; T-326 is wired and closes with
+the first passing release run. Left before the widget switch (P-204, the person's decision): the
+release's replica check, the measurement of the core's filing (T-343), the error-group link (the
+rest of T-235), and the questions P-202, P-203 and P-237. Plan limits (C-4) now hold for typed
+copies too.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
