@@ -1632,7 +1632,8 @@ YAML
   doc_of "$P" NetworkPolicy runtime-api-egress >"$TMP/np-rt-out.yaml"
   grep -qF 'policyTypes: [Egress]' "$TMP/np-rt-out.yaml" && ! grep -q 'ipBlock' "$TMP/np-rt-out.yaml" && [[ "$(grep -c -- '- to:' "$TMP/np-rt-out.yaml")" == 3 ]] &&
     grep -qF '{ protocol: TCP, port: 8493 }' "$TMP/np-rt-out.yaml" && grep -qF 'k8s-app: kube-dns' "$TMP/np-rt-out.yaml" && grep -qF 'kubernetes.io/metadata.name: ruum-apps' "$TMP/np-rt-out.yaml" &&
-    ok "the runtime API reaches only the core's internal listener, the sandboxes and DNS" || bad "the runtime API's egress allows more"
+    grep -qF '{ protocol: TCP, port: 8496 }' "$TMP/np-rt-out.yaml" && [[ "$(grep -oE 'port: [0-9]+' "$TMP/np-rt-out.yaml" | sort -u | tr '\n' ' ')" == "port: 53 port: 8493 port: 8496 " ]] &&
+    ok "the runtime API reaches only the core's internal and peer tenant listeners, the sandboxes and DNS" || bad "the runtime API's egress allows more"
   doc_of "$P" NetworkPolicy sandboxes-to-runtime-api >"$TMP/np-sb-rt.yaml"
   grep -qF 'namespace: ruum-apps' "$TMP/np-sb-rt.yaml" && [[ "$(grep -c 'port:' "$TMP/np-sb-rt.yaml")" == 1 ]] && grep -qF '{ protocol: TCP, port: 8495 }' "$TMP/np-sb-rt.yaml" && grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-sb-rt.yaml" &&
     ok "sandboxes reach the runtime API on 8495 only" || bad "the sandboxes' policy to the runtime API allows more"
@@ -1645,6 +1646,23 @@ YAML
   doc_of "$P" NetworkPolicy sandboxes-from-runtime-api >"$TMP/np-sb-rt-in.yaml"
   grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-sb-rt-in.yaml" && [[ "$(grep -c 'podSelector:' "$TMP/np-sb-rt-in.yaml")" == 2 ]] &&
     ok "the runtime API reaches the sandboxes (the called app of an internal call)" || bad "no policy lets the runtime API reach the sandboxes"
+  # Card RT-SEC (backlog T-275): POST /internal/runtime/v1/peer/tenant (no token) is on a listener
+  # of its own (8496), not on the internal listener 8493 that the edge and the gateway reach, and
+  # only the runtime API reaches 8496: one ingress policy names that port, from the runtime API
+  # only, and the only egress policy that names it is the runtime API's.
+  grep -qF '{ name: RUUM_PEER_TENANT_BIND, value: "0.0.0.0:8496" }' "$TMP/rt-srv.yaml" && grep -qF '{ name: peer-tenant, containerPort: 8496 }' "$TMP/rt-srv.yaml" &&
+    doc_of "$TMP/ruum-rt.yaml" Service ruum-server-peer-tenant | grep -qF '{ name: peer-tenant, port: 8496, targetPort: peer-tenant }' &&
+    grep -qF '{ name: RUUM_RUNTIME_PEER_TENANT_URL, value: "http://ruum-server-peer-tenant.ruum.svc.cluster.local:8496" }' "$TMP/rt.yaml" &&
+    ok "peer/tenant has its own listener (8496, Service ruum-server-peer-tenant) and the runtime API asks it there" || bad "the peer/tenant listener, its Service or the runtime API's address of it is missing"
+  doc_of "$P" NetworkPolicy ruum-server-peer-tenant-from-runtime-api >"$TMP/np-peer.yaml"
+  grep -qF 'policyTypes: [Ingress]' "$TMP/np-peer.yaml" && grep -qF 'matchLabels: { app: ruum-server }' "$TMP/np-peer.yaml" &&
+    grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-peer.yaml" && [[ "$(grep -c 'podSelector:' "$TMP/np-peer.yaml")" == 2 ]] &&
+    ! grep -q 'namespaceSelector' "$TMP/np-peer.yaml" && [[ "$(grep -oE 'port: [0-9]+' "$TMP/np-peer.yaml" | tr '\n' ' ')" == "port: 8496 " ]] &&
+    ok "only the runtime API reaches the peer tenant listener (8496)" || bad "the policy of the peer tenant listener admits more than the runtime API on 8496"
+  awk 'function out() { if (doc ~ /\nkind: NetworkPolicy\n/ && doc ~ /port: 8496 /) { match(doc, /\n  name: [a-z0-9-]+\n/); print substr(doc, RSTART + 9, RLENGTH - 10) } doc = "\n" }
+    BEGIN { doc = "\n" } /^---/ { out(); next } { doc = doc $0 "\n" } END { out() }' "$P" | sort | tr '\n' ' ' >"$TMP/np-8496"
+  [[ "$(cat "$TMP/np-8496")" == "ruum-server-peer-tenant-from-runtime-api runtime-api-egress " ]] &&
+    ok "no other policy opens 8496 (not the edge's, not the gateway's)" || bad "policies that name 8496: $(cat "$TMP/np-8496")"
   if [[ $have_docker == 1 ]]; then
     echo "== Caddyfile with the apps site of card I-6 (caddy adapt --validate)"
     awk '/^  Caddyfile: \|/ {on=1; next} on && /^[^ ]/ {on=0} on && /^---/ {on=0} on {sub(/^    /, ""); print}' "$TMP/ruum-apps.yaml" >"$TMP/Caddyfile"
@@ -3230,6 +3248,39 @@ grep -qxF 'STG_RUUM_WORKLOAD_TOKEN_KEY' <(bash "$STG/secrets-push.sh" --list) &&
   sed -n '/^required=(/,/)$/p' "$STG/secrets-push.sh" | grep -qF STG_RUUM_WORKLOAD_TOKEN_KEY && ok "secrets-push.sh sends and requires the workload token key" || bad "secrets-push.sh does not require STG_RUUM_WORKLOAD_TOKEN_KEY"
 grep -qF 'secret ruum ruum-workload-token-key' "$STG/k8s/apply.sh" && grep -qF 'create configmap ruum-runtime-api-jwks' "$STG/k8s/apply.sh" &&
   ok "k8s/apply.sh makes the workload key Secret and the runtime API's public key sets" || bad "k8s/apply.sh misses the workload key Secret or the key set ConfigMap"
+# Card RT-SEC (backlog T-276): a key rotation without a hand restart, the new key accepted before
+# it signs. k8s/jwks-rotate.sh: the set to publish (with real key sets of two seeds).
+ka="$(printf 'nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A' | bash "$STG/k8s/ed25519-jwks.sh")"
+kb="$(printf 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA' | bash "$STG/k8s/ed25519-jwks.sh")"
+kid_a="$(jq -r '.keys[0].kid' <<<"$ka")" kid_b="$(jq -r '.keys[0].kid' <<<"$kb")"
+kab="$(jq -c --argjson b "$kb" '{keys: ($b.keys + .keys)}' <<<"$ka")"
+rot() { bash "$STG/k8s/jwks-rotate.sh" "$@" | jq -c '[.rotating, .kid, [.jwks.keys[].kid]]'; }
+[[ -n "$kid_a" && -n "$kid_b" && "$kid_a" != "$kid_b" ]] &&
+  [[ "$(rot "$ka" "" "")" == "[false,\"$kid_a\",[\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$ka" "$ka" "$ka")" == "[false,\"$kid_a\",[\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$kb" "$ka" "$ka")" == "[true,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$kb" "" "$ka")" == "[true,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$kb" "$kab" "$kb")" == "[false,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$ka" "$kab" "$kb")" == "[true,\"$kid_a\",[\"$kid_a\",\"$kid_b\"]]" ]] &&
+  ok "k8s/jwks-rotate.sh: a new seed publishes the new key next to the signing one; after it, the old key stays until the next rotation" ||
+  bad "k8s/jwks-rotate.sh: wrong key set or rotation flag"
+expect 1 "k8s/jwks-rotate.sh refuses a new set without exactly one key" bash -c "bash '$STG/k8s/jwks-rotate.sh' '$kab' '' '' >/dev/null || exit 1"
+! grep -qE '[0-9A-Za-z_-]{43}' <(bash "$STG/k8s/jwks-rotate.sh" "$kb" "$ka" "$ka" | jq -r '.jwks.keys[] | del(.x, .kid) | tostring') &&
+  ok "k8s/jwks-rotate.sh publishes public key fields only" || bad "k8s/jwks-rotate.sh output has an unexpected long value"
+# The order in k8s/apply.sh: the key sets (step 1), the wait for the runtime API (step 2), then the
+# Secrets with the signing keys and the restart of the signers (step 3).
+ln_of() { grep -nF -- "$1" "$STG/k8s/apply.sh" | head -1 | cut -d: -f1; }
+o1="$(ln_of 'k -n ruum create configmap ruum-runtime-api-jwks')" o2="$(ln_of 'wait_runtime_api_kids "${rotated_kids[@]}"')"
+o3="$(ln_of '"$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway')" o4="$(ln_of '| secret ruum ruum-workload-token-key')"
+o5="$(ln_of 'k -n ruum rollout restart "deployment/$d"')"
+[[ -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
+  ok "k8s/apply.sh rotates in order: publish the new key, wait until the runtime API loaded it, then the signing Secrets and the restart" ||
+  bad "k8s/apply.sh: the key rotation is out of order ($o1 $o2 $o3 $o4 $o5)"
+awk '/^signing_jwks\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/signing-jwks.sh"
+grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$' "$TMP/signing-jwks.sh" &&
+  ok "k8s/apply.sh reads the live signing seed through pipes only (no here-string, no file)" || bad "k8s/apply.sh may write the live seed to a file"
+grep -qF "'the key sets are loaded'" "$STG/k8s/apply.sh" && grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-runtime-api/src/keys.rs" &&
+  ok "k8s/apply.sh waits for the runtime API's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
 # step 3b with this commit's; on a rollback the other way round (review of RT-DEPLOY, 1); the live
 # record is read under the lock.
@@ -3359,6 +3410,13 @@ grep -qxF '  export RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22
   ok "status.sh --checks runs the node22 smoke and sandbox checks by default (RUUM_STAGING_SMOKE_NODE22_READY=1)" || bad "status.sh does not turn on the node22 checks"
 grep -qF 'check runtime-api "$out" "$T_SERVER_INT" open' "$STG/ops/netpol-probe.sh" && grep -qF 'for t in "$S_INT" "$S_SRV_POD" "$S_GW"; do check sandbox "$out" "$t" closed; done' "$STG/ops/netpol-probe.sh" &&
   ok "the netpol probe checks that sandboxes never reach 8493 and that the runtime API does" || bad "the netpol probe misses the runtime API paths"
+# Card RT-SEC (backlog T-275): the probe proves that only the runtime API reaches the peer tenant
+# listener, and that the edge, the gateway and a sandbox are refused (Service and pod address).
+np="$STG/ops/netpol-probe.sh"
+grep -qF 'check runtime-api "$out" "$T_PEER" open' "$np" && grep -qF 'check edge "$out" "$T_PEER" closed' "$np" && grep -qF 'check edge "$out" "$S_PEER_POD" closed' "$np" &&
+  grep -qF 'check gateway "$out" "$T_PEER" closed' "$np" && grep -qF 'check gateway "$out" "$S_PEER_POD" closed' "$np" &&
+  grep -qF 'check sandbox "$out" "$S_PEER_POD" closed' "$np" && grep -qF 'T_PEER=ruum-server-peer-tenant.ruum.svc.cluster.local:8496' "$np" &&
+  ok "the netpol probe proves that the edge, the gateway and a sandbox cannot reach the peer tenant listener, and the runtime API can" || bad "the netpol probe misses a peer tenant listener path"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

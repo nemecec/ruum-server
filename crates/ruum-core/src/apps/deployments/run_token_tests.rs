@@ -319,8 +319,9 @@ async fn an_ended_preview_starts_no_run() {
 
 /// The publish of a node22 app without bindings starts its image once as the live environment
 /// before the switch (`go_live_as`), as the new live deployment whose row only the release
-/// writes: that start gets a token too ([`crate::apps::sandboxes::release_start`]), and the
-/// published version then runs as the app's live deployment.
+/// writes: that start gets a token too, while the release's record of the start is open (card
+/// RT-SEC, backlog T-307; `AppStore::open_release_start`), and the published version then runs
+/// as the app's live deployment. The record ends with the start.
 #[tokio::test]
 async fn a_publish_without_bindings_starts_with_run_tokens() {
     let (w, driver) = token_world().await;
@@ -337,6 +338,15 @@ async fn a_publish_without_bindings_starts_with_run_tokens() {
         };
         let live = p.id;
         lives.push(live);
+        // Card RT-SEC (backlog T-307): the release ended the record of its start.
+        assert!(
+            !w.s.apps
+                .store()
+                .release_start_open(w.team.id, app, live, crate::now())
+                .await
+                .unwrap(),
+            "{text}: the record of the start ended"
+        );
         // The start before the switch: as the live environment of the new ID, with no row yet.
         assert_eq!(asks.len(), 2, "{text}: {asks:?}");
         for a in &asks {
@@ -387,6 +397,22 @@ async fn a_publish_without_bindings_starts_with_run_tokens() {
             .get()
             .unwrap()
             .mint(&id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Card RT-SEC (backlog T-307): a live identity of a new UUIDv7 without a row and without a
+    // release in progress gets none, however recent the ID is.
+    let fresh = WorkloadIdentity {
+        deployment: uuid::Uuid::now_v7(),
+        ..id
+    };
+    assert!(
+        driver
+            .source
+            .get()
+            .unwrap()
+            .mint(&fresh)
             .await
             .unwrap()
             .is_none()

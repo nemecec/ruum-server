@@ -8,11 +8,16 @@
 //! - `RUUM_RUNTIME_INTERNAL_HOST`: the host name of the API (default `ruum.internal`).
 //! - `RUUM_RUNTIME_INTERNAL_URL` (required): the core's internal listener (`RUUM_INTERNAL_BIND`
 //!   of `ruum-server`).
+//! - `RUUM_RUNTIME_PEER_TENANT_URL` (card RT-SEC, backlog T-275): the core's listener of
+//!   `POST /internal/runtime/v1/peer/tenant` alone (`RUUM_PEER_TENANT_BIND` of ruum-server).
+//!   Without it that route goes to `RUUM_RUNTIME_INTERNAL_URL` too (the dev stack).
 //! - `RUUM_RUNTIME_WORKLOAD_JWKS_FILE` (required): the public key set of workload tokens (what
 //!   `ruum-server` writes to `RUUM_WORKLOAD_JWKS_FILE`); it also checks the delegated tokens
 //!   that the core signs with the same key.
 //! - `RUUM_RUNTIME_USER_JWKS_FILE` (required): the public key set of the gateway's user tokens
-//!   (`RUUM_GATEWAY_JWKS_FILE` of the gateway).
+//!   (`RUUM_GATEWAY_JWKS_FILE` of the gateway). Both files are read again every 10 s (card
+//!   RT-SEC, backlog T-276; [`ruum_runtime_api::keys`]): a new key needs no restart, and a file
+//!   that cannot be used keeps the last good set.
 //! - Delegated tokens need no setting: the core signs them with the workload key, and this
 //!   binary checks them with the workload key set. It holds no private key: the core also signs
 //!   the `Ruum-User` of internal gateway calls (cards B-3b and G-3; the core's
@@ -34,7 +39,7 @@
 
 use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
-use ruum_runtime_api::token::KeySet;
+use ruum_runtime_api::keys::{self, KeyFile};
 use ruum_runtime_api::{Config, RuntimeApi};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,12 +77,20 @@ async fn run() -> Result<(), String> {
             "internal gateway calls write their telemetry row before the call, without a status"
         );
     }
-    let workload = KeySet::from_file(&PathBuf::from(required("WORKLOAD_JWKS_FILE")?))?;
-    let user = KeySet::from_file(&PathBuf::from(required("USER_JWKS_FILE")?))?;
+    // Both files are read again while the process runs (card RT-SEC, backlog T-276): a new key
+    // in the ConfigMap reaches this process without a restart.
+    let mut workload_file = KeyFile::new(PathBuf::from(required("WORKLOAD_JWKS_FILE")?));
+    let mut user_file = KeyFile::new(PathBuf::from(required("USER_JWKS_FILE")?));
+    let workload = workload_file.load()?;
+    let user = user_file.load()?;
     // Fail closed (card RT-GATE): no start without a caller network check.
     let network = caller::network_setting(var("CALLER_NETWORK").as_deref())?;
-    let core: Arc<dyn CoreApi> =
-        Arc::new(HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?);
+    let mut http_core = HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?;
+    // Card RT-SEC (backlog T-275): the core's listener of `peer/tenant` alone, when it has one.
+    if let Some(url) = var("PEER_TENANT_URL") {
+        http_core = http_core.with_peer_tenant_url(&url);
+    }
+    let core: Arc<dyn CoreApi> = Arc::new(http_core);
     let mut rt = RuntimeApi::new(config, workload, user, core.clone());
     match network {
         caller::NetworkSetting::Core => {
@@ -93,7 +106,16 @@ async fn run() -> Result<(), String> {
              any other. Never deploy this setting"
         ),
     }
+    let (workload_keys, user_keys) = (rt.workload_keys.clone(), rt.user_keys.clone());
     let rt = Arc::new(rt);
+    keys::log_loaded(&workload_keys, &user_keys);
+    keys::spawn_reload(
+        workload_keys,
+        workload_file,
+        user_keys,
+        user_file,
+        keys::RELOAD_EVERY,
+    );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;

@@ -102,9 +102,19 @@ impl KeySet {
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
+        Self::from_text(&text, path)
+    }
+
+    /// The keys of the text of a JWKS file at `path` (named in the errors only).
+    pub fn from_text(text: &str, path: &std::path::Path) -> Result<Self, String> {
         let v: Value =
-            serde_json::from_str(&text).map_err(|_| format!("{} is not JSON", path.display()))?;
-        Self::from_jwks(&v)
+            serde_json::from_str(text).map_err(|_| format!("{} is not JSON", path.display()))?;
+        Self::from_jwks(&v).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The `kid` of each key, in the set's order (public values; for logs).
+    pub fn kids(&self) -> Vec<String> {
+        self.keys.iter().map(|(k, _)| k.clone()).collect()
     }
 
     /// The claims of `token` when its EdDSA signature verifies with the key its `kid` names.

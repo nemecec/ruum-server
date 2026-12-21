@@ -140,6 +140,9 @@ spec:
             - { name: RUUM_BIND, value: "0.0.0.0:8491" }
             - { name: RUUM_DAV_BIND, value: "0.0.0.0:8492" }
             - { name: RUUM_INTERNAL_BIND, value: "0.0.0.0:8493" }
+            # POST /internal/runtime/v1/peer/tenant (no token) on a listener of its own, which
+            # only the runtime API reaches (card RT-SEC, backlog T-275); not on 8493.
+            - { name: RUUM_PEER_TENANT_BIND, value: "0.0.0.0:8496" }
             - { name: RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR, value: {{ $askPerReplica | quote }} }
             - { name: RUUM_PUBLIC_URL, value: "https://{{ .Values.hosts.public }}" }
             - { name: RUUM_DAV_URL, value: "https://{{ .Values.hosts.dav }}/" }
@@ -276,6 +279,7 @@ spec:
             - { name: platform, containerPort: 8491 }
             - { name: dav, containerPort: 8492 }
             - { name: internal, containerPort: 8493 }
+            - { name: peer-tenant, containerPort: 8496 }
             {{- if $kube }}
             - { name: supervisor, containerPort: 8091 }
             {{- end }}
@@ -417,6 +421,19 @@ spec:
   selector: { app: ruum-server }
   ports:
     - { name: internal, port: 8493, targetPort: internal }
+---
+# The runtime API's lookup of a sandbox's tenant (card RT-SEC, backlog T-275): the one internal
+# route without a token, on its own port. charts/platform networkpolicies.yaml lets only the
+# runtime API reach it. No public route.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruum-server-peer-tenant
+  namespace: ruum
+spec:
+  selector: { app: ruum-server }
+  ports:
+    - { name: peer-tenant, port: 8496, targetPort: peer-tenant }
 ---
 apiVersion: v1
 kind: ConfigMap

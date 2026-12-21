@@ -41,6 +41,9 @@ struct Inner {
     gateway_metrics: HashMap<(TenantId, NodeId, Uuid, Uuid, OffsetDateTime), GatewayMetricSlot>,
     /// Post-publish automatic rollback watches (card W-3c).
     rollback_watches: HashMap<(TenantId, Uuid), RollbackWatch>,
+    /// The starts before a release (card RT-SEC, `app_release_starts`): app and expiry per
+    /// deployment.
+    release_starts: HashMap<(TenantId, Uuid), (NodeId, OffsetDateTime)>,
 }
 
 impl Inner {
@@ -876,6 +879,8 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, a, _, _, _), _| !(*t == tenant && *a == node));
         st.rollback_watches
             .retain(|(t, _), w| !(*t == tenant && w.app_node_id == node));
+        st.release_starts
+            .retain(|(t, _), (a, _)| !(*t == tenant && *a == node));
         st.apps.remove(&(tenant, node));
         if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
             hook(tenant, node, None);
@@ -2554,6 +2559,43 @@ impl AppStore for MemoryAppStore {
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment)) {
             w.issue_node_id = Some(issue_node_id);
         }
+        Ok(())
+    }
+
+    async fn open_release_start(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        until: OffsetDateTime,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if !st.apps.contains_key(&(tenant, app)) {
+            return Err(Error::not_found("app"));
+        }
+        let now = crate::now();
+        st.release_starts
+            .retain(|(t, _), (_, exp)| *t != tenant || *exp > now);
+        st.release_starts.insert((tenant, deployment), (app, until));
+        Ok(())
+    }
+
+    async fn release_start_open(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        Ok(self
+            .st()
+            .release_starts
+            .get(&(tenant, deployment))
+            .is_some_and(|(a, exp)| *a == app && *exp > now))
+    }
+
+    async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
+        self.st().release_starts.remove(&(tenant, deployment));
         Ok(())
     }
 }

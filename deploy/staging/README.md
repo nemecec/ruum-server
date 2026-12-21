@@ -1205,8 +1205,18 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   `ruum/ruum-runtime-api-jwks` with the public key sets of that key and of the gateway's user-token
   key (`k8s/ed25519-jwks.sh`: the seed goes from its stdin to openssl through a pipe, never into
   a file; the `kid` is the RFC 7638 thumbprint, as the server computes it).
-  The runtime API holds no private key and no service account token. A new key: run the platform
-  step, then restart `ruum-server` and `ruum-runtime-api` (both read the keys at start).
+  The runtime API holds no private key and no service account token. A new key (card RT-SEC,
+  backlog T-276): put the new seed in the settings and run the platform step; no hand restart.
+  The step publishes the new key next to the key that signs now (`k8s/jwks-rotate.sh`), waits
+  until every runtime API pod logged the new `kid` (the runtime API reads its key set files again
+  every 10 s, `crates/ruum-runtime-api/src/keys.rs`), and only then writes the new seed to the
+  Secrets and restarts `ruum-server` (and `ruum-gateway` for the user-token key). So the new key
+  is accepted before it signs, and tokens of the old key still pass the runtime API until they
+  expire; the next rotation drops the old key. When the runtime API does not log the new key
+  within 5 minutes, the step stops before any signing key changes; run it again. The core
+  checks the workload tokens on its own internal routes with its own key only: for up to about
+  5 minutes after the restart, a sandbox whose token the old core made gets `401` there until its
+  token is renewed.
 - **One issuer.** ruum-server's `RUUM_PUBLIC_URL`, the gateway's `RUUM_GATEWAY_ISSUER` and the
   runtime API's `RUUM_RUNTIME_ISSUER` are the same origin (`tests/run.sh` on the chart,
   `ops/runtime-api-check.sh` on the cluster).
@@ -1214,6 +1224,13 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   sandboxes reach only the runtime API's port 8495 (with the egress proxy and the supervisor
   listener); the runtime API reaches 8493, the sandboxes and DNS. `ops/netpol-probe.sh` proves the
   paths, also that a sandbox cannot reach 8493 by the Service or a server pod's own address.
+  `POST /internal/runtime/v1/peer/tenant`, the one internal route without a token, has a listener
+  of its own (8496, `RUUM_PEER_TENANT_BIND`, Service `ruum-server-peer-tenant`; card RT-SEC,
+  backlog T-275) that only the runtime API reaches (`RUUM_RUNTIME_PEER_TENANT_URL`); it is not on
+  8493, which the edge and the gateway reach. The netpol probe proves that the edge, the gateway
+  and a sandbox are refused there. During the deploy that brings it, and after a rollback past
+  it, the runtime API finds no tenant for a peer for a moment (the route is not where it asks):
+  its connections count in the share of unknown peers; no request is refused for it.
 - **Order.** `ops/deploy-chart.sh` rolls out the core first, next to the live runtime API (step
   3a; none on the first deploy, only its Service), then the new runtime API (step 3b). A rollback
   goes the other way: first the older runtime API (or none) next to the live core, then the older

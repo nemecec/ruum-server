@@ -3689,6 +3689,72 @@ impl AppStore for PgAppStore {
         tx.commit().await?;
         Ok(())
     }
+
+    async fn open_release_start(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        until: OffsetDateTime,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The tenant's records of starts that never ended (a server process stopped) go.
+        sqlx::query(
+            "delete from app_release_starts where tenant_id = $1 and expires_at <= clock_timestamp()",
+        )
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+        let done = sqlx::query(
+            "insert into app_release_starts (tenant_id, deployment_id, app_node_id, expires_at) \
+             select $1, $2, $3, $4 where exists \
+             (select 1 from apps where tenant_id = $1 and node_id = $3)",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(app.0)
+        .bind(until)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Err(Error::not_found("app"));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn release_start_open(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let (open,): (bool,) = sqlx::query_as(
+            "select exists (select 1 from app_release_starts where tenant_id = $1 \
+             and deployment_id = $2 and app_node_id = $3 and expires_at > $4)",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(app.0)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(open)
+    }
+
+    async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query("delete from app_release_starts where tenant_id = $1 and deployment_id = $2")
+            .bind(tenant)
+            .bind(deployment)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \

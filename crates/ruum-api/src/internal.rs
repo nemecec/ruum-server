@@ -38,7 +38,10 @@
 //!   (`topic`), and whether the driver's record has the token's own sandbox at the peer
 //!   address of a request (`peer`, card RT-GATE). One route takes no token: `peer/tenant`,
 //!   the tenant of the sandbox at a peer address for the runtime API's per-tenant connection
-//!   share (it decides no access; at most 16 lookups at a time). **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
+//!   share (it decides no access; at most 16 lookups at a time). A server with
+//!   `RUUM_PEER_TENANT_BIND` (card RT-SEC, backlog T-275) serves it only on that listener of its
+//!   own ([`peer_tenant_router`]), which the network policy lets only the runtime API reach, and
+//!   not here ([`router_without_peer_tenant`]). **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
 //!   it with the workload key, and the caller comes only from that token (`401` without one, or
 //!   when the body names another caller). So the gateway, the edge or another pod that reaches
@@ -194,8 +197,28 @@ pub const ASK_LOOKUPS: usize = 8;
 /// A store lookup of the ask endpoint that takes longer fails closed (`404`, not remembered).
 pub const ASK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The internal router (see the module docs).
+/// The internal router (see the module docs), with every route, `peer/tenant` too (the dev
+/// stack and the tests; a server without `RUUM_PEER_TENANT_BIND`).
 pub fn router(app: AppState, config: TlsAskConfig) -> Router {
+    routes(app, config, true)
+}
+
+/// The internal router without `POST /internal/runtime/v1/peer/tenant` (card RT-SEC, backlog
+/// T-275): for a server whose `peer/tenant` has a listener of its own
+/// ([`peer_tenant_router`], `RUUM_PEER_TENANT_BIND`), so the route without a token is not on
+/// the listener that the edge and the app gateway reach.
+pub fn router_without_peer_tenant(app: AppState, config: TlsAskConfig) -> Router {
+    routes(app, config, false)
+}
+
+/// Only `POST /internal/runtime/v1/peer/tenant` (card RT-SEC, backlog T-275): the router of its
+/// own listener (`RUUM_PEER_TENANT_BIND`), which the network policy lets only the runtime API
+/// reach. Every other path answers `404`.
+pub fn peer_tenant_router(app: AppState) -> Router {
+    runtime::peer_tenant_router(app)
+}
+
+fn routes(app: AppState, config: TlsAskConfig, peer_tenant: bool) -> Router {
     Router::new()
         .route("/internal/tls-ask", get(tls_ask))
         .with_state(AskState {
@@ -205,7 +228,7 @@ pub fn router(app: AppState, config: TlsAskConfig) -> Router {
             lookups: Arc::new(tokio::sync::Semaphore::new(ASK_LOOKUPS)),
         })
         .merge(gateway::router(app.clone()))
-        .merge(runtime::router(app))
+        .merge(runtime::routes(app, peer_tenant))
 }
 
 /// The internal API of the app gateway (see the module docs).
@@ -1390,8 +1413,14 @@ pub mod runtime {
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
+        routes(app, true)
+    }
+
+    /// The routes under [`PREFIX`], `peer/tenant` only when `with_peer_tenant` (card RT-SEC, backlog
+    /// T-275: a server with `RUUM_PEER_TENANT_BIND` serves it on that listener only).
+    pub fn routes(app: AppState, with_peer_tenant: bool) -> Router {
         let svc = RuntimeApiService::new(&app.services);
-        Router::new()
+        let r = Router::new()
             .route(&format!("{PREFIX}/principal"), post(principal))
             .route(&format!("{PREFIX}/holders"), post(holders))
             .route(&format!("{PREFIX}/exchange"), post(exchange))
@@ -1401,10 +1430,23 @@ pub mod runtime {
             .route(&format!("{PREFIX}/call"), post(call))
             .route(&format!("{PREFIX}/call-done"), post(call_done))
             .route(&format!("{PREFIX}/binding-token"), post(binding_token))
-            .route(&format!("{PREFIX}/peer"), post(peer))
+            .route(&format!("{PREFIX}/peer"), post(peer));
+        let r = if with_peer_tenant {
+            r.route(&format!("{PREFIX}/peer/tenant"), post(peer_tenant))
+        } else {
+            r
+        };
+        // Each request gets its own authz freshness floor (decision 0002-4), as the gateway's
+        // routes do.
+        r.layer(axum::middleware::from_fn(request_freshness))
+            .with_state(svc)
+    }
+
+    /// Only `POST /peer/tenant` (card RT-SEC, backlog T-275; [`super::peer_tenant_router`]).
+    pub fn peer_tenant_router(app: AppState) -> Router {
+        let svc = RuntimeApiService::new(&app.services);
+        Router::new()
             .route(&format!("{PREFIX}/peer/tenant"), post(peer_tenant))
-            // Each request gets its own authz freshness floor (decision 0002-4), as the
-            // gateway's routes do.
             .layer(axum::middleware::from_fn(request_freshness))
             .with_state(svc)
     }
@@ -1576,8 +1618,10 @@ pub mod runtime {
     /// `POST /peer/tenant` (card RT-GATE; Kimi review of RT-GATE, finding 4): the tenant of the
     /// sandbox at a peer address, for the runtime API's per-tenant connection share before the
     /// first request. The only route here without a token: it decides nothing (a connection
-    /// share) and answers a tenant ID only, to whoever the network policy lets reach this
-    /// listener.
+    /// share) and answers a tenant ID only, to whoever the network policy lets reach its
+    /// listener. With `RUUM_PEER_TENANT_BIND` (card RT-SEC, backlog T-275) that is a listener of
+    /// its own, which only the runtime API reaches, not the internal listener of the edge and
+    /// the gateway.
     async fn peer_tenant(
         State(s): State<RuntimeApiService>,
         Json(q): Json<PeerTenantQuery>,
@@ -1859,6 +1903,69 @@ mod tests {
         assert_eq!(
             app.clone().oneshot(req).await.unwrap().status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// Card RT-SEC (backlog T-275): with a listener of its own, `peer/tenant` (the route without
+    /// a token) is not on the internal listener that the edge and the gateway reach, and its own
+    /// listener serves nothing else.
+    #[tokio::test]
+    async fn peer_tenant_has_a_listener_of_its_own() {
+        let state = AppState::in_memory();
+        let post = |app: &Router, path: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/runtime/v1{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"peer":"10.0.0.7"}"#))
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+        let config = || TlsAskConfig::for_content_url("https://content.staging.ruumapps.net", 20);
+        // Without the setting: every route on the internal listener (the dev stack, as before).
+        let all = router(state.clone(), config());
+        assert_eq!(post(&all, "/peer/tenant").await, StatusCode::OK);
+        // With it: not on the internal listener; its other routes stay.
+        let internal = router_without_peer_tenant(state.clone(), config());
+        assert_eq!(post(&internal, "/peer/tenant").await, StatusCode::NOT_FOUND);
+        assert_ne!(
+            post(&internal, "/peer").await,
+            StatusCode::NOT_FOUND,
+            "the peer route (with a token) stays"
+        );
+        let req = Request::builder()
+            .uri("/internal/tls-ask")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            internal.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "the ask route stays"
+        );
+        // Its own listener: that route only.
+        let own = peer_tenant_router(state);
+        assert_eq!(post(&own, "/peer/tenant").await, StatusCode::OK);
+        for path in ["/peer", "/principal", "/exchange", "/holders"] {
+            assert_eq!(post(&own, path).await, StatusCode::NOT_FOUND, "{path}");
+        }
+        let req = Request::builder()
+            .uri("/internal/tls-ask?domain=x.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            own.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/internal/gateway/v1/upstream")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            own.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 

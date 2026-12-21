@@ -234,7 +234,7 @@ pub async fn authenticate(
 ) -> Result<Authed, ApiError> {
     let token = bearer(headers)?;
     let credential =
-        token::verify_credential(token, &rt.workload_keys, &rt.config.issuer, delegated)
+        token::verify_credential(token, &rt.workload_keys.get(), &rt.config.issuer, delegated)
             .map_err(|e| refused(&e.0))?;
     let w = credential.workload().clone();
     // The caps come before the first core call, the caller network check included (Kimi
@@ -530,7 +530,7 @@ pub async fn exchange(
     let Some(user_token) = v.get("user_token").and_then(Value::as_str) else {
         return Err(bad_request("user_token is required"));
     };
-    let user = token::verify_user(user_token, &rt.user_keys, &rt.config.issuer).map_err(|e| {
+    let user = token::verify_user(user_token, &rt.user_keys.get(), &rt.config.issuer).map_err(|e| {
         tracing::info!(target: "ruum::runtime_api", status = 401, reason = %e.0, "a user token was refused");
         unauthenticated("the user token is not valid")
     })?;

@@ -1512,20 +1512,40 @@ impl AppService {
                             return Err(crate::apps::limits::limit_reached("builds", limit));
                         }
                     };
-                    let spec = self
-                        .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
-                        .await
-                        .map_err(refused)?;
-                    let lost = build_slot.lost();
-                    tokio::select! {
-                        c = self.node22_start_check(spec, &manifest, true, Some(build_slot)) => c,
-                        () = lost => Err(StageError::new(
-                            "start",
-                            "build_slot_lost",
-                            "the build slot of this space was lost; try again",
-                        )),
+                    // The record of this start (card RT-SEC, backlog T-307): the run token
+                    // source gives the start's run a token only while it is open. It ends when
+                    // the start ends, passed or not (or when this future is dropped), and
+                    // expires after RELEASE_START_WINDOW at the latest.
+                    let window = time::Duration::try_from(
+                        crate::apps::sandboxes::RELEASE_START_WINDOW,
+                    )
+                    .map_err(|e| Error::Internal(format!("the release start window: {e}")))?;
+                    self.deps
+                        .store
+                        .open_release_start(ctx.tenant, app.node_id, id, crate::now() + window)
+                        .await?;
+                    let record = ReleaseStartRecord {
+                        store: Some(self.deps.store.clone()),
+                        tenant: ctx.tenant,
+                        deployment: id,
+                    };
+                    let started = async {
+                        let spec = self
+                            .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
+                            .await?;
+                        let lost = build_slot.lost();
+                        tokio::select! {
+                            c = self.node22_start_check(spec, &manifest, true, Some(build_slot)) => c,
+                            () = lost => Err(StageError::new(
+                                "start",
+                                "build_slot_lost",
+                                "the build slot of this space was lost; try again",
+                            )),
+                        }
                     }
-                    .map_err(refused)?;
+                    .await;
+                    record.end().await;
+                    started.map_err(refused)?;
                 }
                 let live_migs = self
                     .run_live_migrations(
@@ -1831,4 +1851,41 @@ pub fn approval_json(a: &store::ApprovalRow, public_url: &str) -> Value {
 pub(crate) struct Packed {
     pub source: DeploymentSource,
     pub bytes: Vec<u8>,
+}
+
+/// The record of the start before a release (card RT-SEC, backlog T-307;
+/// `AppStore::open_release_start`): [`Self::end`] ends it once the start ended; a record that is
+/// dropped without it (a cancelled release) is ended by a task of its own. A record that cannot
+/// be ended expires by itself.
+struct ReleaseStartRecord {
+    store: Option<Arc<dyn store::AppStore>>,
+    tenant: TenantId,
+    deployment: Uuid,
+}
+
+impl ReleaseStartRecord {
+    async fn end(mut self) {
+        if let Some(store) = self.store.take() {
+            end_release_start(&*store, self.tenant, self.deployment).await;
+        }
+    }
+}
+
+impl Drop for ReleaseStartRecord {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let (tenant, deployment) = (self.tenant, self.deployment);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { end_release_start(&*store, tenant, deployment).await });
+        }
+    }
+}
+
+async fn end_release_start(store: &dyn store::AppStore, tenant: TenantId, deployment: Uuid) {
+    if let Err(e) = store.end_release_start(tenant, deployment).await {
+        tracing::warn!(target: "ruum::apps", %tenant, %deployment, error = %e,
+            "could not end the record of a release start; it expires by itself");
+    }
 }

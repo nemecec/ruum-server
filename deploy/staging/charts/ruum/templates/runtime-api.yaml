@@ -13,7 +13,8 @@
 #   runtime API sees the sandbox's own pod address (ops/runtime-api-check.sh proves it on the
 #   cluster).
 # - Network policy (charts/platform networkpolicies.yaml): only ruum-apps reaches it, on 8495;
-#   it reaches the core's internal listener (8493), the sandboxes and DNS, nothing else.
+#   it reaches the core's internal listener (8493), the core's peer/tenant listener (8496, card
+#   RT-SEC), the sandboxes and DNS, nothing else.
 # - The Deployment renders only with images.runtimeApi: ops/deploy-chart.sh rolls out the core
 #   first, then this (backlog T-272).
 {{- $pause := int .Values.runtimeApi.preStopSeconds }}
@@ -82,6 +83,8 @@ spec:
             - { name: RUUM_RUNTIME_ISSUER, value: "https://{{ .Values.hosts.public }}" }
             - { name: RUUM_RUNTIME_INTERNAL_HOST, value: ruum.internal }
             - { name: RUUM_RUNTIME_INTERNAL_URL, value: "http://ruum-server-internal.ruum.svc.cluster.local:8493" }
+            # The core's peer/tenant listener (card RT-SEC, backlog T-275): only this reaches it.
+            - { name: RUUM_RUNTIME_PEER_TENANT_URL, value: "http://ruum-server-peer-tenant.ruum.svc.cluster.local:8496" }
             - { name: RUUM_RUNTIME_WORKLOAD_JWKS_FILE, value: /keys/workload.json }
             - { name: RUUM_RUNTIME_USER_JWKS_FILE, value: /keys/user.json }
             # Card RT-GATE: never another value here (tests/runtime-network.sh).

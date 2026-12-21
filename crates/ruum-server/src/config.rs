@@ -67,6 +67,13 @@ pub struct Config {
     /// on-demand TLS `ask` endpoint of the edge). Off when not set. Never route it through the
     /// public edge.
     pub internal_bind: Option<String>,
+    /// `RUUM_PEER_TENANT_BIND` (card RT-SEC, backlog T-275): a listener of its own for
+    /// `POST /internal/runtime/v1/peer/tenant`, the internal route without a token, which the
+    /// network policy lets only the runtime API reach. With it the route is not on the internal
+    /// listener (`RUUM_INTERNAL_BIND`), which the edge and the app gateway reach too. Without
+    /// it the route stays on the internal listener (the dev stack). Never route it through the
+    /// public edge.
+    pub peer_tenant_bind: Option<String>,
     /// `RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR`: new content hosts that may get a certificate per hour
     /// (default 20).
     pub tls_ask_new_hosts_per_hour: usize,
@@ -132,6 +139,7 @@ impl Config {
                     .max(31),
             ),
             internal_bind: var("RUUM_INTERNAL_BIND"),
+            peer_tenant_bind: var("RUUM_PEER_TENANT_BIND"),
             tls_ask_new_hosts_per_hour: var("RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR")
                 .map(|v| v.parse::<usize>())
                 .transpose()

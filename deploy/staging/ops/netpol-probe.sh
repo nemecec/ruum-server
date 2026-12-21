@@ -273,6 +273,33 @@ else
     out="$(probe inside ruum app=ruum-runtime-api -- "$T_SERVER_INT" "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET")"
     check runtime-api "$out" "$T_SERVER_INT" open
     for t in "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET"; do check runtime-api "$out" "$t" closed; done
+    # 4c. The core's peer/tenant listener (card RT-SEC, backlog T-275): the one internal route
+    # without a token, on its own port 8496. Only the runtime API reaches it: the edge, the
+    # gateway and a sandbox are refused, by its Service and by a server pod's own address (the
+    # policy is on the pod's port, so the Service is no way around it).
+    if ! psvc="$(kubectl -n ruum get service ruum-server-peer-tenant --ignore-not-found -o name 2>&1)"; then
+      echo "FAIL the peer tenant listener: cannot read the Service ruum/ruum-server-peer-tenant: $psvc"; fail=1
+    elif [[ -z "$psvc" ]]; then
+      echo "FAIL the peer tenant listener: no Service ruum/ruum-server-peer-tenant (a release from before card RT-SEC, expected after a rollback to it, not a broken deploy)"; fail=1
+    else
+      T_PEER=ruum-server-peer-tenant.ruum.svc.cluster.local:8496
+      S_PEER="$(ip ruum ruum-server-peer-tenant):8496"
+      S_PEER_POD="${S_SRV_POD%:*}:8496"
+      out="$(probe inside ruum app=ruum-runtime-api -- "$T_PEER" "$S_PEER_POD")"
+      check runtime-api "$out" "$T_PEER" open
+      check runtime-api "$out" "$S_PEER_POD" open
+      out="$(probe inside edge app=ruum-edge -- "$T_PEER" "$S_PEER_POD")"
+      check edge "$out" "$T_PEER" closed
+      check edge "$out" "$S_PEER_POD" closed
+      out="$(probe inside ruum app=ruum-gateway -- "$T_PEER" "$S_PEER_POD")"
+      check gateway "$out" "$T_PEER" closed
+      check gateway "$out" "$S_PEER_POD" closed
+      out="$(probe sandbox_probe sandbox-probe-peer -- "$S_PEER" "$S_PEER_POD")"
+      check sandbox "$out" "$S_PEER" closed
+      check sandbox "$out" "$S_PEER_POD" closed
+      out="$(probe pod_probe probe4 - -- "$T_PEER")"
+      check unknown-pod "$out" "$T_PEER" closed
+    fi
   fi
 fi
 

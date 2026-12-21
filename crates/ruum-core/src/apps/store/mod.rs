@@ -1964,6 +1964,32 @@ pub trait AppStore: Send + Sync {
         deployment: Uuid,
         issue_node_id: NodeId,
     ) -> Result<()>;
+
+    /// Records the start before a release (card RT-SEC, backlog T-307;
+    /// `app_release_starts`): the release of app `app` starts the image as the live
+    /// environment of `deployment`, which has no row yet, until at most `until`. The tenant's
+    /// records that expired go. `not_found` when the app is not in the tenant.
+    async fn open_release_start(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        until: OffsetDateTime,
+    ) -> Result<()>;
+
+    /// Whether the start before a release of `deployment` of app `app` is recorded and has not
+    /// expired at `now` ([`Self::open_release_start`]).
+    async fn release_start_open(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool>;
+
+    /// Ends the record of the start before a release of `deployment` (the start ended, passed
+    /// or not). Nothing when there is none.
+    async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()>;
 }
 
 /// `409 conflict` (hint `auto_rollback_disabled`) when an automatic rollback reaches the

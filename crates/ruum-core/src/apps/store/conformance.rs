@@ -4184,6 +4184,85 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
+    release_starts_are_records_of_their_tenant(h).await;
+}
+
+/// Card RT-SEC (backlog T-307): the start before a release is a record of its tenant and app
+/// until it ends or expires; another tenant, another app and another deployment never see it.
+pub(crate) async fn release_starts_are_records_of_their_tenant(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let m = h.app_node(b, ub).await;
+    s.insert_app(&ctx(a, ua), app(n, &unique("release-start")))
+        .await
+        .unwrap()
+        .unwrap();
+    s.insert_app(&ctx(b, ub), app(m, &unique("release-start")))
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let dep = Uuid::now_v7();
+    assert!(!s.release_start_open(a, n, dep, now).await.unwrap());
+    s.open_release_start(a, n, dep, now + time::Duration::minutes(10))
+        .await
+        .unwrap();
+    assert!(s.release_start_open(a, n, dep, now).await.unwrap());
+    // Not past its expiry, not for another app, deployment or tenant.
+    assert!(
+        !s.release_start_open(a, n, dep, now + time::Duration::minutes(10))
+            .await
+            .unwrap()
+    );
+    assert!(!s.release_start_open(a, m, dep, now).await.unwrap());
+    assert!(
+        !s.release_start_open(a, n, Uuid::now_v7(), now)
+            .await
+            .unwrap()
+    );
+    assert!(!s.release_start_open(b, n, dep, now).await.unwrap());
+    assert!(!s.release_start_open(b, m, dep, now).await.unwrap());
+    // Only for an app of the tenant.
+    assert!(matches!(
+        s.open_release_start(b, n, Uuid::now_v7(), now + time::Duration::minutes(10))
+            .await,
+        Err(Error::Api(e)) if e.code == ErrorCode::NotFound
+    ));
+    // Ending it in another tenant changes nothing; ending it in its own ends it.
+    s.end_release_start(b, dep).await.unwrap();
+    assert!(s.release_start_open(a, n, dep, now).await.unwrap());
+    s.end_release_start(a, dep).await.unwrap();
+    assert!(!s.release_start_open(a, n, dep, now).await.unwrap());
+    s.end_release_start(a, dep).await.unwrap();
+    // A record that expired goes at the tenant's next start; others stay.
+    let stale = Uuid::now_v7();
+    s.open_release_start(a, n, stale, crate::now() - time::Duration::seconds(1))
+        .await
+        .unwrap();
+    let other = Uuid::now_v7();
+    s.open_release_start(b, m, other, crate::now() - time::Duration::seconds(1))
+        .await
+        .unwrap();
+    let fresh = Uuid::now_v7();
+    s.open_release_start(a, n, fresh, crate::now() + time::Duration::minutes(1))
+        .await
+        .unwrap();
+    let past = crate::now() - time::Duration::minutes(1);
+    assert!(
+        !s.release_start_open(a, n, stale, past).await.unwrap(),
+        "gone"
+    );
+    assert!(
+        s.release_start_open(b, m, other, past).await.unwrap(),
+        "another tenant's stays"
+    );
+    assert!(
+        s.release_start_open(a, n, fresh, crate::now())
+            .await
+            .unwrap()
+    );
 }
 
 /// Kimi round 7, finding 2: the automatic release takes the claim from the deciding tick under

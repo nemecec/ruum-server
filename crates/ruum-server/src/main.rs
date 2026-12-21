@@ -318,18 +318,22 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("bind {bind} (RUUM_INTERNAL_BIND)"))?;
             tracing::info!(addr = %bind, "internal listener (edge only) listening");
-            let router = ruum_api::internal::router(
-                state.clone(),
-                // App hosts of the apps domain get certificates too (card I-6): the same
-                // domain as the server's app addresses (RUUM_APPS_DOMAIN), plus verified custom
-                // domains when RUUM_APPS_CUSTOM_DOMAINS is on (card W-5).
-                ruum_api::internal::TlsAskConfig::for_content_url(
-                    &config.content_url,
-                    config.tls_ask_new_hosts_per_hour,
-                )
-                .with_apps_domain(&state.services.apps.deps().config.apps_domain)
-                .with_custom_domains(state.services.apps.custom_domains_enabled()),
-            );
+            // App hosts of the apps domain get certificates too (card I-6): the same domain as
+            // the server's app addresses (RUUM_APPS_DOMAIN), plus verified custom domains when
+            // RUUM_APPS_CUSTOM_DOMAINS is on (card W-5).
+            let ask = ruum_api::internal::TlsAskConfig::for_content_url(
+                &config.content_url,
+                config.tls_ask_new_hosts_per_hour,
+            )
+            .with_apps_domain(&state.services.apps.deps().config.apps_domain)
+            .with_custom_domains(state.services.apps.custom_domains_enabled());
+            // With a listener of its own for `peer/tenant` (card RT-SEC, backlog T-275), the
+            // route without a token is not on this listener.
+            let router = if config.peer_tenant_bind.is_some() {
+                ruum_api::internal::router_without_peer_tenant(state.clone(), ask)
+            } else {
+                ruum_api::internal::router(state.clone(), ask)
+            };
             Some(
                 axum::serve(listener, router.into_make_service())
                     .with_graceful_shutdown(stop.clone().stopped()),
@@ -339,6 +343,30 @@ async fn main() -> anyhow::Result<()> {
     };
     let internal = async move {
         match internal {
+            Some(serve) => serve.await,
+            None => Ok(()),
+        }
+    };
+    // The listener of `peer/tenant` alone (card RT-SEC, backlog T-275), when configured: the
+    // network policy lets only the runtime API reach it.
+    let peer_tenant = match &config.peer_tenant_bind {
+        Some(bind) => {
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("bind {bind} (RUUM_PEER_TENANT_BIND)"))?;
+            tracing::info!(addr = %bind, "peer tenant listener (runtime API only) listening");
+            Some(
+                axum::serve(
+                    listener,
+                    ruum_api::internal::peer_tenant_router(state.clone()).into_make_service(),
+                )
+                .with_graceful_shutdown(stop.clone().stopped()),
+            )
+        }
+        None => None,
+    };
+    let peer_tenant = async move {
+        match peer_tenant {
             Some(serve) => serve.await,
             None => Ok(()),
         }
@@ -393,8 +421,9 @@ async fn main() -> anyhow::Result<()> {
             None => Ok(()),
         }
     };
-    let servers =
-        async move { tokio::try_join!(platform, dav, internal, supervisor, builds).map(|_| ()) };
+    let servers = async move {
+        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds).map(|_| ())
+    };
     match shutdown::drain(servers, stop, grace).await? {
         shutdown::Drained::Ended | shutdown::Drained::Clean => {
             tracing::info!("every connection is closed; bye")

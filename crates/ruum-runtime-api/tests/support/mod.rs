@@ -221,15 +221,19 @@ impl World {
         });
         let platform_l = listen().await;
         let internal_l = listen().await;
+        // `peer/tenant` on a listener of its own, as on staging (card RT-SEC, backlog T-275).
+        let peer_tenant_l = listen().await;
         let runtime_l = listen().await;
         let platform = platform_l.local_addr().expect("addr");
         let internal = internal_l.local_addr().expect("addr");
+        let peer_tenant = peer_tenant_l.local_addr().expect("addr");
         let runtime = runtime_l.local_addr().expect("addr");
         let api = ruum_api::router(state.clone());
-        let internal_router = ruum_api::internal::router(
+        let internal_router = ruum_api::internal::router_without_peer_tenant(
             state.clone(),
             ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
         );
+        let peer_tenant_router = ruum_api::internal::peer_tenant_router(state.clone());
         let users = Arc::new(
             UserTokenSigner::from_seed(ISSUER, user_seed).map_err(|e| failed("user signer", e))?,
         );
@@ -239,8 +243,11 @@ impl World {
         if let Some(c) = opts.caps {
             config.caps = c;
         }
-        let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> =
-            Arc::new(HttpCore::new(&format!("http://{internal}")).map_err(|e| failed("core", e))?);
+        let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> = Arc::new(
+            HttpCore::new(&format!("http://{internal}"))
+                .map_err(|e| failed("core", e))?
+                .with_peer_tenant_url(&format!("http://{peer_tenant}")),
+        );
         let rt = RuntimeApi::new(
             config,
             KeySet::from_jwks(&issuer.jwks()).map_err(|e| failed("workload keys", e))?,
@@ -266,6 +273,9 @@ impl World {
         }));
         tasks.push(tokio::spawn(async move {
             let _ = axum::serve(internal_l, internal_router.into_make_service()).await;
+        }));
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(peer_tenant_l, peer_tenant_router.into_make_service()).await;
         }));
         let r = rt.clone();
         tasks.push(tokio::spawn(async move {

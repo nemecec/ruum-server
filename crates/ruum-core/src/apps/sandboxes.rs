@@ -184,9 +184,11 @@ pub fn serving(app: &AppRow, dep: &DeploymentRow, now: time::OffsetDateTime) -> 
 
 /// Whether a run of a deployment may start, or keep running, with a new workload token (card
 /// PREV-START, the rule of [`ServingRunTokens`]): a deployment that [`serving`] names, or a
-/// preview whose stages run (state `running`: the pipeline launches it in its `start` stage,
-/// whose result the `check` stage records) and that has not expired. A preview that failed, was
-/// superseded or expired, and a live deployment that the app no longer names, get no token.
+/// preview whose stages run (state `running`) while its stage `start` runs ([`start_runs`]:
+/// the pipeline launches it there) and that has an expiry time that has not passed. A preview
+/// that failed, was superseded or expired, a preview stuck in `running` (its pipeline stopped:
+/// no token once the stage `start` is [`PREVIEW_START_LIMIT`] old, backlog T-308), a preview
+/// with no expiry time, and a live deployment that the app no longer names, get no token.
 ///
 /// Only for the tokens of runs. The gateway's route ([`serving`]) and the runtime API's
 /// principal (`RuntimeApiService::serving`) still need a ready preview: a preview whose stages
@@ -195,43 +197,52 @@ pub fn may_run(app: &AppRow, dep: &DeploymentRow, now: time::OffsetDateTime) -> 
     serving(app, dep, now)
         || (dep.environment == RecordEnv::Preview
             && dep.state == DeploymentState::Running
-            && dep.expires_at.is_none_or(|t| t > now))
+            && dep.expires_at.is_some_and(|t| t > now)
+            && start_runs(&dep.stages, now))
 }
 
-/// How long after its ID was made a live deployment that has no row yet may get run tokens
-/// ([`release_start`], card PREV-START): well past the start before a release
-/// (`Node22Settings::publish_start_wait`, 60 s by default) and the steps of the release before
-/// it, but bounded, so a run of a release that never committed does not get new tokens for long.
-pub const RELEASE_START_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// How long after its stage `start` began a preview whose stages run may get run tokens
+/// ([`may_run`], backlog T-308): well past the longest start of a preview
+/// (`Node22Settings::start_wait`, 120 s) and its check, but bounded, so a preview whose
+/// pipeline stopped in `running` (a crashed server process) does not renew tokens until it
+/// expires.
+pub const PREVIEW_START_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-/// How far ahead of this process's clock the ID of a release in progress may be (another server
-/// process made it).
-const RELEASE_START_SKEW: Duration = Duration::from_secs(60);
+/// How far ahead of this process's clock the start of a stage may be (another server process
+/// wrote it).
+const PREVIEW_START_SKEW: Duration = Duration::from_secs(60);
 
-/// Whether `deployment`, the ID of a live deployment that has no row, names the start before a
-/// release that is in progress at `now` (card PREV-START). The start before a publish or a
-/// rollback of a node22 app without bindings (`AppService::go_live_as`) runs the image once as
-/// the live environment of the new live deployment, whose row the release writes only after
-/// that start passed: a UUIDv7 made at most [`RELEASE_START_WINDOW`] before `now` (and at most
-/// [`RELEASE_START_SKEW`] after it). Any other ID is not.
-///
-/// The token of such a run gives no access before the release commits: the runtime API serves a
-/// live token only while its deployment is the app's live one (`RuntimeApiService::serving`),
-/// and only the release that made the ID writes its row.
-pub fn release_start(deployment: Uuid, now: time::OffsetDateTime) -> bool {
-    if deployment.get_version_num() != 7 {
-        return false;
-    }
-    let Some(made) = deployment.get_timestamp() else {
+/// Whether the stored stages of a deployment (`AppDeployment.stages`) say that its stage
+/// `start` runs and began at most [`PREVIEW_START_LIMIT`] before `now` (and at most
+/// [`PREVIEW_START_SKEW`] after it). The pipeline stores the stage as `running` with its
+/// `started_at` before it launches the preview's instance. A list without that stage, a stage
+/// in another state, or a time that does not parse: no.
+pub fn start_runs(stages: &Value, now: time::OffsetDateTime) -> bool {
+    let Some(start) = stages
+        .as_array()
+        .and_then(|l| l.iter().find(|s| s["name"] == "start"))
+    else {
         return false;
     };
-    let (secs, nanos) = made.to_unix();
-    let made_ms = i128::from(secs) * 1000 + i128::from(nanos / 1_000_000);
-    let now_ms = now.unix_timestamp_nanos() / 1_000_000;
-    let age_ms = now_ms - made_ms;
-    age_ms >= -(RELEASE_START_SKEW.as_millis() as i128)
-        && age_ms <= RELEASE_START_WINDOW.as_millis() as i128
+    if start["state"] != "running" {
+        return false;
+    }
+    let Some(began) = start["started_at"].as_str().and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    }) else {
+        return false;
+    };
+    let age_ms = (now - began).whole_milliseconds();
+    age_ms >= -(PREVIEW_START_SKEW.as_millis() as i128)
+        && age_ms <= PREVIEW_START_LIMIT.as_millis() as i128
 }
+
+/// How long the start before a release may get run tokens at most (card PREV-START; card
+/// RT-SEC, backlog T-307): the expiry of its record (`AppStore::open_release_start`), well past
+/// the start before a release (`Node22Settings::publish_start_wait`, 60 s by default), but
+/// bounded, so a record that a stopped server process never ended does not give tokens for
+/// long. The release ends the record as soon as the start ends.
+pub const RELEASE_START_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 fn runtime_env(e: AppEnv) -> Environment {
     match e {
@@ -1303,7 +1314,8 @@ impl Inner {
 /// sandbox, and it serves ([`SandboxDirectory`]'s rule) or is a preview whose stages run (card
 /// PREV-START, [`may_run`]: the stage `start` launches a new preview before it is ready, so
 /// without this no new preview could start). A live identity whose deployment has no row gets
-/// a token only as the start before a release in progress ([`release_start`]). For any other
+/// a token only as the start before a release in progress, while the release's record of that
+/// start is open (card RT-SEC, backlog T-307; [`AppStore::open_release_start`]). For any other
 /// identity (a failed, superseded, expired or retired deployment, a deployment of another app,
 /// an unknown one) the answer is `Ok(None)`: no token. A store error is an error, so the driver
 /// decides nothing on it.
@@ -1332,10 +1344,14 @@ impl ServingRunTokens {
             .await?
         else {
             // The start before a release runs as the live environment of a deployment that has
-            // no row yet (card PREV-START, [`release_start`]).
+            // no row yet (card PREV-START): only while the release's record of that start is
+            // open (card RT-SEC, backlog T-307; [`AppStore::open_release_start`]).
             return Ok(identity.environment == Environment::Live
                 && app.live_deployment_id != Some(identity.deployment)
-                && release_start(identity.deployment, now));
+                && self
+                    .store
+                    .release_start_open(identity.tenant, identity.app, identity.deployment, now)
+                    .await?);
         };
         Ok(dep.tenant_id == identity.tenant
             && dep.app_node_id == identity.app
@@ -2909,28 +2925,11 @@ mod tests {
         one_instance_across_replicas(r).await;
     }
 
-    /// Card PREV-START: the ID of a release in progress is a UUIDv7 made at most
-    /// [`RELEASE_START_WINDOW`] ago (and at most a minute ahead of this clock).
+    /// Backlog T-308: the limit of a preview's start covers the longest start of a preview.
     #[test]
-    fn a_release_start_is_a_recent_uuid_v7() {
-        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let at = |offset_s: i64| {
-            Uuid::new_v7(uuid::Timestamp::from_unix(
-                uuid::NoContext,
-                (1_800_000_000 + offset_s) as u64,
-                0,
-            ))
-        };
-        assert!(release_start(at(0), now));
-        assert!(release_start(at(-600), now), "at the end of the window");
-        assert!(!release_start(at(-601), now), "past the window");
-        assert!(release_start(at(60), now), "made by a clock a minute ahead");
-        assert!(!release_start(at(61), now), "too far ahead");
-        assert!(!release_start(Uuid::nil(), now));
-        assert!(!release_start(
-            uuid::Builder::from_random_bytes([7; 16]).into_uuid(),
-            now
-        ));
+    fn the_preview_start_limit_covers_the_longest_start() {
+        let longest = crate::apps::deployments::node22::Node22Settings::default().start_wait;
+        assert!(longest * 2 < PREVIEW_START_LIMIT, "{longest:?}");
     }
 
     /// Card RT-TOKEN: the server's run tokens are fresh workload tokens of the issuer for a
@@ -2996,11 +2995,22 @@ mod tests {
         };
         assert!(tokens.mint(&unknown).await.unwrap().is_none());
         // Card PREV-START: the start before a release runs as the live environment of a new
-        // deployment ID that has no row yet: it gets a token while that ID is recent.
+        // deployment ID that has no row yet. Card RT-SEC (backlog T-307): it gets a token only
+        // while the release's record of that start is open, however recent its ID is.
         let releasing = WorkloadIdentity {
             environment: Environment::Live,
             ..unknown
         };
+        assert!(
+            tokens.mint(&releasing).await.unwrap().is_none(),
+            "a recent ID without a record of a release start"
+        );
+        let store = w.s.apps.store();
+        let until = crate::now() + time::Duration::minutes(10);
+        store
+            .open_release_start(a.tenant, a.app, releasing.deployment, until)
+            .await
+            .unwrap();
         let t = tokens
             .mint(&releasing)
             .await
@@ -3008,28 +3018,46 @@ mod tests {
             .expect("the start before a release gets a token");
         let cred = issuer.verify(t.expose(), false).unwrap();
         assert_eq!(cred.workload().environment, AppEnv::Live);
-        // Not for an old ID, an ID that is not a UUIDv7, or an app of another tenant.
-        let made = crate::now() - time::Duration::minutes(11);
-        let old_id = Uuid::new_v7(uuid::Timestamp::from_unix(
-            uuid::NoContext,
-            made.unix_timestamp() as u64,
-            0,
-        ));
-        for deployment in [
-            old_id,
-            uuid::Builder::from_random_bytes([7; 16]).into_uuid(),
-        ] {
-            let other = WorkloadIdentity {
-                deployment,
-                ..releasing
-            };
-            assert!(tokens.mint(&other).await.unwrap().is_none(), "{deployment}");
-        }
+        // Not as the preview environment, nor for another app or tenant of the same ID.
+        let as_preview = WorkloadIdentity {
+            environment: Environment::Preview,
+            ..releasing
+        };
+        assert!(tokens.mint(&as_preview).await.unwrap().is_none());
+        let other_app = WorkloadIdentity {
+            app: b.app,
+            ..releasing
+        };
+        assert!(tokens.mint(&other_app).await.unwrap().is_none());
         let elsewhere = WorkloadIdentity {
             tenant: b.tenant,
             ..releasing
         };
         assert!(tokens.mint(&elsewhere).await.unwrap().is_none());
+        // Once the release ended the start (passed or failed): no token.
+        store
+            .end_release_start(a.tenant, releasing.deployment)
+            .await
+            .unwrap();
+        assert!(
+            tokens.mint(&releasing).await.unwrap().is_none(),
+            "the start ended"
+        );
+        // A record that expired gives none either (a server process stopped mid-release).
+        let stuck = WorkloadIdentity {
+            deployment: Uuid::now_v7(),
+            ..releasing
+        };
+        store
+            .open_release_start(
+                a.tenant,
+                a.app,
+                stuck.deployment,
+                crate::now() - time::Duration::seconds(1),
+            )
+            .await
+            .unwrap();
+        assert!(tokens.mint(&stuck).await.unwrap().is_none(), "expired");
         // Card PREV-START: a new preview whose stages run (the pipeline's `start` stage
         // launches it, and the `check` stage records that start) gets a token too, and a new
         // one at each ask (the first launch and the renewals of that run).
@@ -3045,6 +3073,28 @@ mod tests {
             )
             .await;
         let sid = identity_of(&staging);
+        // Backlog T-308: only while its stage `start` runs, as the pipeline stores it before
+        // the launch; before that stage, no token.
+        assert!(
+            tokens.mint(&sid).await.unwrap().is_none(),
+            "a preview whose stage start has not begun"
+        );
+        let start_at = |state: &str, at: time::OffsetDateTime| {
+            let at = at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            serde_json::json!([
+                { "name": "image", "state": "done", "started_at": at, "finished_at": at },
+                { "name": "start", "state": state, "started_at": at, "finished_at": null },
+                { "name": "check", "state": "pending", "started_at": null, "finished_at": null },
+            ])
+        };
+        assert!(
+            store
+                .update_stages(a.tenant, staging.id, &start_at("running", crate::now()))
+                .await
+                .unwrap()
+        );
         let launch = tokens
             .mint(&sid)
             .await
@@ -3069,7 +3119,76 @@ mod tests {
             ..sid
         };
         assert!(tokens.mint(&sid_live).await.unwrap().is_none());
-        let store = w.s.apps.store();
+        // Backlog T-308: a preview stuck in `running` (its pipeline stopped) gets no token once
+        // its stage `start` began more than PREVIEW_START_LIMIT ago, nor once that stage ended,
+        // nor with a start time that does not parse; a start a minute ahead (another process's
+        // clock) still does.
+        let limit = time::Duration::try_from(PREVIEW_START_LIMIT).unwrap();
+        for (stages, gets) in [
+            (
+                start_at("running", crate::now() - limit + time::Duration::seconds(5)),
+                true,
+            ),
+            (
+                start_at("running", crate::now() + time::Duration::seconds(55)),
+                true,
+            ),
+            (
+                start_at("running", crate::now() - limit - time::Duration::seconds(1)),
+                false,
+            ),
+            (
+                start_at("running", crate::now() + time::Duration::seconds(65)),
+                false,
+            ),
+            (start_at("done", crate::now()), false),
+            (start_at("pending", crate::now()), false),
+            (
+                serde_json::json!([{ "name": "start", "state": "running", "started_at": "soon" }]),
+                false,
+            ),
+            (
+                serde_json::json!([{ "name": "start", "state": "running", "started_at": null }]),
+                false,
+            ),
+            (serde_json::json!([]), false),
+        ] {
+            assert!(
+                store
+                    .update_stages(a.tenant, staging.id, &stages)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(tokens.mint(&sid).await.unwrap().is_some(), gets, "{stages}");
+        }
+        assert!(
+            store
+                .update_stages(a.tenant, staging.id, &start_at("running", crate::now()))
+                .await
+                .unwrap()
+        );
+        // Backlog T-308: a preview with no expiry time (only a hand-made or legacy row; the
+        // pipeline always sets it) gets no token, also while its stage start runs.
+        let endless = w
+            .deployment_until(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Running,
+                "node22",
+                None,
+            )
+            .await;
+        assert!(
+            store
+                .update_stages(a.tenant, endless.id, &start_at("running", crate::now()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            tokens.mint(&identity_of(&endless)).await.unwrap().is_none(),
+            "a running preview without an expiry time"
+        );
         for state in [
             DeploymentState::Failed,
             DeploymentState::Superseded,
@@ -3098,6 +3217,12 @@ mod tests {
                 Some(past),
             )
             .await;
+        assert!(
+            store
+                .update_stages(a.tenant, late.id, &start_at("running", crate::now()))
+                .await
+                .unwrap()
+        );
         assert!(tokens.mint(&identity_of(&late)).await.unwrap().is_none());
         // Not for a deployment that does not serve, nor for a static one.
         for (env, state, runtime) in [
@@ -3114,6 +3239,15 @@ mod tests {
             let row = w
                 .deployment_until(&a, owner, env, state, runtime, Some(soon))
                 .await;
+            if state == DeploymentState::Running {
+                // Its stage start runs, so only the rule of the case refuses it.
+                assert!(
+                    store
+                        .update_stages(a.tenant, row.id, &start_at("running", crate::now()))
+                        .await
+                        .unwrap()
+                );
+            }
             assert!(
                 tokens.mint(&identity_of(&row)).await.unwrap().is_none(),
                 "{env:?} {state:?} {runtime}"

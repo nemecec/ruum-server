@@ -88,6 +88,9 @@ pub const CORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The core's internal listener over HTTP.
 pub struct HttpCore {
     base: String,
+    /// Where `peer/tenant` goes (card RT-SEC, backlog T-275): the core's listener of that route
+    /// alone (`RUUM_PEER_TENANT_BIND` there), or `base`.
+    peer_tenant_base: String,
     client: reqwest::Client,
     /// For content: no total timeout, a timeout per read instead.
     streams: reqwest::Client,
@@ -112,11 +115,21 @@ impl HttpCore {
             .no_proxy()
             .build()
             .map_err(|e| CoreError(e.to_string()))?;
+        let base = base.trim_end_matches('/').to_string();
         Ok(Self {
-            base: base.trim_end_matches('/').to_string(),
+            peer_tenant_base: base.clone(),
+            base,
             client,
             streams,
         })
+    }
+
+    /// Sends `peer/tenant` to `base` instead (card RT-SEC, backlog T-275;
+    /// `RUUM_RUNTIME_PEER_TENANT_URL`): the core's listener of that route alone, which only the
+    /// runtime API reaches.
+    pub fn with_peer_tenant_url(mut self, base: &str) -> Self {
+        self.peer_tenant_base = base.trim_end_matches('/').to_string();
+        self
     }
 
     async fn post<B: serde::Serialize + Sync>(
@@ -233,7 +246,7 @@ impl CoreApi for HttpCore {
         let path = "/peer/tenant";
         let r = self
             .client
-            .post(format!("{}{PREFIX}{path}", self.base))
+            .post(format!("{}{PREFIX}{path}", self.peer_tenant_base))
             .json(q)
             .send()
             .await

@@ -27,6 +27,7 @@ pub mod caller;
 pub mod core_api;
 pub mod events;
 pub mod internal;
+pub mod keys;
 pub mod limits;
 pub mod scheduler;
 pub mod token;
@@ -87,8 +88,11 @@ pub fn call_status_after_setting(value: Option<&str>) -> Result<bool, String> {
 /// The runtime API: its keys, the core client and its state.
 pub struct RuntimeApi {
     pub config: Config,
-    pub workload_keys: KeySet,
-    pub user_keys: KeySet,
+    /// The key set of workload and delegated tokens; read again while it runs (card RT-SEC,
+    /// [`keys`]).
+    pub workload_keys: Arc<keys::SharedKeys>,
+    /// The key set of the gateway's user tokens; read again while it runs.
+    pub user_keys: Arc<keys::SharedKeys>,
     pub core: Arc<dyn CoreApi>,
     /// The caller's network identity; `None`: no network checks (tests only; the binary does
     /// not start without one, see [`caller`]).
@@ -112,8 +116,8 @@ impl RuntimeApi {
         let limiter = Limiter::new(config.caps);
         Self {
             config,
-            workload_keys,
-            user_keys,
+            workload_keys: Arc::new(keys::SharedKeys::new(workload_keys)),
+            user_keys: Arc::new(keys::SharedKeys::new(user_keys)),
             core,
             network: None,
             upstreams: internal::TestUpstreams::default(),
@@ -122,6 +126,18 @@ impl RuntimeApi {
             replay: api::ReplaySet::default(),
             limiter,
         }
+    }
+
+    /// Uses these key sets, which [`keys::spawn_reload`] replaces when their files change (card
+    /// RT-SEC, backlog T-276).
+    pub fn with_shared_keys(
+        mut self,
+        workload: Arc<keys::SharedKeys>,
+        user: Arc<keys::SharedKeys>,
+    ) -> Self {
+        self.workload_keys = workload;
+        self.user_keys = user;
+        self
     }
 
     /// Checks every token against the network identity of its caller.

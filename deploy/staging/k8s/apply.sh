@@ -251,6 +251,81 @@ for _ in $(seq 1 60); do
 done
 k -n data exec -i "$primary" -c postgres -- psql -q -d ruum -f - <"$HERE/sql/ruum-gateway-grants.sql" >/dev/null ||
   die "the grants of ruum_gateway failed (k8s/sql/ruum-gateway-grants.sql)"
+# The runtime API's key sets and the rotation of their keys (card RT-DEPLOY; card RT-SEC, backlog
+# T-276), before any Secret with a signing key is written. The ConfigMap ruum/ruum-runtime-api-jwks
+# holds the public key sets the runtime API checks tokens with: the workload key's (the seed
+# STG_RUUM_WORKLOAD_TOKEN_KEY: ruum-server signs workload and delegated tokens with it) and the
+# gateway's user-token key's (STG_GATEWAY_TOKEN_KEY: ruum-gateway and ruum-server sign with it);
+# public values only, made by k8s/ed25519-jwks.sh from the seeds on its stdin. The runtime API
+# reads both files again every 10 s (crates/ruum-runtime-api/src/keys.rs), so a new key needs no
+# restart there. A new seed in the settings is a rotation (k8s/jwks-rotate.sh), in this order:
+#   1. the ConfigMap gets the new key next to the key that signs now (the live Secret's);
+#   2. this step waits until every running runtime API process logged the new kid ("the key sets
+#      are loaded"): the new key is accepted before anything signs with it;
+#   3. the Secrets get the new seed (below), and ruum-server (and ruum-gateway, for the user-token
+#      key) restart, so they sign with it; tokens of the old key still pass the runtime API until
+#      they expire, and the next rotation drops that key.
+# A runtime API that does not log the new kid within 5 minutes stops the step before step 3: the
+# old key keeps signing, nothing is half-changed; run the platform step again.
+# Required: secrets-push.sh refuses to run without STG_RUUM_WORKLOAD_TOKEN_KEY.
+[[ -n "${STG_RUUM_WORKLOAD_TOKEN_KEY:-}" ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is missing (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
+[[ "$STG_RUUM_WORKLOAD_TOKEN_KEY" =~ ^[A-Za-z0-9_-]{43}$ ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is not the base64url of 32 bytes"
+# signing_jwks <secret>: the public key set of the seed in the key token-key of a live Secret of
+# ruum (empty without the Secret). The seed goes from the Secret to openssl through pipes only.
+signing_jwks() {
+  local doc
+  doc="$(k -n ruum get secret "$1" --ignore-not-found -o json)" || die "cannot read the Secret ruum/$1"
+  [[ -n "$doc" ]] || return 0
+  # Pipes, not here-strings: bash may keep a here-string in a temporary file (printf is a builtin).
+  printf '%s' "$doc" | jq -e '.data["token-key"] | type == "string"' >/dev/null || return 0
+  printf '%s' "$doc" | jq -r '.data["token-key"]' | base64 -d | bash "$HERE/ed25519-jwks.sh" ||
+    die "cannot derive the key set of the Secret ruum/$1"
+}
+# wait_runtime_api_kids <kid>...: every running runtime API pod logged the key sets with each kid.
+wait_runtime_api_kids() {
+  local deadline=$(( $(date +%s) + 300 )) pods p loaded missing kid
+  while :; do
+    pods="$(k -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name)" ||
+      die "cannot list the runtime API's pods; the old keys keep signing"
+    missing=""
+    for p in $pods; do
+      loaded="$(k -n ruum logs "$p" --since=15m 2>/dev/null | grep -F 'the key sets are loaded')" || loaded=""
+      for kid in "$@"; do grep -qF "$kid" <<<"$loaded" || missing+=" ${p#pod/}:$kid"; done
+    done
+    [[ -z "$missing" ]] && return 0
+    (( $(date +%s) < deadline )) ||
+      die "the runtime API did not load the new key within 5 minutes (missing:$missing); the old keys keep signing, nothing else changed; run the platform step again"
+    log "  waiting for the runtime API to load the new key (missing:$missing)"
+    sleep 10
+  done
+}
+new_workload_jwks="$(printf '%s' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the workload key set"
+new_user_jwks="$(printf '%s' "$STG_GATEWAY_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the gateway's user key set"
+live_jwks="$(k -n ruum get configmap ruum-runtime-api-jwks --ignore-not-found -o json)" || die "cannot read the ConfigMap ruum/ruum-runtime-api-jwks"
+[[ -n "$live_jwks" ]] || live_jwks='{}'
+live_workload_jwks="$(jq -r '.data["workload.json"] // ""' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable JSON"
+live_user_jwks="$(jq -r '.data["user.json"] // ""' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable JSON"
+signing_workload_jwks="$(signing_jwks ruum-workload-token-key)" || exit 1
+signing_user_jwks="$(signing_jwks ruum-gateway)" || exit 1
+workload_rot="$(bash "$HERE/jwks-rotate.sh" "$new_workload_jwks" "$live_workload_jwks" "$signing_workload_jwks")" ||
+  die "cannot make the workload key set (k8s/jwks-rotate.sh)"
+user_rot="$(bash "$HERE/jwks-rotate.sh" "$new_user_jwks" "$live_user_jwks" "$signing_user_jwks")" ||
+  die "cannot make the gateway's user key set (k8s/jwks-rotate.sh)"
+# Step 1.
+k -n ruum create configmap ruum-runtime-api-jwks \
+  --from-literal="workload.json=$(jq -c '.jwks' <<<"$workload_rot")" --from-literal="user.json=$(jq -c '.jwks' <<<"$user_rot")" \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
+log "configmap ruum/ruum-runtime-api-jwks (public keys only)"
+# Step 2.
+rotated_kids=()
+[[ "$(jq -r '.rotating' <<<"$workload_rot")" == true ]] && rotated_kids+=("$(jq -r '.kid' <<<"$workload_rot")")
+[[ "$(jq -r '.rotating' <<<"$user_rot")" == true ]] && rotated_kids+=("$(jq -r '.kid' <<<"$user_rot")")
+if [[ ${#rotated_kids[@]} -gt 0 ]]; then
+  log "key rotation: waiting until the runtime API accepts the new key(s) before they sign"
+  wait_runtime_api_kids "${rotated_kids[@]}"
+  log "the runtime API accepts the new key(s)"
+fi
+unset new_workload_jwks new_user_jwks live_jwks live_workload_jwks live_user_jwks signing_workload_jwks signing_user_jwks
 # The gateway: its DSN and the user-token key (an Ed25519 seed, base64url; a file in the pod).
 printf 'database-url=postgres://ruum_gateway:%s@pg-rw.data.svc.cluster.local:5432/ruum?sslmode=verify-full&sslrootcert=/pg-ca/ca.crt\ntoken-key=%s\n' \
   "$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway
@@ -278,21 +353,26 @@ if [[ -n "${STG_RUUM_RUNTIME_RECORD_KEY:-}" ]]; then
   printf 'record-key=%s\n' "$STG_RUUM_RUNTIME_RECORD_KEY" | secret ruum ruum-runtime-record-key
 fi
 # The runtime API (card RT-DEPLOY, backlog T-253): the workload token key of ruum-server (an
-# Ed25519 seed, base64url; a file in the server pods only, RUUM_WORKLOAD_TOKEN_KEY_FILE), and the
-# public key sets the runtime API checks tokens with (ConfigMap ruum/ruum-runtime-api-jwks: the
-# workload key's and the gateway's user-token key's; public values only, made here by
-# k8s/ed25519-jwks.sh from the seeds on its stdin). The core signs the Ruum-User of internal calls
-# with the gateway's key (RUUM_APP_USER_TOKEN_KEY_FILE: the token-key of Secret ruum/ruum-gateway).
-# Required: secrets-push.sh refuses to run without STG_RUUM_WORKLOAD_TOKEN_KEY.
-[[ -n "${STG_RUUM_WORKLOAD_TOKEN_KEY:-}" ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is missing (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
-[[ "$STG_RUUM_WORKLOAD_TOKEN_KEY" =~ ^[A-Za-z0-9_-]{43}$ ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is not the base64url of 32 bytes"
+# Ed25519 seed, base64url; a file in the server pods only, RUUM_WORKLOAD_TOKEN_KEY_FILE). Its
+# public key set went to the ConfigMap ruum/ruum-runtime-api-jwks above (step 1 and 2 of a key
+# rotation). The core signs the Ruum-User of internal calls with the gateway's key
+# (RUUM_APP_USER_TOKEN_KEY_FILE: the token-key of Secret ruum/ruum-gateway).
 printf 'token-key=%s\n' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | secret ruum ruum-workload-token-key
-workload_jwks="$(printf '%s' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the workload key set"
-user_jwks="$(printf '%s' "$STG_GATEWAY_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the gateway's user key set"
-k -n ruum create configmap ruum-runtime-api-jwks --from-literal="workload.json=$workload_jwks" --from-literal="user.json=$user_jwks" \
-  --dry-run=client -o yaml | k apply -f - >/dev/null
-log "configmap ruum/ruum-runtime-api-jwks (public keys only)"
-unset workload_jwks user_jwks
+# Step 3 of a key rotation (card RT-SEC, backlog T-276): the signers read their key at start, so
+# they restart now, after the runtime API accepts the new key (no hand restart).
+if [[ "$(jq -r '.rotating' <<<"$workload_rot")" == true || "$(jq -r '.rotating' <<<"$user_rot")" == true ]]; then
+  restart=(ruum-server)
+  [[ "$(jq -r '.rotating' <<<"$user_rot")" == true ]] && restart+=(ruum-gateway)
+  for d in "${restart[@]}"; do
+    if [[ -n "$(k -n ruum get deployment "$d" --ignore-not-found -o name)" ]]; then
+      k -n ruum rollout restart "deployment/$d" >/dev/null
+      k -n ruum rollout status "deployment/$d" --timeout=10m >/dev/null ||
+        die "deployment/$d did not finish its restart with the new key in 10 minutes; look at its pods"
+      log "deployment/$d restarted: it signs with the new key"
+    fi
+  done
+fi
+unset workload_rot user_rot rotated_kids
 # The KEK of the tenant keys (a file in the server pods: RUUM_LOCAL_KEK_FILE). Required: the
 # server does not start with Postgres but without one. kek_in (base64 of 32 bytes) came on fd 3;
 # it is in no environment, argument list or log line. The Secret is created once, immutable, and
