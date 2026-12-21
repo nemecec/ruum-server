@@ -3,8 +3,9 @@
 //! deletes an image there as a lost registry volume would.
 
 use super::*;
-use crate::apps::image_heal::{HealAnswer, ImageLossNotice, IssueNotice};
-use crate::apps::store::{HealState, HealTrigger, ImageHeal};
+use crate::apps::image_heal::{HealAnswer, HealOutcome, ImageLossNotice, IssueNotice};
+use crate::apps::store::{HealBegin, HealState, HealTrigger, ImageHeal};
+use crate::runtime::WorkloadIdentity;
 use crate::runtime::images::ImageRegistry;
 
 impl World {
@@ -343,4 +344,104 @@ async fn the_sweep_finds_a_lost_release_image() {
     w.s.apps.pause_background_heals();
     let r = w.s.apps.sweep_images(t).await.unwrap();
     assert_eq!(r.rebuilding, 0, "{r:?}");
+}
+
+/// A rebuild pushed its image and stopped before the release named it (a server that crashed
+/// between the two): the next rebuild adopts the image under the release's own tag and builds
+/// nothing, since the push user could never move that tag (Kimi review of APP-HEAL).
+#[tokio::test]
+async fn an_image_a_stopped_rebuild_pushed_is_adopted() {
+    let (w, registry) = image_world(roomy()).await;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let lost = lose(&registry, &live).await;
+    // Another digest than a build of the archive gives, so a build would show.
+    let pushed = OciDigest::of(b"pushed by the stopped rebuild");
+    registry.push(
+        &WorkloadIdentity {
+            tenant: live.tenant_id,
+            app,
+            deployment: live.id,
+            environment: crate::runtime::Environment::Live,
+        },
+        &pushed,
+    );
+    assert_ne!(pushed, lost);
+    let out =
+        w.s.apps
+            .heal_image_now(&live, HealTrigger::Start)
+            .await
+            .expect("a rebuild begins");
+    assert_eq!(
+        out,
+        HealOutcome::Done {
+            digest: pushed.to_string()
+        }
+    );
+    assert_eq!(
+        w.live_row(app).await.image_digest.as_deref(),
+        Some(pushed.as_str())
+    );
+}
+
+/// No image outlives its app: the purge waits while a rebuild of the app runs, and a rebuild
+/// whose release is gone at its end deletes what it pushed (Kimi review of APP-HEAL).
+#[tokio::test]
+async fn a_purge_and_a_rebuild_leave_no_image() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let lost = lose(&registry, &live).await;
+    let store = w.s.apps.store();
+    let HealBegin::Started(heal) = store
+        .begin_image_heal(
+            t,
+            app,
+            live.id,
+            HealTrigger::Start,
+            lost.as_str(),
+            crate::apps::image_heal::heal_bound(),
+            1,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    match w.s.apps.erase_app_images(t, app).await.unwrap_err() {
+        Error::Api(e) => {
+            assert_eq!(e.code, ErrorCode::Conflict);
+            assert!(e.message.contains("rebuild"), "{}", e.message);
+        }
+        e => panic!("a conflict, got {e:?}"),
+    }
+    // The rows go anyway (a purge that did not see the rebuild), then the rebuild pushes.
+    store.remove_app(t, app).await.unwrap();
+    let pushed = OciDigest::of(b"pushed after the purge");
+    registry.push(
+        &WorkloadIdentity {
+            tenant: t,
+            app,
+            deployment: live.id,
+            environment: crate::runtime::Environment::Live,
+        },
+        &pushed,
+    );
+    assert_eq!(
+        w.s.apps.adopt(&live, &heal, pushed.clone()).await,
+        HealOutcome::Failed {
+            reason: "release_gone"
+        }
+    );
+    assert!(
+        !ImageRegistry::contains(&*registry, ImageRepo { tenant: t, app }, &pushed)
+            .await
+            .unwrap(),
+        "the image of a purged app is deleted"
+    );
 }

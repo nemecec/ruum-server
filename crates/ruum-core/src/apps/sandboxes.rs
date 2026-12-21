@@ -1140,6 +1140,15 @@ impl Inner {
         match action {
             Action::Wake(id) => match self.driver.wake(tenant, id).await {
                 Ok(st) => (self.settle(tenant, st).await, None),
+                // Its image is gone: a new start instead (card APP-HEAL), which uses the
+                // digest the deployment names now or has the image rebuilt.
+                Err(RuntimeError::ImageNotFound { .. }) => {
+                    if self.stop_imageless(tenant, id).await {
+                        self.acquire(key, Some(id), row).await
+                    } else {
+                        (Flight::NotRunning, None)
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
                     (Flight::NotRunning, None)
@@ -1233,6 +1242,20 @@ impl Inner {
         }
     }
 
+    /// Stops an instance that scaled to zero and whose image the registry lost (card APP-HEAL):
+    /// it can never run again, also not after a rebuild, which gives the deployment another
+    /// digest. False when the stop failed (the next request tries again).
+    async fn stop_imageless(&self, tenant: TenantId, id: InstanceId) -> bool {
+        tracing::warn!(target: "ruum::apps", "the image of a sandbox that scaled to zero is gone; its deployment starts anew");
+        match self.driver.stop(tenant, id).await {
+            Ok(()) | Err(RuntimeError::NotFound { .. }) => true,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox whose image is gone");
+                false
+            }
+        }
+    }
+
     /// The slot's instance `id`: settled, woken, or reported. `None` when it is stopped, gone
     /// or not the key's (the slot may replace it).
     async fn use_instance(
@@ -1269,6 +1292,13 @@ impl Inner {
                 }
                 match self.driver.wake(tenant, id).await {
                     Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
+                    // Its image is gone (card APP-HEAL): stopped, so the slot may replace it.
+                    Err(RuntimeError::ImageNotFound { .. }) => {
+                        if self.stop_imageless(tenant, id).await {
+                            return None;
+                        }
+                        (Flight::NotRunning, None)
+                    }
                     Err(e) => {
                         tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
                         (Flight::NotRunning, None)
@@ -1492,6 +1522,7 @@ mod tests {
     use crate::apps::store::{Archive, DeploymentSource, NewDeployment};
     use crate::identity::VerifiedLogin;
     use crate::nodes::OnConflict;
+    use crate::runtime::images::{ImageRegistry, ImageRepo};
     use crate::runtime::{
         ImageRef, Limits, MemoryDriver, MemoryRegistry, MemoryUsage, OciDigest, SecretValue,
         ServiceSpec, WorkloadIdentity, WorkloadKind,
@@ -2272,7 +2303,6 @@ mod tests {
     /// hook it is `not_running` as before.
     #[tokio::test]
     async fn a_lost_image_answers_starting_while_it_is_rebuilt() {
-        use crate::runtime::images::{ImageRegistry, ImageRepo};
         let w = world().await;
         let (a, owner) = w.tenant_app("acme").await;
         let row = w
@@ -2346,6 +2376,94 @@ mod tests {
             UpstreamAnswer::Ready { .. }
         ));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// Card APP-HEAL (Kimi review): the image of an instance that scaled to zero is lost. The
+    /// request does not end as a crash and does not wake for ever: the instance stops, and the
+    /// start in its place asks the image-lost hook. Once the image is back the app runs again
+    /// under a new instance. So also for a replica that finds the instance in the shared slot.
+    #[tokio::test]
+    async fn a_lost_image_of_a_sleeping_instance_is_rebuilt_too() {
+        for known in [true, false] {
+            let w = world().await;
+            let (a, owner) = w.tenant_app("acme").await;
+            let row = w
+                .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+                .await;
+            let maker: SpecMaker = Arc::new(|row: DeploymentRow| {
+                let mut spec = spec_for(identity_of(&row), Vec::new());
+                spec.kind = WorkloadKind::Service(ServiceSpec {
+                    port: 3000,
+                    health: None,
+                    idle_timeout: Some(Duration::from_millis(200)),
+                });
+                Box::pin(async move { Some(spec) })
+            });
+            let asked = Arc::new(AtomicUsize::new(0));
+            let lost: ImageLost = {
+                let asked = asked.clone();
+                Arc::new(move |_| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { true })
+                })
+            };
+            let first = w
+                .directory(Some(maker.clone()))
+                .with_image_lost(lost.clone());
+            let q = query(&row, AppEnv::Live);
+            assert!(matches!(
+                first.upstream(&q).await.unwrap(),
+                UpstreamAnswer::Ready { .. }
+            ));
+            let slept = first.instance_of(&q).expect("an instance");
+            for _ in 0..500 {
+                if w.driver.status(a.tenant, slept).await.unwrap().state
+                    == InstanceState::ScaledToZero
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                w.driver.status(a.tenant, slept).await.unwrap().state,
+                InstanceState::ScaledToZero
+            );
+            let repo = ImageRepo {
+                tenant: a.tenant,
+                app: a.app,
+            };
+            assert!(w.registry.delete(repo, &digest()).await.unwrap());
+            // This process knows the instance, or finds it in the shared slot.
+            let d = if known {
+                first
+            } else {
+                w.directory(Some(maker)).with_image_lost(lost)
+            };
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "known: {known}");
+            assert!(
+                matches!(
+                    w.driver.status(a.tenant, slept).await,
+                    Ok(InstanceStatus {
+                        state: InstanceState::Stopped,
+                        ..
+                    }) | Err(RuntimeError::NotFound { .. })
+                ),
+                "the instance without an image stops"
+            );
+            // Within the cache nothing starts and nothing is asked.
+            let starts = w.driver.starts.load(Ordering::SeqCst);
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+            assert_eq!(w.driver.starts.load(Ordering::SeqCst), starts);
+            w.registry.push(&identity_of(&row), &digest());
+            tokio::time::sleep(HEALING_CACHE + Duration::from_millis(100)).await;
+            assert!(matches!(
+                d.upstream(&q).await.unwrap(),
+                UpstreamAnswer::Ready { .. }
+            ));
+            assert_ne!(d.instance_of(&q), Some(slept));
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

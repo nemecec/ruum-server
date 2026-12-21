@@ -1065,7 +1065,9 @@ pub trait RuntimeDriver: Send + Sync {
 
     /// Starts a service that scaled to zero again (a cold start) and returns when it runs; the
     /// gateway holds the request meanwhile. A running service only gets a touch. Other states
-    /// are [`RuntimeError::InvalidState`].
+    /// are [`RuntimeError::InvalidState`]. A driver whose new run pulls the image again answers
+    /// [`RuntimeError::ImageNotFound`] when the registry lost it, and the instance stays scaled
+    /// to zero (card APP-HEAL): the caller stops it and starts the deployment anew.
     async fn wake(
         &self,
         tenant: TenantId,

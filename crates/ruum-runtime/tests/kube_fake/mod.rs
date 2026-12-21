@@ -453,6 +453,11 @@ impl Fake {
             .insert((repo.to_owned(), digest.to_owned()));
     }
 
+    /// Makes the registry lose every image of `repo` (a lost registry volume, card APP-HEAL).
+    pub fn lose_images(&self, repo: &str) {
+        self.registry.lock().unwrap().retain(|(r, _)| r != repo);
+    }
+
     /// Pushes an image manifest and its config blob; returns the manifest's digest.
     pub fn push_image(&self, repo: &str, manifest: &[u8], config: &[u8]) -> String {
         let digest = ruum_core::runtime::OciDigest::of(manifest)

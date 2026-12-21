@@ -801,6 +801,74 @@ async fn close_publications_in(
     crate::publication::postgres::close_after_approval_revoked(tx, tenant).await
 }
 
+impl PgAppStore {
+    /// The insert of a deployment. With `check_source`, `None` when a version of its source is
+    /// gone (see [`AppStore::insert_deployment_of_source`]).
+    async fn insert_new(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        check_source: bool,
+    ) -> Result<Option<DeploymentRow>> {
+        let tenant = ctx.tenant;
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        if check_source {
+            let wanted: std::collections::BTreeSet<Uuid> = d
+                .source
+                .version_id
+                .iter()
+                .map(|v| v.0)
+                .chain(d.source.files.iter().flatten().map(|f| f.version_id.0))
+                .collect();
+            // Key share: maintenance cannot delete them until this commits, and it reads the
+            // rows that name them after it holds its own locks (`PgContentStore::prune`). A row
+            // it holds now is about to go: skipped, never waited for (no deadlock with a pass
+            // over many files).
+            let kept = sqlx::query_scalar::<_, Uuid>(
+                "select id from versions where tenant_id = $1 and id = any($2) \
+                 for key share skip locked",
+            )
+            .bind(tenant)
+            .bind(wanted.iter().copied().collect::<Vec<_>>())
+            .fetch_all(&mut *tx)
+            .await?;
+            if kept.len() != wanted.len() {
+                return Ok(None);
+            }
+        }
+        let previous: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select live_deployment_id from apps where tenant_id = $1 and node_id = $2 for update",
+        )
+        .bind(tenant)
+        .bind(d.app_node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(previous) = previous else {
+            return Err(Error::not_found("app"));
+        };
+        let now = crate::now();
+        let release = d.is_release().then(|| release_version(ctx, &d, None, now));
+        if let Some((v, bytes)) = &release {
+            insert_version(&mut tx, v, bytes).await?;
+        }
+        let row = insert_row(&mut tx, ctx, &d, release.as_ref().map(|(v, _)| v.id), now).await?;
+        if release.is_some() {
+            switch_live(
+                &mut tx,
+                tenant,
+                d.app_node_id,
+                d.id,
+                previous,
+                DeploymentState::Superseded,
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+}
+
 #[async_trait]
 impl AppStore for PgAppStore {
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>> {
@@ -1371,38 +1439,17 @@ impl AppStore for PgAppStore {
     }
 
     async fn insert_deployment(&self, ctx: &Context, d: NewDeployment) -> Result<DeploymentRow> {
-        let tenant = ctx.tenant;
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let previous: Option<Option<Uuid>> = sqlx::query_scalar(
-            "select live_deployment_id from apps where tenant_id = $1 and node_id = $2 for update",
-        )
-        .bind(tenant)
-        .bind(d.app_node_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(previous) = previous else {
-            return Err(Error::not_found("app"));
-        };
-        let now = crate::now();
-        let release = d.is_release().then(|| release_version(ctx, &d, None, now));
-        if let Some((v, bytes)) = &release {
-            insert_version(&mut tx, v, bytes).await?;
-        }
-        let row = insert_row(&mut tx, ctx, &d, release.as_ref().map(|(v, _)| v.id), now).await?;
-        if release.is_some() {
-            switch_live(
-                &mut tx,
-                tenant,
-                d.app_node_id,
-                d.id,
-                previous,
-                DeploymentState::Superseded,
-                now,
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(row)
+        self.insert_new(ctx, d, false)
+            .await?
+            .ok_or_else(|| Error::Internal("an unchecked insert was refused".into()))
+    }
+
+    async fn insert_deployment_of_source(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+    ) -> Result<Option<DeploymentRow>> {
+        self.insert_new(ctx, d, true).await
     }
 
     async fn get_deployment(
@@ -3786,7 +3833,9 @@ impl AppStore for PgAppStore {
         let now = lock_workspace_limit(&mut tx, "image_heal", tenant).await?;
         let names: Option<bool> = sqlx::query_scalar(
             "select true from app_deployments where tenant_id = $1 and id = $2 \
-             and app_node_id = $3 and version_id is not null and image_digest = $4 for update",
+             and app_node_id = $3 and version_id is not null and image_digest = $4 \
+             and exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $3 \
+              and n.trashed_at is null) for update",
         )
         .bind(tenant)
         .bind(deployment)
@@ -3932,6 +3981,20 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         rows.iter().map(image_heal_row).collect()
+    }
+
+    async fn image_heal_running(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let running: bool = sqlx::query_scalar(
+            "select exists (select 1 from app_image_heals where tenant_id = $1 \
+             and app_node_id = $2 and state = 'running' and claimed_until > now())",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(running)
     }
 
     async fn replace_image_digest(

@@ -905,6 +905,15 @@ impl RuntimeDriver for MemoryDriver {
         match inst.state {
             InstanceState::Running => inst.last_activity = Instant::now(),
             InstanceState::ScaledToZero => {
+                // As the Kubernetes driver (card APP-HEAL): a new run pulls the image again.
+                if let ImageRef::Oci(d) = &inst.spec.image
+                    && !self.inner.faults.global_registry
+                    && !self.inner.registry.contains(&inst.spec.identity, d)
+                {
+                    return Err(RuntimeError::ImageNotFound {
+                        image: d.to_string(),
+                    });
+                }
                 if self.inner.faults.wake_adds_route
                     && !inst.applied.routes.contains(&Route::Pooler)
                 {

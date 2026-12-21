@@ -391,6 +391,23 @@ fn referenced_versions_sql() -> &'static str {
     &SQL
 }
 
+/// The versions of the file `$2` of the tenant `$1` that a kept deployment names as its source,
+/// without a foreign key (card APP-HEAL, backlog T-286; see `PgContentStore::prune`).
+macro_rules! source_holds {
+    () => {
+        "select d.source_version_id from app_deployments d \
+                  where d.tenant_id = $1 and d.source_node_id = $2 \
+                  and d.source_version_id is not null \
+                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready')) \
+                union all select (f->>'version_id')::uuid from app_deployments d \
+                  cross join lateral jsonb_array_elements(d.source_files) f \
+                  where d.tenant_id = $1 \
+                  and d.source_files @> jsonb_build_array(jsonb_build_object('node_id', $2::text)) \
+                  and f->>'node_id' = $2::text \
+                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready'))"
+    };
+}
+
 impl PgContentStore {
     pub fn new(
         pool: PgPool,
@@ -588,7 +605,7 @@ impl PgContentStore {
         // of the release history (it has an app version: the versions a rollback offers) or a
         // preview that has not ended. So `AppDeployment.source` of those never names a version
         // that is gone. An ended preview's source is a record only and may be pruned.
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "select v.id, v.created_at, v.label is not null as labeled, \
              (v.encoding = 'app_release_v1' or v.id in ( \
                 select d.version_id from app_deployments d where d.tenant_id = $1 \
@@ -599,19 +616,12 @@ impl PgContentStore {
                   where t.tenant_id = $1 and t.node_id = $2 and t.observed_version is not null \
                 union all select c.confirmed_version from database_columns c \
                   where c.tenant_id = $1 and c.node_id = $2 and c.confirmed_version is not null \
-                union all select d.source_version_id from app_deployments d \
-                  where d.tenant_id = $1 and d.source_node_id = $2 \
-                  and d.source_version_id is not null \
-                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready')) \
-                union all select (f->>'version_id')::uuid from app_deployments d \
-                  cross join lateral jsonb_array_elements(d.source_files) f \
-                  where d.tenant_id = $1 \
-                  and d.source_files @> jsonb_build_array(jsonb_build_object('node_id', $2::text)) \
-                  and f->>'node_id' = $2::text \
-                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready')) \
+                union all ",
+            source_holds!(),
+            " \
              )) is true as held \
-             from versions v where v.tenant_id = $1 and v.node_id = $2",
-        )
+             from versions v where v.tenant_id = $1 and v.node_id = $2"
+        ))
         .bind(tenant.0)
         .bind(node.0)
         .fetch_all(&mut *conn)
@@ -640,8 +650,20 @@ impl PgContentStore {
                 return Ok(gone);
             }
             let ids: Vec<Uuid> = gone.iter().map(|v| v.0).collect();
+            // The candidates are locked before the rows that name them are read again: a
+            // deployment inserted since the first read (it holds a key share lock on the
+            // versions it was made from, `insert_deployment_of_source`) has committed by then
+            // and is seen, and a later one finds the candidates locked and is refused.
+            sqlx::query(
+                "select id from versions where tenant_id = $1 and id = any($2) \
+                 order by id for update",
+            )
+            .bind(tenant.0)
+            .bind(&ids)
+            .execute(&mut *conn)
+            .await?;
             // A static string: the names come from `VERSION_REFERENCES`, never from input.
-            let referenced: HashSet<Uuid> =
+            let mut referenced: HashSet<Uuid> =
                 sqlx::query_scalar::<_, Uuid>(referenced_versions_sql())
                     .bind(tenant.0)
                     .bind(&ids)
@@ -649,6 +671,15 @@ impl PgContentStore {
                     .await?
                     .into_iter()
                     .collect();
+            referenced.extend(
+                sqlx::query_scalar::<_, Uuid>(source_holds!())
+                    .bind(tenant.0)
+                    .bind(node.0)
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .filter(|v| ids.contains(v)),
+            );
             if referenced.is_empty() {
                 break gone;
             }

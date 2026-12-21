@@ -1023,6 +1023,17 @@ impl AppService {
             }
             return Ok(0);
         };
+        // A rebuild of a lost image of the app may still push (card APP-HEAL; Kimi review of
+        // APP-HEAL): the purge waits for it as for a build.
+        if self.deps.store.image_heal_running(tenant, app).await? {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "a rebuild of a lost image of this app may still push it, so the purge waits",
+                )
+                .with_retry_after(60),
+            ));
+        }
         if rows.iter().any(|r| r.in_flight) {
             return Err(Error::Api(
                 ApiError::new(
