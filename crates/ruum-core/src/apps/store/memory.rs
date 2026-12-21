@@ -41,6 +41,9 @@ struct Inner {
     gateway_metrics: HashMap<(TenantId, NodeId, Uuid, Uuid, OffsetDateTime), GatewayMetricSlot>,
     /// Post-publish automatic rollback watches (card W-3c).
     rollback_watches: HashMap<(TenantId, Uuid), RollbackWatch>,
+    /// The rebuilds of lost app images (card APP-HEAL), by tenant and row ID, with the end of
+    /// a `running` row's claim.
+    image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
 }
 
 impl Inner {
@@ -876,6 +879,8 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, a, _, _, _), _| !(*t == tenant && *a == node));
         st.rollback_watches
             .retain(|(t, _), w| !(*t == tenant && w.app_node_id == node));
+        st.image_heals
+            .retain(|(t, _), (h, _)| !(*t == tenant && h.app_node_id == node));
         st.apps.remove(&(tenant, node));
         if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
             hook(tenant, node, None);
@@ -2555,6 +2560,147 @@ impl AppStore for MemoryAppStore {
             w.issue_node_id = Some(issue_node_id);
         }
         Ok(())
+    }
+
+    async fn begin_image_heal(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        trigger: HealTrigger,
+        old_digest: &str,
+        bound: HealBound,
+        limit: u32,
+    ) -> Result<HealBegin> {
+        let now = crate::now();
+        let mut st = self.st();
+        let names = st.deployments.get(&(tenant, deployment)).is_some_and(|d| {
+            d.app_node_id == app
+                && d.version_id.is_some()
+                && d.image_digest.as_deref() == Some(old_digest)
+        });
+        if !names {
+            return Ok(HealBegin::Changed);
+        }
+        let last = st
+            .image_heals
+            .iter()
+            .filter(|((t, _), (h, _))| *t == tenant && h.deployment_id == deployment)
+            .max_by_key(|(_, (h, _))| (h.started_at, h.id))
+            .map(|(k, v)| (*k, v.clone()));
+        if let Some((key, (h, until))) = last {
+            match h.state {
+                HealState::Running if until > now => return Ok(HealBegin::Running),
+                HealState::Running => {
+                    if let Some((row, _)) = st.image_heals.get_mut(&key) {
+                        row.state = HealState::Failed;
+                        row.reason = Some("abandoned".into());
+                        row.ended_at = Some(now);
+                    }
+                }
+                HealState::SourceGone => return Ok(HealBegin::SourceGone(h)),
+                HealState::Failed if h.ended_at.is_some_and(|e| e + bound.retry_after > now) => {
+                    return Ok(HealBegin::Waiting);
+                }
+                _ => {}
+            }
+        }
+        let count = st
+            .image_heals
+            .iter()
+            .filter(|((t, _), (h, _))| *t == tenant && h.started_at + bound.window > now)
+            .count() as u32;
+        if count >= limit.min(bound.max) {
+            return Ok(HealBegin::Bounded { count });
+        }
+        let heal = ImageHeal {
+            tenant_id: tenant,
+            id: Uuid::now_v7(),
+            app_node_id: app,
+            deployment_id: deployment,
+            trigger,
+            state: HealState::Running,
+            old_digest: old_digest.to_owned(),
+            new_digest: None,
+            reason: None,
+            started_at: now,
+            ended_at: None,
+            claim_token: Uuid::now_v7(),
+            issue_node_id: None,
+        };
+        st.image_heals
+            .insert((tenant, heal.id), (heal.clone(), now + bound.lease));
+        Ok(HealBegin::Started(heal))
+    }
+
+    async fn end_image_heal(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        token: Uuid,
+        state: HealState,
+        new_digest: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool> {
+        if state == HealState::Running {
+            return Err(Error::Internal("a rebuild cannot end as running".into()));
+        }
+        if let Some(d) = new_digest {
+            super::check_image_digest(d)?;
+        }
+        let mut st = self.st();
+        Ok(match st.image_heals.get_mut(&(tenant, id)) {
+            Some((h, _)) if h.state == HealState::Running && h.claim_token == token => {
+                h.state = state;
+                h.new_digest = new_digest.map(str::to_owned);
+                h.reason = reason.map(str::to_owned);
+                h.ended_at = Some(crate::now());
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn set_image_heal_issue(&self, tenant: TenantId, id: Uuid, issue: NodeId) -> Result<()> {
+        if let Some((h, _)) = self.st().image_heals.get_mut(&(tenant, id)) {
+            h.issue_node_id = Some(issue);
+        }
+        Ok(())
+    }
+
+    async fn image_heals(&self, tenant: TenantId, deployment: Uuid) -> Result<Vec<ImageHeal>> {
+        let mut out: Vec<ImageHeal> = self
+            .st()
+            .image_heals
+            .iter()
+            .filter(|((t, _), (h, _))| *t == tenant && h.deployment_id == deployment)
+            .map(|(_, (h, _))| h.clone())
+            .collect();
+        out.sort_by_key(|h| std::cmp::Reverse((h.started_at, h.id)));
+        Ok(out)
+    }
+
+    async fn replace_image_digest(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        old: &str,
+        new: &str,
+    ) -> Result<bool> {
+        super::check_image_digest(new)?;
+        let mut st = self.st();
+        let done = match st.deployments.get_mut(&(tenant, deployment)) {
+            Some(d) if d.version_id.is_some() && d.image_digest.as_deref() == Some(old) => {
+                d.image_digest = Some(new.to_owned());
+                true
+            }
+            _ => false,
+        };
+        if done {
+            st.images_swept.remove(&(tenant, deployment));
+            st.images_unkept.remove(&(tenant, deployment));
+        }
+        Ok(done)
     }
 }
 

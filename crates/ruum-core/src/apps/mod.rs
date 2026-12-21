@@ -52,6 +52,7 @@ pub mod check;
 pub mod deployments;
 pub mod domains;
 pub mod image_gc;
+pub mod image_heal;
 pub mod limits;
 pub mod roles;
 pub mod rollback;
@@ -495,6 +496,8 @@ pub fn build(
         api_keys: parts.api_keys,
         domains: parts.domains,
     }));
+    // Lost images of releases are rebuilt in the background (card APP-HEAL).
+    service.bind_heals();
     // The active flags of app roles follow the live manifest, and a purge deletes the role
     // grants before the app rows (card B-2).
     service.add_live_hook(Arc::new(service.active_roles()));
@@ -603,6 +606,8 @@ pub struct AppService {
     images: std::sync::RwLock<Option<Arc<image_gc::Images>>>,
     /// The apps may have images in a registry (card REG-CAP, `image_gc`).
     images_required: std::sync::atomic::AtomicBool,
+    /// The rebuilds of lost app images (card APP-HEAL, `image_heal`).
+    heals: image_heal::Heals,
     /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
     /// without them a manifest with `secrets` is `secrets_not_ready`.
     secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
@@ -719,6 +724,7 @@ impl AppService {
             node22: std::sync::RwLock::new(None),
             images: std::sync::RwLock::new(None),
             images_required: std::sync::atomic::AtomicBool::new(false),
+            heals: image_heal::Heals::default(),
             secrets: std::sync::RwLock::new(None),
             api_key_touches: apis::LastUsedThrottle::default(),
             custom_domains_enabled,

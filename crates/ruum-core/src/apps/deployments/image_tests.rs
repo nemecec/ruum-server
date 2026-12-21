@@ -17,6 +17,10 @@ type RtEnv = crate::runtime::Environment;
 
 const SERVER: &[u8] = b"runtime: node22\nstart: node server.js\n";
 
+// The rebuilds of lost images (card APP-HEAL) use this world.
+#[path = "heal_tests.rs"]
+mod heal_tests;
+
 /// A world whose node22 builds push to `registry`, which is also the service's image registry
 /// (with `room`).
 async fn image_world(room: ImageRoom) -> (World, Arc<MemoryRegistry>) {

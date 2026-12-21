@@ -126,6 +126,13 @@ pub async fn services_with(
     }
     install_telemetry(&mut services, pool)?;
     install_templates(&mut services, &crate::config::GallerySettings::from_env()?)?;
+    // The owner of an app whose lost image cannot be rebuilt gets an issue (card APP-HEAL),
+    // once the services are complete.
+    services
+        .apps
+        .set_image_loss_notice(Arc::new(ruum_core::apps::image_heal::IssueNotice::new(
+            services.clone(),
+        )));
     Ok(services)
 }
 
@@ -465,6 +472,8 @@ pub fn install_apps(
             .with_spec_maker(services.apps.spec_maker())
             // Instances that started before a change of their app's secrets stop (card W-4).
             .with_secret_changes(services.apps.secret_changes())
+            // A start that finds the image of a release gone rebuilds it (card APP-HEAL).
+            .with_image_lost(services.apps.image_lost_hook())
             .with_limit(ruum_core::apps::sandboxes::SandboxLimit::new(
                 limits.sandboxes,
                 idle,

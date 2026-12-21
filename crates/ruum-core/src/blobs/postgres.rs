@@ -580,6 +580,14 @@ impl PgContentStore {
         // thinning bucket and does not count against `keep_count`. The node's own rows are read
         // by the indexes of those tables (`app_deployments_app_idx`, the primary keys of
         // `typed_nodes` and `database_columns`), once per node.
+        //
+        // A version is also held when a kept deployment names it as its source (card APP-HEAL,
+        // backlog T-286; no foreign key): the file version of a `file` source
+        // (`source_version_id`, index `app_deployments_source_node_idx`) or a file of a folder
+        // source (`source_files`, GIN index `app_deployments_source_files_idx`). Kept: a release
+        // of the release history (it has an app version: the versions a rollback offers) or a
+        // preview that has not ended. So `AppDeployment.source` of those never names a version
+        // that is gone. An ended preview's source is a record only and may be pruned.
         let rows = sqlx::query(
             "select v.id, v.created_at, v.label is not null as labeled, \
              (v.encoding = 'app_release_v1' or v.id in ( \
@@ -591,6 +599,16 @@ impl PgContentStore {
                   where t.tenant_id = $1 and t.node_id = $2 and t.observed_version is not null \
                 union all select c.confirmed_version from database_columns c \
                   where c.tenant_id = $1 and c.node_id = $2 and c.confirmed_version is not null \
+                union all select d.source_version_id from app_deployments d \
+                  where d.tenant_id = $1 and d.source_node_id = $2 \
+                  and d.source_version_id is not null \
+                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready')) \
+                union all select (f->>'version_id')::uuid from app_deployments d \
+                  cross join lateral jsonb_array_elements(d.source_files) f \
+                  where d.tenant_id = $1 \
+                  and d.source_files @> jsonb_build_array(jsonb_build_object('node_id', $2::text)) \
+                  and f->>'node_id' = $2::text \
+                  and (d.version_id is not null or d.state in ('pending', 'running', 'ready')) \
              )) is true as held \
              from versions v where v.tenant_id = $1 and v.node_id = $2",
         )

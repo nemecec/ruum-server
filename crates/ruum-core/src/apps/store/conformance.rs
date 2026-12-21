@@ -4184,6 +4184,362 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
+    image_heals_begin_once_within_their_bound(h).await;
+}
+
+/// Card APP-HEAL: a rebuild of a lost image begins only for a release that still names the lost
+/// digest, once at a time per deployment (a claim that ran out is taken over and recorded as
+/// `abandoned`), not again after `source_gone`, not before `retry_after` after a failure, and
+/// at most `limit` per tenant in the window; only its claim ends it; the release moves to the
+/// new digest only from the old one. Another tenant sees and changes nothing.
+pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let digest = |i: u8| format!("sha256:{}", format!("{i:x}").repeat(64));
+    // A node22 release of a new app of tenant `t` with the image `i`.
+    let release = |t: TenantId, u: UserId, i: u8| async move {
+        let n = h.app_node(t, u).await;
+        let c = ctx(t, u);
+        s.insert_app(&c, app(n, &unique("heal")))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+        d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+        d.image_digest = Some(digest(i));
+        let d = s.insert_deployment(&c, d).await.unwrap();
+        assert!(d.version_id.is_some(), "a release has an app version");
+        (n, d.id)
+    };
+    let bound = HealBound {
+        window: std::time::Duration::from_secs(3600),
+        max: 3,
+        retry_after: std::time::Duration::from_secs(3600),
+        lease: std::time::Duration::from_secs(3600),
+    };
+    let (n, dep) = release(a, ua, 1).await;
+    // Not the digest the release names, or another app: nothing to do.
+    assert_eq!(
+        s.begin_image_heal(a, n, dep, HealTrigger::Start, &digest(2), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Changed
+    );
+    assert_eq!(
+        s.begin_image_heal(
+            a,
+            NodeId::new(),
+            dep,
+            HealTrigger::Start,
+            &digest(1),
+            bound,
+            3
+        )
+        .await
+        .unwrap(),
+        HealBegin::Changed
+    );
+    // Another tenant cannot begin one of tenant a's releases.
+    let (nb, _) = release(b, ub, 1).await;
+    assert_eq!(
+        s.begin_image_heal(b, n, dep, HealTrigger::Start, &digest(1), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Changed
+    );
+    // A preview is not a release.
+    let c = ctx(a, ua);
+    let mut p = deployment(n, Environment::Preview, DeploymentState::Running);
+    p.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+    let p = s.insert_deployment(&c, p).await.unwrap();
+    assert!(s.set_image_digest(a, p.id, &digest(4)).await.unwrap());
+    assert_eq!(
+        s.begin_image_heal(a, n, p.id, HealTrigger::Start, &digest(4), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Changed
+    );
+    assert!(
+        !s.replace_image_digest(a, p.id, &digest(4), &digest(5))
+            .await
+            .unwrap()
+    );
+    // The first begin starts; a second finds it running.
+    let HealBegin::Started(first) = s
+        .begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), bound, 3)
+        .await
+        .unwrap()
+    else {
+        panic!("the first rebuild starts");
+    };
+    assert_eq!(first.state, HealState::Running);
+    assert_eq!(first.trigger, HealTrigger::Start);
+    assert_eq!(first.old_digest, digest(1));
+    assert_eq!(
+        s.begin_image_heal(a, n, dep, HealTrigger::Sweep, &digest(1), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Running
+    );
+    // Only its claim ends it; tenant b cannot.
+    assert!(
+        !s.end_image_heal(
+            a,
+            first.id,
+            Uuid::now_v7(),
+            HealState::Failed,
+            None,
+            Some("x")
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !s.end_image_heal(
+            b,
+            first.id,
+            first.claim_token,
+            HealState::Failed,
+            None,
+            Some("x")
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        s.end_image_heal(
+            a,
+            first.id,
+            first.claim_token,
+            HealState::Failed,
+            None,
+            Some("build_failed")
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !s.end_image_heal(
+            a,
+            first.id,
+            first.claim_token,
+            HealState::Done,
+            Some(&digest(3)),
+            None
+        )
+        .await
+        .unwrap(),
+        "an ended rebuild ends once"
+    );
+    // A failure waits for `retry_after`; with none, the next one starts.
+    assert_eq!(
+        s.begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Waiting
+    );
+    let no_wait = HealBound {
+        retry_after: std::time::Duration::ZERO,
+        lease: std::time::Duration::ZERO,
+        ..bound
+    };
+    let HealBegin::Started(second) = s
+        .begin_image_heal(a, n, dep, HealTrigger::Command, &digest(1), no_wait, 3)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild after a failure starts after retry_after");
+    };
+    // Its claim (lease zero) ran out: the next begin takes over and records it abandoned.
+    let HealBegin::Started(third) = s
+        .begin_image_heal(a, n, dep, HealTrigger::Sweep, &digest(1), no_wait, 3)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild whose claim ran out is taken over");
+    };
+    let heals = s.image_heals(a, dep).await.unwrap();
+    assert_eq!(heals.len(), 3);
+    assert_eq!(heals[0].id, third.id);
+    let abandoned = heals.iter().find(|x| x.id == second.id).unwrap();
+    assert_eq!(abandoned.state, HealState::Failed);
+    assert_eq!(abandoned.reason.as_deref(), Some("abandoned"));
+    assert!(abandoned.ended_at.is_some());
+    // The old claim ends nothing any more.
+    assert!(
+        !s.end_image_heal(
+            a,
+            second.id,
+            second.claim_token,
+            HealState::Done,
+            Some(&digest(3)),
+            None
+        )
+        .await
+        .unwrap()
+    );
+    // The bound: three began in the window; a fourth of the tenant (another release) waits.
+    let (n2, dep2) = release(a, ua, 6).await;
+    assert_eq!(
+        s.begin_image_heal(a, n2, dep2, HealTrigger::Start, &digest(6), bound, 3)
+            .await
+            .unwrap(),
+        HealBegin::Bounded { count: 3 }
+    );
+    // A caller's lower limit (the sweep's share) counts the same rows.
+    assert_eq!(
+        s.begin_image_heal(a, n2, dep2, HealTrigger::Sweep, &digest(6), bound, 1)
+            .await
+            .unwrap(),
+        HealBegin::Bounded { count: 3 }
+    );
+    // Tenant b has its own bound.
+    let HealBegin::Started(theirs) = s
+        .begin_image_heal(
+            b,
+            nb,
+            s_release_id(s, b, nb).await,
+            HealTrigger::Start,
+            &digest(1),
+            bound,
+            3,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("another tenant's bound is its own");
+    };
+    assert!(
+        s.image_heals(a, theirs.deployment_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Done: the release moves from the old digest to the new one, once.
+    assert!(
+        s.end_image_heal(
+            a,
+            third.id,
+            third.claim_token,
+            HealState::Done,
+            Some(&digest(3)),
+            None
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !s.replace_image_digest(b, dep, &digest(1), &digest(3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.replace_image_digest(a, dep, &digest(1), &digest(3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.replace_image_digest(a, dep, &digest(1), &digest(3))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.get_deployment(a, n, dep)
+            .await
+            .unwrap()
+            .unwrap()
+            .image_digest,
+        Some(digest(3))
+    );
+    assert!(
+        s.replace_image_digest(a, dep, &digest(3), "sha256:nothex")
+            .await
+            .is_err()
+    );
+    // The old digest is no longer named: a late trigger changes nothing.
+    assert_eq!(
+        s.begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), no_wait, 3)
+            .await
+            .unwrap(),
+        HealBegin::Changed
+    );
+    // source_gone stops every later rebuild of the deployment, and keeps its issue.
+    assert!(
+        s.end_image_heal(
+            b,
+            theirs.id,
+            theirs.claim_token,
+            HealState::Failed,
+            None,
+            Some("registry_unavailable")
+        )
+        .await
+        .unwrap()
+    );
+    let HealBegin::Started(gone) = s
+        .begin_image_heal(
+            b,
+            nb,
+            theirs.deployment_id,
+            HealTrigger::Start,
+            &digest(1),
+            no_wait,
+            3,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("tenant b may try again with no retry_after");
+    };
+    assert!(
+        s.end_image_heal(
+            b,
+            gone.id,
+            gone.claim_token,
+            HealState::SourceGone,
+            None,
+            Some("source_gone")
+        )
+        .await
+        .unwrap()
+    );
+    let issue = NodeId::new();
+    s.set_image_heal_issue(b, gone.id, issue).await.unwrap();
+    // Tenant a cannot change tenant b's row.
+    s.set_image_heal_issue(a, gone.id, NodeId::new())
+        .await
+        .unwrap();
+    match s
+        .begin_image_heal(
+            b,
+            nb,
+            theirs.deployment_id,
+            HealTrigger::Start,
+            &digest(1),
+            no_wait,
+            3,
+        )
+        .await
+        .unwrap()
+    {
+        HealBegin::SourceGone(row) => {
+            assert_eq!(row.id, gone.id);
+            assert_eq!(row.issue_node_id, Some(issue));
+            assert_eq!(row.reason.as_deref(), Some("source_gone"));
+        }
+        other => panic!("source_gone stops later rebuilds, got {other:?}"),
+    }
+}
+
+/// The release of `app` of the tenant (its live deployment).
+async fn s_release_id(s: &dyn AppStore, t: TenantId, app: NodeId) -> Uuid {
+    s.get_app(t, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .live_deployment_id
+        .expect("a live deployment")
 }
 
 /// Kimi round 7, finding 2: the automatic release takes the claim from the deciding tick under
@@ -6046,6 +6402,98 @@ pub(crate) mod tests {
             .await,
             sorted(&[desired, observed, confirmed, same_day, cross]),
             "the named versions and the unnamed one of the held one's day stay, the old loose one goes"
+        );
+    }
+
+    /// Content maintenance keeps the source versions of kept deployments (card APP-HEAL,
+    /// backlog T-286): the file version a release names as its `file` source, and the file
+    /// version an open preview packed from a folder (`source_files`). The source of an ended
+    /// preview is a record only, and an old version nothing names goes. The mutation
+    /// `blobs-maintenance-holds-no-deployment-sources`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_maintenance_keeps_the_sources_of_kept_deployments(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        // The source file node (any node with versions).
+        let src = pg_app_node(&pool, t, u).await;
+        let manifest = |k: &str| crate::nodes::typed_manifest_bytes(&serde_json::json!({ k: 1 })).0;
+        let of_release =
+            pg_old_version(&pool, t, u, src, "typed_manifest_v1", &manifest("r")).await;
+        let of_preview =
+            pg_old_version(&pool, t, u, src, "typed_manifest_v1", &manifest("p")).await;
+        let of_ended = pg_old_version(&pool, t, u, src, "typed_manifest_v1", &manifest("e")).await;
+        let loose = pg_old_version(&pool, t, u, src, "typed_manifest_v1", &manifest("l")).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("sources")))
+            .await
+            .unwrap()
+            .unwrap();
+        // A release whose source is one version of the file.
+        let mut live = deployment(n, Environment::Live, DeploymentState::Live);
+        live.archive.chunks = Vec::new();
+        live.source = DeploymentSource {
+            kind: "file".into(),
+            node_id: Some(src),
+            version_id: Some(of_release),
+            files: None,
+        };
+        store
+            .release(
+                &c,
+                live,
+                Release {
+                    kind: ReleaseKind::Publish,
+                    expected_live: None,
+                    restored_from: None,
+                    rollback_of: None,
+                    approval_id: None,
+                    migrations_applied: 0,
+                    rollback: None,
+                },
+            )
+            .await
+            .unwrap();
+        // A folder preview that is open, and one that ended, each with a packed file version.
+        let folder = |v: VersionId, state: DeploymentState| {
+            let mut d = deployment(n, Environment::Preview, state);
+            d.archive.chunks = Vec::new();
+            d.source = DeploymentSource {
+                kind: "folder".into(),
+                node_id: Some(NodeId::new()),
+                version_id: None,
+                files: Some(vec![
+                    SourceFile {
+                        node_id: NodeId::new(),
+                        version_id: VersionId::new(),
+                        path: "other.js".into(),
+                    },
+                    SourceFile {
+                        node_id: src,
+                        version_id: v,
+                        path: "server.js".into(),
+                    },
+                ]),
+            };
+            d
+        };
+        store
+            .insert_deployment(&c, folder(of_preview, DeploymentState::Ready))
+            .await
+            .unwrap();
+        store
+            .insert_deployment(&c, folder(of_ended, DeploymentState::Expired))
+            .await
+            .unwrap();
+
+        pg_maintain(&pool, t).await;
+
+        assert_eq!(
+            pg_versions_left(&pool, t, &[of_release, of_preview, of_ended, loose]).await,
+            sorted(&[of_release, of_preview]),
+            "the sources of the release and of the open preview stay; the ended preview's and \
+             the loose one go"
         );
     }
 

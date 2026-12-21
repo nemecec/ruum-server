@@ -1388,6 +1388,56 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   password file missing, it logs an error and keeps node22 off: unbounded images would fill the
   registry for every tenant.
 
+### Lost app images come back (APP-HEAL, run 40)
+
+Backlog T-288 and T-286. Before this card a lost image (a lost registry volume, the zot bug of
+run 35) broke a node22 app until its owner deployed it again. Now the platform rebuilds it, and
+the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full description.
+
+- **What.** Only a release of the release history: a live deployment with an app version (the
+  live one, or one a rollback offers) of a server runtime with a recorded digest. A preview is
+  never rebuilt. The input is the release's own stored archive (`archive_chunks`), checked
+  against its stored size and BLAKE3 hash, so no newer file of the source folder reaches the
+  image; no secret and no binding (the builder's input has no field for them), the build limits
+  and the timeout of every build. The identity is the release itself (tenant, app, deployment,
+  live), so the image goes to the app's repository under the release's tag, and the sweep keeps
+  it with the release. The release then names the new digest (`replace_image_digest`, only from
+  the lost one). A real rebuild gives a new digest (the base image or `npm ci` may differ); the
+  memory builder gives the same one.
+- **When.** A sandbox start fails with `image_not_found`: the directory asks the hook, which
+  asks the registry itself (the driver's error alone never builds), and the answer is
+  `starting` while the rebuild runs (no gateway `502`, so the automatic rollback never counts
+  it), with no new start of that key for 5 s. The sweep's inventory: a kept row whose digest the
+  listing does not hold (at most 20 asked, 2 rebuilds per tenant and sweep; the live one first).
+  A rollback (or publish) to a release whose image is lost: `409 conflict`, reason
+  `image_rebuilding`, `Retry-After: 120`. An operator: `ruum-server image-heal <tenant> <app>`
+  in a server pod, which waits for the end. A tenant whose repositories are all gone is not
+  swept, so for it the start and the rollback are the triggers.
+- **Bounds and audit.** Table `app_image_heals` (migration 0047): one row per rebuild (trigger,
+  lost and new digest, end, reason, the issue), the actor is the app. At most one rebuild of a
+  deployment runs (a claim of 45 minutes; a crashed server's rebuild is taken over and recorded
+  `abandoned`), at most 10 per tenant per 24 hours (5 of them for the sweep and releases, so a
+  visitor of the live app always finds room), 30 minutes after a failed rebuild of the same
+  deployment, under the tenant's advisory lock. Each rebuild holds a build slot of the
+  workspace, a push place of the server and checks the tenant's image quota (REG-CAP). The
+  server log gets `ruum::audit` lines `app.image_heal_started` and `app.image_heal_ended`.
+- **Source gone too.** A missing chunk or a hash that does not match ends the rebuild
+  `source_gone`: none begins again for that deployment, the app shows the gateway's "not
+  running" page, and the owner gets a monitoring issue in the app's folder (actor: the app,
+  fingerprint per deployment, so once). A failed build, a build that ran out of time, a full
+  image quota or an archive larger than the plan allows now also tell the owner; a busy builder
+  or a registry error is tried again later.
+- **Source versions held (T-286).** Content maintenance holds the file version that a kept
+  deployment (a release of the release history, or a preview that has not ended) names as its
+  `file` source, and the file versions it packed from a folder (`source_files`), like the
+  versions of APPS-STG. Migrations 0048 and 0049 add their indexes (`CONCURRENTLY`). The source
+  of an ended preview is a record only: its versions may be pruned.
+- **Staging check.** `deploy/staging/tool.sh bash deploy/staging/ops/image-heal-check.sh --tenant
+  <uuid> --app <uuid> --host <host> --body ruum-node22-smoke`: it deletes the live image of the
+  smoke app (`ruum-server image-heal <tenant> <app> --drop-for-check`, which also stops its
+  instances) and waits until the host answers 200 with its text again (default 15 minutes), with
+  no `502` meanwhile and an `app.image_heal_ended` line with state done.
+
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
 - An app's database bindings use the app role kinds that step 2 reserved (decision 0004-32),

@@ -670,7 +670,7 @@ impl Glob {
 
 impl AppService {
     /// The plan limits of the tenant (P-58: the tenant's own plan, never the free fallback).
-    async fn plan_limits(&self, tenant: TenantId) -> Result<AppPlanLimits> {
+    pub(crate) async fn plan_limits(&self, tenant: TenantId) -> Result<AppPlanLimits> {
         Ok(AppPlanLimits::of(
             self.deps.tenants.find(tenant).await?.plan,
         ))
@@ -1300,6 +1300,19 @@ impl AppService {
         } else {
             None
         };
+        // A release of the release history whose image is lost (card APP-HEAL): the platform
+        // rebuilds it from the release's stored source, and the caller tries again then. A
+        // release whose image is there, or that cannot be rebuilt, goes on (the start and the
+        // check before the switch refuse a missing image).
+        if image_digest.is_some()
+            && dep.version_id.is_some()
+            && self
+                .request_image_heal(dep, store::HealTrigger::Release)
+                .await
+                == super::image_heal::HealAnswer::Rebuilding
+        {
+            return Err(Self::image_rebuilding());
+        }
         // The bindings with the publisher's right for the live principal (card B-1), on the
         // targets the deployment recorded.
         let planned = if auto.is_some() {
