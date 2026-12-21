@@ -384,7 +384,8 @@ async fn the_visit_put_bounds_its_inputs(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_held_lock_fails_the_flush_fast_and_reads_go_on(pool: PgPool) {
     let t = tokens();
-    let store_pool = ruum_gateway::reports::PgReportStore::pool_options()
+    // The visit store's own pool, as `main.rs` makes it (`PgVisitStore::pool`).
+    let store_pool = PgVisitStore::pool_options()
         .connect_with(ruum_gateway::reports::PgReportStore::connect_options(
             (*pool.connect_options()).clone(),
         ))
@@ -422,4 +423,60 @@ async fn a_held_lock_fails_the_flush_fast_and_reads_go_on(pool: PgPool) {
         .unwrap();
     visits.record(&cookie, None, site, format!("{:032x}", 6), true);
     assert_eq!(shared.flush(&visits).await.unwrap(), 1);
+}
+
+/// The visit store has a pool of its own (Kimi's final re-check of run 39): while its one
+/// connection is busy (a slow flush, the sweep, a burst of report reads), its reads and flushes
+/// fail within the pool's wait, and every connection of the report state's pool stays free, so
+/// the admissions, codes and sessions of other tenants never wait for the visit map.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_visit_store_never_takes_the_report_state_connections(pool: PgPool) {
+    use ruum_gateway::reports::PgReportStore;
+    use ruum_gateway::reports::store::REPORT_POOL_SIZE;
+    use ruum_gateway::visit_store::{VISIT_POOL_SIZE, VISIT_POOL_WAIT};
+    let t = tokens();
+    let base = (*pool.connect_options()).clone();
+    let report_pool = PgReportStore::pool_options()
+        .connect_lazy_with(PgReportStore::connect_options(base.clone()));
+    let visit_pool =
+        PgVisitStore::pool_options().connect_lazy_with(PgReportStore::connect_options(base));
+    assert_eq!(visit_pool.options().get_max_connections(), VISIT_POOL_SIZE);
+    assert_eq!(VISIT_POOL_SIZE, 1);
+    let shared = SharedVisits::new(Arc::new(PgVisitStore::new(visit_pool.clone(), &t)), &t);
+    let visits = Visits::default();
+    visits.share();
+    let site = VisitSite {
+        tenant: TenantId::new(),
+        app: NodeId::new(),
+        deployment: uuid::Uuid::now_v7(),
+    };
+    let cookie = random_value();
+    // Positive control: with its connection free the visit store works.
+    visits.record(&cookie, None, site, format!("{:032x}", 7), true);
+    assert_eq!(shared.flush(&visits).await.unwrap(), 1);
+    assert_eq!(shared.fetch(&cookie, site.tenant).await.unwrap().0.len(), 1);
+    // The visit store's only connection is busy.
+    let busy = visit_pool.acquire().await.unwrap();
+    let started = Instant::now();
+    assert!(shared.fetch(&cookie, site.tenant).await.is_err());
+    visits.record(&cookie, None, site, format!("{:032x}", 8), true);
+    assert!(shared.flush(&visits).await.is_err());
+    let waited = started.elapsed();
+    assert!(
+        waited >= VISIT_POOL_WAIT && waited < VISIT_POOL_WAIT * 2 + Duration::from_secs(2),
+        "{waited:?}"
+    );
+    // Meanwhile every connection of the report state's pool is free.
+    let mut held = Vec::new();
+    for _ in 0..REPORT_POOL_SIZE {
+        let c = tokio::time::timeout(Duration::from_secs(1), report_pool.acquire())
+            .await
+            .expect("a report state connection while the visit store is busy")
+            .unwrap();
+        held.push(c);
+    }
+    assert_eq!(held.len(), REPORT_POOL_SIZE as usize);
+    drop(held);
+    drop(busy);
+    assert_eq!(shared.fetch(&cookie, site.tenant).await.unwrap().0.len(), 1);
 }

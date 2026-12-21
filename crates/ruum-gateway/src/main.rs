@@ -15,11 +15,13 @@
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
 //!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
 //!   the nine `ruum_gateway_report_*` functions of the report state (migration 0045) and the
-//!   three `ruum_gateway_visit_*` functions of the shared visit map (migration 0046). Two
-//!   pools of this URL: one of 8 connections for the lookups, and the report store's own of 4
+//!   three `ruum_gateway_visit_*` functions of the shared visit map (migration 0046). Three
+//!   pools of this URL: one of 8 connections for the lookups, the report store's own of 4
 //!   (`PgReportStore::pool`: a 2 s wait for a connection, `statement_timeout` 5 s,
 //!   `lock_timeout` 2 s), so reports can never take the connections that app requests need
-//!   (review of GW-SHARED, finding 1). At most 12 connections per replica.
+//!   (review of GW-SHARED, finding 1), and the visit store's own of 1 (`PgVisitStore::pool`: a
+//!   1 s wait, the same timeouts), so the visit map never takes the report state's (Kimi's
+//!   final re-check of run 39). At most 13 connections per replica.
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.
@@ -183,9 +185,13 @@ async fn run() -> Result<(), String> {
     let report_config = ReportConfig::of_platform_url(&report_origin)
         .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
     let report_core = HttpReportCore::new(&internal, report_token).map_err(|e| e.to_string())?;
-    // The shared visit map uses the report store's own pool (bounded waits; at most 12
-    // connections per replica in all, deploy/staging/README.md "Connection budget").
-    let visit_store = Arc::new(PgVisitStore::new(report_pool.clone(), &tokens));
+    // The shared visit map has a pool of its own (one connection, bounded waits), so its
+    // flushes, sweeps and reads never take the report state's connections (Kimi's final
+    // re-check of run 39). At most 13 connections per replica in all
+    // (deploy/staging/README.md "Connection budget").
+    let visit_pool =
+        PgVisitStore::pool(&database_url).map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
+    let visit_store = Arc::new(PgVisitStore::new(visit_pool, &tokens));
     let report_store = Arc::new(PgReportStore::new(report_pool, &tokens));
     let telemetry_config = TelemetryConfig {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,

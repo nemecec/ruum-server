@@ -31,9 +31,14 @@ for t in gateway server; do
 done
 gmain="$ROOT/crates/ruum-gateway/src/main.rs"
 gw_main="$(sed -n 's/^ *\.max_connections(\([0-9]*\))$/\1/p' "$gmain" | head -1)"
-[[ "$(grep -c 'max_connections(' "$gmain")" == 1 && "$(grep -c 'PgReportStore::pool(' "$gmain")" == 1 ]] ||
-  bad "connection budget: the gateway has other pools than the lookups and the report store's"
-gw_side="$(sed -n 's/^pub const REPORT_POOL_SIZE: u32 = \([0-9]*\);$/\1/p' "$ROOT/crates/ruum-gateway/src/reports/store.rs")"
+[[ "$(grep -c 'max_connections(' "$gmain")" == 1 && "$(grep -c 'PgReportStore::pool(' "$gmain")" == 1 &&
+  "$(grep -c 'PgVisitStore::pool(' "$gmain")" == 1 ]] ||
+  bad "connection budget: the gateway has other pools than the lookups, the report store's and the visit store's"
+# The visit store has its own pool, never the report state's (Kimi's final re-check of run 39).
+grep -qE 'PgVisitStore::new\(report_pool' "$gmain" && bad "connection budget: the visit store uses the report store's pool"
+gw_report="$(sed -n 's/^pub const REPORT_POOL_SIZE: u32 = \([0-9]*\);$/\1/p' "$ROOT/crates/ruum-gateway/src/reports/store.rs")"
+gw_visit="$(sed -n 's/^pub const VISIT_POOL_SIZE: u32 = \([0-9]*\);$/\1/p' "$ROOT/crates/ruum-gateway/src/visit_store.rs")"
+[[ "$gw_report" =~ ^[0-9]+$ && "$gw_visit" =~ ^[0-9]+$ ]] && gw_side=$((gw_report + gw_visit)) || gw_side=x
 srv_main="$(sed -n '/var("RUUM_DB_MAX_CONNECTIONS")/,/unwrap_or/ s/.*\.unwrap_or(\([0-9]*\)),.*/\1/p' "$ROOT/crates/ruum-server/src/config.rs")"
 grep -qF 'RUUM_DB_MAX_CONNECTIONS' "$STG/charts/ruum/templates/server.yaml" && bad "connection budget: the server chart sets RUUM_DB_MAX_CONNECTIONS; read it here"
 core="$ROOT/crates/ruum-core/src"

@@ -67,6 +67,18 @@ pub const PAYLOAD_MAX: usize = 4096;
 pub const FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// The sweep runs every this many flushes (about a minute).
 const SWEEP_EVERY_FLUSHES: u32 = 60;
+/// The most connections of the visit store's own pool (Kimi's final re-check of run 39). The
+/// visit store never uses the report store's pool: that pool's four connections are counted
+/// for the report state (at most three admissions, so codes, sessions and the report sweep
+/// always have one), and the flusher, the sweep and the reads of previews and filings would
+/// take connections outside that count. One connection keeps the gateway at 8 + 4 + 1 = 13
+/// per pod, so two replicas and a surge pod fit the role limit of 40
+/// (`deploy/staging/README.md` "Connection budget").
+pub const VISIT_POOL_SIZE: u32 = 1;
+/// The longest wait of the visit store for its connection. A read that gets none in time
+/// fails, and the report uses the replica's own map (fewer records, never another visit's);
+/// a flush that gets none drops that round (the replica's own map still has the entries).
+pub const VISIT_POOL_WAIT: Duration = Duration::from_secs(1);
 
 /// A trace or a raw-copy locator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -275,8 +287,9 @@ impl VisitStore for MemoryVisitStore {
 // ---------------------------------------------------------------------------- Postgres
 
 /// The shared visit map in Postgres (migration 0046), through the narrow functions that the
-/// gateway's role may execute. The gateway gives it the report store's own small pool
-/// (`PgReportStore::pool`: bounded waits), so it never takes the connections of the host lookup.
+/// gateway's role may execute. The gateway gives it a pool of its own ([`PgVisitStore::pool`]:
+/// one connection, bounded waits), so it never takes the connections of the host lookups or of
+/// the report state.
 pub struct PgVisitStore {
     pool: sqlx::PgPool,
     /// The sealing key of payloads (derived from the user-token key).
@@ -302,6 +315,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl PgVisitStore {
+    /// The settings of the visit store's own pool: at most [`VISIT_POOL_SIZE`] connections, and
+    /// an operation that gets none within [`VISIT_POOL_WAIT`] fails.
+    pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(VISIT_POOL_SIZE)
+            .acquire_timeout(VISIT_POOL_WAIT)
+    }
+
+    /// The store's own pool of the database `url` (connected when first used), with the
+    /// statement and lock timeouts of the report store
+    /// ([`crate::reports::PgReportStore::connect_options`]).
+    pub fn pool(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+        let base: sqlx::postgres::PgConnectOptions = url.parse()?;
+        Ok(Self::pool_options()
+            .connect_lazy_with(crate::reports::PgReportStore::connect_options(base)))
+    }
+
     /// A store over `pool` (the gateway's role) that seals payloads with a key derived from
     /// `tokens` (the same on every replica).
     pub fn new(pool: sqlx::PgPool, tokens: &UserTokenSigner) -> Self {

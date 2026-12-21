@@ -293,7 +293,8 @@ pub struct ReportLimits {
     pub admits_per_tenant_at_once: usize,
     /// The most admissions of all tenants at once in this replica: fewer than the
     /// [`store::REPORT_POOL_SIZE`] connections of the report pool, so the codes and sessions
-    /// (and the sweep) always have a connection, and the store's lock of the windows has at
+    /// (and the sweep) always have a connection (the visit map has a pool of its own,
+    /// `visit_store::VISIT_POOL_SIZE`), and the store's lock of the windows has at
     /// most this many admissions of a replica waiting for it. A request waits in one queue
     /// (first come, first served) with at most [`ReportLimits::admits_per_tenant_at_once`] of
     /// each tenant, so many flooded tenants do not stop another one either (Kimi re-check of
