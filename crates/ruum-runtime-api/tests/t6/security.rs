@@ -2477,3 +2477,66 @@ async fn narrowed_preview_scopes_stop_running_previews_at_once() {
     assert_eq!(r.status, 200, "the live app after: {}", r.text());
     assert_eq!(token(wt.expose().to_string()).await.status, 200);
 }
+
+/// Card RT-SEC (backlog T-275): `peer/tenant`, the one internal route without a token, is on the
+/// core's listener of its own, not on the internal listener that the edge and the gateway reach.
+/// The runtime API asks it there, and falls back to the internal listener of a core of the
+/// release before (a deploy or a rollback), so the per-tenant connection share keeps working.
+#[tokio::test]
+async fn peer_tenant_is_only_on_its_own_listener() {
+    use ruum_core::apps::runtime_api::wire::{PREFIX, PeerTenantQuery};
+    use ruum_runtime_api::core_api::{CoreApi, HttpCore};
+    let w = World::new().await.unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let sa = w.seed(&a).unwrap();
+    let peer: IpAddr = "10.9.8.7".parse().unwrap();
+    w.book.record(
+        peer,
+        World::identity(&sa, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
+    let q = PeerTenantQuery { peer };
+    // Whoever reaches the internal listener (the edge, the gateway) finds no such route.
+    let r = w
+        .http
+        .post(format!("http://{}{PREFIX}/peer/tenant", w.internal))
+        .json(&q)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        404,
+        "peer/tenant on the internal listener"
+    );
+    // The runtime API asks the listener of its own.
+    let core = HttpCore::new(&format!("http://{}", w.internal))
+        .unwrap()
+        .with_peer_tenant_url(&format!("http://{}", w.peer_tenant));
+    assert_eq!(core.peer_tenant(&q).await.unwrap().tenant, Some(sa.tenant));
+    // Without it, the internal listener does not answer the route.
+    let only_internal = HttpCore::new(&format!("http://{}", w.internal)).unwrap();
+    assert!(only_internal.peer_tenant(&q).await.is_err());
+    // A core of the release before serves the route on its internal listener only: the runtime
+    // API's own listener address does not answer, and it asks the internal one.
+    let old_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old = old_l.local_addr().unwrap();
+    let old_router = ruum_api::internal::router(
+        w.state.clone(),
+        ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(old_l, old_router.into_make_service()).await;
+    });
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = closed.local_addr().unwrap();
+    drop(closed);
+    let fallback = HttpCore::new(&format!("http://{old}"))
+        .unwrap()
+        .with_peer_tenant_url(&format!("http://{nobody}"));
+    assert_eq!(
+        fallback.peer_tenant(&q).await.unwrap().tenant,
+        Some(sa.tenant)
+    );
+    task.abort();
+}

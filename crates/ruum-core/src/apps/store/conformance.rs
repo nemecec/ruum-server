@@ -5028,6 +5028,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// Card RT-SEC (backlog T-307): the Postgres store's compat window of release starts ends
+    /// RELEASE_START_COMPAT after migration 0047 was installed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_release_start_compat_follows_the_migration(pool: sqlx::PgPool) {
+        let s = super::super::postgres::PgAppStore::new(pool);
+        let until = s
+            .release_start_compat_until()
+            .await
+            .unwrap()
+            .expect("migration 47 ran");
+        let now = crate::now();
+        let compat = time::Duration::try_from(RELEASE_START_COMPAT).unwrap();
+        assert!(until > now, "{until} {now}");
+        assert!(
+            until <= now + compat + time::Duration::minutes(1),
+            "{until} {now}"
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_store_conforms(pool: sqlx::PgPool) {
         let h = Pg {

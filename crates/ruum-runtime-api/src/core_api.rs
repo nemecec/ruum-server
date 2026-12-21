@@ -126,10 +126,33 @@ impl HttpCore {
 
     /// Sends `peer/tenant` to `base` instead (card RT-SEC, backlog T-275;
     /// `RUUM_RUNTIME_PEER_TENANT_URL`): the core's listener of that route alone, which only the
-    /// runtime API reaches.
+    /// runtime API reaches. When that fails, the internal listener is asked once (a core of the
+    /// release before, during a deploy or after a rollback).
     pub fn with_peer_tenant_url(mut self, base: &str) -> Self {
         self.peer_tenant_base = base.trim_end_matches('/').to_string();
         self
+    }
+
+    /// `peer/tenant` at the listener `base` (no token: the route takes none).
+    async fn peer_tenant_at(
+        &self,
+        base: &str,
+        q: &PeerTenantQuery,
+    ) -> CoreResult<PeerTenantAnswer> {
+        let path = "/peer/tenant";
+        let r = self
+            .client
+            .post(format!("{base}{PREFIX}{path}"))
+            .json(q)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))?;
+        if !r.status().is_success() {
+            return Err(CoreError(format!("{path}: status {}", r.status())));
+        }
+        r.json::<PeerTenantAnswer>()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))
     }
 
     async fn post<B: serde::Serialize + Sync>(
@@ -243,20 +266,16 @@ impl CoreApi for HttpCore {
     }
 
     async fn peer_tenant(&self, q: &PeerTenantQuery) -> CoreResult<PeerTenantAnswer> {
-        let path = "/peer/tenant";
-        let r = self
-            .client
-            .post(format!("{}{PREFIX}{path}", self.peer_tenant_base))
-            .json(q)
-            .send()
-            .await
-            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))?;
-        if !r.status().is_success() {
-            return Err(CoreError(format!("{path}: status {}", r.status())));
+        match self.peer_tenant_at(&self.peer_tenant_base, q).await {
+            Ok(a) => Ok(a),
+            // A core of the release before card RT-SEC serves the route on the internal
+            // listener only (backlog T-275): during a deploy or after a rollback, ask there.
+            Err(e) if self.peer_tenant_base != self.base => {
+                tracing::debug!(target: "ruum::runtime_api", error = %e, "peer tenant: asking the internal listener");
+                self.peer_tenant_at(&self.base, q).await
+            }
+            Err(e) => Err(e),
         }
-        r.json::<PeerTenantAnswer>()
-            .await
-            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))
     }
 }
 

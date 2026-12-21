@@ -244,6 +244,39 @@ pub fn start_runs(stages: &Value, now: time::OffsetDateTime) -> bool {
 /// long. The release ends the record as soon as the start ends.
 pub const RELEASE_START_WINDOW: Duration = Duration::from_secs(10 * 60);
 
+/// How far ahead of this process's clock the ID of a release in progress may be (another server
+/// process made it), for [`release_start_compat`].
+const RELEASE_START_SKEW: Duration = Duration::from_secs(60);
+
+/// Whether a live identity without a row and without a record of a release start still counts
+/// as the start before a release by the age of its ID (card RT-SEC, backlog T-307; the rule of
+/// card PREV-START): only while `compat_until` (the store's
+/// [`AppStore::release_start_compat_until`]: shortly after the migration that brings the
+/// records) is ahead of `now`, and only for a UUIDv7 made at most [`RELEASE_START_WINDOW`]
+/// before `now` (at most [`RELEASE_START_SKEW`] after it). A core of the previous release makes
+/// such starts without a record during that rolling deploy; after it, a start needs its record.
+pub fn release_start_compat(
+    compat_until: Option<time::OffsetDateTime>,
+    deployment: Uuid,
+    now: time::OffsetDateTime,
+) -> bool {
+    if !compat_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    if deployment.get_version_num() != 7 {
+        return false;
+    }
+    let Some(made) = deployment.get_timestamp() else {
+        return false;
+    };
+    let (secs, nanos) = made.to_unix();
+    let made_ms = i128::from(secs) * 1000 + i128::from(nanos / 1_000_000);
+    let now_ms = now.unix_timestamp_nanos() / 1_000_000;
+    let age_ms = now_ms - made_ms;
+    age_ms >= -(RELEASE_START_SKEW.as_millis() as i128)
+        && age_ms <= RELEASE_START_WINDOW.as_millis() as i128
+}
+
 fn runtime_env(e: AppEnv) -> Environment {
     match e {
         AppEnv::Live => Environment::Live,
@@ -1346,12 +1379,22 @@ impl ServingRunTokens {
             // The start before a release runs as the live environment of a deployment that has
             // no row yet (card PREV-START): only while the release's record of that start is
             // open (card RT-SEC, backlog T-307; [`AppStore::open_release_start`]).
-            return Ok(identity.environment == Environment::Live
-                && app.live_deployment_id != Some(identity.deployment)
-                && self
-                    .store
-                    .release_start_open(identity.tenant, identity.app, identity.deployment, now)
-                    .await?);
+            if identity.environment != Environment::Live
+                || app.live_deployment_id == Some(identity.deployment)
+            {
+                return Ok(false);
+            }
+            if self
+                .store
+                .release_start_open(identity.tenant, identity.app, identity.deployment, now)
+                .await?
+            {
+                return Ok(true);
+            }
+            // A core of the previous release makes the start without a record during the
+            // rolling deploy that brings the records (expand, then contract: design 12.7).
+            let compat = self.store.release_start_compat_until().await?;
+            return Ok(release_start_compat(compat, identity.deployment, now));
         };
         Ok(dep.tenant_id == identity.tenant
             && dep.app_node_id == identity.app
@@ -2923,6 +2966,50 @@ mod tests {
         ];
         let r = Replicas::new(stores, t, u, n).await;
         one_instance_across_replicas(r).await;
+    }
+
+    /// Card RT-SEC (backlog T-307): without a record, the age of a release start's ID counts
+    /// only within the compat window after the migration that brings the records, and then
+    /// only for a UUIDv7 made at most RELEASE_START_WINDOW ago (a minute ahead allowed).
+    #[test]
+    fn a_release_start_without_a_record_counts_only_in_the_compat_window() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let at = |offset_s: i64| {
+            Uuid::new_v7(uuid::Timestamp::from_unix(
+                uuid::NoContext,
+                (1_800_000_000 + offset_s) as u64,
+                0,
+            ))
+        };
+        let open = Some(now + time::Duration::minutes(1));
+        assert!(release_start_compat(open, at(0), now));
+        assert!(
+            release_start_compat(open, at(-600), now),
+            "at the end of the window"
+        );
+        assert!(
+            !release_start_compat(open, at(-601), now),
+            "past the window"
+        );
+        assert!(release_start_compat(open, at(60), now), "a minute ahead");
+        assert!(!release_start_compat(open, at(61), now), "too far ahead");
+        assert!(!release_start_compat(open, Uuid::nil(), now));
+        assert!(!release_start_compat(
+            open,
+            uuid::Builder::from_random_bytes([7; 16]).into_uuid(),
+            now
+        ));
+        // After the compat window, or without one (no migration record), never.
+        assert!(
+            !release_start_compat(Some(now), at(0), now),
+            "the window ended"
+        );
+        assert!(!release_start_compat(
+            Some(now - time::Duration::minutes(1)),
+            at(0),
+            now
+        ));
+        assert!(!release_start_compat(None, at(0), now));
     }
 
     /// Backlog T-308: the limit of a preview's start covers the longest start of a preview.

@@ -3745,6 +3745,18 @@ impl AppStore for PgAppStore {
         Ok(open)
     }
 
+    async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>> {
+        // The runtime role may read `_sqlx_migrations` (ruum-server migrate grants SELECT).
+        let row: Option<(OffsetDateTime,)> = sqlx::query_as(
+            "select installed_on from _sqlx_migrations where version = 47 and success",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let compat = time::Duration::try_from(super::RELEASE_START_COMPAT)
+            .map_err(|e| Error::Internal(format!("the release start compat window: {e}")))?;
+        Ok(row.map(|(at,)| at + compat))
+    }
+
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query("delete from app_release_starts where tenant_id = $1 and deployment_id = $2")

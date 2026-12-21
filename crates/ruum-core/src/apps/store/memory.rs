@@ -44,6 +44,8 @@ struct Inner {
     /// The starts before a release (card RT-SEC, `app_release_starts`): app and expiry per
     /// deployment.
     release_starts: HashMap<(TenantId, Uuid), (NodeId, OffsetDateTime)>,
+    /// What [`AppStore::release_start_compat_until`] answers (tests set it; default none).
+    release_start_compat_until: Option<OffsetDateTime>,
 }
 
 impl Inner {
@@ -206,6 +208,12 @@ pub struct MemoryAppStore {
 }
 
 impl MemoryAppStore {
+    /// Sets what [`AppStore::release_start_compat_until`] answers (tests; card RT-SEC).
+    #[doc(hidden)]
+    pub fn set_release_start_compat_until(&self, until: Option<OffsetDateTime>) {
+        self.st().release_start_compat_until = until;
+    }
+
     pub fn new(journal: Option<Arc<MemoryJournal>>) -> Self {
         Self {
             journal,
@@ -2597,6 +2605,10 @@ impl AppStore for MemoryAppStore {
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
         self.st().release_starts.remove(&(tenant, deployment));
         Ok(())
+    }
+
+    async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>> {
+        Ok(self.st().release_start_compat_until)
     }
 }
 

@@ -136,6 +136,8 @@ pub struct World {
     pub runtime: SocketAddr,
     pub platform: SocketAddr,
     pub internal: SocketAddr,
+    /// The core's listener of `peer/tenant` alone (card RT-SEC, backlog T-275).
+    pub peer_tenant: SocketAddr,
     pub http: reqwest::Client,
     pub seeds: Mutex<Seeds>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -294,6 +296,7 @@ impl World {
             runtime,
             platform,
             internal,
+            peer_tenant,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

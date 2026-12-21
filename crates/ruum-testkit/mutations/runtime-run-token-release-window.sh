@@ -4,6 +4,6 @@
 # run tokens before the release writes the row; the age of the deployment's ID is no proof.
 DESCRIPTION="the start before a release gets run tokens without an open release record"
 FILE="crates/ruum-core/src/apps/sandboxes.rs"
-PERL='s/\n\s+&& self\n\s+\.store\n\s+\.release_start_open\(identity\.tenant, identity\.app, identity\.deployment, now\)\n\s+\.await\?\)/)/'
+PERL='s/(\.release_start_open\(identity\.tenant, identity\.app, identity\.deployment, now\)\n\s+\.await\?)\n(\s+)\{/$1\n$2|| true {/'
 TESTS="-p ruum-core --lib run_tokens_only_for_a_deployment_that_serves"
 PLACEHOLDER=0

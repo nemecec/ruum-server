@@ -384,11 +384,17 @@ secret.
      only for the launched pod of the live run of a deployment that serves (card RT-TOKEN,
      backlog T-277: before it, a run woken after 15 minutes got the instance's expired token).
      A launch of a deployment that no longer serves is refused (`403`). For run tokens, "serves"
-     is wider than for requests (card PREV-START, run 36b): a preview in state `running` that has
-     not expired gets them too (the pipeline launches it in its stages `start` and `check`), and
-     so does a live identity whose deployment has no row yet when its ID is a UUIDv7 made at most
-     10 minutes ago (60 s ahead allowed) and is not the app's live deployment (the start of a
-     release without bindings before its switch; backlog T-307). The runtime API still answers
+     is wider than for requests (card PREV-START, run 36b; bounds of card RT-SEC, run 40): a
+     preview in state `running` gets them too while its stored stage `start` runs, for at most
+     10 minutes after that stage began (60 s ahead allowed; `PREVIEW_START_LIMIT`, backlog T-308),
+     and only with an expiry time that has not passed (the pipeline launches it in that stage);
+     and so does a live identity whose deployment has no row yet while the release's record of
+     that start is open (`app_release_starts`, migration 0047: the release opens it before the
+     start before a release without bindings and ends it when that start ends; it expires after
+     10 minutes at the latest; backlog T-307), and it is not the app's live deployment. For 30
+     minutes after migration 0047 was installed (the rolling deploy that brings it, when a core of
+     the previous release can still make such a start without a record), the earlier rule still
+     counts too: a UUIDv7 ID made at most 10 minutes ago. The runtime API still answers
      only a deployment that serves (a `ready` preview, the app's live deployment), so these
      tokens read nothing before the deployment is accepted. A launch keeps a token
      made less than 2 minutes before, so quick wakes do not make more valid tokens than the 16

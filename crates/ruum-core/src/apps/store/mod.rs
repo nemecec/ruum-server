@@ -1990,7 +1990,20 @@ pub trait AppStore: Send + Sync {
     /// Ends the record of the start before a release of `deployment` (the start ended, passed
     /// or not). Nothing when there is none.
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()>;
+
+    /// Until when a start before a release without a record still counts by the age of its ID
+    /// (card RT-SEC, backlog T-307; expand, then contract, design 12.7): a core of the previous
+    /// release makes such starts without a record during the rolling deploy that brings
+    /// `app_release_starts`. [`RELEASE_START_COMPAT`] after migration 0047 was installed; `None`
+    /// when the store has no migration record (the memory store: never).
+    async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>>;
 }
+
+/// How long after migration 0047 (`app_release_starts`) a start before a release without a
+/// record still counts by the age of its ID ([`AppStore::release_start_compat_until`]): longer
+/// than the rolling deploy that brings it (the migration step, then two rollouts of at most
+/// 10 minutes each).
+pub const RELEASE_START_COMPAT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// `409 conflict` (hint `auto_rollback_disabled`) when an automatic rollback reaches the
 /// release after a person turned the automatic rollback off (card W-3c).

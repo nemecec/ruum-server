@@ -3279,6 +3279,38 @@ o5="$(ln_of 'k -n ruum rollout restart "deployment/$d"')"
 awk '/^signing_jwks\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/signing-jwks.sh"
 grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$' "$TMP/signing-jwks.sh" &&
   ok "k8s/apply.sh reads the live signing seed through pipes only (no here-string, no file)" || bad "k8s/apply.sh may write the live seed to a file"
+# The wait of step 2 with a fake kubectl (Kimi review of RT-SEC, finding 3): only the newest
+# "loaded" line of a Ready pod counts; a pod that is not Ready (Pending), a Deployment without a
+# pod and an older line do not pass; no runtime API at all passes.
+awk '/^wait_runtime_api_kids\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
+wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <kid>: exit status of the wait
+  ( FAKE_DEP="$1" FAKE_PODS="$2" FAKE_READY="$3" FAKE_LOG="$4"
+    k() { case "$*" in
+      *"get deployment ruum-runtime-api"*) printf '%s' "$FAKE_DEP" ;;
+      *"get pods -l app=ruum-runtime-api -o json"*) printf '%s' "$FAKE_PODS" ;;
+      *"get pod "*) printf '%s' "$FAKE_READY" ;;
+      *"logs "*) printf '%s\n' "$FAKE_LOG" ;;
+      *) return 1 ;;
+    esac; }
+    die() { exit 1; }; log() { :; }
+    APPLY_KEY_WAIT_SECONDS=0 APPLY_KEY_WAIT_PAUSE=0
+    . "$TMP/wait-kids.sh"
+    wait_runtime_api_kids "$5" >/dev/null 2>&1 )
+}
+one_pod='{"items":[{"metadata":{"name":"rt-1"},"status":{"phase":"Running"}}]}'
+pending='{"items":[{"metadata":{"name":"rt-1"},"status":{"phase":"Pending"}}]}'
+line() { printf '{"fields":{"message":"the key sets are loaded","workload_kids":"%s","user_kids":"U"}}' "$1"; }
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,NEW")" NEW && r1=0 || r1=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,NEW")"$'\n'"$(line OLD)" NEW && r2=0 || r2=1
+wait_case deployment.apps/ruum-runtime-api "$pending" False "$(line "OLD,NEW")" NEW && r3=0 || r3=1
+wait_case deployment.apps/ruum-runtime-api '{"items":[]}' True "" NEW && r4=0 || r4=1
+wait_case "" '{"items":[]}' True "" NEW && r5=0 || r5=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,-NEW")" -NEW && r6=0 || r6=1
+[[ "$r1$r2$r3$r4$r5$r6" == 011100 ]] &&
+  ok "k8s/apply.sh waits for every runtime API pod (Ready, its newest loaded line); a pending pod, no pod, an older line do not pass" ||
+  bad "k8s/apply.sh: the wait for the runtime API is wrong (results $r1$r2$r3$r4$r5$r6, want 011100)"
+grep -qF 'ruum.space/signing-kids' "$STG/k8s/apply.sh" && grep -qF 'die "cannot read deployment/$d; the restart with the new key did not run"' "$STG/k8s/apply.sh" &&
+  ok "k8s/apply.sh records the kids each signer runs with and resumes an interrupted restart" || bad "k8s/apply.sh cannot resume an interrupted signer restart"
 grep -qF "'the key sets are loaded'" "$STG/k8s/apply.sh" && grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-runtime-api/src/keys.rs" &&
   ok "k8s/apply.sh waits for the runtime API's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
