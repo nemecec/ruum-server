@@ -1209,11 +1209,15 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   backlog T-276): put the new seed in the settings and run the platform step; no hand restart.
   The step publishes the new key next to the key that signs now (`k8s/jwks-rotate.sh`), waits
   until every runtime API pod logged the new `kid` (the runtime API reads its key set files again
-  every 10 s, `crates/ruum-runtime-api/src/keys.rs`), and only then writes the new seed to the
+  every 10 s and logs its `kid`s at each change and every 5 minutes,
+  `crates/ruum-runtime-api/src/keys.rs`), and only then writes the new seed to the
   Secrets and restarts `ruum-server` (and `ruum-gateway` for the user-token key). So the new key
   is accepted before it signs, and tokens of the old key still pass the runtime API until they
   expire; the next rotation drops the old key. When the runtime API does not log the new key
-  within 5 minutes, the step stops before any signing key changes; run it again. The core
+  within 5 minutes, the step stops before any signing key changes; run it again. A step that
+  stopped later, before the signers restarted, restarts them at its next run (annotation
+  `ruum.space/signing-kids` on both Deployments). Do not rotate before a release with card RT-SEC
+  is live: an older runtime API does not log its keys, so the step stops at the wait. The core
   checks the workload tokens on its own internal routes with its own key only: for up to about
   5 minutes after the restart, a sandbox whose token the old core made gets `401` there until its
   token is renewed.
@@ -1228,9 +1232,18 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   of its own (8496, `RUUM_PEER_TENANT_BIND`, Service `ruum-server-peer-tenant`; card RT-SEC,
   backlog T-275) that only the runtime API reaches (`RUUM_RUNTIME_PEER_TENANT_URL`); it is not on
   8493, which the edge and the gateway reach. The netpol probe proves that the edge, the gateway
-  and a sandbox are refused there. During the deploy that brings it, and after a rollback past
-  it, the runtime API finds no tenant for a peer for a moment (the route is not where it asks):
-  its connections count in the share of unknown peers; no request is refused for it.
+  and a sandbox are refused there. A new runtime API next to an older core asks the internal
+  listener once when 8496 fails. Between step 3a and 3b of a deploy (or a rollback) the older
+  runtime API next to the newer core finds no tenant for a peer (the route is no longer on 8493):
+  for those minutes all sandboxes' connections count in the one share of unknown peers (each
+  address still has its own cap), so one tenant could fill that share; access is not affected.
+- **Release starts in a rollback** (card RT-SEC, backlog T-307). A publish of a node22 app without
+  bindings starts its image once before the switch, and the core gives that start a token only
+  with a stored record (`app_release_starts`). In the 30 minutes after migration 0047 a start of
+  an older core counts without one. In a later rollback past card RT-SEC (and the deploy after
+  it), while old and new cores run side by side, a publish on the old core can fail at that start
+  when a new core answers it. It fails closed: the live version stays; publish again after the
+  rollout.
 - **Order.** `ops/deploy-chart.sh` rolls out the core first, next to the live runtime API (step
   3a; none on the first deploy, only its Service), then the new runtime API (step 3b). A rollback
   goes the other way: first the older runtime API (or none) next to the live core, then the older

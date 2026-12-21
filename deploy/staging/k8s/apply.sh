@@ -260,8 +260,9 @@ k -n data exec -i "$primary" -c postgres -- psql -q -d ruum -f - <"$HERE/sql/ruu
 # reads both files again every 10 s (crates/ruum-runtime-api/src/keys.rs), so a new key needs no
 # restart there. A new seed in the settings is a rotation (k8s/jwks-rotate.sh), in this order:
 #   1. the ConfigMap gets the new key next to the key that signs now (the live Secret's);
-#   2. this step waits until every running runtime API process logged the new kid ("the key sets
-#      are loaded"): the new key is accepted before anything signs with it;
+#   2. this step waits until every runtime API process logged the new kid ("the key sets are
+#      loaded", at each change and every 5 minutes): the new key is accepted before anything signs
+#      with it;
 #   3. the Secrets get the new seed (below), and ruum-server (and ruum-gateway, for the user-token
 #      key) restart, so they sign with it; tokens of the old key still pass the runtime API until
 #      they expire, and the next rotation drops that key.
@@ -309,6 +310,28 @@ wait_runtime_api_kids() {
     sleep "${APPLY_KEY_WAIT_PAUSE:-10}"
   done
 }
+# restart_signers <kids of ruum-server> <kids of ruum-gateway> <yes|no>: restarts each signer whose
+# pods do not run with these kids yet. Its Deployment records the kids its pods run with
+# (annotation ruum.space/signing-kids, written only after its restart finished), so a step that
+# stopped between the Secret and the end of the restart restarts it at the next run. A Deployment
+# without the record (before card RT-SEC) restarts only with "yes"; else it gets the record.
+restart_signers() {
+  local pair d want doc have
+  for pair in "ruum-server|$1" "ruum-gateway|$2"; do
+    d="${pair%%|*}" want="${pair#*|}"
+    doc="$(k -n ruum get deployment "$d" --ignore-not-found -o json)" || die "cannot read deployment/$d; the restart with the new key did not run"
+    [[ -n "$doc" ]] || continue
+    have="$(printf '%s' "$doc" | jq -r '.metadata.annotations["ruum.space/signing-kids"] // ""')" || die "cannot read deployment/$d"
+    [[ "$have" != "$want" ]] || continue
+    if [[ -n "$have" || "$3" == yes ]]; then
+      k -n ruum rollout restart "deployment/$d" >/dev/null || die "cannot restart deployment/$d with the new key; run the platform step again"
+      k -n ruum rollout status "deployment/$d" --timeout=10m >/dev/null ||
+        die "deployment/$d did not finish its restart with the new key in 10 minutes; look at its pods, then run the platform step again"
+      log "deployment/$d restarted: it signs with the key of its Secret"
+    fi
+    k -n ruum annotate "deployment/$d" --overwrite "ruum.space/signing-kids=$want" >/dev/null || die "cannot record the signing kids of deployment/$d; run the platform step again"
+  done
+}
 new_workload_jwks="$(printf '%s' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the workload key set"
 new_user_jwks="$(printf '%s' "$STG_GATEWAY_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the gateway's user key set"
 live_jwks="$(k -n ruum get configmap ruum-runtime-api-jwks --ignore-not-found -o json)" || die "cannot read the ConfigMap ruum/ruum-runtime-api-jwks"
@@ -321,6 +344,16 @@ workload_rot="$(bash "$HERE/jwks-rotate.sh" "$new_workload_jwks" "$live_workload
   die "cannot make the workload key set (k8s/jwks-rotate.sh)"
 user_rot="$(bash "$HERE/jwks-rotate.sh" "$new_user_jwks" "$live_user_jwks" "$signing_user_jwks")" ||
   die "cannot make the gateway's user key set (k8s/jwks-rotate.sh)"
+# Before step 1: the signers run with the keys of the live Secrets. This finishes a rotation that
+# stopped after its Secret was written (the runtime API accepts that key already), before a next
+# one drops the older key, and it records the kids of signers without a record, so this rotation
+# can resume too.
+if [[ -n "$signing_workload_jwks" && -n "$signing_user_jwks" ]]; then
+  signing_user_kid="$(jq -r '.keys[0].kid' <<<"$signing_user_jwks")" || die "the signing user key set is not readable"
+  signing_workload_kid="$(jq -r '.keys[0].kid' <<<"$signing_workload_jwks")" || die "the signing workload key set is not readable"
+  restart_signers "w:$signing_workload_kid u:$signing_user_kid" "u:$signing_user_kid" no
+  unset signing_user_kid signing_workload_kid
+fi
 # Step 1.
 k -n ruum create configmap ruum-runtime-api-jwks \
   --from-literal="workload.json=$(jq -c '.jwks' <<<"$workload_rot")" --from-literal="user.json=$(jq -c '.jwks' <<<"$user_rot")" \
@@ -369,31 +402,10 @@ fi
 # (RUUM_APP_USER_TOKEN_KEY_FILE: the token-key of Secret ruum/ruum-gateway).
 printf 'token-key=%s\n' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | secret ruum ruum-workload-token-key
 # Step 3 of a key rotation (card RT-SEC, backlog T-276): the signers read their key at start, so
-# they restart now, after the runtime API accepts the new key (no hand restart). Each signer's
-# Deployment records the kids its pods run with (annotation ruum.space/signing-kids, written only
-# after its restart finished): a step that stopped between the Secret and the end of the restart
-# restarts it at the next run. A Deployment without the record (before card RT-SEC) gets it
-# without a restart unless a rotation runs now.
-want_server="w:$(jq -r '.kid' <<<"$workload_rot") u:$(jq -r '.kid' <<<"$user_rot")"
-want_gateway="u:$(jq -r '.kid' <<<"$user_rot")"
-for pair in "ruum-server|$want_server" "ruum-gateway|$want_gateway"; do
-  d="${pair%%|*}" want="${pair#*|}"
-  doc="$(k -n ruum get deployment "$d" --ignore-not-found -o json)" || die "cannot read deployment/$d; the restart with the new key did not run"
-  [[ -n "$doc" ]] || continue
-  have="$(printf '%s' "$doc" | jq -r '.metadata.annotations["ruum.space/signing-kids"] // ""')" || die "cannot read deployment/$d"
-  if [[ "$have" == "$want" ]]; then
-    continue
-  elif [[ -z "$have" && ${#rotated_kids[@]} -eq 0 ]]; then
-    k -n ruum annotate "deployment/$d" --overwrite "ruum.space/signing-kids=$want" >/dev/null
-    continue
-  fi
-  k -n ruum rollout restart "deployment/$d" >/dev/null
-  k -n ruum rollout status "deployment/$d" --timeout=10m >/dev/null ||
-    die "deployment/$d did not finish its restart with the new key in 10 minutes; look at its pods, then run the platform step again"
-  k -n ruum annotate "deployment/$d" --overwrite "ruum.space/signing-kids=$want" >/dev/null
-  log "deployment/$d restarted: it signs with the new key"
-done
-unset workload_rot user_rot rotated_kids want_server want_gateway
+# they restart now, after the runtime API accepts the new key (no hand restart).
+restart_signers "w:$(jq -r '.kid' <<<"$workload_rot") u:$(jq -r '.kid' <<<"$user_rot")" "u:$(jq -r '.kid' <<<"$user_rot")" \
+  "$([[ ${#rotated_kids[@]} -gt 0 ]] && echo yes || echo no)"
+unset workload_rot user_rot rotated_kids
 # The KEK of the tenant keys (a file in the server pods: RUUM_LOCAL_KEK_FILE). Required: the
 # server does not start with Postgres but without one. kek_in (base64 of 32 bytes) came on fd 3;
 # it is in no environment, argument list or log line. The Secret is created once, immutable, and

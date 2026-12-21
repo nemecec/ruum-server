@@ -394,7 +394,9 @@ secret.
      10 minutes at the latest; backlog T-307), and it is not the app's live deployment. For 30
      minutes after migration 0047 was installed (the rolling deploy that brings it, when a core of
      the previous release can still make such a start without a record), the earlier rule still
-     counts too: a UUIDv7 ID made at most 10 minutes ago. The runtime API still answers
+     counts too: a UUIDv7 ID made at most 10 minutes ago. (In a later rollback, such a start of an
+     older core that a new core answers is refused: the publish fails and the live version stays.)
+     The runtime API still answers
      only a deployment that serves (a `ready` preview, the app's live deployment), so these
      tokens read nothing before the deployment is accepted. A launch keeps a token
      made less than 2 minutes before, so quick wakes do not make more valid tokens than the 16

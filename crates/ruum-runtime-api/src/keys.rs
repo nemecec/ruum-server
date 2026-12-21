@@ -26,6 +26,16 @@ use std::time::Duration;
 /// How often the key set files are read again.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
+/// How often the line "the key sets are loaded" comes again without a change. The platform step
+/// reads the last 15 minutes of the log only, so a rotation that is run again later (the set was
+/// published and loaded long ago) still finds the line.
+pub const LOG_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Whether the reload task logs the loaded sets now: at a change, and every [`LOG_EVERY`].
+fn log_due(changed: bool, since_last: Duration) -> bool {
+    changed || since_last >= LOG_EVERY
+}
+
 /// A key set that can be replaced while the runtime API runs.
 pub struct SharedKeys {
     inner: RwLock<Arc<KeySet>>,
@@ -143,6 +153,8 @@ pub fn spawn_reload(
         tick.tick().await;
         // A file that cannot be used is logged once per change of its error, not every tick.
         let mut kept: [Option<String>; 2] = [None, None];
+        // The caller logged the sets at the start.
+        let mut logged = tokio::time::Instant::now();
         loop {
             tick.tick().await;
             let mut changed = false;
@@ -168,8 +180,9 @@ pub fn spawn_reload(
                     }
                 }
             }
-            if changed {
+            if log_due(changed, logged.elapsed()) {
                 log_loaded(&workload, &user);
+                logged = tokio::time::Instant::now();
             }
         }
     })
@@ -251,6 +264,16 @@ mod tests {
         assert!(accepted(&keys, &token(&new)));
         assert!(!accepted(&keys, &token(&old)), "the old key left the set");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The loaded sets are logged at a change and again within the 15 minutes that the platform
+    /// step reads (`deploy/staging/k8s/apply.sh`), so a rotation can be run again at any time.
+    #[test]
+    fn the_loaded_sets_are_logged_again() {
+        assert!(log_due(true, Duration::ZERO));
+        assert!(!log_due(false, LOG_EVERY - Duration::from_secs(1)));
+        assert!(log_due(false, LOG_EVERY));
+        assert!(LOG_EVERY * 2 + RELOAD_EVERY < Duration::from_secs(15 * 60));
     }
 
     /// The reload task reads the files again by itself (no restart).

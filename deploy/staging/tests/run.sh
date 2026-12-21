@@ -1661,7 +1661,7 @@ YAML
     ok "only the runtime API reaches the peer tenant listener (8496)" || bad "the policy of the peer tenant listener admits more than the runtime API on 8496"
   awk 'function out() { if (doc ~ /\nkind: NetworkPolicy\n/ && doc ~ /port: 8496 /) { match(doc, /\n  name: [a-z0-9-]+\n/); print substr(doc, RSTART + 9, RLENGTH - 10) } doc = "\n" }
     BEGIN { doc = "\n" } /^---/ { out(); next } { doc = doc $0 "\n" } END { out() }' "$P" | sort | tr '\n' ' ' >"$TMP/np-8496"
-  [[ "$(cat "$TMP/np-8496")" == "ruum-server-peer-tenant-from-runtime-api runtime-api-egress " ]] &&
+  [[ "$(cat "$TMP/np-8496")" == "runtime-api-egress ruum-server-peer-tenant-from-runtime-api " ]] &&
     ok "no other policy opens 8496 (not the edge's, not the gateway's)" || bad "policies that name 8496: $(cat "$TMP/np-8496")"
   if [[ $have_docker == 1 ]]; then
     echo "== Caddyfile with the apps site of card I-6 (caddy adapt --validate)"
@@ -3272,10 +3272,10 @@ expect 1 "k8s/jwks-rotate.sh refuses a new set without exactly one key" bash -c 
 ln_of() { grep -nF -- "$1" "$STG/k8s/apply.sh" | head -1 | cut -d: -f1; }
 o1="$(ln_of 'k -n ruum create configmap ruum-runtime-api-jwks')" o2="$(ln_of 'wait_runtime_api_kids "${rotated_kids[@]}"')"
 o3="$(ln_of '"$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway')" o4="$(ln_of '| secret ruum ruum-workload-token-key')"
-o5="$(ln_of 'k -n ruum rollout restart "deployment/$d"')"
-[[ -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
+o5="$(ln_of 'restart_signers "w:$(jq')" o0="$(ln_of 'restart_signers "w:$signing_workload_kid')"
+[[ -n "$o0" && -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( o0 < o1 && o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
   ok "k8s/apply.sh rotates in order: publish the new key, wait until the runtime API loaded it, then the signing Secrets and the restart" ||
-  bad "k8s/apply.sh: the key rotation is out of order ($o1 $o2 $o3 $o4 $o5)"
+  bad "k8s/apply.sh: the key rotation is out of order ($o0 $o1 $o2 $o3 $o4 $o5)"
 awk '/^signing_jwks\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/signing-jwks.sh"
 grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$' "$TMP/signing-jwks.sh" &&
   ok "k8s/apply.sh reads the live signing seed through pipes only (no here-string, no file)" || bad "k8s/apply.sh may write the live seed to a file"
@@ -3293,7 +3293,7 @@ wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <
       *) return 1 ;;
     esac; }
     die() { exit 1; }; log() { :; }
-    APPLY_KEY_WAIT_SECONDS=0 APPLY_KEY_WAIT_PAUSE=0
+    export APPLY_KEY_WAIT_SECONDS=0 APPLY_KEY_WAIT_PAUSE=0
     . "$TMP/wait-kids.sh"
     wait_runtime_api_kids "$5" >/dev/null 2>&1 )
 }
@@ -3309,8 +3309,35 @@ wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,-NEW")" 
 [[ "$r1$r2$r3$r4$r5$r6" == 011100 ]] &&
   ok "k8s/apply.sh waits for every runtime API pod (Ready, its newest loaded line); a pending pod, no pod, an older line do not pass" ||
   bad "k8s/apply.sh: the wait for the runtime API is wrong (results $r1$r2$r3$r4$r5$r6, want 011100)"
-grep -qF 'ruum.space/signing-kids' "$STG/k8s/apply.sh" && grep -qF 'die "cannot read deployment/$d; the restart with the new key did not run"' "$STG/k8s/apply.sh" &&
-  ok "k8s/apply.sh records the kids each signer runs with and resumes an interrupted restart" || bad "k8s/apply.sh cannot resume an interrupted signer restart"
+# The restart of the signers with a fake kubectl whose one annotation is a file: the kids are
+# recorded only after a restart that finished, so an interrupted rotation restarts at the next run.
+awk '/^restart_signers\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/restart-signers.sh"
+restart_case() { # restart_case <recorded kids or empty> <wanted kids> <yes|no> [the call that fails]: "<status> <restarts> <recorded kids>"
+  local st=0
+  printf '%s' "$1" >"$TMP/kids-now"; : >"$TMP/kids-restarts"
+  ( FAIL="${4:-none}"
+    k() {
+      local all="$*"
+      case "$all" in *"$FAIL"*) return 1 ;; esac
+      case "$*" in
+        *"get deployment ruum-server "*) jq -nc --arg v "$(cat "$TMP/kids-now")" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v} end)}}' ;;
+        *"get deployment ruum-gateway "*) : ;;
+        *"rollout restart "*) echo x >>"$TMP/kids-restarts" ;;
+        *"rollout status "*) : ;;
+        *"annotate "*) printf '%s' "${all##*signing-kids=}" >"$TMP/kids-now" ;;
+        *) return 1 ;;
+      esac; }
+    die() { exit 1; }; log() { :; }
+    . "$TMP/restart-signers.sh"
+    restart_signers "$2" "$2" "$3" ) >/dev/null 2>&1 || st=1
+  printf '%s %s %s' "$st" "$(wc -l <"$TMP/kids-restarts" | tr -d ' ')" "$(cat "$TMP/kids-now")"
+}
+[[ "$(restart_case A A no)" == "0 0 A" && "$(restart_case A B no)" == "0 1 B" &&
+  "$(restart_case "" A no)" == "0 0 A" && "$(restart_case "" B yes)" == "0 1 B" ]] &&
+  ok "k8s/apply.sh restarts a signer only when its pods run with another key" || bad "k8s/apply.sh: the restart of the signers is wrong"
+[[ "$(restart_case A B no 'rollout restart')" == "1 0 A" && "$(restart_case A B no 'rollout status')" == "1 1 A" &&
+  "$(restart_case A B no 'get deployment')" == "1 0 A" && "$(restart_case A B no annotate)" == "1 1 A" ]] &&
+  ok "k8s/apply.sh: a restart that did not finish is not recorded, so the next run restarts the signer" || bad "k8s/apply.sh records an unfinished restart"
 grep -qF "'the key sets are loaded'" "$STG/k8s/apply.sh" && grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-runtime-api/src/keys.rs" &&
   ok "k8s/apply.sh waits for the runtime API's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
