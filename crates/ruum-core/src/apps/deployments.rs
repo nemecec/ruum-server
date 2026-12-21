@@ -871,10 +871,20 @@ impl AppService {
                 expires_at: Some(now + time::Duration::days(i64::from(plan.preview_days))),
                 new_chunks: new_chunks.clone(),
             };
-            match self.deps.store.insert_deployment(ctx, d).await {
-                Ok(r) => {
+            match self.deps.store.insert_deployment_of_source(ctx, d).await {
+                Ok(Some(r)) => {
                     row = Some(r);
                     break;
+                }
+                // Content maintenance removed a version that was read above (backlog T-286).
+                Ok(None) => {
+                    return Err(Error::Api(
+                        ApiError::new(
+                            ErrorCode::Conflict,
+                            "a version of a source file was removed while it was deployed",
+                        )
+                        .with_hint("deploy again"),
+                    ));
                 }
                 Err(Error::Api(e)) if e.code == ErrorCode::Conflict => continue,
                 Err(e) => return Err(e),

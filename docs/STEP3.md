@@ -1407,7 +1407,10 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
 - **When.** A sandbox start fails with `image_not_found`: the directory asks the hook, which
   asks the registry itself (the driver's error alone never builds), and the answer is
   `starting` while the rebuild runs (no gateway `502`, so the automatic rollback never counts
-  it), with no new start of that key for 5 s. The sweep's inventory: a kept row whose digest the
+  it), with no new start of that key for 5 s. An instance that scaled to zero has no image to wake
+  with either: the wake asks the registry first and answers `image_not_found`, the instance
+  stops, and the start in its place takes the same way (a registry that does not answer stops
+  no wake). The sweep's inventory: a kept row whose digest the
   listing does not hold (at most 20 asked, 2 rebuilds per tenant and sweep; the live one first).
   A rollback (or publish) to a release whose image is lost: `409 conflict`, reason
   `image_rebuilding`, `Retry-After: 120`. An operator: `ruum-server image-heal <tenant> <app>`
@@ -1421,6 +1424,11 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   deployment, under the tenant's advisory lock. Each rebuild holds a build slot of the
   workspace, a push place of the server and checks the tenant's image quota (REG-CAP). The
   server log gets `ruum::audit` lines `app.image_heal_started` and `app.image_heal_ended`.
+- **A rebuild that did not end, and a purge.** The push user cannot move a tag. A rebuild that
+  pushed and stopped before the release named the new digest left its image under the release's
+  tag: the next rebuild adopts it and builds nothing. The purge of an app waits for a running
+  rebuild (`409`, tried again), none begins for an app in the trash, and a rebuild whose release
+  is gone at its end deletes the image it pushed.
 - **Source gone too.** A missing chunk or a hash that does not match ends the rebuild
   `source_gone`: none begins again for that deployment, the app shows the gateway's "not
   running" page, and the owner gets a monitoring issue in the app's folder (actor: the app,
@@ -1430,7 +1438,11 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
 - **Source versions held (T-286).** Content maintenance holds the file version that a kept
   deployment (a release of the release history, or a preview that has not ended) names as its
   `file` source, and the file versions it packed from a folder (`source_files`), like the
-  versions of APPS-STG. Migrations 0048 and 0049 add their indexes (`CONCURRENTLY`). The source
+  versions of APPS-STG. Migrations 0048 and 0049 add their indexes (`CONCURRENTLY`). A
+  deployment is inserted only while the versions it was packed from still exist (it locks them;
+  `409 conflict` when maintenance just removed one: deploy again), and maintenance locks its
+  candidates and reads again who names them before it deletes, so no gap is left between the read
+  of a source and its row. The source
   of an ended preview is a record only: its versions may be pruned.
 - **Staging check.** `deploy/staging/tool.sh bash deploy/staging/ops/image-heal-check.sh --tenant
   <uuid> --app <uuid> --host <host> --body ruum-node22-smoke`: it deletes the live image of the

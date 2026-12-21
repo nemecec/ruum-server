@@ -4274,6 +4274,9 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
         panic!("the first rebuild starts");
     };
     assert_eq!(first.state, HealState::Running);
+    assert!(s.image_heal_running(a, n).await.unwrap());
+    assert!(!s.image_heal_running(b, n).await.unwrap());
+    assert!(!s.image_heal_running(a, NodeId::new()).await.unwrap());
     assert_eq!(first.trigger, HealTrigger::Start);
     assert_eq!(first.old_digest, digest(1));
     assert_eq!(
@@ -4332,6 +4335,10 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
         .unwrap(),
         "an ended rebuild ends once"
     );
+    assert!(
+        !s.image_heal_running(a, n).await.unwrap(),
+        "an ended rebuild runs no more"
+    );
     // A failure waits for `retry_after`; with none, the next one starts.
     assert_eq!(
         s.begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), bound, 3)
@@ -4351,7 +4358,9 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
     else {
         panic!("a rebuild after a failure starts after retry_after");
     };
-    // Its claim (lease zero) ran out: the next begin takes over and records it abandoned.
+    // Its claim (lease zero) ran out: it no longer holds a purge; the next begin takes over and
+    // records it abandoned.
+    assert!(!s.image_heal_running(a, n).await.unwrap());
     let HealBegin::Started(third) = s
         .begin_image_heal(a, n, dep, HealTrigger::Sweep, &digest(1), no_wait, 3)
         .await
@@ -6408,8 +6417,8 @@ pub(crate) mod tests {
     /// Content maintenance keeps the source versions of kept deployments (card APP-HEAL,
     /// backlog T-286): the file version a release names as its `file` source, and the file
     /// version an open preview packed from a folder (`source_files`). The source of an ended
-    /// preview is a record only, and an old version nothing names goes. The mutation
-    /// `blobs-maintenance-holds-no-deployment-sources`.
+    /// preview is a record only, and an old version nothing names goes. The mutations
+    /// `blobs-maintenance-holds-no-file-sources` and `blobs-maintenance-holds-no-folder-sources`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_maintenance_keeps_the_sources_of_kept_deployments(pool: sqlx::PgPool) {
         let (t, u) = pg_tenant(&pool).await;
@@ -6495,6 +6504,182 @@ pub(crate) mod tests {
             "the sources of the release and of the open preview stay; the ended preview's and \
              the loose one go"
         );
+    }
+
+    /// The gap between the read of a source and the insert of its deployment (card APP-HEAL,
+    /// Kimi review): an insert whose source version is gone, or is being deleted, writes
+    /// nothing; and maintenance that met an insert in progress waits for it and then keeps the
+    /// version. The mutation `blobs-maintenance-misses-a-new-source`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_deployment_never_names_a_pruned_source(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let src = pg_app_node(&pool, t, u).await;
+        let manifest = crate::nodes::typed_manifest_bytes(&serde_json::json!({ "s": 1 })).0;
+        let version = pg_old_version(&pool, t, u, src, "typed_manifest_v1", &manifest).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("gap")))
+            .await
+            .unwrap()
+            .unwrap();
+        let preview = |v: VersionId| {
+            let mut d = deployment(n, Environment::Preview, DeploymentState::Running);
+            d.archive.chunks = Vec::new();
+            d.source = DeploymentSource {
+                kind: "file".into(),
+                node_id: Some(src),
+                version_id: Some(v),
+                files: None,
+            };
+            d
+        };
+        // A version that is gone.
+        let refused = preview(VersionId::new());
+        let id = refused.id;
+        assert!(
+            store
+                .insert_deployment_of_source(&c, refused)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_deployment(t, n, id).await.unwrap().is_none());
+        // A version that a pass deletes now (it holds the row): refused at once, no wait.
+        let mut pass = pg_system(&pool).await;
+        sqlx::query("select id from versions where tenant_id = $1 and id = $2 for update")
+            .bind(t)
+            .bind(version)
+            .execute(&mut *pass)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .insert_deployment_of_source(&c, preview(version))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pass.rollback().await.unwrap();
+        // An insert in progress: it holds its key share lock, and its row is not visible yet
+        // (here an open preview that takes the version as its source).
+        let row = store
+            .insert_deployment(&c, {
+                let mut d = preview(version);
+                d.source.version_id = None;
+                d
+            })
+            .await
+            .unwrap();
+        let mut insert = pg_system(&pool).await;
+        sqlx::query("select id from versions where tenant_id = $1 and id = $2 for key share")
+            .bind(t)
+            .bind(version)
+            .execute(&mut *insert)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update app_deployments set source_version_id = $3 where tenant_id = $1 and id = $2",
+        )
+        .bind(t)
+        .bind(row.id)
+        .bind(version)
+        .execute(&mut *insert)
+        .await
+        .unwrap();
+        let maintain = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pg_maintain(&pool, t).await })
+        };
+        // Maintenance waits for the insert.
+        let mut waits = false;
+        for _ in 0..1000 {
+            waits = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            waits,
+            "maintenance waits for the insert that names the version"
+        );
+        insert.commit().await.unwrap();
+        maintain.await.unwrap();
+        assert_eq!(
+            pg_versions_left(&pool, t, &[version]).await,
+            sorted(&[version]),
+            "the version the new deployment names stays"
+        );
+        assert!(
+            store
+                .insert_deployment_of_source(&c, preview(version))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// No rebuild of a lost image begins for an app in the trash (card APP-HEAL): its purge may
+    /// come at any time, and the image would outlive the app.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_trashed_app_begins_no_image_heal(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("trashheal")))
+            .await
+            .unwrap()
+            .unwrap();
+        let old = format!("sha256:{}", "a".repeat(64));
+        let mut live = deployment(n, Environment::Live, DeploymentState::Live);
+        live.archive.chunks = Vec::new();
+        live.image_digest = Some(old.clone());
+        let row = store.insert_deployment(&c, live).await.unwrap();
+        let trash = |on: bool| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pg_system(&pool).await;
+                sqlx::query(
+                    "update nodes set trashed_at = case when $3 then now() end, \
+                     trash_root = case when $3 then id end \
+                     where tenant_id = $1 and id = $2",
+                )
+                .bind(t)
+                .bind(n)
+                .bind(on)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        let bound = crate::apps::image_heal::heal_bound();
+        trash(true).await;
+        assert_eq!(
+            store
+                .begin_image_heal(t, n, row.id, HealTrigger::Sweep, &old, bound, 5)
+                .await
+                .unwrap(),
+            HealBegin::Changed
+        );
+        trash(false).await;
+        assert!(matches!(
+            store
+                .begin_image_heal(t, n, row.id, HealTrigger::Sweep, &old, bound, 5)
+                .await
+                .unwrap(),
+            HealBegin::Started(_)
+        ));
     }
 
     /// Every foreign key to `versions` is one that content maintenance knows, column by

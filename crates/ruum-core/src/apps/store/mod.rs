@@ -1422,6 +1422,18 @@ pub trait AppStore: Send + Sync {
     /// Inserts a deployment (a release also writes its version; see [`NewDeployment`]).
     async fn insert_deployment(&self, ctx: &Context, d: NewDeployment) -> Result<DeploymentRow>;
 
+    /// [`AppStore::insert_deployment`] for a deployment made from file versions read a moment
+    /// ago (card APP-HEAL, backlog T-286): `None`, and nothing is written, when content
+    /// maintenance deleted one of them since (or deletes it now). From the insert on, the row
+    /// holds them. The in-memory store keeps no versions, so it checks nothing.
+    async fn insert_deployment_of_source(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+    ) -> Result<Option<DeploymentRow>> {
+        self.insert_deployment(ctx, d).await.map(Some)
+    }
+
     /// One deployment of an app.
     async fn get_deployment(
         &self,
@@ -2095,7 +2107,8 @@ pub trait AppStore: Send + Sync {
     /// Begins a rebuild of the lost image of a release (card APP-HEAL), in one unit under the
     /// tenant's lock of rebuilds (Postgres: one transaction with an advisory lock): the
     /// deployment `deployment` of `app` must be a release of the release history (it has an app
-    /// version) that names `old_digest`, else [`HealBegin::Changed`]. Its last rebuild decides
+    /// version) that names `old_digest`, and `app` must not be in the trash (Postgres only: the
+    /// in-memory store keeps no nodes), else [`HealBegin::Changed`]. Its last rebuild decides
     /// next: a `running` one under a live claim is [`HealBegin::Running`]; one whose claim ran
     /// out ends `failed` (`abandoned`) here; a `source_gone` one is [`HealBegin::SourceGone`];
     /// a `failed` one that ended less than `bound.retry_after` ago is [`HealBegin::Waiting`].
@@ -2133,6 +2146,10 @@ pub trait AppStore: Send + Sync {
     /// The rebuilds of the tenant's deployment `deployment`, newest first (the audit record;
     /// tests and the operator's command). No permission check.
     async fn image_heals(&self, tenant: TenantId, deployment: Uuid) -> Result<Vec<ImageHeal>>;
+
+    /// Whether a rebuild of an image of `app` runs under a live claim (the purge of the app
+    /// waits for it: it may still push). No permission check.
+    async fn image_heal_running(&self, tenant: TenantId, app: NodeId) -> Result<bool>;
 
     /// Moves a release of the release history (a row with an app version) from its lost image
     /// `old` to the rebuilt image `new` (card APP-HEAL): only while it still names `old`. Its

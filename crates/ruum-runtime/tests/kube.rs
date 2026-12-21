@@ -1049,6 +1049,39 @@ async fn the_gateway_never_gets_an_earlier_runs_address() {
     assert_eq!(b.upstream(s.id), Some(second));
 }
 
+/// The registry lost the image of an instance that scaled to zero (card APP-HEAL): the wake
+/// says so and changes nothing (no run, no pod that waits for an image that never comes and
+/// ends as a crash), and the instance can still be stopped. With the image back it wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_without_its_image_says_so_and_changes_nothing() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let spec = w.service(id, Some(Duration::from_secs(1)));
+    let ImageRef::Oci(digest) = spec.image.clone() else {
+        panic!("a service runs an image");
+    };
+    let s = d.start(spec).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+    let pods = w.fake.pods().len();
+    let repo = ruum_runtime::repository(&id);
+    w.fake.lose_images(&repo);
+    let err = d.wake(id.tenant, s.id).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::ImageNotFound { .. }), "{err:?}");
+    assert_eq!(
+        d.status(id.tenant, s.id).await.unwrap().state,
+        InstanceState::ScaledToZero
+    );
+    assert_eq!(w.fake.pods().len(), pods);
+    w.fake.push(&repo, digest.as_str());
+    d.wake(id.tenant, s.id).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    w.fake.lose_images(&repo);
+    wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
 /// A token rotation through a process that does not follow the log is refused, so a new token
 /// never reaches a log without its redaction (review of I6-1, change 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

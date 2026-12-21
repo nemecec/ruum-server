@@ -25,7 +25,8 @@
 //!   directory asks [`AppService::image_lost_hook`], which checks the registry itself (the
 //!   driver's answer alone never starts a build), begins a rebuild and answers "starting" while
 //!   it runs: the gateway shows its starting page, not an error, so no automatic rollback
-//!   counts it.
+//!   counts it. An instance that scaled to zero cannot wake without its image: it stops, and
+//!   the start in its place takes the same way.
 //! - **The sweep finds it gone.** The sweep of app images ([`super::image_gc`]) lists every
 //!   kept row: a release whose digest the registry does not hold begins a rebuild, the current
 //!   live deployment first.
@@ -45,6 +46,14 @@
 //! (card LIM-1) and one of this server's push places, and checks the room of the tenant's
 //! images (card REG-CAP) like every build: a visitor can never make the platform build more
 //! than the owner could.
+//!
+//! # A rebuild that did not end, and a purge
+//!
+//! The push user cannot move a tag, so a release's tag is pushed once. A rebuild that pushed and
+//! then stopped before the release named the new digest (a crash, a store error) left its image
+//! under that tag: the next rebuild adopts it and builds nothing. The purge of an app waits for
+//! a running rebuild of it, none begins for an app in the trash, and a rebuild whose release is
+//! gone at its end deletes what it pushed: no image outlives its app.
 //!
 //! # When the source is gone too
 //!
@@ -351,6 +360,10 @@ impl AppService {
             .delete(repo, &digest)
             .await
             .map_err(|e| Error::Internal(format!("the registry: {e}")))?;
+        // The record comes right after the delete, also when a stop fails below.
+        tracing::warn!(target: "ruum::audit", event = "app.image_dropped_for_check",
+            %tenant, %app, deployment = %row.id, %digest,
+            "an operator deleted the live image of an app for the staging check of APP-HEAL");
         let identity = WorkloadIdentity {
             tenant,
             app,
@@ -368,9 +381,6 @@ impl AppService {
                 .await
                 .map_err(|e| Error::Internal(format!("the runtime: {}", e.code())))?;
         }
-        tracing::warn!(target: "ruum::audit", event = "app.image_dropped_for_check",
-            %tenant, %app, deployment = %row.id, %digest,
-            "an operator deleted the live image of an app for the staging check of APP-HEAL");
         Ok(digest.to_string())
     }
 
@@ -610,9 +620,106 @@ impl AppService {
         Ok(bytes::Bytes::from(bytes))
     }
 
+    /// The image that the release's own tag names, if any: only a rebuild of this release
+    /// pushes under that tag (a preview's build tags the preview). `Err` when the registry did
+    /// not answer.
+    async fn release_tagged_image(
+        &self,
+        row: &DeploymentRow,
+    ) -> std::result::Result<Option<OciDigest>, ()> {
+        let Some(images) = self.images() else {
+            return Err(());
+        };
+        let repo = ImageRepo {
+            tenant: row.tenant_id,
+            app: row.app_node_id,
+        };
+        match images.registry.tagged(repo).await {
+            Ok(found) => Ok(found
+                .into_iter()
+                .find(|i| i.deployment() == Some(row.id))
+                .map(|i| i.digest)),
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
+                    deployment = %row.id, error = %e, "the registry did not list a release's images");
+                Err(())
+            }
+        }
+    }
+
+    /// The release moves to the image `digest` (built or found under its tag), once the
+    /// registry holds it. A release that is gone meanwhile (its app was purged while the
+    /// rebuild ran) gets its image deleted again, so no image outlives its app.
+    pub(super) async fn adopt(
+        &self,
+        row: &DeploymentRow,
+        heal: &ImageHeal,
+        digest: OciDigest,
+    ) -> HealOutcome {
+        let tenant = row.tenant_id;
+        // The same digest checks as a publish: the registry holds what the build reported.
+        match self.image_held(row, &digest).await {
+            Some(true) => {}
+            _ => {
+                return HealOutcome::Failed {
+                    reason: "image_not_pushed",
+                };
+            }
+        }
+        match self
+            .deps
+            .store
+            .replace_image_digest(tenant, row.id, &heal.old_digest, digest.as_str())
+            .await
+        {
+            Ok(true) => HealOutcome::Done {
+                digest: digest.to_string(),
+            },
+            Ok(false) => {
+                if let Ok(None) = self
+                    .deps
+                    .store
+                    .get_deployment(tenant, row.app_node_id, row.id)
+                    .await
+                    && let Some(images) = self.images()
+                {
+                    let repo = ImageRepo {
+                        tenant,
+                        app: row.app_node_id,
+                    };
+                    if let Err(e) = images.registry.delete(repo, &digest).await {
+                        tracing::warn!(target: "ruum::apps", %tenant, deployment = %row.id,
+                            error = %e, "the rebuilt image of a release that is gone could not be deleted; the sweep deletes it");
+                    }
+                    return HealOutcome::Failed {
+                        reason: "release_gone",
+                    };
+                }
+                HealOutcome::Failed {
+                    reason: "release_changed",
+                }
+            }
+            Err(_) => HealOutcome::Failed {
+                reason: "store_unavailable",
+            },
+        }
+    }
+
     /// The work of one rebuild (see the module docs).
     async fn rebuild(&self, row: &DeploymentRow, heal: &ImageHeal) -> HealOutcome {
         let tenant = row.tenant_id;
+        // A rebuild whose end was not recorded after its push left an image under the release's
+        // own tag: it is adopted, not built again (the push user cannot move a tag, so a second
+        // build of the release could never push; Kimi review of APP-HEAL).
+        match self.release_tagged_image(row).await {
+            Ok(Some(digest)) => return self.adopt(row, heal, digest).await,
+            Ok(None) => {}
+            Err(()) => {
+                return HealOutcome::Failed {
+                    reason: "registry_unavailable",
+                };
+            }
+        }
         // A build slot of the workspace, as every build.
         let limits = &self.deps.config.limits;
         let deadline = tokio::time::Instant::now() + limits.build_wait;
@@ -685,31 +792,7 @@ impl AppService {
                 return HealOutcome::Failed { reason: e.reason };
             }
         };
-        // The same digest checks as a publish: the registry holds what the build reported.
-        match self.image_held(row, &digest).await {
-            Some(true) => {}
-            _ => {
-                return HealOutcome::Failed {
-                    reason: "image_not_pushed",
-                };
-            }
-        }
-        match self
-            .deps
-            .store
-            .replace_image_digest(tenant, row.id, &heal.old_digest, digest.as_str())
-            .await
-        {
-            Ok(true) => HealOutcome::Done {
-                digest: digest.to_string(),
-            },
-            Ok(false) => HealOutcome::Failed {
-                reason: "release_changed",
-            },
-            Err(_) => HealOutcome::Failed {
-                reason: "store_unavailable",
-            },
-        }
+        self.adopt(row, heal, digest).await
     }
 
     /// `409 conflict` with reason `image_rebuilding` (a release whose image the platform

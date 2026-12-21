@@ -2680,6 +2680,13 @@ impl AppStore for MemoryAppStore {
         Ok(out)
     }
 
+    async fn image_heal_running(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
+        let now = crate::now();
+        Ok(self.st().image_heals.iter().any(|((t, _), (h, until))| {
+            *t == tenant && h.app_node_id == app && h.state == HealState::Running && *until > now
+        }))
+    }
+
     async fn replace_image_digest(
         &self,
         tenant: TenantId,

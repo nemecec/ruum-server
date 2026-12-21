@@ -4140,6 +4140,19 @@ impl RuntimeDriver for KubeDriver {
                 InstanceState::ScaledToZero => {}
                 s => return Err(state_err("wake", &s)),
             }
+            // The image is asked for before anything changes, as at a start (card APP-HEAL): a
+            // run whose image the registry lost would sit in an image pull error and end as a
+            // crash of the app. Only the registry's own "not there" refuses: a registry that
+            // does not answer must not stop a wake (the node may hold the image).
+            if let Some(digest) = rec
+                .image
+                .rsplit_once('@')
+                .and_then(|(_, d)| OciDigest::parse(d).ok())
+                && let Err(e @ RuntimeError::ImageNotFound { .. }) =
+                    inner.image(&rec.identity, &digest).await
+            {
+                return Err(e);
+            }
             // The previous run's registration goes first: a new run would forget it, and its
             // pod would be deleted while the proxy still names this app for its address.
             if let Some(reg) = rec.registered.clone() {
