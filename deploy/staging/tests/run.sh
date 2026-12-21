@@ -89,6 +89,8 @@
 # - (backlog T-348, card REPORT-6) ops/report-edge-check.sh: a filing and a handoff through
 #   the edge whose client address the gateway took from the edge, a used-up allowance, the
 #   gateway's warning in any pod's log, rotated and unreadable logs, changed pods, no value printed, with a fake kubectl, curl and openssl (tests/report-edge.sh);
+# - (card APP-HEAL) ops/image-heal-check.sh: a lost app image comes back, with a fake kubectl and
+#   curl (tests/image-heal.sh);
 # - (backlog T-327, card REPORT-5) the connection budget of the platform cluster in README.md
 #   against the charts and the code (tests/connection-budget.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
@@ -3235,6 +3237,11 @@ bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh fail
 # Card I6-15: one pod per app deployment across the server replicas (ops/one-pod-check.sh).
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
+
+# Card APP-HEAL: the staging check of a lost app image (ops/image-heal-check.sh), offline with a
+# fake kubectl and curl (tests/image-heal.sh).
+echo "== image heal check (card APP-HEAL)"
+bash "$HERE/image-heal.sh" || bad "image-heal: tests/image-heal.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
 # Backlog T-242 (card REPORT-4): the live report headers of the edge (ops/report-headers-check.sh).
 echo "== report headers check (backlog T-242)"

@@ -1,0 +1,837 @@
+//! Lost app images come back without their owner (card APP-HEAL; backlog T-288 and T-286;
+//! `docs/STEP3.md` "Lost app images come back (APP-HEAL, run 40)").
+//!
+//! The image of a node22 release lives only in the cluster registry. When it is lost (a lost
+//! registry volume, a registry bug as in run 35, an operator's mistake), every start of the app
+//! fails with `image_not_found`, and before this card only a new deployment by the owner built
+//! it again. Now the platform rebuilds it from the release's stored archive, as the app (no
+//! person, no sign-in), and the owner needs to do nothing.
+//!
+//! # What is rebuilt
+//!
+//! Only a **release of the release history**: a live deployment with an app version (the live
+//! one, or one a rollback offers) of a server runtime, with a recorded image digest. A preview
+//! is never rebuilt (its owner deploys it again). The rebuild uses the deployment's own stored
+//! archive (`app_deployments.archive_chunks`): the same bytes as the original build, checked
+//! against the stored size and BLAKE3 hash, so no newer file of the source folder reaches the
+//! image. The build input is the same as a preview build's: the archive, the build limits and
+//! the timeout, and **no secret and no binding** ([`crate::runtime::BuildInput`] cannot carry
+//! them). The identity of the build is the release itself (its tenant, app, deployment, the
+//! live environment), so the image goes to the app's own repository under the release's tag.
+//!
+//! # When
+//!
+//! - **A start finds it gone.** The sandbox directory's start fails with `image_not_found`; the
+//!   directory asks [`AppService::image_lost_hook`], which checks the registry itself (the
+//!   driver's answer alone never starts a build), begins a rebuild and answers "starting" while
+//!   it runs: the gateway shows its starting page, not an error, so no automatic rollback
+//!   counts it.
+//! - **The sweep finds it gone.** The sweep of app images ([`super::image_gc`]) lists every
+//!   kept row: a release whose digest the registry does not hold begins a rebuild, the current
+//!   live deployment first.
+//! - **A rollback (or publish) needs it.** A release of a deployment whose image is gone begins
+//!   a rebuild and answers `409 conflict` (reason `image_rebuilding`, `Retry-After`).
+//! - **An operator asks** (`ruum-server image-heal <app host>`), and waits for the end.
+//!
+//! # Bounds
+//!
+//! The row of `app_image_heals` ([`crate::apps::store::ImageHeal`]) is the claim and the audit
+//! record of each rebuild ([`AppStore::begin_image_heal`]): at most one rebuild of a deployment
+//! runs at a time on all server replicas (a claim of [`HEAL_LEASE`]; a crashed server's rebuild
+//! is taken over after it); a tenant begins at most [`HEALS_PER_WINDOW`] rebuilds per
+//! [`HEAL_WINDOW`], of which the sweep and releases use at most [`BACKGROUND_SHARE`] (a request
+//! of a visitor always finds room for the live app); a failed rebuild of a deployment waits
+//! [`HEAL_RETRY_AFTER`] before the next. A rebuild also holds a build slot of the workspace
+//! (card LIM-1) and one of this server's push places, and checks the room of the tenant's
+//! images (card REG-CAP) like every build: a visitor can never make the platform build more
+//! than the owner could.
+//!
+//! # When the source is gone too
+//!
+//! A chunk of the archive that is gone, or an archive that does not match its stored hash, ends
+//! the rebuild `source_gone`: no later rebuild of that deployment begins, the app answers "not
+//! running" (the gateway's page), and the owner is told by an issue in the app's monitoring
+//! folder ([`ImageLossNotice`], filed with the app as actor). A rebuild that fails for a reason
+//! a person must act on (the build fails or times out, the image quota is full, the archive is
+//! larger than the plan allows now) tells the owner the same way; other failures (a busy
+//! builder, the registry) are tried again later.
+
+use super::AppService;
+use super::store::{
+    DeploymentRow, Environment, HealBegin, HealBound, HealState, HealTrigger, ImageHeal,
+};
+use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::ids::{NodeId, TenantId};
+use crate::runtime::images::ImageRepo;
+use crate::runtime::{OciDigest, WorkloadIdentity};
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// The window of the count of a tenant's rebuilds (provisional).
+pub const HEAL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most rebuilds a tenant begins per [`HEAL_WINDOW`] (provisional: a lost registry brings
+/// back the live images of ten apps a day without a person; more is a sign of a loop).
+pub const HEALS_PER_WINDOW: u32 = 10;
+
+/// The part of [`HEALS_PER_WINDOW`] that the sweep and releases may use: the rest stays for the
+/// starts of live apps that visitors ask for.
+pub const BACKGROUND_SHARE: u32 = 5;
+
+/// How long after a failed rebuild of a deployment the next one may begin.
+pub const HEAL_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// How long a rebuild holds its claim: longer than the wait for a build slot, the build's
+/// timeout and the push (the defaults: 2 + 10 minutes), so a rebuild never loses its claim
+/// while it runs; after it another server may take over a crashed server's rebuild.
+pub const HEAL_LEASE: Duration = Duration::from_secs(45 * 60);
+
+/// The bounds of every rebuild ([`AppStore::begin_image_heal`]).
+pub fn heal_bound() -> HealBound {
+    HealBound {
+        window: HEAL_WINDOW,
+        max: HEALS_PER_WINDOW,
+        retry_after: HEAL_RETRY_AFTER,
+        lease: HEAL_LEASE,
+    }
+}
+
+/// The part of the bound a trigger may use (see the module docs).
+fn limit_of(trigger: HealTrigger) -> u32 {
+    match trigger {
+        HealTrigger::Start | HealTrigger::Command => HEALS_PER_WINDOW,
+        HealTrigger::Sweep | HealTrigger::Release => BACKGROUND_SHARE,
+    }
+}
+
+/// Tells the owner of an app that the image of a release is lost and was not rebuilt (card
+/// APP-HEAL): the server files an issue ([`IssueNotice`]). The node of the issue, if one was
+/// filed (`None`: the app has no monitoring folder).
+#[async_trait]
+pub trait ImageLossNotice: Send + Sync {
+    async fn tell(&self, heal: &ImageHeal) -> Result<Option<NodeId>>;
+}
+
+/// What a request for a rebuild found ([`AppService::request_image_heal`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HealAnswer {
+    /// A rebuild runs (this call began it, or another one did): ask again soon.
+    Rebuilding,
+    /// The registry holds the image: nothing to rebuild.
+    Present,
+    /// Nothing can be rebuilt: no node22 builder or image registry on this server, not a
+    /// release of a server runtime, or a release that no longer names the digest.
+    NotPossible,
+    /// The release's source is gone too (an earlier rebuild found it so).
+    SourceGone,
+    /// A rebuild failed a short time ago, or the tenant used its rebuilds of the window.
+    Later,
+    /// The registry could not be asked: nothing begins (fail closed).
+    Unavailable,
+}
+
+/// The end of one rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HealOutcome {
+    /// The release names the rebuilt image.
+    Done {
+        digest: String,
+    },
+    Failed {
+        reason: &'static str,
+    },
+    SourceGone {
+        reason: &'static str,
+    },
+}
+
+/// The rebuild state of one [`AppService`].
+#[derive(Default)]
+pub(crate) struct Heals {
+    notice: RwLock<Option<Arc<dyn ImageLossNotice>>>,
+    /// The service itself, for the rebuilds that run in the background
+    /// ([`AppService::bind_heals`]).
+    me: OnceLock<Weak<AppService>>,
+    /// The rebuilds this process runs (no second task for one deployment in one process; the
+    /// store's claim holds across processes).
+    running: Mutex<HashSet<(TenantId, Uuid)>>,
+    /// A one-shot command's process begins no rebuild in the background: it would end with the
+    /// process and hold its claim until the lease runs out ([`AppService::pause_background_heals`]).
+    paused: std::sync::atomic::AtomicBool,
+}
+
+/// Why the source of a release cannot be read.
+enum SourceError {
+    /// Gone or changed: no rebuild can bring the image back.
+    Gone(&'static str),
+    /// Too large for the plan now: a person must act.
+    TooLarge,
+    /// Another error (the blob store): try again later.
+    Failed,
+}
+
+/// The release a rebuild needs: a live deployment of the release history (it has an app
+/// version) of a server runtime with a recorded image, and that image's digest.
+fn rebuildable(row: &DeploymentRow) -> Option<OciDigest> {
+    if row.environment != Environment::Live || row.version_id.is_none() {
+        return None;
+    }
+    if !row
+        .manifest
+        .as_ref()
+        .is_some_and(super::deployments::node22::is_server)
+    {
+        return None;
+    }
+    OciDigest::parse(row.image_digest.as_deref()?).ok()
+}
+
+/// Reasons of a failed rebuild that a person must act on: the owner is told.
+fn tells_owner(reason: &str) -> bool {
+    matches!(
+        reason,
+        "build_failed" | "build_timed_out" | "quota_exceeded" | "archive_too_large"
+    )
+}
+
+impl AppService {
+    /// Lets the rebuilds of lost images run in the background (card APP-HEAL). `install` does
+    /// it; a service built by hand in a test runs rebuilds only after this.
+    pub fn bind_heals(self: &Arc<Self>) {
+        let _ = self.heals.me.set(Arc::downgrade(self));
+    }
+
+    /// No rebuild begins in the background in this process (a one-shot command such as
+    /// `ruum-server registry-sweep`, which ends before a build would).
+    pub fn pause_background_heals(&self) {
+        self.heals
+            .paused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Where the owner is told about a lost image that is not rebuilt (the server's issues).
+    pub fn set_image_loss_notice(&self, notice: Arc<dyn ImageLossNotice>) {
+        *self.heals.notice.write().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    }
+
+    fn loss_notice(&self) -> Option<Arc<dyn ImageLossNotice>> {
+        self.heals
+            .notice
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The hook of the sandbox directory for a start that failed with `image_not_found`:
+    /// [`Self::request_image_heal`] with the trigger `start`; true while a rebuild runs.
+    pub fn image_lost_hook(self: &Arc<Self>) -> super::sandboxes::ImageLost {
+        let me = Arc::downgrade(self);
+        Arc::new(move |row: DeploymentRow| {
+            let me = me.clone();
+            Box::pin(async move {
+                match me.upgrade() {
+                    Some(me) => {
+                        me.request_image_heal(&row, HealTrigger::Start).await
+                            == HealAnswer::Rebuilding
+                    }
+                    None => false,
+                }
+            })
+        })
+    }
+
+    /// Whether the registry holds the image of `row` (`None`: no image registry, or it did not
+    /// answer).
+    async fn image_held(&self, row: &DeploymentRow, digest: &OciDigest) -> Option<bool> {
+        let images = self.images()?;
+        let repo = ImageRepo {
+            tenant: row.tenant_id,
+            app: row.app_node_id,
+        };
+        match images.registry.contains(repo, digest).await {
+            Ok(held) => Some(held),
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
+                    deployment = %row.id, error = %e,
+                    "the registry did not answer whether an app image is lost");
+                None
+            }
+        }
+    }
+
+    /// Begins the rebuild of the lost image of the release `row` in the background, when it is
+    /// lost and the bounds allow (see the module docs). Never waits for the build.
+    pub async fn request_image_heal(
+        &self,
+        row: &DeploymentRow,
+        trigger: HealTrigger,
+    ) -> HealAnswer {
+        if self.heals.paused.load(std::sync::atomic::Ordering::SeqCst) {
+            return HealAnswer::NotPossible;
+        }
+        match self.begin_heal(row, trigger).await {
+            Ok(heal) => {
+                let Some(me) = self.heals.me.get().and_then(Weak::upgrade) else {
+                    tracing::warn!(target: "ruum::apps",
+                        "a lost app image cannot be rebuilt: the service runs no background work");
+                    // Not run: the claim ends now, so another server may try.
+                    self.end_heal(&heal, HealState::Failed, None, Some("not_bound"))
+                        .await;
+                    return HealAnswer::NotPossible;
+                };
+                let row = row.clone();
+                tokio::spawn(async move {
+                    let _ = me.run_heal(row, heal).await;
+                });
+                HealAnswer::Rebuilding
+            }
+            Err(answer) => answer,
+        }
+    }
+
+    /// The rebuild of the lost image of the release `row` now, waiting for its end (the
+    /// operator's command). `Err` with the answer when none begins.
+    pub async fn heal_image_now(
+        &self,
+        row: &DeploymentRow,
+        trigger: HealTrigger,
+    ) -> std::result::Result<HealOutcome, HealAnswer> {
+        let heal = self.begin_heal(row, trigger).await?;
+        Ok(self.run_heal(row.clone(), heal).await)
+    }
+
+    /// The live deployment of `app` (the operator's command and the staging check).
+    async fn live_release(&self, tenant: TenantId, app: NodeId) -> Result<DeploymentRow> {
+        let row = self
+            .deps
+            .store
+            .get_app(tenant, app)
+            .await?
+            .ok_or_else(|| Error::not_found("app"))?;
+        let live = row
+            .live_deployment_id
+            .ok_or_else(|| Error::not_found("live deployment"))?;
+        self.deps
+            .store
+            .get_deployment(tenant, app, live)
+            .await?
+            .ok_or_else(|| Error::not_found("live deployment"))
+    }
+
+    /// The operator's rebuild of the live image of `app` (`ruum-server image-heal <tenant>
+    /// <app>`): begins one when the image is lost and waits for its end.
+    pub async fn heal_live_image_now(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<std::result::Result<HealOutcome, HealAnswer>> {
+        let row = self.live_release(tenant, app).await?;
+        Ok(self.heal_image_now(&row, HealTrigger::Command).await)
+    }
+
+    /// For the staging check of card APP-HEAL only (`ruum-server image-heal <tenant> <app>
+    /// --drop-for-check`): deletes the live image of `app` from the registry, as a lost
+    /// registry volume would, and stops the live deployment's instances, so the next request
+    /// starts it and finds the image gone. The digest that was deleted. Needs the sweep user
+    /// of the registry (the delete right).
+    pub async fn drop_live_image_for_check(&self, tenant: TenantId, app: NodeId) -> Result<String> {
+        let images = self
+            .images()
+            .ok_or_else(|| Error::Internal("no image registry (the sweep user)".into()))?;
+        let row = self.live_release(tenant, app).await?;
+        let digest = rebuildable(&row)
+            .ok_or_else(|| Error::Internal("the live deployment has no node22 image".into()))?;
+        let repo = ImageRepo { tenant, app };
+        images
+            .registry
+            .delete(repo, &digest)
+            .await
+            .map_err(|e| Error::Internal(format!("the registry: {e}")))?;
+        let identity = WorkloadIdentity {
+            tenant,
+            app,
+            deployment: row.id,
+            environment: crate::runtime::Environment::Live,
+        };
+        let runtime = &self.deps.runtime;
+        for id in runtime
+            .instances_of(&identity)
+            .await
+            .map_err(|e| Error::Internal(format!("the runtime: {}", e.code())))?
+        {
+            runtime
+                .stop(tenant, id)
+                .await
+                .map_err(|e| Error::Internal(format!("the runtime: {}", e.code())))?;
+        }
+        tracing::warn!(target: "ruum::audit", event = "app.image_dropped_for_check",
+            %tenant, %app, deployment = %row.id, %digest,
+            "an operator deleted the live image of an app for the staging check of APP-HEAL");
+        Ok(digest.to_string())
+    }
+
+    /// The checks and the claim of a rebuild.
+    async fn begin_heal(
+        &self,
+        row: &DeploymentRow,
+        trigger: HealTrigger,
+    ) -> std::result::Result<ImageHeal, HealAnswer> {
+        let Some(digest) = rebuildable(row) else {
+            return Err(HealAnswer::NotPossible);
+        };
+        if self.node22().is_none() || self.images().is_none() {
+            return Err(HealAnswer::NotPossible);
+        }
+        // The registry decides, never the driver's error alone: a start can fail with
+        // `image_not_found` for other reasons (a driver without a registry).
+        match self.image_held(row, &digest).await {
+            Some(true) => return Err(HealAnswer::Present),
+            Some(false) => {}
+            None => return Err(HealAnswer::Unavailable),
+        }
+        if self
+            .heals
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(row.tenant_id, row.id))
+        {
+            return Err(HealAnswer::Rebuilding);
+        }
+        let begun = self
+            .deps
+            .store
+            .begin_image_heal(
+                row.tenant_id,
+                row.app_node_id,
+                row.id,
+                trigger,
+                digest.as_str(),
+                heal_bound(),
+                limit_of(trigger),
+            )
+            .await;
+        match begun {
+            Ok(HealBegin::Started(heal)) => {
+                tracing::info!(target: "ruum::audit", event = "app.image_heal_started",
+                    tenant = %row.tenant_id, app = %row.app_node_id, deployment = %row.id,
+                    heal = %heal.id, trigger = trigger.as_str(), old_digest = %digest,
+                    "the platform rebuilds the lost image of a release (actor: the app)");
+                Ok(heal)
+            }
+            Ok(HealBegin::Running) => Err(HealAnswer::Rebuilding),
+            Ok(HealBegin::Changed) => Err(HealAnswer::NotPossible),
+            Ok(HealBegin::SourceGone(heal)) => {
+                // A notice that failed before is tried again (an issue is filed once).
+                if heal.issue_node_id.is_none() {
+                    self.tell_owner(&heal).await;
+                }
+                Err(HealAnswer::SourceGone)
+            }
+            Ok(HealBegin::Waiting) => Err(HealAnswer::Later),
+            Ok(HealBegin::Bounded { count }) => {
+                tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
+                    deployment = %row.id, count, trigger = trigger.as_str(),
+                    "a lost app image waits: the space used its rebuilds of the window");
+                Err(HealAnswer::Later)
+            }
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
+                    deployment = %row.id, error = %e, "a rebuild of a lost app image could not begin");
+                Err(HealAnswer::Unavailable)
+            }
+        }
+    }
+
+    /// Runs a claimed rebuild to its end, records the end and tells the owner when a person
+    /// must act.
+    async fn run_heal(&self, row: DeploymentRow, heal: ImageHeal) -> HealOutcome {
+        let key = (row.tenant_id, row.id);
+        self.heals
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        struct Running<'a>(&'a Heals, (TenantId, Uuid));
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        let _running = Running(&self.heals, key);
+        let outcome = self.rebuild(&row, &heal).await;
+        let (state, digest, reason) = match &outcome {
+            HealOutcome::Done { digest } => (HealState::Done, Some(digest.as_str()), None),
+            HealOutcome::Failed { reason } => (HealState::Failed, None, Some(*reason)),
+            HealOutcome::SourceGone { reason } => (HealState::SourceGone, None, Some(*reason)),
+        };
+        tracing::info!(target: "ruum::audit", event = "app.image_heal_ended",
+            tenant = %row.tenant_id, app = %row.app_node_id, deployment = %row.id,
+            heal = %heal.id, state = state.as_str(), new_digest = digest.unwrap_or(""),
+            reason = reason.unwrap_or(""), "a rebuild of a lost app image ended");
+        if self.end_heal(&heal, state, digest, reason).await {
+            let tell = match &outcome {
+                HealOutcome::SourceGone { .. } => true,
+                HealOutcome::Failed { reason } => tells_owner(reason),
+                HealOutcome::Done { .. } => false,
+            };
+            if tell {
+                let ended = ImageHeal {
+                    state,
+                    reason: reason.map(str::to_owned),
+                    ..heal
+                };
+                self.tell_owner(&ended).await;
+            }
+        }
+        outcome
+    }
+
+    /// Ends the rebuild under its claim; false when the claim was lost (another server took
+    /// it over) or the store failed (the claim then runs out).
+    async fn end_heal(
+        &self,
+        heal: &ImageHeal,
+        state: HealState,
+        digest: Option<&str>,
+        reason: Option<&str>,
+    ) -> bool {
+        match self
+            .deps
+            .store
+            .end_image_heal(
+                heal.tenant_id,
+                heal.id,
+                heal.claim_token,
+                state,
+                digest,
+                reason,
+            )
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id, heal = %heal.id,
+                    "a rebuild of a lost app image ended after its claim was taken over");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id, heal = %heal.id,
+                    error = %e, "the end of a rebuild of a lost app image could not be recorded");
+                false
+            }
+        }
+    }
+
+    /// Files the owner's issue of `heal` and links it (a failure is logged; a later trigger of
+    /// a `source_gone` deployment tries again).
+    async fn tell_owner(&self, heal: &ImageHeal) {
+        let Some(notice) = self.loss_notice() else {
+            return;
+        };
+        match notice.tell(heal).await {
+            Ok(Some(issue)) => {
+                if let Err(e) = self
+                    .deps
+                    .store
+                    .set_image_heal_issue(heal.tenant_id, heal.id, issue)
+                    .await
+                {
+                    tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id,
+                        heal = %heal.id, error = %e, "the issue of a lost app image could not be linked");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id, heal = %heal.id,
+                    error = %e, "the owner of a lost app image could not be told");
+            }
+        }
+    }
+
+    /// The stored archive of `row`: the same bytes as its first build, checked against the
+    /// stored size and hash.
+    async fn stored_archive(
+        &self,
+        row: &DeploymentRow,
+    ) -> std::result::Result<bytes::Bytes, SourceError> {
+        let Ok(size) = usize::try_from(row.archive.size) else {
+            return Err(SourceError::Gone("archive_mismatch"));
+        };
+        let plan = self
+            .plan_limits(row.tenant_id)
+            .await
+            .map_err(|_| SourceError::Failed)?;
+        if row.archive.size > plan.max_archive_bytes {
+            return Err(SourceError::TooLarge);
+        }
+        let manifest = crate::blobs::Manifest::decode(
+            crate::blobs::ManifestFormat::ChunksV1,
+            &row.archive.chunks,
+        )
+        .map_err(|_| SourceError::Gone("archive_mismatch"))?;
+        let mut stream = std::pin::pin!(crate::blobs::logic::stream_chunks(
+            self.deps.blobs.clone(),
+            row.tenant_id,
+            manifest.chunks,
+            None,
+        ));
+        let mut bytes = Vec::with_capacity(size);
+        loop {
+            match stream.try_next().await {
+                Ok(Some(c)) => {
+                    if bytes.len() + c.len() > size {
+                        return Err(SourceError::Gone("archive_mismatch"));
+                    }
+                    bytes.extend_from_slice(&c);
+                }
+                Ok(None) => break,
+                Err(e) if crate::nodes::rules::is_not_found(&e) => {
+                    return Err(SourceError::Gone("source_gone"));
+                }
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
+                        deployment = %row.id, error = %e, "the archive of a release could not be read");
+                    return Err(SourceError::Failed);
+                }
+            }
+        }
+        if bytes.len() != size || *blake3::hash(&bytes).as_bytes() != row.archive.content_hash {
+            return Err(SourceError::Gone("archive_mismatch"));
+        }
+        Ok(bytes::Bytes::from(bytes))
+    }
+
+    /// The work of one rebuild (see the module docs).
+    async fn rebuild(&self, row: &DeploymentRow, heal: &ImageHeal) -> HealOutcome {
+        let tenant = row.tenant_id;
+        // A build slot of the workspace, as every build.
+        let limits = &self.deps.config.limits;
+        let deadline = tokio::time::Instant::now() + limits.build_wait;
+        let slot = loop {
+            match crate::apps::limits::BuildSlot::claim(
+                self.deps.store.clone(),
+                limits,
+                tenant,
+                row.id,
+            )
+            .await
+            {
+                Ok(Ok(slot)) => break slot,
+                Ok(Err(_)) | Err(_) if tokio::time::Instant::now() >= deadline => {
+                    return HealOutcome::Failed {
+                        reason: "build_slots_busy",
+                    };
+                }
+                _ => tokio::time::sleep(limits.build_poll).await,
+            }
+        };
+        // The room of the image and this server's push place (card REG-CAP).
+        let Ok(place) = self
+            .image_push_place(crate::apps::image_gc::IMAGE_GATE_WAIT)
+            .await
+        else {
+            return HealOutcome::Failed {
+                reason: "build_unavailable",
+            };
+        };
+        if let Err(e) = self.check_image_room(tenant, true).await {
+            return HealOutcome::Failed {
+                reason: match e {
+                    Error::Api(a) if a.code == ErrorCode::QuotaExceeded => "quota_exceeded",
+                    _ => "registry_unavailable",
+                },
+            };
+        }
+        // The release's own archive, read once a slot holds the build.
+        let archive = match self.stored_archive(row).await {
+            Ok(a) => a,
+            Err(SourceError::Gone(reason)) => return HealOutcome::SourceGone { reason },
+            Err(SourceError::TooLarge) => {
+                return HealOutcome::Failed {
+                    reason: "archive_too_large",
+                };
+            }
+            Err(SourceError::Failed) => {
+                return HealOutcome::Failed {
+                    reason: "source_unreadable",
+                };
+            }
+        };
+        let identity = WorkloadIdentity {
+            tenant,
+            app: row.app_node_id,
+            deployment: row.id,
+            environment: crate::runtime::Environment::Live,
+        };
+        let lost = slot.lost();
+        let built = tokio::select! {
+            b = self.node22_build(identity, archive) => b,
+            () = lost => return HealOutcome::Failed { reason: "build_slot_lost" },
+        };
+        drop(place);
+        drop(slot);
+        let digest = match built {
+            Ok(d) => d,
+            Err(e) => {
+                return HealOutcome::Failed { reason: e.reason };
+            }
+        };
+        // The same digest checks as a publish: the registry holds what the build reported.
+        match self.image_held(row, &digest).await {
+            Some(true) => {}
+            _ => {
+                return HealOutcome::Failed {
+                    reason: "image_not_pushed",
+                };
+            }
+        }
+        match self
+            .deps
+            .store
+            .replace_image_digest(tenant, row.id, &heal.old_digest, digest.as_str())
+            .await
+        {
+            Ok(true) => HealOutcome::Done {
+                digest: digest.to_string(),
+            },
+            Ok(false) => HealOutcome::Failed {
+                reason: "release_changed",
+            },
+            Err(_) => HealOutcome::Failed {
+                reason: "store_unavailable",
+            },
+        }
+    }
+
+    /// `409 conflict` with reason `image_rebuilding` (a release whose image the platform
+    /// rebuilds now): try again in a few minutes.
+    pub(crate) fn image_rebuilding() -> Error {
+        Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "the image of this version was lost; the platform is rebuilding it from the \
+                 version's stored source",
+            )
+            .with_hint("try again in a few minutes")
+            .with_retry_after(120)
+            .with_details(serde_json::json!({ "reason": "image_rebuilding" })),
+        )
+    }
+}
+
+// ------------------------------------------------------------------------- the owner's issue
+
+/// The fingerprint of the issue of a lost image of `deployment`: prefix `a` (distinct from the
+/// prefixes `0`, `e` and `f` of O-3a and `d` of the automatic rollback), 32 lower-case hex
+/// characters (`^[0-9a-f]{32}$`).
+pub fn heal_fingerprint(deployment: Uuid) -> String {
+    let digest = blake3::hash(format!("ruum.image_heal.v1\0{deployment}").as_bytes()).to_hex();
+    format!("a{}", &digest.as_str()[..31])
+}
+
+/// The server's [`ImageLossNotice`]: an issue in the app's monitoring folder, with the app as
+/// actor (as the automatic rollback's), once per deployment (its fingerprint).
+///
+/// It holds a copy of the server's [`crate::Services`] (its parts are shared), which holds the
+/// app service that holds this notice: the server's one set of services lives as long as the
+/// process, so the cycle costs nothing. Set it once the services are complete.
+pub struct IssueNotice {
+    services: crate::Services,
+}
+
+impl IssueNotice {
+    pub fn new(services: crate::Services) -> Self {
+        Self { services }
+    }
+}
+
+#[async_trait]
+impl ImageLossNotice for IssueNotice {
+    async fn tell(&self, heal: &ImageHeal) -> Result<Option<NodeId>> {
+        file_loss_issue(&self.services, heal).await
+    }
+}
+
+/// Files the issue of a lost image (see [`IssueNotice`]).
+pub async fn file_loss_issue(
+    services: &crate::Services,
+    heal: &ImageHeal,
+) -> Result<Option<NodeId>> {
+    use crate::issues::{IssueSource, PlatformIssue};
+    use serde_json::{Map, Value};
+    let (tenant, app) = (heal.tenant_id, heal.app_node_id);
+    let fp = heal_fingerprint(heal.deployment_id);
+    let store = services.issues.store();
+    if let Some(existing) = store.error_group(tenant, app, &fp).await? {
+        return Ok(Some(existing.node_id));
+    }
+    let Some(folder) = store.monitoring_folder(tenant, app).await? else {
+        return Ok(None);
+    };
+    let reason = heal.reason.as_deref().unwrap_or("unknown");
+    let (title, body) = if heal.state == HealState::SourceGone {
+        (
+            "The app's image is lost and its source is gone".to_string(),
+            format!(
+                "The image of the published version (deployment `{}`) is no longer in the \
+                 platform's registry, and its stored source cannot be read any more ({reason}). \
+                 The platform cannot rebuild it, so the app does not start.\n\n\
+                 Deploy the app again from its folder and publish the new version.",
+                heal.deployment_id
+            ),
+        )
+    } else {
+        (
+            "The app's image is lost and the rebuild failed".to_string(),
+            format!(
+                "The image of the published version (deployment `{}`) is no longer in the \
+                 platform's registry. The platform tried to rebuild it from the version's stored \
+                 source, and the rebuild failed ({reason}). The app does not start until an \
+                 image is there.\n\n\
+                 Check the reason: a build that fails or runs too long needs a fix in a new \
+                 version; a full image quota needs previews or apps deleted. Then deploy again \
+                 and publish, or wait: the platform tries again later.",
+                heal.deployment_id
+            ),
+        )
+    };
+    let mut fields = Map::new();
+    fields.insert("error_type".into(), Value::from("AppImageLost"));
+    fields.insert("message_template".into(), Value::from(title.clone()));
+    fields.insert("environment".into(), Value::from("live"));
+    fields.insert(
+        "app_version".into(),
+        Value::from(heal.deployment_id.to_string()),
+    );
+    fields.insert("severity".into(), Value::from("critical"));
+    let written = services
+        .issues
+        .file_platform_issue(
+            services,
+            tenant,
+            app,
+            PlatformIssue {
+                parent_id: folder,
+                source: IssueSource::Monitoring,
+                template_id: "gallery:issue-error".into(),
+                title,
+                fields,
+                body,
+                fingerprint: Some(fp),
+                parent_issue_id: None,
+                deployment_id: Some(heal.deployment_id),
+                error_reference: None,
+            },
+        )
+        .await?;
+    Ok(Some(written.value.node.id))
+}

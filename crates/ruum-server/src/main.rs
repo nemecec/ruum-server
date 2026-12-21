@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
     let mut storage_check = false;
     let mut erasure = None;
     let mut registry_sweep: Option<Option<ruum_core::TenantId>> = None;
+    let mut image_heal: Option<(ruum_core::TenantId, ruum_core::NodeId, bool)> = None;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
@@ -83,8 +84,16 @@ async fn main() -> anyhow::Result<()> {
         [cmd, tenant] if cmd == "registry-sweep" => {
             registry_sweep = Some(Some(tenant.parse::<ruum_core::TenantId>()?));
         }
+        // The rebuild of an app's lost live image now (card APP-HEAL), or, for the staging
+        // check only, the delete of that image and the stop of its instances.
+        [cmd, tenant, app] if cmd == "image-heal" => {
+            image_heal = Some((tenant.parse()?, app.parse()?, false));
+        }
+        [cmd, tenant, app, flag] if cmd == "image-heal" && flag == "--drop-for-check" => {
+            image_heal = Some((tenant.parse()?, app.parse()?, true));
+        }
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>]]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check]]"
         ),
     }
     if storage_check {
@@ -142,11 +151,42 @@ async fn main() -> anyhow::Result<()> {
         println!("{count} raw-copy keys removed");
         return Ok(());
     }
+    if let Some((tenant, app, drop)) = image_heal {
+        anyhow::ensure!(sweep_pool.is_some(), "image-heal needs persistent storage");
+        anyhow::ensure!(
+            services.apps.has_image_registry(),
+            "image-heal needs the node22 builder with RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE"
+        );
+        // This process ends with the command: no rebuild in the background.
+        services.apps.pause_background_heals();
+        if drop {
+            let digest = services.apps.drop_live_image_for_check(tenant, app).await?;
+            println!(
+                "deleted the live image {digest} and stopped its instances; the next request rebuilds it"
+            );
+            return Ok(());
+        }
+        return match services.apps.heal_live_image_now(tenant, app).await? {
+            Ok(ruum_core::apps::image_heal::HealOutcome::Done { digest }) => {
+                println!("rebuilt: the live deployment now names {digest}");
+                Ok(())
+            }
+            Ok(other) => anyhow::bail!("the rebuild did not end well: {other:?}"),
+            Err(ruum_core::apps::image_heal::HealAnswer::Present) => {
+                println!("the live image is in the registry: nothing to rebuild");
+                Ok(())
+            }
+            Err(answer) => anyhow::bail!("no rebuild began: {answer:?}"),
+        };
+    }
     if let Some(tenant) = registry_sweep {
         anyhow::ensure!(
             sweep_pool.is_some(),
             "registry-sweep needs persistent storage"
         );
+        // This process ends with the command: no rebuild of a lost image in the background
+        // (card APP-HEAL; the serving servers' sweep begins them).
+        services.apps.pause_background_heals();
         anyhow::ensure!(
             services.apps.has_image_registry(),
             "registry-sweep needs the node22 builder with RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE"
@@ -156,8 +196,8 @@ async fn main() -> anyhow::Result<()> {
             None => services.apps.sweep_images_all().await?,
         };
         println!(
-            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed, {} deletes failed, {} repositories held (missing tenant or app row; see the log)",
-            r.deleted, r.bytes, r.erased, r.marked, r.failed, r.delete_failed, r.held
+            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed, {} deletes failed, {} repositories held (missing tenant or app row; see the log), {} lost release images rebuilding",
+            r.deleted, r.bytes, r.erased, r.marked, r.failed, r.delete_failed, r.held, r.rebuilding
         );
         anyhow::ensure!(
             r.failed == 0 && r.delete_failed == 0,

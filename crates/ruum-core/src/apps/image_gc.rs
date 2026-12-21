@@ -108,6 +108,14 @@ pub const TOTAL_MAX_AGE: Duration = Duration::from_secs(60);
 /// base image); with the largest build output it is the room a build needs.
 pub const BASE_ALLOWANCE: u64 = 64 * 1024 * 1024;
 
+/// The most kept rows without a listed image that one sweep asks the registry about per tenant
+/// (card APP-HEAL).
+pub const HEAL_CHECKS_PER_SWEEP: usize = 20;
+
+/// The most rebuilds of lost images that one sweep begins per tenant (card APP-HEAL); the
+/// tenant's bound of rebuilds holds on top of it ([`super::image_heal::BACKGROUND_SHARE`]).
+pub const HEALS_PER_SWEEP: u64 = 2;
+
 /// How long the sweep waits for the live switch of an app; a busy app waits for the next sweep.
 pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
 
@@ -217,7 +225,7 @@ impl ImageRoom {
 
 /// The app images of the server: the registry, the limits and the last measure of all tenants.
 pub(crate) struct Images {
-    registry: Arc<dyn ImageRegistry>,
+    pub(super) registry: Arc<dyn ImageRegistry>,
     room: ImageRoom,
     total: std::sync::Mutex<Option<(u64, Instant)>>,
     /// The repositories of an app whose row is missing, with the time the periodic sweep of
@@ -249,6 +257,8 @@ pub struct ImageSweepReport {
     /// deleted tenant's (only `ruum-server registry-sweep <tenant>` erases them), an app's
     /// within its grace time, or all of them when the sweep found more than [`GHOST_BRAKE`].
     pub held: u64,
+    /// Releases whose lost image this sweep began to rebuild (card APP-HEAL).
+    pub rebuilding: u64,
 }
 
 impl std::ops::AddAssign for ImageSweepReport {
@@ -260,6 +270,7 @@ impl std::ops::AddAssign for ImageSweepReport {
         self.failed += o.failed;
         self.delete_failed += o.delete_failed;
         self.held += o.held;
+        self.rebuilding += o.rebuilding;
     }
 }
 
@@ -741,7 +752,81 @@ impl AppService {
             store.mark_images_swept(tenant, &marked).await?;
             report.marked += marked.len() as u64;
         }
+        report.rebuilding += self.heal_lost_releases(tenant, &listed, &rows).await;
         Ok(report)
+    }
+
+    /// The sweep's own inventory of lost images (card APP-HEAL): a kept row whose recorded
+    /// digest the listing does not hold is read; a release of the release history among them
+    /// begins a rebuild ([`AppService::request_image_heal`], which asks the registry itself, so
+    /// an image pushed without a tag before card REG-CAP counts as held). The live deployment
+    /// goes first, then the newest. At most [`HEAL_CHECKS_PER_SWEEP`] rows are asked about and
+    /// [`HEALS_PER_SWEEP`] rebuilds begin per tenant and sweep. The count of rebuilds begun.
+    async fn heal_lost_releases(
+        &self,
+        tenant: TenantId,
+        listed: &[(ImageRepo, Vec<StoredImage>)],
+        rows: &[ImageDeployment],
+    ) -> u64 {
+        if self.node22().is_none() {
+            return 0;
+        }
+        let held: HashSet<(NodeId, OciDigest)> = listed
+            .iter()
+            .flat_map(|(r, found)| found.iter().map(move |i| (r.app, i.digest.clone())))
+            .collect();
+        let mut lost = Vec::new();
+        for r in rows.iter().filter(|r| r.keep) {
+            let Some(d) = r
+                .image_digest
+                .as_deref()
+                .and_then(|d| OciDigest::parse(d).ok())
+            else {
+                continue;
+            };
+            if held.contains(&(r.app_node_id, d)) {
+                continue;
+            }
+            match self
+                .deps
+                .store
+                .get_deployment(tenant, r.app_node_id, r.id)
+                .await
+            {
+                Ok(Some(dep))
+                    if dep.environment == super::store::Environment::Live
+                        && dep.version_id.is_some() =>
+                {
+                    lost.push(dep);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(%tenant, deployment = %r.id, error = %e,
+                        "the sweep could not read a release whose image it did not list");
+                }
+            }
+        }
+        lost.sort_by_key(|d| {
+            (
+                d.state != super::store::DeploymentState::Live,
+                std::cmp::Reverse(d.created_at),
+            )
+        });
+        let mut begun = 0u64;
+        for dep in lost.into_iter().take(HEAL_CHECKS_PER_SWEEP) {
+            if begun >= HEALS_PER_SWEEP {
+                break;
+            }
+            let answer = self
+                .request_image_heal(&dep, super::store::HealTrigger::Sweep)
+                .await;
+            if answer == super::image_heal::HealAnswer::Rebuilding {
+                tracing::info!(%tenant, app = %dep.app_node_id, deployment = %dep.id,
+                    "the sweep found the image of a release lost: it is rebuilt");
+                begun += 1;
+            }
+        }
+        begun
     }
 
     /// The sweep of every tenant that has a repository (see the module docs): the periodic

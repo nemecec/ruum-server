@@ -715,6 +715,133 @@ pub struct ImageDeployment {
     pub in_flight: bool,
 }
 
+/// What started a rebuild of a lost app image (card APP-HEAL, `app_image_heals.trigger`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HealTrigger {
+    /// A start of the deployment's sandbox failed with `image_not_found`.
+    Start,
+    /// The sweep of app images found the image of a kept release missing.
+    Sweep,
+    /// A rollback (or a publish) to a release whose image is missing.
+    Release,
+    /// An operator's `ruum-server image-heal` command.
+    Command,
+}
+
+impl HealTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Sweep => "sweep",
+            Self::Release => "release",
+            Self::Command => "command",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "start" => Self::Start,
+            "sweep" => Self::Sweep,
+            "release" => Self::Release,
+            "command" => Self::Command,
+            other => return Err(Error::Internal(format!("unknown heal trigger {other:?}"))),
+        })
+    }
+}
+
+/// The state of a rebuild of a lost app image (card APP-HEAL, `app_image_heals.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HealState {
+    /// It runs under its claim (`claimed_until`).
+    Running,
+    /// The image is back: the deployment names the new digest.
+    Done,
+    /// It failed for a reason that may pass (a busy builder, the registry, a build error); a
+    /// later trigger may try again after [`HealBound::retry_after`].
+    Failed,
+    /// The stored source of the deployment is gone or does not match its checksum: no rebuild
+    /// can bring the image back, and none is tried again.
+    SourceGone,
+}
+
+impl HealState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::SourceGone => "source_gone",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "running" => Self::Running,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "source_gone" => Self::SourceGone,
+            other => return Err(Error::Internal(format!("unknown heal state {other:?}"))),
+        })
+    }
+}
+
+/// One row of `app_image_heals` (card APP-HEAL): the audit record of one rebuild of a lost app
+/// image by the platform (actor: the app, no person).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageHeal {
+    pub tenant_id: TenantId,
+    pub id: Uuid,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub trigger: HealTrigger,
+    pub state: HealState,
+    /// The digest the deployment named when the rebuild began (its lost image).
+    pub old_digest: String,
+    /// The digest of the rebuilt image (`done` only).
+    pub new_digest: Option<String>,
+    /// A machine-readable reason of `failed` and `source_gone` (`snake_case`).
+    pub reason: Option<String>,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+    /// The token of the claim of a `running` rebuild: only its holder ends it.
+    pub claim_token: Uuid,
+    /// The issue that told the app's owner (`source_gone`, or a `failed` that needs a person).
+    pub issue_node_id: Option<NodeId>,
+}
+
+/// The bounds of [`AppStore::begin_image_heal`] (card APP-HEAL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealBound {
+    /// The window of the count of rebuilds per tenant.
+    pub window: std::time::Duration,
+    /// The most rebuilds of the tenant that may begin in one window (every begun one counts,
+    /// also one that failed or was abandoned).
+    pub max: u32,
+    /// How long after a `failed` rebuild of a deployment the next one may begin.
+    pub retry_after: std::time::Duration,
+    /// How long a `running` rebuild holds its claim; after it another may take over.
+    pub lease: std::time::Duration,
+}
+
+/// The answer of [`AppStore::begin_image_heal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HealBegin {
+    /// This caller holds the new `running` row and does the rebuild.
+    Started(ImageHeal),
+    /// Another rebuild of the deployment runs under a live claim.
+    Running,
+    /// The deployment no longer names `old_digest` as a release (a rebuild ended, or the row
+    /// is not a release of the release history): nothing to do.
+    Changed,
+    /// A rebuild of the deployment found its source gone (the row of that rebuild): no
+    /// rebuild begins again.
+    SourceGone(ImageHeal),
+    /// A rebuild of the deployment failed less than [`HealBound::retry_after`] ago.
+    Waiting,
+    /// The tenant began `count` rebuilds in the window, at least the bound.
+    Bounded { count: u32 },
+}
+
 /// The times of [`AppStore::image_deployments`] (card REG-CAP).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageClock {
@@ -1997,6 +2124,60 @@ pub trait AppStore: Send + Sync {
     /// `app_release_starts`. [`RELEASE_START_COMPAT`] after its migration was installed; `None`
     /// when the store has no migration record (the memory store: never).
     async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>>;
+
+    /// Begins a rebuild of the lost image of a release (card APP-HEAL), in one unit under the
+    /// tenant's lock of rebuilds (Postgres: one transaction with an advisory lock): the
+    /// deployment `deployment` of `app` must be a release of the release history (it has an app
+    /// version) that names `old_digest`, else [`HealBegin::Changed`]. Its last rebuild decides
+    /// next: a `running` one under a live claim is [`HealBegin::Running`]; one whose claim ran
+    /// out ends `failed` (`abandoned`) here; a `source_gone` one is [`HealBegin::SourceGone`];
+    /// a `failed` one that ended less than `bound.retry_after` ago is [`HealBegin::Waiting`].
+    /// Then the tenant's rebuilds that began in `bound.window` are counted: at `limit` (at most
+    /// `bound.max`) or more, [`HealBegin::Bounded`]. Otherwise a new `running` row with a new
+    /// claim token, held for `bound.lease`, is [`HealBegin::Started`]. No permission check.
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_image_heal(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        trigger: HealTrigger,
+        old_digest: &str,
+        bound: HealBound,
+        limit: u32,
+    ) -> Result<HealBegin>;
+
+    /// Ends the `running` rebuild `id` of the tenant that `token` claimed, with `state` (not
+    /// `running`), the new digest (`done`) and a reason. False when the row is not `running`
+    /// or another claim holds it (nothing changes then).
+    async fn end_image_heal(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        token: Uuid,
+        state: HealState,
+        new_digest: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool>;
+
+    /// Records the issue that told the owner about the rebuild `id` of the tenant.
+    async fn set_image_heal_issue(&self, tenant: TenantId, id: Uuid, issue: NodeId) -> Result<()>;
+
+    /// The rebuilds of the tenant's deployment `deployment`, newest first (the audit record;
+    /// tests and the operator's command). No permission check.
+    async fn image_heals(&self, tenant: TenantId, deployment: Uuid) -> Result<Vec<ImageHeal>>;
+
+    /// Moves a release of the release history (a row with an app version) from its lost image
+    /// `old` to the rebuilt image `new` (card APP-HEAL): only while it still names `old`. Its
+    /// sweep marks are cleared (the new image is kept as the row is). False otherwise (also
+    /// for another tenant's row). `new` is checked as [`check_image_digest`].
+    async fn replace_image_digest(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        old: &str,
+        new: &str,
+    ) -> Result<bool>;
 }
 
 /// The name of the migration that brings `app_release_starts`, as sqlx records it (the file name

@@ -3769,6 +3769,218 @@ impl AppStore for PgAppStore {
         tx.commit().await?;
         Ok(())
     }
+
+    async fn begin_image_heal(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        trigger: HealTrigger,
+        old_digest: &str,
+        bound: HealBound,
+        limit: u32,
+    ) -> Result<HealBegin> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // One begin of a tenant at a time (card APP-HEAL): the count of the window and the
+        // insert see every other begin, on every server replica.
+        let now = lock_workspace_limit(&mut tx, "image_heal", tenant).await?;
+        let names: Option<bool> = sqlx::query_scalar(
+            "select true from app_deployments where tenant_id = $1 and id = $2 \
+             and app_node_id = $3 and version_id is not null and image_digest = $4 for update",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(app.0)
+        .bind(old_digest)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if names.is_none() {
+            tx.commit().await?;
+            return Ok(HealBegin::Changed);
+        }
+        let last = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {IMAGE_HEAL_COLUMNS}, claimed_until from app_image_heals \
+             where tenant_id = $1 and deployment_id = $2 order by started_at desc, id desc limit 1"
+        )))
+        .bind(tenant)
+        .bind(deployment)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(r) = &last {
+            let h = image_heal_row(r)?;
+            let until: OffsetDateTime = r.try_get("claimed_until")?;
+            match h.state {
+                HealState::Running if until > now => {
+                    tx.commit().await?;
+                    return Ok(HealBegin::Running);
+                }
+                HealState::Running => {
+                    sqlx::query(
+                        "update app_image_heals set state = 'failed', reason = 'abandoned', \
+                         ended_at = $3 where tenant_id = $1 and id = $2 and state = 'running'",
+                    )
+                    .bind(tenant)
+                    .bind(h.id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                HealState::SourceGone => {
+                    tx.commit().await?;
+                    return Ok(HealBegin::SourceGone(h));
+                }
+                HealState::Failed if h.ended_at.is_some_and(|e| e + bound.retry_after > now) => {
+                    tx.commit().await?;
+                    return Ok(HealBegin::Waiting);
+                }
+                _ => {}
+            }
+        }
+        let count: i64 = sqlx::query_scalar(
+            "select count(*) from app_image_heals where tenant_id = $1 \
+             and started_at > $2 - make_interval(secs => $3)",
+        )
+        .bind(tenant)
+        .bind(now)
+        .bind(interval_secs(bound.window))
+        .fetch_one(&mut *tx)
+        .await?;
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if count >= limit.min(bound.max) {
+            tx.commit().await?;
+            return Ok(HealBegin::Bounded { count });
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into app_image_heals (tenant_id, id, app_node_id, deployment_id, trigger, \
+             state, old_digest, started_at, claim_token, claimed_until) \
+             values ($1, $2, $3, $4, $5, 'running', $6, $7, $8, \
+              $7 + make_interval(secs => $9)) \
+             returning {IMAGE_HEAL_COLUMNS}"
+        )))
+        .bind(tenant)
+        .bind(Uuid::now_v7())
+        .bind(app.0)
+        .bind(deployment)
+        .bind(trigger.as_str())
+        .bind(old_digest)
+        .bind(now)
+        .bind(Uuid::now_v7())
+        .bind(interval_secs(bound.lease))
+        .fetch_one(&mut *tx)
+        .await?;
+        let heal = image_heal_row(&row)?;
+        tx.commit().await?;
+        Ok(HealBegin::Started(heal))
+    }
+
+    async fn end_image_heal(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        token: Uuid,
+        state: HealState,
+        new_digest: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool> {
+        if state == HealState::Running {
+            return Err(Error::Internal("a rebuild cannot end as running".into()));
+        }
+        if let Some(d) = new_digest {
+            super::check_image_digest(d)?;
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_image_heals set state = $4, new_digest = $5, reason = $6, \
+             ended_at = now() \
+             where tenant_id = $1 and id = $2 and claim_token = $3 and state = 'running'",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(token)
+        .bind(state.as_str())
+        .bind(new_digest)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn set_image_heal_issue(&self, tenant: TenantId, id: Uuid, issue: NodeId) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_image_heals set issue_node_id = $3 where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(issue.0)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn image_heals(&self, tenant: TenantId, deployment: Uuid) -> Result<Vec<ImageHeal>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {IMAGE_HEAL_COLUMNS} from app_image_heals \
+             where tenant_id = $1 and deployment_id = $2 order by started_at desc, id desc"
+        )))
+        .bind(tenant)
+        .bind(deployment)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(image_heal_row).collect()
+    }
+
+    async fn replace_image_digest(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        old: &str,
+        new: &str,
+    ) -> Result<bool> {
+        super::check_image_digest(new)?;
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_deployments set image_digest = $4, image_swept_at = null, \
+             image_unkept_at = null \
+             where tenant_id = $1 and id = $2 and version_id is not null and image_digest = $3",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+}
+
+/// The columns of an `app_image_heals` row ([`image_heal_row`], card APP-HEAL).
+const IMAGE_HEAL_COLUMNS: &str = "tenant_id, id, app_node_id, deployment_id, trigger, state, \
+    old_digest, new_digest, reason, started_at, ended_at, claim_token, issue_node_id";
+
+fn image_heal_row(r: &PgRow) -> Result<ImageHeal> {
+    let trigger: String = r.try_get("trigger")?;
+    let state: String = r.try_get("state")?;
+    Ok(ImageHeal {
+        tenant_id: r.try_get("tenant_id")?,
+        id: r.try_get("id")?,
+        app_node_id: r.try_get("app_node_id")?,
+        deployment_id: r.try_get("deployment_id")?,
+        trigger: HealTrigger::parse(&trigger)?,
+        state: HealState::parse(&state)?,
+        old_digest: r.try_get("old_digest")?,
+        new_digest: r.try_get("new_digest")?,
+        reason: r.try_get("reason")?,
+        started_at: r.try_get("started_at")?,
+        ended_at: r.try_get("ended_at")?,
+        claim_token: r.try_get("claim_token")?,
+        issue_node_id: r.try_get("issue_node_id")?,
+    })
 }
 
 const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \

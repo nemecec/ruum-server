@@ -161,6 +161,17 @@ pub type SpecMaker =
 pub type SecretChanges =
     Arc<dyn Fn(TenantId, crate::ids::NodeId) -> BoxFuture<'static, Option<i64>> + Send + Sync>;
 
+/// Called when a start of a deployment failed with `image_not_found` (card APP-HEAL,
+/// [`crate::apps::AppService::image_lost_hook`]): true while the platform rebuilds the image,
+/// so the directory answers `starting` (the gateway's starting page, which no automatic
+/// rollback counts) instead of `not_running`, and starts nothing for the key during
+/// [`HEALING_CACHE`].
+pub type ImageLost = Arc<dyn Fn(DeploymentRow) -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// How long a process answers `starting` for a key whose image is being rebuilt without trying
+/// a start again (card APP-HEAL): the gateway asks again and again while it holds a request.
+pub const HEALING_CACHE: Duration = Duration::from_secs(5);
+
 /// Whether a manifest runs in a sandbox: a `runtime` that is not `static`.
 pub fn is_sandbox(manifest: Option<&Value>) -> bool {
     manifest
@@ -355,6 +366,8 @@ enum Flight {
     NotRunning,
     /// The workspace limit refused the start or the wake (card LIM-1).
     OverLimit,
+    /// The image is gone and the platform rebuilds it (card APP-HEAL).
+    Healing,
 }
 
 type SharedFlight = Shared<BoxFuture<'static, Flight>>;
@@ -378,6 +391,9 @@ struct Slot {
     /// Until when this process answers `over_limit` for the key without asking the store
     /// ([`OVER_LIMIT_CACHE`]).
     refused_until: Option<tokio::time::Instant>,
+    /// Until when this process answers `starting` for the key while its image is rebuilt
+    /// ([`HEALING_CACHE`], card APP-HEAL).
+    healing_until: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -399,6 +415,8 @@ struct Inner {
     lease: Duration,
     /// The workspace limit (card LIM-1); `None`: no limit (tests, a server without it).
     limit: Option<SandboxLimit>,
+    /// The rebuild of a lost image (card APP-HEAL); `None`: a lost image is `not_running`.
+    image_lost: Option<ImageLost>,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -421,6 +439,7 @@ impl SandboxDirectory {
                 wait: WAKE_WAIT,
                 lease: SLOT_LEASE,
                 limit: None,
+                image_lost: None,
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -460,6 +479,12 @@ impl SandboxDirectory {
     /// Applies the workspace limit on running sandboxes (card LIM-1; see the module docs).
     pub fn with_limit(self, limit: SandboxLimit) -> Self {
         self.rebuild(|i| i.limit = Some(limit))
+    }
+
+    /// Asks `lost` to rebuild the image of a deployment whose start failed with
+    /// `image_not_found` (card APP-HEAL; see [`ImageLost`]).
+    pub fn with_image_lost(self, lost: ImageLost) -> Self {
+        self.rebuild(|i| i.image_lost = Some(lost))
     }
 
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
@@ -719,6 +744,10 @@ impl SandboxDirectory {
             if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.refused(&key) {
                 return Ok(UpstreamAnswer::OverLimit);
             }
+            // Its image is being rebuilt (card APP-HEAL): no start until the cache ends.
+            if matches!(action, Action::Start(_)) && self.inner.healing(&key) {
+                return Ok(UpstreamAnswer::Starting);
+            }
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
                 continue;
             };
@@ -726,6 +755,7 @@ impl SandboxDirectory {
                 Err(_) => UpstreamAnswer::Starting,
                 Ok(Flight::NotRunning) => UpstreamAnswer::NotRunning,
                 Ok(Flight::OverLimit) => UpstreamAnswer::OverLimit,
+                Ok(Flight::Healing) => UpstreamAnswer::Starting,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
                 Ok(Flight::Status(st)) => match st.state {
                     InstanceState::Running => self.inner.ready(q, &st).await,
@@ -974,6 +1004,23 @@ impl Inner {
         slots.entry(*key).or_default().refused_until =
             Some(tokio::time::Instant::now() + OVER_LIMIT_CACHE);
         Flight::OverLimit
+    }
+
+    /// Whether the key's image is being rebuilt, as this process last heard within
+    /// [`HEALING_CACHE`] (card APP-HEAL).
+    fn healing(&self, key: &Key) -> bool {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        slots
+            .get(key)
+            .and_then(|s| s.healing_until)
+            .is_some_and(|t| t > tokio::time::Instant::now())
+    }
+
+    fn note_healing(&self, key: &Key) -> Flight {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        slots.entry(*key).or_default().healing_until =
+            Some(tokio::time::Instant::now() + HEALING_CACHE);
+        Flight::Healing
     }
 
     /// Whether the key was refused by the workspace limit within [`OVER_LIMIT_CACHE`].
@@ -1295,6 +1342,14 @@ impl Inner {
             Err(e) => {
                 // The guard gives the slot up; the next replica asks the driver.
                 tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox start failed");
+                // A lost image of a release is rebuilt by the platform (card APP-HEAL): the
+                // hook checks the registry itself before anything begins.
+                if matches!(e, RuntimeError::ImageNotFound { .. })
+                    && let Some(lost) = &self.image_lost
+                    && lost(row.clone()).await
+                {
+                    return (self.note_healing(&key), None);
+                }
                 return (Flight::NotRunning, None);
             }
         };
@@ -2208,6 +2263,89 @@ mod tests {
             d.upstream(&query(&row_b, AppEnv::Preview)).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
+    }
+
+    /// Card APP-HEAL: a start that finds the image gone asks the image-lost hook. While the
+    /// hook says a rebuild runs, the answer is `starting` (never `not_running`, which the
+    /// automatic rollback would count), and for [`HEALING_CACHE`] the next requests start
+    /// nothing and ask nothing. A hook that rebuilds nothing leaves `not_running`; without a
+    /// hook it is `not_running` as before.
+    #[tokio::test]
+    async fn a_lost_image_answers_starting_while_it_is_rebuilt() {
+        use crate::runtime::images::{ImageRegistry, ImageRepo};
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        // The image is lost.
+        assert!(
+            w.registry
+                .delete(
+                    ImageRepo {
+                        tenant: a.tenant,
+                        app: a.app
+                    },
+                    &digest()
+                )
+                .await
+                .unwrap()
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let hook = |rebuilds: bool| -> ImageLost {
+            let asked = asked.clone();
+            let want = row.id;
+            Arc::new(move |r: DeploymentRow| {
+                assert_eq!(
+                    r.id, want,
+                    "the hook gets the deployment whose start failed"
+                );
+                asked.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { rebuilds })
+            })
+        };
+        // Without a hook: not running.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plain = w.directory(Some(counting_spec(calls.clone())));
+        assert_eq!(
+            plain.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+            UpstreamAnswer::NotRunning
+        );
+        // A hook that rebuilds nothing: not running, asked once per start.
+        let none = w
+            .directory(Some(counting_spec(calls.clone())))
+            .with_image_lost(hook(false));
+        assert_eq!(
+            none.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+            UpstreamAnswer::NotRunning
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // A hook that rebuilds: starting, and the next requests within the cache start nothing.
+        let healing = w
+            .directory(Some(counting_spec(calls.clone())))
+            .with_image_lost(hook(true));
+        assert_eq!(
+            healing.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+            UpstreamAnswer::Starting
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let starts = w.driver.starts.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(
+                healing.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+                UpstreamAnswer::Starting
+            );
+        }
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), starts);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // The image is back: after the cache the next request starts it.
+        w.registry.push(&identity_of(&row), &digest());
+        tokio::time::sleep(HEALING_CACHE + Duration::from_millis(100)).await;
+        assert!(matches!(
+            healing.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
