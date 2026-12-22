@@ -1489,6 +1489,9 @@ impl Runner {
         let d = loop {
             // Right before each try (the archive check above can take a while).
             self.still_active().await?;
+            s.usage
+                .check_cap(ctx.tenant, crate::apps::store::Environment::Preview)
+                .map_err(start_failed)?;
             match s.apps.create_deployment(&ctx, app, req()).await {
                 Ok(d) => break d,
                 Err(Error::Api(a))

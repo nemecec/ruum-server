@@ -175,7 +175,10 @@ async fn main() -> anyhow::Result<()> {
             shutdown::signal().await;
             stop_handle.stop();
         });
-        return telemetry::run(&config.telemetry, &services, stop).await;
+        let ended = telemetry::run(&config.telemetry, &services, stop).await;
+        // The meters since the last pass (card I-8).
+        services.usage.stop().await;
+        return ended;
     }
     // A wrong object storage setting stops a serving process here, not at the first upload
     // (card S3-EP).
@@ -207,6 +210,13 @@ async fn main() -> anyhow::Result<()> {
         services.clone(),
         ruum_core::issues::reports::SWEEP_EVERY,
     ));
+    // The usage of apps: request counts, hard caps and the storage snapshot (card I-8).
+    tokio::spawn(
+        services
+            .usage
+            .clone()
+            .run(ruum_core::usage::service::PASS_EVERY),
+    );
     // Automatic rollback after a publish on server-side signals (card W-3c).
     tokio::spawn(ruum_core::apps::rollback::run_watcher(
         services.clone(),
@@ -395,7 +405,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let servers =
         async move { tokio::try_join!(platform, dav, internal, supervisor, builds).map(|_| ()) };
-    match shutdown::drain(servers, stop, grace).await? {
+    let drained = shutdown::drain(servers, stop, grace).await;
+    // The meters since the last pass (card I-8).
+    services.usage.stop().await;
+    match drained? {
         shutdown::Drained::Ended | shutdown::Drained::Clean => {
             tracing::info!("every connection is closed; bye")
         }

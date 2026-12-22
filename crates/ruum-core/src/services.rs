@@ -74,6 +74,9 @@ pub struct Services {
     pub databases: Arc<DatabaseService>,
     /// The provider `ruum.webapp` and the app operations of card W-1 (`crate::apps::install`).
     pub apps: Arc<crate::apps::AppService>,
+    /// The stored usage of the apps and the hard caps (card I-8), over the store that
+    /// `crate::apps::install` got.
+    pub usage: Arc<crate::usage::UsageService>,
     /// Where the instances of sandbox deployments run, for the gateway's `upstream` route (card
     /// G-1b). `None` until the Docker wiring (I-4) gives one: the route then answers
     /// `not_running` and the gateway shows its status page (fail closed).
@@ -228,6 +231,7 @@ impl Services {
                 .expect("the database provider registers");
         let app_parts = crate::apps::AppParts::memory(Some(journal.clone()));
         let secret_store = app_parts.secrets.clone();
+        let metering = app_parts.metering.clone();
         let apps = crate::apps::build(
             nodes.clone(),
             authz.clone(),
@@ -328,6 +332,7 @@ impl Services {
             typed_nodes: typed,
             providers,
             databases,
+            usage: Arc::new(crate::usage::UsageService::new(metering, apps.clone())),
             apps,
             sandboxes: None,
             workload_tokens: None,

@@ -1455,6 +1455,33 @@ space's hard cap, then it is `suspended` (reason `over_limit`). `AppUsage` has `
 code, and placeholders until the cost agent has staging costs (21.4); prices are a decision of the
 person.
 
+**The stored usage** (card I-8, run 41; migration 0047; provisional). `crates/ruum-core/src/usage/`:
+every server process adds its meters up in memory (`BufferedSink`) and writes them every 5
+minutes and when it stops, as one batch per space. So a request costs an addition in memory, and
+an app one row per meter, payer and hour (`app_usage_hours`). The payer is the app, a user or an
+agent with its user; any other principal is refused, so no visitor reaches a meter. Builds,
+checks, migrations and certificates are stored one by one too (`app_usage_events`). A batch has
+an ID and counts once, also when it is sent again. A process that crashes loses at most 5 minutes
+(an undercount).
+
+- **Sources**: the runtime driver and the builder (`RuntimeMeter`: live to the app, previews and
+  builds to the deployer of the deployment), the egress proxy (`GET /v1/usage`, both directions),
+  the telemetry pipeline, migrations and certificates. Requests come from the counts that the
+  gateways report already (`app_gateway_metrics`, live deployments only): each pass **sets** the
+  counters of this hour and the last one, so any number of replicas may run it. Storage is one
+  measurement a day per space (`app_storage_days`: static objects, images, kept archives), because
+  the static objects are shared by content between the apps of a space.
+- **`Usage.apps`** of `getLimits` is the current month (UTC), a few minutes behind.
+  `instance_seconds` holds live apps and previews. `check_seconds` is 0 until a card runs
+  headless checks. App event messages are not metered yet.
+- **Hard caps** (`usage/caps.rs`): per meter one cap for the previews and one for the space. At
+  the first, previews answer `over_limit` (`503`), their instances stop and
+  `createAppDeployment` answers `403 plan_limit_reached`. At the second, the live apps are
+  `suspended` (reason `over_limit`) too, and a publish or a rollback is refused. Nothing is
+  deleted; the apps serve again when the space is below its caps (a new month, a higher cap or
+  none). **Every cap is off for every plan**: the design gives no numbers, and no app may stop
+  because of a guessed limit. Each replica compares the stored sums with the caps every 5 minutes.
+
 **Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
 0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox
 instances that run or start, live and previews together, and `RUUM_WORKSPACE_MAX_BUILDS` (default

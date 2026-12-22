@@ -887,6 +887,10 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
     assert_eq!(limits.status, StatusCode::OK, "{:?}", limits.body);
     assert_eq!(limits.body["plan"], "personal");
     assert_eq!(limits.body["limits"]["agents"], 10);
+    // `Usage.apps` (card I-8) is there for a space without apps too.
+    let apps = &limits.body["usage"]["apps"];
+    assert_eq!(apps["apps"], 0);
+    assert_eq!(apps["storage_bytes"], 0);
     assert_eq!(plan_of(&w, jaan_home).await, "free", "another space stays");
 
     // Mari's activity log has the entry; Jaan's has none.

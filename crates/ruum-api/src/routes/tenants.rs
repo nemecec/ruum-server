@@ -379,6 +379,8 @@ pub async fn get_limits(
     let mut usage = state.services.tenants.usage(&ctx).await?;
     // C-21: the databases of the tenant, from the databases area.
     usage.databases = Some(state.services.databases.usage(ctx.tenant).await?);
+    // Card I-8: the use of the apps in the current month.
+    usage.apps = Some(state.services.usage.app_usage(ctx.tenant).await?);
     let tenant = state.services.tenants.get(&ctx).await?;
     let limits = tenant_limits(tenant.plan, usage.members);
     Ok(Json(json!({

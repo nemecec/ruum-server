@@ -1732,5 +1732,6 @@ async fn usage_in(conn: &mut PgConnection, tenant: TenantId) -> Result<Usage> {
         agents: r.try_get::<i64, _>("agents")? as u32,
         members,
         databases: None,
+        apps: None,
     })
 }

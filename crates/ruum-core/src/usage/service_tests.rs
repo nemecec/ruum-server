@@ -1,0 +1,561 @@
+//! The usage service over the in-memory services, with the memory and the Postgres usage store:
+//! who pays for the runtime's use, `AppUsage`, the storage snapshot, and the order of the caps.
+
+use super::caps::{CapLevel, MeterCaps, UsageCaps};
+use super::memory::MemoryUsageStore;
+use super::postgres::PgUsageStore;
+use super::runtime::{EgressHour, EgressUsage};
+use super::service::OVER_LIMIT;
+use super::store::{Counter, Payer, UsageStore};
+use super::*;
+use crate::Services;
+use crate::actor::{Context, PrincipalRef};
+use crate::apps::store::{
+    Archive, DeploymentRow, DeploymentSource, DeploymentState, Environment, NewDeployment,
+};
+use crate::error::ErrorCode;
+use crate::identity::VerifiedLogin;
+use crate::ids::{PrincipalId, UserId};
+use crate::nodes::OnConflict;
+use crate::providers::ProviderState;
+use crate::runtime::{
+    self, ImageRef, InstanceId, InstanceState, Limits, MemoryDriver, MemoryRegistry, OciDigest,
+    RuntimeDriver, RuntimeUsage, RuntimeUsageSink, SecretValue, ServiceSpec, WorkloadIdentity,
+    WorkloadKind, WorkloadSpec,
+};
+use crate::tenants::Plan;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct World {
+    s: Services,
+    parts: UsageParts,
+    registry: Arc<MemoryRegistry>,
+    driver: Arc<MemoryDriver>,
+}
+
+#[derive(Clone, Copy)]
+struct Space {
+    tenant: TenantId,
+    owner: UserId,
+    root: NodeId,
+}
+
+impl Space {
+    fn ctx(&self) -> Context {
+        Context {
+            tenant: self.tenant,
+            actor: Actor::user(self.owner),
+            scope: None,
+            idempotency_key: None,
+        }
+    }
+}
+
+fn world(store: Arc<dyn UsageStore>) -> World {
+    let (mut s, handles) = Services::in_memory_with_handles();
+    let mut parts = crate::apps::AppParts::memory(Some(handles.journal.clone()));
+    let metering = UsageParts::new(store);
+    let registry = MemoryRegistry::new();
+    let driver = Arc::new(MemoryDriver::new(registry.clone(), metering.meter.clone()));
+    parts.usage = metering.sink.clone();
+    parts.metering = metering.clone();
+    parts.runtime = driver.clone();
+    crate::apps::install(&mut s, parts).unwrap();
+    World {
+        s,
+        parts: metering,
+        registry,
+        driver,
+    }
+}
+
+fn identity(d: &DeploymentRow) -> WorkloadIdentity {
+    WorkloadIdentity {
+        tenant: d.tenant_id,
+        app: d.app_node_id,
+        deployment: d.id,
+        environment: match d.environment {
+            Environment::Live => runtime::Environment::Live,
+            Environment::Preview => runtime::Environment::Preview,
+        },
+    }
+}
+
+impl World {
+    async fn space(&self, name: &str) -> Space {
+        let run = Uuid::now_v7().simple().to_string();
+        let login = VerifiedLogin {
+            issuer: "https://issuer.i8.test".into(),
+            subject: format!("{name}-{run}"),
+            email: Some(format!("{name}-{run}@example.test")),
+            email_verified: true,
+            name: None,
+            id_token: None,
+        };
+        let owner = self.s.identity.upsert_from_login(&login).await.unwrap().id;
+        let actor = Actor::user(owner);
+        let t = self
+            .s
+            .tenants
+            .create_team(&actor, name.into())
+            .await
+            .unwrap();
+        let store = self.s.apps.store();
+        store
+            .ensure_tenant_settings(t.id, &[name.to_string()])
+            .await
+            .unwrap();
+        Space {
+            tenant: t.id,
+            owner,
+            root: t.root_node_id,
+        }
+    }
+
+    async fn app(&self, space: &Space, name: &str) -> NodeId {
+        let new = crate::apps::CreateApp {
+            reuse_retired_address: false,
+            parent_id: space.root,
+            name: name.into(),
+            settings: None,
+            on_conflict: OnConflict::Fail,
+        };
+        let made = self.s.apps.create(&space.ctx(), new).await.unwrap();
+        made.value.node.id
+    }
+
+    async fn deploy(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        environment: Environment,
+        runtime: &str,
+    ) -> DeploymentRow {
+        let id = Uuid::now_v7();
+        let archive = Archive {
+            content_hash: *blake3::hash(id.as_bytes()).as_bytes(),
+            size: 1000,
+            chunks: Vec::new(),
+        };
+        let new = NewDeployment {
+            image_digest: None,
+            id,
+            app_node_id: app,
+            environment,
+            state: match environment {
+                Environment::Live => DeploymentState::Live,
+                Environment::Preview => DeploymentState::Ready,
+            },
+            short_id: crate::apps::slugs::short_id(),
+            label: None,
+            draft: None,
+            new_chunks: Vec::new(),
+            source: DeploymentSource {
+                kind: "folder".into(),
+                node_id: None,
+                version_id: None,
+                files: Some(Vec::new()),
+            },
+            archive,
+            manifest: Some(serde_json::json!({ "runtime": runtime, "start": "x" })),
+            stages: serde_json::json!([]),
+            migrations: serde_json::json!([]),
+            published_from: None,
+            expires_at: None,
+        };
+        let store = self.s.apps.store();
+        store.insert_deployment(ctx, new).await.unwrap()
+    }
+
+    async fn start(&self, d: &DeploymentRow) -> InstanceId {
+        let digest = OciDigest::of(b"i8 test image");
+        self.registry.push(&identity(d), &digest);
+        let spec = WorkloadSpec {
+            identity: identity(d),
+            kind: WorkloadKind::Service(ServiceSpec {
+                port: 3000,
+                health: None,
+                idle_timeout: None,
+            }),
+            image: ImageRef::Oci(digest),
+            command: Vec::new(),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: SecretValue::new("i8-token"),
+            limits: Limits {
+                cpu_millis: 250,
+                memory_bytes: 64 << 20,
+                disk_bytes: 64 << 20,
+            },
+            routes: Vec::new(),
+        };
+        self.driver.start(spec).await.unwrap().id
+    }
+
+    async fn stopped(&self, t: TenantId, i: InstanceId) -> bool {
+        self.driver.status(t, i).await.unwrap().state == InstanceState::Stopped
+    }
+
+    async fn use_bytes(&self, tenant: TenantId, app: NodeId, quantity: i64, at: OffsetDateTime) {
+        let e = UsageEvent {
+            tenant,
+            app,
+            deployment: None,
+            charged: Charged::App,
+            meter: Meter::TelemetryBytes,
+            quantity,
+            at,
+        };
+        self.s.apps.usage().record(e).await.unwrap();
+    }
+
+    /// The state and the reason that `getApp` answers.
+    async fn status(&self, space: &Space, app: NodeId) -> (ProviderState, Option<String>) {
+        let a = self.s.apps.get(&space.ctx(), app).await.unwrap();
+        (a.status.state, a.status.reason)
+    }
+
+    /// Another server replica: its own memory, the same stores.
+    fn replica(&self) -> UsageService {
+        let parts = UsageParts::new(self.parts.store.clone());
+        UsageService::new(parts, self.s.apps.clone())
+    }
+}
+
+/// Previews stop at 100 telemetry bytes, the live apps at 200.
+fn caps(_: Plan) -> UsageCaps {
+    let at = |n| MeterCaps {
+        telemetry_bytes: Some(n),
+        ..MeterCaps::OFF
+    };
+    UsageCaps {
+        previews: at(100),
+        space: at(200),
+    }
+}
+
+struct FakeEgress(std::sync::Mutex<Vec<EgressHour>>);
+
+#[async_trait]
+impl EgressUsage for FakeEgress {
+    async fn take(&self) -> Result<Vec<EgressHour>> {
+        Ok(std::mem::take(&mut *self.0.lock().unwrap()))
+    }
+}
+
+/// A live workload is charged to the app, a preview and a build to the deployer: an agent with
+/// its user.
+async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let space = w.space("charged").await;
+    let app = w.app(&space, "garden").await;
+    let live = w
+        .deploy(&space.ctx(), app, Environment::Live, "node22")
+        .await;
+    let agent = PrincipalId(Uuid::now_v7());
+    let mut by_agent = space.ctx();
+    by_agent.actor = Actor {
+        actor: PrincipalRef {
+            kind: PrincipalKind::Agent,
+            id: agent,
+        },
+        on_behalf_of: Some(space.owner),
+    };
+    let preview = w
+        .deploy(&by_agent, app, Environment::Preview, "node22")
+        .await;
+    let run = |d: &DeploymentRow, secs| RuntimeUsage::Instance {
+        identity: identity(d),
+        instance: InstanceId::new(),
+        ran: Duration::from_secs(secs),
+        memory_bytes: 64 << 20,
+    };
+    let meter = &w.parts.meter;
+    meter.record(run(&live, 10));
+    meter.record(run(&live, 5));
+    meter.record(run(&preview, 7));
+    meter.record(RuntimeUsage::Build {
+        identity: identity(&preview),
+        took: Duration::from_millis(29_500),
+    });
+    // A deployment that does not exist, or that belongs to another space, charges nobody.
+    let mut foreign = identity(&preview);
+    foreign.tenant = w.space("other").await.tenant;
+    meter.record(RuntimeUsage::Build {
+        identity: foreign,
+        took: Duration::from_secs(1),
+    });
+    let now = crate::now();
+    let hour = hour_of(now);
+    let egress = [(&live, 100), (&preview, 40)].map(|(d, bytes)| EgressHour {
+        identity: identity(d),
+        hour,
+        bytes,
+    });
+    let service = UsageService::new(w.parts.clone(), w.s.apps.clone())
+        .with_egress(Arc::new(FakeEgress(std::sync::Mutex::new(egress.into()))));
+    service.flush().await;
+    service.flush().await;
+
+    let rows = |t| {
+        let store = w.parts.store.clone();
+        async move {
+            let to = now + time::Duration::hours(1);
+            let rows = store
+                .counters(t, now - time::Duration::hours(2), to)
+                .await
+                .unwrap();
+            let mut sums: BTreeMap<(Meter, Payer), i64> = BTreeMap::new();
+            for (Counter { meter, payer, .. }, q) in rows {
+                *sums.entry((meter, payer)).or_default() += q;
+            }
+            sums
+        }
+    };
+    let deployer = Payer::Agent {
+        id: agent.0,
+        on_behalf_of: Some(space.owner.0),
+    };
+    let want: BTreeMap<(Meter, Payer), i64> = [
+        ((Meter::InstanceSeconds, Payer::App), 15),
+        ((Meter::MemoryMbSeconds, Payer::App), 15 * 64),
+        ((Meter::EgressBytes, Payer::App), 100),
+        ((Meter::PreviewInstanceSeconds, deployer), 7),
+        ((Meter::BuildSeconds, deployer), 30),
+        ((Meter::EgressBytes, deployer), 40),
+    ]
+    .into();
+    assert_eq!(rows(space.tenant).await, want);
+    assert!(rows(foreign.tenant).await.is_empty());
+
+    let u = service.app_usage(space.tenant).await.unwrap();
+    // The runs may have ended in the first seconds of a month.
+    if month_of(now) < now - time::Duration::hours(1) {
+        let want = AppUsage {
+            apps: 1,
+            instance_seconds: 22,
+            egress_bytes: 140,
+            build_seconds: 30,
+            ..AppUsage::default()
+        };
+        assert_eq!(u, want);
+    }
+    let other = service.app_usage(foreign.tenant).await.unwrap();
+    assert_eq!(other, AppUsage::default());
+}
+
+/// One replica measures the day; archives count once each, ended previews not.
+async fn storage_is_a_daily_snapshot(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let (space, empty) = (w.space("stored").await, w.space("empty").await);
+    let app = w.app(&space, "garden").await;
+    let ctx = space.ctx();
+    w.deploy(&ctx, app, Environment::Live, "static").await;
+    let p = w.deploy(&ctx, app, Environment::Preview, "static").await;
+    let (one, two) = (w.replica(), w.replica());
+    let now = crate::now();
+    one.pass(now).await;
+    let u = one.app_usage(space.tenant).await.unwrap();
+    assert_eq!((u.apps, u.storage_bytes), (1, 2000));
+    assert_eq!(
+        w.parts.store.storage_bytes(empty.tenant).await.unwrap(),
+        None
+    );
+    // The preview ends: the same day keeps its number, the next day measures again.
+    let apps = w.s.apps.store();
+    apps.set_deployment_state(space.tenant, p.id, DeploymentState::Expired)
+        .await
+        .unwrap();
+    two.pass(now).await;
+    let u = two.app_usage(space.tenant).await.unwrap();
+    assert_eq!(u.storage_bytes, 2000);
+    two.pass(now + time::Duration::days(1)).await;
+    let u = one.app_usage(space.tenant).await.unwrap();
+    assert_eq!(u.storage_bytes, 1000);
+}
+
+/// The previews stop first, then the live apps are suspended; the next month they serve again.
+/// Another space notices nothing.
+async fn caps_stop_previews_first(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let (space, other) = (w.space("capped").await, w.space("free").await);
+    let ctx = space.ctx();
+    let app = w.app(&space, "garden").await;
+    let live = w.deploy(&ctx, app, Environment::Live, "node22").await;
+    let preview = w.deploy(&ctx, app, Environment::Preview, "node22").await;
+    let site = w.app(&space, "site").await;
+    w.deploy(&ctx, site, Environment::Live, "static").await;
+    let draft = w.app(&space, "draft").await;
+    let theirs = w.app(&other, "garden").await;
+    let their_live = w
+        .deploy(&other.ctx(), theirs, Environment::Live, "node22")
+        .await;
+    let (li, pi, ti) = (
+        w.start(&live).await,
+        w.start(&preview).await,
+        w.start(&their_live).await,
+    );
+    let service = w.replica().with_caps(caps);
+    let (tenant, now) = (space.tenant, crate::now());
+    let draft_before = w.status(&space, draft).await;
+    let refused = |env| match service.check_cap(tenant, env) {
+        Ok(()) => false,
+        Err(e) => {
+            assert_eq!(e.to_api().code, ErrorCode::PlanLimitReached);
+            true
+        }
+    };
+
+    w.use_bytes(tenant, app, 99, now).await;
+    w.parts.sink.flush().await;
+    service.enforce(now).await.unwrap();
+    assert!(service.levels().is_empty());
+    assert!(!refused(Environment::Preview));
+
+    w.use_bytes(tenant, site, 1, now).await;
+    w.parts.sink.flush().await;
+    service.enforce(now).await.unwrap();
+    assert_eq!(
+        service.levels(),
+        [(tenant, CapLevel::PreviewsStopped)].into()
+    );
+    assert!(refused(Environment::Preview) && !refused(Environment::Live));
+    assert!(w.stopped(tenant, pi).await, "the preview stops first");
+    assert!(!w.stopped(tenant, li).await, "the live app goes on");
+    assert_eq!(w.status(&space, app).await.0, ProviderState::Ready);
+
+    w.use_bytes(tenant, app, 100, now).await;
+    w.parts.sink.flush().await;
+    service.enforce(now).await.unwrap();
+    assert!(refused(Environment::Preview) && refused(Environment::Live));
+    assert!(w.stopped(tenant, li).await);
+    let suspended = (ProviderState::Suspended, Some(OVER_LIMIT.to_string()));
+    assert_eq!(w.status(&space, app).await, suspended);
+    assert_eq!(w.status(&space, site).await, suspended);
+    assert_eq!(w.status(&space, draft).await, draft_before);
+    assert_eq!(w.parts.store.suspensions().await.unwrap().len(), 2);
+    assert!(!service.stops(other.tenant, Environment::Preview));
+    assert!(!w.stopped(other.tenant, ti).await);
+    assert_eq!(w.status(&other, theirs).await.0, ProviderState::Ready);
+
+    // Another replica, and one that restarts, find the same and change nothing.
+    let again = w.replica().with_caps(caps);
+    assert!(!again.stops(tenant, Environment::Live));
+    again.enforce(now).await.unwrap();
+    assert_eq!(again.levels(), service.levels());
+    assert_eq!(w.status(&space, app).await, suspended);
+
+    // The next month: both replicas let the apps serve.
+    let next = month_of(now) + time::Duration::days(32);
+    let (a, b) = tokio::join!(service.enforce(next), again.enforce(next));
+    a.unwrap();
+    b.unwrap();
+    assert!(!refused(Environment::Preview) && !refused(Environment::Live));
+    assert_eq!(w.status(&space, app).await.0, ProviderState::Ready);
+    assert_eq!(w.status(&space, site).await.0, ProviderState::Ready);
+    assert!(w.parts.store.suspensions().await.unwrap().is_empty());
+}
+
+macro_rules! both {
+    ($($case:ident),* $(,)?) => {
+        mod in_memory {
+            use super::*;
+            $(#[tokio::test]
+            async fn $case() {
+                super::$case(Arc::new(MemoryUsageStore::new())).await;
+            })*
+        }
+        mod in_postgres {
+            use super::*;
+            $(#[sqlx::test(migrations = "../../migrations")]
+            async fn $case(pool: PgPool) {
+                super::$case(Arc::new(PgUsageStore::new(pool))).await;
+            })*
+        }
+    };
+}
+both!(
+    workloads_are_charged,
+    storage_is_a_daily_snapshot,
+    caps_stop_previews_first,
+);
+
+/// No plan has a cap: no use stops anything.
+#[tokio::test]
+async fn the_caps_are_off() {
+    let w = world(Arc::new(MemoryUsageStore::new()));
+    let space = w.space("open").await;
+    let app = w.app(&space, "garden").await;
+    let live = w
+        .deploy(&space.ctx(), app, Environment::Live, "node22")
+        .await;
+    let i = w.start(&live).await;
+    let now = crate::now();
+    w.use_bytes(space.tenant, app, i64::MAX, now).await;
+    let service = w.replica();
+    w.parts.sink.flush().await;
+    service.pass(now).await;
+    assert!(service.levels().is_empty());
+    assert!(!w.stopped(space.tenant, i).await);
+    for p in [Plan::Free, Plan::Personal, Plan::Team] {
+        assert_eq!(UsageCaps::of(p), UsageCaps::OFF);
+    }
+}
+
+/// The space's cap stops the previews too, whatever the previews' own cap says.
+#[test]
+fn the_levels_are_in_order() {
+    let mut used = super::store::Totals::default();
+    used.add(Meter::InstanceSeconds, 60);
+    used.add(Meter::PreviewInstanceSeconds, 40);
+    let at = |n| MeterCaps {
+        instance_seconds: Some(n),
+        ..MeterCaps::OFF
+    };
+    let level = |previews, space| UsageCaps { previews, space }.level(&used);
+    assert_eq!(level(MeterCaps::OFF, MeterCaps::OFF), CapLevel::Open);
+    assert_eq!(level(at(101), at(200)), CapLevel::Open);
+    assert_eq!(level(at(100), at(101)), CapLevel::PreviewsStopped);
+    assert_eq!(level(MeterCaps::OFF, at(100)), CapLevel::Suspended);
+    assert!(CapLevel::Suspended.stops(Environment::Preview));
+    assert!(!CapLevel::PreviewsStopped.stops(Environment::Live));
+}
+
+/// An app that went into the trash while it was suspended stays there when the cap ends.
+#[tokio::test]
+async fn a_resume_never_wakes_a_trashed_app() {
+    let w = world(Arc::new(MemoryUsageStore::new()));
+    let space = w.space("trash").await;
+    let app = w.app(&space, "garden").await;
+    w.deploy(&space.ctx(), app, Environment::Live, "static")
+        .await;
+    let service = w.replica().with_caps(caps);
+    let now = crate::now();
+    w.use_bytes(space.tenant, app, 500, now).await;
+    w.parts.sink.flush().await;
+    service.enforce(now).await.unwrap();
+    let typed = &w.s.typed_nodes;
+    let row = typed.get(space.tenant, app).await.unwrap().unwrap();
+    assert_eq!(row.reason.as_deref(), Some(OVER_LIMIT));
+    let trashed = crate::providers::ProviderStatus {
+        node_id: app,
+        state: ProviderState::Suspended,
+        generation: row.generation + 10,
+        observed_version_id: row.observed_version,
+        reason: Some("trashed".into()),
+        message: None,
+        detail: None,
+        export: None,
+        at: now,
+    };
+    typed.report(space.tenant, &trashed).await.unwrap();
+    service.enforce(now).await.unwrap();
+    let off = w.replica();
+    off.enforce(now).await.unwrap();
+    let row = typed.get(space.tenant, app).await.unwrap().unwrap();
+    assert_eq!(row.state, ProviderState::Suspended);
+    assert_eq!(row.reason.as_deref(), Some("trashed"));
+    assert!(w.parts.store.suspensions().await.unwrap().is_empty());
+}

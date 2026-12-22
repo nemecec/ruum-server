@@ -371,10 +371,24 @@ pub mod gateway {
         }))
     }
 
+    /// Whether a usage cap stops the deployments of `env` of the space (card I-8). The stopped
+    /// deployments still exist for the gateway, so it shows a status page and not "not found".
+    fn capped(s: &AppState, tenant: TenantId, env: AppEnv) -> bool {
+        let env = match env {
+            AppEnv::Live => Environment::Live,
+            AppEnv::Preview => Environment::Preview,
+        };
+        s.services.usage.stops(tenant, env)
+    }
+
     /// Where the instance of a sandbox deployment runs (card G-1b). The core's directory reads
     /// the deployment record by the query's tenant, app and deployment and checks its
     /// environment; without a directory (the server until I-4) the answer is `not_running`.
+    /// A deployment that a usage cap stops (card I-8) answers `over_limit` and starts nothing.
     async fn upstream(State(s): State<AppState>, Json(q): Json<UpstreamQuery>) -> Response {
+        if capped(&s, q.tenant_id, q.environment) {
+            return Json(UpstreamAnswer::OverLimit).into_response();
+        }
         let Some(dir) = s.services.sandboxes.clone() else {
             return Json(UpstreamAnswer::NotRunning).into_response();
         };
@@ -394,6 +408,10 @@ pub mod gateway {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         match deployment_info(&s, q.tenant_id, q.app_id, q.deployment_id).await {
+            // Stopped by a usage cap (card I-8): the gateway shows its "unavailable" page.
+            Ok(Some(info)) if info.serving && capped(&s, q.tenant_id, info.environment) => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             Ok(Some(info)) if info.serving && !info.sandbox => {}
             Ok(_) => return no_static_file(),
             Err(e) => return failed("static file", e),
@@ -2270,6 +2288,50 @@ mod tests {
                 state,
                 TlsAskConfig::for_content_url("https://content.example.test", 20),
             )
+        }
+
+        /// A usage cap (card I-8) answers `over_limit` before anything starts, for the space over
+        /// its cap only.
+        #[tokio::test]
+        async fn a_usage_cap_stops_the_upstream() {
+            use ruum_core::usage::caps::{MeterCaps, UsageCaps};
+            use ruum_core::usage::{Charged, Meter, UsageEvent, UsageService};
+            let mut state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            let event = UsageEvent {
+                tenant: q.tenant_id,
+                app: q.app_id,
+                deployment: None,
+                charged: Charged::App,
+                meter: Meter::EgressBytes,
+                quantity: 10,
+                at: ruum_core::now(),
+            };
+            state.services.apps.usage().record(event).await.unwrap();
+            state.services.usage.flush().await;
+            let parts = ruum_core::usage::UsageParts::new(state.services.usage.store().clone());
+            let capped = UsageService::new(parts, state.services.apps.clone()).with_caps(|_| {
+                let previews = MeterCaps {
+                    egress_bytes: Some(10),
+                    ..MeterCaps::OFF
+                };
+                UsageCaps {
+                    previews,
+                    ..UsageCaps::OFF
+                }
+            });
+            capped.enforce(ruum_core::now()).await.unwrap();
+            state.services.usage = std::sync::Arc::new(capped);
+            let app = routes(state);
+            let over = (StatusCode::OK, Some(UpstreamAnswer::OverLimit));
+            assert_eq!(ask(&app, &q).await, over);
+            // The live environment goes on (here: no directory).
+            let live = UpstreamQuery {
+                environment: AppEnv::Live,
+                ..q
+            };
+            let open = (StatusCode::OK, Some(UpstreamAnswer::NotRunning));
+            assert_eq!(ask(&app, &live).await, open);
         }
 
         #[tokio::test]
