@@ -383,6 +383,8 @@ impl ImageRegistry for Asked {
         d: &OciDigest,
     ) -> std::result::Result<bool, crate::runtime::RuntimeError> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A slow registry: callers at the same time meet here if nothing holds them back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         ImageRegistry::contains(&*self.inner, r, d).await
     }
     async fn delete(
@@ -428,9 +430,20 @@ async fn a_repeated_rollback_asks_the_registry_once() {
     });
     w.s.apps.set_image_registry(counting.clone(), roomy());
     let asked = || counting.asked.load(std::sync::atomic::Ordering::SeqCst);
+    let reason = |a: Result<()>| a.unwrap_err().to_api().details.unwrap()["reason"].clone();
+    // Many at the same time, before any answer is there (Kimi re-check 2 of the fixes).
+    let answers =
+        futures::future::join_all((0..8).map(|_| w.s.apps.refuse_a_lost_image(&live))).await;
+    for a in answers {
+        assert_eq!(reason(a), "image_rebuilding");
+    }
+    assert_eq!(asked(), 1);
+    // And one after the other.
     for _ in 0..5 {
-        let e = w.s.apps.refuse_a_lost_image(&live).await.unwrap_err();
-        assert_eq!(e.to_api().details.unwrap()["reason"], "image_rebuilding");
+        assert_eq!(
+            reason(w.s.apps.refuse_a_lost_image(&live).await),
+            "image_rebuilding"
+        );
     }
     assert_eq!(asked(), 1);
     // A row that names another image is asked about anew.
