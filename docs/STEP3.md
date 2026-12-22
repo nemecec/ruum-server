@@ -227,7 +227,7 @@ until its answer's body and its own body are gone: per app (128), per tenant (25
 staging: 128, 128, 384), each gateway replica for itself. One visitor of an app has at most 100 of
 them (a person, a partner key, a calling app, or the address of an anonymous visitor), so one client
 alone cannot close a public app. WebSockets keep their own shares, now also per visitor (64; staging
-32); an upgrade that the app answers with an ordinary answer counts there. Over a share the visitor gets `503` with
+32); an upgrade that the app answers with an ordinary answer counts there. Over a share of requests the visitor gets `503` with
 `Retry-After` and the app is not asked; this never counts for the automatic rollback. There is no
 total time limit for an answer, so an app may stream for hours; each open stream keeps one place.
 Connections have a cap in all (12288; staging 2048); one that sends nothing for 150 s (longer
