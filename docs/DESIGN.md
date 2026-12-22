@@ -858,7 +858,9 @@ databases that AI agents make. One writer at a time is enough for most small app
 ### 9.1 The node
 
 The content of a `webapp` node is a deployment archive (or a build from a repo node). **Each
-version is one deployment.** Rollback is "restore version 12". The manifest is in the archive:
+version is one deployment.** Rollback is "restore version 12". The live version and the last 10 stay
+available to go back to; older ones stay in the history as entries only (decision 0011-2; until it is
+built, every version stays available). The manifest is in the archive:
 
 ```yaml
 # app.yaml inside the archive
@@ -1007,7 +1009,9 @@ everything else; logs can hold personal data, so reading them needs `edit` on th
    owner. It never publishes, removes duplicates and is rate-limited, so it cannot loop.
 
 **The platform protects live apps without any agent:** if the error rate rises clearly after a
-publish, Ruum rolls back to the previous version and then tells the session.
+publish, Ruum rolls back to the previous version and then tells the session. One visitor's crash must not
+cause this (decision 0011-3). Not built yet: today one crash of the new version, or one failed health
+check, in the 15 minutes after a publish is enough (`docs/STEP3.md`, "Automatic rollback as built").
 
 **Telemetry privacy, like database columns.** Logs, metric labels and trace attributes use the
 same three data classes as columns (section 8.5), with one difference for secrets:
@@ -1303,7 +1307,9 @@ bindings:
 - **Synchronous**: HTTP request and response, streaming and WebSockets, through the internal gateway
   with timeouts, retries for safe methods, rate limits and circuit breaking; one OpenTelemetry trace
   across the apps (9.6).
-- **Asynchronous**: events on the platform bus (NATS JetStream). An app declares the topics it
+- **Asynchronous**: events, kept and delivered from Ruum's own Postgres (decision 0011-4; no message
+  bus). There are limits per space. The store is a module behind a trait, so a bus can come later if
+  measured load asks for it. Not built yet (card R-6). An app declares the topics it
   publishes; another app subscribes through a binding with a grant. Delivery is at least once, with
   retries, a dead-letter queue and replay; events carry actor and on_behalf_of. Apps can also
   subscribe to Ruum's own events for nodes in their scope ("a file was added to Invoices/").
@@ -1795,7 +1801,7 @@ agents:
    - provider registry, webhooks              |
    - tenants, quotas, metering         DB proxy -> Postgres clusters (CloudNativePG)
      |                                             shared + dedicated
-     | outbox -> NATS JetStream
+     | outbox and app events (Postgres)
      v
   Workers: media (libvips, ffmpeg), search index, webhooks,
            builds, DB/app reconcilers, GC, backups
@@ -1812,7 +1818,7 @@ agents:
 | Metadata | **PostgreSQL** (CloudNativePG) | One engine for nodes, journal, outbox, tags, PostGIS, pgvector. |
 | Authorization | **SpiceDB** | Zanzibar model; inheritance, groups and links without custom graph code. |
 | Identity | **Zitadel** | Multi-tenant, OIDC + SAML + SCIM + passkeys, self-hosted, EU-friendly. |
-| Events | Postgres outbox -> **NATS JetStream** | Outbox for correctness; NATS is much lighter to run than Kafka. |
+| Events | **PostgreSQL**: outbox and app events, leased rows | One system less to run, back up and secure; events are in the same backup as the data. A bus only when a measured limit asks for it (decision 0011-4). |
 | Object storage | Hetzner Object Storage -> self-hosted **Ceph RGW** (or Garage) later | S3 API everywhere (`object_store` crate), so the change is configuration. Avoid MinIO: its open-source edition has been cut back. |
 | Orchestration | **Kubernetes** on Talos Linux | Needed for tenant apps, CloudNativePG and scale to zero. Talos is minimal and declarative. |
 | App isolation | gVisor runtime class, Cilium policies | Untrusted code. |
@@ -1835,7 +1841,7 @@ the same way as `kadakas-server` (`scripts/dev.sh up`). All parts have arm64 ima
 | Kubernetes (Talos) | Docker Compose; optionally a local `kind` or `k3d` cluster to test the Kubernetes manifests |
 | CloudNativePG | one Postgres 17 container (with PostGIS and pgvector) |
 | Hetzner Object Storage | Garage (single node), with the same S3 API |
-| Zitadel, SpiceDB, NATS, OpenBao, Forgejo | the same containers, OpenBao in dev mode |
+| Zitadel, SpiceDB, OpenBao, Forgejo | the same containers, OpenBao in dev mode |
 | Email | Mailpit (catches all mail) |
 | Load balancer, TLS | Caddy with a local certificate for `ruum.localhost` and `*.ruumapps.localhost` (`*.localhost` names point to the laptop without DNS) |
 | Tenant apps in gVisor | plain Docker containers through the same **runtime driver** interface; gVisor and scale to zero are tested on the staging cluster |
@@ -2097,7 +2103,9 @@ between cells is a tenant export and import, which you need for data portability
 - Separate domains for user content (downloads, previews, apps) and the platform UI.
 - Downloads of user files from a sandbox domain with `Content-Disposition: attachment` and a strict
   CSP, so an uploaded HTML file cannot run as the platform.
-- Audit log per tenant (from the journal and auth events), exportable.
+- Audit log per tenant (from the journal and auth events), exportable. Kept for one year; the network
+  address and browser data in it for 90 days. The journal of changes and the database query log are kept
+  for 90 days (decision 0011-1; not built yet, today nothing deletes these rows).
 - GDPR: data processing agreement, data in the EU, export and delete per user and per tenant, opt-in
   for face grouping.
 
@@ -2149,6 +2157,8 @@ users; paid apps sold through Ruum (level 2) with the app directory.
 ### Backlog (not scheduled)
 
 - **Remix** of public projects (section 9.9).
+- **Signing in to services outside Ruum with a Ruum account** (decision 0012; low priority; the proposal is
+  `docs/design-proposals/2026-12-22-outside-sign-in.md`).
 
 ## 17. Decisions
 

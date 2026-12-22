@@ -142,8 +142,8 @@ cost agent has real costs from staging, the plans of design 4.3 are placeholders
 25. **A small team.** Ruum runs on a self-healing platform, an agent swarm for the exceptions, and a
     person for judgment (design 19). A feature that needs a human operator on call is a cost to name
     in its brief.
-26. **Open-source building blocks, no lock-in to one provider.** Postgres, SpiceDB, Zitadel, NATS,
-    OpenBao, the Grafana stack; the S3 API for blobs; a second backup provider (design 12.1, 13).
+26. **Open-source building blocks, no lock-in to one provider.** Postgres, SpiceDB, Zitadel, OpenBao,
+    the Grafana stack; the S3 API for blobs; a second backup provider (design 12.1, 13).
 
 ## 5. How the product manager scores an idea
 

@@ -372,7 +372,7 @@ path_classes:
         - "**/backups/**/retention*"
         - "**/cnpg/**/backup*"     # CloudNativePG backup and retention settings
         - "**/loki/**/retention*"
-        - "**/jetstream/**"        # stream max_age, max_msgs, max_bytes
+        - "**/jetstream/**"        # stream max_age, max_msgs, max_bytes; goes with NATS (card O-NATS)
         - "**/object-store/**/lifecycle*"
     data:                          # amber on purpose: placement and sizing of stored data
       paths:
@@ -825,7 +825,7 @@ actions:
     runbook: runbooks/job.rerun.md
 
   queue.redeliver:
-    summary: Move messages from a NATS JetStream dead-letter subject back to their stream.
+    summary: Put dead event deliveries (app events in Postgres, decision 0011-4; not built yet) back to waiting.
     class: green
     params:
       stream: {type: stream_ref, required: true}
@@ -1537,7 +1537,7 @@ actions:
     class: red
     tags: [deletes]
   queue.purge:
-    summary: Purge messages of a stream or a dead-letter subject, or shorten a stream's retention.
+    summary: Delete waiting or dead event deliveries, or shorten the time that events are kept.
     class: red
     tags: [deletes]
   tenant.suspend:

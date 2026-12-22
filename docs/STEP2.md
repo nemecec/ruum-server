@@ -1213,8 +1213,8 @@ recreated.
    grant, and asks for approval of destructive statements only from agents. Should a person's
    destructive statement also ask (a confirm in the UI)? Recommended: UI confirm only, no API
    rule.
-8. **Query log retention and size.** One row per query can be large. Recommended: the audit
-   retention of the plan, monthly partitions (not in 0004 yet: one plain table), and no row for
+8. **Query log retention and size.** The time is decided: 90 days (decision 0011-1; not built yet). One row
+   per query can be large. Recommended before that decision: the audit retention of the plan, monthly partitions (not in 0004 yet: one plain table), and no row for
    repeated identical reads within one second (a counter instead). Statements are stored
    normalized (0004-9).
 9. **`sqlparser` as a new dependency** (statement count, destructive statement detection, column

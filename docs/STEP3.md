@@ -639,7 +639,8 @@ deployment in `error.details.deployment_id`). Previews are rows of `app_deployme
 archives stay in the blob store while the preview exists. A new preview with the same `draft`
 label supersedes the older one. A rollback across a migration needs `force` and leaves the
 database as it is (forward-only migrations; the approval page and the CLI say "this rollback keeps
-the database schema of version N").
+the database schema of version N"). Decided, not built: only the live version and the last 10 stay
+available to go back to (decision 0011-2, card IMAGE-LIFE); today every version does.
 
 **Migrations at publish as built (W-3a-m, run 27)**: the publish reads the deployment's
 migrations from its archive and checks them before the live switch lock (targets, changed
@@ -699,6 +700,9 @@ then given up as `rollback_blocked` with an issue). A change of `auto_rollback` 
 `updateAppSettings` waits for a running publish or rollback (the live switch) and answers `409
 conflict` with `retry_after` after 30 seconds. Accepted limits and numbers: backlog W3C-D1,
 W3C-D2, P-210; database-level timeouts T-247.
+**Decided on 2026-12-22, not built yet** (decision 0011-3): one visitor's crash may not take an app back.
+The rule above (one crash or one `Unhealthy` reading) is what runs today, until the cards of
+`docs/design-proposals/2026-12-22-automatic-rollback.md` replace it (backlog T-457).
 
 **The actor of platform actions** (review R14): the automatic rollback, monitoring issues, preview
 expiry, scheduled rotation and the regression check have the app as actor (`{kind: app, id: <app
@@ -786,7 +790,8 @@ build and deploy events ──────────────────�
 - **Source maps** come in the archive (`telemetry.source_maps`), are stored privately and never
   served; the error pipeline maps frames before storage.
 - **Retention** by plan (`AppPlanLimits.telemetry_days`); the storage tenant of a Ruum tenant is
-  deleted with the tenant.
+  deleted with the tenant. Neither is built yet (T-323, T-453). The audit log, the journal and the query log
+  have times of their own (decision 0011-1).
 
 ## Issues and reports (design 9.7)
 
@@ -1142,7 +1147,8 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   to the app node (the web UI puts it inside the app's folder; an API binding targets the called
   app's node, for example `../../billing/billing`; one `binding_not_allowed` for every cause).
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
-  least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
+  least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
+  0011-4; card R-6, not built: `publishAppEvent` answers `501`).
   Ruum's own events for nodes in a binding's scope come the same way.
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
@@ -1289,7 +1295,7 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   the deployment rows.
 - **What stays.** An image stays while a deployment of its app names it (by digest or by tag) and
   that deployment is kept: a live deployment of the release history (every version that a
-  rollback offers), a preview that has not ended (`pending`, `running`, `ready`), or a
+  rollback offers; decision 0011-2 limits this to the live one and the last 10, not built yet), a preview that has not ended (`pending`, `running`, `ready`), or a
   deployment whose sandbox slot still counts as running (its time or its start lease). So a
   live sandbox never loses its image, also after its preview ended. A trashed app keeps its
   images, because it can be restored.
@@ -1539,7 +1545,7 @@ the egress proxy" and "a preview tries to reach the live database".
 | egress bytes, live and per preview | counters per app, hourly | the app; a preview's egress the deployer | egress proxy |
 | image, static and archive storage | daily snapshot | the app | blob store |
 | telemetry bytes ingested and stored | counters per app, daily snapshot | the app | processor, Loki/Mimir/Tempo |
-| NATS JetStream storage and messages of app events | counters per app, daily | the app | runtime API |
+| app events: accepted, deliveries tried, bytes stored | counters per app, daily | the app | apps area (card R-6) |
 | custom domains (certificates) | each event | the app | gateway |
 
 Previews, builds, checks and migrations belong to the deployer (`actor` / `on_behalf_of` of the
@@ -1745,7 +1751,8 @@ which is run 38's own intended state.
    image is enough on the laptop (with its pinned version), with multi-tenancy headers.
 6. **OpenBao KV v2** for app secrets (OpenBao already runs in dev mode on the laptop; secrets of
    the laptop are lost on restart, which is fine for dev; `dev.sh seed` sets the fixture's).
-7. **NATS JetStream** streams for app events (NATS already runs).
+7. **App events** need no new system: they are rows in the platform's Postgres (decision 0011-4). The NATS
+   that runs unused on staging and the laptop goes away (card O-NATS, backlog O-82).
 8. **A headless browser** for the post-deploy check: Playwright's Chromium (the build server has
    it for `e2e_browser.sh`).
 9. **A database pooler** (PgBouncer or pgcat) in front of the data cluster on the app networks.
@@ -2184,6 +2191,9 @@ Goal:        The python3.13 runtime (decision 20, "then Python").
 May change:  crates/ruum-runtime/ (builder), the manifest provider rule that accepts it.
 Done when:   a Python app passes the deployment cases; app.schema.json already lists it.
 After:       R-2b
+Note:        First concrete demand (2026-12-22): the owner of an existing Python 3.12 server asked
+             whether it can run here. Proposed split into LR-8 to LR-12:
+             docs/design-proposals/2026-12-22-long-running-apps.md.
 ```
 
 ```markdown
@@ -2199,7 +2209,9 @@ After:       R-3
 ```markdown
 ID:          R-6
 Goal:        Event delivery to subscribers (design 9.10): at least once, retries, dead letters,
-             replay (NATS JetStream), and Ruum's own node events for a binding's scope.
+             replay (rows in Postgres, decision 0011-4), and Ruum's own node events for a binding's
+             scope. Proposed split into cards R-6a1 to R-6g:
+             docs/design-proposals/2026-12-22-app-events.md.
 May change:  crates/ruum-runtime-api/src/events.rs.
 Done when:   a subscriber gets every event at least once; a failing path goes to the dead-letter
              queue after the retries; replay works; an app receives only events of its bindings.
