@@ -101,6 +101,10 @@ const MAX_REFUSALS: usize = 20;
 /// their turn; the rest stays due. One request is always sent. Provisional: not measured.
 const PASS_TIME: Duration = Duration::from_secs(5);
 
+/// The longest search for the later rows that own what a row tried before still wants
+/// ([`owners`]). Provisional: not measured.
+const OWNERS_TIME: Duration = Duration::from_secs(2);
+
 /// The first and the longest wait before a refused row is tried again. Provisional: a refusal
 /// ends only with a repair or a release, so a try every ten minutes is enough and costs little.
 const FIRST_RETRY_SECONDS: i64 = 30;
@@ -588,7 +592,9 @@ async fn send(
         match answer {
             Ok((t, left)) => {
                 sent.token = Some(t);
-                sent.progress = true;
+                // The new role of a refused step stays in the row: no progress, or the row would
+                // be tried in every round.
+                sent.progress |= !last.contains(&first.updates[0]);
                 sent.left.extend(left);
             }
             Err(m) => {
@@ -597,10 +603,10 @@ async fn send(
                     && stage == Stage::TouchNarrowing
                     && one.updates.len() > 1
                 {
-                    // Perhaps only the end of the old role is refused: the new one alone.
-                    let (new, old) = one.updates.split_at(1);
-                    last.extend(old.iter().cloned());
-                    let updates = new.to_vec();
+                    // Perhaps only the end of the old role is refused: the new one alone. The row
+                    // keeps both, so the next try is the whole step again.
+                    last.extend(one.updates.iter().cloned());
+                    let updates = one.updates[..1].to_vec();
                     todo.push((true, vec![Unit { stage, updates }]));
                 } else if part.len() == 1 || turn.is_over() {
                     refusals += 1;
@@ -704,6 +710,51 @@ async fn select_rows(
         .await?)
 }
 
+/// The newest row after `id` of each key in `names`, of the rows that were never tried. One row
+/// per key is enough, so the backlog of the tenant is not read. `None`: not found within
+/// [`OWNERS_TIME`].
+async fn owners(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: i64,
+    names: Vec<String>,
+    locked: Locked,
+) -> Result<Option<Vec<Pending>>> {
+    let filter = format!(
+        "id in (select max(o.id) from authz_outbox o, jsonb_array_elements(o.updates) u, \
+         lateral (select coalesce(u -> 'Touch', u -> 'Delete') as r) x, \
+         lateral (select {KEY_NAME} as name) k \
+         where o.tenant_id = $1 and o.id > $2 and o.applied_at is null and o.attempts = 0 \
+         and o.retry_at is null and k.name in (select unnest($3::text[])) group by k.name)"
+    );
+    let before: String = sqlx::query_scalar("select current_setting('statement_timeout')")
+        .fetch_one(&mut *conn)
+        .await?;
+    let limit = "select set_config('statement_timeout', $1, true)";
+    sqlx::query("savepoint ruum_owners")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(limit)
+        .bind(format!("{}ms", OWNERS_TIME.as_millis()))
+        .execute(&mut *conn)
+        .await?;
+    match select_rows(&mut *conn, &filter, (tenant, id), names, locked).await {
+        Ok(rows) => {
+            sqlx::query(limit).bind(before).execute(&mut *conn).await?;
+            Ok(Some(rows.iter().map(Pending::read).collect::<Result<_>>()?))
+        }
+        // query_canceled: the limit of the search. The rollback also ends the setting.
+        Err(Error::Database(sqlx::Error::Database(d))) if d.code().as_deref() == Some("57014") => {
+            sqlx::query("rollback to savepoint ruum_owners")
+                .execute(&mut *conn)
+                .await?;
+            tracing::warn!(%tenant, "the later authz outbox rows were not found in time");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum End {
     /// Not sent in this pass, or sent in part before the time was over.
@@ -767,25 +818,19 @@ async fn apply_rows(
         }
         pending.push(Pending::read(&row)?);
     }
-    // Any later row can own what a row tried before still wants ([`settle`]). The newest one of
-    // each key is enough, so the backlog of the tenant does not count.
+    // Any later row can own what a row tried before still wants ([`settle`]). When they are not
+    // found in time, no such row is sent in this pass; the rows that were never tried go on, so
+    // the backlog gets shorter and the search faster.
     let names: HashSet<String> = pending
         .iter()
         .filter(|p| p.tried && p.id <= id)
         .flat_map(|p| p.updates.iter().map(key_name))
         .collect();
+    let mut blind = false;
     if !names.is_empty() {
-        let owners = format!(
-            "id in (select max(o.id) from authz_outbox o, jsonb_array_elements(o.updates) u, \
-             lateral (select coalesce(u -> 'Touch', u -> 'Delete') as r) x, \
-             lateral (select {KEY_NAME} as name) k \
-             where o.tenant_id = $1 and o.id > $2 and o.applied_at is null and o.attempts = 0 \
-             and o.retry_at is null and k.name in (select unnest($3::text[])) group by k.name)"
-        );
-        let names = names.into_iter().collect();
-        let later = select_rows(&mut *conn, &owners, (tenant, id), names, locked).await?;
-        for row in &later {
-            pending.push(Pending::read(row)?);
+        match owners(&mut *conn, tenant, id, names.into_iter().collect(), locked).await? {
+            Some(later) => pending.extend(later),
+            None => blind = true,
         }
         pending.sort_by_key(|p| p.id);
     }
@@ -813,7 +858,7 @@ async fn apply_rows(
             // Later rows took all of it over: it ends below.
             continue;
         }
-        if p.parked && !woke {
+        if (p.parked && !woke) || (blind && p.tried) {
             continue;
         }
         if sent_one && turn.is_over() {
@@ -879,12 +924,19 @@ async fn apply_rows(
             continue;
         }
         let left = serde_json::to_value(&p.updates).map_err(|e| Error::Internal(e.to_string()))?;
-        sqlx::query("update authz_outbox set updates = $3 where tenant_id = $1 and id = $2")
-            .bind(tenant.0)
-            .bind(p.id)
-            .bind(left)
-            .execute(&mut *conn)
-            .await?;
+        // A row that took over what was tried in vain is a row that was tried, also in the next
+        // pass: it holds, and nobody sends the rows between as if there was no limit.
+        sqlx::query(
+            "update authz_outbox set updates = $3, \
+             attempts = case when $4 then greatest(attempts, 1) else attempts end \
+             where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant.0)
+        .bind(p.id)
+        .bind(left)
+        .bind(p.tried)
+        .execute(&mut *conn)
+        .await?;
         if let End::Waits(why) = p.end {
             sqlx::query(
                 "update authz_outbox set attempts = $3, last_error = $4, \
@@ -2160,6 +2212,95 @@ mod tests {
         }
         assert!(!has(&authz, "tenant:t", "team_editor", "m").await);
         assert!(has(&authz, "tenant:t", "team_viewer", "m").await);
+    }
+
+    /// The engine refuses the end of the old role for a while, behind a hold. The new role goes
+    /// alone, and the old one ends as soon as the engine takes it, while the hold is still there.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_step_down_in_two_tries_goes_behind_a_hold(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new(SHARE_OFF, Answer::Refuse);
+        let editor = [tenant_rel("member", "m"), tenant_rel("content_editor", "m")];
+        put(&pool, t, &editor).await;
+        let hold = put(&pool, t, &[share_off("x")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("#content_editor".into(), Answer::RefuseAll));
+        retry_in(&pool, t, hold, Some(600.0)).await;
+        let down = [
+            off(tenant_rel("content_editor", "m")),
+            tenant_rel("member", "m"),
+            tenant_rel("content_viewer", "m"),
+        ];
+        let down = put(&pool, t, &down).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        let roles = authz
+            .inner
+            .read(&ObjectRef::new("tenant", "t"))
+            .await
+            .unwrap();
+        assert!(roles.iter().any(|r| r.relation == "content_viewer"));
+        // It waits for its next try like every refused row.
+        assert_eq!(pending_stats(&pool).await.unwrap().set_aside, 2);
+        *authz.not.lock().unwrap() = Some((SHARE_OFF.into(), Answer::Refuse));
+        retry_in(&pool, t, down, None).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(!has(&authz, "tenant:t", "team_editor", "m").await);
+        assert!(has(&authz, "tenant:t", "team_viewer", "m").await);
+    }
+
+    /// Kimi's TREE1-HOLD-1: a row after the pass takes over a refused limit. The rows between
+    /// still see the limit in the next pass, so nobody manages everything on the way.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_limit_that_moved_to_a_later_row_still_holds(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer", Answer::Refuse);
+        let (member, limit) = (tenant_rel("member", "q"), tenant_rel("content_viewer", "q"));
+        put(&pool, t, &[member.clone(), limit.clone()]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        put(&pool, t, &[viewer("n", "u")]).await;
+        let up = put(&pool, t, &[off(limit.clone()), member.clone()]).await;
+        put(&pool, t, &[member, limit]).await;
+        all_due(&pool, t).await;
+        // The first pass ends before the step up, the second one before the step down.
+        apply_pending(&pool, &authz, 2).await.unwrap();
+        apply_after_commit(&pool, &authz, t, &[up]).await;
+        assert!(!has(&authz, "tenant:t", "team_manager", "q").await);
+        authz.heal();
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+            assert!(!has(&authz, "tenant:t", "team_manager", "q").await);
+        }
+        assert!(has(&authz, "tenant:t", "team_viewer", "q").await);
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
+    /// The search for the later rows has a limit. Without its answer no row that was tried
+    /// before is sent, and the others are. A lock makes the search long here.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_long_search_for_later_rows_ends(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("node:late", Answer::Refuse);
+        put(&pool, t, &[viewer("late", "u")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        let fine = put(&pool, t, &[viewer("fine", "u")]).await;
+        let owner = put(&pool, t, &[off(viewer("late", "u"))]).await;
+        authz.heal();
+        all_due(&pool, t).await;
+        let mut busy = ttx(&pool, t).await;
+        sqlx::query("select id from authz_outbox where tenant_id = $1 and id = $2 for update")
+            .bind(t.0)
+            .bind(owner)
+            .execute(&mut *busy)
+            .await
+            .unwrap();
+        let token = apply_after_commit(&pool, &authz, t, &[fine]).await;
+        assert!(token.is_some());
+        assert!(sees(&authz.inner, "fine", "u").await);
+        assert!(!sees(&authz.inner, "late", "u").await);
+        busy.rollback().await.unwrap();
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 2);
+        assert!(!sees(&authz.inner, "late", "u").await);
     }
 
     /// The database and [`key_name`] make the same names.
