@@ -2,6 +2,6 @@
 # rule: it must not give a right that a later row limits.
 DESCRIPTION="an older waiting row gives a right that a newer waiting row limits"
 FILE="crates/ruum-core/src/authz/outbox.rs"
-PERL='s/let held = Hold::of_waiting\(&waiting\)\.and\(later\);/let held = Hold::of_waiting(\&waiting);/'
+PERL='s/Hold::of\(older\.iter\(\)\.chain\(later\)\)/Hold::of(older.iter().chain(\&later[..0]))/'
 TESTS="-p ruum-core --lib authz::outbox::tests::a_later_refused_limit_holds_an_older_grant -- --exact"
 PLACEHOLDER=0
