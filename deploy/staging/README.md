@@ -407,6 +407,26 @@ fake gh, docker and staging steps.
   and a host that one replica allowed counts again on another. The rate limits of
   `ruum_api::limits` are per process, so N replicas allow N times as much. Shared counters are
   backlog O-28.
+- **Running sandboxes over a release (card SANDBOX-2).** A sandbox pod keeps the supervisor image
+  and the settings that it was started with: its seal holds the pod as it was sent, and every
+  release answers it.
+  - **The first release with SANDBOX-2 still breaks the running sandboxes once.** Their seals have
+    no copy of the pod, so the new release refuses them: about 15 minutes later an app with
+    bindings gets `401` from `ruum.internal`. It heals when the app sleeps and wakes, or with a new
+    deployment of the app. After that release, stop the sandbox pods that started before it by hand
+    (next point), or tell the owners of the busy apps.
+  - **After a security fix of the sandbox supervisor, stop the old pods by hand.** A release alone
+    does not replace them. List the pods with their start time and supervisor image, then delete
+    each one that has the old image. The app starts again at the next request, with the new
+    image, and no crash is counted:
+
+    ```bash
+    deploy/staging/tool.sh kubectl -n ruum-apps get pods \
+      -o custom-columns='NAME:.metadata.name,STARTED:.metadata.creationTimestamp,SUPERVISOR:.spec.initContainers[0].image'
+    deploy/staging/tool.sh kubectl -n ruum-apps delete pod <name>
+    ```
+
+    A job pod (a build or a migration) in the list is not started again: let it end first.
 - Before the first deploy with these steps, apply the platform (`k8s/apply.sh`): it installs the
   deploy controller and its rights, the edge's ServiceAccount and Role, and the network policy
   rule that lets the migration Job reach Postgres. `deploy-chart.sh` stops when the controller
