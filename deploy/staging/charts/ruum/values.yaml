@@ -120,6 +120,8 @@ gateway:
   holdPerTenant: 64
   wsGlobal: 256
   wsPerTenant: 64
+  # One visitor of an app (card GW-2): half a tenant's share.
+  wsPerVisitor: 32
   # Open requests to apps and static files until the answer's body ended (card GW-2;
   # RUUM_GATEWAY_OPEN_*): in all, per tenant, per app and per visitor of an app, each replica for
   # itself. An app that
