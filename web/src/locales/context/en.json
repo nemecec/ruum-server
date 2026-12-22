@@ -1434,6 +1434,11 @@
       "tone": "calm",
       "maxLength": 16
     },
+    "apps.publish.columnsHelp": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog, under the heading 'Who can see the new columns': the version changes database tables, and the person picks a privacy class (Normal, Personal, Secret) for each listed column before it goes live.",
+      "tone": "calm",
+      "maxLength": 200
+    },
     "apps.publish.done": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after publishing.",
       "tone": "playful",
@@ -2068,6 +2073,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): the preview has more new migrations (ones its database branch has not run yet) than one preview may run (hint too_many_migrations); none of them ran.",
       "tone": "calm",
       "maxLength": 180
+    },
+    "apps.stepError.interrupted": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). A failed step of a preview: the server of Ruum stopped in the middle, not the person's app. 'Make the preview' is the button's name.",
+      "tone": "calm",
+      "maxLength": 120
     },
     "apps.stepError.ourSide": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A fault of the platform, not of the app.",
@@ -8113,6 +8123,11 @@
       "description": "App publish approval dialog: note when the signed-in user cannot decide. {person} is the agent's owner, {app} is the app name.",
       "tone": "calm",
       "maxLength": 110
+    },
+    "apps.approvals.changesUnknown": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning in the dialog where a person approves an agent's publish: the request is from before Ruum listed these changes. The runtime is how the app runs (static or node22).",
+      "tone": "calm",
+      "maxLength": 260
     },
     "apps.approvals.classLabel": {
       "description": "App publish approval dialog: privacy class radio option label for {cls}.",

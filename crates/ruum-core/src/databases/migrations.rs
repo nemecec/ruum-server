@@ -88,7 +88,9 @@
 //!     `data_classes` for columns that this migration added or reset are confirmed when the
 //!     author is a person with `manage` (as `confirmColumnClasses` by that person), and are
 //!     stored as suggestions otherwise (an agent, a person with `edit` on a draft branch); the
-//!     classes a person confirmed in the approval's decision are confirmed as that person.
+//!     classes a person confirmed in the approval's decision are confirmed as that person, for
+//!     the columns that this migration added or reset (never for one that was there, card
+//!     PUBLISH-2, DATABASES-3).
 //!     Entries for columns that do not exist after the migration are ignored. A failed or dry
 //!     run confirms nothing. The confirmation is card K-1's write (a manifest version, the
 //!     column rows, `database.columns_confirmed`, the lens rebuild), so it runs after the
@@ -358,11 +360,14 @@ pub struct ApprovalUse {
 }
 
 /// A decision made elsewhere (card W-3b: `decideAppApproval` covers the migrations of an
-/// agent's publish). Recorded on `database.migration_applied` and confirmed on new or reset
+/// agent's publish), or the classes a person confirms with their own publish (card PUBLISH-2).
+/// Recorded on `database.migration_applied` and confirmed on new or reset
 /// live columns as `decided_by`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecidedElsewhere {
-    pub approval_id: Uuid,
+    /// The approval of an agent's publish; `None` when a person confirms the classes with
+    /// their own publish.
+    pub approval_id: Option<Uuid>,
     pub decided_by: UserId,
     pub classes: Vec<DecidedClass>,
 }
@@ -1137,7 +1142,7 @@ impl DatabaseService {
             .find(|&&i| !auth.allowed_new.contains(migrations[i].name.as_str()))
         {
             lock.release().await;
-            let hint = if decided.is_some() {
+            let hint = if decided.is_some_and(|d| d.approval_id.is_some()) {
                 "approval_stale"
             } else {
                 "live_migrations_changed"
@@ -1610,7 +1615,7 @@ impl DatabaseService {
                 })
                 .collect();
             decider = Some(ext.decided_by);
-            external_approval_id = Some(ext.approval_id);
+            external_approval_id = ext.approval_id;
         }
         let marked = if !manage_status || run.dry_run {
             if manage_status {
@@ -2018,7 +2023,7 @@ impl DatabaseService {
         }
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
-            .filter(|(c, _)| live.contains(c) && (run.decided.is_none() || mine.contains(c)))
+            .filter(|(c, _)| live.contains(c) && mine.contains(c))
             .collect();
         if let Some(user) = decider
             && !decided.is_empty()

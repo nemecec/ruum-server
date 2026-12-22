@@ -78,7 +78,7 @@ use crate::apps::store::{
     SlotClaimed,
 };
 use crate::identity::app_sign_in::AppEnv;
-use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
+use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery, UpstreamTold};
 use crate::runtime::{
     Environment, ExitStatus, InstanceId, InstanceState, InstanceStatus, RuntimeDriver,
     RuntimeError, WorkloadSpec,
@@ -749,6 +749,38 @@ impl SandboxDirectory {
             && serving(&app, &dep, crate::now())
             && is_sandbox(dep.manifest.as_ref());
         Ok(ok.then_some(dep))
+    }
+
+    /// [`Self::upstream`] with who is at fault when no instance answers (card PUBLISH-2,
+    /// RELIABILITY-6). `not_running` is always the platform's: a wake, a start or a status read
+    /// failed, or the platform stopped the instance. `crashed` is the app's only when the app
+    /// ended its instance itself, by the rule of the rollback watcher
+    /// ([`super::rollback::is_app_crash`]); when that cannot be read, nobody is blamed. A release
+    /// that never gets healthy is the watcher's own reading, not a count of visitors.
+    pub async fn upstream_told(&self, q: &UpstreamQuery) -> Result<UpstreamTold> {
+        let answer = self.upstream(q).await?;
+        let platform_fault = match answer {
+            UpstreamAnswer::NotRunning => true,
+            UpstreamAnswer::Crashed => !self.ended_itself(q).await,
+            _ => false,
+        };
+        Ok(UpstreamTold {
+            answer,
+            platform_fault,
+        })
+    }
+
+    /// Whether the instance of `q` ended by the app's own doing.
+    async fn ended_itself(&self, q: &UpstreamQuery) -> bool {
+        let Some(id) = self.instance_of(q) else {
+            return false;
+        };
+        match self.inner.driver.status(q.tenant_id, id).await {
+            Ok(st) => {
+                matches!(st.state, InstanceState::Exited(e) if super::rollback::is_app_crash(e))
+            }
+            Err(_) => false,
+        }
     }
 
     /// Where the gateway sends a request of `q` (see the module docs).
@@ -2719,6 +2751,20 @@ mod tests {
             assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Crashed);
         }
         assert_eq!(w.driver.starts.load(Ordering::SeqCst), 5, "no restart yet");
+        // RELIABILITY-6: the app ended itself, so the gateway counts it; "not running" is the
+        // platform's and is not counted.
+        assert_eq!(
+            d.upstream_told(&q).await.unwrap(),
+            UpstreamAnswer::Crashed.into()
+        );
+        let other = query(&row, AppEnv::Live);
+        assert_eq!(
+            d.upstream_told(&other).await.unwrap(),
+            UpstreamTold {
+                answer: UpstreamAnswer::NotRunning,
+                platform_fault: true
+            }
+        );
     }
 
     /// Waits until the instance ended by itself.

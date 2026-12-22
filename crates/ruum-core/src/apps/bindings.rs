@@ -2321,6 +2321,9 @@ impl BindingHooks {
 impl super::provider::LifecycleHook for BindingHooks {
     /// Every active row of the app ends (`app_trashed`, the app as actor).
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        // After a restore a person grants again (see the module docs), so the repair of a
+        // release that was cut off must not (card PUBLISH-2).
+        self.store.end_release_run(tenant, app, None).await?;
         for _ in 0..PAGES_PER_CALL {
             let rows = self
                 .store

@@ -2488,3 +2488,81 @@ async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_li
 fn auto_ctx_of(tenant: TenantId, app: NodeId) -> Context {
     crate::apps::rollback::app_actor_context(tenant, app)
 }
+
+/// Card PUBLISH-2 (RELIABILITY-1): a server that stopped between the release and its live grants
+/// left the record of the release. The sweeper gives the grants with the publisher's rights of
+/// now, never while a release of the app runs, and not for an agent, whose rights ended with its
+/// request.
+#[tokio::test]
+async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let live = w.publish(&w.m(), app, dep).await;
+    let store = w.s.apps.store();
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    let agent = w.agent(w.member, None, Role::Manage).await;
+    for (publisher, given) in [(agent, false), (w.m(), true)] {
+        let rows = w
+            .rows(BindingQuery {
+                principal: Some(app.0),
+                active_only: true,
+                ..Default::default()
+            })
+            .await;
+        if !rows.is_empty() {
+            w.s.apps
+                .ends()
+                .revoke(&w.m(), &rows, RevokeReason::Dropped)
+                .await
+                .unwrap();
+        }
+        assert!(!w.sees(app.0, w.docs).await);
+        store
+            .begin_release_run(&publisher, app, live)
+            .await
+            .unwrap();
+        // A release that runs now holds the live switch: its record is left alone.
+        let held = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_run(w.team.id, live).await.unwrap().is_some());
+        assert!(!w.sees(app.0, w.docs).await);
+        drop(held);
+        w.s.apps.sweep_previews().await.unwrap();
+        assert_eq!(w.sees(app.0, w.docs).await, given);
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+    }
+}
+
+/// Card PUBLISH-2 (RELIABILITY-3): the grants of a preview whose server stopped end with it.
+#[tokio::test]
+async fn an_interrupted_preview_loses_its_grants() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let store = w.s.apps.store();
+    store
+        .set_deployment_state(w.team.id, dep, DeploymentState::Running)
+        .await
+        .unwrap();
+    store
+        .renew_preview_run(w.team.id, dep, Duration::from_secs(60))
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(w.sees(dep, w.docs).await, "its runner still has the lease");
+    store
+        .renew_preview_run(w.team.id, dep, Duration::ZERO)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(!w.sees(dep, w.docs).await);
+    let failed = w.entries(EventType::AppDeploymentFailed).pop().unwrap();
+    assert_eq!(failed.data["reason"], "interrupted");
+    assert_eq!(failed.actor, app_ctx(w.team.id, app).actor);
+}

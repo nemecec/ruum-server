@@ -158,6 +158,28 @@ pub(crate) fn skip_unfinished(stages: &mut Value) {
     }
 }
 
+/// Marks the stage that ran when its server stopped as failed (hint `interrupted`), and the
+/// ones after it as skipped (card PUBLISH-2). Returns the name of the failed stage.
+pub(super) fn interrupt(stages: &mut Value) -> &'static str {
+    let in_state = |state: &str| {
+        let list = stages.as_array()?;
+        let s = list.iter().find(|s| s["state"] == state)?;
+        STAGE_NAMES.iter().find(|n| s["name"] == **n).copied()
+    };
+    let name = in_state("running")
+        .or_else(|| in_state("pending"))
+        .unwrap_or("check");
+    let mut e = StageError::new(
+        name,
+        super::store::INTERRUPTED,
+        "the server stopped while this step ran; deploy again",
+    );
+    e.hint = Some(super::store::INTERRUPTED.into());
+    set(stages, name, "failed", Some(&e));
+    skip_unfinished(stages);
+    name
+}
+
 /// The error of a stage `build` that waits for a build slot of the workspace (`waiting`), or
 /// that waited too long (card LIM-1).
 fn build_slots_busy(limit: u32, waiting: bool) -> StageError {

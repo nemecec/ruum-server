@@ -50,6 +50,9 @@
 // | migrations | migrations_failed            | database_not_ready, conflict (branch not serving) | databaseNotReady |
 // | migrations | migrations_failed            | internal, unavailable (no restore point)          | ourSide          |
 //
+// Every step: `interrupted` (card PUBLISH-2: the server stopped while the step ran) is internal
+// with the hint `interrupted`.
+//
 // Also known from other cards: hint `secret_missing`, code `migration_failed` and
 // `payload_too_large`. Any other code gets the generic message with the code in it.
 //
@@ -75,6 +78,7 @@ export function stepProblemKey(s: Stage): MessageKey | null {
   const hint = s.error?.hint ?? ''
   const runtime = detail(s, 'runtime_error')
   // The hints and codes that say the same thing in every step.
+  if (hint === 'interrupted') return 'apps.stepError.interrupted'
   if (hint === 'secret_missing') return 'apps.error.secretMissing'
   if (hint === 'binding_not_allowed') return 'apps.error.bindingNotAllowed'
   if (hint === 'bindings_not_ready') return 'apps.stepError.bindingsNotReady'

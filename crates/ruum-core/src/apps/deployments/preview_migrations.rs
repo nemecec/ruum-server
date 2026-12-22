@@ -78,6 +78,12 @@
 //! `details.rollback` tells per database what happened (`restored`, `kept`, `restore_failed`,
 //! `recovering`) with the restore and the safety point; the live deployment does not change.
 //!
+//! The classes in a header are never confirmed by a publish, whoever presses the button: they
+//! are the author's suggestions (design 8.5; card PUBLISH-2, DATABASES-1). An agent's publish
+//! confirms what its approval decided. A person's publish confirms what the request names in
+//! `classes`, which must cover every column that the pending migrations add, rename or retype
+//! ([`AppService::person_classes`]; else `409`, hint `classes_needed`, before anything runs).
+//!
 //! The meter counts the runs of the databases that finished their batch, also when a later
 //! step fails and they are restored; the runs of the failing database are not counted.
 //!
@@ -103,7 +109,7 @@
 //! migration lock) counts one `migrations` run, charged to the deployer.
 
 use super::super::AppService;
-use super::super::approvals::ApprovedMigrations;
+use super::super::approvals::{ApprovedMigrations, ClassItem, confirmed_by_publisher};
 use super::super::archive::{self, Limits, Unpacked};
 use super::super::bindings::{Resolved, ResolvedKind};
 use super::super::store::{BindingKind, BindingRow, DeploymentRow};
@@ -113,7 +119,7 @@ use crate::actor::Context;
 use crate::authz::{self, Role};
 use crate::blobs::{Manifest as BlobManifest, ManifestFormat};
 use crate::databases::DatabaseRow;
-use crate::databases::access::approvals::planned_columns;
+use crate::databases::access::approvals::planned_columns_on;
 use crate::databases::migrations::{
     DecidedElsewhere, MigrationRun, PublishAuth, PublishMigration, PublishMigrationStatus,
     PublishOf, PublishRollback, checksum,
@@ -126,7 +132,7 @@ use crate::usage::{Charged, Meter, UsageEvent};
 use futures::TryStreamExt;
 use ruum_dbengine::{DataClass, EngineKind};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -179,6 +185,45 @@ pub struct PlannedMigration {
     pub up: Arc<str>,
     /// The classes of its `-- ruum:classes` header.
     pub classes: Arc<HashMap<String, DataClass>>,
+}
+
+/// The columns that the migrations of a publish add, rename or retype, each once (the last
+/// migration that touches it says how), as `AppApproval.changes.planned_columns` lists them.
+#[derive(Default)]
+struct ColumnPlan {
+    items: Vec<Value>,
+    positions: HashMap<(Uuid, String, String, String), usize>,
+}
+
+impl ColumnPlan {
+    /// `existing`: the live columns of `db` ([`planned_columns_on`]).
+    fn add(
+        &mut self,
+        db: &DatabaseRow,
+        m: &PlannedMigration,
+        existing: &HashSet<String>,
+    ) -> Result<()> {
+        for col in planned_columns_on(db.engine, &m.up, &m.classes, existing)? {
+            let item = json!({
+                "database_id": db.node_id,
+                "schema": col.schema,
+                "table": col.table,
+                "column": col.column,
+                "change": col.change,
+                "type": col.data_type,
+                "suggested_class": col.suggested_class,
+            });
+            let key = (db.node_id.0, col.schema, col.table, col.column);
+            match self.positions.get(&key) {
+                Some(&at) => self.items[at] = item,
+                None => {
+                    self.positions.insert(key, self.items.len());
+                    self.items.push(item);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The `migrations` map of a manifest (empty when missing).
@@ -893,10 +938,13 @@ impl AppService {
         let store = db_bindings.databases.deps().store.clone();
         let mut new_runs = 0usize;
         let mut migrations_json = Vec::new();
-        let mut planned_cols: Vec<Value> = Vec::new();
-        let mut col_positions: HashMap<(Uuid, String, String, String), usize> = HashMap::new();
+        let mut columns = ColumnPlan::default();
 
         for (live_db, list) in targets {
+            let existing = db_bindings
+                .databases
+                .live_column_keys(ctx.tenant, live_db.node_id)
+                .await?;
             for m in list {
                 let applied = store
                     .applied_migration(ctx.tenant, live_db.node_id, &m.name)
@@ -920,34 +968,53 @@ impl AppService {
                     "name": m.name,
                     "status": "pending",
                 }));
-                let cols = planned_columns(live_db.engine, &m.up, &m.classes)?;
-                for col in cols {
-                    let key = (
-                        live_db.node_id.0,
-                        col.schema.clone(),
-                        col.table.clone(),
-                        col.column.clone(),
-                    );
-                    let item = json!({
-                        "database_id": live_db.node_id,
-                        "schema": col.schema,
-                        "table": col.table,
-                        "column": col.column,
-                        "change": col.change,
-                        "type": col.data_type,
-                        "suggested_class": col.suggested_class,
-                    });
-                    if let Some(&pos) = col_positions.get(&key) {
-                        planned_cols[pos] = item;
-                    } else {
-                        col_positions.insert(key, planned_cols.len());
-                        planned_cols.push(item);
-                    }
+                columns.add(&live_db, m, &existing)?;
+            }
+        }
+        let unconfirmed = columns.items.len();
+        Ok((migrations_json, columns.items, unconfirmed))
+    }
+
+    /// The classes that the person of `ctx` confirms with their own publish (card PUBLISH-2,
+    /// DATABASES-1), checked against the columns that the pending migrations (`allowed`) make or
+    /// change. `None` when the request has no `classes`, or nothing to confirm: then the classes
+    /// of the migrations' headers stay suggestions. Call it after
+    /// [`Self::preflight_live_migrations`], which checks `manage` on each of these databases.
+    pub(super) async fn person_classes(
+        &self,
+        ctx: &Context,
+        migrations: &[PlannedMigration],
+        resolved: &[Resolved],
+        allowed: &LivePending,
+        classes: Option<&[ClassItem]>,
+    ) -> Result<Option<ApprovedMigrations>> {
+        let Some(classes) = classes else {
+            return Ok(None);
+        };
+        let user = crate::actor::require_user_actor(ctx)?;
+        let mut columns = ColumnPlan::default();
+        if !allowed.is_empty()
+            && let Some(db_bindings) = self.db()
+        {
+            let targets = self
+                .live_migration_targets(ctx, migrations, resolved)
+                .await
+                .map_err(|e| stage_to_api(e, None))?;
+            for (live_db, list) in targets {
+                let Some(names) = allowed.get(&live_db.node_id) else {
+                    continue;
+                };
+                let existing = db_bindings
+                    .databases
+                    .live_column_keys(ctx.tenant, live_db.node_id)
+                    .await?;
+                for m in list.into_iter().filter(|m| names.contains(&m.name)) {
+                    columns.add(&live_db, m, &existing)?;
                 }
             }
         }
-        let unconfirmed = planned_cols.len();
-        Ok((migrations_json, planned_cols, unconfirmed))
+        let decided = confirmed_by_publisher(user, &columns.items, classes)?;
+        Ok((!columns.items.is_empty()).then_some(decided))
     }
 
     /// Pre-flight check of live migrations before taking the app switch lock or copying static
@@ -1141,7 +1208,9 @@ impl AppService {
                     ctx,
                     &live_db,
                     &batch,
-                    is_user,
+                    // Who presses Publish is not who wrote the header: its classes are
+                    // suggestions, and `decided` holds what a person chose (DATABASES-1).
+                    false,
                     is_user,
                     decided.as_ref(),
                     auth,

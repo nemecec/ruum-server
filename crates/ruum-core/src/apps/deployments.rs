@@ -78,7 +78,9 @@
 //! keeps serving. Publishing the deployment that is live already changes nothing (`200`), except
 //! that a person's publish grants the live bindings again after a restore of the app (card
 //! B-1). The
-//! hooks, the switch and the repair after a failed switch run under the app's live switch (a
+//! hooks, the switch and the repair after a failed switch run in a task of their own ([`runs`]:
+//! a caller that goes away does not stop them, and the sweeper repairs what a stopped server
+//! left) under the app's live switch (a
 //! lock of the process and of the store), so two publishes of one app take turns; a publish
 //! that waited and finds another live deployment answers `409 conflict`.
 //!
@@ -106,6 +108,7 @@
 mod migrations_tests;
 pub mod node22;
 pub mod preview_migrations;
+pub(crate) mod runs;
 mod source;
 mod stages;
 #[cfg(test)]
@@ -367,6 +370,11 @@ pub struct PublishDeployment {
     pub approval_id: Option<Uuid>,
     #[serde(default)]
     pub force: bool,
+    /// The classes a person confirms for the columns that the publish's migrations add, rename
+    /// or retype (card PUBLISH-2, DATABASES-1). Given, they must cover every such column;
+    /// missing, nothing is confirmed.
+    #[serde(default)]
+    pub classes: Option<Vec<super::approvals::ClassItem>>,
 }
 
 /// The answer of `publishAppDeployment`.
@@ -912,6 +920,11 @@ impl AppService {
         let view = deployment_view(&row, &urls, true);
         let me = self.clone();
         let ctx = ctx.clone();
+        // While they run, this server holds a lease on the preview (card PUBLISH-2). The task
+        // takes it: nothing waits between the row and the task, so a caller that goes away
+        // never leaves a row whose stages did not start.
+        let (store, tenant, id) = (self.deps.store.clone(), ctx.tenant, row.id);
+        let working = self.background.begin();
         let run = stages::Run {
             id: row.id,
             app,
@@ -926,13 +939,29 @@ impl AppService {
         };
         // The stages read what the request wrote (the freshness floor of the request).
         tokio::spawn(crate::authz::in_current_request(async move {
+            let lease = runs::PreviewLease::start(store, tenant, id).await;
+            let _held = (lease, working);
             me.run_stages(ctx, run).await
         }));
         Ok(view)
     }
 
-    /// `publishAppDeployment` (see the module docs).
+    /// `publishAppDeployment` (see the module docs), in a task of its own: a caller that goes
+    /// away does not stop it half way ([`runs`]).
     pub async fn publish_deployment(
+        self: &Arc<Self>,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Uuid,
+        req: PublishDeployment,
+        public_url: &str,
+    ) -> Result<Published> {
+        let (me, ctx, url) = (self.clone(), ctx.clone(), public_url.to_string());
+        self.to_its_end(async move { me.publish_here(&ctx, app, deployment, req, &url).await })
+            .await
+    }
+
+    async fn publish_here(
         &self,
         ctx: &Context,
         app: NodeId,
@@ -941,6 +970,13 @@ impl AppService {
         public_url: &str,
     ) -> Result<Published> {
         let (node, row) = self.editable_app(ctx, app).await?;
+        // Classes are a person's word (design 8.5); an agent's are decided with its approval.
+        if req.classes.is_some() && !ctx.actor.is_user() {
+            return Err(validation(
+                "only a person confirms column classes; leave classes out",
+                "/classes",
+            ));
+        }
         let dep = self
             .deps
             .store
@@ -1041,7 +1077,16 @@ impl AppService {
             ReleaseKind::Publish => None,
         };
         let released = self
-            .go_live(ctx, &row, &dep, kind, restored_from, None, req.force)
+            .go_live(
+                ctx,
+                &row,
+                &dep,
+                kind,
+                restored_from,
+                None,
+                req.force,
+                req.classes.as_deref(),
+            )
             .await?;
         Ok(Published::Live(Box::new(deployment_view(
             &released.deployment,
@@ -1050,8 +1095,20 @@ impl AppService {
         ))))
     }
 
-    /// The app branch of `restoreVersion` (see the module docs).
+    /// The app branch of `restoreVersion` (see the module docs), in a task of its own as
+    /// [`Self::publish_deployment`].
     pub async fn restore_version(
+        self: &Arc<Self>,
+        ctx: &Context,
+        app: NodeId,
+        version: VersionId,
+    ) -> Result<Written<Version>> {
+        let (me, ctx) = (self.clone(), ctx.clone());
+        self.to_its_end(async move { me.restore_here(&ctx, app, version).await })
+            .await
+    }
+
+    async fn restore_here(
         &self,
         ctx: &Context,
         app: NodeId,
@@ -1105,6 +1162,7 @@ impl AppService {
                 Some(version),
                 None,
                 false,
+                None,
             )
             .await?;
         Ok(Written {
@@ -1256,6 +1314,7 @@ impl AppService {
     /// Makes `dep` (a ready preview or an older live deployment) live as a new deployment.
     /// `approval` is the approval an agent's publish took (card W-3b): its bindings are compared
     /// with this release's plan under the live switch, and its ID is recorded on the release.
+    /// `classes`: what a person confirms with the publish ([`PublishDeployment::classes`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn go_live(
         &self,
@@ -1266,9 +1325,20 @@ impl AppService {
         restored_from: Option<VersionId>,
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
+        classes: Option<&[super::approvals::ClassItem]>,
     ) -> Result<store::Released> {
-        self.go_live_as(ctx, app, dep, kind, restored_from, approval, force, None)
-            .await
+        self.release_as(
+            ctx,
+            app,
+            dep,
+            kind,
+            restored_from,
+            approval,
+            force,
+            None,
+            classes,
+        )
+        .await
     }
 
     /// [`Self::go_live`], also for the automatic rollback (card W-3c, `auto` set): then `ctx`
@@ -1288,6 +1358,36 @@ impl AppService {
         force: bool,
         auto: Option<store::RollbackDetails>,
     ) -> Result<store::Released> {
+        self.release_as(
+            ctx,
+            app,
+            dep,
+            kind,
+            restored_from,
+            approval,
+            force,
+            auto,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_as(
+        &self,
+        ctx: &Context,
+        app: &store::AppRow,
+        dep: &DeploymentRow,
+        kind: ReleaseKind,
+        restored_from: Option<VersionId>,
+        approval: Option<super::approvals::ApprovedRelease<'_>>,
+        force: bool,
+        auto: Option<store::RollbackDetails>,
+        classes: Option<&[super::approvals::ClassItem]>,
+    ) -> Result<store::Released> {
+        // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
+        // that shuts down waits for it too (card PUBLISH-2).
+        let _working = self.background.begin();
         let manifest = dep
             .manifest
             .clone()
@@ -1352,6 +1452,18 @@ impl AppService {
                 approval.and_then(|a| a.migrations),
             )
             .await?;
+        // The classes a person confirms (DATABASES-1): every new column is named, or nothing
+        // runs and the answer lists them.
+        let chosen = self
+            .person_classes(
+                ctx,
+                &planned_migrations,
+                &planned,
+                &allowed_migrations,
+                classes,
+            )
+            .await?;
+        let decided = approval.and_then(|a| a.migrations).or(chosen.as_ref());
         // Held until this function returns: the hooks, the release and the repair.
         let _switch = self.lock_live_switch(ctx.tenant, app.node_id).await?;
         // A switch that ran while this one waited: no hook runs for a release that would fail.
@@ -1458,6 +1570,12 @@ impl AppService {
                         self.auto_release_timeout(),
                     ));
                 }
+                // From here on the live side changes. The record lets the sweeper put it right when
+                // this server stops before the end (card PUBLISH-2).
+                self.deps
+                    .store
+                    .begin_release_run(ctx, app.node_id, id)
+                    .await?;
                 // Card W-4: the generated secrets follow the options of the new manifest (no value
                 // changes), under the switch that rotations take too. A failure stops the release;
                 // a release that fails after this puts the options of the live manifest back below,
@@ -1585,7 +1703,7 @@ impl AppService {
                         id,
                         &planned,
                         &planned_migrations,
-                        approval.and_then(|a| a.migrations),
+                        decided,
                         &allowed_migrations,
                         &mut migration_rollbacks,
                     )
@@ -1669,11 +1787,13 @@ impl AppService {
                 // grants ended before the release. A failure here can only leave a grant
                 // missing (fail closed) or a row whose tuple stays implied; a person's publish
                 // of the live deployment sets both right ([`Self::live_bindings_complete`]),
-                // and the repair pass ends a row the live manifest does not plan. It is logged.
-                if let Err(e) = self
+                // and the repair pass ends a row the live manifest does not plan. It is logged,
+                // and the record of the release stays, so the sweeper tries again (card
+                // PUBLISH-2).
+                let synced = self
                     .sync_live_bindings(ctx, app.node_id, r.deployment.id, &planned)
-                    .await
-                {
+                    .await;
+                if let Err(e) = &synced {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the live bindings of a release could not be written");
                 }
@@ -1685,6 +1805,10 @@ impl AppService {
                 {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the secret schedules of a release could not be ended");
+                }
+                // After the last step that the sweeper would repeat.
+                if synced.is_ok() {
+                    self.end_release_run(ctx.tenant, app.node_id, None).await;
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
                 // may make the app public and a person made the deployment and wrote its
@@ -1738,15 +1862,24 @@ impl AppService {
                     .await;
                 let e = preview_migrations::with_rollback(e, report);
                 // The hooks may have run for a switch that did not happen (card B-2).
-                self.repair_after_failed_switch(ctx.tenant, app.node_id)
+                // With wrong flags or secret options the record stays, and the sweeper tries
+                // again.
+                let mut repaired = self
+                    .repair_after_failed_switch(ctx.tenant, app.node_id)
                     .await;
                 // Card W-4: the generated secrets follow the live manifest's options again. A
-                // failure here is logged; a due rotation applies the live options itself.
+                // failure here is logged; the sweeper tries again, and a due rotation applies the
+                // live options itself.
                 if let Some(live) = before.as_ref()
                     && let Err(r) = self.follow_live_secrets(ctx, app.node_id, live, true).await
                 {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the secret options of the live release could not be put back");
+                    repaired = false;
+                }
+                if repaired {
+                    self.end_release_run(ctx.tenant, app.node_id, Some(id))
+                        .await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
@@ -1756,6 +1889,20 @@ impl AppService {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Ends the record of a release (`None`: every record of the app). A record that stays by a
+    /// failure costs one needless repair.
+    async fn end_release_run(&self, tenant: TenantId, app: NodeId, deployment: Option<Uuid>) {
+        if let Err(e) = self
+            .deps
+            .store
+            .end_release_run(tenant, app, deployment)
+            .await
+        {
+            tracing::warn!(%tenant, %app, error = %e,
+                "could not end the record of a release; the sweeper will");
         }
     }
 
@@ -1793,37 +1940,55 @@ impl AppService {
         Ok(approval_json(&row, public_url))
     }
 
-    /// Ends the expired previews of every tenant and deletes their site indexes (the
-    /// sweeper). Returns how many ended. A platform job: no journal entry, the state change is
-    /// the platform's (the app's actor, review R14).
+    /// What ends with previews that expired or were interrupted: their site indexes, their
+    /// bindings and the secrets that only they declared.
+    async fn after_previews_ended(&self, ended: &[store::ExpiredPreview]) {
+        for p in ended {
+            if let Err(e) = self.deps.sites.delete_index(p.tenant_id, p.id).await {
+                tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
+                    "could not delete the site index of an ended preview");
+            }
+            // An ended preview's bindings end (card B-1; the repair pass catches up).
+            if let Err(e) = self
+                .end_preview_bindings(p.tenant_id, Some(p.app_node_id))
+                .await
+            {
+                tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
+                    "could not end the bindings of an ended preview");
+            }
+        }
+        // Card W-4: the stored secrets that only ended previews declared go, so they hold
+        // no place of the app's limit (Kimi re-check r1 of W-4, finding 3).
+        let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
+            ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
+        for (tenant, app) in apps {
+            if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
+                tracing::warn!(%tenant, app = %app, error = %e,
+                    "could not drop the unused secrets of an app after its previews ended");
+            }
+        }
+    }
+
+    /// Ends the expired previews of every tenant, and the ones whose server stopped while their
+    /// stages ran, and deletes their site indexes (the sweeper). Returns how many ended. A
+    /// platform job: an expiry has no journal entry, the state change is the platform's (the
+    /// app's actor, review R14). It also puts the apps right whose release was cut off
+    /// ([`Self::finish_cut_releases`]).
     pub async fn sweep_previews(&self) -> Result<usize> {
         let mut total = 0;
+        match self.end_interrupted_previews().await {
+            Ok(ended) => {
+                self.after_previews_ended(&ended).await;
+                total += ended.len();
+            }
+            Err(e) => tracing::warn!(error = %e, "the sweep of interrupted previews failed"),
+        }
+        if let Err(e) = self.finish_cut_releases().await {
+            tracing::warn!(error = %e, "the repair of releases that were cut off failed");
+        }
         loop {
             let ended = self.deps.store.expire_previews(crate::now(), 500).await?;
-            for p in &ended {
-                if let Err(e) = self.deps.sites.delete_index(p.tenant_id, p.id).await {
-                    tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
-                        "could not delete the site index of an expired preview");
-                }
-                // An expired preview's bindings end (card B-1; the repair pass catches up).
-                if let Err(e) = self
-                    .end_preview_bindings(p.tenant_id, Some(p.app_node_id))
-                    .await
-                {
-                    tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
-                        "could not end the bindings of an expired preview");
-                }
-            }
-            // Card W-4: the stored secrets that only ended previews declared go, so they hold
-            // no place of the app's limit (Kimi re-check r1 of W-4, finding 3).
-            let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
-                ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
-            for (tenant, app) in apps {
-                if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
-                    tracing::warn!(%tenant, app = %app, error = %e,
-                        "could not drop the unused secrets of an app after its previews ended");
-                }
-            }
+            self.after_previews_ended(&ended).await;
             total += ended.len();
             if ended.len() < 500 {
                 break;

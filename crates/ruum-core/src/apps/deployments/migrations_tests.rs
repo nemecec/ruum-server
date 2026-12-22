@@ -1594,7 +1594,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let none = std::collections::HashSet::new();
     let decided = DecidedElsewhere {
-        approval_id: Uuid::now_v7(),
+        approval_id: Some(Uuid::now_v7()),
         decided_by: w.alice,
         classes: vec![],
     };
@@ -2016,7 +2016,7 @@ async fn an_approved_agent_publish_runs_the_migrations(
                 d.id,
                 PublishDeployment {
                     approval_id: Some(ap_id),
-                    force: false,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -2061,6 +2061,113 @@ async fn an_approved_agent_publish_runs_the_migrations(
         assert!(w.column(live, "plants", "id").await.confirmed.is_none());
     }
     w.branch_of(d.id, "db").await
+}
+
+/// DATABASES-1 on the memory engine: the answer that lists the columns, and that nothing runs
+/// before each has a class. The classes themselves are checked on the data cluster.
+#[tokio::test]
+async fn a_persons_publish_asks_for_the_class_of_each_new_column() {
+    let w = world().await;
+    let live = w.database(w.data, "Signups").await;
+    a_persons_publish_confirms_only_the_classes_they_choose(&w, live, false).await;
+}
+
+/// DATABASES-1: a person publishes an agent's preview. The classes in the headers are the
+/// agent's: without `classes` they stay suggestions, with an incomplete list nothing runs and the
+/// answer names the columns, and with a class for each the person's own choice is confirmed.
+/// Returns the branches of the previews.
+async fn a_persons_publish_confirms_only_the_classes_they_choose(
+    w: &World,
+    live: NodeId,
+    columns: bool,
+) -> Vec<NodeId> {
+    let app = w.app(w.data, "Signup app").await;
+    let y = yaml("db", live, "edit");
+    let agent = w.agent(Role::Edit).await;
+    let publish = |dep: Uuid, classes: Option<Value>| async move {
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                dep,
+                PublishDeployment {
+                    classes: classes.map(|c| serde_json::from_value(c).unwrap()),
+                    ..Default::default()
+                },
+                "https://ruum.test",
+            )
+            .await
+    };
+    let class = |table: &str, column: &str, class: &str| {
+        json!({ "database_id": live, "schema": "public", "table": table, "column": column,
+            "class": class })
+    };
+    let d1 = w
+        .run(&agent, app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d1.state, DeploymentState::Ready, "{:?}", d1.stages);
+    // Not every column has a class: nothing runs, and the answer lists them all.
+    for some in [json!([]), json!([class("plants", "id", "normal")])] {
+        let e = publish(d1.id, Some(some)).await.unwrap_err();
+        let (status, _, hint, details) = refusal(&e);
+        assert_eq!((status, hint.as_deref()), (409, Some("classes_needed")));
+        let listed = details["planned_columns"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{details}");
+        assert_eq!(listed[1]["column"], "name");
+        assert_eq!(listed[1]["suggested_class"], "normal");
+    }
+    // A class for a column that the publish does not make.
+    let e = publish(d1.id, Some(json!([class("plants", "email", "normal")])))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e).0, 422);
+    assert!(w.tables(live).await.is_empty(), "a refused publish ran");
+    // Without `classes` (an older client): it goes live, and nothing is confirmed.
+    assert!(matches!(
+        publish(d1.id, None).await.unwrap(),
+        Published::Live(_)
+    ));
+    assert_eq!(w.tables(live).await, ["plants"]);
+    if columns {
+        let name = w.column(live, "plants", "name").await;
+        assert!(
+            name.confirmed.is_none(),
+            "the publisher confirmed the agent's class"
+        );
+        assert_eq!(name.suggestion.map(|s| s.class), Some(DataClass::Normal));
+    }
+    // With a class for each: the person's choice, not the header's.
+    let notes = "-- ruum:classes public.notes.body=normal\n\
+                 create table notes (id integer primary key, body text)\n";
+    let d2 = w
+        .run(
+            &agent,
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_notes.sql", notes)],
+            None,
+        )
+        .await;
+    assert_eq!(d2.state, DeploymentState::Ready, "{:?}", d2.stages);
+    let chosen = json!([
+        class("notes", "id", "normal"),
+        class("notes", "body", "secret")
+    ]);
+    assert!(matches!(
+        publish(d2.id, Some(chosen)).await.unwrap(),
+        Published::Live(_)
+    ));
+    assert_eq!(w.tables(live).await, ["notes", "plants"]);
+    if columns {
+        let body = w.column(live, "notes", "body").await.confirmed.unwrap();
+        assert_eq!((body.class, body.by), (DataClass::Secret, w.alice));
+        // A column of an earlier publish is not touched.
+        assert!(w.column(live, "plants", "name").await.confirmed.is_none());
+    }
+    vec![
+        w.branch_of(d1.id, "db").await,
+        w.branch_of(d2.id, "db").await,
+    ]
 }
 
 /// Rolling back to an earlier live deployment across a release that ran migrations requires
@@ -2127,8 +2234,8 @@ async fn rollback_across_migration_requires_force() {
                 app,
                 v1_live.id,
                 PublishDeployment {
-                    approval_id: None,
                     force: true,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -2216,7 +2323,11 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
                 &c,
                 app,
                 dep,
-                PublishDeployment { approval_id, force },
+                PublishDeployment {
+                    approval_id,
+                    force,
+                    classes: None,
+                },
                 "https://ruum.test",
             )
             .await
@@ -2733,7 +2844,9 @@ async fn live_publish_migrations_and_rollback_on_the_data_cluster() {
     let mut made = a_failed_publish_leaves_live_as_it_was(&w, live).await;
     let agents_db = w.database(w.data, "Agent shop").await;
     made.push(an_approved_agent_publish_runs_the_migrations(&w, agents_db, true).await);
-    made.extend([live, agents_db]);
+    let signups = w.database(w.data, "Signups").await;
+    made.extend(a_persons_publish_confirms_only_the_classes_they_choose(&w, signups, true).await);
+    made.extend([live, agents_db, signups]);
     // Last: its hook refuses every later release of this world.
     let hooked = w.database(w.data, "Hooked shop").await;
     made.extend(a_failure_after_the_migrations_restores_live(&w, hooked).await);

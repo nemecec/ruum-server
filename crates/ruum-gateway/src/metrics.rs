@@ -6,7 +6,8 @@
 //! endpoints (`/.ruum/*`), client `4xx` responses (including `4xx` from the app's own handler),
 //! body-size refusals (`413`), and platform capacity/hold/availability `503` pages
 //! (`Route::OverLimit`, `Route::Starting`, `Route::Busy`, `Route::Unavailable`, WebSocket limits)
-//! never count as server-side deployment errors.
+//! and the `502` pages of an instance that the platform stopped or could not start
+//! (`Route::PlatformFault`, card PUBLISH-2) never count as server-side deployment errors.
 //!
 //! **Visitors, not requests.** The rollback rule counts visitors, so one visitor can neither
 //! force a rollback (a burst of failing or slow requests) nor block one (a flood of good

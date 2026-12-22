@@ -293,6 +293,29 @@ pub mod wire {
         OverLimit,
     }
 
+    /// [`UpstreamAnswer`] with who is at fault (card PUBLISH-2, RELIABILITY-6): the body of the
+    /// answer of `POST /upstream`. The field is added to the object of the answer, so a gateway
+    /// of an earlier release reads the answer as before.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UpstreamTold {
+        #[serde(flatten)]
+        pub answer: UpstreamAnswer,
+        /// The platform stopped the instance, or could not start, wake or find it: the gateway
+        /// shows the page and does not count an error of the app (the automatic rollback).
+        /// Absent in the answer of an older core: `false`, counted as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub platform_fault: bool,
+    }
+
+    impl From<UpstreamAnswer> for UpstreamTold {
+        fn from(answer: UpstreamAnswer) -> Self {
+            Self {
+                answer,
+                platform_fault: false,
+            }
+        }
+    }
+
     /// `POST /static/file`: the file of a request path of a static site (decision 0008-4). The
     /// gateway holds no object store key: the core checks the deployment like
     /// [`DeploymentQuery`] (it must serve and be static), looks the path up in the site's
@@ -808,6 +831,40 @@ pub mod wire {
         /// The sending gateway process (a new random ID at every start).
         pub gateway_id: Uuid,
         pub samples: Vec<GatewayMetricSample>,
+    }
+
+    #[cfg(test)]
+    mod told_tests {
+        use super::{UpstreamAnswer, UpstreamTold};
+        use serde_json::json;
+
+        /// Core and gateway roll out one after the other: each reads the other's answer.
+        #[test]
+        fn an_older_gateway_and_an_older_core_read_the_answer() {
+            let told = UpstreamTold {
+                answer: UpstreamAnswer::Crashed,
+                platform_fault: true,
+            };
+            let wire = serde_json::to_value(&told).unwrap();
+            assert_eq!(wire, json!({ "state": "crashed", "platform_fault": true }));
+            assert_eq!(
+                serde_json::from_value::<UpstreamAnswer>(wire.clone()).unwrap(),
+                UpstreamAnswer::Crashed
+            );
+            assert_eq!(serde_json::from_value::<UpstreamTold>(wire).unwrap(), told);
+            let ready = UpstreamAnswer::Ready {
+                url: "http://10.0.0.7:3000".into(),
+            };
+            let old = serde_json::to_value(&ready).unwrap();
+            assert_eq!(
+                serde_json::from_value::<UpstreamTold>(old.clone()).unwrap(),
+                ready.clone().into()
+            );
+            assert_eq!(
+                serde_json::to_value(UpstreamTold::from(ready)).unwrap(),
+                old
+            );
+        }
     }
 }
 

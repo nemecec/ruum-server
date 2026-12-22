@@ -32,7 +32,7 @@ use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
     DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
     LiveDeploymentQuery, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
-    SessionInfo, SessionRequest, UpstreamAnswer, UpstreamQuery,
+    SessionInfo, SessionRequest, UpstreamAnswer, UpstreamQuery, UpstreamTold,
 };
 use ruum_core::journal::EventType;
 use ruum_core::nodes::OnConflict;
@@ -140,12 +140,15 @@ impl CoreApi for SessionCore {
 
 struct MockSandboxes {
     answer: Mutex<UpstreamAnswer>,
+    /// The core says that the platform is at fault (card PUBLISH-2).
+    platform_fault: std::sync::atomic::AtomicBool,
 }
 
 impl MockSandboxes {
     fn new(answer: UpstreamAnswer) -> Self {
         Self {
             answer: Mutex::new(answer),
+            platform_fault: Default::default(),
         }
     }
 
@@ -158,6 +161,15 @@ impl MockSandboxes {
 impl Sandboxes for MockSandboxes {
     async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
         Ok(self.answer.lock().unwrap().clone())
+    }
+
+    async fn upstream_told(&self, q: &UpstreamQuery) -> CoreResult<UpstreamTold> {
+        Ok(UpstreamTold {
+            answer: self.upstream(q).await?,
+            platform_fault: self
+                .platform_fault
+                .load(std::sync::atomic::Ordering::SeqCst),
+        })
     }
 }
 
@@ -675,6 +687,34 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
         .unwrap()
         .unwrap();
     assert_eq!(app.live_deployment_id, Some(sc.v2_id));
+}
+
+/// RELIABILITY-6: a drained node, or a runtime that does not answer, gives five people of the
+/// workspace a `502` right after a good publish. The core says that it was the platform, so no
+/// error of the app is counted and the release stays.
+#[tokio::test]
+async fn a_platform_fault_never_counts_towards_a_rollback() {
+    let sc = setup_scene(true).await;
+    sc.sandboxes
+        .platform_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for answer in [UpstreamAnswer::Crashed, UpstreamAnswer::NotRunning] {
+        sc.sandboxes.set(answer);
+        for i in 0..5 {
+            let member = format!("member-{i}");
+            let status =
+                send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+    }
+    sc.gw.flush_metrics().await.unwrap();
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!((t.gateway_5xx, t.visitors_with_errors()), (0, 0));
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!((round.rolled_back, round.rollback_blocked), (0, 0));
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
 }
 
 #[tokio::test]
