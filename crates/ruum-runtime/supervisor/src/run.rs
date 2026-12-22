@@ -71,8 +71,13 @@ impl Options {
 
 /// The largest identity token file the supervisor reads.
 const MAX_IDENTITY_BYTES: u64 = 64 * 1024;
-/// One request to the launch listener at most.
+/// One token request to the launch listener at most.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// One launch request at most (card SANDBOX-2, RUNTIME-3): longer than the listener takes for a
+/// request (20 s), so the supervisor never leaves before the answer to a launch that the server
+/// wrote down, which it gives once only. Two such requests stay within the 120 s in which the
+/// server gives a pod its launch data.
+pub const LAUNCH_HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 /// The token poll interval when the launch data names none.
 const DEFAULT_TOKEN_POLL: Duration = Duration::from_secs(30);
 
@@ -107,6 +112,7 @@ fn fetch(
     identity_file: &Path,
     path: &str,
     token_key: Option<&str>,
+    request_timeout: Duration,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let mut wait = Duration::from_millis(200);
@@ -120,7 +126,7 @@ fn fetch(
                 &tok,
                 header,
                 MAX_LAUNCH_BYTES,
-                HTTP_TIMEOUT,
+                request_timeout,
             )
             .map_err(|e| match e {
                 HttpError::Status(s) if s != 429 && s < 500 => format!("refused: status {s}"),
@@ -193,6 +199,7 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
                     identity,
                     "/v1/launch",
                     None,
+                    LAUNCH_HTTP_TIMEOUT,
                     Instant::now() + opts.launch_timeout,
                 )?,
                 true,
@@ -541,6 +548,7 @@ pub fn supervise(
                         &identity,
                         "/v1/token",
                         token_key.as_deref(),
+                        HTTP_TIMEOUT,
                         Instant::now() + every,
                     )
                     .and_then(|raw| {

@@ -80,6 +80,24 @@ const JOB_DEADLINE_SLACK: Duration = Duration::from_secs(5);
 const START_GRACE: Duration = Duration::from_secs(60);
 /// How long a state change to exited waits for this process's log followers to read the end.
 const FOLLOWER_DRAIN: Duration = Duration::from_secs(3);
+/// How long after the time at which a pod being deleted should be gone
+/// (`metadata.deletionTimestamp`: the delete plus its grace) its run ends without it (card
+/// SANDBOX-2, RUNTIME-2): the node does not answer, so nobody confirms the end. Provisional.
+const TERMINATING_GRACE: Duration = Duration::from_secs(60);
+/// The first pause of a log follower whose container has not started, and the longest one it
+/// grows to (RUNTIME-4). The longest stays below [`FOLLOWER_DRAIN`], so the log of a short run is
+/// still read before its end is reported.
+const LOG_PAUSE: Duration = Duration::from_millis(100);
+const LOG_PAUSE_MAX: Duration = Duration::from_secs(2);
+/// How many times in all a log follower takes "no such pod" for an answer that is too early
+/// (backlog T-106) before it stops.
+const LOG_MISSES: u32 = 4;
+/// The time limits of a launch, from the start of the request (RUNTIME-3). They fit into the
+/// listener's request limit (20 s), which is below the time the supervisor waits for one launch
+/// request (25 s): the launch is claimed at most this long after the start ...
+pub const LAUNCH_CLAIM_WITHIN: Duration = Duration::from_secs(12);
+/// ... and its seal is written at most this long after the start.
+pub const LAUNCH_WRITE_WITHIN: Duration = Duration::from_secs(18);
 /// How long the pod of an exited run stays, so the log followers read its end.
 const EXITED_POD_KEEP: Duration = Duration::from_secs(60);
 /// The tries of a sealed record write that loses a race.
@@ -884,12 +902,19 @@ impl KubeDriver {
     /// `POST /v1/launch` of the supervisor listener (backlog S-89; `docs/STEP3.md` "The sandbox
     /// supervisor" 4): the launch data, as JSON, for the pod whose projected token is `bearer`,
     /// from the connection's peer address `peer`, once per pod. Every refusal names no value.
+    ///
+    /// The launch runs in a task of its own (card SANDBOX-2, RUNTIME-3): a caller that goes away
+    /// (the supervisor closed its connection, the listener's time limit) does not stop it half
+    /// way, so a claim in the ledger whose launch surely did not happen is always released.
     pub async fn supervisor_launch(
         &self,
         bearer: &str,
         peer: IpAddr,
     ) -> Result<Vec<u8>, LaunchRefusal> {
-        self.inner.supervisor(bearer, peer, true, None).await
+        let (inner, bearer) = (self.inner.clone(), bearer.to_owned());
+        tokio::spawn(async move { inner.supervisor(&bearer, peer, true, None).await })
+            .await
+            .unwrap_or(Err(LaunchRefusal::NotReady))
     }
 
     /// `POST /v1/token` of the supervisor listener: the current workload token, as JSON, for a
@@ -1857,6 +1882,55 @@ impl Inner {
         sealed
     }
 
+    /// The exit of an ended pod as the platform reports it (card SANDBOX-2, RUNTIME-2): a pod
+    /// that never took its launch data never ran the app, so an exit code is its supervisor's
+    /// (125) and the end is the platform's (`Killed`), not a crash of the app: no automatic
+    /// rollback counts it and the next request starts the app again. The seal decides, not the
+    /// code, which an app can choose too. A record read from before the launch was written gives
+    /// `Killed` here for a launched pod, but its write then loses to the newer record, and the
+    /// caller looks again.
+    ///
+    /// A service whose pod is being deleted while its record says that it runs was ended by the
+    /// platform too (a node drain, a delete by hand): its app ends on the `SIGTERM` of the
+    /// delete with a code of its own (often 143), and the pod shows that code for a moment
+    /// before it goes. The driver's own stops change the record first, and an app cannot delete
+    /// its pod. A job keeps its exit: its code is its result.
+    fn exit_of_the_app(
+        &self,
+        cm: &Value,
+        rec: &Record,
+        pod: Option<&Value>,
+        exit: ExitStatus,
+    ) -> ExitStatus {
+        if exit.reason != ExitReason::Completed {
+            return exit;
+        }
+        let uid = |v: &Value| {
+            v.pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if matches!(rec.kind, KindRec::Service { .. })
+            && pod.is_some_and(|p| {
+                p.pointer("/metadata/deletionTimestamp")
+                    .is_some_and(|t| !t.is_null())
+            })
+        {
+            tracing::warn!(target: "ruum::runtime", instance = %rec.instance.0, run = rec.run, "a sandbox pod ended because it is being deleted");
+            return ExitStatus::of(ExitReason::Killed);
+        }
+        let pod_uid = pod.map(uid).unwrap_or_default();
+        let app_ran = self
+            .unsealed(rec, &uid(cm))
+            .is_some_and(|s| s.launched.contains(&pod_uid));
+        if app_ran {
+            return exit;
+        }
+        tracing::warn!(target: "ruum::runtime", instance = %rec.instance.0, run = rec.run, "a sandbox pod ended before it took its launch data");
+        ExitStatus::of(ExitReason::Killed)
+    }
+
     /// The status of an instance from its record and its pod, making the state changes the pod
     /// shows (exit, idle, registration). Every process may run it; the record's
     /// resourceVersion lets only one make each change.
@@ -1939,6 +2013,14 @@ impl Inner {
                     Some(
                         "a run that stayed starting past the start deadline is ended (backlog I6-21)",
                     )
+                } else if matches!(view, Some(PodView::Terminating)) && deletion_overdue(p, now) {
+                    // The pod of a node that is gone or does not answer stays in the API until
+                    // the node comes back or is removed. The old process may still run there
+                    // without a way in: its egress registration goes first (`end_run`), and the
+                    // gateway has no address of it.
+                    Some(
+                        "a pod being deleted did not go (its node does not answer); its run is ended (RUNTIME-2)",
+                    )
                 } else {
                     None
                 };
@@ -1994,6 +2076,7 @@ impl Inner {
                     .await?
                 }
                 Some(PodView::Ended(exit)) => {
+                    let exit = self.exit_of_the_app(&cm, &rec, pod.as_ref(), exit);
                     // The log of the run is read to its end first (by this process's followers).
                     self.drain(id, FOLLOWER_DRAIN).await;
                     self.end_run(rec, &rv, InstanceState::Exited(exit)).await?
@@ -2234,22 +2317,24 @@ impl Inner {
         ))
     }
 
-    /// The pod the driver makes for the record's run (also the reference of the read-back).
+    /// The pod the driver makes for the record's run with the settings of this process. The
+    /// seal of the run keeps it ([`Sealed::sent_pod`]).
     async fn expected_pod(&self, rec: &Record) -> Result<Value, RuntimeError> {
         let hosts = self.hosts(rec).await?;
         let url = self.launch_url().await?;
         Ok(pod::pod_body(&self.cfg, rec, &hosts, &url))
     }
 
-    /// Creates the pod of the record's run, checks what the API server stored, seals the pod's
-    /// uid as the one that may take the run's launch data (`fresh`: the first seal of a new
-    /// instance), and starts the log followers of this process.
+    /// Creates the pod of the record's run (`body`, from [`Self::expected_pod`]), checks what
+    /// the API server stored, seals the pod as it was sent and its uid as the one that may take
+    /// the run's launch data (`fresh`: the first seal of a new instance), and starts the log
+    /// followers of this process.
     async fn begin_run(
         self: &Arc<Self>,
         rec: &Record,
+        body: Value,
         fresh: Option<Fresh<'_>>,
     ) -> Result<(), RuntimeError> {
-        let body = self.expected_pod(rec).await?;
         let name = pod_name(rec.instance, rec.run);
         let stored = match self.api.create(Kind::Pod, &body).await? {
             Write::Done(v) => v,
@@ -2288,6 +2373,7 @@ impl Inner {
                 }
                 s.run = run;
                 s.pod_uid = Some(pod_uid.clone());
+                s.sent_pod = Some(body.clone());
                 true
             })
             .await;
@@ -2926,7 +3012,8 @@ impl Inner {
     /// The checks of one supervisor request after the token review: the pod exists now with
     /// that uid, is not being deleted and has the peer address; its record unseals and matches;
     /// the sealed run and pod uid are this pod's; the generation is not old; and the stored pod
-    /// is exactly the driver's pod for the sealed record. Returns the opened seal and the record.
+    /// is exactly the pod the driver sent for the sealed run ([`Sealed::sent_pod`]). Returns the
+    /// opened seal and the record.
     async fn authorize(
         &self,
         pod_n: &str,
@@ -3058,12 +3145,19 @@ impl Inner {
         if !matches!(rec.state, InstanceState::Starting | InstanceState::Running) {
             return Err(refuse("the instance does not run"));
         }
-        let mut sealed_rec = rec.clone();
-        sealed_rec.run = s.run;
-        let want = self
-            .expected_pod(&sealed_rec)
-            .await
-            .map_err(|_| not_ready("the expected pod cannot be made"))?;
+        // What the driver sent, from the seal (card SANDBOX-2, RUNTIME-1): this process can be of
+        // another release than the one that made the pod, with another supervisor image or other
+        // settings. A seal of the release before has none: this process's settings, as before.
+        let want = match s.sent_pod.as_ref() {
+            Some(sent) => sent.clone(),
+            None => {
+                let mut sealed_rec = rec.clone();
+                sealed_rec.run = s.run;
+                self.expected_pod(&sealed_rec)
+                    .await
+                    .map_err(|_| not_ready("the expected pod cannot be made"))?
+            }
+        };
         if let Err(what) = pod::verify(&self.cfg, &want, &pod) {
             tracing::warn!(target: "ruum::runtime", pod = pod_n, differs = %what, "a supervisor request was refused: the pod is not the driver's");
             return Err(LaunchRefusal::Forbidden);
@@ -3080,6 +3174,7 @@ impl Inner {
         launch: bool,
         token_key: Option<&str>,
     ) -> Result<Vec<u8>, LaunchRefusal> {
+        let started = tokio::time::Instant::now();
         let peer = canonical(peer);
         if !self.peer_ok(peer) {
             tracing::warn!(target: "ruum::runtime", %peer, "too many supervisor requests from one address");
@@ -3103,6 +3198,7 @@ impl Inner {
                 } else {
                     Ask::Token(token_key)
                 },
+                started,
                 &mut claim,
                 &mut maybe_written,
             )
@@ -3286,12 +3382,15 @@ impl Inner {
 
     /// The body of [`Inner::supervisor`] after the review: `claim` is set once this request
     /// claimed the launch in the ledger, `maybe_written` once a seal that lists it may be stored.
+    /// `started`: when the request came ([`LAUNCH_CLAIM_WITHIN`], [`LAUNCH_WRITE_WITHIN`]).
+    #[allow(clippy::too_many_arguments)]
     async fn launch_once(
         &self,
         pod_n: &str,
         pod_uid: &str,
         peer: IpAddr,
         ask: Ask<'_>,
+        started: tokio::time::Instant,
         claim: &mut Option<RecordRef>,
         maybe_written: &mut bool,
     ) -> Result<Vec<u8>, LaunchRefusal> {
@@ -3305,8 +3404,19 @@ impl Inner {
         // The run's token key (card RT-TOKEN, independent Kimi review finding 1): only the
         // supervisor gets it, in the launch answer; the seal keeps its SHA-256.
         let key = hex::encode(rand::random::<[u8; 32]>());
+        // A launch that is too slow stops before its claim, or before a write (its claim is then
+        // released), so the supervisor is still there for the answer (RUNTIME-3).
+        let (claim_by, write_by) = (started + LAUNCH_CLAIM_WITHIN, started + LAUNCH_WRITE_WITHIN);
+        let late = |by: tokio::time::Instant| tokio::time::Instant::now() >= by;
+        let too_slow = || {
+            tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a supervisor request took too long; the supervisor asks again");
+            LaunchRefusal::NotReady
+        };
         for _ in 0..SEAL_TRIES {
-            let (s, mut rec, rv, rec_uid) = self.authorize(pod_n, pod_uid, peer, launch).await?;
+            let (s, mut rec, rv, rec_uid) =
+                tokio::time::timeout_at(claim_by, self.authorize(pod_n, pod_uid, peer, launch))
+                    .await
+                    .map_err(|_| too_slow())??;
             let launched = s.launched.iter().any(|u| u == pod_uid);
             if !launch {
                 if !launched {
@@ -3349,6 +3459,9 @@ impl Inner {
             // put back that hides an earlier launch), the ledger answers each pod once. A ledger
             // that cannot be asked claims nothing: the supervisor asks again.
             if claim.is_none() {
+                if late(claim_by) {
+                    return Err(too_slow());
+                }
                 let r = RecordRef {
                     tenant: rec.identity.tenant,
                     instance: rec.instance,
@@ -3403,16 +3516,38 @@ impl Inner {
                 return Err(LaunchRefusal::Forbidden);
             }
             let body = pod::record_body(&self.cfg, &rec, Some(rv.as_str()));
-            match self
-                .api
-                .replace_checked(Kind::ConfigMap, &object_name(rec.instance), &body)
-                .await
-            {
+            if late(write_by) {
+                return Err(too_slow());
+            }
+            let write = tokio::time::timeout_at(
+                write_by,
+                self.api
+                    .replace_checked(Kind::ConfigMap, &object_name(rec.instance), &body),
+            )
+            .await;
+            let Ok(write) = write else {
+                // Not known whether it was written: the claim stays, as after any such answer.
+                *maybe_written = true;
+                return Err(too_slow());
+            };
+            match write {
                 Ok(Write::Done(_)) => {
                     *maybe_written = true;
-                    if let Err(e) = self.fresh_gen(&rec, &rec_uid, next.generation).await {
-                        tracing::warn!(target: "ruum::runtime", code = e.code(), "the seal ledger did not take a new generation");
+                    // Bounded too: the launch is written and answered once only, so a ledger
+                    // that hangs must not hold its answer past the listener's limit. The next
+                    // read of the seal sets the mark, as after a ledger error.
+                    let mark = self.fresh_gen(&rec, &rec_uid, next.generation);
+                    match tokio::time::timeout_at(write_by, mark).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(target: "ruum::runtime", code = e.code(), "the seal ledger did not take a new generation");
+                        }
+                        Err(_) => {
+                            tracing::warn!(target: "ruum::runtime", "the seal ledger took too long for a new generation");
+                        }
                     }
+                    // Backlog P-148: one line per launch, with ids only.
+                    tracing::info!(target: "ruum::runtime", pod = %pod_n, instance = %rec.instance.0, run = rec.run, "a sandbox run took its launch data");
                     let redact = launch_redact(&next);
                     let answer = Launch {
                         v: LAUNCH_VERSION,
@@ -3704,6 +3839,26 @@ async fn sweep_loop(inner: Weak<Inner>) {
     }
 }
 
+/// The pause of a log follower now; the next one is twice as long, up to [`LOG_PAUSE_MAX`]
+/// (RUNTIME-4): a pod that waits long for its node or its image costs the API server little.
+fn next_pause(pause: &mut Duration) -> Duration {
+    let now = *pause;
+    *pause = (now * 2).min(LOG_PAUSE_MAX);
+    now
+}
+
+/// Whether the pod `p`, which is being deleted, should have been gone [`TERMINATING_GRACE`] ago:
+/// its `deletionTimestamp` is the time of the delete plus its grace, set by the API server.
+fn deletion_overdue(p: &Value, now: i64) -> bool {
+    p.pointer("/metadata/deletionTimestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+        .is_some_and(|t| {
+            now.saturating_sub((t.unix_timestamp_nanos() / 1_000_000) as i64)
+                > ms(TERMINATING_GRACE)
+        })
+}
+
 /// Follows one stream of a run's log into the ring, through the run's redactor. Ends when the
 /// container ended and its log is read, or the pod is gone.
 async fn follow_log(
@@ -3717,6 +3872,8 @@ async fn follow_log(
     let id = local.id;
     let mut reconnect = false;
     let mut ended_once = false;
+    let mut pause = LOG_PAUSE;
+    let mut misses = 0;
     loop {
         match inner.api.follow_log(&pod, query, reconnect).await {
             Ok(LogAnswer::Stream(r)) => {
@@ -3745,7 +3902,7 @@ async fn follow_log(
             }
             Ok(LogAnswer::NotReady) => match inner.api.get(Kind::Pod, &pod).await {
                 Ok(Some(p)) if !matches!(pod::view(&p), PodView::Ended(_)) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(next_pause(&mut pause)).await;
                 }
                 // The container ran and ended between the log request and this look (a short
                 // job): its log is still there, so ask once more before giving up.
@@ -3753,6 +3910,12 @@ async fn follow_log(
                 Ok(_) => break,
                 Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             },
+            // Too early (the pod is not visible yet), or gone: asked again a few times, so one
+            // early "not found" does not leave the run without a log (backlog T-106).
+            Ok(LogAnswer::Gone) if misses < LOG_MISSES => {
+                misses += 1;
+                tokio::time::sleep(next_pause(&mut pause)).await;
+            }
             Ok(LogAnswer::Gone) => break,
             Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
@@ -3851,6 +4014,8 @@ impl RuntimeDriver for KubeDriver {
             });
         }
         let rec = Record::new(&spec, id, image);
+        // Before anything is made: a shared service that does not resolve now fails here.
+        let body = inner.expected_pod(&rec).await?;
         let name = object_name(id);
         let token = spec.workload_token.expose().to_owned();
         let fresh = Sealed {
@@ -3873,6 +4038,8 @@ impl RuntimeDriver for KubeDriver {
             run: rec.run,
             pod_uid: None,
             launched: Vec::new(),
+            sent_pod: None,
+            extra: serde_json::Map::new(),
         };
         // The launch data must pass the supervisor's own checks.
         Launch {
@@ -3898,6 +4065,7 @@ impl RuntimeDriver for KubeDriver {
             largest.launched = vec![uuid::Uuid::nil().to_string(); MAX_LAUNCHED];
             largest.token_key_sha256 = Some(key_digest(&"0".repeat(TOKEN_KEY_LEN)));
             largest.token_made_ms = Some(i64::MAX);
+            largest.sent_pod = Some(body.clone());
             largest.earlier_tokens = vec!["x".repeat(token.len() + 256); MAX_KEPT_TOKENS - 1];
             let mut probe = rec.clone();
             probe.sealed = Some(
@@ -3961,7 +4129,7 @@ impl RuntimeDriver for KubeDriver {
             }),
         };
         let begun = match first {
-            Ok(f) => inner.begin_run(&rec, Some(f)).await,
+            Ok(f) => inner.begin_run(&rec, body, Some(f)).await,
             Err(e) => Err(e),
         };
         if let Err(e) = begun {
@@ -4188,6 +4356,14 @@ impl RuntimeDriver for KubeDriver {
             {
                 return Err(e);
             }
+            // The new run's pod, also before anything changes (card SANDBOX-2, RUNTIME-2): a
+            // shared service that does not resolve now leaves the instance scaled to zero, and
+            // the next request wakes it.
+            let body = {
+                let mut next = rec.clone();
+                next.run += 1;
+                inner.expected_pod(&next).await?
+            };
             // The previous run's registration goes first: a new run would forget it, and its
             // pod would be deleted while the proxy still names this app for its address.
             if let Some(reg) = rec.registered.clone() {
@@ -4223,9 +4399,10 @@ impl RuntimeDriver for KubeDriver {
             if let Some(l) = inner.local(instance) {
                 l.st.lock().expect("local lock").touched_ms = now;
             }
-            if let Err(e) = inner.begin_run(&rec, None).await {
+            if let Err(e) = inner.begin_run(&rec, body, None).await {
                 // The run did not start: the instance ended (a wake does not leave a record
-                // that says starting with no pod; the sweep would end it anyway).
+                // that says starting with no pod; the sweep would end it anyway). Killed, not a
+                // crash: the next request starts the deployment again (the sandbox directory).
                 if let Ok((r, rv)) = inner.record(tenant, instance).await {
                     let _ = inner
                         .end_run(
@@ -4634,6 +4811,16 @@ mod tests {
     use super::*;
     use ruum_core::runtime::redact::MAX_SECRET_VALUES;
 
+    /// RUNTIME-4: the pauses of a log follower grow, and the longest stays below the wait for the
+    /// followers at the end of a run.
+    #[test]
+    fn the_pause_of_a_log_follower_grows_to_its_bound() {
+        let mut p = LOG_PAUSE;
+        let got: Vec<u128> = (0..7).map(|_| next_pause(&mut p).as_millis()).collect();
+        assert_eq!(got, [100, 200, 400, 800, 1600, 2000, 2000]);
+        assert!(LOG_PAUSE_MAX < FOLLOWER_DRAIN);
+    }
+
     /// Independent Kimi review of I620-R, finding 4: only the pod names of an instance's own runs
     /// are its registration keys.
     #[test]
@@ -4716,6 +4903,8 @@ mod tests {
             run: 1,
             pod_uid: None,
             launched: Vec::new(),
+            sent_pod: None,
+            extra: serde_json::Map::new(),
         }
     }
 

@@ -14,6 +14,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -103,6 +104,19 @@ pub(crate) struct Sealed {
     pub pod_uid: Option<String>,
     /// The pods (uids) that took their launch data: a launch is once per pod.
     pub launched: Vec<String>,
+    /// The pod of `run` as the driver sent it (card SANDBOX-2, RUNTIME-1): the reference of the
+    /// check of every launch and token request. A later release has another supervisor image
+    /// and maybe other settings, and still knows exactly what this pod must be. Written with
+    /// `pod_uid`. It holds no secret value (the pod has none). Absent in seals of the release
+    /// before (expand: an older release drops it when it seals again; without it the check takes
+    /// the configuration of the process that checks, as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_pod: Option<Value>,
+    /// Fields this release does not know (design 12.7, decision 42; RUNTIME-7), as
+    /// `pod::Record::extra`: a seal of a newer release keeps them when this release seals it
+    /// again during a rolling update.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl fmt::Debug for Sealed {
@@ -206,6 +220,8 @@ mod tests {
             earlier_tokens: vec!["tok-0".into()],
             token_made_ms: Some(1),
             token_key_sha256: Some("k".into()),
+            sent_pod: Some(serde_json::json!({ "spec": { "x": 1 } })),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -272,7 +288,10 @@ mod tests {
         let mut v = serde_json::to_value(sealed()).unwrap();
         v.as_object_mut().unwrap().remove("token_made_ms");
         v.as_object_mut().unwrap().remove("token_key_sha256");
+        v.as_object_mut().unwrap().remove("sent_pod");
         let old: Sealed = serde_json::from_value(v).unwrap();
+        assert_eq!(old.sent_pod, None);
+        assert!(old.extra.is_empty());
         assert_eq!(old.token_made_ms, None);
         assert_eq!(old.token_key_sha256, None);
         #[derive(Deserialize)]
@@ -285,5 +304,25 @@ mod tests {
         let before: Before =
             serde_json::from_slice(&serde_json::to_vec(&sealed()).unwrap()).unwrap();
         assert_eq!(before.token, "tok");
+    }
+
+    /// RUNTIME-7 (card SANDBOX-2): a field that a newer release sealed stays when this release
+    /// opens the seal, changes it and seals it again.
+    #[test]
+    fn a_field_of_a_newer_release_survives_a_reseal() {
+        let mut v = serde_json::to_value(sealed()).unwrap();
+        v["of_a_newer_release"] = serde_json::json!({ "a": [1, 2] });
+        let newer: Sealed = serde_json::from_value(v).unwrap();
+        let text = seal(&key(1), "n", "u", &newer).unwrap();
+        let mut opened = unseal(&key(1), "n", "u", &text).expect("the seal opens");
+        opened.generation += 1;
+        opened.token = "next".into();
+        let text = seal(&key(1), "n", "u", &opened).unwrap();
+        let again = unseal(&key(1), "n", "u", &text).expect("the seal opens again");
+        assert_eq!(again.token, "next");
+        assert_eq!(
+            again.extra.get("of_a_newer_release"),
+            Some(&serde_json::json!({ "a": [1, 2] }))
+        );
     }
 }

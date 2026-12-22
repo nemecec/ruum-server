@@ -32,6 +32,9 @@ struct Inner {
     bindings: std::collections::BTreeMap<(TenantId, Uuid), BindingRow>,
     /// The shared instance slots of sandbox deployments (card I6-15).
     sandbox_slots: HashMap<(TenantId, Uuid, Environment), MemSlot>,
+    /// The restarts of those slots (card SANDBOX-2; the `restart` and `crashed` columns of
+    /// `sandbox_slots`), apart, so no change of a slot loses them.
+    sandbox_restarts: HashMap<(TenantId, Uuid, Environment), MemRestart>,
     /// The build slots of card LIM-1: the token and the end of the lease per deployment.
     build_slots: HashMap<(TenantId, Uuid), (Uuid, std::time::Instant)>,
     /// A workspace's own limits (`tenants.max_sandboxes`, `tenants.max_builds`).
@@ -138,6 +141,18 @@ struct MemSlot {
     active_until: Option<std::time::Instant>,
     /// The version of `active_until` (it grows with every change).
     activity: i64,
+}
+
+/// The restarts of a sandbox slot (card SANDBOX-2).
+#[derive(Clone, Copy)]
+struct MemRestart {
+    /// The crashes in a row.
+    count: u32,
+    at: std::time::Instant,
+    /// The instance that the last restart replaced.
+    instance: Uuid,
+    /// The last instance replaced after a crash of the app, and when.
+    crashed: Option<(Uuid, OffsetDateTime)>,
 }
 
 impl MemSlot {
@@ -911,11 +926,13 @@ impl AppStore for MemoryAppStore {
         // The slots go with their deployments (`on delete cascade` in Postgres).
         let Inner {
             sandbox_slots,
+            sandbox_restarts,
             build_slots,
             deployments,
             ..
         } = &mut *st;
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
+        sandbox_restarts.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         build_slots.retain(|(t, d), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.gateway_metrics
             .retain(|(t, a, _, _, _), _| !(*t == tenant && *a == node));
@@ -1254,6 +1271,59 @@ impl AppStore for MemoryAppStore {
                 _ => false,
             },
         )
+    }
+
+    async fn admit_sandbox_restart(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        ended: Uuid,
+        crash: bool,
+        policy: RestartPolicy,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let key = (tenant, deployment, environment);
+        let mut st = self.st();
+        if st.sandbox_slots.get(&key).and_then(|s| s.instance) != Some(ended) {
+            return Ok(true);
+        }
+        let last = st.sandbox_restarts.get(&key).copied();
+        if last.is_some_and(|l| l.instance == ended) {
+            return Ok(true);
+        }
+        let since = last.map(|l| (l.count, now.duration_since(l.at)));
+        let Some(count) = policy.step(since, crash) else {
+            return Ok(false);
+        };
+        let crashed = if crash {
+            Some((ended, OffsetDateTime::now_utc()))
+        } else {
+            last.and_then(|l| l.crashed)
+        };
+        st.sandbox_restarts.insert(
+            key,
+            MemRestart {
+                count,
+                at: now,
+                instance: ended,
+                crashed,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn last_sandbox_crash(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<(Uuid, OffsetDateTime)>> {
+        Ok(self
+            .st()
+            .sandbox_restarts
+            .get(&(tenant, deployment, environment))
+            .and_then(|r| r.crashed))
     }
 
     async fn admit_sandbox(

@@ -363,7 +363,9 @@ secret.
       write for 2 s, flushes the redactors, empties `/dev/termination-log` again, and exits with
       the app's exit code (128 + signal for a signal).
    7. A broken launch (no data, a refused credential, data over the limits) exits with code 125
-      and one line on standard error that names no value. The driver reports the run as exited.
+      and one line on standard error that names no value. The Kubernetes driver reports a run
+      whose pod never took its launch data as `killed` (the seal's list of launched pods decides,
+      not the code, which an app can choose too): it is no crash of the app (card SANDBOX-2).
 3. **The launch channel, Docker.** The driver attaches to the container's standard input
    (`OpenStdin`, `StdinOnce`) before each start, writes the launch data as JSON and closes it. The
    supervisor reads standard input to its end before the app exists; the app gets `/dev/null`.
@@ -392,6 +394,15 @@ secret.
      - Any server process can unseal it, so a wake on another replica or after a restart works.
        A record whose fixed fields do not match the digest is refused: no launch, and the run
        ends as killed.
+     - **The pod as it was sent** (card SANDBOX-2, RUNTIME-1). The seal also holds the pod
+       object that the driver sent for the authorized run (`sent_pod`; it has no secret value).
+       Every launch and token request compares the stored pod with this copy, not with the
+       settings of the process that answers. Each release has another supervisor image, so
+       before this a sandbox got no new token after a release, and a pod of one release could not
+       launch at a replica of the other. The runtime class, the sandbox ServiceAccount and the
+       token audience are still the current settings: after a change of one of these, old pods
+       are refused. A seal without the copy (made by the release before) is checked against the
+       current settings. The seal keeps fields it does not know, as the record does.
      - **The pod's provenance.** The driver creates the pod first, then seals its `uid` into the
        record (a `resourceVersion` replace; a conflict reads the record again and seals again
        while the run is the same). Only a server process can write that seal, and a pod's `uid`
@@ -416,7 +427,10 @@ secret.
        (the seal could not be made, every write try lost its race, the record was made again,
        or the API server refused the record write with a status that writes nothing: `4xx`
        other than `404`/`409`, `429`, `503`, or the connection was never made), so the
-       supervisor's next ask gets the launch. A claim whose write may have gone through (a
+       supervisor's next ask gets the launch. A launch runs in a task of its own, so this also
+       holds when its caller goes away (card SANDBOX-2, RUNTIME-3), and the time limits fit into
+       each other (provisional): the claim within 12 s of the request, the write within 18 s, the
+       listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s. A claim whose write may have gone through (a
        timeout, a cut answer, `500`, `502`, `504`) or whose answer was lost is kept and not
        answered again: the run ends as exited (exit 125), as for any failed launch. A second
        launch would cost more than one run. A record's ledger rows go only when the record is
@@ -738,6 +752,27 @@ checks; **never browser events**, which anyone can send to a public app) in the 
 publish with the hour before; above `auto_rollback.error_rate_factor` (default 3) and above 1 %,
 it publishes the previous live deployment and writes `app.rolled_back` (reason `error_rate`, actor
 the app), then tells the session (step 5) and opens an issue.
+
+**Restart after an end (card SANDBOX-2, RUNTIME-2; the numbers are provisional).** An instance of
+a serving deployment that ended by itself is replaced at the next request; nothing below the
+sandbox directory restarts an app. The state is in the shared slot (`sandbox_slots`, migration
+0071), so all replicas agree, and the database clock decides (`RestartPolicy`):
+
+- After a **crash of the app** (an exit with any code, out of memory) the first restart comes at
+  once, the next ones 10 s, 30 s, 2 minutes and then 5 minutes after the restart before. Until
+  then the answer is `crashed` (`502`). A crash 10 minutes or more after the last restart counts as
+  the first one again.
+- After an **end that the platform caused** (`Killed`: a lost or drained node, a deleted pod, a
+  launch or wake that failed) the next restart waits at most 5 s after the last one. The answer
+  is `starting`, and it is no crash. A service that ends while its pod is being deleted counts
+  here, whatever its exit code. An eviction by the kubelet (node pressure, or an app that fills
+  its `/tmp`) counts as a crash when the container shows an exit code: the two look the same.
+- A pod that is still being deleted 60 s after it should have gone (its node does not answer)
+  ends its run as killed. The old process may still run on that node for a time, without an
+  address at the gateway and without egress, beside the new instance.
+- A wake that surely made no pod leaves the instance scaled to zero.
+- The slot keeps the last crashed instance, so the automatic rollback counts a crash that was
+  replaced before the watcher looked.
 
 **Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
@@ -3105,7 +3140,8 @@ Choices of run 36 (OPS-8, RT-TOKEN, REG-CAP; provisional, `docs/digests/2026-12-
   `ops/runtime-api-check.sh`). Renewal at 5 minutes of a 15-minute token; a run start keeps a
   token made less than 2 minutes before; a per-run token key that only the supervisor holds; a
   launch of a deployment that no longer serves is refused; runs launched before the release keep
-  their token without renewal until they end (T-297). See "The sandbox supervisor".
+  their token without renewal until they end (T-297; the cause was the check of the pod against
+  the current settings, fixed by card SANDBOX-2). See "The sandbox supervisor".
 - **REG-CAP**: closes T-287 and I613-4. The limits are provisional constants (P-222): tenant
   quota 2 GiB, registry budget 14 GiB, grace 1 hour, build drain 2 hours, sweep every 15
   minutes, `GHOST_BRAKE` 3. Every published version keeps its image (T-304); a missing tenant's

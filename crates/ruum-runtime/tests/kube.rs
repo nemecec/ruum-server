@@ -3351,8 +3351,11 @@ async fn a_remembered_seal_check_binds_the_record() {
 async fn a_pod_being_deleted_is_checked_against_the_seal() {
     let w = world(false).await;
     let d = w.quiet_driver();
+    // As the API server writes it: `deletionTimestamp` is the time of the delete plus its grace
+    // (card SANDBOX-2: a pod that is still there long after that time ends its run,
+    // `a_pod_that_does_not_go_ends_its_run`).
     let terminating = |p: &mut serde_json::Value| {
-        p["metadata"]["deletionTimestamp"] = serde_json::json!("2026-11-27T12:00:00Z");
+        p["metadata"]["deletionTimestamp"] = serde_json::json!(rfc3339_in(86_400));
         p["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(86_400);
     };
     // The honest control: a sealed run whose pod is being deleted.
@@ -3808,6 +3811,256 @@ async fn a_wake_moves_the_loader_settings_of_an_older_record_into_the_launch() {
         assert_eq!(given.len(), 1, "run {run}: {given:?}");
         assert_eq!(given[0][1], "/app/evil.so");
     }
+}
+
+// ------------------------------------------------------------------- SANDBOX-2
+
+/// The time `secs` from now, as the API server writes times.
+fn rfc3339_in(secs: i64) -> String {
+    (time::OffsetDateTime::now_utc() + time::Duration::seconds(secs))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// The settings of the next release: another supervisor image (every release has one), and other
+/// values of the settings that the pod is made from.
+fn next_release(cfg: &KubeConfig) -> KubeConfig {
+    let mut c = cfg.clone();
+    c.supervisor_image = format!(
+        "registry.test:5000/ruum-supervisor@sha256:{}",
+        "6".repeat(64)
+    );
+    c.stop_timeout = Duration::from_secs(2);
+    if let Some(s) = c.routes.get_mut(&Route::EgressProxy) {
+        s.address = "127.0.0.99".into();
+        s.port = 3129;
+    }
+    c
+}
+
+/// RUNTIME-1: a pod is held to what the driver sent when it made it (in the seal), not to the
+/// settings of the process that answers. After a release a running sandbox still gets new
+/// tokens, and during the rollout a pod of one release takes its launch from a replica of the
+/// other, in both directions. A pod that somebody changed is refused, also when the change is
+/// exactly what the new release would make.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_of_another_release_is_held_to_the_pod_it_was_made_as() {
+    let w = world(false).await;
+    let shared: Arc<dyn ruum_runtime::kube::ledger::SealLedger> =
+        Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
+    let old = w.driver_with(w.cfg.clone(), shared.clone());
+    let (clock, tokens) = run_tokens(&old);
+    let id = identity();
+    let s = old.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let new = w.driver_with(next_release(&w.cfg), shared.clone());
+    share_run_tokens(&new, &clock, &tokens);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    let launched = token_of(&old.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    // The process that followed the run is gone; past two renewal intervals another renews.
+    clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    let renewed = token_of(
+        &new.supervisor_token(&tok, ip, Some(&key))
+            .await
+            .expect("a token after the release"),
+    );
+    assert_ne!(renewed, launched);
+    // The rollout: each release launches a pod of the other.
+    for (maker, other) in [(&old, &new), (&new, &old)] {
+        w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+        let s = maker.start(w.service(identity(), None)).await.unwrap();
+        let pod = ruum_runtime::kube::pod_name(s.id, 1);
+        wait_pod_ip(&w, &pod).await;
+        let (tok, ip) = w.pod_token(&pod);
+        assert!(
+            launch_when_ready(other, &tok, ip).await.is_ok(),
+            "a launch at a replica of the other release"
+        );
+    }
+    // The pod changed into what the new release would send: not what the seal names.
+    let image = next_release(&w.cfg).supervisor_image;
+    w.fake.edit_pod(NS, &pod_n, |p| {
+        p["spec"]["initContainers"][0]["image"] = serde_json::json!(image);
+    });
+    for d in [&old, &new] {
+        assert_eq!(
+            d.supervisor_token(&tok, ip, Some(&key)).await.unwrap_err(),
+            LaunchRefusal::Forbidden,
+            "a changed pod"
+        );
+    }
+}
+
+/// RUNTIME-3: the caller of a launch goes away while the record write waits, and the write then
+/// surely fails. The launch still ends its work and gives its claim back, so the supervisor's
+/// next ask gets the launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_whose_caller_went_away_gives_its_claim_back() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(identity(), None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    *w.fake.hold_config_map_put_once.lock().unwrap() = Some(503);
+    let caller = {
+        let (d, tok) = (d.clone(), tok.clone());
+        tokio::spawn(async move { launch_when_ready(&d, &tok, ip).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), w.fake.put_held.notified())
+        .await
+        .expect("the launch did not write the record");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    w.fake.put_release.notify_one();
+    // The launch without a caller ends its work.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        launch_when_ready(&d, &tok, ip).await.is_ok(),
+        "the claim of a launch without a caller was kept"
+    );
+}
+
+/// RUNTIME-2: a pod that ended before it took its launch data never ran the app: the platform
+/// ended the run (`killed`), whatever the exit code. The same code of a launched pod is the
+/// app's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exit_before_the_launch_is_not_the_apps() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    for launched in [false, true] {
+        w.fake.skip_launch_once.store(!launched, Ordering::SeqCst);
+        let id = identity();
+        let s = d.start(w.service(id, None)).await.unwrap();
+        let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+        wait_pod_ip(&w, &pod_n).await;
+        if launched {
+            assert_eq!(wait_launched(&w, &pod_n).await, 200);
+        }
+        w.fake.edit_pod_status(NS, &pod_n, |st| {
+            st["phase"] = serde_json::json!("Failed");
+            st["containerStatuses"] = serde_json::json!([{ "name": "app", "ready": false,
+                "state": { "terminated": { "exitCode": 125, "reason": "Error" } } }]);
+        });
+        match d.status(id.tenant, s.id).await.unwrap().state {
+            InstanceState::Exited(e) if launched => {
+                assert_eq!((e.reason, e.code), (ExitReason::Completed, Some(125)));
+            }
+            InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
+            other => panic!("the state is {}", other.name()),
+        }
+    }
+}
+
+/// RUNTIME-2: a node drain deletes the pod of a running service. Its app ends on the `SIGTERM`
+/// with a code of its own, which the pod shows before it goes: the platform ended the run, so no
+/// automatic rollback counts a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exit_of_a_pod_being_deleted_is_not_the_apps() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    w.fake.edit_pod(NS, &pod_n, |p| {
+        p["metadata"]["deletionTimestamp"] = serde_json::json!(rfc3339_in(10));
+        p["status"]["phase"] = serde_json::json!("Failed");
+        p["status"]["containerStatuses"] = serde_json::json!([{ "name": "app", "ready": false,
+            "state": { "terminated": { "exitCode": 143, "reason": "Error" } } }]);
+    });
+    match d.status(id.tenant, s.id).await.unwrap().state {
+        InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
+        other => panic!("the state is {}", other.name()),
+    }
+}
+
+/// RUNTIME-2: the pod of a node that does not answer stays in the API, being deleted. A minute
+/// after it should have gone its run ends as killed, its egress registration first, so that
+/// another instance can serve; before that time the run stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pod_that_does_not_go_ends_its_run() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    wait_state(d.as_ref(), id.tenant, s.id, |x| {
+        *x == InstanceState::Running
+    })
+    .await;
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    let deleted = |at: String| {
+        move |p: &mut serde_json::Value| {
+            p["metadata"]["deletionTimestamp"] = serde_json::json!(at);
+        }
+    };
+    w.fake.edit_pod(NS, &pod, deleted(rfc3339_in(-20)));
+    assert_eq!(
+        d.status(id.tenant, s.id).await.unwrap().state,
+        InstanceState::Running,
+        "within the margin"
+    );
+    assert_eq!(d.upstream(s.id), None, "no address of a pod being deleted");
+    w.fake.edit_pod(NS, &pod, deleted(rfc3339_in(-90)));
+    match d.status(id.tenant, s.id).await.unwrap().state {
+        InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
+        other => panic!("the state is {}", other.name()),
+    }
+    assert_unregistered(&w, &pod);
+}
+
+/// RUNTIME-2: a wake whose pod surely was not made (a shared service does not resolve for a
+/// moment) changes nothing: the instance stays scaled to zero and the next wake runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_that_makes_no_pod_leaves_the_instance_asleep() {
+    let w = world(false).await;
+    let shared: Arc<dyn ruum_runtime::kube::ledger::SealLedger> =
+        Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
+    let mut broken = w.cfg.clone();
+    if let Some(s) = broken.routes.get_mut(&Route::EgressProxy) {
+        // Never resolves (RFC 6761).
+        s.address = "ruum-egress.invalid".into();
+    }
+    let b = w.driver_with(broken, shared.clone());
+    let d = w.driver_with(w.cfg.clone(), shared);
+    let id = identity();
+    let s = d
+        .start(w.service(id, Some(Duration::from_secs(1))))
+        .await
+        .unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+    let err = b.wake(id.tenant, s.id).await.unwrap_err();
+    assert_eq!(err.code(), "runtime_unavailable", "{err}");
+    assert_eq!(
+        d.status(id.tenant, s.id).await.unwrap().state,
+        InstanceState::ScaledToZero
+    );
+    d.wake(id.tenant, s.id).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+}
+
+/// RUNTIME-4: the log follower of a pod that waits long asks less and less often.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_follower_of_a_waiting_pod_asks_less_and_less() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    w.fake.log_never_ready.store(true, Ordering::SeqCst);
+    d.start(w.service(identity(), None)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let asked = w
+        .fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, r)| r == "pods/log")
+        .count();
+    // At 0, 0.1, 0.3, 0.7, 1.5 and 3.1 s; a fixed pause of 100 ms asks about 30 times.
+    assert!((2..=6).contains(&asked), "{asked} log requests in 3 s");
 }
 
 // ------------------------------------------------------------------- RT-TOKEN

@@ -1217,6 +1217,54 @@ pub struct SlotClaim {
     pub abandoned: Option<Uuid>,
 }
 
+/// When an instance that ended may be replaced (card SANDBOX-2, RUNTIME-2;
+/// [`AppStore::admit_sandbox_restart`]). Every time counts from the slot's last restart. The
+/// numbers are provisional.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// After the first, second, third and every later crash in a row: how long after the last
+    /// restart the next one may come. The first crash is replaced at once.
+    pub crash: [std::time::Duration; 4],
+    /// After an end that the platform caused (a lost node, a launch that failed): only so long
+    /// that a start which always fails does not become a storm of pods.
+    pub platform: std::time::Duration,
+    /// A crash this long after the last restart counts as the first one again.
+    pub quiet: std::time::Duration,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        let s = std::time::Duration::from_secs;
+        Self {
+            crash: [s(10), s(30), s(120), s(300)],
+            platform: s(5),
+            quiet: s(600),
+        }
+    }
+}
+
+impl RestartPolicy {
+    /// Whether a restart may come now: the crashes in a row to record with it, or `None` (not
+    /// yet). `last`: the crashes in a row at the last restart and the time since; `None` when
+    /// the slot had none. An end that the platform caused is no crash: it does not count, and
+    /// it does not wait for the crashes before it.
+    pub fn step(&self, last: Option<(u32, std::time::Duration)>, crash: bool) -> Option<u32> {
+        let Some((crashes, since)) = last else {
+            return Some(u32::from(crash));
+        };
+        let wait = match (crash, crashes) {
+            (false, _) => self.platform,
+            (true, 0) => std::time::Duration::ZERO,
+            (true, n) => self.crash[(n as usize).min(self.crash.len()) - 1],
+        };
+        if since < wait {
+            return None;
+        }
+        let before = if since >= self.quiet { 0 } else { crashes };
+        Some(before.saturating_add(u32::from(crash)).min(1_000))
+    }
+}
+
 /// The answer of [`AppStore::claim_sandbox_slot_within`] (card LIM-1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotClaimed {
@@ -1600,6 +1648,31 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         instance: Uuid,
     ) -> Result<bool>;
+
+    /// Whether the slot's instance `ended`, which ended by itself, may be replaced now (card
+    /// SANDBOX-2, RUNTIME-2; `crash`: the app caused the end). True records the restart by
+    /// `policy`, once per instance: asked again for the same instance (another request, another
+    /// replica, a start that was refused) it stays true and counts nothing. False: not yet. A
+    /// slot that does not name `ended` any more answers true: the claim decides. The store's
+    /// clock decides.
+    async fn admit_sandbox_restart(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        ended: Uuid,
+        crash: bool,
+        policy: RestartPolicy,
+    ) -> Result<bool>;
+
+    /// The last instance of the slot that was replaced after a crash of the app, and when (the
+    /// automatic rollback looks at it: the slot names the new instance at once).
+    async fn last_sandbox_crash(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<(Uuid, OffsetDateTime)>>;
 
     /// The workspace limit on running sandboxes (card LIM-1): under the workspace's lock, counts
     /// the other slots of the tenant that run (their `active_until` is in the future, or a start
