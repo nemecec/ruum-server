@@ -430,10 +430,10 @@ secret.
        supervisor's next ask gets the launch. A launch runs in a task of its own, so this also
        holds when its caller goes away (card SANDBOX-2, RUNTIME-3), and the time limits fit into
        each other (provisional): the claim within 12 s of the request, the write within 18 s, the
-       listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s. A claim whose write may have gone through (a
-       timeout, a cut answer, `500`, `502`, `504`) or whose answer was lost is kept and not
-       answered again: the run ends as exited (exit 125), as for any failed launch. A second
-       launch would cost more than one run. A record's ledger rows go only when the record is
+       listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s.
+       A claim whose write may have gone through (a timeout, a cut answer, `500`, `502`, `504`)
+       or whose answer was lost is kept and not answered again: the run ends as exited
+       (exit 125), as for any failed launch. A second launch would cost more than one run. A record's ledger rows go only when the record is
        gone: the sweep (and a failed start) deletes the record, then reads it again, and forgets
        the rows only when no record of that `uid` is left. A finalizer, which a writer of
        ConfigMaps can add, keeps a deleted record readable and writable under its `uid`; such a
