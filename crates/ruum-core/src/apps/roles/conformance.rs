@@ -855,6 +855,16 @@ pub(crate) mod tests {
         async fn read(&self, _: &ObjectRef) -> Result<Vec<Relationship>> {
             Ok(Vec::new())
         }
+        async fn find(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: &SubjectRef,
+            _: u32,
+        ) -> Result<Vec<Relationship>> {
+            Ok(Vec::new())
+        }
     }
 
     /// A grant and its removal commit their rows while the engine is down; the outbox keeps the

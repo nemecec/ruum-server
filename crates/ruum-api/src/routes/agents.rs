@@ -18,6 +18,7 @@ use ruum_core::agents::oauth::{
     TokenResponse, redirect_with, resource_audience,
 };
 use ruum_core::agents::{API_KEY_TOKEN_TYPE, AgentScope, AgentUpdate, NewAgent, UndoRequest, undo};
+use ruum_core::journal::feed;
 use ruum_core::{AgentId, AgentKeyId, ApiError, Error, ErrorCode, UserId};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -512,7 +513,7 @@ pub async fn list_agent_activity(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<ActivityQuery>,
 ) -> ApiResult<Json<Value>> {
-    let page = state
+    let mut page = state
         .services
         .agents
         .activity(
@@ -526,6 +527,7 @@ pub async fn list_agent_activity(
             .page()?,
         )
         .await?;
+    page.items = feed::entries_for_caller(&state.services, &ctx, page.items).await?;
     Ok(Json(json!(page)))
 }
 

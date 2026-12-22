@@ -4172,6 +4172,41 @@ mod cases {
                     want(&res, 422, Some("statement_not_allowed"), bad)?;
                 }
             }
+            // The reader of the definition is not misled by names: quoted aliases that differ only in
+            // case, and a function with the name of a table (reviews of PRIV-1).
+            c.migrate_ok(
+                &f.db,
+                "create table safe (id bigint primary key, email text, label text); \
+                 create view cased as select \"PA\".id, \"PA\".email as ref \
+                 from safe \"Pa\" right join people \"PA\" on true; \
+                 create view cut as select p.id, safe.label as ref \
+                 from people p, lateral substr(p.email, 3) safe(label)",
+            )
+            .await?;
+            for view in ["cased", "cut"] {
+                let normal = [
+                    ("safe", "id", "normal"),
+                    ("safe", "email", "normal"),
+                    ("safe", "label", "normal"),
+                    (view, "id", "normal"),
+                    (view, "ref", "normal"),
+                ];
+                c.confirm(&f.db, &normal).await?;
+                publish_fixture_relation(c, &f.db, view).await?;
+                let sql = format!("select ref from {view}");
+                let res = send_public_query(c, &anon, &f.db.id, &sql).await?;
+                want(&res, 200, None, &sql)?;
+                let r = Rows::parse(&res)?;
+                ensure!(r.len() == f.people.len(), "{view}: one row per person");
+                want_column(&r, 0, "personal", "hidden", "ref")?;
+                for bad in [
+                    format!("select upper(ref) from {view}"),
+                    format!("select id from {view} where ref > 'a'"),
+                ] {
+                    let res = send_public_query(c, &anon, &f.db.id, &bad).await?;
+                    want(&res, 422, Some("statement_not_allowed"), &bad)?;
+                }
+            }
             Ok(())
         })
     }

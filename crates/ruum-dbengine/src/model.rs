@@ -269,6 +269,32 @@ pub struct ViewDefinition {
     pub sql: String,
 }
 
+impl ViewDefinition {
+    /// A view whose definition was not read. It says nothing about its columns, so the caller must
+    /// take every one of them for restricted.
+    pub fn unread(name: String) -> Self {
+        Self {
+            name,
+            columns: Vec::new(),
+            sql: String::new(),
+        }
+    }
+
+    /// The bytes that count against [`ViewLimits::bytes`].
+    pub fn bytes(&self) -> usize {
+        let columns: usize = self.columns.iter().map(String::len).sum();
+        self.name.len() + self.sql.len() + columns
+    }
+}
+
+/// The most that one [`crate::DatabaseEngine::view_definitions`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewLimits {
+    pub views: usize,
+    /// The text of the definitions with the names of the views and their columns.
+    pub bytes: usize,
+}
+
 /// A column of a table (`ColumnRef` of the contract).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColumnRef {

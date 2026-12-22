@@ -4,7 +4,8 @@
 //! name, share-link bearers and other tenants learn nothing, and `listChanges` filters by
 //! `actor` and `since`.
 
-use ruum_testkit::fixtures::{self, Backend, Target};
+use ruum_core::agents::{AgentScope, Budget, NewAgent};
+use ruum_testkit::fixtures::{self, Backend, Credentials, Principal, Target};
 use ruum_testkit::{RequestSpec, Who, client};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -282,6 +283,70 @@ async fn answers_name_their_actors() {
                 who.name()
             );
         }
+    }
+
+    // The activity of an agent reads the same journal (review of PRIV-1). A guest with `manage` has
+    // an agent that changes and removes the owner's invitation: the guest does not read the address
+    // there, the owner of the team does, and the journal keeps it for the undo.
+    let guest = a.principal(Who::GuestManage).clone();
+    let of_guest = ruum_core::Context {
+        tenant: t,
+        actor: ruum_core::Actor::user(a.user_id(Who::GuestManage)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let agents = &state.services.agents;
+    let new = NewAgent {
+        name: "Helper".into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: ruum_core::authz::Role::Manage,
+            expires_at: None,
+            budget: Budget::default(),
+        },
+    };
+    let helper = agents.register(&of_guest, new).await.unwrap().id;
+    let (_, secret) = agents
+        .create_key(&of_guest, helper, None, None)
+        .await
+        .unwrap();
+    let token = agents.exchange_key(&secret).await.unwrap().access_token;
+    let as_helper = Principal {
+        id: helper.0,
+        credentials: Credentials::Bearer(token),
+        ..guest
+    };
+    let (spec, _) = change(Who::GuestManage, "view");
+    ok(
+        &client::send(&app, &spec, &as_helper).await,
+        "updateGrant by the agent",
+    );
+    let gone = RequestSpec::new(
+        axum::http::Method::DELETE,
+        format!("{grants_uri}/{grant_id}"),
+    )
+    .tenant(t);
+    ok(
+        &client::send(&app, &gone, &as_helper).await,
+        "removeGrant by the agent",
+    );
+    let activity = format!("/v1/agents/{}/activity?limit=100", helper.0);
+    for (who, sees) in [(Who::GuestManage, false), (Who::Owner, true)] {
+        let page = ok(
+            &client::send(&app, &RequestSpec::get(&activity).tenant(t), as_(who)).await,
+            "listAgentActivity",
+        );
+        let grantees: Vec<&Value> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &i["data"]["grantee"])
+            .filter(|g| g["type"] == "email")
+            .collect();
+        assert_eq!(grantees.len(), 2, "{}: {page}", who.name());
+        let shown = grantees.iter().filter(|g| g["email"] == invited).count();
+        assert_eq!(shown, if sees { 2 } else { 0 }, "{}: {page}", who.name());
     }
 
     // Shared with me (no tenant header): the sharer is named in the item's tenant.
