@@ -1216,7 +1216,10 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   expire; the next rotation drops the old key. When the runtime API does not log the new key
   within 5 minutes, the step stops before any signing key changes; run it again. A step that
   stopped later, before the signers restarted, restarts them at its next run (annotation
-  `ruum.space/signing-kids` on both Deployments). Do not rotate before a release with card RT-SEC
+  `ruum.space/signing-kids` on both Deployments; a Deployment without it restarts once, at the
+  first platform step after the release with card RT-SEC). One platform step at a time does this:
+  it holds the Lease `ruum/ruum-key-rotation`, and a second one stops (after a killed step, for up
+  to 15 minutes). Do not rotate before a release with card RT-SEC
   is live: an older runtime API does not log its keys, so the step stops at the wait. The core
   checks the workload tokens on its own internal routes with its own key only: for up to about
   5 minutes after the restart, a sandbox whose token the old core made gets `401` there until its

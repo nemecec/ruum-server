@@ -3272,8 +3272,8 @@ expect 1 "k8s/jwks-rotate.sh refuses a new set without exactly one key" bash -c 
 ln_of() { grep -nF -- "$1" "$STG/k8s/apply.sh" | head -1 | cut -d: -f1; }
 o1="$(ln_of 'k -n ruum create configmap ruum-runtime-api-jwks')" o2="$(ln_of 'wait_runtime_api_kids "${rotated_kids[@]}"')"
 o3="$(ln_of '"$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway')" o4="$(ln_of '| secret ruum ruum-workload-token-key')"
-o5="$(ln_of 'restart_signers "w:$(jq')" o0="$(ln_of 'restart_signers "w:$signing_workload_kid')"
-[[ -n "$o0" && -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( o0 < o1 && o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
+o5="$(ln_of 'restart_signers "w:$(jq')" o0="$(ln_of 'restart_signers "w:$signing_workload_kid')" oa="$(ln_of 'rotation_lock ruum_lock_acquire')"
+[[ -n "$oa" && -n "$o0" && -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( oa < o0 && o0 < o1 && o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
   ok "k8s/apply.sh rotates in order: publish the new key, wait until the runtime API loaded it, then the signing Secrets and the restart" ||
   bad "k8s/apply.sh: the key rotation is out of order ($o0 $o1 $o2 $o3 $o4 $o5)"
 awk '/^signing_jwks\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/signing-jwks.sh"
@@ -3282,7 +3282,7 @@ grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$'
 # The wait of step 2 with a fake kubectl (Kimi review of RT-SEC, finding 3): only the newest
 # "loaded" line of a Ready pod counts; a pod that is not Ready (Pending), a Deployment without a
 # pod and an older line do not pass; no runtime API at all passes.
-awk '/^wait_runtime_api_kids\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
+awk '/^(runtime_api_lacks|wait_runtime_api_kids)\(\) \{/ { on = 1 } on { print } on && /^\}/ { on = 0 }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
 wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <kid>: exit status of the wait
   ( FAKE_DEP="$1" FAKE_PODS="$2" FAKE_READY="$3" FAKE_LOG="$4"
     k() { case "$*" in
@@ -3312,10 +3312,10 @@ wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,-NEW")" 
 # The restart of the signers with a fake kubectl whose one annotation is a file: the kids are
 # recorded only after a restart that finished, so an interrupted rotation restarts at the next run.
 awk '/^restart_signers\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/restart-signers.sh"
-restart_case() { # restart_case <recorded kids or empty> <wanted kids> <yes|no> [the call that fails]: "<status> <restarts> <recorded kids>"
+restart_case() { # restart_case <recorded kids or empty> <wanted kids> [the call that fails]: "<status> <restarts> <recorded kids>"
   local st=0
   printf '%s' "$1" >"$TMP/kids-now"; : >"$TMP/kids-restarts"
-  ( FAIL="${4:-none}"
+  ( FAIL="${3:-none}"
     k() {
       local all="$*"
       case "$all" in *"$FAIL"*) return 1 ;; esac
@@ -3327,17 +3327,110 @@ restart_case() { # restart_case <recorded kids or empty> <wanted kids> <yes|no> 
         *"annotate "*) printf '%s' "${all##*signing-kids=}" >"$TMP/kids-now" ;;
         *) return 1 ;;
       esac; }
-    die() { exit 1; }; log() { :; }
+    die() { exit 1; }; log() { :; }; hold_rotation_lock() { [[ "$FAIL" != lock ]] || exit 1; }
     . "$TMP/restart-signers.sh"
-    restart_signers "$2" "$2" "$3" ) >/dev/null 2>&1 || st=1
+    restart_signers "$2" "$2" ) >/dev/null 2>&1 || st=1
   printf '%s %s %s' "$st" "$(wc -l <"$TMP/kids-restarts" | tr -d ' ')" "$(cat "$TMP/kids-now")"
 }
-[[ "$(restart_case A A no)" == "0 0 A" && "$(restart_case A B no)" == "0 1 B" &&
-  "$(restart_case "" A no)" == "0 0 A" && "$(restart_case "" B yes)" == "0 1 B" ]] &&
-  ok "k8s/apply.sh restarts a signer only when its pods run with another key" || bad "k8s/apply.sh: the restart of the signers is wrong"
-[[ "$(restart_case A B no 'rollout restart')" == "1 0 A" && "$(restart_case A B no 'rollout status')" == "1 1 A" &&
-  "$(restart_case A B no 'get deployment')" == "1 0 A" && "$(restart_case A B no annotate)" == "1 1 A" ]] &&
+[[ "$(restart_case A A)" == "0 0 A" && "$(restart_case A B)" == "0 1 B" && "$(restart_case "" B)" == "0 1 B" ]] &&
+  ok "k8s/apply.sh restarts a signer unless its pods are known to run with the key (no record: restart)" || bad "k8s/apply.sh: the restart of the signers is wrong"
+[[ "$(restart_case A B 'rollout restart')" == "1 0 A" && "$(restart_case A B 'rollout status')" == "1 1 A" &&
+  "$(restart_case A B 'get deployment')" == "1 0 A" && "$(restart_case A B annotate)" == "1 1 A" && "$(restart_case "" B 'rollout status')" == "1 1 " &&
+  "$(restart_case A B lock)" == "1 0 A" ]] &&
   ok "k8s/apply.sh: a restart that did not finish is not recorded, so the next run restarts the signer" || bad "k8s/apply.sh records an unfinished restart"
+# The whole rotation section of k8s/apply.sh (from the seed check to the release of its lock),
+# against a fake cluster in files: a kubectl that keeps the Lease with its resourceVersion, the
+# ConfigMap, the two Secrets, the annotations and the key each signer's pods run with, and a
+# runtime API that logs what the ConfigMap holds. It writes one line per change to $C/events. The
+# hook runs once in the wait of step 2.
+awk '/^\[\[ -n "\$\{STG_RUUM_WORKLOAD_TOKEN_KEY:-\}" \]\]/ { on = 1 } on { print } on && /^trap - EXIT/ { exit }' "$STG/k8s/apply.sh" |
+  sed -e '/STG_GATEWAY_TELEMETRY_TOKEN/d' -e '/gwt_in/d' >"$TMP/rotation.sh"
+C="$TMP/rot-cluster"
+cat >"$TMP/rot-kubectl.sh" <<'ROTK'
+kubectl() {
+  local all="$*" n rv d v
+  case "$all" in
+    *"get lease "*) [[ -s "$C/lease" ]] && cat "$C/lease" ;;
+    *"-n ruum create -f -") [[ ! -s "$C/lease" ]] || { echo "AlreadyExists" >&2; return 1; }
+      jq '.metadata.resourceVersion = "1"' >"$C/lease" ;;
+    *"-n ruum replace -f -") n="$(cat)"; rv="$(jq -r .metadata.resourceVersion "$C/lease")"
+      [[ "$(jq -r .metadata.resourceVersion <<<"$n")" == "$rv" ]] || { echo Conflict >&2; return 1; }
+      jq --arg v "$((rv + 1))" '.metadata.resourceVersion = $v' <<<"$n" >"$C/lease" ;;
+    *"get secret "*) [[ ! -s "$C/secret-$5" ]] || jq -nc --arg v "$(base64 <"$C/secret-$5" | tr -d '\n')" '{data: {"token-key": $v}}' ;;
+    *"get configmap "*) [[ ! -s "$C/cm" ]] || cat "$C/cm" ;;
+    *"create configmap ruum-runtime-api-jwks"*)
+      for v in "$@"; do case "$v" in
+        --from-literal=workload.json=*) n="${v#*workload.json=}" ;; --from-literal=user.json=*) d="${v#*user.json=}" ;; esac; done
+      jq -nc --arg w "$n" --arg u "$d" '{data: {"workload.json": $w, "user.json": $u}}' ;;
+    *"apply -f -") cat >"$C/cm"; echo "$WHO publish $(kids)" >>"$C/events" ;;
+    *"get deployment ruum-runtime-api"*) echo deployment.apps/ruum-runtime-api ;;
+    *"get deployment "*) d="$5"; jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v} end)}}' ;;
+    *"get pods -l app=ruum-runtime-api"*) echo '{"items":[{"metadata":{"name":"rt-1"},"status":{"phase":"Running"}}]}' ;;
+    *"get pod rt-1"*) printf True ;;
+    *"logs rt-1"*) [[ -e "$C/old-runtime" ]] || echo "the key sets are loaded $(kids)" ;;
+    *"rollout restart deployment/"*) [[ ! -e "$C/fail-restart" ]] || return 1
+      d="${all##*deployment/}"
+      cp "$C/secret-ruum-workload-token-key" "$C/runs-$d-w"; cp "$C/secret-ruum-gateway" "$C/runs-$d-u"
+      echo "$WHO restart $d" >>"$C/events" ;;
+    *"rollout status "*) : ;;
+    *"annotate deployment/"*) d="${all#*deployment/}"; printf '%s' "${all##*signing-kids=}" >"$C/kids-${d%% *}" ;;
+    *"delete secret "*) : ;;
+    *) echo "fake kubectl: $all" >&2; return 1 ;;
+  esac
+}
+k() { kubectl "$@"; }
+kids() { jq -r '[(.data["workload.json"], .data["user.json"]) | fromjson | .keys[].kid] | join(",")' "$C/cm"; }
+secret() { local v; v="$(sed -n 's/^token-key=//p')"; [[ -z "$v" ]] || { printf '%s' "$v" >"$C/secret-$2"; echo "$WHO secret $2" >>"$C/events"; }; }
+log() { case "$*" in "key rotation: waiting"*) [[ -z "${HOOK:-}" ]] || { local h="$HOOK"; HOOK=""; eval "$h"; } ;; esac; }
+die() { echo "$*" >&2; exit 1; }
+ROTK
+rot_run() { # rot_run <who> <workload seed> [hook]: one platform step's rotation section; its exit status
+  env C="$C" WHO="$1" STG_RUUM_WORKLOAD_TOKEN_KEY="$2" HOOK="${3:-}" STG_GATEWAY_TOKEN_KEY="$seed_u" STG_PG_RUUM_GATEWAY_PASSWORD=x \
+    STG_EGRESS_CONTROL_TOKEN=x APPLY_KEY_WAIT_SECONDS=0 APPLY_KEY_WAIT_PAUSE=0 HERE="$STG/k8s" STG="$STG" TMP="$TMP" bash -c '
+    set -euo pipefail; . "$STG/ops/deploy-lock.sh"; . "$TMP/rot-kubectl.sh"; . "$TMP/rotation.sh"' >"$C/out-$1" 2>&1
+}
+rot_reset() { # rot_reset <seed of the live Secret> <seed the signers run with> <recorded kid or empty>
+  rm -rf "$C"; mkdir -p "$C"; : >"$C/events"
+  printf '%s' "$1" >"$C/secret-ruum-workload-token-key"; printf '%s' "$seed_u" >"$C/secret-ruum-gateway"
+  printf '%s' "$2" >"$C/runs-ruum-server-w"
+  jq -nc --arg w "$(jq -c --argjson b "$kb" '{keys: (.keys + $b.keys)}' <<<"$ka")" --arg u "$ku" '{data: {"workload.json": $w, "user.json": $u}}' >"$C/cm"
+  [[ -z "$3" ]] || { printf 'w:%s u:%s' "$3" "$kid_u" >"$C/kids-ruum-server"; printf 'u:%s' "$kid_u" >"$C/kids-ruum-gateway"; }
+}
+seed_a=nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A seed_b=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
+seed_c=ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A seed_u=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A
+ku="$(printf '%s' "$seed_u" | bash "$STG/k8s/ed25519-jwks.sh")" kid_u="$(jq -r '.keys[0].kid' <<<"$ku")"
+kid_c="$(printf '%s' "$seed_c" | bash "$STG/k8s/ed25519-jwks.sh" | jq -r '.keys[0].kid')"
+runs() { cat "$C/runs-ruum-server-w"; }
+free() { [[ "$(jq -r '.spec.holderIdentity' "$C/lease")" == "" ]]; }
+rot_reset "$seed_a" "$seed_a" "$kid_a"
+rot_run one "$seed_b" && [[ "$(runs)" == "$seed_b" && "$(cat "$C/kids-ruum-server")" == "w:$kid_b u:$kid_u" ]] && free &&
+  [[ "$(cut -d' ' -f2,3 "$C/events" | sed 's/^publish .*/publish/' | tr '\n' ';')" == "publish;secret ruum-gateway;secret ruum-workload-token-key;restart ruum-server;" ]] &&
+  ok "key rotation: publish, signing Secrets, restart of the signer whose key changed, and the lock is free after it" || bad "key rotation: wrong steps: $(tr '\n' ';' <"$C/events") $(tail -3 "$C/out-one")"
+rot_reset "$seed_b" "$seed_a" ""
+rot_run one "$seed_b" && [[ "$(runs)" == "$seed_b" && "$(cat "$C/kids-ruum-server")" == "w:$kid_b u:$kid_u" ]] &&
+  ok "key rotation: Secret B, a signer that still runs with A and no record: the next step restarts it" || bad "key rotation: a signer without a record keeps its old key: $(tail -3 "$C/out-one")"
+rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/fail-restart"
+rot_run one "$seed_b" && r1=0 || r1=1
+f1="$(free && echo free)"; rm "$C/fail-restart"; : >"$C/events"
+rot_run two "$seed_c" && r2=0 || r2=1
+[[ "$r1$r2$f1" == 10free && "$(sed -n 1p "$C/events")" == "two restart ruum-server" && "$(sed -n 2p "$C/events")" == "two publish $kid_c,$kid_b,$kid_u" && "$(runs)" == "$seed_c" ]] &&
+  ok "key rotation: a stopped one is finished (restart) before the next one publishes, and it freed the lock" || bad "key rotation: a stopped one is not finished first ($r1$r2$f1): $(tr '\n' ';' <"$C/events")"
+rot_reset "$seed_b" "$seed_b" ""; touch "$C/old-runtime"
+rot_run one "$seed_b" && r1=0 || r1=1
+rot_run two "$seed_c" && r2=0 || r2=1
+[[ "$r1$r2" == 01 && ! -e "$C/kids-ruum-server" && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_b" ]] && ! grep -q restart "$C/events" &&
+  ok "key rotation: with a runtime API that does not name its keys a plain step passes without a restart, and a rotation stops before any key changes" || bad "key rotation: wrong next to an older runtime API ($r1$r2)"
+# Two platform steps at once: the second starts in the first one's wait and is refused before it
+# changes anything; a step that lost the lock stops before it writes a signing Secret.
+export -f rot_run; export seed_u STG TMP
+rot_reset "$seed_a" "$seed_a" "$kid_a"
+rot_run one "$seed_b" "rot_run two $seed_c && echo ran >\$C/second || echo refused >\$C/second" && r1=0 || r1=1
+[[ "$r1" == 0 && "$(cat "$C/second")" == refused && "$(runs)" == "$seed_b" ]] && ! grep -q '^two ' "$C/events" && grep -q 'key rotation lock' "$C/out-two" &&
+  ok "key rotation: a second platform step is refused before it changes anything" || bad "key rotation: two platform steps overlap ($r1): $(tr '\n' ';' <"$C/events")"
+rot_reset "$seed_a" "$seed_a" "$kid_a"
+rot_run one "$seed_b" 'jq ".spec.holderIdentity = \"other\"" "$C/lease" >"$C/lease2"; mv "$C/lease2" "$C/lease"' && r1=0 || r1=1
+[[ "$r1" == 1 && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" && "$(jq -r .spec.holderIdentity "$C/lease")" == other ]] && ! grep -q secret "$C/events" &&
+  ok "key rotation: a step that lost the lock stops before the signing Secrets and leaves the other's lock" || bad "key rotation: a step that lost the lock goes on ($r1)"
 grep -qF "'the key sets are loaded'" "$STG/k8s/apply.sh" && grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-runtime-api/src/keys.rs" &&
   ok "k8s/apply.sh waits for the runtime API's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
