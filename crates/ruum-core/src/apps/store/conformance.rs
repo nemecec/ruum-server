@@ -4563,7 +4563,7 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     let run = |d: Uuid| NewReleaseRun {
         app_node_id: n,
         deployment_id: d,
-        grants_complete: d != d2,
+        regrant_live: (d != d2).then_some(d3),
         migrations: vec![RunMigration {
             database_id: n,
             name: "0001_plants".into(),
@@ -4576,10 +4576,13 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     let r = s.release_run(a, d1).await.unwrap().unwrap();
     assert_eq!((r.app_node_id, r.actor), (n, Actor::user(ua)));
     assert_eq!(
-        (r.grants_complete, r.migrations),
-        (true, run(d1).migrations)
+        (r.regrant_live, r.migrations),
+        (Some(d3), run(d1).migrations)
     );
-    assert!(!s.release_run(a, d2).await.unwrap().unwrap().grants_complete);
+    assert_eq!(
+        s.release_run(a, d2).await.unwrap().unwrap().regrant_live,
+        None
+    );
     assert_eq!(s.release_run(b, d1).await.unwrap(), None);
     s.end_release_run(b, n, None).await.unwrap();
     assert_eq!(mine().await.len(), 3, "another tenant ends nothing");

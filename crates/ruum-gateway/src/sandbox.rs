@@ -546,6 +546,31 @@ impl SandboxHold {
         shared
     }
 
+    /// Whether the platform took the instance at `url` away (card PUBLISH-2, RELIABILITY-6),
+    /// after that address took no connection: the core says so, or names no instance or another
+    /// one. An instance that is still there but does not listen, one that the app ended itself,
+    /// and no answer by `deadline` are not: they count as before.
+    pub async fn taken_away(
+        &self,
+        q: &UpstreamQuery,
+        url: &str,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        match tokio::time::timeout_at(deadline, self.inner.upstream_told(q)).await {
+            Ok(Ok(told)) => {
+                told.platform_fault
+                    || match told.answer {
+                        UpstreamAnswer::Ready { url: now } => {
+                            upstream_url(&now).is_some_and(|now| now != url)
+                        }
+                        UpstreamAnswer::Starting | UpstreamAnswer::OverLimit => true,
+                        UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     /// Where a request of `q` goes (see the module docs).
     pub async fn route(&self, q: &UpstreamQuery) -> Route {
         self.route_until(q, tokio::time::Instant::now() + self.config.hold)

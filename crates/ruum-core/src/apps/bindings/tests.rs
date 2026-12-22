@@ -8,6 +8,7 @@ use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::apps::CreateApp;
+use crate::apps::deployments::runs::{CutRelease, CutReleaseNotice};
 use crate::apps::deployments::{CreateDeployment, PublishDeployment, Published, SourceRequest};
 use crate::apps::store::{DeploymentState, NewReleaseRun};
 use crate::identity::VerifiedLogin;
@@ -2504,21 +2505,27 @@ async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
     let store = w.s.apps.store();
     assert!(store.release_runs(10).await.unwrap().is_empty());
     let agent = w.agent(w.member, None, Role::Manage).await;
-    let run = |deployment_id: Uuid, grants_complete: bool| NewReleaseRun {
+    let run = |deployment_id: Uuid, regrant_live: Option<Uuid>| NewReleaseRun {
         app_node_id: app,
         deployment_id,
-        grants_complete,
+        regrant_live,
         migrations: Vec::new(),
     };
     let other = Uuid::now_v7();
+    let told = Arc::new(Told::default());
+    w.s.apps.set_cut_release_notice(told.clone());
     for (publisher, run, given) in [
-        (agent, run(live, true), false),
+        (agent, run(live, None), false),
+        // An automatic rollback, with the app as actor.
+        (auto_ctx_of(w.team.id, app), run(live, None), false),
         // It never went live, and the grants had ended before it began (a restore from the
         // trash): nobody asked for them.
-        (w.m(), run(other, false), false),
+        (w.m(), run(other, None), false),
+        // Another version is live since, with a record of its own: this one says nothing about it.
+        (w.m(), run(other, Some(Uuid::now_v7())), false),
         // It never went live, but it ended grants of the live version.
-        (w.m(), run(other, true), true),
-        (w.m(), run(live, true), true),
+        (w.m(), run(other, Some(live)), true),
+        (w.m(), run(live, None), true),
     ] {
         let id = run.deployment_id;
         let rows = w
@@ -2547,6 +2554,67 @@ async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
         assert_eq!(w.sees(app.0, w.docs).await, given);
         assert!(store.release_runs(10).await.unwrap().is_empty());
     }
+    let missing = CutRelease::AccessMissing(live);
+    assert_eq!(
+        *told.0.lock().unwrap(),
+        [missing.clone(), missing],
+        "an agent's release and an automatic rollback need a person"
+    );
+}
+
+/// What the sweeper told.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<CutRelease>>);
+
+#[async_trait::async_trait]
+impl CutReleaseNotice for Told {
+    async fn tell(&self, _: &crate::apps::store::ReleaseRun, what: &CutRelease) -> Result<()> {
+        self.0.lock().unwrap().push(what.clone());
+        Ok(())
+    }
+}
+
+/// Card PUBLISH-2: the trash waits for a release or a repair that runs, so a grant that it wrote
+/// after the first pass of the hook does not outlive the trash and come back with a restore.
+#[tokio::test]
+async fn the_trash_ends_a_grant_that_a_running_release_wrote_late() {
+    use crate::apps::provider::LifecycleHook;
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let live = w.publish(&w.m(), app, dep).await;
+    let manifest =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, live)
+            .await
+            .unwrap()
+            .unwrap()
+            .manifest
+            .unwrap();
+    let planned =
+        w.s.apps
+            .check_publish_bindings(&w.m(), app, live, &manifest)
+            .await
+            .unwrap();
+    let held = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
+    let hooks = w.s.apps.binding_hooks();
+    let tenant = w.team.id;
+    let trash = tokio::spawn(async move { hooks.app_trashed(tenant, app).await });
+    // The first pass ended the grant at once, without the switch.
+    while w.sees(app.0, w.docs).await {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    w.s.apps
+        .sync_live_bindings(&w.m(), app, live, &planned)
+        .await
+        .unwrap();
+    assert!(w.sees(app.0, w.docs).await);
+    drop(held);
+    trash.await.unwrap().unwrap();
+    assert!(!w.sees(app.0, w.docs).await);
 }
 
 /// Card PUBLISH-2 (RELIABILITY-3): the grants of a preview whose server stopped end with it.

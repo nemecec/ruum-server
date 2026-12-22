@@ -3375,7 +3375,7 @@ async fn migrations_of_a_cut_release_open_one_issue() {
     let run = |deployment_id: Uuid| NewReleaseRun {
         app_node_id: app,
         deployment_id,
-        grants_complete: true,
+        regrant_live: None,
         migrations: ["0001_plants", "0002_beds"]
             .map(|name| RunMigration {
                 database_id: live_db,

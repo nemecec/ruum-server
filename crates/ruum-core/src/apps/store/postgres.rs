@@ -218,7 +218,7 @@ const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'r
       or (run_lease_until is null and created_at < now() - make_interval(secs => $1::float8)))";
 
 const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
-     grants_complete, migrations, started_at";
+     regrant_live_id, migrations, started_at";
 
 fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
     Ok(ReleaseRun {
@@ -234,7 +234,7 @@ fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
                 .try_get::<Option<Uuid>, _>("actor_obo")?
                 .map(crate::ids::UserId),
         },
-        grants_complete: r.try_get("grants_complete")?,
+        regrant_live: r.try_get("regrant_live_id")?,
         migrations: serde_json::from_value(r.try_get("migrations")?)
             .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?,
         started_at: r.try_get("started_at")?,
@@ -3012,7 +3012,7 @@ impl AppStore for PgAppStore {
         sqlx::query(
             "insert into app_release_runs \
              (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
-              grants_complete, migrations) \
+              regrant_live_id, migrations) \
              values ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(ctx.tenant)
@@ -3021,7 +3021,7 @@ impl AppStore for PgAppStore {
         .bind(ctx.actor.actor.kind)
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-        .bind(run.grants_complete)
+        .bind(run.regrant_live)
         .bind(migrations)
         .execute(&mut *tx)
         .await?;

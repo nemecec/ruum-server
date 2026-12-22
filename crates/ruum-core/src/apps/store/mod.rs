@@ -698,8 +698,8 @@ pub struct ReleaseRun {
     pub deployment_id: Uuid,
     /// Who published.
     pub actor: Actor,
-    /// Whether the live version had all its grants when the release began.
-    pub grants_complete: bool,
+    /// The version that was live with all its grants when the release began.
+    pub regrant_live: Option<Uuid>,
     /// The migrations that the release was about to run on live databases.
     pub migrations: Vec<RunMigration>,
     pub started_at: OffsetDateTime,
@@ -717,7 +717,7 @@ pub struct RunMigration {
 pub struct NewReleaseRun {
     pub app_node_id: NodeId,
     pub deployment_id: Uuid,
-    pub grants_complete: bool,
+    pub regrant_live: Option<Uuid>,
     pub migrations: Vec<RunMigration>,
 }
 

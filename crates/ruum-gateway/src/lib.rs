@@ -874,9 +874,12 @@ async fn forward_sandbox(
                     Some(o) => out = o,
                     // A request with a body is not sent twice. It still counts: the upstream
                     // took no connection, so no byte of the body was sent, and the visitor did
-                    // not cause it (the body rule covers slow or broken answers only).
+                    // not cause it (the body rule covers slow or broken answers only). Not when
+                    // the platform took the instance away (card PUBLISH-2).
                     None => {
-                        gw.metrics.record_gateway_5xx(site, from.visitor);
+                        if !gw.sandboxes.taken_away(&q, &url, deadline).await {
+                            gw.metrics.record_gateway_5xx(site, from.visitor);
+                        }
                         return pages::not_running(site.look());
                     }
                 }
