@@ -256,6 +256,10 @@ pub struct AppConfig {
     pub limits: limits::WorkspaceLimits,
     /// Custom domains settings and feature switch (card W-5, [`domains::CustomDomainsConfig`]).
     pub custom_domains: domains::CustomDomainsConfig,
+    /// Whether the sweeper also ends the previews that a server of the release before card
+    /// PUBLISH-2 left in `running` (they have no lease). Off: it only counts and logs them,
+    /// because their stored files go with them (the owner decides).
+    pub end_old_previews: bool,
 }
 
 impl Default for AppConfig {
@@ -268,6 +272,7 @@ impl Default for AppConfig {
             max_wait: MAX_WAIT,
             limits: limits::WorkspaceLimits::default(),
             custom_domains,
+            end_old_previews: false,
         }
     }
 }
@@ -276,10 +281,13 @@ impl AppConfig {
     /// The settings of a server: `RUUM_APPS_DOMAIN` (the same value as the gateway's setting of
     /// that name; staging: `apps.staging.ruumapps.net`), else the default `ruumapps.net`
     /// (backlog G1A-4, card I-6). The sign-in redirect to an app origin and the app addresses in
-    /// answers use it, so a server and its gateway must agree.
+    /// answers use it, so a server and its gateway must agree. `RUUM_APPS_END_OLD_PREVIEWS=true`
+    /// sets [`Self::end_old_previews`].
     pub fn from_env() -> Self {
         let mut c = Self::with_apps_domain(std::env::var("RUUM_APPS_DOMAIN").ok().as_deref());
         c.custom_domains = domains::CustomDomainsConfig::from_env(&c.apps_domain);
+        c.end_old_previews = std::env::var("RUUM_APPS_END_OLD_PREVIEWS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
         c
     }
 
@@ -611,6 +619,8 @@ pub struct AppService {
     live_locks: deployments::LiveLocks,
     /// The publishes and the stages of previews that run in this process (card PUBLISH-2).
     background: Arc<deployments::runs::Background>,
+    /// Who tells the owner about the migrations of a release that was cut off (card PUBLISH-2).
+    cut_notice: std::sync::RwLock<Option<Arc<dyn deployments::runs::CutReleaseNotice>>>,
     /// The site locks of this process, one per tenant (backlog W2S-1); the store's lock
     /// serializes the processes.
     site_locks: static_gc::SiteLocks,
@@ -743,6 +753,7 @@ impl AppService {
             ),
             live_locks: deployments::LiveLocks::default(),
             background: Default::default(),
+            cut_notice: Default::default(),
             site_locks: static_gc::SiteLocks::default(),
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),

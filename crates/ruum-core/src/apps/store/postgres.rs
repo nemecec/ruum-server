@@ -211,13 +211,14 @@ fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
 }
 
 /// The rule of [`AppStore::stale_previews`]; `$1` is the age in seconds after which a preview
-/// without a lease counts.
+/// without a lease counts, or null: such a preview never counts then.
 const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'running') \
-     and (expires_at <= now() or run_lease_until < now() \
-      or (run_lease_until is null and created_at < now() - make_interval(secs => $1)))";
+     and (run_lease_until < now() \
+      or (run_lease_until is not null and expires_at <= now()) \
+      or (run_lease_until is null and created_at < now() - make_interval(secs => $1::float8)))";
 
-const RELEASE_RUN_COLUMNS: &str =
-    "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, started_at";
+const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
+     grants_complete, migrations, started_at";
 
 fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
     Ok(ReleaseRun {
@@ -233,6 +234,9 @@ fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
                 .try_get::<Option<Uuid>, _>("actor_obo")?
                 .map(crate::ids::UserId),
         },
+        grants_complete: r.try_get("grants_complete")?,
+        migrations: serde_json::from_value(r.try_get("migrations")?)
+            .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?,
         started_at: r.try_get("started_at")?,
     })
 }
@@ -282,9 +286,10 @@ async fn insert_row(
          short_id, version_id, label, draft, source_kind, source_node_id, source_version_id, \
          source_files, archive_hash, archive_size, archive_chunks, manifest, stages, migrations, \
          published_from, created_kind, created_by, created_obo, created_at, published_at, \
-         expires_at, image_digest) values ($1, $2, $3, $4::text::app_environment, \
+         expires_at, image_digest, run_lease_until) values ($1, $2, $3, $4::text::app_environment, \
          $5::text::app_deployment_state, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) returning {DEPLOYMENT_COLUMNS}"
+         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, \
+         clock_timestamp() + make_interval(secs => $28::float8)) returning {DEPLOYMENT_COLUMNS}"
     )))
     .bind(ctx.tenant)
     .bind(d.id)
@@ -313,6 +318,11 @@ async fn insert_row(
     .bind(release.then_some(now))
     .bind(d.expires_at)
     .bind(d.image_digest.as_deref())
+    // The stages of a new preview start now (card PUBLISH-2).
+    .bind(
+        (d.environment == Environment::Preview && d.state.is_moving())
+            .then(|| interval_secs(PREVIEW_LEASE)),
+    )
     .fetch_one(&mut *conn)
     .await;
     match row {
@@ -2313,7 +2323,7 @@ impl AppStore for PgAppStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let row = sqlx::query(
             "update app_deployments set state = 'failed', stages = $3, check_result = $4 \
-             where tenant_id = $1 and id = $2 and state in ('pending', 'running') \
+             where state in ('pending', 'running') and tenant_id = $1 and id = $2 \
              returning app_node_id, environment::text as env",
         )
         .bind(tenant)
@@ -2917,7 +2927,7 @@ impl AppStore for PgAppStore {
 
     async fn stale_previews(
         &self,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
         limit: u32,
     ) -> Result<Vec<StalePreview>> {
         // Reads the partial index of the open previews (migration 0024). The clock is the
@@ -2927,7 +2937,7 @@ impl AppStore for PgAppStore {
             "select tenant_id, app_node_id, id, stages from app_deployments \
              where {STALE_PREVIEW} order by created_at limit $2"
         )))
-        .bind(interval_secs(unleased))
+        .bind(unleased.map(interval_secs))
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
@@ -2950,14 +2960,14 @@ impl AppStore for PgAppStore {
         id: Uuid,
         stages: &Value,
         stage: &str,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         let app: Option<NodeId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "update app_deployments set state = 'failed', stages = $4 \
              where tenant_id = $2 and id = $3 and {STALE_PREVIEW} returning app_node_id"
         )))
-        .bind(interval_secs(unleased))
+        .bind(unleased.map(interval_secs))
         .bind(ctx.tenant)
         .bind(id)
         .bind(stages)
@@ -2981,19 +2991,38 @@ impl AppStore for PgAppStore {
         Ok(true)
     }
 
-    async fn begin_release_run(&self, ctx: &Context, app: NodeId, deployment: Uuid) -> Result<()> {
+    async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64> {
+        let mut tx = begin_system(&self.pool).await?;
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from app_deployments \
+             where environment = 'preview' and state in ('pending', 'running') \
+             and run_lease_until is null and created_at < now() - make_interval(secs => $1)",
+        )
+        .bind(interval_secs(unleased))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(n.max(0) as u64)
+    }
+
+    async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        let migrations = serde_json::to_value(&run.migrations)
+            .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         sqlx::query(
             "insert into app_release_runs \
-             (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo) \
-             values ($1, $2, $3, $4, $5, $6)",
+             (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
+              grants_complete, migrations) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(ctx.tenant)
-        .bind(deployment)
-        .bind(app)
+        .bind(run.deployment_id)
+        .bind(run.app_node_id)
         .bind(ctx.actor.actor.kind)
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+        .bind(run.grants_complete)
+        .bind(migrations)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

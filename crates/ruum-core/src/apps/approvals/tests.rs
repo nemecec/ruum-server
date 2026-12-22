@@ -2045,7 +2045,7 @@ async fn an_approved_publish_goes_on_when_its_caller_is_gone() {
     let app = w.app("Agent gone").await;
     let site = w
         .site(
-            "agent gone",
+            "agent gone site",
             &[("app.yaml", MANIFEST), ("index.html", INDEX)],
         )
         .await;
@@ -2080,7 +2080,7 @@ async fn an_agent_confirms_no_classes_with_its_publish() {
     let app = w.app("Agent classes").await;
     let site = w
         .site(
-            "agent classes",
+            "agent classes site",
             &[("app.yaml", MANIFEST), ("index.html", INDEX)],
         )
         .await;

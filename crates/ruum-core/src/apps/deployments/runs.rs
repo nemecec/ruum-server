@@ -20,29 +20,37 @@
 //! with a person's approval, so its missing grants are not given here: that is logged, and a
 //! person publishes the live version again.
 //!
+//! The live grants of a release that did not go live are given back only when the live version had
+//! all of them when the release began: grants that had ended before (a restore from the trash)
+//! wait for a person's publish.
+//!
 //! Not repaired here: migrations that a cut release committed on a live database. A restore
-//! would also take away what the live app wrote since, so a person decides.
+//! would also take away what the live app wrote since, so a person decides: an issue in the
+//! app's monitoring folder names them ([`CutReleaseNotice`]).
 //!
 //! # A preview ends
 //!
-//! The server that runs the stages of a preview holds a lease on it ([`PreviewLease`]). The
-//! sweeper fails a preview whose lease ran out (reason `interrupted`), and the grants, files,
-//! image and secrets of it end as those of every ended preview.
+//! A preview starts with a lease ([`PREVIEW_LEASE`]), and the server that runs its stages renews
+//! it ([`PreviewLease`]). The sweeper fails a preview whose lease ran out (reason `interrupted`),
+//! and the grants, files, image and secrets of it end as those of every ended preview. A running
+//! preview without a lease is from a server of the release before: the sweeper counts and logs
+//! the ones older than [`PREVIEW_RUN_MAX`], and ends them only with
+//! [`super::super::AppConfig::end_old_previews`].
 
 use super::super::AppService;
 use super::super::bindings::{app_ctx, refuse_not_ready};
 use super::super::image_gc::BUILD_DRAIN;
-use super::super::store::{AppStore, ExpiredPreview, ReleaseRun};
+use super::super::store::{AppStore, ExpiredPreview, PREVIEW_LEASE, ReleaseRun, RunMigration};
 use super::stages;
 use crate::actor::Context;
 use crate::error::{Error, Result};
-use crate::ids::TenantId;
+use crate::ids::{NodeId, TenantId};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// How long the lease of a running preview holds without a renewal. Provisional (PUB2-D1).
-pub const PREVIEW_LEASE: Duration = Duration::from_secs(10 * 60);
 /// How often the lease is renewed.
 pub const PREVIEW_RENEW_EVERY: Duration = Duration::from_secs(60);
 /// The longest a preview's stages may run: the renewal stops then, so stages that never end do
@@ -94,8 +102,8 @@ pub(crate) struct PreviewLease(tokio::task::AbortHandle);
 
 impl PreviewLease {
     /// Takes the lease now and renews it every [`PREVIEW_RENEW_EVERY`], for at most
-    /// [`PREVIEW_RUN_MAX`]. A first write that fails is logged: the preview then has no lease
-    /// until the next renewal, and its age protects it.
+    /// [`PREVIEW_RUN_MAX`]. A write that fails is logged: the lease before it still holds for
+    /// some renewals.
     pub(crate) async fn start(store: Arc<dyn AppStore>, tenant: TenantId, id: Uuid) -> Self {
         renew(&*store, tenant, id).await;
         let task = tokio::spawn(async move {
@@ -160,19 +168,26 @@ impl AppService {
     /// ([`super::store::AppStore::stale_previews`]). Returns the ones that ended.
     pub(super) async fn end_interrupted_previews(&self) -> Result<Vec<ExpiredPreview>> {
         let mut ended = Vec::new();
-        for p in self
-            .deps
-            .store
-            .stale_previews(PREVIEW_RUN_MAX, PER_ROUND)
-            .await?
-        {
+        let unleased = self.deps.config.end_old_previews.then_some(PREVIEW_RUN_MAX);
+        if unleased.is_none() {
+            let old = self
+                .deps
+                .store
+                .count_unleased_previews(PREVIEW_RUN_MAX)
+                .await?;
+            if old > 0 {
+                tracing::info!(target: "ruum::apps", old,
+                    "previews of an earlier release are stuck in running; they stay (RUUM_APPS_END_OLD_PREVIEWS ends them)");
+            }
+        }
+        for p in self.deps.store.stale_previews(unleased, PER_ROUND).await? {
             let mut list = p.stages;
             let stage = stages::interrupt(&mut list);
             let ctx = app_ctx(p.tenant_id, p.app_node_id);
             match self
                 .deps
                 .store
-                .interrupt_preview(&ctx, p.id, &list, stage, PREVIEW_RUN_MAX)
+                .interrupt_preview(&ctx, p.id, &list, stage, unleased)
                 .await
             {
                 Ok(true) => {
@@ -219,7 +234,9 @@ impl AppService {
                 }
             }
             let old = run.started_at < crate::now() - CUT_RELEASE_TRIES_FOR;
-            match self.finish_cut_release(&run).await {
+            // Both are tried in each round; a second issue is never made (its fingerprint).
+            let told = self.tell_cut_migrations(&run).await;
+            match self.finish_cut_release(&run).await.and(told) {
                 Ok(()) => {}
                 Err(e) if old => {
                     tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
@@ -276,6 +293,20 @@ impl AppService {
         if self.live_bindings_complete(tenant, app, &manifest).await? {
             return Ok(());
         }
+        // An app in the trash gets nothing back; its hook ends the record too.
+        if self
+            .deps
+            .nodes
+            .is_trashed(&app_ctx(tenant, app), app)
+            .await?
+        {
+            return Ok(());
+        }
+        if live != run.deployment_id && !run.grants_complete {
+            tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %live,
+                "the live version missed access before the release that was cut off; a person publishes it again");
+            return Ok(());
+        }
         if !run.actor.is_user() {
             tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %live,
                 "the live version misses access after a release that was cut off; a person publishes it again");
@@ -292,6 +323,149 @@ impl AppService {
             .await?;
         refuse_not_ready(&planned)?;
         self.sync_live_bindings(&ctx, app, live, &planned).await
+    }
+
+    /// Who tells the owner about migrations of a release that was cut off (the server's issues).
+    pub fn set_cut_release_notice(&self, notice: Arc<dyn CutReleaseNotice>) {
+        *self.cut_notice.write().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    }
+
+    /// Tells the owner about the migrations that ran on live databases for a release that never
+    /// went live. Nothing is undone.
+    async fn tell_cut_migrations(&self, run: &ReleaseRun) -> Result<()> {
+        let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let Some(bindings) = self.db().filter(|_| !run.migrations.is_empty()) else {
+            return Ok(());
+        };
+        if self
+            .deps
+            .store
+            .get_app(tenant, app)
+            .await?
+            .is_none_or(|a| a.live_deployment_id == Some(run.deployment_id))
+        {
+            return Ok(());
+        }
+        let mut names: BTreeMap<NodeId, HashSet<&str>> = BTreeMap::new();
+        for m in &run.migrations {
+            names.entry(m.database_id).or_default().insert(&m.name);
+        }
+        let mut left = Vec::new();
+        for (database_id, names) in names {
+            left.extend(
+                bindings
+                    .databases
+                    .left_by_a_cut_release(tenant, database_id, &names)
+                    .await?
+                    .into_iter()
+                    .map(|name| RunMigration { database_id, name }),
+            );
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, migrations = left.len(),
+            "a release was cut off after it ran migrations on live databases; they stay");
+        let notice = self
+            .cut_notice
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match notice {
+            Some(n) => n.tell(run, &left).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Tells the owner of an app about the migrations that a release left on live databases when it was
+/// cut off before it went live.
+#[async_trait]
+pub trait CutReleaseNotice: Send + Sync {
+    async fn tell(&self, run: &ReleaseRun, left: &[RunMigration]) -> Result<()>;
+}
+
+/// The server's [`CutReleaseNotice`]: an issue in the app's monitoring folder with the app as
+/// actor, once per release (its fingerprint). It holds a copy of the services as
+/// [`super::super::image_heal::IssueNotice`] does; set it once they are complete.
+pub struct CutReleaseIssues {
+    services: crate::Services,
+}
+
+impl CutReleaseIssues {
+    pub fn new(services: crate::Services) -> Self {
+        Self { services }
+    }
+}
+
+/// The fingerprint of the issue of a cut release: prefix `c` (not one of `0`, `a`, `d`, `e`, `f`,
+/// the other issues of the platform), 32 lower-case hex characters.
+fn cut_fingerprint(deployment: Uuid) -> String {
+    let digest = blake3::hash(format!("ruum.cut_release.v1\0{deployment}").as_bytes()).to_hex();
+    format!("c{}", &digest.as_str()[..31])
+}
+
+#[async_trait]
+impl CutReleaseNotice for CutReleaseIssues {
+    async fn tell(&self, run: &ReleaseRun, left: &[RunMigration]) -> Result<()> {
+        use crate::issues::{IssueSource, PlatformIssue};
+        use serde_json::{Map, Value};
+        let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let fp = cut_fingerprint(run.deployment_id);
+        let store = self.services.issues.store();
+        if store.error_group(tenant, app, &fp).await?.is_some() {
+            return Ok(());
+        }
+        let Some(folder) = store.monitoring_folder(tenant, app).await? else {
+            tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id,
+                "no monitoring folder for the issue of a release that was cut off");
+            return Ok(());
+        };
+        let list: String = left
+            .iter()
+            .map(|m| format!("- `{}` on database `{}`\n", m.name, m.database_id))
+            .collect();
+        let title = "A publish stopped after it changed a database".to_string();
+        let body = format!(
+            "The server stopped in the middle of a publish (deployment `{}`). The version did not \
+             go live, but these migrations ran, or may have run, on live databases:\n\n{list}\n\
+             Ruum did not undo them: a restore would also remove what the app wrote since. The \
+             version that was live before still serves.\n\n\
+             Check that the app works. Then publish the version again (migrations that ran do not \
+             run twice), or restore the database from its restore point of before the migration.",
+            run.deployment_id
+        );
+        let mut fields = Map::new();
+        fields.insert("error_type".into(), Value::from("PublishInterrupted"));
+        fields.insert("message_template".into(), Value::from(title.clone()));
+        fields.insert("environment".into(), Value::from("live"));
+        fields.insert(
+            "app_version".into(),
+            Value::from(run.deployment_id.to_string()),
+        );
+        fields.insert("severity".into(), Value::from("critical"));
+        self.services
+            .issues
+            .file_platform_issue(
+                &self.services,
+                tenant,
+                app,
+                PlatformIssue {
+                    parent_id: folder,
+                    source: IssueSource::Monitoring,
+                    template_id: "gallery:issue-error".into(),
+                    title,
+                    fields,
+                    body,
+                    fingerprint: Some(fp),
+                    parent_issue_id: None,
+                    // The release never got a row.
+                    deployment_id: None,
+                    error_reference: None,
+                },
+            )
+            .await?;
+        Ok(())
     }
 }
 

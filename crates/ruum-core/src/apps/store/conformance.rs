@@ -21,6 +21,8 @@ pub(crate) trait Harness: Send + Sync {
         sandboxes: Option<u32>,
         builds: Option<u32>,
     );
+    /// Makes `id` a preview of the release before leases (card PUBLISH-2).
+    async fn drop_preview_lease(&self, tenant: TenantId, id: Uuid);
 }
 
 pub(crate) fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -4432,9 +4434,9 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     only_live_deployments_have_jobs(h).await;
 }
 
-/// Card PUBLISH-2 (RELIABILITY-3): a running preview is stale without a lease (and older than the
-/// bound), with a lease that ran out, or past its end; only such a preview is interrupted, once, in
-/// its own tenant.
+/// Card PUBLISH-2 (RELIABILITY-3): a running preview is stale with a lease that ran out or past its
+/// end, and without a lease only when the caller asks for those; only such a preview is interrupted,
+/// once, in its own tenant.
 pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
     use std::time::Duration as D;
     let s = h.store();
@@ -4448,7 +4450,7 @@ pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
         .unwrap();
     let hour = D::from_secs(3600);
     let stages = serde_json::json!([{ "name": "image", "state": "failed" }]);
-    let stale = |unleased: D, id: Uuid| async move {
+    let stale = |unleased: Option<D>, id: Uuid| async move {
         s.stale_previews(unleased, 10_000)
             .await
             .unwrap()
@@ -4456,32 +4458,28 @@ pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
             .find(|p| p.id == id)
     };
     let running = || deployment(n, Environment::Preview, DeploymentState::Running);
+    // A new preview has a lease from its row on, whatever its age counts for.
     let p = s.insert_deployment(&ca, running()).await.unwrap().id;
-    // No lease (a server of the release before): by its age.
-    assert_eq!(stale(hour, p).await, None);
     tokio::time::sleep(D::from_millis(5)).await;
-    assert_eq!(stale(D::ZERO, p).await.unwrap().app_node_id, n);
-    // A lease holds, whatever the age; another tenant cannot give one.
-    assert!(!s.renew_preview_run(b, p, hour).await.unwrap());
-    assert!(s.renew_preview_run(a, p, hour).await.unwrap());
-    assert_eq!(stale(D::ZERO, p).await, None);
+    assert_eq!(stale(Some(D::ZERO), p).await, None);
     assert!(
-        !s.interrupt_preview(&ca, p, &stages, "image", D::ZERO)
+        !s.interrupt_preview(&ca, p, &stages, "image", Some(D::ZERO))
             .await
             .unwrap(),
         "its runner has the lease"
     );
-    // It ran out.
+    // Another tenant cannot give one. It ran out.
+    assert!(!s.renew_preview_run(b, p, hour).await.unwrap());
     assert!(s.renew_preview_run(a, p, D::ZERO).await.unwrap());
     tokio::time::sleep(D::from_millis(5)).await;
-    assert!(stale(hour, p).await.is_some());
+    assert_eq!(stale(None, p).await.unwrap().app_node_id, n);
     assert!(
-        !s.interrupt_preview(&cb, p, &stages, "image", hour)
+        !s.interrupt_preview(&cb, p, &stages, "image", None)
             .await
             .unwrap()
     );
     assert!(
-        s.interrupt_preview(&ca, p, &stages, "image", hour)
+        s.interrupt_preview(&ca, p, &stages, "image", None)
             .await
             .unwrap()
     );
@@ -4491,7 +4489,7 @@ pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
         (DeploymentState::Failed, stages.clone())
     );
     assert!(
-        !s.interrupt_preview(&ca, p, &stages, "image", hour)
+        !s.interrupt_preview(&ca, p, &stages, "image", None)
             .await
             .unwrap(),
         "once"
@@ -4507,13 +4505,34 @@ pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
     let mut old = running();
     old.expires_at = Some(crate::now() - time::Duration::minutes(1));
     let old = s.insert_deployment(&ca, old).await.unwrap().id;
-    assert!(s.renew_preview_run(a, old, hour).await.unwrap());
-    assert!(stale(hour, old).await.is_some());
+    assert!(stale(None, old).await.is_some());
+    // A preview of the release before has no lease: counted, and ended only when that is asked
+    // for, also past its end.
+    let before = s.count_unleased_previews(D::ZERO).await.unwrap();
+    h.drop_preview_lease(a, old).await;
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert_eq!(
+        s.count_unleased_previews(D::ZERO).await.unwrap(),
+        before + 1
+    );
+    assert_eq!(stale(None, old).await, None);
+    assert!(
+        !s.interrupt_preview(&ca, old, &stages, "image", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stale(Some(hour), old).await, None);
+    assert!(stale(Some(D::ZERO), old).await.is_some());
+    assert!(
+        s.interrupt_preview(&ca, old, &stages, "image", Some(D::ZERO))
+            .await
+            .unwrap()
+    );
     // A ready preview has no runner and needs none.
     let ready = deployment(n, Environment::Preview, DeploymentState::Ready);
     let ready = s.insert_deployment(&ca, ready).await.unwrap().id;
     assert!(!s.renew_preview_run(a, ready, hour).await.unwrap());
-    assert_eq!(stale(D::ZERO, ready).await, None);
+    assert_eq!(stale(Some(D::ZERO), ready).await, None);
 }
 
 /// Card PUBLISH-2 (RELIABILITY-1): the record of a release that changes the live side: who
@@ -4541,12 +4560,26 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
         ids
     };
     let (d1, d2, d3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let run = |d: Uuid| NewReleaseRun {
+        app_node_id: n,
+        deployment_id: d,
+        grants_complete: d != d2,
+        migrations: vec![RunMigration {
+            database_id: n,
+            name: "0001_plants".into(),
+        }],
+    };
     for d in [d1, d2, d3] {
-        s.begin_release_run(&ca, n, d).await.unwrap();
+        s.begin_release_run(&ca, run(d)).await.unwrap();
     }
     assert_eq!(mine().await, [d1, d2, d3]);
     let r = s.release_run(a, d1).await.unwrap().unwrap();
     assert_eq!((r.app_node_id, r.actor), (n, Actor::user(ua)));
+    assert_eq!(
+        (r.grants_complete, r.migrations),
+        (true, run(d1).migrations)
+    );
+    assert!(!s.release_run(a, d2).await.unwrap().unwrap().grants_complete);
     assert_eq!(s.release_run(b, d1).await.unwrap(), None);
     s.end_release_run(b, n, None).await.unwrap();
     assert_eq!(mine().await.len(), 3, "another tenant ends nothing");
@@ -4555,7 +4588,7 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     s.end_release_run(a, n, None).await.unwrap();
     assert!(mine().await.is_empty());
     // A purge takes them along.
-    s.begin_release_run(&ca, n, d1).await.unwrap();
+    s.begin_release_run(&ca, run(d1)).await.unwrap();
     s.remove_app(a, n).await.unwrap();
     assert!(mine().await.is_empty());
 }
@@ -5430,6 +5463,9 @@ pub(crate) mod tests {
         async fn set_workspace_limits(&self, t: TenantId, sb: Option<u32>, bd: Option<u32>) {
             self.0.set_workspace_limits(t, sb, bd);
         }
+        async fn drop_preview_lease(&self, t: TenantId, id: Uuid) {
+            self.0.drop_preview_lease(t, id);
+        }
     }
 
     #[tokio::test]
@@ -5932,6 +5968,22 @@ pub(crate) mod tests {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
+            tx.commit().await.unwrap();
+        }
+        async fn drop_preview_lease(&self, t: TenantId, id: Uuid) {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update app_deployments set run_lease_until = null where tenant_id = $1 and id = $2",
+            )
+            .bind(t.0)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
     }
@@ -7515,6 +7567,7 @@ pub(crate) mod tests {
             "apps",
             "retired_app_slugs",
             "app_deployments",
+            "app_release_runs",
             "app_approvals",
             "app_purge_progress",
             "app_bindings",
@@ -7544,5 +7597,7 @@ pub(crate) mod tests {
         bindings_stay_in_their_tenant(&h).await;
         draft_branch_bindings_stay_in_their_tenant(&h).await;
         approvals_stay_in_their_tenant(&h).await;
+        previews_without_a_runner_end_once(&h).await;
+        release_runs_are_records_of_their_app(&h).await;
     }
 }

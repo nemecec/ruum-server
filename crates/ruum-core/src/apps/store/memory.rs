@@ -58,21 +58,35 @@ struct Inner {
     image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
 }
 
+#[cfg(test)]
+impl MemoryAppStore {
+    /// Makes `id` a preview of the release before leases (card PUBLISH-2).
+    pub(crate) fn drop_preview_lease(&self, tenant: TenantId, id: Uuid) {
+        self.st().run_leases.remove(&(tenant, id));
+    }
+
+    /// Moves the creation of `id` back by `by`.
+    pub(crate) fn age_deployment(&self, tenant: TenantId, id: Uuid, by: std::time::Duration) {
+        let mut st = self.st();
+        let d = st.deployments.get_mut(&(tenant, id)).expect("a deployment");
+        d.created_at -= by;
+    }
+}
+
 impl Inner {
     /// The rule of [`AppStore::stale_previews`].
     fn preview_is_stale(
         &self,
         d: &DeploymentRow,
         now: OffsetDateTime,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
     ) -> bool {
         d.environment == Environment::Preview
             && d.state.is_moving()
-            && (d.expires_at.is_some_and(|t| t <= now)
-                || match self.run_leases.get(&(d.tenant_id, d.id)) {
-                    Some(until) => *until < now,
-                    None => d.created_at < now - unleased,
-                })
+            && match self.run_leases.get(&(d.tenant_id, d.id)) {
+                Some(until) => *until < now || d.expires_at.is_some_and(|t| t <= now),
+                None => unleased.is_some_and(|age| d.created_at < now - age),
+            }
     }
 
     /// The count of a sandbox admission (card LIM-1): the tenant's limit, its other slots that
@@ -396,6 +410,10 @@ fn insert_row(
         ));
     }
     let release = d.is_release();
+    if d.environment == Environment::Preview && d.state.is_moving() {
+        st.run_leases
+            .insert((tenant, d.id), crate::now() + super::PREVIEW_LEASE);
+    }
     Ok(DeploymentRow {
         tenant_id: tenant,
         id: d.id,
@@ -1970,7 +1988,7 @@ impl AppStore for MemoryAppStore {
 
     async fn stale_previews(
         &self,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
         limit: u32,
     ) -> Result<Vec<StalePreview>> {
         let st = self.st();
@@ -1995,7 +2013,7 @@ impl AppStore for MemoryAppStore {
         id: Uuid,
         stages: &Value,
         stage: &str,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
     ) -> Result<bool> {
         let mut st = self.st();
         let now = crate::now();
@@ -2024,18 +2042,35 @@ impl AppStore for MemoryAppStore {
         Ok(true)
     }
 
-    async fn begin_release_run(&self, ctx: &Context, app: NodeId, deployment: Uuid) -> Result<()> {
+    async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64> {
+        let st = self.st();
+        let before = crate::now() - unleased;
+        Ok(st
+            .deployments
+            .values()
+            .filter(|d| {
+                d.environment == Environment::Preview
+                    && d.state.is_moving()
+                    && !st.run_leases.contains_key(&(d.tenant_id, d.id))
+                    && d.created_at < before
+            })
+            .count() as u64)
+    }
+
+    async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
         let mut st = self.st();
-        if !st.apps.contains_key(&(ctx.tenant, app)) {
+        if !st.apps.contains_key(&(ctx.tenant, run.app_node_id)) {
             return Err(Error::not_found("app"));
         }
         st.release_runs.insert(
-            (ctx.tenant, deployment),
+            (ctx.tenant, run.deployment_id),
             ReleaseRun {
                 tenant_id: ctx.tenant,
-                app_node_id: app,
-                deployment_id: deployment,
+                app_node_id: run.app_node_id,
+                deployment_id: run.deployment_id,
                 actor: ctx.actor,
+                grants_complete: run.grants_complete,
+                migrations: run.migrations,
                 started_at: crate::now(),
             },
         );

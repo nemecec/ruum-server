@@ -752,17 +752,27 @@ version run in a task of their own, so a closed tab or the request limit of the 
 seconds, `408`) ends only the wait for the answer. A server that shuts down waits for these tasks
 and for the stages of previews within its grace time. For a server that stops anyway, a release
 writes a record under the live switch before it changes the live side (`app_release_runs`,
-migration 0051) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
+migration 0054) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
 start of a server) takes the live switch of each app with a record. When it gets the switch, no
-release runs, so the release was cut off: the sweeper writes the role flags and the secret options
-of the live manifest again, and gives the live grants that miss, with the rights the publisher has
-now. For an agent's publish it gives no grants and logs an error; a person then publishes the live
-version again. It never undoes a migration that the cut release committed. The stages of a preview
-run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every minute, for at most
-2 hours). The sweeper ends a preview whose lease ran out as `failed` (reason and hint
-`interrupted`, the app as actor), and its grants, files, image and secrets end like those of an
-expired one. A running preview without a lease is from the release before; it ends 2 hours after
-it was made.
+release runs, so the release was cut off. Then the sweeper does this:
+
+- It writes the role flags and the secret options of the live manifest again.
+- It gives the live grants that miss, with the rights the publisher has now. When the release did not
+  go live, it does so only if the live version had all its grants when the release began. For an
+  agent's publish it gives no grants and logs an error; a person then publishes the live version
+  again.
+- It never undoes a migration that the cut release committed. When the release did not go live, an
+  issue of the app names the migrations that ran or may have run (severity `critical`, one per
+  release).
+
+It tries a failed repair again for 24 hours (provisional).
+
+The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
+minute, for at most 2 hours; provisional). The sweeper ends a preview whose lease ran out as `failed`
+(reason and hint `interrupted`, the app as actor), and its grants, files, image and secrets end like
+those of an expired one. A running preview without a lease is from the release before. The sweeper only
+counts and logs those older than 2 hours, because their files would go; with
+`RUUM_APPS_END_OLD_PREVIEWS=true` it ends them too (the owner decides, off by default).
 
 **Who confirms the classes of new columns (PUBLISH-2)**: the classes in the headers of the
 migrations are suggestions in every publish, also when a person deployed the preview (that person
