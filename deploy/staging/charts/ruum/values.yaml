@@ -111,7 +111,8 @@ gateway:
     # (server-sent events) costs 0.04 MiB. The bodies that the gateway reads for itself
     # (crates/ruum-gateway/src/own_bodies.rs): 20 MiB a report (measured 16.6,
     # tests/report_memory.rs) and, calculated, 0.3 MiB a telemetry batch and 0.1 MiB a request
-    # for a report session.
+    # for a report session (while they wait; parsing a batch takes more for a moment, on as many
+    # threads as the node has CPUs).
     # tests/run.sh checks the sum: change them together.
     limits: { memory: 960Mi }
   # RUUM_GATEWAY_WAKE_HOLD: how long a request waits while its app starts (decision 25: 3 s
