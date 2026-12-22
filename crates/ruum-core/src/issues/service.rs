@@ -480,6 +480,45 @@ fn report_view(r: ReportRow, caller_is_user: bool, now: OffsetDateTime) -> Issue
     }
 }
 
+/// Whether the caller may read what the issue's app recorded: `edit` on the app, as for the
+/// telemetry reads. The masked error records, the values that a reporter revealed and asking for
+/// more values all need it, so moving an issue, or sharing the folder it is in, never opens the
+/// data of the app (cards O-3a, X-1 and PRIV-1). The app is loaded first: a trashed app is seen
+/// only with `manage` (the node store's rule). No app, a missing, hidden or other node: `false`.
+pub(super) async fn reads_app_records(
+    s: &Services,
+    ctx: &Context,
+    app: Option<NodeId>,
+) -> Result<bool> {
+    let Some(app) = app else {
+        return Ok(false);
+    };
+    match s.nodes.get(ctx, app).await {
+        Ok(n)
+            if n.tenant_id == ctx.tenant
+                && n.kind == NodeKind::Typed
+                && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE) => {}
+        Ok(_) | Err(Error::Api(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    match authz::require(&*s.authz, &*s.nodes, ctx, app, Role::Edit).await {
+        Ok(()) => Ok(true),
+        Err(Error::Api(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The one `403` of [`reads_app_records`]: it does not say whether the app exists.
+pub(super) fn app_edit_required(what: &str) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::PermissionDenied,
+            format!("{what} needs edit on the issue's app"),
+        )
+        .with_hint("ask someone with edit on the app"),
+    )
+}
+
 fn counts_of(row: &IssueRow) -> Option<IssueCounts> {
     match (row.first_seen_at, row.last_seen_at) {
         (Some(first), Some(last)) if row.fingerprint.is_some() => Some(IssueCounts {
@@ -663,22 +702,40 @@ impl IssueService {
     }
 
     /// The view of an issue node with its content, for a caller with `role`.
+    ///
+    /// The values that a reporter revealed need `edit` on the issue's app too, as the masked
+    /// records do ([`Self::events_of`]; card PRIV-1, finding PV-5): `reader` is the caller to ask
+    /// about, `None` shows no value. The rest of the report needs `edit` on the issue only.
     async fn view(
         &self,
         node: Node,
         mut content: IssueContent,
         role: Option<Role>,
-        caller_is_user: bool,
+        reader: Option<(&Services, &Context)>,
     ) -> Result<Issue> {
         let tenant = node.tenant_id;
         let now = crate::now();
         let row = self.store.get(tenant, node.id).await?;
         let counts = row.as_ref().and_then(counts_of);
         let report = if content.source == IssueSource::Report && role >= Some(Role::Edit) {
-            self.store
-                .report(tenant, node.id)
-                .await?
-                .map(|r| report_view(r, caller_is_user, now))
+            match self.store.report(tenant, node.id).await? {
+                Some(r) => {
+                    let is_user = reader.is_some_and(|(_, ctx)| ctx.actor.is_user());
+                    let mut view = report_view(r, is_user, now);
+                    if !view.revealed.is_empty() {
+                        let app = row.as_ref().and_then(|r| r.app_node_id);
+                        let reads = match reader {
+                            Some((s, ctx)) => reads_app_records(s, ctx, app).await?,
+                            None => false,
+                        };
+                        if !reads {
+                            view.revealed.clear();
+                        }
+                    }
+                    Some(view)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -803,7 +860,7 @@ impl IssueService {
             .make(s, ctx, req.parent_id, NodeId::new(), &content, owner)
             .await?;
         let issue = self
-            .view(written.value, content, role, ctx.actor.is_user())
+            .view(written.value, content, role, Some((s, ctx)))
             .await?;
         Ok(Written {
             value: issue,
@@ -925,7 +982,7 @@ impl IssueService {
         let written = self
             .make(s, &ctx, req.parent_id, node, &content, owner)
             .await?;
-        let issue = self.view(written.value, content, None, false).await?;
+        let issue = self.view(written.value, content, None, None).await?;
         Ok(Written {
             value: issue,
             change: written.change,
@@ -938,7 +995,7 @@ impl IssueService {
         let node = self.issue_node(s, ctx, id).await?;
         let (content, _) = self.content_of(ctx.tenant, id).await?;
         let role = node.my_role;
-        self.view(node, content, role, ctx.actor.is_user()).await
+        self.view(node, content, role, Some((s, ctx))).await
     }
 
     /// `listIssues` (see the module docs).
@@ -999,7 +1056,7 @@ impl IssueService {
                 Err(e) => return Err(e),
             };
             let role = node.my_role;
-            items.push(self.view(node, content, role, ctx.actor.is_user()).await?);
+            items.push(self.view(node, content, role, Some((s, ctx))).await?);
             if items.len() >= limit {
                 if i + 1 < rows.len() || rows.len() >= scan {
                     next = Some(SortKey::of(q.sort, row).encode());
@@ -1056,7 +1113,7 @@ impl IssueService {
         self.version_ready(s, ctx.tenant, id, w.value, now).await;
         let node = s.nodes.get(ctx, id).await?;
         let role = node.my_role;
-        let issue = self.view(node, content, role, ctx.actor.is_user()).await?;
+        let issue = self.view(node, content, role, Some((s, ctx))).await?;
         Ok(Written {
             value: issue,
             change: w.change,
@@ -1179,33 +1236,10 @@ impl IssueService {
         let Some(app) = content.links.app_id else {
             return Ok(Page::empty());
         };
-        // Telemetry reads need `edit` on the app the error comes from. The app is loaded first,
-        // as for the telemetry reads: a trashed app is seen only with `manage` (the node store's
-        // rule), and a missing, hidden or other node gives the same `403`.
-        let app_refused = || {
-            Error::Api(
-                ApiError::new(
-                    ErrorCode::PermissionDenied,
-                    "reading the error events needs edit on the issue's app",
-                )
-                .with_hint("ask someone with edit on the app"),
-            )
-        };
-        match s.nodes.get(ctx, app).await {
-            Ok(n)
-                if n.tenant_id == ctx.tenant
-                    && n.kind == NodeKind::Typed
-                    && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE) => {}
-            Ok(_) => return Err(app_refused()),
-            Err(Error::Api(_)) => return Err(app_refused()),
-            Err(e) => return Err(e),
+        // Telemetry reads need `edit` on the app the error comes from.
+        if !reads_app_records(s, ctx, Some(app)).await? {
+            return Err(app_edit_required("reading the error events"));
         }
-        authz::require(&*s.authz, &*s.nodes, ctx, app, Role::Edit)
-            .await
-            .map_err(|e| match e {
-                Error::Api(_) => app_refused(),
-                other => other,
-            })?;
         let Some(fp) = content.links.fingerprint.as_deref() else {
             return Ok(Page::empty());
         };
