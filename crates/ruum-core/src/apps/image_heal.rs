@@ -47,7 +47,8 @@
 //! images (card REG-CAP) like every build: a visitor can never make the platform build more
 //! than the owner could. A start that no rebuild follows (a used bound, a failure a short time
 //! ago, a source that is gone) is not tried again for [`LOST_IMAGE_CACHE`] by this process, so
-//! requests for such an app cost the registry and the store nothing meanwhile.
+//! requests for such an app cost the registry and the store nothing meanwhile. A repeated
+//! rollback to a lost image gets the same treatment ([`Heals::recent`]).
 //!
 //! Each release that moves to a rebuilt image is in the tenant's audit log
 //! (`app.image_rebuilt`, actor: the app), written with the move.
@@ -81,7 +82,7 @@ use crate::runtime::images::ImageRepo;
 use crate::runtime::{OciDigest, WorkloadIdentity};
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use uuid::Uuid;
@@ -199,12 +200,27 @@ pub enum HealOutcome {
     },
 }
 
+impl HealAnswer {
+    /// How long a process keeps this answer about a lost image without asking the registry and
+    /// the store again; `None`: not kept.
+    fn keep(&self) -> Option<Duration> {
+        match self {
+            Self::Rebuilding | Self::Unavailable => Some(HEALING_CACHE),
+            Self::NotPossible | Self::SourceGone | Self::Later => Some(LOST_IMAGE_CACHE),
+            Self::Present | Self::Moved => None,
+        }
+    }
+}
+
 /// The image that [`AppService::drop_live_image_for_check`] deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedImage {
     pub deployment: Uuid,
     pub digest: String,
 }
+
+/// Until when an answer is kept, the digest it was about, and the answer.
+type KeptAnswer = (tokio::time::Instant, String, HealAnswer);
 
 /// The rebuild state of one [`AppService`].
 #[derive(Default)]
@@ -218,9 +234,49 @@ pub(crate) struct Heals {
     /// The rebuilds this process runs (no second task for one deployment in one process; the
     /// store's claim holds across processes).
     running: Mutex<HashSet<(TenantId, Uuid)>>,
+    /// The last answers to releases ([`HealTrigger::Release`]) while an image is lost, with the
+    /// digest they were about and their end ([`Heals::recent`]).
+    answers: Mutex<HashMap<(TenantId, Uuid), KeptAnswer>>,
     /// A one-shot command's process begins no rebuild in the background: it would end with the
     /// process and hold its claim until the lease runs out ([`AppService::pause_background_heals`]).
     paused: std::sync::atomic::AtomicBool,
+}
+
+impl Heals {
+    /// What a release of `row` was told a moment ago, while `row` names the same image: a
+    /// caller that repeats a rollback asks the registry and the store no more often than the
+    /// requests of visitors do (Kimi re-check of the fixes of APP-HEAL).
+    fn recent(&self, row: &DeploymentRow) -> Option<HealAnswer> {
+        let answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let (until, digest, answer) = answers.get(&(row.tenant_id, row.id))?;
+        (*until > tokio::time::Instant::now() && row.image_digest.as_ref() == Some(digest))
+            .then(|| answer.clone())
+    }
+
+    fn note(&self, row: &DeploymentRow, answer: &HealAnswer) {
+        let (Some(keep), Some(digest)) = (answer.keep(), &row.image_digest) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        answers.retain(|_, (until, _, _)| *until > now);
+        answers.insert(
+            (row.tenant_id, row.id),
+            (now + keep, digest.clone(), answer.clone()),
+        );
+    }
+
+    /// This process no longer rebuilds the image of `key`: the next caller asks again.
+    fn ended(&self, key: &(TenantId, Uuid)) {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
 }
 
 /// Why the source of a release cannot be read.
@@ -375,7 +431,15 @@ impl AppService {
         if dep.image_digest.is_none() || dep.version_id.is_none() {
             return Ok(());
         }
-        match self.request_image_heal(dep, HealTrigger::Release).await {
+        let answer = match self.heals.recent(dep) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.request_image_heal(dep, HealTrigger::Release).await;
+                self.heals.note(dep, &answer);
+                answer
+            }
+        };
+        match answer {
             HealAnswer::Rebuilding | HealAnswer::Moved => Err(Self::image_rebuilding()),
             _ => Ok(()),
         }
@@ -612,14 +676,10 @@ impl AppService {
         struct Running<'a>(&'a Heals, (TenantId, Uuid));
         impl Drop for Running<'_> {
             fn drop(&mut self) {
-                self.0
-                    .running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.1);
+                self.0.ended(&self.1);
             }
         }
-        let _running = Running(&self.heals, key);
+        let running = Running(&self.heals, key);
         // Without its claim the rebuild stops (its build and its push are dropped), before the
         // claim can run out and a purge or a takeover goes on without it.
         let outcome = tokio::select! {
@@ -644,6 +704,9 @@ impl AppService {
             heal = %heal.id, state = state.as_str(), old_digest = %heal.old_digest,
             new_digest = digest.unwrap_or(""),
             reason = reason.unwrap_or(""), "a rebuild of a lost app image ended");
+        // Before the recorded end: until then the store answers that the rebuild runs, and from
+        // then on nobody hears an old answer of this process.
+        drop(running);
         if self.end_heal(&heal, state, digest, reason).await {
             let tell = match &outcome {
                 HealOutcome::SourceGone { .. } => true,
