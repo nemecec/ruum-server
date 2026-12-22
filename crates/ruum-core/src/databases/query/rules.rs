@@ -224,11 +224,7 @@ pub(crate) fn parse_work_is_bounded(tokens: &[Token]) -> bool {
                 open.push(twice);
                 doublings += u32::from(twice);
             }
-            Token::RParen => {
-                if open.pop() == Some(true) {
-                    doublings -= 1;
-                }
-            }
+            Token::RParen => doublings -= u32::from(open.pop() == Some(true)),
             _ => {}
         }
         twice = matches!(t, Token::Word(w) if w.quote_style.is_none()
@@ -1254,9 +1250,9 @@ const TEXT_QUERY_FUNCTIONS: &[&str] = &[
 /// `information_schema` followed by a view of [`INFORMATION_SCHEMA_TEXT`], the
 /// `table_to_xml*`/`schema_to_xml*`/`database_to_xml*` functions, the functions of
 /// [`TEXT_QUERY_FUNCTIONS`], the names of [`SESSION_NAMES`], the word `explain` in a string or
-/// body (a plan shows the constants of views and policies), and dynamic SQL in a body (`EXECUTE` inside a string or body that
-/// is not `EXECUTE FUNCTION` / `EXECUTE PROCEDURE` of a trigger), whose text a check of names
-/// cannot see. Like the other rules this is a check of names: a function that the source
+/// body (a plan shows the constants of views and policies), and dynamic SQL in a body (`EXECUTE`
+/// inside a string or body that is not `EXECUTE FUNCTION` / `EXECUTE PROCEDURE` of a trigger),
+/// whose text a check of names cannot see. Like the other rules this is a check of names: a function that the source
 /// already had and that runs text as SQL is not seen (backlog D2-8). Escapes that hide a
 /// name from a check of words (`U&`, `E'\...'`) are refused. `None` for SQLite. The `usize`
 /// is the 1-based number of the statement, as in [`check_migration`].
@@ -2531,7 +2527,7 @@ mod tests {
     /// alarm for a new doubling after an update of `sqlparser` (SQL-1).
     #[test]
     fn other_nested_forms_end() {
-        for (open, close) in [
+        let forms = [
             ("(", ")"),
             ("((select ", ") + 1)"),
             ("lower(", ")"),
@@ -2556,13 +2552,31 @@ mod tests {
             ("coalesce(a => ", ")"),
             ("(select 1 from ((select ", ") a join b on true))"),
             ("(select 1 from (((", ")))"),
-        ] {
-            for levels in [12, 22, 45] {
-                let sql = format!("select {}", nested(levels, open, "1", close));
+            // A word after a period is read as an expression first, then as a name.
+            ("x.trim(", ")"),
+            ("x.ceil(", ")"),
+            ("x.cast(", " as text)"),
+            // The special form fails at its end, then the text is read as a function call.
+            ("ceil(", ", 'a')"),
+            ("(select 1 from t tablesample (", "))"),
+        ];
+        let check = |what: &str, sql: String| {
+            ends_within(60, what, move || {
                 for e in BOTH {
-                    let text = sql.clone();
-                    ends_within(20, open, move || analyze(e, &text));
+                    analyze(e, &sql);
                 }
+            });
+        };
+        for (open, close) in forms {
+            for levels in [12, 22, 45] {
+                check(open, format!("select {}", nested(levels, open, "1", close)));
+            }
+        }
+        // Two forms in turn: one can hide the failure that the parser remembers for the other.
+        for (open_a, close_a) in forms {
+            for (open_b, close_b) in forms {
+                let (open, close) = (format!("{open_a}{open_b}"), format!("{close_b}{close_a}"));
+                check(&open, format!("select {}", nested(11, &open, "1", &close)));
             }
         }
     }

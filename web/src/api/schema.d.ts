@@ -2598,7 +2598,19 @@ export interface paths {
          *     `pg_proc`, `pg_attrdef`, `pg_description`, `pg_sequences`, `pg_get_viewdef`,
          *     `obj_description`, `information_schema.columns`) is refused with `422
          *     statement_not_allowed`, hint `catalog_text_needs_manage`: such text can hold real values,
-         *     and no class covers it. `getDatabaseSchema` gives names and types.
+         *     and no class covers it. `getDatabaseSchema` gives names and types. The same rule and hint
+         *     hold for `EXPLAIN` (a plan prints the constants of the views, policies and defaults that
+         *     the statement uses), for the bounds of partitions (`relpartbound` and whole rows of
+         *     `pg_class`), and for the statements and sessions of other callers (`pg_stat_activity`,
+         *     `pg_cancel_backend`, `pg_terminate_backend`).
+         *
+         *     **Parent tables and partitions** (Postgres). A read of a table also returns the rows of
+         *     its partitions and inheritance children, so a column of a parent has the strictest class
+         *     of its own and of the same column in every descendant.
+         *
+         *     **Nesting.** A statement that nests so many `IN (...)` or `POSITION (...)` expressions
+         *     that the server cannot check it in bounded time is refused with `422
+         *     statement_not_allowed`.
          *
          *     **People** see `normal` and `personal` values as they are. `secret` values need `manage`
          *     (others read them masked, with the same rules as agents), so a viewer never reads a
@@ -2668,7 +2680,9 @@ export interface paths {
          *     cannot link records). Branches are never readable through this path. A statement calls only
          *     the functions on the server's list for the engine (counts and sums, window functions, numbers,
          *     text, dates, JSON, text search and simple map functions); another function is `422
-         *     statement_not_allowed`. Without `ORDER BY` the order of the rows has no meaning. Enforces a short
+         *     statement_not_allowed`. On Postgres it casts only to the common types (numbers, text,
+         *     boolean, dates and times, `uuid`, `json`, `geometry` and a few more), written without
+         *     quotes or a schema; another type is `422 statement_not_allowed`. Without `ORDER BY` the order of the rows has no meaning. Enforces a short
          *     statement timeout (at most 2 s), a low row cap (at most 100 rows), per-visitor and
          *     per-database rate limits (visitor IPs are never stored in meters), and short response
          *     caching.
@@ -2740,7 +2754,9 @@ export interface paths {
          * The data class of every column
          * @description Every column of the database with its effective class, its confirmed class and the
          *     newest suggestion (section 8.5). A column that no person confirmed counts as
-         *     `personal`. Needs `view`. `unconfirmed=true` lists only the columns that wait for a
+         *     `personal`; on Postgres a column of a new partition or inheritance child has the class of
+         *     its parent's column until then, and a column of a parent table is at least as strict as
+         *     the same column of its children. Needs `view`. `unconfirmed=true` lists only the columns that wait for a
          *     person; this is the short pre-filled list of the approval.
          */
         get: operations["listDatabaseColumns"];
@@ -6465,7 +6481,7 @@ export interface components {
         };
         DatabaseColumn: components["schemas"]["ColumnRef"] & {
             type: string;
-            /** @description The effective class (`personal` while unconfirmed). */
+            /** @description The effective class (`personal` while unconfirmed; with the rules for parent tables and partitions of `listDatabaseColumns`). */
             data_class: components["schemas"]["DataClass"];
             confirmed_class: components["schemas"]["DataClass"] | null;
             confirmed_by: components["schemas"]["Uuid"] | null;
