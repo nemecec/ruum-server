@@ -57,6 +57,9 @@ case "$a" in
   "-n ruum get deployment ruum-runtime-api -o json") cat "$F/d-rt" ;;
   "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
   "-n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name") cat "$F/rt-pods" ;;
+  "-n ruum get pods -l app=ruum-runtime-api -o json")
+    r=0; [[ ! -f "$F/restart-at" ]] || ((now < $(cat "$F/restart-at"))) || r=1
+    printf '{"items":[{"metadata":{"uid":"u1"},"status":{"containerStatuses":[{"restartCount":0}]}},{"metadata":{"uid":"u2"},"status":{"containerStatuses":[{"restartCount":%s}]}}]}' "$r" ;;
   "-n ruum logs -l app=ruum-runtime-api "*) while read -r t line; do ((t > now)) || echo "$line"; done <"$F/rt-log" ;;
   "-n ruum logs -l app=ruum-server "*) cat "$F/server-log" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
@@ -90,7 +93,7 @@ reset() {
 }
 run() { # run [<host>]
   rc=0
-  out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" RUUM_JOBS_HOST="${1-jobs.team.apps.ruum.test}" KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
+  out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" RUUM_JOBS_HOST="${1-jobs.team.apps.ruum.test}" RUUM_JOBS_POLL=15 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
   last="$(tail -n 1 <<<"$out")"
 }
 want() { # want <rc> <last line> <text in the output> <what>
@@ -103,6 +106,12 @@ want 0 "$PASSED" 'started one run' "one run of the due time passes"
 [[ "$out" == *"PASS jobs: the app got this run once"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
   ok "it names the app's run, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
 (($(cat "$F/now") >= DUE + 180)) && ok "it looks for a second run until no replica can still start one" || bad "it stopped at $(cat "$F/now"), too early for a second run"
+# Kimi review 4 of JOBS-1: a claim whose answer got lost starts its run after 150 seconds; and the log
+# of a pod that restarted is gone.
+reset; : >"$F/rt-log"; sent $((DUE + 152)) $A $DUE $R1; printf '%s %s\n' $((DUE + 187)) $R1 >"$F/runs"; run
+want 0 "$PASSED" 'the app got this run once' "a run that was claimed again after a lost answer passes"
+reset; echo $((DUE + 30)) >"$F/restart-at"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
 reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
 want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "it watches 20 seconds more after a run that came late"
 reset; sent $((DUE + 14)) $A $DUE $R2; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run

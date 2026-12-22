@@ -18,7 +18,7 @@
 #    - the next due time starts exactly one run: one line "a job run starts" with this due time in the
 #      logs of all runtime API pods together, and the app got that run once;
 #    - the queue has gone on to the next due time.
-#    It waits for the due time, so it takes up to about 9 minutes.
+#    It waits for the due time, so it takes up to about 11 minutes.
 #    Without the setting: a SKIP line, and the last line says "(job app SKIPPED)".
 # 4. In the test app's own space (an operator tool looks at no other space's apps; decisions 0004,
 #    0005): apps with a job that are suspended or in the trash get no run and no sandbox at that due
@@ -37,6 +37,9 @@ HOST="${RUUM_JOBS_HOST:-}"
 # seconds), and how long after the first run at least (more than two rounds of the scheduler).
 DUE_WAIT="${RUUM_JOBS_DUE_WAIT:-330}"
 RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-180}"
+# While the app has no run yet: a claim whose answer got lost comes back after CLAIM_LEASE (150
+# seconds), and its run then has the same limits.
+LATE_WAIT="${RUUM_JOBS_LATE_WAIT:-300}"
 AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
 POLL="${RUUM_JOBS_POLL:-5}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -189,11 +192,18 @@ while [[ -z "$due" && $(date +%s) -lt $end ]]; do
   fi
 done
 [[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job?)"; finish; }
+# instances: the runtime API's pods and how often each container restarted. The logs hold the starts
+# only while these stay the same.
+instances() {
+  kread --nonempty kubectl -n ruum get pods -l app=ruum-runtime-api -o json |
+    jq -r '[.items[] | .metadata.uid + " " + ([.status.containerStatuses[]?.restartCount] | map(tostring) | join(","))] | sort | .[]'
+}
+if ! pods_before="$(instances)" || [[ -z "$pods_before" ]]; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
 # Until RUN_WAIT after the due time, also when the run came at once: a second replica could still be
 # waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
 # before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
 # list.
-end=$((due - offset + RUN_WAIT)) again=0
+end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0
 while :; do
   app_runs || true
   at="$(date +%s)"
@@ -201,11 +211,15 @@ while :; do
     [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
     again=$(($(date +%s) + AGAIN_WAIT))
   fi
-  ((at < end || at < again)) || break
+  ((at < end || at < again || (again == 0 && at < late))) || break
   sleep "$POLL"
 done
 if ! sent="$(starts "$A" '. == $due')"; then
   unread "could not read the runtime API's log: $(kread_err)"; finish
+fi
+if ! pods_after="$(instances)" || [[ -z "$pods_after" ]]; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
+if [[ "$pods_before" != "$pods_after" ]]; then
+  unread "a runtime API pod was replaced or restarted while the check watched the due time $due, so the logs do not hold every start: run it again"; finish
 fi
 n="$(grep -c . <<<"$sent" || true)"
 if [[ "$n" != 1 ]]; then
