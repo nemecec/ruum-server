@@ -604,18 +604,26 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         && host::normalize(&raw_host).as_deref() == Some(platform)
     {
         let kind = own_bodies::Kind::of_report_origin(req.uri().path());
+        // Every answer to a report says where its client address came from (card REPORT-6).
+        let client = (kind == own_bodies::Kind::Report)
+            .then(|| reports::address::client(reports::peer_of(&req), req.headers()))
+            .flatten();
         let Some((req, admitted)) = gw.own_bodies.admit(kind, None, arrived, req) else {
             own_bodies::log_refused(kind);
-            return own_bodies::report_busy();
+            let mut r = own_bodies::report_busy();
+            reports::address::mark(&mut r, client);
+            return r;
         };
         let resp = reports::platform(&gw, req).await;
-        return if admitted.late() {
+        let mut cut = if admitted.late() {
             own_bodies::report_late()
         } else if admitted.large() {
             own_bodies::report_large()
         } else {
-            resp
+            return resp;
         };
+        reports::address::mark(&mut cut, client);
+        return cut;
     }
     let site = match site_of(&gw, &raw_host, req.method()).await {
         Ok(s) => s,
