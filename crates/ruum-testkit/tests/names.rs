@@ -226,6 +226,64 @@ async fn answers_name_their_actors() {
     );
     assert!(g["grantee"].get("email").is_none(), "{g}");
 
+    // A pending invitation (card PRIV-1, finding PV-1): the owner sees the address; a guest who may
+    // share, a guest who only views and a member who may not share see that somebody is invited,
+    // not who. The same holds for the feed.
+    let invited = "pending-invitation@example.test";
+    let added = ok(
+        &client::send(
+            &app,
+            &RequestSpec::post(&grants_uri).tenant(t).json(json!({
+                "grantee": { "type": "email", "email": invited }, "role": "view", "notify": false
+            })),
+            as_(Who::Owner),
+        )
+        .await,
+        "addGrant to an email",
+    );
+    let grant_id = added["grant"]["id"].as_str().unwrap().to_string();
+    let change = |who: Who, role: &str| {
+        let spec = RequestSpec::new(
+            axum::http::Method::PATCH,
+            format!("{grants_uri}/{grant_id}"),
+        )
+        .tenant(t)
+        .json(json!({ "role": role }));
+        (spec, who)
+    };
+    let (spec, who) = change(Who::GuestManage, "comment");
+    let by_guest = ok(&client::send(&app, &spec, as_(who)).await, "updateGrant");
+    assert_eq!(by_guest["grant"]["grantee"], json!({ "type": "email" }));
+    for (who, sees) in [
+        (Who::Owner, true),
+        (Who::Member, true),
+        (Who::MemberView, false),
+        (Who::GuestManage, false),
+        (Who::GuestView, false),
+        (Who::AgentOfGuestView, false),
+    ] {
+        for uri in [grants_uri.as_str(), "/v1/changes?limit=500"] {
+            let page = ok(
+                &client::send(&app, &RequestSpec::get(uri).tenant(t), as_(who)).await,
+                uri,
+            );
+            let grantees: Vec<&Value> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i.get("grantee").unwrap_or(&i["data"]["grantee"]))
+                .filter(|g| g["type"] == "email")
+                .collect();
+            assert!(!grantees.is_empty(), "{}: {uri}: {page}", who.name());
+            assert_eq!(
+                page.to_string().contains(invited),
+                sees,
+                "{}: {uri}",
+                who.name()
+            );
+        }
+    }
+
     // Shared with me (no tenant header): the sharer is named in the item's tenant.
     let shared = ok(
         &client::send(
