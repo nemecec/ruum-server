@@ -660,15 +660,20 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         visitor: &visitor,
         visit: &visit,
         strip_authorization,
+        key: proxy::visitor_key(
+            &site,
+            &visitor,
+            reports::address::client(reports::peer_of(&req), req.headers()).map(|(ip, _)| ip),
+        ),
     };
     let mut resp = match gw.upstreams.get(site.resolved.deployment_id) {
         Some(url) => forward_fixed(&gw, &site, &from, &url, req).await,
         None if site.info.sandbox => forward_sandbox(&gw, &site, &from, req).await,
         None => {
             // A static file on its way costs what a proxied answer does (card GW-2).
-            let Some(slot) = gw
-                .sandboxes
-                .open_request(site.resolved.tenant_id, site.resolved.app_id)
+            let Some(slot) =
+                gw.sandboxes
+                    .open_request(site.resolved.tenant_id, site.resolved.app_id, from.key)
             else {
                 proxy::log_busy(&site);
                 return pages::busy(site.look());

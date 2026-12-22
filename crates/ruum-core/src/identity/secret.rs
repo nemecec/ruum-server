@@ -46,10 +46,10 @@ pub fn random_bytes() -> [u8; 32] {
 }
 
 /// A new secret: `prefix` and 43 characters of base64url (256 bits). `prefix` is empty or one of
-/// [`PLATFORM_SECRET_PREFIXES`].
+/// [`PLATFORM_SECRET_PREFIXES`] (a debug build refuses any other `ruum_` prefix).
 pub fn random_secret(prefix: &str) -> String {
     debug_assert!(
-        prefix.is_empty() || PLATFORM_SECRET_PREFIXES.contains(&prefix),
+        !prefix.starts_with("ruum_") || PLATFORM_SECRET_PREFIXES.contains(&prefix),
         "the secret prefix {prefix} is not in PLATFORM_SECRET_PREFIXES"
     );
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(random_bytes()))

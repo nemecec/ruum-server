@@ -102,9 +102,10 @@ gateway:
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     # Covers every open request, WebSocket and held request at its worst (card GW-2, measured with
-    # crates/ruum-gateway/examples/open_requests.rs): 1 MiB an open request whose app and visitor
-    # both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 64 MiB for the rest. A
-    # quiet stream (server-sent events) costs 0.04 MiB. tests/run.sh checks the sum: change them
+    # crates/ruum-gateway/examples/open_requests.rs): 1.1 MiB an open request whose app and
+    # visitor both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 0.02 MiB a silent
+    # connection, 64 MiB for the rest (caches, unused connections to apps). A quiet stream
+    # (server-sent events) costs 0.04 MiB. tests/run.sh checks the sum: change them
     # together.
     limits: { memory: 768Mi }
   # RUUM_GATEWAY_WAKE_HOLD: how long a request waits while its app starts (decision 25: 3 s
@@ -120,11 +121,13 @@ gateway:
   wsGlobal: 256
   wsPerTenant: 64
   # Open requests to apps and static files until the answer's body ended (card GW-2;
-  # RUUM_GATEWAY_OPEN_*): in all, per tenant and per app, each replica for itself. An app that
+  # RUUM_GATEWAY_OPEN_*): in all, per tenant, per app and per visitor of an app, each replica for
+  # itself. An app that
   # streams keeps one place per open stream.
   openGlobal: 384
   openPerTenant: 128
   openPerApp: 128
+  openPerVisitor: 100
   # Open connections in all (RUUM_GATEWAY_CONNECTIONS): above the three numbers in all together,
   # with room for the edge's unused connections.
   connections: 2048
