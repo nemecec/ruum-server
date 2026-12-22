@@ -133,7 +133,7 @@ async fn a_record_waits_for_the_logs() {
     };
     let dep = Uuid::now_v7();
     store.sync(key.tenant, key.app, dep, &[job]).await.unwrap();
-    let due = store.due(slot, 1, 1).await.unwrap().remove(0);
+    let due = store.due(slot, 1, 1, None).await.unwrap().0.remove(0);
     let run = NewRun {
         due,
         slot,
@@ -154,7 +154,9 @@ async fn a_record_waits_for_the_logs() {
         end: RunEnd::Answered { status: 200 },
         duration_ms: 1,
     };
-    assert!(JobService::new(&s).done(&done).await.unwrap().recorded);
+    let svc = JobService::new(&s);
+    assert!(svc.done(&done).await.unwrap().recorded);
+    assert_eq!(svc.publish().await.unwrap(), 1);
     let filter = crate::telemetry::TelemetryFilter::app(key.app);
     let logs = || async { good.store().read(key.tenant, &filter).await.unwrap().logs };
     assert!(logs().await.is_empty());
@@ -166,4 +168,57 @@ async fn a_record_waits_for_the_logs() {
     svc.publish().await.unwrap();
     svc.publish().await.unwrap();
     assert_eq!(logs().await.len(), 1);
+}
+
+/// Kimi re-check of R-5, finding 2: logs that hang hold up neither a claim nor the end of a run,
+/// and one round of a slower process does not move a cursor back.
+#[tokio::test]
+async fn hanging_logs_hold_up_no_claim() {
+    use crate::usage::{UsageEvent, UsageSink};
+    struct Hangs;
+    #[async_trait::async_trait]
+    impl UsageSink for Hangs {
+        async fn record(&self, _: UsageEvent) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+    let mut s = Services::in_memory();
+    let keys = (*s.tenant_keys).clone();
+    let logs = crate::telemetry::query::TelemetryService::memory(keys, Arc::new(Hangs), None);
+    s.telemetry = Arc::new(logs);
+    let store = Arc::new(store::MemoryJobStore::default());
+    let token = SecretValue::new("a".repeat(MIN_TOKEN_BYTES));
+    s.set_app_jobs(AppJobs::new(store.clone(), token).unwrap());
+    let (tenant, app, slot) = (TenantId::new(), NodeId::new(), crate::now());
+    let job = SyncJob {
+        job: "j".into(),
+        schedule: "*/5 * * * *".into(),
+        first_due: slot,
+    };
+    let dep = Uuid::now_v7();
+    store.sync(tenant, app, dep, &[job]).await.unwrap();
+    let due = store.due(slot, 1, 1, None).await.unwrap().0.remove(0);
+    let next = slot + time::Duration::minutes(5);
+    let record = no_run(&due, slot, "missed", None);
+    assert!(
+        store
+            .advance(&due, next, false, Some(&record))
+            .await
+            .unwrap()
+    );
+    let svc = JobService::new(&s);
+    let worker = tokio::spawn(svc.clone().publish_forever());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let quick = tokio::time::timeout(Duration::from_secs(1), svc.claim_at(5, slot));
+    assert_eq!(
+        quick.await.expect("the claim waited for the logs").unwrap(),
+        vec![]
+    );
+    worker.abort();
+
+    let c = Cursor::new();
+    c.advance(None, Some(1));
+    c.advance(Some(1), Some(2));
+    c.advance(None, Some(1));
+    assert_eq!(c.get(), Some(2));
 }

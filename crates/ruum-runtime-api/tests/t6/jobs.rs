@@ -252,6 +252,9 @@ fn text(v: Option<&StoredValue>) -> Option<String> {
 /// The records of jobs in the app's logs, as its owner reads them, sorted by due time:
 /// `job outcome [reason|status]`.
 async fn records(w: &World, seed: &AppSeed) -> Vec<String> {
+    // The server's own task does this.
+    let svc = JobService::new(&w.state.services);
+    while svc.publish().await.unwrap() > 0 {}
     let ctx = World::ctx(seed.tenant, seed.owner);
     let logs = w
         .state
