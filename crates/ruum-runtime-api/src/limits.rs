@@ -21,7 +21,7 @@
 //!   the global one by default) keeps the global bucket for at least 8 tenants at full speed.
 //! - **Held call bodies** of the internal gateway (card G-3c, review of G-3c finding 4): the
 //!   caller's request body and the called app's whole answer are held in memory, each up to
-//!   10 MiB. Their bytes count against [`Caps::held_bytes_per_tenant`] and
+//!   10 MiB. Their memory (allocated blocks, not the length; card GW-2) counts against [`Caps::held_bytes_per_tenant`] and
 //!   [`Caps::held_bytes_global`] while the call runs and its answer goes out
 //!   ([`Limiter::hold`]); a call that would go over gets `503 unavailable` with
 //!   `Retry-After: 1`, and the called app's connection is dropped. One tenant holds at most 1/8
