@@ -2617,6 +2617,66 @@ async fn the_trash_ends_a_grant_that_a_running_release_wrote_late() {
     assert!(!w.sees(app.0, w.docs).await);
 }
 
+/// Card PUBLISH-2: a publish that waited for the live switch while the app went to the trash is
+/// refused, for a new version and for the live one again; it gives no grant that a restore would
+/// bring back.
+#[tokio::test]
+async fn a_publish_that_waited_while_the_app_was_trashed_is_refused() {
+    use crate::apps::provider::LifecycleHook;
+    for again in [false, true] {
+        let w = world().await;
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let yaml = named_binding("docs", w.docs);
+        let first = w.ready(&w.m(), app, &yaml, w.projects).await;
+        let live = w.publish(&w.m(), app, first).await;
+        let dep = if again {
+            // The live version misses its grant, so publishing it again would give it.
+            let rows = w
+                .rows(BindingQuery {
+                    principal: Some(app.0),
+                    active_only: true,
+                    ..Default::default()
+                })
+                .await;
+            w.s.apps
+                .ends()
+                .revoke(&w.m(), &rows, RevokeReason::Dropped)
+                .await
+                .unwrap();
+            live
+        } else {
+            w.ready(&w.m(), app, &yaml, w.projects).await
+        };
+        let held = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
+        let (s, m) = (w.s.clone(), w.m());
+        let publish = tokio::spawn(async move {
+            s.apps
+                .publish_deployment(
+                    &m,
+                    app,
+                    dep,
+                    PublishDeployment::default(),
+                    "https://ruum.test",
+                )
+                .await
+        });
+        // Until it waits for the switch: its own checks passed before the trash.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!publish.is_finished());
+        w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+        drop(held);
+        let e = publish.await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("in the trash"), "{e:?}");
+        w.s.apps
+            .binding_hooks()
+            .app_trashed(w.team.id, app)
+            .await
+            .unwrap();
+        assert!(!w.sees(app.0, w.docs).await);
+        assert!(w.s.apps.store().release_runs(10).await.unwrap().is_empty());
+    }
+}
+
 /// Card PUBLISH-2 (RELIABILITY-3): the grants of a preview whose server stopped end with it.
 #[tokio::test]
 async fn an_interrupted_preview_loses_its_grants() {

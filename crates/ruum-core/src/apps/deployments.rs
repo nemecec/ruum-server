@@ -239,6 +239,13 @@ pub(crate) struct LiveSwitch {
     _local: tokio::sync::OwnedMutexGuard<()>,
 }
 
+fn app_in_trash() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Conflict, "the app is in the trash")
+            .with_hint("restore the app first (restoreNode)"),
+    )
+}
+
 pub(crate) fn live_switch_busy() -> Error {
     Error::Api(
         ApiError::new(
@@ -704,10 +711,7 @@ impl AppService {
         let node = self.app_node(ctx, app).await?;
         authz::require(&*self.deps.authz, &*self.deps.nodes, ctx, app, Role::Edit).await?;
         if node.trashed_at.is_some() {
-            return Err(Error::Api(
-                ApiError::new(ErrorCode::Conflict, "the app is in the trash")
-                    .with_hint("restore the app first (restoreNode)"),
-            ));
+            return Err(app_in_trash());
         }
         let row = self
             .deps
@@ -721,6 +725,17 @@ impl AppService {
                 )
             })?;
         Ok((node, row))
+    }
+
+    /// Refuses an app that went to the trash while the caller waited for its live switch. The trash
+    /// hook ends the grants under the same switch, so either it sees what the caller wrote or
+    /// the caller sees the trash here (card PUBLISH-2, Kimi).
+    async fn refuse_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let ctx = super::bindings::app_ctx(tenant, app);
+        if self.deps.nodes.is_trashed(&ctx, app).await? {
+            return Err(app_in_trash());
+        }
+        Ok(())
     }
 
     /// `createAppDeployment`: a preview (see the module docs).
@@ -1019,6 +1034,7 @@ impl AppService {
                 if current.live_deployment_id != Some(dep.id) {
                     return Err(store::live_changed());
                 }
+                self.refuse_trashed(ctx.tenant, app).await?;
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned).await?;
@@ -1474,6 +1490,7 @@ impl AppService {
         if current.live_deployment_id != app.live_deployment_id {
             return Err(store::live_changed());
         }
+        self.refuse_trashed(ctx.tenant, app.node_id).await?;
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
