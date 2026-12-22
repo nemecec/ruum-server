@@ -17,7 +17,7 @@ use crate::allow::{host_allowed, valid_entry};
 use crate::api::{
     DenyReason, MAX_ALLOW_ENTRIES, MAX_LEASE_SECS, NetworkRegistration, WorkloadIdentity,
 };
-use crate::limits::{LimitConfig, LimitState, TenantLimits, TenantState};
+use crate::limits::{Door, LimitConfig, LimitState, TenantLimits, TenantState};
 
 /// A connection whose source address is inside a registered network.
 #[derive(Clone, Debug)]
@@ -32,9 +32,11 @@ pub struct Identified {
     /// What the tenant holds over all its networks.
     pub tenant: Arc<TenantState>,
     /// The SHA-256 of the credential the request must carry. The address alone is not the app
-    /// then: the proxy opens nothing and counts nothing for `identity` before it saw the
-    /// credential.
+    /// then: before the proxy saw the credential it opens nothing for `identity`, takes nothing of
+    /// its limits or its tenant's, and neither counts nor logs a refusal for it.
     pub credential: Option<[u8; 32]>,
+    /// With a credential: what a connection uses until it has shown it.
+    pub door: Option<Arc<Door>>,
     /// Closed when the registration ends (removed, replaced by another pod's, or its lease
     /// ran out). `None` for a network without a credential, whose open tunnels stay.
     pub gone: Option<watch::Receiver<()>>,
@@ -108,6 +110,8 @@ struct Entry {
     expires: Option<Instant>,
     /// Shared by the renewals of one registration; its receivers see it close with the last.
     life: Arc<watch::Sender<()>>,
+    /// Kept by renewals, never given to another pod's registration.
+    door: Option<Arc<Door>>,
 }
 
 impl Entry {
@@ -264,6 +268,7 @@ impl EgressPolicy for MemoryPolicy {
             limit_state: e.state.clone(),
             tenant: e.tenant.clone(),
             credential: e.credential,
+            door: e.door.clone(),
             gone: e.credential.map(|_| e.life.subscribe()),
         })
     }
@@ -407,10 +412,13 @@ impl EgressPolicy for MemoryPolicy {
             .find(|e| e.identity == reg.identity)
             .map_or_else(|| LimitState::new(&limits), |e| e.state.clone());
         // A renewal keeps the open tunnels: the same id, address and credential.
-        let life = replaces
+        let renewed = replaces
             .map(|i| &g[i])
-            .filter(|e| e.subnet == subnet && e.credential == credential)
-            .map_or_else(|| Arc::new(watch::channel(()).0), |e| e.life.clone());
+            .filter(|e| e.subnet == subnet && e.credential == credential);
+        let life = renewed.map_or_else(|| Arc::new(watch::channel(()).0), |e| e.life.clone());
+        let door = renewed
+            .and_then(|e| e.door.clone())
+            .or_else(|| credential.map(|_| Door::new(&limits)));
         let entry = Arc::new(Entry {
             id: Arc::from(id),
             subnet,
@@ -422,6 +430,7 @@ impl EgressPolicy for MemoryPolicy {
             credential,
             expires,
             life,
+            door,
         });
         match replaces {
             Some(i) => g[i] = entry,

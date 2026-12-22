@@ -77,7 +77,7 @@ chmod +x "$TMP/bin/"*
 SERVER='{"spec":{"template":{"spec":{"containers":[{"name":"server","env":[{"name":"RUUM_APPS_DOMAIN","value":"apps.test"},{"name":"RUUM_KUBE_EGRESS_CONTROL","value":"ruum-egress-control:3129"}]}]}}}}'
 PODS='{"items":[{"metadata":{"name":"ruum-i-x-1"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true}]}}]}'
 PAGE='{"app":"ruum-node22-egress","dependency":true,"fetch":{"status":200},"declared":{"status":200},"undeclared":{"status":403,"deny":"allow"},"metadata":{"status":403,"deny":"allow"}}'
-setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" >"$S/pods"; echo "$PAGE" >"$S/page"; echo service/ruum-egress-control >"$S/control"; echo '{"data":{"egressControl":"on"}}' >"$S/release"; echo 0 >"$S/build-rc"; printf 'PASS a build %s\n' 1 2 3 4 5 6 >"$S/build"; }
+setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" >"$S/pods"; echo "$PAGE" >"$S/page"; echo service/ruum-egress-control >"$S/control"; echo '{"data":{"egressControl":"on"}}' >"$S/release"; echo 0 >"$S/build-rc"; printf 'PASS a build %s\n' 1 2 3 4 5 6 7 >"$S/build"; }
 run() { # run [VAR=VALUE...]
   RC=0
   OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" FAKE_PORT="$PORT" FAKE_T="$T" FAKE_A="$A" KUBE_READ_PAUSE=0 KUBE_READ_TRIES=2 \
@@ -93,11 +93,11 @@ setup good
 run
 code 0 "a proxy that keeps the rules passes"
 grep -qx 'egress-check: all checks passed' <<<"$OUT" && ok "egress-check: prints the line that release.sh wants" || bad "egress-check: no success line"
-[[ "$(grep -c '^PASS ' <<<"$OUT")" == 19 ]] && ok "egress-check: 19 checks" || { bad "egress-check: $(grep -c '^PASS ' <<<"$OUT") PASS lines, want 19"; echo "$OUT"; }
+[[ "$(grep -c '^PASS ' <<<"$OUT")" == 20 ]] && ok "egress-check: 20 checks" || { bad "egress-check: $(grep -c '^PASS ' <<<"$OUT") PASS lines, want 20"; echo "$OUT"; }
 setup noapp
 run RUUM_EGRESS_APP_HOST=
-code 0 "without the person's app the rest passes"
-has "egress-check: all checks passed (app path BLOCKED)" "says that the app path was not tested"
+code 1 "the internet on without the app that proves it fails"
+has "FAIL egress: the internet is on, but no app with a dependency and an allow list proves it" "says what is missing"
 setup off
 jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
 : >"$S/control"
@@ -143,7 +143,10 @@ code 2 "a check build that lost the tunnel is no check result"
 setup openaddress
 run FAKE_PORT="$(cat "$TMP/port")" FAKE_STANDIN=127.0.0.1
 code 1 "a copied credential that works from another pod fails"
-has "FAIL egress: another pod gets nothing with the app's credential: got '200 -', want '403 unknown_source'" "names the copied credential"
+has "FAIL egress: another pod gets nothing with the app's credential: got '200 -', want '403 unknown_source' or '407 credential'" "names the copied credential"
+setup reusedaddress
+run FAKE_STANDIN=127.0.0.3
+code 0 "a stand-in at the address of another registered pod is refused for its credential"
 setup nocred
 run FAKE_NO_CRED=1
 code 1 "an app without a credential fails (nothing is proven)"

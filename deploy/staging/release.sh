@@ -666,7 +666,7 @@ skips="$(grep -E '^SKIP report (replicas|edge): ' < <(tr -d '\r' <"$out") || tru
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$' \
-  '^egress-check: (all checks passed( \(app path BLOCKED\))?|the internet of apps and builds is off)$' \
+  '^egress-check: (all checks passed|the internet of apps and builds is off)$' \
   '^report replicas: all checks passed$' '^report edge: all checks passed$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
@@ -678,10 +678,8 @@ done
 if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
 fi
-# The internet of apps (card EGRESS-1): the release says when a part was not tested, or is off.
-if grep -qx 'egress-check: all checks passed (app path BLOCKED)' < <(tr -d '\r' <"$out"); then
-  echo "WARNING: no app with an npm dependency and an egress.allow list was tested (no STG_SMOKE_EGRESS_HOST; the person's step in README \"Internet for apps and builds\")" >&2
-elif grep -qx 'egress-check: the internet of apps and builds is off' < <(tr -d '\r' <"$out"); then
+# The internet of apps (card EGRESS-1): the release says when it is off. On, it needs every proof.
+if grep -qx 'egress-check: the internet of apps and builds is off' < <(tr -d '\r' <"$out"); then
   echo "WARNING: apps and builds have no internet: egress.control is false in charts/ruum (README \"Internet for apps and builds\")" >&2
 fi
 # A log of the gateway that is not complete proves less, but it is no failure (an app can make the

@@ -39,11 +39,12 @@ const LOCK: &str = r#"{
 /// Writes `check.txt` with one line per answer of the proxy: `<label> <status> <deny reason>`.
 const CHECK: &str = r#"const http = require('http');
 const fs = require('fs');
-const proxy = new URL(process.env.HTTPS_PROXY);
-const own = 'Basic ' + Buffer.from(proxy.username + ':' + proxy.password).toString('base64');
-const connect = (to, auth) => new Promise((resolve) => {
-  const headers = auth ? { 'proxy-authorization': auth } : {};
-  const req = http.request({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: to, headers, agent: false, timeout: 15000 });
+// The proxy as every build script gets it, and the egress proxy itself (nothing here has the
+// credential for it).
+const own = new URL(process.env.HTTPS_PROXY);
+const bare = new URL('http://' + process.env.RUUM_BUILD_EGRESS);
+const connect = (to, proxy) => new Promise((resolve) => {
+  const req = http.request({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: to, agent: false, timeout: 15000 });
   const done = (res, socket) => { (socket || res.socket).destroy(); resolve(res.statusCode + ' ' + (res.headers['x-ruum-egress-deny'] || '-')); };
   req.on('connect', done);
   req.on('response', (res) => done(res));
@@ -64,15 +65,17 @@ const direct = (host, port) => new Promise((resolve) => {
   lines.push('registry ' + await connect('registry.npmjs.org:443', own));
   lines.push('undeclared ' + await connect('example.com:443', own));
   lines.push('metadata ' + await connect('169.254.169.254:443', own));
-  lines.push('anonymous ' + await connect('registry.npmjs.org:443'));
+  lines.push('anonymous ' + await connect('registry.npmjs.org:443', bare));
   const open = await Promise.all([direct('1.1.1.1', 443), direct('169.254.169.254', 80)]);
   lines.push('direct ' + (open.includes(true) ? 'open' : 'closed'));
+  // No value of the environment is or holds a credential (64 hex digits).
+  lines.push('credential ' + (Object.values(process.env).some((v) => /[0-9a-f]{64}/i.test(v)) ? 'shown' : 'hidden'));
   fs.writeFileSync('check.txt', lines.join('\n') + '\n');
 })();
 "#;
 
 /// What `check.txt` must say, and what each line proves.
-const WANT: [(&str, &str); 6] = [
+const WANT: [(&str, &str); 7] = [
     ("dependency works", "a build installs an npm dependency"),
     ("registry 200 -", "a build reaches the package registry"),
     ("undeclared 403 allow", "a build reaches no other host"),
@@ -87,6 +90,10 @@ const WANT: [(&str, &str); 6] = [
     (
         "direct closed",
         "a build reaches nothing around the proxy (the network policy of the build pods)",
+    ),
+    (
+        "credential hidden",
+        "the scripts of a build do not get its credential",
     ),
 ];
 
@@ -173,13 +180,13 @@ mod tests {
     #[test]
     fn only_the_wanted_answers_prove_it() {
         let good: Vec<&str> = WANT.iter().map(|(w, _)| *w).collect();
-        assert_eq!(proved(&output(&good.join("\n"))).unwrap().len(), 6);
+        assert_eq!(proved(&output(&good.join("\n"))).unwrap().len(), WANT.len());
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] = "undeclared 200 -";
             assert!(proved(&output(&bad.join("\n"))).is_err(), "{i}");
         }
-        assert!(proved(&output(&good[..5].join("\n"))).is_err());
+        assert!(proved(&output(&good[..WANT.len() - 1].join("\n"))).is_err());
         let mut none = TarWriter::new();
         none.file(b"other.txt", 0o644, b"x");
         assert!(proved(&none.finish()).is_err());

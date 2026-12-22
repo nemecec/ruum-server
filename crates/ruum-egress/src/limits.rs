@@ -21,6 +21,10 @@ use crate::api::Limits;
 /// cannot stop the egress of other apps.
 pub const PENDING_ALLOWANCE: u32 = 16;
 
+/// Client connections of one address with a credential that have not shown it yet. A burst of the
+/// default limits fits.
+pub const MAX_UNPROVEN_PER_ADDRESS: u32 = 32;
+
 /// At most one log line per identity in this time for connections refused over the rate.
 pub const RATE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -52,6 +56,9 @@ pub const MAX_LOOKUPS: usize = 256;
 pub struct TenantState {
     connections: AtomicU32,
     max_connections: u32,
+    /// Connections from the addresses of the tenant's pods that have not shown a credential. Apart
+    /// from `connections`: another tenant's pod may have such an address by now.
+    unproven: AtomicU32,
     lookups: Arc<Semaphore>,
 }
 
@@ -60,6 +67,7 @@ impl TenantState {
         Arc::new(TenantState {
             connections: AtomicU32::new(0),
             max_connections: l.connections,
+            unproven: AtomicU32::new(0),
             lookups: Arc::new(Semaphore::new(l.lookups)),
         })
     }
@@ -76,6 +84,17 @@ impl TenantState {
 
     pub fn open_connections(&self) -> u32 {
         self.connections.load(Ordering::Acquire)
+    }
+
+    /// Takes one of the places for connections without a credential yet: half as many as the
+    /// tenant's connections, and none of those.
+    fn try_wait(&self) -> bool {
+        let max = (self.max_connections / 2).max(1);
+        self.unproven
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .is_ok()
     }
 
     /// Takes a lookup of the tenant's share and one of `all`.
@@ -247,6 +266,66 @@ impl LimitState {
     }
 }
 
+/// What the connections of one pod's address use before they show the pod's credential (backlog
+/// I6-17): a rate and a number of their own. The address may be another pod's by now, so nothing
+/// here belongs to the registered identity.
+#[derive(Debug)]
+pub struct Door {
+    rate: Arc<LimitState>,
+    waiting: AtomicU32,
+}
+
+impl Door {
+    pub fn new(cfg: &LimitConfig) -> Arc<Door> {
+        Arc::new(Door {
+            rate: LimitState::new(&Door::rate(cfg)),
+            waiting: AtomicU32::new(0),
+        })
+    }
+
+    /// Twice the identity's rate: the connections of the pod itself over its rate are still read
+    /// and counted for it, a flood is not.
+    fn rate(cfg: &LimitConfig) -> LimitConfig {
+        LimitConfig {
+            per_minute: cfg.per_minute.saturating_mul(2),
+            burst: cfg.burst.saturating_mul(2),
+            ..*cfg
+        }
+    }
+
+    /// As [`LimitState::take_connection_token`].
+    pub fn take_connection_token(&self, cfg: &LimitConfig) -> Result<(), Option<u64>> {
+        self.rate.take_connection_token(&Door::rate(cfg))
+    }
+
+    /// A place until the credential is there: [`MAX_UNPROVEN_PER_ADDRESS`] for the address, and
+    /// half of a tenant's connections for all addresses registered for `tenant`, so its pods
+    /// cannot fill the proxy with silent connections either (backlog S-55).
+    pub fn try_enter(self: &Arc<Self>, tenant: &Arc<TenantState>) -> Option<DoorPermit> {
+        self.waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_UNPROVEN_PER_ADDRESS).then_some(n + 1)
+            })
+            .ok()?;
+        if !tenant.try_wait() {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(DoorPermit(self.clone(), tenant.clone()))
+    }
+}
+
+/// One connection that has not shown its credential yet.
+#[derive(Debug)]
+pub struct DoorPermit(Arc<Door>, Arc<TenantState>);
+
+impl Drop for DoorPermit {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.1.unproven.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// One open client connection of an identity.
 #[derive(Debug)]
 pub struct ConnectionPermit(Arc<LimitState>);
@@ -326,6 +405,25 @@ mod tests {
         drop(held);
         assert_eq!(s.open_connections(), 0);
         assert!(s.try_open_connection(&cfg).is_some(), "a slot came back");
+    }
+
+    #[test]
+    fn unproven_connections_are_bounded_per_tenant() {
+        let share = TenantLimits {
+            connections: 100,
+            lookups: 1,
+        };
+        let t = TenantState::new(&share);
+        let cfg = LimitConfig::default();
+        let doors = [Door::new(&cfg), Door::new(&cfg)];
+        let held: Vec<_> = (0..100)
+            .filter_map(|i| doors[i % 2].try_enter(&t))
+            .collect();
+        assert_eq!(held.len(), 50, "half of the tenant's connections");
+        assert_eq!(t.open_connections(), 0, "none of them is the tenant's");
+        drop(held);
+        let one: Vec<_> = (0..100).filter_map(|_| doors[0].try_enter(&t)).collect();
+        assert_eq!(one.len(), MAX_UNPROVEN_PER_ADDRESS as usize);
     }
 
     #[test]

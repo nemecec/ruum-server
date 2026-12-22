@@ -38,7 +38,9 @@ use crate::api::{
 };
 use crate::config::{Config, ConfigError};
 use crate::control::{ControlState, ControlToken, router};
-use crate::limits::{LimitConfig, MAX_LOOKUPS, PENDING_ALLOWANCE, TenantLimits};
+use crate::limits::{
+    LimitConfig, MAX_LOOKUPS, MAX_UNPROVEN_PER_ADDRESS, PENDING_ALLOWANCE, TenantLimits,
+};
 use crate::policy::MemoryPolicy;
 use crate::proxy::{MAX_UNKNOWN_CONNECTIONS, MemoryLog, ProxyState, UNKNOWN_RATE, admit, run};
 use crate::resolver::FakeResolver;
@@ -272,11 +274,24 @@ impl Env {
         credential: &str,
         lease_secs: u64,
     ) -> u16 {
+        self.register_pod_with(id, source, identity, credential, lease_secs, None)
+            .await
+    }
+
+    pub async fn register_pod_with(
+        &self,
+        id: &str,
+        source: IpAddr,
+        identity: WorkloadIdentity,
+        credential: &str,
+        lease_secs: u64,
+        limits: Option<Limits>,
+    ) -> u16 {
         let reg = NetworkRegistration {
             subnet: format!("{source}/32"),
             identity,
             allow: None,
-            limits: None,
+            limits,
             credential_sha256: Some(credential_digest(credential)),
             lease_secs: Some(lease_secs),
         };
@@ -1739,6 +1754,119 @@ pub async fn case_address_reuse(env: &Env) {
     assert_eq!(status, 409, "a pod on a plain network's address");
 }
 
+/// Backlog I6-17 (independent Kimi review of EGRESS-1, finding 1): a pod with the address of an
+/// ended one takes nothing of the old app before it shows a credential: not its rate, not its
+/// connections, not its tenant's share, and no refusal is logged or counted for it. With the
+/// credential the refusals over the rate are the app's own.
+pub async fn case_unproven_connections_are_nobodys(env: &Env) {
+    let host = "ok.example.net";
+    env.resolver.set(host, vec![vec![PUBLIC_IP]]);
+    let limits = |max_tunnels, burst| {
+        Some(Limits {
+            max_tunnels: Some(max_tunnels),
+            burst: Some(burst),
+            per_minute: Some(1),
+            ..Limits::default()
+        })
+    };
+    // Two pods of one app (one rate, one number of tunnels), and the first one's address has gone
+    // to a pod of another tenant.
+    for (id, source) in [("old", SOURCE_A), ("live", SOURCE_B)] {
+        let status = env
+            .register_pod_with(id, source, identity(1), id, 60, limits(3, 4))
+            .await;
+        assert_eq!(status, 204);
+    }
+    let head = format!(
+        "CONNECT {host}:{p} HTTP/1.1\r\nHost: {host}:{p}\r\n\r\n",
+        p = env.port
+    );
+    // Twice the burst is read and refused for the credential, the rest at accept.
+    for i in 0..8 {
+        env.request(SOURCE_A, &head)
+            .await
+            .denied(DenyReason::Credential, &format!("no credential {i}"));
+    }
+    for i in 0..100 {
+        let what = format!("flood {i}");
+        refused_head_at_once(env, SOURCE_A, &head, DenyReason::Limit, &what).await;
+    }
+    let line = env.wait_log(&["source=127.0.0.2", " refused="]).await;
+    assert!(line.contains("network=- "), "nobody is named: {line}");
+    // Silent connections from another address of an ended pod: refused above the door's number.
+    let silent = IpAddr::V4(Ipv4Addr::new(127, 0, 1, 9));
+    let of = |n: u8| WorkloadIdentity {
+        tenant: identity(1).tenant,
+        ..identity(n)
+    };
+    assert_eq!(
+        env.register_pod("silent", silent, of(3), "cred-3", 60)
+            .await,
+        204
+    );
+    let mut held = Vec::new();
+    for _ in 0..MAX_UNPROVEN_PER_ADDRESS {
+        held.push(env.h.connect(silent).await.unwrap());
+    }
+    refused_at_once(env, silent, host, DenyReason::Limit, "the door is full").await;
+    env.wait_log(&["source=127.0.1.9", "network=- ", "deny=limit"])
+        .await;
+    assert!(env.usage().await.entries.is_empty(), "nobody is charged");
+    assert!(
+        !env.log.lines().iter().any(|l| l.contains(" tenant=")),
+        "nobody is named: {:#?}",
+        env.log.lines()
+    );
+    // The app has its whole rate and all its tunnels, and the tenant its whole share.
+    let mut tunnels = Vec::new();
+    for i in 0..3 {
+        let what = format!("tunnel {i} of the live pod");
+        let t = env.connect_as(SOURCE_B, host, "live").await;
+        tunnels.push(t.reached(&env.public, &what).await);
+    }
+    env.connect_as(SOURCE_B, host, "live")
+        .await
+        .denied(DenyReason::Limit, "a fourth tunnel");
+    // Now the rate is used up: the pod's own refusals are the app's, each one counted.
+    for i in 0..2 {
+        env.connect_as(SOURCE_B, host, "live")
+            .await
+            .denied(DenyReason::Limit, &format!("over the rate {i}"));
+    }
+    env.wait_log(&["source=127.0.0.3", "network=live", "refused=1"])
+        .await;
+    let report = env.usage().await;
+    assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
+    assert_eq!(report.entries[0].identity, identity(1));
+    assert_eq!(
+        (report.entries[0].tunnels, report.entries[0].denied),
+        (3, 3)
+    );
+    let mut rest = TEST_TENANT_CONNECTIONS as usize - tunnels.len();
+    let mut n = 0;
+    while rest > 0 {
+        n += 1;
+        let source = IpAddr::V4(Ipv4Addr::new(127, 0, 2, n));
+        env.register(&format!("s{n}"), source, of(10 + n), None, None)
+            .await;
+        for _ in 0..rest.min(60) {
+            rest -= 1;
+            if rest > 0 {
+                held.push(env.h.connect(source).await.unwrap());
+                continue;
+            }
+            // The last one of the share.
+            tunnels.push(
+                env.connect(source, host, env.port)
+                    .await
+                    .reached(&env.public, "the last connection of the share")
+                    .await,
+            );
+            refused_at_once(env, source, host, DenyReason::Limit, "over the share").await;
+        }
+    }
+}
+
 /// Backlog S-86: a registration that nobody knows of ends with its lease, and its tunnels too.
 pub async fn case_lease(env: &Env) {
     env.resolver.set("ok.example.net", vec![vec![PUBLIC_IP]]);
@@ -2300,6 +2428,7 @@ macro_rules! conformance_tests {
             logs => case_logs,
             control_auth => case_control_auth,
             address_reuse => case_address_reuse,
+            unproven_connections_are_nobodys => case_unproven_connections_are_nobodys,
             lease => case_lease,
             registrations_belong_to_a_tenant => case_registrations_belong_to_a_tenant,
             internal_names => case_internal_names,

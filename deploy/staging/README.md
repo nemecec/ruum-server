@@ -1426,16 +1426,22 @@ registers each pod at the proxy's control port (3129), over TLS with a certifica
    network policy; its deploy turns the control port on; its checks run `ops/egress-check.sh`, and a
    FAIL there fails the release.
 3. The person, once: deploy the folder `testapps/node22-egress` as a public app, publish it, and put
-   its host into `secrets.env` as `STG_SMOKE_EGRESS_HOST=<app>.<space>.apps.staging.ruumapps.net`. Until
-   then `release.sh` prints a warning ("app path BLOCKED": the `egress.allow` of a running app is not
-   tested live; that of a build is); with the setting, the app path is required.
+   its host into `secrets.env` as `STG_SMOKE_EGRESS_HOST=<app>.<space>.apps.staging.ruumapps.net`. The app
+   needs an npm dependency, so it can be built only when the internet is on. **So the first release
+   with the internet on fails in its step 9** ("the internet is on, but no app with a dependency and
+   an allow list proves it"): the deploy itself is through. The person does this step, then run
+   `release.sh` again. No release with the internet on passes without this app. If the person has
+   no time now, release with `egress.control: false` in `charts/ruum/values.yaml`.
 4. Apps that already run keep running without internet until their next start: their process has no
-   credential. Publish an app again, or wait until it scales to zero, to give it one.
+   credential. Publish an app again, or wait until it scales to zero, to give it one. This is true
+   for the smoke app too (`STG_SMOKE_NODE22_HOST`): do not visit it in the 15 minutes before the deploy.
+   If the check says that no process of its sandbox has a proxy credential, wait until it sleeps and
+   run the check again.
 
 `ops/egress-check.sh` proves on the live cluster, at every release: a **new build pod**
 (`ruum-server build-check` in a server pod, with its channel on port 8098; it pushes no image) installs
 an npm dependency, is refused an undeclared host and the metadata address, and opens nothing
-around the proxy; an app's own
+around the proxy, and its scripts do not see the build's credential; an app's own
 credential opens a public host; the same address without it, another pod with a copy of it, the
 metadata address, a platform pod, a name of the cluster and another port are refused; and with step
 3, an app with a dependency works and an undeclared host is refused. It fails when the chart has the
@@ -1456,7 +1462,8 @@ internet on and the running server has not. The check build needs room for a sma
    without that, and `status.sh --checks` fails until the chart and the cluster agree.
 
 While it is off, a deploy with `egress.allow` is refused (`runtime_not_ready`), and builds with
-dependencies fail. A sleeping app with a list still wakes.
+dependencies fail. A rollback of an app to a deployment with `egress.allow` is refused too. A sleeping
+app with a list still wakes.
 
 **A rollback to a release from before this card**: that release does not know the allow list of a
 running app, so it ends the runs of apps with `egress.allow` (they never get more than their list).

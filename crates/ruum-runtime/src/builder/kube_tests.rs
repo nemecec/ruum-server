@@ -941,3 +941,141 @@ async fn a_build_starts_once_its_internet_is_open() {
     let gone = registry.gone.lock().unwrap().clone();
     assert_eq!(gone, [(first.network.clone(), Some(tenant))]);
 }
+
+/// Kimi review of EGRESS-1, finding 2: the kubelet writes the output of a build to the node's log
+/// as it is, so no script may get the build's credential. The whole program of a build pod runs
+/// here with the local Node.js: a fake channel gives it a source whose install script and build
+/// command print their environment and open a tunnel. The tunnel reaches the egress proxy with
+/// the credential, and neither the program's output nor what the build leaves holds it.
+#[tokio::test]
+async fn no_script_of_a_build_gets_its_credential() {
+    use base64::Engine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let has_npm = std::process::Command::new("npm").arg("--version").output();
+    if !has_npm.is_ok_and(|o| o.status.success()) {
+        assert!(std::env::var_os("CI").is_none(), "CI must have npm");
+        eprintln!("skipped: no npm here");
+        return;
+    }
+    // The egress proxy: notes each head, accepts it and echoes.
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = l.local_addr().unwrap();
+    let noted = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let noted = noted.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                noted
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nhello ")
+                    .await
+                    .unwrap();
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let credential = EgressCredential::random();
+    let secret = credential.expose().to_owned();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("ruum:{secret}"));
+    let url = credential.proxy_url("127.0.0.1", proxy.port());
+
+    let script = r#"
+const p = new URL(process.env.HTTPS_PROXY);
+console.log(process.argv[2], JSON.stringify(process.env));
+const r = require('http').request({ host: p.hostname, port: p.port, method: 'CONNECT', path: 'registry.npmjs.org:443', agent: false });
+r.on('connect', (res, s, head) => {
+  let got = head.toString();
+  s.on('data', (d) => { got += d; });
+  s.on('end', () => { console.log(process.argv[2], 'tunnel', res.statusCode, got); });
+  s.end('ping');
+});
+r.on('error', (e) => { console.log(e); process.exit(1); });
+r.end();
+"#;
+    let mut w = oci::TarWriter::new();
+    for (name, text) in [
+        ("print.js", script),
+        (
+            "package.json",
+            r#"{"name":"x","version":"1.0.0","scripts":{"postinstall":"node print.js install"}}"#,
+        ),
+        (
+            "package-lock.json",
+            r#"{"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"x","version":"1.0.0","hasInstallScript":true}}}"#,
+        ),
+    ] {
+        w.file(name.as_bytes(), 0o644, text.as_bytes());
+    }
+    let source = w.finish();
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let taken = output.clone();
+    let app = Router::new()
+        .route(
+            "/b/source",
+            get(move || async move { ([(PROXY_HEADER, url)], source) }),
+        )
+        .route(
+            "/b/output",
+            axum::routing::put(move |body: Bytes| async move {
+                *taken.lock().unwrap() = body.to_vec();
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let channel = format!("http://{}/b", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    // The program itself, but for its fixed folder and the TLS of the channel (tested in
+    // `ruum-server`'s `build_channel`).
+    let dir = std::env::temp_dir().join(format!("ruum-build-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir(&dir).unwrap();
+    let program = BUILD_SCRIPT
+        .replace("require('https')", "require('http')")
+        .replace("/work/app", &format!("{}/app", dir.display()));
+    let ran = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("node")
+            .args(["-e", &program])
+            .env("HOME", &dir)
+            .env("npm_config_cache", dir.join("npm"))
+            .env("npm_config_update_notifier", "false")
+            .env("RUUM_BUILD_CHANNEL", channel)
+            .env("RUUM_BUILD_TOKEN", "t")
+            .env("RUUM_BUILD_COMMAND", "node print.js build")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let ran = ran.expect("the program ends").unwrap();
+    let mut log = String::from_utf8_lossy(&ran.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&ran.stderr));
+    assert!(ran.status.success(), "{log}");
+    for step in ["install", "build"] {
+        assert!(log.contains(&format!("{step} {{")), "no environment: {log}");
+        let tunnel = format!("{step} tunnel 200 hello ping");
+        assert!(log.contains(&tunnel), "no tunnel: {log}");
+    }
+    let heads = heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    for h in &heads {
+        assert!(h.starts_with("CONNECT registry.npmjs.org:443 HTTP/1.1\r\n"));
+        assert!(h.contains(&format!("Proxy-Authorization: Basic {basic}\r\n")));
+    }
+    let output = output.lock().unwrap();
+    assert!(!output.is_empty(), "no output");
+    for hidden in [&secret, &basic] {
+        assert!(!log.contains(hidden.as_str()), "the log holds it");
+        let found = output.windows(hidden.len()).any(|w| w == hidden.as_bytes());
+        assert!(!found, "the output holds it");
+    }
+}

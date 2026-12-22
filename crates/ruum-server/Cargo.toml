@@ -59,3 +59,6 @@ serde_json.workspace = true
 uuid.workspace = true
 # The supervisor's own TLS client against the listener (backlog I620-2).
 ruum-supervisor.workspace = true
+# The build's credential as the proxy gets it, against its registration (card EGRESS-1).
+base64.workspace = true
+sha2.workspace = true
