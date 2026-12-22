@@ -14,7 +14,7 @@
 //! lock, the limit lock) from the row as it is then. So its outbox row comes after every change
 //! that it saw, and a change that the engine does not have yet is never undone.
 
-use super::postgres::{load, lock_tree};
+use super::postgres::{is_tombstone, load, lock_tree};
 use crate::authz::{
     Authz, ObjectRef, Relationship, RelationshipUpdate, Role, SubjectRef, outbox, tuples,
 };
@@ -109,12 +109,13 @@ async fn node(
     let mut tx = begin_tenant(pool, tenant).await?;
     lock_tree(&mut tx, tenant).await?;
     let row = match load(&mut tx, tenant, node, true).await {
-        Ok(row) => row.node,
+        Ok(row) => row,
         // Purged meanwhile: its tuples went with it.
         Err(Error::Api(e)) if e.code == ErrorCode::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let Some(parent) = row.parent_id.map(|p| tuples::node_parent(node, p)) else {
+    let purged = is_tombstone(&mut tx, tenant, &row).await?;
+    let Some(parent) = row.node.parent_id.map(|p| tuples::node_parent(node, p)) else {
         return Ok(());
     };
     let mut updates: Vec<RelationshipUpdate> = found
@@ -124,13 +125,12 @@ async fn node(
         .map(RelationshipUpdate::Delete)
         .collect();
     // The row for the outbox always names the right place, as a move does (`authz::outbox`,
-    // `before_newer`). But a node in the trash can be the tombstone of a purged typed node, which
-    // has no tuples.
+    // `before_newer`). But the tombstone of a purged typed node has no tuples.
     let mut whole = updates.clone();
-    if found.contains(&parent) {
-        whole.push(RelationshipUpdate::Touch(parent));
-    } else if row.trashed_at.is_none() {
-        updates.push(RelationshipUpdate::Touch(parent.clone()));
+    if !purged {
+        if !found.contains(&parent) {
+            updates.push(RelationshipUpdate::Touch(parent.clone()));
+        }
         whole.push(RelationshipUpdate::Touch(parent));
     }
     finish(

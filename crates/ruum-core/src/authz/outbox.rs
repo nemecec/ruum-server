@@ -38,7 +38,7 @@
 //!   when to try them again ([`backoff_seconds`]). The refusal is logged at error level.
 //! - The later rows go on. **The newest row owns what it names** ([`settle`]): before anything of
 //!   the tenant is sent, what a row tried before still wants moves to the newest pending row
-//!   about the same thing ([`Key`]: the place and the share setting of a node, the role of a
+//!   about the same thing ([`Key`]: the place or the share setting of a node, the role of a
 //!   person in the tenant, or one relationship). So a late try never brings back what a later row took away, not even
 //!   until that row goes, and never works on half a role or half a move.
 //!   A change that commits after this pass read the rows is not seen: then the old update takes
@@ -64,10 +64,10 @@
 //!
 //! # Tenants do not wait for each other (RELIABILITY-4)
 //!
-//! [`apply_pending`] takes the oldest due rows of every tenant, not the oldest rows of all. It
-//! sends nothing more for a tenant after [`PASS_TIME`]: the rest of a long row stays due. It passes
-//! over a tenant whose rows another server or a request works on. Each statement for a
-//! tenant has a time limit, so a tenant with very many rows delays only itself.
+//! [`apply_pending`] gives every tenant a turn with its own oldest due rows, three tenants at the
+//! same time. In a turn it sends nothing more after [`PASS_TIME`]: the rest of a long row stays
+//! due. It passes over a tenant whose rows another server or a request works on. Each statement
+//! for a tenant has a time limit.
 //!
 //! Row-level security: [`enqueue`] runs in the caller's transaction, which has set
 //! `ruum.tenant_id`. The functions that take a pool set `ruum.system = 'on'` (worker) or
@@ -255,11 +255,15 @@ impl Hold {
 
 const SHARE_OFF: &str = "editors_share_off";
 
-/// What an update is about. The newest row that names a key owns it.
+/// What an update is about. The newest row that names a key owns it. A row that touches something
+/// of a place, a share setting or a role states it whole ([`before_newer`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
-    /// The place of a node and its share setting: a move and the setting limit each other.
+    /// The place of a node.
     Place(ObjectRef),
+    /// The share setting of a node. Not a part of the place: a row that changes one of them does
+    /// not state the other, so it must not own it.
+    Share(ObjectRef),
     /// The role of a person in the tenant: `member` without its `content_*` gives too much.
     Role(ObjectRef, SubjectRef),
     One(Relationship),
@@ -269,7 +273,8 @@ impl Key {
     fn of(u: &RelationshipUpdate) -> Self {
         let r = u.relationship();
         match (r.object.object_type.as_str(), r.relation.as_str()) {
-            ("node", "parent" | SHARE_OFF | "editors_share_on") => Key::Place(r.object.clone()),
+            ("node", "parent") => Key::Place(r.object.clone()),
+            ("node", SHARE_OFF | "editors_share_on") => Key::Share(r.object.clone()),
             (
                 "tenant",
                 "owner" | "admin" | "member" | "guest" | "content_viewer" | "content_commenter"
@@ -280,15 +285,6 @@ impl Key {
     }
 }
 
-/// The part of a key that a row states whole when it touches something of it: a move names the
-/// place, a new role all its relations, a share setting its value. `None` for one relationship.
-fn part_of_state(u: &RelationshipUpdate) -> Option<(Key, bool)> {
-    match Key::of(u) {
-        Key::One(_) => None,
-        key => Some((key, u.relationship().relation == "parent")),
-    }
-}
-
 /// The updates of an older row before those of a newer one. When the newer row states a place, a
 /// role or a setting, nothing that the older one gives of it is right any more, also what the
 /// newer row does not name because a row between the two would have ended it: it is deleted.
@@ -296,17 +292,16 @@ fn before_newer(
     older: Vec<RelationshipUpdate>,
     newer: &[RelationshipUpdate],
 ) -> Vec<RelationshipUpdate> {
-    let stated: HashSet<(Key, bool)> = newer
+    let stated: HashSet<Key> = newer
         .iter()
         .filter(|u| matches!(u, RelationshipUpdate::Touch(_)))
-        .filter_map(part_of_state)
+        .map(Key::of)
         .collect();
     older
         .into_iter()
-        .map(|u| match part_of_state(&u) {
-            Some(part) if stated.contains(&part) => {
-                RelationshipUpdate::Delete(u.relationship().clone())
-            }
+        .map(|u| match Key::of(&u) {
+            Key::One(_) => u,
+            key if stated.contains(&key) => RelationshipUpdate::Delete(u.relationship().clone()),
             _ => u,
         })
         .collect()
@@ -432,12 +427,14 @@ const LONG_MOVE: usize = 200;
 
 /// Ends the old places of a long move in requests of their own, so that a short move is left. The
 /// node has `editors_share_off` from the first request to the move itself, because an old place
-/// can be what keeps its editors from sharing. The error is the engine's refusal.
+/// can be what keeps its editors from sharing. Sends nothing more after `turn`: then the old
+/// places that are left stay in the move. The error is the engine's refusal.
 async fn shorten_move(
     conn: &mut PgConnection,
     tenant: TenantId,
     authz: &dyn Authz,
     unit: &mut Unit,
+    turn: Turn,
 ) -> Result<std::result::Result<ConsistencyToken, String>> {
     let node = unit.updates[0].relationship().object.clone();
     let guard = Relationship {
@@ -451,17 +448,25 @@ async fn shorten_move(
         .cloned()
         .partition(|u| matches!(u, RelationshipUpdate::Touch(_)));
     let mut token = None;
+    let mut ended = 0;
     for part in old.chunks(WRITE_PART - 1) {
+        if token.is_some() && turn.is_over() {
+            break;
+        }
         let mut request = vec![RelationshipUpdate::Touch(guard.clone())];
         request.extend(part.iter().cloned());
         match authz.write(request).await {
-            Ok(t) => token = Some(t),
+            Ok(t) => {
+                token = Some(t);
+                ended += part.len();
+            }
             Err(Error::EngineRefused(m)) => return Ok(Err(m)),
             Err(e) => return Err(e),
         }
     }
     // One old place stays, so it is still a move.
-    unit.updates = old.last().cloned().into_iter().chain(new).collect();
+    let ended = ended.min(old.len().saturating_sub(1));
+    unit.updates = old[ended..].iter().cloned().chain(new).collect();
     if !share_is_off(conn, tenant, &node).await? {
         unit.updates.push(RelationshipUpdate::Delete(guard));
     }
@@ -611,15 +616,22 @@ async fn send(
         }
     }
     let mut all = role_steps(units(updates));
-    for unit in &mut all {
-        if is_move(unit) && unit.updates.len() > LONG_MOVE {
-            match shorten_move(&mut *conn, tenant, authz, unit).await? {
-                Ok(t) => {
-                    sent.token = Some(t);
-                    sent.progress = true;
-                }
-                Err(m) => sent.refusal = Some(m),
+    for i in 0..all.len() {
+        if !is_move(&all[i]) || all[i].updates.len() <= LONG_MOVE {
+            continue;
+        }
+        requests += 1;
+        match shorten_move(&mut *conn, tenant, authz, &mut all[i], turn).await? {
+            Ok(t) => {
+                sent.token = Some(t);
+                sent.progress = true;
             }
+            Err(m) => sent.refusal = Some(m),
+        }
+        if turn.is_over() && sent.refusal.is_none() {
+            sent.left = flat(&all);
+            sent.stopped = true;
+            return Ok(sent);
         }
     }
     let mut refusals = 0;
@@ -762,6 +774,7 @@ fn key_name(u: &RelationshipUpdate) -> String {
     let (object, subject) = (&r.object.object_id, &r.subject.object.object_id);
     match Key::of(u) {
         Key::Place(_) => format!("{object} place"),
+        Key::Share(_) => format!("{object} share"),
         Key::Role(..) => format!("{object} role {subject}"),
         Key::One(_) => format!("{object} {} {subject}", r.relation),
     }
@@ -769,9 +782,11 @@ fn key_name(u: &RelationshipUpdate) -> String {
 
 /// [`key_name`] of the relationship `r` (a `jsonb`).
 const KEY_NAME: &str = "case \
-     when r #>> '{object,object_type}' = 'node' and r ->> 'relation' in \
-         ('parent', 'editors_share_off', 'editors_share_on') \
+     when r #>> '{object,object_type}' = 'node' and r ->> 'relation' = 'parent' \
          then (r #>> '{object,object_id}') || ' place' \
+     when r #>> '{object,object_type}' = 'node' and r ->> 'relation' in \
+         ('editors_share_off', 'editors_share_on') \
+         then (r #>> '{object,object_id}') || ' share' \
      when r #>> '{object,object_type}' = 'tenant' and r ->> 'relation' in \
          ('owner', 'admin', 'member', 'guest', \
           'content_viewer', 'content_commenter', 'content_editor') \
@@ -1357,10 +1372,20 @@ async fn apply_pending_within(
             *NEXT.lock().expect("outbox tenants") = *t;
             first = false;
         }
-        for tenant in page {
-            let tenant = TenantId(tenant);
-            applied += tenant_turn(pool, authz, tenant, limit, time).await;
-        }
+        // Some tenants at the same time, so one that takes long does not keep the others.
+        let page = Mutex::new(page.into_iter());
+        let lane = || async {
+            let mut applied = 0;
+            loop {
+                let next = page.lock().expect("outbox tenants").next();
+                let Some(tenant) = next else {
+                    return applied;
+                };
+                applied += tenant_turn(pool, authz, TenantId(tenant), limit, time).await;
+            }
+        };
+        let (a, b, c) = tokio::join!(lane(), lane(), lane());
+        applied += a + b + c;
         if done && (wrapped || start.is_nil()) {
             return Ok(applied);
         }
@@ -2564,6 +2589,42 @@ mod tests {
         );
     }
 
+    /// Kimi's re-check 8 of TREE1-SETTLE-1: after a move that waits and one that was never tried
+    /// comes a change of the share setting only. It does not own the place of the node.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_share_setting_never_owns_a_move(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        put(
+            &pool,
+            t,
+            &[parent("n", "p0"), viewer("p1", "u"), share_off("n")],
+        )
+        .await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("n", "p0")), parent("n", "p1")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        put(&pool, t, &[off(parent("n", "p1")), parent("n", "p2")]).await;
+        let on = RelationshipUpdate::Touch("node:n#editors_share_on@user:*".parse().unwrap());
+        put(&pool, t, &[off(share_off("n")), on]).await;
+        authz.heal();
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 1).await.unwrap();
+            assert!(!sees(&authz.inner, "n", "u").await);
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let all = authz
+            .inner
+            .read(&ObjectRef::new("node", "n"))
+            .await
+            .unwrap();
+        let all: Vec<_> = all.iter().map(|r| r.to_string()).collect();
+        let want = ["node:n#editors_share_on@user:*", "node:n#parent@node:p2"];
+        assert_eq!(all, want);
+    }
+
     /// Kimi's TREE1-RELIABILITY-2: many pending rows of one tenant, and one that was tried before,
     /// do not keep the revocation of another tenant.
     #[sqlx::test(migrations = "../../migrations")]
@@ -2616,11 +2677,25 @@ mod tests {
             .collect();
         moves.push(parent("n", "last"));
         put(&pool, t, &moves).await;
-        // The turn ends after the old places: the editors get no `share` before the move is done.
-        apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+        // A turn without time ends after each request, and the next one goes on (Kimi's
+        // TREE1-LONG-MOVE-1). The editors get no `share` before the move is done.
+        for left in [603, 105] {
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!sees(&authz.inner, "n", "u").await);
+            assert!(!has(&authz, "node:n", "share", "e").await);
+            let mut tx = ttx(&pool, t).await;
+            let n: i32 = sqlx::query_scalar(
+                "select jsonb_array_length(updates) from authz_outbox \
+                 where tenant_id = $1 and applied_at is null",
+            )
+            .bind(t.0)
+            .fetch_one(&mut *tx)
             .await
             .unwrap();
-        assert!(!sees(&authz.inner, "n", "u").await);
+            assert_eq!(n, left);
+        }
         for _ in 0..3 {
             apply_pending(&pool, &authz, 100).await.unwrap();
         }

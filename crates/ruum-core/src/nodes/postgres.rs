@@ -154,6 +154,26 @@ pub(crate) async fn load(
     node_of(&row)
 }
 
+/// Whether a node is the hidden tombstone of a purged typed node (module docs): the root of the
+/// tenant is its trash root.
+pub(crate) async fn is_tombstone(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    row: &Row0,
+) -> Result<bool> {
+    let Some(root) = row.trash_root.filter(|root| *root != row.node.id) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from nodes where tenant_id = $1 and id = $2 \
+         and parent_id is null)",
+    )
+    .bind(tenant.0)
+    .bind(root.0)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// The longest wait for the turn of a tree operation in this server, and then for the tree lock.
 /// Provisional: not measured.
 const TREE_WAIT: Duration = Duration::from_secs(10);
@@ -498,18 +518,8 @@ impl PgNodeStore {
     async fn row(&self, ctx: &Context, id: NodeId) -> Result<Row0> {
         let mut c = self.conn(ctx).await?;
         let r = load(&mut c, ctx.tenant, id, false).await?;
-        if let Some(root) = r.trash_root.filter(|root| *root != id) {
-            let tombstone: bool = sqlx::query_scalar(
-                "select exists (select 1 from nodes where tenant_id = $1 and id = $2 \
-                 and parent_id is null)",
-            )
-            .bind(ctx.tenant.0)
-            .bind(root.0)
-            .fetch_one(&mut *c)
-            .await?;
-            if tombstone {
-                return Err(rules::node_not_found());
-            }
+        if is_tombstone(&mut c, ctx.tenant, &r).await? {
+            return Err(rules::node_not_found());
         }
         c.commit().await?;
         Ok(r)
