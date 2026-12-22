@@ -38,6 +38,7 @@
 //! The input types have no `Debug`, error texts name
 //! no value, and the pipeline writes no `tracing` events.
 
+mod browser;
 pub mod classes;
 pub mod classify;
 pub mod conformance;
@@ -947,6 +948,15 @@ pub trait TelemetryStore: Send + Sync {
         record: &raw_copy::RecordId,
     ) -> Result<Option<String>>;
 
+    /// Which source wrote the record of a locator (the identity that the pipeline stamped):
+    /// the environment and the deployment decide its pseudonym key.
+    async fn raw_record_source(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<SourceIdentity>>;
+
     /// Reads records of the storage tenant `tenant` that match `filter`, oldest first. Never a
     /// record of another tenant, whatever the filter says.
     async fn read(&self, tenant: TenantId, filter: &TelemetryFilter) -> Result<ClassifiedBatch>;
@@ -1206,7 +1216,7 @@ pub struct BrowserLogInput {
     pub record: LogRecord,
     /// One of `error`, `unhandled_rejection`, `console_error`, `failed_request`, `breadcrumb`.
     pub kind: String,
-    /// The path without query string or fragment (scrubbed before storage).
+    /// The path without query string or fragment (personal until a person confirms `url.path`).
     pub route: Option<String>,
     /// Verified by the gateway against its visit-to-trace map; `None` otherwise.
     pub trace_id: Option<String>,
@@ -1235,87 +1245,14 @@ fn merge_ingest_report(dst: &mut IngestReport, src: IngestReport) {
     dst.unknown_fields.extend(src.unknown_fields);
 }
 
-fn scrub_browser_route(
-    route: &str,
-    classes: &FieldClasses,
-    pseudonymizer: &HmacPseudonymizer,
-    matcher: &secrets::SecretMatcher,
-    report: &mut IngestReport,
-) -> Option<StoredValue> {
-    // Secrets first, on the route as sent: the gateway keeps the `?` or `#` where it cut, so a
-    // secret with one inside still matches (Kimi re-check of the G-2 review fixes, finding 1).
-    let route = match matcher.redact(route) {
-        Some(r) => {
-            report.secrets_redacted += 1;
-            r
-        }
-        None => route.to_owned(),
-    };
-    let path = route.split(['?', '#']).next().unwrap_or_default().trim();
-    if path.is_empty() {
-        return None;
-    }
-    // Defense in depth (the gateway already did it): a path segment that is an IP address is
-    // never stored.
-    let path = &path
-        .split('/')
-        .map(|seg| {
-            if seg.parse::<std::net::IpAddr>().is_ok() {
-                "[redacted-ip]"
-            } else {
-                seg
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    if classes.get(FieldKind::LogField, "url.path").is_some() {
-        let class = classify::effective_class("url.path", FieldKind::LogField, classes);
-        match class {
-            FieldClass::Secret => {
-                report.hidden += 1;
-                return Some(StoredValue::Hidden(HiddenValue::SECRET));
-            }
-            FieldClass::Personal => {
-                if matcher.contains(path) {
-                    report.secrets_redacted += 1;
-                    return Some(StoredValue::Hidden(HiddenValue::SECRET));
-                }
-                report.pseudonymized += 1;
-                return Some(StoredValue::Pseudonym(
-                    pseudonymizer.pseudonym(&SqlValue::Text(path)),
-                ));
-            }
-            FieldClass::Normal => {}
-        }
-    }
-    let after_first = match matcher.redact(path) {
-        Some(r) => {
-            report.secrets_redacted += 1;
-            r
-        }
-        None => path.to_owned(),
-    };
-    let (scrubbed, counts) = scrub::scrub(&after_first, pseudonymizer);
-    report.hidden += counts.hidden;
-    report.pseudonymized += counts.pseudonymized;
-    let final_path = match matcher.redact(&scrubbed) {
-        Some(r) => {
-            report.secrets_redacted += 1;
-            r
-        }
-        None => scrubbed,
-    };
-    Some(StoredValue::Text(final_path))
-}
-
 impl PipelineIngest {
     /// Runs the privacy pipeline on a batch from the authenticated `browser` source (card G-2).
     ///
     /// Every user-controlled message, stack, template and field goes through
     /// [`classify::process`] before storage. After classification, the core stamps the reserved
     /// `ruum.*` markers (`ruum.origin = "frontend"`, `ruum.source = "browser"`,
-    /// `ruum.rollback_signal = false`, `ruum.browser.kind`, `ruum.visit`, `ruum.user`), scrubbed
-    /// `url.path`, and gateway-verified `trace_id`, so browser events never count toward
+    /// `ruum.rollback_signal = false`, `ruum.browser.kind`, `ruum.visit`, `ruum.user`), the
+    /// `url.path` by its class ([`browser::scrub_route`]), and gateway-verified `trace_id`, so browser events never count toward
     /// automatic rollback (W-3c) and O-3a can cap their fingerprints.
     pub async fn ingest_browser(
         &self,
@@ -1366,7 +1303,11 @@ impl PipelineIngest {
         let mut out = ClassifiedBatch::default();
         let mut report = IngestReport::default();
 
-        for item in input.logs {
+        for mut item in input.logs {
+            // Labels and addresses are fields, so their class decides (review T-5, PV-3).
+            browser::name_the_text(&item.kind, &mut item.record);
+            let addresses = browser::addresses(&item.kind, &item.record);
+            let host = meta.app_host.as_deref();
             let mut one = raw_copy::CapturedBatch::default();
             let (classified, r) = classify::classify_batch(
                 identity,
@@ -1391,9 +1332,36 @@ impl PipelineIngest {
                 stored
                     .attributes
                     .retain(|a| a.key != LOG_TRACE_ID && a.key != "url.path");
+                // An address that nobody classified is personal by its segments, so the record
+                // still says which kind of request failed.
+                for (name, address) in addresses {
+                    if let Some(f) = stored
+                        .fields
+                        .iter_mut()
+                        .find(|f| f.key == name && matches!(f.value, StoredValue::Pseudonym(_)))
+                        && let Some(v) = browser::scrub_route(
+                            &address,
+                            name,
+                            host,
+                            &classes,
+                            &pseudonymizer,
+                            &matcher,
+                            &mut report,
+                        )
+                    {
+                        f.value = v;
+                    }
+                }
                 if let Some(route) = item.route.as_deref()
-                    && let Some(val) =
-                        scrub_browser_route(route, &classes, &pseudonymizer, &matcher, &mut report)
+                    && let Some(val) = browser::scrub_route(
+                        route,
+                        "url.path",
+                        host,
+                        &classes,
+                        &pseudonymizer,
+                        &matcher,
+                        &mut report,
+                    )
                 {
                     stored.attributes.push(StoredAttribute {
                         key: "url.path".to_owned(),

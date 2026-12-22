@@ -497,6 +497,9 @@ components:
         attach_logs:
           type: boolean
           default: true
+        records:
+          type: string
+          description: 'JSON: the `id` of each preview record that the reporter saw. A record with `personal` fields that is not in the list is not attached. Without it, every record of the visit is.'
         email:
           type: string
           format: email
@@ -532,6 +535,9 @@ components:
             type: object
             required: [at, level, template, personal_fields]
             properties:
+              id:
+                type: string
+                description: The record as this preview shows it; send it back in `records` of the report.
               at:
                 type: string
                 format: date-time
@@ -550,3 +556,6 @@ components:
                     value:
                       type: [string, 'null']
                       description: The reporter's own value from the raw copy, or `null` when there is no raw copy.
+                    stored:
+                      type: string
+                      description: For free text and addresses that the reporter's browser sent, the text that the app's logs keep, with stand-ins for what Ruum recognised. Absent for a field that is one stand-in and for records of the app's server.

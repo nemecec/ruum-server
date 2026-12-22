@@ -539,12 +539,12 @@ The step 1 share dialog (4.8) with the role menu of 4.36:
 | [ I saved my hours for Monday and the page went blank.                    ]    |
 |                                                                                |
 | 2  WHAT RUUM ATTACHES                                                          |
-| You see everything before it is sent. Remove what you don't want to share.     |
+| Check what Ruum attaches before you send. Remove what you don't want to share. |
 | +----------------------------------------------------------------------------+ |
 | | Screenshot  [ thumbnail ]                       [Draw or blur] [Remove]    | |
 | | Details     Page /hours · Firefox 133 · 1280 x 800 · version 7  [Remove]   | |
 | | Records of this visit                                            [Remove]  | |
-| |   Ruum found 14 records of your visit. 3 of them hold personal details.    | |
+| |   Ruum found 14 records of your visit. 3 of them may hold personal details.| |
 | |   Do this for all: [Use a stand-in v]                                      | |
 | |   email   helena@example.com  (Share as it is)(Use a stand-in)(Remove)    | |
 | |   name    Helena Kuusk        (Share as it is)(Use a stand-in)(Remove)    | |

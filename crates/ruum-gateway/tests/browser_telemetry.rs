@@ -209,9 +209,15 @@ async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_e
         attr(&log.attributes, ATTR_ROLLBACK_SIGNAL),
         Some(&StoredValue::Bool(false))
     );
-    assert_eq!(
-        attr(&log.attributes, "url.path").and_then(StoredValue::as_text),
-        Some("/plants/7")
+    // The route has no query, and nobody classified it, so its segments are stand-ins (review
+    // T-5, PV-3).
+    let route = attr(&log.attributes, "url.path")
+        .and_then(StoredValue::as_text)
+        .unwrap_or("");
+    let parts: Vec<&str> = route.split('/').collect();
+    assert!(
+        parts.len() == 3 && parts[1..].iter().all(|p| p.starts_with("<person ")),
+        "{route}"
     );
     let stack = attr(&log.attributes, "exception.stacktrace")
         .and_then(StoredValue::as_text)
@@ -321,6 +327,8 @@ async fn full_mode_records_breadcrumbs_and_failed_requests_without_queries_or_bo
     let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
     assert!(!dump.contains("secret="), "{dump}");
     assert!(!dump.contains("never-store-body"), "{dump}");
+    // The label is personal until a person confirms its class (review T-5, PV-3).
+    assert!(!dump.contains("Save"), "{dump}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

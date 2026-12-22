@@ -3,15 +3,16 @@
 //! The only way out of the encrypted raw copies is the reporter's consent on an issue: the
 //! reveal of `crate::issues` calls [`RawCopies`] through this border, and
 //! `RawCopies::reveal_into_issue` is crate-private (backlog T-173). The pseudonym of a revealed
-//! value is the one of the app's live telemetry key, so an agent sees the same pseudonym as in
-//! the app's logs.
+//! value is made with the key of the source that wrote the record ([`source_telemetry_key`]), so
+//! an agent sees the same pseudonym as in that record: the live one for a live record, and the
+//! preview's own for a record of a preview, which matches no live record (review T-5, PV-9).
 
 use super::raw_copy::{RawCopies, RecordId};
-use super::{AttrValue, app_telemetry_key};
+use super::{AttrValue, classify, source_telemetry_key};
 use crate::Result;
 use crate::error::Error;
 use crate::issues::reports::{RawCopy, ReportRawCopy, RevealedEntry};
-use crate::privacy::{HmacPseudonymizer, Pseudonymizer, SqlValue};
+use crate::privacy::HmacPseudonymizer;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,18 +20,15 @@ use time::OffsetDateTime;
 
 /// The JSON form of a decrypted value (`TelemetryValue`), and its pseudonym.
 fn entry(p: &HmacPseudonymizer, value: &AttrValue) -> RevealedEntry {
-    let (json, pseudonym) = match value {
-        AttrValue::Str(s) => (Value::String(s.clone()), p.pseudonym(&SqlValue::Text(s))),
-        AttrValue::Int(i) => (Value::from(*i), p.pseudonym(&SqlValue::Int(*i))),
-        AttrValue::Float(f) => (
-            serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
-            p.pseudonym(&SqlValue::Float8(*f)),
-        ),
-        AttrValue::Bool(b) => (Value::Bool(*b), p.pseudonym(&SqlValue::Bool(*b))),
+    let json = match value {
+        AttrValue::Str(s) => Value::String(s.clone()),
+        AttrValue::Int(i) => Value::from(*i),
+        AttrValue::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        AttrValue::Bool(b) => Value::Bool(*b),
     };
     RevealedEntry {
         value: json,
-        pseudonym,
+        pseudonym: classify::person_pseudonym(p, value),
     }
 }
 
@@ -109,9 +107,10 @@ impl RawCopy for RawCopies {
         fields: &[String],
     ) -> Result<BTreeMap<String, Vec<RevealedEntry>>> {
         let key = self.keys.tenant_key(r.tenant).await?;
-        let p = HmacPseudonymizer::new(app_telemetry_key(&key, r.app));
         let mut out: BTreeMap<String, Vec<RevealedEntry>> = BTreeMap::new();
         for (record, own) in per_record(&r.records, fields) {
+            let source = self.source_of(r.tenant, r.app, record).await?;
+            let p = HmacPseudonymizer::new(source_telemetry_key(&key, &source));
             let paths: Vec<String> = own.iter().map(|(path, _)| path.clone()).collect();
             let opened = self
                 .reveal_into_issue(

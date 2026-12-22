@@ -591,11 +591,20 @@ pub mod wire {
     pub struct ReportPreviewField {
         pub field: String,
         pub value: Option<String>,
+        /// What the app's logs keep of free text or an address from the reporter's own browser:
+        /// the text with stand-ins. Absent for a field that is one stand-in, for a server's
+        /// record, and from an older core (review T-5, PV-4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stored: Option<String>,
     }
 
     /// One record of a preview. No `Debug`.
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     pub struct ReportPreviewRecord {
+        /// The page sends it back with the report ([`AppReportWire::records`]). Absent from an
+        /// older core.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
         #[serde(with = "time::serde::rfc3339")]
         pub at: time::OffsetDateTime,
         pub level: String,
@@ -625,6 +634,10 @@ pub mod wire {
         pub choices: std::collections::BTreeMap<String, String>,
         #[serde(default = "attach_logs_default")]
         pub attach_logs: bool,
+        /// The IDs of the preview records that the reporter saw: no other record with
+        /// `personal` fields is attached. `None` from an older page or gateway.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub records: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub email: Option<String>,
         /// The reference of a failed answer of Ruum's API (card ERR-1, ten Crockford base32

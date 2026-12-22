@@ -124,10 +124,10 @@ fn text<'a>(r: &'a StoredLog, key: &str) -> Option<&'a str> {
 /// the classifier's), so a readable and a pseudonymized type give the same fingerprint.
 fn canonical(v: &StoredValue, privacy: &HmacPseudonymizer) -> Option<String> {
     let p = match v {
-        StoredValue::Text(s) => privacy.pseudonym(&SqlValue::Text(s)),
-        StoredValue::Int(i) => privacy.pseudonym(&SqlValue::Int(*i)),
-        StoredValue::Float(f) => privacy.pseudonym(&SqlValue::Float8(*f)),
-        StoredValue::Bool(b) => privacy.pseudonym(&SqlValue::Bool(*b)),
+        StoredValue::Text(s) => classify::person_pseudonym(privacy, &AttrValue::Str(s.clone())),
+        StoredValue::Int(i) => classify::person_pseudonym(privacy, &AttrValue::Int(*i)),
+        StoredValue::Float(f) => classify::person_pseudonym(privacy, &AttrValue::Float(*f)),
+        StoredValue::Bool(b) => classify::person_pseudonym(privacy, &AttrValue::Bool(*b)),
         StoredValue::Pseudonym(p) => return Some(p.id().to_owned()),
         StoredValue::Hidden(_) => return None,
     };

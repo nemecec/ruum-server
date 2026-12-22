@@ -10,10 +10,18 @@
 //!   store: the browser records whose `ruum.visit` is the visit and whose `ruum.user` is the
 //!   reporter, and the backend records of the traces the gateway started for the visit. Records
 //!   about other visitors never match. At most [`MAX_RECORDS`].
-//! - [`preview`] lists the records with `personal` fields and the field names. A record with a
-//!   raw copy in the gateway's visit map shows the reporter's own values, decrypted with the
+//! - [`preview`] lists the records with `personal` fields and the field names. Free text (the
+//!   text of a record without a template, an exception message, a stack) and an address with a
+//!   stand-in in it count as `personal` fields too: patterns find no names (review T-5, PV-4);
+//!   the preview has their stored text for the records that the reporter's own browser sent, and
+//!   only the names for a server's records. A record with a raw copy in the gateway's visit map shows the reporter's own values, decrypted with the
 //!   reporter's subject (the raw copy's key is bound to it, so another person's copy never
 //!   opens); every other record shows `null`.
+//! - [`file`] attaches only the records that the reporter saw: the page sends the IDs of the
+//!   preview's records ([`record_key`]), and a record with `personal` fields that came or
+//!   changed since stays out. It holds raw copies only while a field can still be revealed:
+//!   the locators of removed fields are dropped, so a removal never makes an original live
+//!   longer.
 //! - [`file`] applies the choices (`include` only for a field with a raw copy; `pseudonymise`
 //!   by default; `remove`) and files the issue through [`IssueService::file_report`] (the bug
 //!   template, the raw-copy hold, the receipt token for a reporter who cannot see the issue).
@@ -32,10 +40,12 @@ use crate::identity::app_sign_in::wire::{
 use crate::ids::UserId;
 use crate::runtime::Environment;
 use crate::services::Services;
+use crate::telemetry::classify::is_free_text_attribute;
 use crate::telemetry::raw_copy::RecordId;
+use crate::telemetry::scrub::PERSON_MARKER;
 use crate::telemetry::{
     ATTR_SOURCE, ATTR_USER, ATTR_VISIT, AttrValue, FieldEquals, Signal, StoredLog, StoredValue,
-    TelemetryFilter, attr, is_trace_id,
+    TelemetryFilter, attr, is_browser_log, is_trace_id,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,16 +111,97 @@ fn level(l: &StoredLog) -> &'static str {
     }
 }
 
-/// The names of the `personal` fields of a stored record: the fields and attributes that hold
-/// a pseudonym (the pipeline stores `personal` values only so), never a `ruum.*` attribute.
-fn pseudonym_fields(l: &StoredLog) -> Vec<String> {
-    let mut names = BTreeSet::new();
+/// The name of the free text of a record without a template (the raw copy's path name).
+const TEXT_FIELD: &str = "text";
+
+/// The `personal` fields of a stored record, never a `ruum.*` attribute, each with its stored
+/// text when it has one: the fields and attributes that hold a pseudonym (none), free text, and
+/// an address with a stand-in in it (the scrubbed text).
+fn personal_fields(l: &StoredLog) -> BTreeMap<String, Option<String>> {
+    let mut out = BTreeMap::new();
     for a in l.fields.iter().chain(&l.attributes) {
-        if matches!(a.value, StoredValue::Pseudonym(_)) && !a.key.starts_with("ruum.") {
-            names.insert(a.key.clone());
+        if a.key.starts_with("ruum.") {
+            continue;
+        }
+        match &a.value {
+            StoredValue::Pseudonym(_) => {
+                out.entry(a.key.clone()).or_insert(None);
+            }
+            StoredValue::Text(t)
+                if !t.is_empty()
+                    && (is_free_text_attribute(&a.key) || t.contains(PERSON_MARKER)) =>
+            {
+                out.insert(a.key.clone(), Some(t.clone()));
+            }
+            _ => {}
         }
     }
-    names.into_iter().collect()
+    if let Some(t) = l.text.as_ref().filter(|t| !t.is_empty()) {
+        out.insert(TEXT_FIELD.into(), Some(t.clone()));
+    }
+    out
+}
+
+/// The names of the `personal` fields of a record: those of its raw copy first.
+fn personal_names(l: &StoredLog, raw: Option<&RecordId>) -> Vec<String> {
+    let mut names = raw.map(raw_names).unwrap_or_default();
+    for n in personal_fields(l).into_keys() {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names
+}
+
+/// The ID of a record as a preview shows it: a hash of the stored record and of the raw copy
+/// whose values were shown. The same record without its values has another ID, so a value that
+/// the reporter did not see is never covered by a choice.
+pub fn record_key(l: &StoredLog, shown: Option<&RecordId>) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        l.time.unix_timestamp_nanos().to_string(),
+        l,
+        shown.map(|r| r.id),
+    ))
+    .map_err(|e| Error::Internal(format!("record key: {e}")))?;
+    Ok(blake3::hash(&bytes).to_hex()[..32].to_string())
+}
+
+/// Leaves the records that the reporter saw: a record without `personal` fields was only
+/// counted and stays; one with them stays with its raw copy when the preview showed its
+/// values, without it when the preview showed none, and else goes.
+fn keep_seen(records: Vec<VisitRecord>, seen: &BTreeSet<&str>) -> Result<Vec<VisitRecord>> {
+    let mut out = Vec::with_capacity(records.len());
+    for mut r in records {
+        if r.personal.is_empty() {
+            out.push(r);
+        } else if r.raw.is_some() && seen.contains(record_key(&r.log, r.raw.as_ref())?.as_str()) {
+            out.push(r);
+        } else if seen.contains(record_key(&r.log, None)?.as_str()) {
+            r.raw = None;
+            r.personal = personal_names(&r.log, None);
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// The raw-copy locators with only the fields that a person may still see: chosen `include`,
+/// or `pseudonymise`, which the reporter can allow later. A record without such a field needs
+/// no raw copy, so nothing holds it.
+fn revealable(records: &[VisitRecord], choices: &BTreeMap<String, FieldChoice>) -> Vec<RecordId> {
+    records
+        .iter()
+        .filter_map(|r| {
+            let mut id = r.raw.clone()?;
+            id.available_fields.retain(|path| {
+                matches!(
+                    choices.get(crate::telemetry::path_name(path)),
+                    Some(FieldChoice::Include | FieldChoice::Pseudonymise)
+                )
+            });
+            (!id.available_fields.is_empty()).then_some(id)
+        })
+        .collect()
 }
 
 /// The field names of a raw-copy locator (its selection paths by name, in order, once each).
@@ -211,9 +302,7 @@ pub async fn visit_records(
     };
     let mut out = Vec::with_capacity(logs.len());
     for log in logs {
-        let browser =
-            attr(&log.attributes, ATTR_SOURCE).and_then(StoredValue::as_text) == Some("browser");
-        let raw = if browser {
+        let raw = if is_browser_log(&log) {
             unused
                 .iter()
                 .position(|r| r.time == log.time)
@@ -221,18 +310,7 @@ pub async fn visit_records(
         } else {
             None
         };
-        let personal = match &raw {
-            Some(r) => {
-                let mut names = raw_names(r);
-                for n in pseudonym_fields(&log) {
-                    if !names.contains(&n) {
-                        names.push(n);
-                    }
-                }
-                names
-            }
-            None => pseudonym_fields(&log),
-        };
+        let personal = personal_names(&log, raw.as_ref());
         out.push(VisitRecord { log, raw, personal });
     }
     Ok(out)
@@ -275,6 +353,7 @@ pub async fn preview(
             continue;
         }
         let mut values: BTreeMap<String, String> = BTreeMap::new();
+        let mut shown = None;
         if raw_copy && let Some(id) = &r.raw {
             // The reporter's own values: the day key is bound to the reporter's subject, so a
             // copy of anybody else never opens. A copy that is gone shows `null`.
@@ -290,6 +369,7 @@ pub async fn preview(
                 )
                 .await
             {
+                shown = Some(id);
                 for fields in opened.into_values() {
                     for (path, value) in fields {
                         values
@@ -299,7 +379,14 @@ pub async fn preview(
                 }
             }
         }
+        // Only what the reporter's own browser sent: a server's log line is not for a visitor.
+        let mut stored = if is_browser_log(&r.log) {
+            personal_fields(&r.log)
+        } else {
+            BTreeMap::new()
+        };
         out.records.push(ReportPreviewRecord {
+            id: Some(record_key(&r.log, shown)?),
             at: r.log.time,
             level: level(&r.log).into(),
             template: r.log.template.clone(),
@@ -309,6 +396,7 @@ pub async fn preview(
                 .map(|f| ReportPreviewField {
                     field: f.clone(),
                     value: values.remove(f),
+                    stored: stored.remove(f).flatten(),
                 })
                 .collect(),
         });
@@ -445,9 +533,14 @@ pub async fn file(
         Vec::new()
     };
     let raw_copy = reporter.signed_in() && keeps_raw_copy(s, v).await?;
+    let records = match &report.records {
+        Some(seen) => keep_seen(records, &seen.iter().map(String::as_str).collect())?,
+        // A page or gateway of the previous release sends no IDs.
+        None => records,
+    };
     let choices = choices_of(&report.choices, &records, raw_copy)?;
     let raw_records: Vec<RecordId> = if raw_copy {
-        records.iter().filter_map(|r| r.raw.clone()).collect()
+        revealable(&records, &choices)
     } else {
         Vec::new()
     };

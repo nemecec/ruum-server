@@ -436,6 +436,7 @@ function ReportForm({
         description: cleanDesc,
         attachLogs,
         choices: explicitChoices,
+        preview,
         context: includeContext && hasContext ? context : null,
         email: cleanEmail || undefined,
         errorReference: cleanRef || undefined,
@@ -721,6 +722,13 @@ function ReportForm({
                                       <Code key={pf.field}>{pf.field}</Code>
                                     ))}
                                 </Row>
+                                {rec.personal_fields
+                                  .filter((pf) => pf.field !== WILDCARD_FIELD && pf.stored)
+                                  .map((pf) => (
+                                    <Text key={pf.field} size="sm" tone="muted">
+                                      {t('report.records.storedText', { text: pf.stored ?? '' })}
+                                    </Text>
+                                  ))}
                               </ListRow>
                             ))}
                           </List>
