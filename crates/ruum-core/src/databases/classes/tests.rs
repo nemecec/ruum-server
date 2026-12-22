@@ -686,6 +686,83 @@ fn a_reset_never_gives_a_stricter_column_the_class_of_its_parent() {
     }
 }
 
+/// A partition column whose class the manifest alone makes stricter, by what it says of the column:
+/// taken back (no key) or `secret`; with the class of the store before it (Kimi re-check, 1).
+fn stricter_manifests() -> Vec<(Option<DataClass>, HashMap<String, DataClass>)> {
+    let parent = ("public.events.note".to_string(), DataClass::Normal);
+    let secret = ("public.events_1.note".to_string(), DataClass::Secret);
+    vec![
+        (Some(DataClass::Normal), HashMap::from([parent.clone()])),
+        (
+            Some(DataClass::Normal),
+            HashMap::from([parent.clone(), secret.clone()]),
+        ),
+        (None, HashMap::from([parent, secret])),
+    ]
+}
+
+/// Kimi re-check of SQL-SAFE, 1: a reset does not follow either when only the manifest made the
+/// column stricter, nor does the column of a copy; with equal classes, and for a column without a
+/// class of its own, it does. On a store, so both keep the rule.
+async fn manifest_resets_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId) {
+    let parent = |attnum| pg_col("events", "note", 10, attnum, 25);
+    let child = |attnum| child_col("events_1", "note", 20, attnum, &[10]);
+    let note = cref("public", "events_1", "note");
+    let normal = |keys: &[&str]| -> HashMap<String, DataClass> {
+        keys.iter()
+            .map(|k| (format!("public.{k}.note"), DataClass::Normal))
+            .collect()
+    };
+    let mut cases: Vec<_> = stricter_manifests()
+        .into_iter()
+        .map(|(confirmed, m)| (confirmed, m, false))
+        .collect();
+    cases.push((
+        Some(DataClass::Normal),
+        normal(&["events", "events_1"]),
+        true,
+    ));
+    cases.push((None, normal(&["events"]), true));
+    for (confirmed, manifest, follows) in cases {
+        let mut rows = plan(&[], &[parent(1), child(1)], T0).rows;
+        confirm_row(
+            &mut rows,
+            &cref("public", "events", "note"),
+            DataClass::Normal,
+        );
+        if let Some(class) = confirmed {
+            confirm_row(&mut rows, &note, class);
+        }
+        let m = Some(&manifest);
+        let what = format!("{confirmed:?}, {manifest:?}");
+        let live = [parent(2), child(2)];
+        let reset = plan_with_manifest(&rows, m, &live, T1).rows;
+        assert_eq!(row(&reset, &note).follows_parent, follows, "{what}");
+        let copy = first_rows(&rows, m, &live, T1);
+        assert_eq!(row(&copy, &note).follows_parent, follows, "{what}");
+    }
+    // The store hands the manifest on: a new partition, then a reset under a `secret` key.
+    store.sync(tenant, node, &[], T0).await.unwrap();
+    let born = [
+        pg_col("log", "note", 50, 1, 25),
+        child_col("log_1", "note", 60, 1, &[50]),
+    ];
+    let (rows, _) = store.sync(tenant, node, &born, T1).await.unwrap();
+    let note = cref("public", "log_1", "note");
+    assert!(row(&rows, &note).follows_parent);
+    let manifest = HashMap::from([("public.log_1.note".to_string(), DataClass::Secret)]);
+    let again = [
+        pg_col("log", "note", 50, 2, 25),
+        child_col("log_1", "note", 60, 2, &[50]),
+    ];
+    store
+        .sync_with(tenant, node, Some(&manifest), &again, T2)
+        .await
+        .unwrap();
+    let rows = store.list(tenant, node).await.unwrap();
+    assert!(!row(&rows, &note).follows_parent);
+}
+
 /// Review of SQL-SAFE, 3: the first rows of a copy keep which columns follow; without the rows of a
 /// source (a restore) nothing follows. A first sync alone would let an attached table follow.
 #[test]
@@ -720,7 +797,7 @@ fn a_copy_keeps_its_marks_and_a_restore_starts_without_any() {
         child_col("vip", "email", 140, 1, &[110]),
     ];
     for (from, office) in [(&source[..], true), (&[][..], false)] {
-        let rows = first_rows(from, &copied, T1);
+        let rows = first_rows(from, None, &copied, T1);
         assert!(
             rows.iter()
                 .all(|r| r.confirmed.is_none()
@@ -733,8 +810,23 @@ fn a_copy_keeps_its_marks_and_a_restore_starts_without_any() {
                 "{t}"
             );
         }
+        // Attached before the first sync: the table was there, so it does not follow.
+        let mut later = copied.to_vec();
+        later.push(child_col("orders", "email", 150, 1, &[110]));
+        let mut alone = copied.to_vec();
+        alone.push(pg_col("orders", "email", 150, 1, 25));
+        let attached = plan(&first_rows(from, None, &alone, T1), &later, T2).rows;
+        assert!(!row(&attached, &cref("public", "orders", "email")).follows_parent);
+        // The first sync builds the lens again; the next one changes nothing.
         let synced = plan(&rows, &copied, T2);
-        assert!(!synced.outcome.rows_changed, "{:?}", synced.outcome);
+        assert!(synced.outcome.classes_changed(), "{:?}", synced.outcome);
+        assert!(synced.outcome.reset.is_empty(), "{:?}", synced.outcome);
+        let next = plan(&synced.rows, &copied, T2);
+        assert!(!next.outcome.rows_changed, "{:?}", next.outcome);
+        assert_eq!(
+            row(&synced.rows, &cref("public", "branch_office", "email")).follows_parent,
+            office
+        );
         let mut rows = synced.rows;
         confirm_row(
             &mut rows,
@@ -1255,6 +1347,7 @@ async fn memory_store_conforms() {
     unfit_names_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     definitions_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     parents_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
+    manifest_resets_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
 }
 
 // ------------------------------------------------------------------------ the service
@@ -1766,6 +1859,7 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     definitions_conform(&store, dt, dnode).await;
     let (pt, pnode, _, _) = seed_pg(&pool).await;
     parents_conform(&store, pt, pnode).await;
+    manifest_resets_conform(&store, pt, pnode).await;
     // The journal entry is in the tenant's journal, with the envelope's type.
     let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
         .await

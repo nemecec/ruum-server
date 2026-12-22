@@ -4,7 +4,7 @@
 
 use super::{
     ColumnRow, ColumnStore, Confirmation, Confirmed, LiveColumn, Suggestion, SyncOutcome,
-    UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class, plan,
+    UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class, plan_with_manifest,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -13,6 +13,7 @@ use crate::journal::{ChangeInfo, EventType, NewEntry};
 use async_trait::async_trait;
 use ruum_dbengine::{ColumnIdentity, ColumnRef, DataClass};
 use sqlx::{PgConnection, PgPool, Row};
+use std::collections::HashMap;
 use time::OffsetDateTime;
 
 /// The Postgres store.
@@ -202,17 +203,18 @@ async fn lock_database(conn: &mut PgConnection, tenant: TenantId, node: NodeId) 
 
 #[async_trait]
 impl ColumnStore for PgColumnStore {
-    async fn sync(
+    async fn sync_with(
         &self,
         tenant: TenantId,
         node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
         lock_database(&mut tx, tenant, node).await?;
         let existing = read_rows(&mut tx, tenant, node).await?;
-        let p = plan(&existing, live, now);
+        let p = plan_with_manifest(&existing, manifest, live, now);
         if p.outcome.rows_changed {
             // The whole set of the database is written again: a renamed column, a column of a
             // name that comes back and a dropped row all change their primary key or take one

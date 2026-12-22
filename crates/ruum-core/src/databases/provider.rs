@@ -585,12 +585,8 @@ impl Inner {
             let manifest = self.head_manifest(tenant, target).await?;
             let source_rows = self.deps.columns.list(tenant, source).await?;
             let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
+            let data_classes = sync.classes.clone();
             sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
-            // No person confirmed a column of the copy yet, so its lens starts as the rows below
-            // leave it: at least `personal`. The first sync finds these rows and changes nothing.
-            for class in sync.classes.values_mut() {
-                *class = class.stricter(DataClass::Personal);
-            }
             let catalog = engine
                 .sync_lens(&created.database, &key, &sync)
                 .await
@@ -617,7 +613,8 @@ impl Inner {
             // of the source come with the `databases` row.
             let live =
                 super::classes::live_columns(&catalog, super::classes::user_schema(src.engine));
-            let columns = super::classes::first_rows(&source_rows, &live, crate::now());
+            let columns =
+                super::classes::first_rows(&source_rows, Some(&data_classes), &live, crate::now());
             self.deps
                 .store
                 .insert_with_columns(&row, &created.roles, &columns)
