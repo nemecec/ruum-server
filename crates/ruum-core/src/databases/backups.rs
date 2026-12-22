@@ -971,7 +971,7 @@ impl DatabaseService {
                     .await
                     .map_err(snapshot_error)?;
                 let live = classes::live_columns(&catalog, classes::user_schema(row.engine));
-                let columns = classes::first_rows(&[], &live, crate::now());
+                let columns = classes::first_rows(&[], None, &live, crate::now());
                 self.deps
                     .store
                     .insert_with_columns(&target, &made.roles, &columns)

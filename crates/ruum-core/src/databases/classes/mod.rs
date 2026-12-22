@@ -499,32 +499,57 @@ fn reset_reason(
 /// Whether a column that takes the place of `old` with a reset can follow its parents: only when
 /// `old` did, and the reset takes no stricter class from it. Else a person who confirms the parent
 /// again would also confirm the values of a child that somebody had marked (review of SQL-SAFE, 2).
-fn follows_after_reset(old: &ColumnRow) -> bool {
-    old.follows_parent
-        && old
-            .confirmed
-            .as_ref()
-            .is_none_or(|c| c.class == DataClass::Normal)
+/// The class of `old` is the stricter of its confirmation and its key in `manifest`, as in
+/// [`resolved_classes`]: a confirmed column whose key was taken back is `personal`, and a column
+/// without either has no class of its own to lose.
+fn follows_after_reset(old: &ColumnRow, manifest: Option<&HashMap<String, DataClass>>) -> bool {
+    let key = manifest.map(|m| m.get(&data_class_key(&old.column)).copied());
+    let in_manifest = match (&old.confirmed, key) {
+        (_, Some(Some(class))) => class,
+        (Some(_), Some(None)) => DataClass::Personal,
+        _ => DataClass::Normal,
+    };
+    let confirmed = old
+        .confirmed
+        .as_ref()
+        .map_or(DataClass::Normal, |c| c.class);
+    old.follows_parent && confirmed.stricter(in_manifest) == DataClass::Normal
 }
+
+/// The parent that a row of [`first_rows`] names until the first sync: no relation has the OID 0.
+const NOT_SYNCED: u32 = 0;
 
 /// The first `database_columns` rows of a copy or of a restore into a new database: every column
 /// unconfirmed, as a first sync writes them. That sync cannot tell a partition from a table that
 /// was attached later, so a column follows its parent only when the live column of the same name in
-/// `source` (the rows of the copied database) does. A restore gives no `source`: the rows of now
+/// `source` (the rows of the copied database, with the `manifest` that the copy got) does and would
+/// after a reset ([`follows_after_reset`]). A restore gives no `source`: the rows of now
 /// may not fit the tables of then, so nothing follows (review of SQL-SAFE, 3).
+///
+/// The columns of a table without a parent here get [`NOT_SYNCED`] as parent, so the first sync still
+/// reports a change of classes and the lens, which starts with the classes of the source, is built
+/// again from these rows.
 pub fn first_rows(
     source: &[ColumnRow],
+    manifest: Option<&HashMap<String, DataClass>>,
     live: &[LiveColumn],
     now: OffsetDateTime,
 ) -> Vec<ColumnRow> {
     let following: HashSet<&ColumnRef> = source
         .iter()
-        .filter(|r| r.is_live() && follows_after_reset(r))
+        .filter(|r| r.is_live() && follows_after_reset(r, manifest))
         .map(|r| &r.column)
         .collect();
     let mut rows = plan(&[], live, now).rows;
+    let tables: HashSet<u32> = live
+        .iter()
+        .filter_map(|l| l.identity.map(|i| i.rel_oid))
+        .collect();
     for r in &mut rows {
         r.follows_parent &= following.contains(&r.column);
+        if !r.parents.iter().any(|p| tables.contains(p)) {
+            r.parents = vec![NOT_SYNCED];
+        }
     }
     rows
 }
@@ -538,7 +563,21 @@ pub fn first_rows(
 /// overwritten. New and reset columns get the rule-based suggestion ([`rule_suggestion`]).
 /// A live column whose names the store cannot hold ([`fits_store`]) is left out: it gets no
 /// row, and a row that it took over by identity counts as dropped.
+///
+/// Without a manifest: for rows that have no reset (a new branch, the first rows of a copy). A sync
+/// runs [`plan_with_manifest`].
 pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) -> Plan {
+    plan_with_manifest(existing, None, live, now)
+}
+
+/// [`plan`] with the head manifest's `data_classes`: a column of a child that the manifest makes
+/// stricter than the store does not follow its parent after a reset.
+pub fn plan_with_manifest(
+    existing: &[ColumnRow],
+    manifest: Option<&HashMap<String, DataClass>>,
+    live: &[LiveColumn],
+    now: OffsetDateTime,
+) -> Plan {
     let live: Vec<LiveColumn> = live
         .iter()
         .filter(|l| fits_store(&l.column))
@@ -630,7 +669,7 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
                 .find(|r| r.is_live() && r.column == l.column),
         };
         in_parent
-            && reset_of.is_none_or(follows_after_reset)
+            && reset_of.is_none_or(|old| follows_after_reset(old, manifest))
             && match m {
                 Some((j, true)) => {
                     existing[*j].follows_parent
@@ -844,14 +883,27 @@ pub trait ColumnStore: Send + Sync {
     /// Runs [`plan`] on the rows of the database and the live columns, and writes the new rows,
     /// in one transaction that holds the database's row lock, so two syncs of one database do
     /// not interleave. Returns the rows after the sync and what changed. A database without a
-    /// `databases` row is `404`.
+    /// `databases` row is `404`. `manifest` is that of [`plan_with_manifest`].
+    async fn sync_with(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
+        live: &[LiveColumn],
+        now: OffsetDateTime,
+    ) -> Result<(Vec<ColumnRow>, SyncOutcome)>;
+
+    /// [`ColumnStore::sync_with`] without a manifest, for tests.
+    #[cfg(test)]
     async fn sync(
         &self,
         tenant: TenantId,
         node: NodeId,
         live: &[LiveColumn],
         now: OffsetDateTime,
-    ) -> Result<(Vec<ColumnRow>, SyncOutcome)>;
+    ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
+        self.sync_with(tenant, node, None, live, now).await
+    }
 
     /// Every row of the database (live and dropped), sorted by schema, table and column.
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>>;
@@ -963,16 +1015,17 @@ fn find_live<'a>(rows: &'a mut [ColumnRow], c: &ColumnRef) -> Option<&'a mut Col
 
 #[async_trait]
 impl ColumnStore for MemoryColumnStore {
-    async fn sync(
+    async fn sync_with(
         &self,
         tenant: TenantId,
         node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut all = self.lock();
         let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
-        let p = plan(&existing, live, now);
+        let p = plan_with_manifest(&existing, manifest, live, now);
         all.insert((tenant, node), p.rows.clone());
         Ok((p.rows, p.outcome))
     }
@@ -1345,10 +1398,16 @@ impl DatabaseService {
                 "columns with a name over 63 characters (or empty) get no class row; they count as personal"
             );
         }
+        // Only a column of a child table can follow, so only then the manifest matters.
+        let manifest = if live.iter().any(|l| !l.parents.is_empty()) {
+            Some(crate::privacy::postgres::head_classes(self, tenant, node).await?)
+        } else {
+            None
+        };
         let (rows, outcome) = self
             .deps
             .columns
-            .sync(tenant, node, &live, crate::now())
+            .sync_with(tenant, node, manifest.as_ref(), &live, crate::now())
             .await?;
         if let Err(e) = self.remove_stale_keys(tenant, node, &rows).await {
             // The store holds the truth; the next sync removes the keys (see the module docs).
