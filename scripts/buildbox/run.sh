@@ -171,7 +171,11 @@ exec "$@"
 WRAPPER
     chmod +x "$SYNC.new" && mv "$SYNC.new" "$SYNC"
     ;;
-  release) if ! claimed_by_other "$1"; then rm -f "$CLAIM"; fi ;;
+  release) # under the lock: either `start` sees that the claim is gone, or `kill` sees its token
+    exec 9>"$HOME/w/.$name.lock"
+    flock 9
+    if ! claimed_by_other "$1"; then rm -f "$CLAIM"; fi
+    ;;
   prune) # <token>, stdin: the NUL-separated list of files that the worktree has
     # A call that slept past its claim (a laptop does) must not touch the files of a newer run.
     [[ ${BUILDBOX_SYNC:-} == "$1" ]] || BUILDBOX_SYNC=$1 exec "$SYNC" "$name" "$1" bash -c "$BASH_EXECUTION_STRING" buildbox "$action" "$name" "$1"
@@ -348,9 +352,14 @@ exec /usr/bin/docker "$@"
 WRAPPER
     chmod +x "$D/bin/docker.new" && mv "$D/bin/docker.new" "$D/bin/docker"
     export PATH="$D/bin:$PATH"
-    still_claimed "$token"
-    echo "$token" >"$STARTED"
+    # From here the command starts. See `release` and `kill` for a caller that gives up now.
+    exec 9>"$HOME/w/.$name.lock"
+    flock 9
+    { read -r held _ <"$CLAIM"; } 2>/dev/null || held=""
+    [[ $held == "$token" ]] || { echo "$name: the call that wanted this run is gone; nothing started" >&2; exit 75; }
     rm -f "$RUNFILE" "$PIDFILE"
+    echo "$token" >"$STARTED"
+    exec 9>&-
     mkdir -p "$RUNS"
     ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status}; done || true
     # A session of its own that no connection holds: a signal reaches the whole process group, and
@@ -413,7 +422,13 @@ WRAPPER
     cat -- "$W/$1"
     ;;
   kill) # <run ID or token>: only that run, never a newer one of the same name
-    [[ $(cat "$RUNFILE" 2>/dev/null) != "$1" && $(cat "$STARTED" 2>/dev/null) != "$1" ]] || kill_running
+    if [[ $(cat "$STARTED" 2>/dev/null) == "$1" ]]; then
+      # The caller gave up while its command was about to start: wait for it, then stop it.
+      for _ in $(seq 1 120); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
+      kill_running
+    elif [[ $(cat "$RUNFILE" 2>/dev/null) == "$1" ]]; then
+      kill_running
+    fi
     ;;
   stop)
     kill_running

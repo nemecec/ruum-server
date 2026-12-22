@@ -1749,6 +1749,7 @@ async fn network(c: &Ctx, r: &mut Report, app: Option<&App>) {
     for (name, cont, port) in [
         ("OpenBao (ruum-openbao-1)", "ruum-openbao-1", 8200u16),
         ("Mailpit SMTP (ruum-mailpit-1)", "ruum-mailpit-1", 1025),
+        ("Mailpit web UI (ruum-mailpit-1)", "ruum-mailpit-1", 8025),
         ("Garage S3 (ruum-garage-1)", "ruum-garage-1", 3900),
         ("stack Postgres (ruum-postgres-1)", "ruum-postgres-1", 5432),
     ] {
