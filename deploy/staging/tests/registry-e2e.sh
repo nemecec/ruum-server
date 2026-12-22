@@ -19,7 +19,7 @@ STG="$(cd "$HERE/.." && pwd)"
 ROOT="$(cd "$STG/../.." && pwd)"
 TMP="$(mktemp -d)"
 name="ruum-registry-e2e-$$"
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
+cleanup() { docker rm -f -v "$name" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 image="$(sed -n 's/^  image: \(ghcr.io\/project-zot\/zot-linux-\)amd64:\(v[0-9.]*\)@.*/\1ARCH:\2/p' "$STG/charts/platform/values.yaml")"

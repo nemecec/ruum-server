@@ -14,7 +14,7 @@ work areas are in `docs/STEP1.md`.
 | Security harness | `crates/ruum-testkit` | Tenant isolation suite, permission matrix (13 principals x 93 operations), fixtures, contract checks, mutation check. See `docs/TESTING.md`. |
 | CI | `.github/workflows/` | `ci.yml`: fmt, clippy, tests, migrations, security suites, cargo-deny, contract lint and diff, web. `nightly.yml`: mutation check, strict suites. |
 | Licenses and sources | `deny.toml` | Permissive licenses only; crates.io only; `openssl` banned. |
-| Laptop stack | `deploy/dev/`, `scripts/dev.sh` | Postgres 17 (PostGIS, pgvector), Garage, Zitadel, SpiceDB, NATS, OpenBao, Mailpit, Caddy; Forgejo with `--step4`. See `docs/DEVSTACK.md`. |
+| Laptop stack | `deploy/dev/`, `scripts/dev.sh` | Postgres 17 (PostGIS, pgvector), Garage, Zitadel, SpiceDB, OpenBao, Mailpit, Caddy; Forgejo with `--step4`. See `docs/DEVSTACK.md`. |
 | Web UI | `web/` | React + TypeScript + Vite scaffold. The API types (`web/src/api/schema.d.ts`) are generated from the contract. |
 
 ## How to run it
@@ -57,7 +57,6 @@ All ports bind to `127.0.0.1`. The stack never uses 5433, 8080, 8787 or 8788 (th
 | 3900, 3903 | Garage S3 API, Garage admin API |
 | 8180 | Zitadel |
 | 50051, 8543 | SpiceDB gRPC, SpiceDB HTTP |
-| 4222, 8222 | NATS client, NATS monitoring |
 | 8200 | OpenBao (dev mode) |
 | 8025, 1025 | Mailpit web UI, SMTP |
 | 3001, 2222 | Forgejo HTTP and SSH (only with `--step4`) |

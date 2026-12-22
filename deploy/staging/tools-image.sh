@@ -81,7 +81,7 @@ build() {
     --change 'ENV TF_CLI_CONFIG_FILE=/etc/tofu.rc TF_IN_AUTOMATION=1 TF_INPUT=0 CHECKPOINT_DISABLE=1' \
     --change 'WORKDIR /' --change 'ENTRYPOINT []' --change 'CMD ["bash"]' \
     --change "LABEL org.opencontainers.image.title=ruum-staging-tools org.opencontainers.image.base.name=$TOOLS_BASE_IMAGE" \
-    "$box" "$name" >/dev/null
+    --change 'LABEL ruum.buildbox.run=' "$box" "$name" >/dev/null # not the run that built it (scripts/buildbox/sweep.sh)
   docker rm -f "$box" >/dev/null
   log "built $name ($(docker image inspect -f '{{.Size}}' "$name" | awk '{ printf "%d MB", $1 / 1000000 }'))"
 }

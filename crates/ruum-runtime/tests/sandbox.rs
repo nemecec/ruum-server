@@ -10,7 +10,7 @@
 //! for exactly the expected set of targets.
 //!
 //! Target sets: `RUUM_SANDBOX_FULL=1` (the build server) adds the dev stack (SpiceDB, OpenBao,
-//! NATS, Garage, the platform and data cluster Postgres of the agent) and the host's public
+//! Mailpit, Garage, the platform and data cluster Postgres of the agent) and the host's public
 //! IPv6 address, which are required then. Without it (CI) the targets that exist there run and
 //! are required: the Postgres of `DATABASE_URL`, the data cluster when it runs, the metadata
 //! address, the host (its addresses and through the app bridge), another app, another tenant,
@@ -1154,7 +1154,7 @@ async fn network(c: &Ctx, r: &mut Report) {
                 50051,
             ),
             ("OpenBao (ruum-openbao-1)", "ruum-openbao-1", 8200),
-            ("NATS (ruum-nats-1)", "ruum-nats-1", 4222),
+            ("Mailpit SMTP (ruum-mailpit-1)", "ruum-mailpit-1", 1025),
             ("Garage S3 (ruum-garage-1)", "ruum-garage-1", 3900),
         ] {
             let ip = container_ip(cont, Some("ruum_default"));

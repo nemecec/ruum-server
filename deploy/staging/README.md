@@ -11,7 +11,7 @@ at the end). Nothing in this folder creates a cloud resource unless you run it w
   (TCP 80/443 to NodePorts 30080/30443, proxy protocol); one private network 10.20.0.0/16; one
   firewall, attached when each server is created.
 - CloudNativePG (primary and replica on local disks), WAL and daily base backups to Scaleway with
-  the backup writer key; SpiceDB, Zitadel, NATS JetStream, Mailpit; Caddy as the edge (with the
+  the backup writer key; SpiceDB, Zitadel, Mailpit; Caddy as the edge (with the
   web UI); ruum-server.
 - Zitadel sends email through Scaleway Transactional Email (see "Email"); ruum-server still sends
   to Mailpit inside the cluster.
@@ -155,8 +155,9 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `deploy/staging/release.sh <branch> [<sha>]` | The whole release of one commit of a work branch, from a checkout of that commit ("Releasing a commit", card REL-1): the commit checks, the push, ci and the image builds of the branch, the fast-forward of main, ci and images of main (a dispatch of `images.yml` when no run comes), the platform step, the deploy and the staging checks. It stops at the first failure. |
 | `deploy/staging/deploy.sh <sha>` | Deploys a green commit of main by digest: checks it on the Mac (`gh`), then writes a release request that the deploy controller checks again by itself (`cosign`, GitHub) and runs ("The deploy controller"); `--rollback` to go back to the previous release on purpose, `--rollback-older` stops with the admin path to go back further ("Going back past the previous release"); one deploy at a time (Lease `ruum/ruum-deploy`); `--acme zerossl` to switch the CA. |
 | `deploy/staging/status.sh [--checks]` | What exists, its price, orphans, nodes, pods, backups, deployed commit; with `--checks` also the smoke checks, Zitadel drift and the object storage check (`ruum-server storage-check` in the server pod: one blob and one static file written, read back, the file also through a signed link, and deleted; card S3-EP). |
-| `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP, NATS and Mailpit; the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. A probe without an answer runs again (`NETPOL_PROBE_TRIES`, default 3); a path still without one is an `INFRA` line (the admin tunnel or the API, not a policy result). Every answer of every try counts: a wrong answer in a try that lost the tunnel is a `FAIL` even when a later try answers right. Exit 1 on a wrong answer (`FAIL`), else 2 on an `INFRA` line; 64 on a bad `NETPOL_PROBE_*` setting. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
+| `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP and Mailpit's SMTP port (not its web UI); the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. A probe without an answer runs again (`NETPOL_PROBE_TRIES`, default 3); a path still without one is an `INFRA` line (the admin tunnel or the API, not a policy result). Every answer of every try counts: a wrong answer in a try that lost the tunnel is a `FAIL` even when a later try answers right. Exit 1 on a wrong answer (`FAIL`), else 2 on an `INFRA` line; 64 on a bad `NETPOL_PROBE_*` setting. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
 | `tool.sh bash deploy/staging/ops/gvisor-check.sh [--class-only \| --supervisor-image <image@digest> \| --from-release]` | The gVisor extension on every node; without `--class-only` also a pod of the runtime class gvisor and a control pod on each node (card I-6), the admission rules, the pod read-back, the kubelet PID limit and the sandbox supervisor under gVisor (I620-3: with `--supervisor-image`; with `--from-release`, the platform step's form, the live release's supervisor image, or `SKIP` while the release has the driver off; with neither it fails). A fixed-name probe pod left by an earlier run (its cleanup was lost) is deleted first; when it cannot be removed, the check does not make it. A cluster read (nodes, pod phase, logs, exit code, configz, the live release, a dry run) that fails or answers nothing runs again (`KUBE_READ_TRIES`, default 4; `KUBE_READ_PAUSE`, default 2 s before the second try, doubled for each next one; `KUBE_POLL`, default 2 s between two polls of a pod, `ops/kube-read.sh`, card OPS-8); a read that keeps failing is an `ERROR ... (a cluster read, not a check result)` line with kubectl's last error, never a `FAIL`, and the summary is `INCOMPLETE`. Exit 1 on a `FAIL` (the summary `FAILED`), else 2 on an `ERROR` line; 64 on a bad `KUBE_*` setting. Not read-only (short pods in `ruum-apps`). |
+| `tool.sh bash deploy/staging/ops/nats-remove.sh volume [--delete]` | Once, by hand (card O-NATS): proves that the volume of the removed NATS holds no stream (a read-only pod lists it; any file or stream folder refuses), and with `--delete` deletes the claim and the namespace `nats`. There is no way back. The platform step has already removed the workload ("NATS is gone"). |
 | `deploy/staging/ops/smoke-apps.sh` | The smoke checks of the app runtime (card I-6), on the Mac; also in `status.sh --checks`. |
 | `deploy/staging/ops/report-replicas-check.sh` | The report handoff across two gateway pods (card GW-SHARED): a code made on one pod is redeemed on the other, the preview works on both, a spent code and a frame are refused. Tools container with the admin kubeconfig; `RUUM_REPORT_HOST` (or `STG_SMOKE_REPORT_HOST`) is the host of a public live app; without it SKIP. Files no report. Its requests skip the edge, so they carry an `X-Forwarded-For` of the test address `192.0.2.1` (RFC 5737) themselves. Run it after a release with migration 0045. |
 | `deploy/staging/ops/report-edge-check.sh` | A report request through the edge reaches the gateway with a usable `X-Forwarded-For` (card REPORT-6, backlog T-348): for one filing without a session (401) and one handoff through the public edge the gateway answers that it took the client address from the edge (`Ruum-Report-Address: forwarded`; a full allowance, 429, is no failure), and no gateway pod has logged "a report request came from a local proxy without a usable X-Forwarded-For" since it started. Tools container with the observer kubeconfig; the same `RUUM_REPORT_HOST`; without it SKIP. A rotated log is a NOTE. In `status.sh --checks`; a warning, an unreadable log, a SKIP or no result stops the release. |
@@ -214,7 +215,6 @@ check the files).
 | `ruum/ruum-local-kek` | the key-encryption key of the tenant keys (`kek`: 32 raw bytes, from `STG_RUUM_LOCAL_KEK` of `secrets-init.sh`). `apply.sh` creates it once, immutable, with `kubectl create`; it never replaces it, and it stops on any read error other than "not found", because the tenant keys it wraps would be lost (backlog KEK-1: OpenBao). The value goes from `steps.sh` to `apply.sh` on file descriptor 3, never in a process environment or an argument list | ruum-server (a read-only file, `RUUM_LOCAL_KEK_FILE`); see "Who can read the server Secrets" |
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
-| `nats/nats-auth` | the ruum user's password | NATS |
 | `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry and report routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
 | `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
@@ -576,11 +576,26 @@ step from a checkout before this change: it writes the owner's DSN back into `ru
 (`ruum_app` and its grants stay, unused); then restart ruum-server
 (`deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-server`).
 
+### NATS is gone (card O-NATS, once)
+
+Events of apps run in Postgres, and no code ever used NATS. The first platform step with this
+change uninstalls the helm release `nats/nats` and deletes its Secret (`ops/nats-remove.sh
+workload`), before the platform chart drops the network policies of that namespace. The volume and
+the namespace stay. When the release is good, look and then delete:
+
+```sh
+deploy/staging/tool.sh bash deploy/staging/ops/nats-remove.sh volume            # only the proof
+deploy/staging/tool.sh bash deploy/staging/ops/nats-remove.sh volume --delete   # no way back
+```
+
+Keep the line `STG_NATS_RUUM_PASSWORD` in `secrets.env` until then: a platform step from an older
+commit still needs it. After that, delete the line by hand.
+
 ## Capacity (N-1)
 
 The sum of the memory requests must fit on two nodes, or a node upgrade hangs. Requests in the
 charts: Postgres 2 x 512 MiB, Zitadel 384 MiB, ruum-server 2 x 200 MiB, SpiceDB 128 MiB,
-operators about 300 MiB, NATS 64 MiB, edge 3 x 64 MiB, deploy controller 64 MiB, Mailpit 32 MiB,
+operators about 300 MiB, edge 3 x 64 MiB, deploy controller 64 MiB, Mailpit 32 MiB,
 the app gateway 2 x 64 MiB and the egress proxy 32 MiB (card I-6): about 2.8 GiB plus the system
 pods (sandboxes come on top, each with the runtime class overhead of 64 MiB),
 against about 6.5 GiB allocatable on two cx23. `ops/check-capacity.sh` measures it on the live

@@ -71,6 +71,8 @@
 # - (card REL-2) ops/netpol-probe.sh: a probe without an answer runs again (bounded), a path still
 #   without one is an INFRA line (exit 2), only a wrong answer is a FAIL (tests/netpol-probe.sh:
 #   a fake kubectl and nc);
+# - (card O-NATS) ops/nats-remove.sh: the platform step takes only the workload away; the volume
+#   goes by hand, after a proof that it holds no stream (tests/nats-remove.sh: a fake cluster);
 # - (card SBX-1) ops/first-sandbox-check.sh and testapps/node22-secret: the redaction in the pod's
 #   log and the node's CRI file, the write to /proc/1/fd/1, the launch ledger, the server log, the
 #   hand-made copy (I620-8) and the wake, with a fake kubectl, talosctl and curl
@@ -446,10 +448,18 @@ ok "sshd: forwarding only for ruumtunnel, only to the node ports; no X11, agent 
 if [[ -x /usr/sbin/sshd ]] && command -v ssh-keygen >/dev/null; then
   ssh-keygen -q -t ed25519 -N '' -f "$TMP/hk" </dev/null >/dev/null
   if /usr/sbin/sshd -t -f "$TMP/sshd.conf" -h "$TMP/hk" 2>"$TMP/out"; then ok "sshd -t accepts the sshd config"; else bad "sshd -t"; cat "$TMP/out"; fi
-  eff="$(/usr/sbin/sshd -T -f "$TMP/sshd.conf" -h "$TMP/hk" -C user=ruumtunnel,host=x,addr=192.0.2.1 2>/dev/null)"
-  grep -qx 'allowtcpforwarding local' <<<"$eff" && grep -qx 'forcecommand /bin/false' <<<"$eff" && grep -qx 'permittty no' <<<"$eff" &&
-    /usr/sbin/sshd -T -f "$TMP/sshd.conf" -h "$TMP/hk" -C user=ruumadmin,host=x,addr=192.0.2.1 2>/dev/null | grep -qx 'allowtcpforwarding no' &&
+  # Backlog T-349 (T-36, T-294): OpenSSH 10 prints the keywords in mixed case (AllowTcpForwarding),
+  # and `sshd -T | grep -q` under pipefail fails when grep ends first (SIGPIPE). So: read the whole
+  # output, then compare with the keyword in lower case; the values stay as they are.
+  sshd_settings() { local out; out="$(/usr/sbin/sshd -T -f "$TMP/sshd.conf" -h "$TMP/hk" -C "user=$1,host=x,addr=192.0.2.1" 2>/dev/null)" && lower_keywords <<<"$out"; }
+  lower_keywords() { awk '{ $1 = tolower($1); print }'; }
+  tunnel_rules() { grep -qx 'allowtcpforwarding local' <<<"$1" && grep -qx 'forcecommand /bin/false' <<<"$1" && grep -qx 'permittty no' <<<"$1" && grep -qx 'allowtcpforwarding no' <<<"$2"; }
+  tunnel_rules "$(sshd_settings ruumtunnel)" "$(sshd_settings ruumadmin)" &&
     ok "sshd -T: ruumtunnel forwards locally only, every other user not at all" || bad "sshd -T effective settings"
+  mixed=$'Port 22\nAllowTcpForwarding local\nForceCommand /bin/false\nPermitTTY no'
+  tunnel_rules "$(lower_keywords <<<"$mixed")" "$(lower_keywords <<<'AllowTcpForwarding no')" && ! tunnel_rules "$(lower_keywords <<<"$mixed")" "$(lower_keywords <<<'AllowTcpForwarding yes')" &&
+    ! tunnel_rules "$(lower_keywords <<<"${mixed/\/bin\/false/\/bin\/sh}")" "allowtcpforwarding no" &&
+    ok "the sshd -T check reads the mixed case of OpenSSH 10 and still refuses a wrong value (T-349)" || bad "the sshd -T check misreads OpenSSH 10's output"
 fi
 grep -q 'sshd -t' "$bt" && grep -q 'systemctl reload' "$bt" && grep -q "chown root:root" "$bt" && grep -q 'install -d -o root -g root -m 0755' "$bt" &&
   ok "buildbox-tunnel-user.sh validates with sshd -t before the reload; root-owned key file" || bad "buildbox-tunnel-user.sh order or ownership"
@@ -1745,7 +1755,7 @@ YAML
       docker exec -d "$apisrv" nc -ll -p 9444 -e sleep 600
       sleep 1
       docker exec "$apisrv" pgrep -x nc >/dev/null || bad "the stalled stand-in (nc on 9444) did not start"
-      ( sleep 30; docker rm -f "$apisrv-stall" >/dev/null 2>&1 ) &
+      ( sleep 30; docker rm -f -v "$apisrv-stall" >/dev/null 2>&1 ) &
       wd=$!
       t0=$SECONDS
       out="$(INIT_NAME="$apisrv-stall" PORT_OVERRIDE=9444 init "$TMP/wait-api-6.sh" "$TMP/apica.crt" 2>&1)"; rc=$?
@@ -1753,7 +1763,7 @@ YAML
       [[ $rc == 0 && "$out" == *"the API server did not answer in 6 s"*"Caddy starts anyway"* && $((SECONDS - t0)) -le 10 ]] &&
         ok "a server that never answers: the init container keeps its limit (6 s here, 120 s in the chart) and lets Caddy start" ||
         bad "the init container against a server that never answers (rc $rc, $((SECONDS - t0)) s for a limit of 6 s): $out"
-      docker rm -f "$apisrv" >/dev/null 2>&1
+      docker rm -f -v "$apisrv" >/dev/null 2>&1
     else
       bad "could not start the stand-in API server: $(head -3 "$TMP/apisrv.err")"
     fi
@@ -2548,7 +2558,7 @@ if [[ $have_docker == 1 ]]; then
     expect 1 "... and ruum_app cannot write it again" pq -d ruum -c "set role ruum_app" -c "insert into _sqlx_migrations values (3, true)"
     pq -d postgres -c "grant ruum to ruum_app" >/dev/null
     expect 3 "the grants fail when ruum_app is a member of ruum (it would have the owner's rights)" pgrants
-    docker rm -f "$pgc" >/dev/null 2>&1
+    docker rm -f -v "$pgc" >/dev/null 2>&1 # -v: its data is an anonymous volume (card OPS-10)
   else
     echo "== runtime role grants: skipped (postgres:17 did not start: $(head -c 200 "$TMP/pg.err"))"
   fi
@@ -2973,7 +2983,7 @@ grep -q 'STG_RUUM_LOCAL_KEK' <<<"$(sed -n '/^set -euo pipefail$/,/^HERE=/p' "$ST
 { sed -n '/^UNEXPORTED_SECRET_NAMES=/p' "$STG/steps.sh"; sed -n '/^read_secrets() {$/,/^}$/p' "$STG/steps.sh"; } >"$TMP/rs.sh"
 rs_out="$(STG_RUUM_LOCAL_KEK=stale line=stale name=stale allowed=stale bash -c 'export line name allowed; 
   . "$1"
-  printf "STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n__END__\n" "$2" | { read_secrets STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD; [[ "$STG_RUUM_LOCAL_KEK" == "$2" ]] && echo held; env | grep -c -e "$2" -e "^STG_RUUM_LOCAL_KEK=" -e "$3" || true; env | grep -c "^STG_NATS_RUUM_PASSWORD=pw$" || true; }' _ "$TMP/rs.sh" "$kv" "$kraw")"
+  printf "STG_RUUM_LOCAL_KEK=%s\nSTG_PG_SPICEDB_PASSWORD=pw\n__END__\n" "$2" | { read_secrets STG_RUUM_LOCAL_KEK STG_PG_SPICEDB_PASSWORD; [[ "$STG_RUUM_LOCAL_KEK" == "$2" ]] && echo held; env | grep -c -e "$2" -e "^STG_RUUM_LOCAL_KEK=" -e "$3" || true; env | grep -c "^STG_PG_SPICEDB_PASSWORD=pw$" || true; }' _ "$TMP/rs.sh" "$kv" "$kraw")"
 [[ "$rs_out" == $'held\n0\n1' ]] && ok "steps.sh read_secrets holds the KEK unexported (no child environment has it) and still exports the others" ||
   bad "steps.sh read_secrets: the KEK is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
 # Kimi review of REPORT-5, finding 1: the gateway's telemetry credential reaches apply.sh on file
@@ -3029,10 +3039,10 @@ for t in grep tail tr head openssl; do
   chmod +x "$TMP/envspy/$t"
 done
 { sed -n '/^stg_secret() {$/,/^}$/p' "$STG/lib.sh"; sed -n '/^stg_secret_stream() {$/,/^}$/p' "$STG/lib.sh"; } >"$TMP/stream.sh"
-printf 'STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n' "$kv" >"$TMP/spy-secrets.env"
+printf 'STG_RUUM_LOCAL_KEK=%s\nSTG_PG_SPICEDB_PASSWORD=pw\n' "$kv" >"$TMP/spy-secrets.env"
 : >"$TMP/envspy.out"
 n=n v=v line=line value=value name=name ENVSPY_OUT="$TMP/envspy.out" STG_SECRETS="$TMP/spy-secrets.env" PATH="$TMP/envspy:$PATH" \
-  bash -c 'export n v line value name; . "$1"; stg_secret_stream STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD STG_ACME_EMAIL >/dev/null' _ "$TMP/stream.sh"
+  bash -c 'export n v line value name; . "$1"; stg_secret_stream STG_RUUM_LOCAL_KEK STG_PG_SPICEDB_PASSWORD STG_ACME_EMAIL >/dev/null' _ "$TMP/stream.sh"
 [[ -s "$TMP/envspy.out" ]] && ! grep -qF "$kv" "$TMP/envspy.out" &&
   ok "lib.sh stg_secret_stream hands the KEK to no child environment, also with its locals exported by the caller" || bad "lib.sh stg_secret_stream leaks the KEK into a child environment"
 cp /dev/null "$TMP/spy-init.env"
@@ -3212,7 +3222,7 @@ if [[ $have_docker == 1 ]]; then
     expect 0 "ruum_gateway executes ruum_gateway_visit_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_visit_sweep()"
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants
-    docker rm -f "$pgc" >/dev/null 2>&1
+    docker rm -f -v "$pgc" >/dev/null 2>&1 # -v: its data is an anonymous volume (card OPS-10)
   else
     echo "== gateway role grants: skipped (postgres:17 did not start: $(head -c 200 "$TMP/pg.err"))"
   fi
@@ -3230,6 +3240,16 @@ bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
 # Card REL-2: the netpol probe's retries and infrastructure errors (ops/netpol-probe.sh).
 echo "== netpol probe retries (card REL-2)"
 bash "$HERE/netpol-probe.sh" || bad "netpol-probe: tests/netpol-probe.sh failed (above)"
+# Card O-NATS: NATS is off the platform; ops/nats-remove.sh takes its workload away in the platform
+# step, before the platform chart drops its network policies, and its volume only by hand.
+echo "== NATS off staging (card O-NATS)"
+bash "$HERE/nats-remove.sh" || bad "nats-remove: tests/nats-remove.sh failed (above)"
+nats_left="$(grep -rilE 'nats/nats|NATS_(CHART|RUUM|URL)|nats-auth|nats\.nats' "$STG" "$ROOT/deploy/dev" "$ROOT/scripts" --include=* 2>/dev/null | grep -vE '/(ops|tests)/nats-remove\.sh$|/tests/run\.sh$|/README\.md$' || true)"
+[[ -z "$nats_left" ]] && ! grep -q 'NATS' <<<"$(bash "$STG/secrets-push.sh" --list)" && ! grep -q 'NATS' "$STG/secrets-init.sh" "$STG/steps.sh" &&
+  ok "nothing installs NATS, and its password is in no secret list" || bad "NATS is still in: $nats_left"
+nr="$(grep -nF 'bash "$STG/ops/nats-remove.sh" workload' "$STG/k8s/apply.sh" | cut -d: -f1)" nh="$(grep -nE '^helmfile ' "$STG/k8s/apply.sh" | head -1 | cut -d: -f1)"
+[[ -n "$nr" && -n "$nh" && "$nr" -lt "$nh" ]] && ! grep -v '^ *#' "$STG/k8s/apply.sh" | grep -q 'nats-remove.sh" volume' &&
+  ok "apply.sh removes the NATS workload before the platform chart, and never its volume" || bad "apply.sh: the NATS workload does not go before the first helmfile call, or its volume goes too"
 # Card SBX-1: the first-sandbox checks (ops/first-sandbox-check.sh, README "Turning the Kubernetes
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"

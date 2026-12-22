@@ -46,7 +46,7 @@ controls connect from the host (or a spike container) to the same addresses and 
    `--security-opt no-new-privileges`, a non-root user, the default seccomp profile, CPU, memory
    and process limits, one `internal: true` network per app created with
    `-o com.docker.network.bridge.inhibit_ipv4=true`, no Docker socket) cannot reach the
-   platform Postgres, the data cluster, SpiceDB, OpenBao, NATS, Garage, the metadata address, the
+   platform Postgres, the data cluster, SpiceDB, OpenBao, Mailpit, Garage, the metadata address, the
    Docker socket, the host or another app's network, and reaches the internet only through the
    egress proxy (`gw egress`), which refuses private, link-local and platform addresses and the
    host's public addresses (`EGRESS_DENY`: addresses or CIDR prefixes, checked on the IPv4 form of

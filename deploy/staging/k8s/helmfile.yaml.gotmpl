@@ -7,8 +7,6 @@ repositories:
     url: https://cloudnative-pg.github.io/charts
   - name: zitadel
     url: https://charts.zitadel.com
-  - name: nats
-    url: https://nats-io.github.io/k8s/helm/charts
 
 helmDefaults:
   wait: true
@@ -63,13 +61,6 @@ releases:
         # One /32 per node (apply.sh, registry-node-sources.jq): a JSON list.
         registry:
           nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}
-
-  - name: nats
-    namespace: nats
-    chart: nats/nats
-    version: {{ requiredEnv "NATS_CHART_VERSION" }}
-    values:
-      - values/nats.yaml
 
   - name: zitadel
     namespace: auth
