@@ -346,6 +346,10 @@ impl DatabaseEngine for MemoryEngine {
         self.run(db, |db| conn::catalog(&db.conn)).await
     }
 
+    async fn view_definitions(&self, db: &DatabaseRef) -> Result<Vec<ViewDefinition>, EngineError> {
+        self.run(db, |db| conn::view_definitions(&db.conn)).await
+    }
+
     async fn size_bytes(&self, db: &DatabaseRef) -> Result<u64, EngineError> {
         self.run(db, |db| conn::size_bytes(&db.conn)).await
     }
