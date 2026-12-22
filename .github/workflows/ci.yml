@@ -369,6 +369,10 @@ jobs:
           # The sign-in test through the mock provider must run, not skip.
           RUUM_E2E_SSO_MOCK: required
         run: scripts/e2e_browser.sh
+      # Card CONSENT-1: an app with a server sets no cookie in a real browser. The browser suite has
+      # no sandboxes, so a test of the gateway stands a server behind it.
+      - name: An app with a server in a real browser
+        run: cargo test -p ruum-gateway --test no_cookie --locked -- --ignored
       - name: Keep the report and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

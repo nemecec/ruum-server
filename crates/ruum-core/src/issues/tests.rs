@@ -1849,7 +1849,35 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         reopened.raw_copy_hold_until.unwrap() <= reopened.created_at + reports::MAX_RAW_COPY_HOLD
     );
 
-    // Close again, then sweep before 30 days (keeps email) and after 30 days (deletes email).
+    // The reporter shares a value while the issue is open.
+    let reveal = reports::StoredReveal {
+        values: vec![json!("kati@example.test")],
+        pseudonyms: vec![],
+        allow_agents: false,
+    };
+    w.s.issues
+        .store()
+        .apply_reveal_decision(super::store::RevealDecisionWrite {
+            tenant: w.team.id,
+            issue_node_id: issue.node.id,
+            request_id: None,
+            allowed: vec!["customer".into()],
+            refused: vec![],
+            revealed_entries: [("customer".to_string(), reveal)].into(),
+            now,
+            expected_decision_gen: reopened.decision_gen,
+        })
+        .await
+        .unwrap();
+    let open =
+        w.s.issues
+            .sweep_reports(&w.s, now + time::Duration::days(400))
+            .await
+            .unwrap();
+    assert_eq!(open.values_deleted, 0, "an open issue keeps the values");
+
+    // Close again, then sweep before 30 days (keeps email and values) and after 30 days (deletes
+    // both).
     w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
         .await
         .unwrap();
@@ -1858,7 +1886,7 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
             .sweep_reports(&w.s, now + time::Duration::days(29))
             .await
             .unwrap();
-    assert_eq!(s1.emails_deleted, 0);
+    assert_eq!((s1.emails_deleted, s1.values_deleted), (0, 0));
     let still_there =
         w.s.issues
             .store()
@@ -1870,13 +1898,19 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         still_there.reporter_email.as_deref(),
         Some("reporter@example.test")
     );
+    assert!(
+        still_there
+            .revealed
+            .to_string()
+            .contains("kati@example.test")
+    );
 
     let s2 =
         w.s.issues
             .sweep_reports(&w.s, now + time::Duration::days(31))
             .await
             .unwrap();
-    assert_eq!(s2.emails_deleted, 1);
+    assert_eq!((s2.emails_deleted, s2.values_deleted), (1, 1));
     let gone =
         w.s.issues
             .store()
@@ -1886,6 +1920,7 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
             .unwrap();
     assert!(gone.reporter_email.is_none());
     assert!(gone.reporter_email_delete_at.is_none());
+    assert_eq!(gone.revealed, json!({}));
 
     // An open report's hold also ends after 30 days via sweep.
     let token2 = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);

@@ -109,8 +109,10 @@ A request without `Ruum-User`, or with a refused token, gets `401` with
 read `X-Forwarded-User`, `Authorization` or any other header for it.
 
 A public app lets in visitors without sign-in with `ruumUser({ allowAnonymous: true })`. The
-gateway still sends a token for them (`sub: anonymous:<visit>`), so the header is still required;
-`user.anonymous` is `true`.
+gateway still sends a token for them (`sub: anonymous:<id>`), so the header is still required;
+`user.anonymous` is `true`. The ID is new for each request, because Ruum sets no cookie for a
+visit: never keep anything under it. To know such a visitor again (a basket), set a cookie of your
+own; you decide whether you must ask the visitor first.
 
 The user object: `sub`, `tenant`, `roles`, `node_roles`, `actor`, `actorKnown`, `anonymous`, and
 when present `name`, `email`, `locale`, `on_behalf_of`, plus `claims` (all claims, read-only).

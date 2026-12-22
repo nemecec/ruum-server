@@ -785,6 +785,46 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     ).toBeInTheDocument()
   })
 
+  // Card CONSENT-1: the paragraph for the privacy notice says what the settings do.
+  it('shows the privacy notice before an app becomes public', async () => {
+    approve(true)
+    const { user } = renderApp(`${app}/settings`)
+    await user.click(await screen.findByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await dialog('Open Garden planner to everyone on the internet?')
+    const text = await within(d).findByRole<HTMLTextAreaElement>('textbox', { name: 'Paragraph for your privacy notice' })
+    expect(text.value).toMatch(/^This app runs on Ruum\. .* These records set no cookie\. .* after at most 30 days\. /)
+    expect(text.value).not.toContain('If you agree')
+    expect(within(d).getByText(/^Cookies and other storage that your app's own code sets are your responsibility\./)).toBeInTheDocument()
+  })
+
+  it('changes what the app records, and the paragraph with it', async () => {
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Errors and privacy' })).closest('section, .ui-card') as HTMLElement
+    const text = await within(card).findByRole<HTMLTextAreaElement>('textbox', { name: 'Paragraph for your privacy notice' })
+    const save = within(card).getByRole('button', { name: 'Save choices' })
+    expect(within(card).getByRole('radio', { name: 'Errors only (recommended)' })).toBeChecked()
+    expect(save).toBeDisabled()
+    await user.click(within(card).getByRole('radio', { name: /^Errors, clicks and failed requests/ }))
+    await user.selectOptions(within(card).getByLabelText('Encrypted copy of original details'), '7')
+    expect(text.value).toContain('If you agree, Ruum also records the buttons you press')
+    expect(text.value).toContain('keeps the original details for 7 days')
+    expect(within(card).getByText(/^The paragraph is for the choices above\./)).toBeInTheDocument()
+    await user.click(within(card).getByRole('button', { name: 'Copy Paragraph for your privacy notice' }))
+    expect(await navigator.clipboard.readText()).toBe(text.value)
+    await user.click(save)
+    expect(await screen.findByText('Saved.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ telemetry_mode: 'full', raw_copy_days: 7 })
+  })
+
+  it('gives no paragraph with a made-up number of days', async () => {
+    delete db.limits[ids.team].limits.apps
+    renderApp(`${app}/settings`)
+    expect(await screen.findByText(/^Couldn't load how long records are kept/)).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Paragraph for your privacy notice' })).not.toBeInTheDocument()
+  })
+
   it('names app.yaml public_role in the manifest note and applies it on one-click Open to everyone', async () => {
     approve(true)
     const s = appState(appIds.app)

@@ -1867,6 +1867,29 @@ fn fake_lgtm(url: &str, timeout: Duration) -> LgtmStore {
     .unwrap()
 }
 
+/// Backlog T-323: a deletion names the end time, and a refusal is an error (the sweep tries
+/// again).
+#[tokio::test]
+async fn a_deletion_of_old_logs_asks_loki_and_reports_a_refusal() {
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = paths.clone();
+    let (url, _) = fake_store(move |p| {
+        let mut all = seen.lock().unwrap();
+        all.push(p.to_owned());
+        let status = if all.len() == 1 { 204 } else { 500 };
+        (status, FakeBody::Full(vec![]))
+    })
+    .await;
+    let store = fake_lgtm(&url, Duration::from_secs(5));
+    let before = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let tenant = TenantId::new();
+    store.expire_logs(tenant, before).await.unwrap();
+    assert!(store.expire_logs(tenant, before).await.is_err());
+    let first = paths.lock().unwrap()[0].clone();
+    assert!(first.starts_with("/loki/api/v1/delete?query="), "{first}");
+    assert!(first.ends_with("&start=1&end=1800000000"), "{first}");
+}
+
 /// Kimi run 13 finding 2: a store answer over the read cap is refused, whether it declares
 /// its length or not; a valid answer under the cap is read.
 #[tokio::test]
@@ -2180,6 +2203,50 @@ async fn privacy_suite_passes_on_the_real_stores() {
     report.assert_ok();
     super::raw::record_cases(store, None).await;
     assert!(report.cases.len() >= 25, "{} cases", report.cases.len());
+}
+
+/// Backlog T-323: Loki deletes a tenant's old log records and no others.
+#[tokio::test]
+#[ignore = "needs the telemetry stores: scripts/dev.sh up --apps (build server: RUUM_TELEMETRY_REQUIRE_STORES=1)"]
+async fn loki_shows_no_expired_record() {
+    let Some(store) = real_store() else { return };
+    let now = crate::now();
+    let (a, b) = (identity(Environment::Live), identity(Environment::Live));
+    let log = |source: SourceIdentity, hours: i64| StoredLog {
+        source,
+        time: now - time::Duration::hours(hours),
+        severity: Severity::Error,
+        template: Some(format!("made {hours} hours ago")),
+        text: None,
+        fields: vec![],
+        attributes: vec![],
+    };
+    for source in [a, b] {
+        let logs = vec![log(source, 40), log(source, 1)];
+        let batch = ClassifiedBatch {
+            logs,
+            ..Default::default()
+        };
+        store.write(&source, batch).await.unwrap();
+    }
+    let left = async |t: TenantId| {
+        let f = TelemetryFilter::default();
+        store.read(t, &f).await.unwrap().logs.len()
+    };
+    let wait = async |t: TenantId, want: usize| {
+        for _ in 0..90 {
+            if left(t).await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        false
+    };
+    assert!(wait(a.tenant, 2).await && wait(b.tenant, 2).await);
+    let before = now - time::Duration::hours(24);
+    store.expire_logs(a.tenant, before).await.unwrap();
+    assert!(wait(a.tenant, 1).await, "the old record still shows");
+    assert_eq!(left(b.tenant).await, 2, "another tenant lost a record");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

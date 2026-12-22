@@ -97,6 +97,8 @@ pub struct UserTokenSigner {
     /// The key of the report limits' address buckets (card REPORT-LIM, backlog T-233), derived
     /// from the seed in its own domain.
     report_address_key: [u8; 32],
+    /// The key of the trace proofs (card CONSENT-1), derived from the seed in its own domain.
+    trace_proof_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -146,6 +148,7 @@ impl UserTokenSigner {
                 blake3::derive_key("ruum-gateway 2026-12 visit map key v1", &seed),
             ),
             report_address_key: blake3::derive_key("ruum-gateway 2026-12 report address v1", &seed),
+            trace_proof_key: blake3::derive_key("ruum-gateway 2026-12 trace proof v1", &seed),
         })
     }
 
@@ -190,6 +193,11 @@ impl UserTokenSigner {
     /// and never the sealing key.
     pub(crate) fn report_address_key(&self) -> [u8; 32] {
         self.report_address_key
+    }
+
+    /// The key of the trace proofs ([`crate::session::trace_proof`]).
+    pub(crate) fn trace_proof_key(&self) -> &[u8; 32] {
+        &self.trace_proof_key
     }
 
     pub fn issuer(&self) -> &str {

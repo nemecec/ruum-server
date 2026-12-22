@@ -210,6 +210,30 @@ pub fn too_large(look: Look) -> Response {
     )
 }
 
+/// Sends a window on to `to`. A page and not a redirect: an app's `form-action` policy also holds
+/// for the redirect of a form, and would stop the visitor here (card CONSENT-1).
+pub fn go_to(look: Look, to: &str) -> Response {
+    let to = escape(to);
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Ruum</title>\
+         <meta http-equiv=\"refresh\" content=\"0;url={to}\">\
+         <p><a href=\"{to}\" rel=\"noreferrer\">{to}</a></p>"
+    );
+    let mut r = Response::new(Body::from(body));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    security_headers(h, look.0, look.1);
+    r
+}
+
 /// The "moved" page of a former app address (card ADDR-1): a plain link to `to`, the root of
 /// another app of the same tenant that the tenant chose. `200` for `GET` and `HEAD`, `410` for
 /// every other method: no request is forwarded and nothing redirects on its own, so a body or a

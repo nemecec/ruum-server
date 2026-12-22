@@ -978,12 +978,13 @@ learns about errors only when a person complains ships broken apps.
   console errors, failed requests and Core Web Vitals. Always on in previews. In live apps a
   **privacy-aware mode is on by default**: errors and Web Vitals only; end users only as pairwise
   pseudonyms; no IP addresses stored; URLs without query strings; no request bodies, cookies or
-  form values; PII scrubbed. It needs no cookies of its own, and Ruum gives the app author a
-  ready paragraph for the app's privacy notice. The **full mode** (breadcrumbs of user actions,
-  failed request details, performance traces) is offered with one click at the first publish and
-  in the app's settings, with a plain explanation of what it records. It starts for a visitor only
-  after that visitor agrees (decision 0011-7; also: no visit cookie for a plain page, 0011-5; not
-  built yet, card CONSENT-1).
+  form values; PII scrubbed. It uses no cookie and no other storage in the browser: a random code
+  in the page's memory links the errors of one page. Ruum gives the app author a ready paragraph
+  for the app's privacy notice, in the settings and before the app becomes public. The **full
+  mode** (breadcrumbs of user actions, failed request details, performance traces) is offered in
+  the app's settings, with a plain explanation of what it records. It starts only after the visitor
+  agrees: Ruum asks with an equal Yes and No, or the app's own consent dialog passes the answer
+  (decision 0011-5 and 0011-7).
 - **Source maps** are uploaded at build time and kept private, so a minified stack trace shows
   `src/PlantList.tsx:42`.
 - **Issues:** errors are grouped by fingerprint (type and top frames) into issues with a count,

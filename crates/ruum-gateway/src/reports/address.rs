@@ -1,7 +1,7 @@
 //! The client address of a report request and its buckets (card REPORT-LIM, backlog T-233).
 //!
-//! An anonymous visitor's own allowance was a per-cookie allowance: the gateway accepts any
-//! well-formed `__Host-ruum_visit` value, and it gives a new one to every request without it, so a
+//! An anonymous visitor's own allowance is a per-cookie allowance: the gateway accepts any
+//! well-formed `__Host-ruum_page` value, and a request without it has no allowance of its own, so a
 //! client that sends a fresh cookie each time got a fresh allowance and could use up the public
 //! app's report budget alone. A client cannot choose its address so freely. So an anonymous
 //! visitor of an app also counts in the buckets of its address:

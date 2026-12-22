@@ -183,7 +183,7 @@ AI-written code is untrusted code (design 9.5). Eight rules, each with a test:
    without the list, on port 443.
 3. **The gateway checks every request** (`contracts/apps/gateway.openapi.yaml`): `use` for live,
    `open_preview` for previews. It removes `Ruum-*` headers, its own cookies (`__Host-ruum_app`,
-   `__Host-ruum_visit`), partner keys and agent tokens from the forwarded request, drops an
+   `__Host-ruum_page`), partner keys and agent tokens from the forwarded request, drops an
    incoming `traceparent` (new trace, the old one as a span link), drops an app's `Set-Cookie`
    for any `ruum` name, and adds a fresh `Ruum-User` token (at most 60 s, EdDSA, a key set apart
    from the API keys). The app session is bound to the app node ID and the environment, not only
@@ -956,6 +956,15 @@ build and deploy events ──────────────────�
   (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`). The API process classifies the batch and writes it
   through the Collector, so the API role holds the Collector token too (the processor is no
   longer the only writer). Browser field names never enter the seen-field list (backlog P-182).
+- **No cookie without a use (card CONSENT-1; the person's decisions 5 and 7 of 2026-12-22)**: the
+  gateway sets no cookie for a page, an app with a server or telemetry. The script links the
+  records of one page by a random code in the page's memory; pages of one person are not linked,
+  so the user count of an issue counts the **pages** of visitors without sign-in. A page proves its
+  traces with a value in `Server-Timing` (`gateway.openapi.yaml`, "Visits"). An anonymous visitor's
+  `sub` in `Ruum-User` is new for each request. The full mode starts after the visitor's yes (the
+  script's question, or `ruum.recording(yes)` from the app's own dialog); the gateway drops
+  full-mode events of a live app without it. The settings show the paragraph for the app's privacy
+  notice, and so does each step that makes an app public.
 - **Access**: `edit` on the app; every API answer marks log text as untrusted. Every filter of the
   read operations is escaped into the store's query language by the server, which builds the
   selector (tenant, app, environment); no LogQL, PromQL or TraceQL is passed through.
@@ -968,9 +977,12 @@ build and deploy events ──────────────────�
   parent issue).
 - **Source maps** come in the archive (`telemetry.source_maps`), are stored privately and never
   served; the error pipeline maps frames before storage.
-- **Retention** by plan (`AppPlanLimits.telemetry_days`); the storage tenant of a Ruum tenant is
-  deleted with the tenant. Neither is built yet (T-323, T-453). The audit log, the journal and the query log
-  have times of their own (decision 0011-1).
+- **Retention** by plan (`AppPlanLimits.telemetry_days`): once a day `telemetry::retention` deletes
+  each tenant's log records (backend and browser) one day before they reach the limit, through
+  Loki's deletion requests (T-323). Metrics and traces end with the stores' own retention for all
+  tenants, which must not be longer than the longest plan. The storage tenant of a Ruum tenant is
+  deleted with the tenant (not built yet, T-453). The audit log, the journal and the query log have times of
+  their own (decision 0011-1).
 
 ## Issues and reports (design 9.7)
 
@@ -989,15 +1001,17 @@ do not federate in the first version of federation (typed nodes are read-only pl
   (`https://ruum.space/report`) as a top-level window. The page gets a report session through a
   handoff by the gateway (a one-time code bound to the app, the deployment, the app session or
   the gateway-issued visit, and a state cookie of the page), then reads the preview and sends the
-  choices to `/.ruum-report/v1/` with a CSRF token that the app origin never sees. The gateway
-  issues the visit ID and keeps a visit-to-trace map; records are attached only through that map,
-  never through a client's `visit_id` or `trace_id`. It applies the reporter's choices per
+  choices to `/.ruum-report/v1/` with a CSRF token that the app origin never sees. The report is
+  about the page whose button was pressed: the press sets the page's cookie (15 minutes, removed by
+  the handoff). The gateway keeps a map from a page to the traces it proved; records are attached
+  only through that map, never through a `trace_id` that a client only names. It applies the reporter's choices per
   `personal` field (`include` / `pseudonymise` / `remove`), holds the raw copies of the visit
   until the issue closes (at most 30 days), and makes the issue from the app's bug template.
   Non-members get a receipt token (`/r#<token>` on the platform origin, at least 128 random bits;
   `resolveIssueReceipt`, `decideIssueReveal`; the actor of a decision is `issue_receipt`). Public
-  apps rate-limit reports per visitor and app. `reporter_email` is deleted 30 days after the issue
-  closes.
+  apps rate-limit reports per visitor and app. `reporter_email` and the values that
+  the reporter shared are deleted 30 days after the issue closes (the person's decision 6 of
+  2026-12-22).
 - **Receipts as built (X-2, run 26)**: receipt tokens are stored as hashes; the public receipt
   paths answer with `Cache-Control: no-store` and are limited to 30 requests a minute per client;
   a receipt lives 90 days (backlog P-186); the system lookup `ruum_issue_receipt_lookup`
@@ -1044,7 +1058,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
   signed-in visitor's bucket follows the pairwise subject. An anonymous visitor also counts by
   its client address (60 handoffs and 20 reports an hour per IPv4 address or IPv6 /64, 120 and
   40 per IPv6 /48; the peer, or the last `X-Forwarded-For` address of a local proxy), so a fresh
-  visit cookie gives no fresh allowance (T-233); the store keeps a keyed hash of the address,
+  page cookie gives no fresh allowance (T-233); the store keeps a keyed hash of the address,
   never the address. Codes and report sessions have a share per workspace (1,000 of 20,000, so
   20 workspaces must hold their whole share to fill a map); a full map lets go only the
   requester's own oldest entry, or refuses only the requester (`429`), never another workspace's
@@ -2045,7 +2059,7 @@ which is run 38's own intended state.
 |---|---|
 | Owns | `crates/ruum-gateway/` (new crate, a binary of its own; decision 0006-1), `deploy/dev/caddy/` changes for `*.ruumapps.localhost` and the `/.ruum-report/` route of the platform origin |
 | Implements | `contracts/apps/gateway.openapi.yaml`, `user-token.schema.json` |
-| Notes | Host to app and deployment lookup (a narrow system lookup with a cache fed by the journal), the `use` and `open_preview` checks (SpiceDB, with a few seconds of cache per visitor and app), the app session (`__Host-ruum_app`, bound to app and environment), visits (`__Host-ruum_visit` and the visit-to-trace map), header and cookie cleaning both ways, the user token, static files from Garage, the browser script, the report origin, WebSockets, rate limits, partner API keys, custom domains with certificates from the edge's on-demand TLS (production: Caddy with `tls-ask`, ACME keys only in the `edge` namespace, so the gateway holds no keys, decision 0006-1; the laptop uses Caddy's local CA; run 25 integration, provisional). Scale to zero wakes the app through the driver and holds the request. No tenant keys. |
+| Notes | Host to app and deployment lookup (a narrow system lookup with a cache fed by the journal), the `use` and `open_preview` checks (SpiceDB, with a few seconds of cache per visitor and app), the app session (`__Host-ruum_app`, bound to app and environment), the visits (one page each, without a cookie; card CONSENT-1) and their traces, header and cookie cleaning both ways, the user token, static files from Garage, the browser script, the report origin, WebSockets, rate limits, partner API keys, custom domains with certificates from the edge's on-demand TLS (production: Caddy with `tls-ask`, ACME keys only in the `edge` namespace, so the gateway holds no keys, decision 0006-1; the laptop uses Caddy's local CA; run 25 integration, provisional). Scale to zero wakes the app through the driver and holds the request. No tenant keys. |
 
 ### 5. Telemetry
 

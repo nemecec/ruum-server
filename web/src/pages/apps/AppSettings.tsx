@@ -54,6 +54,7 @@ import {
   type RoleGrant,
 } from './api'
 import { AppErrorNote } from './AppError'
+import { PrivacyCard, PublicPrivacy } from './AppPrivacy'
 
 export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => void }) {
   const { tenant } = useTenant()
@@ -67,6 +68,11 @@ export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => 
         key={`${app.node.id}:${app.settings.access ?? 'platform'}:${app.settings.public_role ?? ''}`}
         app={app}
         publicApproved={approval?.public_apps}
+        onChanged={onChanged}
+      />
+      <PrivacyCard
+        key={`privacy:${app.node.id}:${app.settings.telemetry_mode ?? ''}:${app.settings.raw_copy_days ?? 0}`}
+        app={app}
         onChanged={onChanged}
       />
       <RolesCard app={app} />
@@ -212,6 +218,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
           <>
             <Text>{t('apps.settings.public.text')}</Text>
             <Text>{wantedRole ? t('apps.settings.publicRole.role', { role: wantedRole }) : t('apps.settings.publicRole.none')}</Text>
+            <PublicPrivacy app={app} />
           </>
         ) : null}
         <AppErrorNote error={error} space={tenant.name} />
@@ -346,9 +353,14 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
         <ConfirmDialog
           title={t('apps.settings.public.title', { app: app.node.name })}
           message={
-            effectivePublicRole
-              ? t('apps.settings.public.textWithRole', { role: effectivePublicRole })
-              : t('apps.settings.public.textNoRole')
+            <Stack gap={3}>
+              <Text>
+                {effectivePublicRole
+                  ? t('apps.settings.public.textWithRole', { role: effectivePublicRole })
+                  : t('apps.settings.public.textNoRole')}
+              </Text>
+              <PublicPrivacy app={app} />
+            </Stack>
           }
           confirmLabel={t('apps.settings.public.confirm')}
           onClose={() => setConfirm(false)}

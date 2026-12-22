@@ -1367,6 +1367,34 @@ impl TelemetryStore for LgtmStore {
         })
     }
 
+    /// A deletion request of Loki (its compactor needs `retention_enabled` and
+    /// `delete_request_store`). Loki leaves the records out of every answer at once and deletes
+    /// them from its files in a later compaction.
+    async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/loki/api/v1/delete",
+                Self::base(&self.cfg.loki_url)
+            ))
+            .header(TENANT_HEADER, tenant_header(tenant))
+            .query(&[
+                ("query", "{service_name=~\".+\"}".to_owned()),
+                ("start", "1".to_owned()),
+                ("end", before.unix_timestamp().to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|_| store_error("Loki cannot be reached (delete)"))?;
+        if !res.status().is_success() {
+            return Err(store_error(&format!(
+                "Loki refused a deletion with status {}",
+                res.status().as_u16()
+            )));
+        }
+        Ok(())
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let limit = f.limit.unwrap_or(MAX_READ).min(MAX_READ);
         let want = |s: Signal| f.signal.is_none_or(|w| w == s);

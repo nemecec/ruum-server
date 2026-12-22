@@ -1434,6 +1434,111 @@
       "tone": "calm",
       "maxLength": 16
     },
+    "apps.privacy": {
+      "description": "App page, Settings tab. Heading of the card about what the app records of its visitors.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.privacy.mode": {
+      "description": "Legend of the two choices of the recording mode.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.privacy.mode.privacy": {
+      "description": "Radio: the privacy mode, the default.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.privacy.mode.privacyHelp": {
+      "description": "Help under the radio \"Errors only\".",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.privacy.mode.full": {
+      "description": "Radio: the full mode.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.privacy.mode.fullHelp": {
+      "description": "Help under the radio of the full mode.",
+      "tone": "calm",
+      "maxLength": 260
+    },
+    "apps.privacy.raw": {
+      "description": "Label of the select: how many days the encrypted raw copy of personal values stays.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.privacy.raw.help": {
+      "description": "Hint of the select \"Encrypted copy of original details\".",
+      "tone": "calm",
+      "maxLength": 240
+    },
+    "apps.privacy.raw.off": {
+      "description": "Option: no raw copy.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.privacy.raw.days": {
+      "description": "Option: the days that the raw copy stays.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.privacy.notice": {
+      "description": "Label of the field with the ready paragraph and a Copy button.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.privacy.notice.failed": {
+      "description": "Shown when the plan limits are missing.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.privacy.notice.unsaved": {
+      "description": "Shown under the paragraph while the form has unsaved changes.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.privacy.notice.errors": {
+      "description": "First part of the paragraph that the app's owner copies into the privacy notice of the app. \"You\" is the visitor of the app.",
+      "tone": "calm",
+      "maxLength": 480
+    },
+    "apps.privacy.notice.full": {
+      "description": "Part of the same paragraph, only for the full mode.",
+      "tone": "calm",
+      "maxLength": 260
+    },
+    "apps.privacy.notice.cookies": {
+      "description": "Part of the same paragraph.",
+      "tone": "calm",
+      "maxLength": 320
+    },
+    "apps.privacy.notice.raw": {
+      "description": "Part of the same paragraph, only when the app keeps the raw copy.",
+      "tone": "calm",
+      "maxLength": 340
+    },
+    "apps.privacy.notice.deleted": {
+      "description": "Last part of the same paragraph.",
+      "tone": "calm",
+      "maxLength": 360
+    },
+    "apps.privacy.ownCookies": {
+      "description": "Note in the settings and before an app becomes public.",
+      "tone": "calm",
+      "maxLength": 260
+    },
+    "apps.privacy.save": {
+      "description": "Button of the card \"Errors and privacy\" in the Settings tab of an app.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.privacy.public": {
+      "description": "Shown before an app is opened to everyone on the internet, above the paragraph to copy.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "apps.publish.done": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after publishing.",
       "tone": "playful",

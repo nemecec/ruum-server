@@ -30,7 +30,8 @@ async fn send_at(at: SocketAddr, req: Req) -> gateway::Resp {
         .expect("gateway response")
 }
 
-/// Signs `u` in on `host` (replica A): the cookie header (session and visit) and the visit.
+/// Signs `u` in on `host` (replica A): the cookie header (the session, and the
+/// page as after the press of the report button) and the page's code.
 async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
@@ -39,14 +40,10 @@ async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String)
         .unwrap();
     assert_eq!(cb.status, 302);
     let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
-    let first = w
-        .gateway_get(host, "/", Some(&format!("__Host-ruum_app={session}")))
-        .await
-        .unwrap();
-    let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
+    let page = ruum_gateway::session::random_value();
     (
-        format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}"),
-        visit,
+        format!("__Host-ruum_app={session}; __Host-ruum_page={page}"),
+        page,
     )
 }
 
@@ -129,26 +126,25 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
     w.set_live(&app, &live).await.unwrap();
     let echo = gateway::Echo::start().await;
     w.set_upstream(&live, &echo.url).await.unwrap();
-    // The first page of the visit (in `signed_in`) is that proxied request.
+    // The page that reports is that proxied request; its answer has the proof of its trace.
     let (cookies, visit) = signed_in(w, &u, &host).await;
-    assert_eq!(
-        w.gw.visits.traces(&visit).len(),
-        1,
-        "the proxied request's trace"
-    );
+    let first = send_at(a, Req::get(&host, "/").header("Cookie", &cookies)).await;
+    let proof = trace_proof(&first).expect("a proof of the trace");
+    assert!(w.gw.visits.traces(&visit).is_empty(), "nothing is kept yet");
     assert_eq!(echo.hits(), 1);
     let r = send_at(
         b,
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(
-                &json!({ "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                &json!({ "page": visit, "traces": [proof], "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
                 "template": "Cannot save {order}", "fields": { "order": "r5-order-7" } }] }),
             ),
     )
     .await;
     assert_eq!(r.status, 202, "{}", r.text());
-    // The locator is in B's own map, not in A's.
+    // The trace and the locator are in B's own map, not in A's.
+    assert_eq!(gw2.visits.traces(&visit).len(), 1);
     assert_eq!(gw2.visits.records(&visit).len(), 1);
     assert!(w.gw.visits.records(&visit).is_empty());
     // What the flushers of both replicas do about once a second.
@@ -249,7 +245,7 @@ async fn a_report_on_one_replica_attaches_the_records_of_another() {
     .unwrap();
     assert_eq!(
         report_across(&w, true).await,
-        (json!("r5-order-7"), 1, (1, 1))
+        (json!("r5-order-7"), 1, (0, 2))
     );
 }
 
@@ -346,6 +342,6 @@ async fn replicas_share_the_visit_map_through_postgres(pool: sqlx::PgPool) {
     .unwrap();
     assert_eq!(
         report_across(&w, true).await,
-        (json!("r5-order-7"), 1, (1, 1))
+        (json!("r5-order-7"), 1, (0, 2))
     );
 }

@@ -1,6 +1,6 @@
 //! The visit map shared by every gateway replica (card REPORT-5, backlog T-325).
 //!
-//! Each gateway process keeps its own [`Visits`]: the traces it started for a visit and the
+//! Each gateway process keeps its own [`Visits`]: the traces that a page proved and the
 //! raw-copy locators the core gave back for the visit's browser telemetry. A report attaches only
 //! records of that map (review R1). With two replicas, the replica that serves the preview or the
 //! filing knew only its own part, so a report missed the records whose requests or batches
@@ -24,8 +24,8 @@
 //! database. Both have the same rules (the conformance suite [`conformance`] runs on both):
 //!
 //! - Entries are scoped by tenant and visit: the row key is a keyed BLAKE3 hash of the hash of
-//!   the visit cookie (the key is derived from the user-token key that every replica holds), so a
-//!   reader of the table or of a backup cannot link a known cookie to its rows.
+//!   the page's code (the key is derived from the user-token key that every replica holds), so a
+//!   reader of the table or of a backup cannot link a known code to its rows.
 //! - Per visit and tenant at most [`TRACES_PER_VISIT`] traces and [`RECORDS_PER_VISIT`] locators
 //!   (the oldest go first). In all at most `max` entries, per tenant at most `tenant_max`: a
 //!   tenant at its share, or in a full store, lets go its own oldest entry; a tenant that holds
@@ -589,7 +589,7 @@ impl SharedVisits {
         self.store.is_some()
     }
 
-    /// The row key of a visit: a keyed hash of the hash of its cookie.
+    /// The row key of a visit: a keyed hash of the hash of its page code.
     fn row_key(&self, visit_hash: &[u8; 32]) -> [u8; 32] {
         *blake3::keyed_hash(&self.hash_key, visit_hash).as_bytes()
     }
@@ -634,7 +634,7 @@ impl SharedVisits {
         keep
     }
 
-    /// The shared traces and locators of the visit `visit` (the cookie) of `tenant`, oldest
+    /// The shared traces and locators of the visit `visit` (the page's code) of `tenant`, oldest
     /// first. Entries that do not decode are left out.
     pub async fn fetch(
         &self,

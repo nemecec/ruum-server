@@ -11,6 +11,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post};
+use ruum_core::apps::plan::AppPlanLimits;
 use ruum_core::audit::NewAuditEntry;
 use ruum_core::audit::events::actions;
 use ruum_core::authz::Role;
@@ -382,7 +383,8 @@ pub async fn get_limits(
     // Card I-8: the use of the apps in the current month.
     usage.apps = Some(state.services.usage.app_usage(ctx.tenant).await?);
     let tenant = state.services.tenants.get(&ctx).await?;
-    let limits = tenant_limits(tenant.plan, usage.members);
+    let mut limits = json!(tenant_limits(tenant.plan, usage.members));
+    limits["apps"] = json!(AppPlanLimits::of(tenant.plan));
     Ok(Json(json!({
         "plan": tenant.plan,
         "limits": limits,

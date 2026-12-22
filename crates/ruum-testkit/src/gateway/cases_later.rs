@@ -91,6 +91,33 @@ fn query_value(url: &str, name: &str) -> Option<String> {
     })
 }
 
+/// A page code as the browser script makes one: 43 base64url characters.
+fn page_code(c: char) -> String {
+    c.to_string().repeat(43)
+}
+
+/// The press of "Report a problem" on the page `page`: a form that opens a window.
+async fn press_report(cx: &Ctx, jar: &mut super::Jar, host: &str, page: &str) -> Result<(), Fail> {
+    let req = Req::post(host, "/.ruum/v1/reports/open")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .body(format!("page={page}&traces="));
+    let label = req.label();
+    let resp = cx.send_jar(jar, req).await?;
+    gw_check!(
+        resp.status == 200,
+        "{label}: expected 200, got {}",
+        resp.status
+    );
+    gw_check!(
+        jar.value(host, "__Host-ruum_page").as_deref() == Some(page),
+        "{label}: the press must keep the page in its cookie"
+    );
+    Ok(())
+}
+
 /// The handoff on `host` with `jar` and `state` (a top-level navigation): the code of the
 /// redirect to the report page of the platform origin.
 async fn handoff_code(
@@ -509,8 +536,8 @@ pub fn cases() -> Vec<GatewayCase> {
         ),
         case!(
             "telemetry_ignores_identity_in_the_body",
-            "Visit, app and tenant values in a telemetry body are ignored: the gateway takes \
-             them from the session and the visit cookie",
+            "App, tenant, user and visit values in a telemetry body are ignored; the code of the \
+             page only links the batches of one page, and no cookie is set",
             "gateway.openapi.yaml /.ruum/v1/telemetry and TelemetryBatch; decision 0006-13",
             ["sendBrowserTelemetry"],
             |cx| {
@@ -520,21 +547,12 @@ pub fn cases() -> Vec<GatewayCase> {
                     .world
                     .seed_app(&other_tenant, "orchard", Access::Platform)
                     .await?;
-                // First request sets the gateway's __Host-ruum_visit cookie in s.jar.
-                let first = cx.send_jar(&mut s.jar, Req::get(&s.host, "/")).await?;
-                gw_check!(
-                    first.status == 200,
-                    "initial GET / failed with {}",
-                    first.status
-                );
-                let visit_cookie = s
-                    .jar
-                    .value(&s.host, "__Host-ruum_visit")
-                    .ok_or_else(|| Fail::Failed("no __Host-ruum_visit cookie was set".into()))?;
-                cx.secret(&visit_cookie);
+                let page = page_code('i');
+                cx.secret(&page);
 
                 let forged_batch = |visit_claim: &str, msg: &str| {
                     json!({
+                        "page": page,
                         "visit": visit_claim,
                         "visit_id": visit_claim,
                         "app": other_app.id,
@@ -584,6 +602,10 @@ pub fn cases() -> Vec<GatewayCase> {
                         resp.status,
                         resp.short_body()
                     );
+                    gw_check!(
+                        resp.set_cookies().is_empty(),
+                        "{label}: telemetry set a cookie"
+                    );
                 }
 
                 let other_logs = cx.world.telemetry_logs(&other_app).await?;
@@ -602,15 +624,15 @@ pub fn cases() -> Vec<GatewayCase> {
                 let v1 = logs[1]["visit"].as_str().unwrap_or("");
                 gw_check!(
                     !v0.is_empty() && v0 == v1,
-                    "both batches from the same visit cookie must share one visit ID: {v0:?} vs {v1:?}"
+                    "both batches of one page must share one visit ID: {v0:?} vs {v1:?}"
                 );
                 gw_check!(
                     v0 != "forged-visit-t6-one" && v0 != "forged-visit-t6-two",
                     "the gateway took the visit from the body: {v0:?}"
                 );
                 gw_check!(
-                    !v0.contains(&visit_cookie),
-                    "the raw __Host-ruum_visit cookie reached stored records"
+                    !v0.contains(&page),
+                    "the page's own code reached stored records"
                 );
                 for rec in &logs {
                     gw_check!(
@@ -769,8 +791,8 @@ pub fn cases() -> Vec<GatewayCase> {
         ),
         case!(
             "a_report_names_only_its_own_visit",
-            "A report attaches only the records of the reporter's own visit (the gateway's \
-             visit-to-trace map), never a visit or trace that the client names",
+            "A report attaches only the records of the page whose button was pressed, never a \
+             visit or trace that the client only names; the press sets the only cookie",
             "gateway.openapi.yaml /.ruum-report/v1/reports and \"Visits\"; decision 0006-15",
             ["createReportSession", "createAppReport"],
             |cx| {
@@ -778,12 +800,13 @@ pub fn cases() -> Vec<GatewayCase> {
                 let other = cx.world.seed_user(&s.tenant, "toomas").await?;
                 cx.world.grant(&other, &s.app, &Relation::View).await?;
                 let (mut other_jar, _) = cx.sign_in(&other, &s.host).await?;
-                // Both visitors browse (traces in the gateway's visit map) and send telemetry:
-                // visitor 1 one error, visitor 2 three.
-                for (jar, events) in [
-                    (&mut s.jar, vec![browser_event("t6-mine-1")]),
+                // Both visitors browse and send telemetry: visitor 1 one error, visitor 2 three.
+                let (mine, theirs) = (page_code('m'), page_code('t'));
+                for (jar, code, events) in [
+                    (&mut s.jar, &mine, vec![browser_event("t6-mine-1")]),
                     (
                         &mut other_jar,
+                        &theirs,
                         vec![
                             browser_event("t6-theirs-1"),
                             browser_event("t6-theirs-2"),
@@ -794,14 +817,12 @@ pub fn cases() -> Vec<GatewayCase> {
                     let r = cx.send_jar(jar, Req::get(&s.host, "/")).await?;
                     gw_check!(r.status == 200, "GET /: {}", r.status);
                     let req = Req::post(&s.host, "/.ruum/v1/telemetry")
-                        .json(&json!({ "events": events }));
+                        .json(&json!({ "page": code, "events": events }));
                     let label = req.label();
                     let r = cx.send_jar(jar, req).await?;
                     gw_check!(r.status == 202, "{label}: expected 202, got {}", r.status);
                 }
-                let theirs = other_jar
-                    .value(&s.host, "__Host-ruum_visit")
-                    .unwrap_or_default();
+                press_report(&cx, &mut s.jar, &s.host, &mine).await?;
                 let session = report_session(&cx, &mut s.jar, &s.host).await?;
                 // The body names visitor 2's visit and a trace: the gateway never reads them.
                 let context = json!({ "route": "/", "visit": theirs,
@@ -832,7 +853,7 @@ pub fn cases() -> Vec<GatewayCase> {
                 );
                 let raw = reports[0].to_string();
                 gw_check!(
-                    !raw.contains("t6-theirs") && !raw.contains(&theirs) || theirs.is_empty(),
+                    !raw.contains("t6-theirs") && !raw.contains(&theirs),
                     "visitor 2's values or visit leaked into the report: {raw}"
                 );
                 // The session ends with the report.
@@ -1016,8 +1037,8 @@ pub fn cases() -> Vec<GatewayCase> {
                 gw_check!(
                     resp.set_cookies()
                         .iter()
-                        .all(|c| !c.starts_with("__Host-ruum_visit=")),
-                    "{label}: partner request must not set a visit cookie"
+                        .all(|c| !c.starts_with("__Host-ruum")),
+                    "{label}: partner request must not set a cookie"
                 );
 
                 // 2. Preview host of the same app: refused, never reaches the preview.

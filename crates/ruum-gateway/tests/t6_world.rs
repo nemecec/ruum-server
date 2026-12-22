@@ -781,8 +781,8 @@ async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
         "Authorization must be stripped before forwarding"
     );
     assert!(
-        cookie_value(&r1, "__Host-ruum_visit").is_none(),
-        "partner requests must not receive a visit cookie"
+        r1.set_cookies().is_empty(),
+        "partner requests must not receive a cookie"
     );
     let user_hdrs = gateway::echoed_header(&v1, "ruum-user");
     assert_eq!(user_hdrs.len(), 1);
@@ -1738,14 +1738,14 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
         }
     };
 
-    // 1. Happy path: reaches shop with stripped Authorization, no visit cookie, valid Ruum-User.
+    // 1. Happy path: reaches shop with stripped Authorization, no cookie, valid Ruum-User.
     let ok = send_bearer(shop_host.clone(), access_token.clone()).await;
     assert_eq!(ok.status, 200, "{}", ok.text());
     assert!(
         ok.headers_all("set-cookie")
             .iter()
-            .all(|c| !c.contains("__Host-ruum_visit")),
-        "app binding calls should not set a visit cookie"
+            .all(|c| !c.contains("__Host-ruum")),
+        "app binding calls should not set a cookie"
     );
     let seen = echo_shop.seen();
     let last = seen.last().expect("shop got the request");

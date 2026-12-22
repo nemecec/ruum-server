@@ -6,16 +6,18 @@
 //!   wrapped in a closure with the app's effective mode (`privacy` or `full`; previews always
 //!   `full`) and the report widget configuration (shown only when both the server switch
 //!   `reports.widget_enabled` and the app's `report_widget.enabled` allow it). Sets no cookies.
+//!   In a live app the full mode only makes the script **ask** the visitor; it records in full
+//!   after a yes (card CONSENT-1; the person's decision of 2026-12-22).
 //! - `POST /.ruum/v1/telemetry`: accepts `application/json` and `text/plain` batches (for
 //!   `navigator.sendBeacon`) up to 64 KiB and 50 events. An `access: platform` app refuses a
 //!   batch without an app session (`401`). Rate limited per visitor and per app (`429`; dropped
 //!   events are counted). Strips query strings, fragments, IP addresses, cookies, bodies, form
 //!   values and any body identity fields (`visit`, `app`, `tenant`, `resource`, `ruum.*`),
-//!   enforces privacy mode server-side, verifies any `trace_id` against the gateway's
-//!   visit-to-trace map, adds the gateway-verified identity (`tenant`, `app`, `deployment`,
-//!   `environment`, pairwise `user` and hashed `visit`), and forwards the cleaned batch to the
+//!   enforces privacy mode server-side, takes a `trace_id` only when the page proved
+//!   that trace ([`session::trace_proof`]), adds the gateway-verified identity (`tenant`, `app`, `deployment`,
+//!   `environment`, pairwise `user` and the hash of the page's code as `visit`), and forwards the cleaned batch to the
 //!   core over the internal API with the gateway's credential. The gateway holds no tenant keys
-//!   and never classifies fields.
+//!   and never classifies fields. Reads and sets no cookie but the app session's.
 
 use crate::check::{self, Visitor};
 use crate::core_api::{CoreError, CoreResult, credential_key};
@@ -170,8 +172,8 @@ pub struct TelemetryRateLimits {
     pub app_batches_per_window: usize,
     pub app_events_per_window: usize,
     /// Batches and events per app and window of all anonymous visitors together. An anonymous
-    /// visitor has no credential the gateway can trust: a client can mint a new well-formed visit
-    /// cookie for every batch, and one GET through the proxy puts any cookie in the visit map.
+    /// visitor has no credential the gateway can trust: a client can make a new well-formed page
+    /// code for every batch.
     /// So anonymous batches get no bucket of their own; they share this part of the app's
     /// bucket, and signed-in visitors and agents keep the rest (Kimi review of G-2, finding 4;
     /// re-check finding 2; independent review finding 5).
@@ -330,7 +332,7 @@ impl TelemetryLimiter {
 
     /// Admits a batch of `events`. `visitor_key` is the key of a signed-in visitor or an agent
     /// (a credential the gateway verified); `None` is an anonymous visitor, who is charged to
-    /// the app's shared anonymous bucket and gets no entry of its own (so minted cookies never
+    /// the app's shared anonymous bucket and gets no entry of its own (so minted codes never
     /// fill the visitor map: review of G-2, note 4).
     fn admit(
         &self,
@@ -463,23 +465,18 @@ struct ScriptConfig<'a> {
     mode: &'a str,
     widget: bool,
     widget_position: &'a str,
-    report_url: String,
+    /// The full mode starts after a yes only.
+    ask: bool,
 }
 
 /// Wraps [`BUILT_SCRIPT`] with a closure-scoped configuration object (never exposed on
 /// `window`, JSON safely escaped for script embedding).
-pub fn render_script(
-    mode: &str,
-    widget: bool,
-    widget_position: &str,
-    platform_url: &str,
-) -> String {
-    let report_url = format!("{}/report", platform_url.trim_end_matches('/'));
+pub fn render_script(mode: &str, widget: bool, widget_position: &str, ask: bool) -> String {
     let cfg = ScriptConfig {
         mode,
         widget,
         widget_position,
-        report_url,
+        ask,
     };
     let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_owned());
     // Escape characters that can break out of script contexts or JS string literals.
@@ -500,6 +497,12 @@ pub fn effective_mode(site: &Site) -> &'static str {
     } else {
         "privacy"
     }
+}
+
+/// Whether the full mode of `site` needs the visitor's yes: always in a live app. A preview is
+/// open to signed-in people who may see drafts of the app, and always records in full (design 9.6).
+pub fn asks(site: &Site) -> bool {
+    site.info.environment != AppEnv::Preview
 }
 
 /// Whether reports are on for `site`: the server switch (`reports.widgetEnabled`) and the app's
@@ -525,12 +528,7 @@ pub fn serve_script(gw: &Gateway, site: &Site, method: &Method) -> Response {
     }
     let mode = effective_mode(site);
     let widget = reports_on(gw, site);
-    let body = render_script(
-        mode,
-        widget,
-        &site.info.report_widget_position,
-        &gw.config.platform_url,
-    );
+    let body = render_script(mode, widget, &site.info.report_widget_position, asks(site));
     let len = body.len();
     let mut r = if method == Method::HEAD {
         Response::new(Body::empty())
@@ -564,7 +562,7 @@ fn fit_chars(s: String, max_chars: usize) -> String {
     }
 }
 
-/// Replaces every occurrence of a `needle` (the visitor's own raw visit cookie and app session,
+/// Replaces every occurrence of a `needle` (the visitor's own page code and app session,
 /// which the gateway knows and the core does not) with `[redacted-cookie]`. Needles shorter than
 /// 16 bytes are ignored (no gateway credential is that short).
 pub fn redact_exact(raw: &str, needles: &[&str]) -> String {
@@ -779,6 +777,7 @@ fn is_gateway_cookie_token(token: &str) -> bool {
             || lower.contains("__secure-ruum")
             || lower.contains("ruum_app=")
             || lower.contains("ruum_visit=")
+            || lower.contains("ruum_page=")
             || lower.contains("ruum_session=")
             || lower.contains("ruum_report="))
 }
@@ -942,6 +941,15 @@ pub fn allowed_field_key(key: &str) -> bool {
 #[derive(Deserialize)]
 struct InboundBatch {
     events: Vec<InboundEvent>,
+    /// The code of the page (see `crate::session`); a batch without one stands alone.
+    #[serde(default)]
+    page: Option<String>,
+    /// The proofs of the page's traces.
+    #[serde(default)]
+    traces: Vec<String>,
+    /// The visitor said yes to the full recording.
+    #[serde(default)]
+    agreed: bool,
 }
 
 #[derive(Deserialize)]
@@ -1009,12 +1017,31 @@ fn normalize_time(raw: &str) -> OffsetDateTime {
     }
 }
 
-/// Returns `candidate` only if it is a valid 32-hex trace ID recorded in `gw.visits` for this
-/// `visit_cookie` (and `session_secret`, if signed in).
+/// Keeps for the page `page` the traces of `proofs` that hold for this site and session (at most
+/// [`session::TRACES_PER_VISIT`] are looked at).
+pub(crate) fn keep_proven<'a>(
+    gw: &Gateway,
+    site: &Site,
+    page: &str,
+    session_secret: Option<&str>,
+    proofs: impl Iterator<Item = &'a str>,
+) {
+    let here = session::VisitSite::of(site);
+    let now = ruum_core::now().unix_timestamp();
+    let key = gw.tokens.trace_proof_key();
+    for proof in proofs.take(session::TRACES_PER_VISIT) {
+        if let Some(trace) = session::proven_trace(key, here, session_secret, proof, now) {
+            let share = reports_on(gw, site);
+            gw.visits.record(page, session_secret, here, trace, share);
+        }
+    }
+}
+
+/// Returns `candidate` only if the page `page` proved it for this site and app session.
 fn verified_trace_id(
     gw: &Gateway,
     site: &Site,
-    visit_cookie: &str,
+    page: &str,
     session_secret: Option<&str>,
     candidate: Option<&str>,
 ) -> Option<String> {
@@ -1025,9 +1052,11 @@ fn verified_trace_id(
     let session_hash = session_secret.map(credential_key);
     // Only a trace started on this tenant, app and deployment (Kimi re-check 2 of G-2).
     let here = session::VisitSite::of(site);
-    let found = gw.visits.traces(visit_cookie).into_iter().any(|t| {
-        t.trace_id == raw && t.site == here && (session_hash.is_none() || t.session == session_hash)
-    });
+    let found = gw
+        .visits
+        .traces(page)
+        .into_iter()
+        .any(|t| t.trace_id == raw && t.site == here && t.session == session_hash);
     found.then(|| raw.to_owned())
 }
 
@@ -1127,20 +1156,18 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         return pages::too_large(site.look());
     }
 
-    // 3. Visit and pairwise user come strictly from gateway cookies/session, never the body.
+    // 3. The pairwise user comes strictly from the app session, never the body.
     let family = browser_family(req.headers());
-    let (visit_cookie, new_visit) = session::visit_of(req.headers());
-    let visit = session::visit_id(&visit_cookie);
-    // An anonymous visitor has no key of its own: its cookie proves nothing (see
+    // An anonymous visitor has no key of its own: a page code proves nothing (see
     // `TelemetryRateLimits::anonymous_batches_per_window`).
     let (user, session_secret, visitor_key) = match &visitor {
         Visitor::User { info, session } => (
-            info.sub.clone(),
+            Some(info.sub.clone()),
             Some(session.as_str()),
             Some(credential_key(session)),
         ),
-        Visitor::Anonymous { .. } => (session::anonymous_subject(&visit_cookie), None, None),
-        Visitor::Agent { sub, .. } => (sub.clone(), None, Some(credential_key(sub))),
+        Visitor::Anonymous { .. } => (None, None, None),
+        Visitor::Agent { sub, .. } => (Some(sub.clone()), None, Some(credential_key(sub))),
         Visitor::Partner { .. } | Visitor::App { .. } => return pages::forbidden(site.look()),
     };
 
@@ -1154,6 +1181,14 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     if inbound.events.len() > MAX_EVENTS {
         return pages::bad_request(site.look());
     }
+
+    // The page's own code: it links the records of one page and says nothing of the visitor.
+    let page = inbound
+        .page
+        .filter(|p| session::is_page_code(p))
+        .unwrap_or_else(session::random_value);
+    let visit = session::visit_id(&page);
+    let user = user.unwrap_or_else(|| session::anonymous_subject(&page));
 
     // 4. Rate limit per visitor and per app (`429`; dropped events are counted).
     let event_count = inbound.events.len();
@@ -1190,11 +1225,15 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         return r;
     }
 
-    // 5. Clean every event according to effective mode (previews always full).
-    let privacy_mode = effective_mode(site) == "privacy";
-    // The visitor's raw visit cookie and app session never reach the core, under any name
+    let proofs = inbound.traces.iter().map(String::as_str);
+    keep_proven(gw, site, &page, session_secret, proofs);
+
+    // 5. Clean every event according to effective mode (previews always full). A live app records
+    // in full only what a visitor agreed to, whatever script the page runs.
+    let privacy_mode = effective_mode(site) == "privacy" || (asks(site) && !inbound.agreed);
+    // The page's code and the visitor's app session never reach the core, under any name
     // (independent review of G-2, finding 3).
-    let needles: Vec<&str> = std::iter::once(visit_cookie.as_str())
+    let needles: Vec<&str> = std::iter::once(page.as_str())
         .chain(session_secret)
         .collect();
     let mut cleaned = Vec::with_capacity(event_count);
@@ -1241,13 +1280,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         let mut fields = clean_fields(ev.fields, &needles);
         // The family travels in the request envelope; a page's own value never does.
         fields.remove("browser.name");
-        let trace_id = verified_trace_id(
-            gw,
-            site,
-            &visit_cookie,
-            session_secret,
-            ev.trace_id.as_deref(),
-        );
+        let trace_id = verified_trace_id(gw, site, &page, session_secret, ev.trace_id.as_deref());
         cleaned.push(BrowserEventWire {
             kind: ev.kind,
             at: normalize_time(&ev.at),
@@ -1263,8 +1296,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
 
     // A signed-in visitor's batch names the visit, so the core keeps the raw copy of its
     // `personal` values (card G-4, backlog T-168); the locators come back for the visit map.
-    let raw_visit =
-        matches!(visitor, Visitor::User { .. }).then(|| session::visit_uuid(&visit_cookie));
+    let raw_visit = matches!(visitor, Visitor::User { .. }).then(|| session::visit_uuid(&page));
     if !cleaned.is_empty() {
         let count = cleaned.len() as u64;
         let out = BrowserTelemetryRequest {
@@ -1284,7 +1316,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         }
         match gw.telemetry.sink.send(&out).await {
             Ok(answer) => gw.visits.record_raw(
-                &visit_cookie,
+                &page,
                 session_secret,
                 session::VisitSite::of(site),
                 answer.records,
@@ -1316,9 +1348,6 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
-    if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit_cookie)) {
-        r.headers_mut().append(header::SET_COOKIE, v);
-    }
     r
 }
 
@@ -1339,7 +1368,7 @@ mod tests {
             BUILT_SCRIPT, expected,
             "browser/dist/script.js is out of date; run node crates/ruum-gateway/browser/build.mjs"
         );
-        let rendered = render_script("privacy", false, "bottom_right", "https://ruum.localhost");
+        let rendered = render_script("privacy", false, "bottom_right", true);
         assert!(
             rendered.contains(BUILT_SCRIPT),
             "served script must embed the exact built script"

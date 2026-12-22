@@ -2173,3 +2173,12 @@ pub async fn code_for(w: &World, user: &User, host: &str) -> (String, String) {
 pub fn has_session(resp: &gateway::Resp) -> bool {
     cookie_value(resp, "__Host-ruum_app").is_some_and(|v| !v.is_empty())
 }
+
+/// The proof of its trace that a proxied answer carries in `Server-Timing` (card CONSENT-1).
+#[allow(dead_code)]
+pub fn trace_proof(r: &ruum_testkit::gateway::Resp) -> Option<String> {
+    r.headers_all("server-timing")
+        .iter()
+        .find_map(|v| v.strip_prefix("ruum;desc=\"")?.strip_suffix('"'))
+        .map(str::to_owned)
+}

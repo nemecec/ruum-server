@@ -611,7 +611,15 @@ impl IssueStore for MemoryIssueStore {
 
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult> {
         let mut inner = self.lock();
-        let mut emails_deleted = 0u64;
+        let (mut emails_deleted, mut values_deleted) = (0u64, 0u64);
+        let closed_before = now - super::reports::SHARED_VALUES_RETENTION;
+        let long_closed: std::collections::BTreeSet<(TenantId, NodeId)> = inner
+            .rows
+            .iter()
+            .filter(|(_, r)| r.status == super::IssueStatus::Closed)
+            .filter(|(_, r)| r.closed_at.is_some_and(|t| t <= closed_before))
+            .map(|(k, _)| *k)
+            .collect();
         let mut expired_holds = Vec::new();
         let app_ids: BTreeMap<(TenantId, NodeId), Option<NodeId>> = inner
             .rows
@@ -623,6 +631,11 @@ impl IssueStore for MemoryIssueStore {
                 r.reporter_email = None;
                 r.reporter_email_delete_at = None;
                 emails_deleted += 1;
+            }
+            let shared = r.revealed.as_object().is_some_and(|v| !v.is_empty());
+            if shared && long_closed.contains(&(*tenant, *issue)) {
+                r.revealed = json!({});
+                values_deleted += 1;
             }
             if r.raw_copy_hold_until.is_some_and(|t| t <= now) {
                 r.raw_copy_hold_until = None;
@@ -636,6 +649,7 @@ impl IssueStore for MemoryIssueStore {
         }
         Ok(SweepResult {
             emails_deleted,
+            values_deleted,
             expired_holds,
         })
     }
