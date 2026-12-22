@@ -698,7 +698,27 @@ pub struct ReleaseRun {
     pub deployment_id: Uuid,
     /// Who published.
     pub actor: Actor,
+    /// Whether the live version had all its grants when the release began.
+    pub grants_complete: bool,
+    /// The migrations that the release was about to run on live databases.
+    pub migrations: Vec<RunMigration>,
     pub started_at: OffsetDateTime,
+}
+
+/// A migration of a [`ReleaseRun`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMigration {
+    pub database_id: NodeId,
+    pub name: String,
+}
+
+/// What [`AppStore::begin_release_run`] records; the actor is the caller's.
+#[derive(Clone, Debug)]
+pub struct NewReleaseRun {
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub grants_complete: bool,
+    pub migrations: Vec<RunMigration>,
 }
 
 /// A deployment as the garbage collection of static sites sees it
@@ -1055,6 +1075,10 @@ pub fn binding_revoked_data(b: &BindingRow, reason: RevokeReason) -> Value {
 /// The `reason` of `app.deployment_failed` for a preview whose server stopped
 /// ([`AppStore::interrupt_preview`]).
 pub const INTERRUPTED: &str = "interrupted";
+
+/// How long a running preview's lease holds without a renewal (card PUBLISH-2). A preview that
+/// starts to run gets it with its row. Provisional (PUB2-D1).
+pub const PREVIEW_LEASE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The encoding of a release version (decision 0006-2).
 pub const RELEASE_ENCODING: &str = "app_release_v1";
@@ -1843,12 +1867,13 @@ pub trait AppStore: Send + Sync {
     ) -> Result<bool>;
 
     /// The previews of every tenant whose stages have no runner any more, at most `limit`: they
-    /// are `pending` or `running`, and their lease ran out, or they have none (a server of the
-    /// release before leases made them) and are older than `unleased`, or they are past their
-    /// `expires_at`. A platform job (the sweeper), not a tenant call.
+    /// are `pending` or `running`, and their lease ran out or they are past their `expires_at`.
+    /// A preview without a lease (a server of the release before leases made it) counts only
+    /// with `unleased`, when it is older than that. A platform job (the sweeper), not a tenant
+    /// call.
     async fn stale_previews(
         &self,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
         limit: u32,
     ) -> Result<Vec<StalePreview>>;
 
@@ -1861,12 +1886,16 @@ pub trait AppStore: Send + Sync {
         id: Uuid,
         stages: &Value,
         stage: &str,
-        unleased: std::time::Duration,
+        unleased: Option<std::time::Duration>,
     ) -> Result<bool>;
 
-    /// Records that a release of `app` (the new live deployment `deployment`, the actor of
-    /// `ctx`) begins to change its live side (card PUBLISH-2). The caller holds the live switch.
-    async fn begin_release_run(&self, ctx: &Context, app: NodeId, deployment: Uuid) -> Result<()>;
+    /// How many `pending` or `running` previews of every tenant have no lease and are older than
+    /// `unleased` ([`Self::stale_previews`]). A platform job (the sweeper), not a tenant call.
+    async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64>;
+
+    /// Records that a release (the actor of `ctx`) begins to change the live side of its app
+    /// (card PUBLISH-2). The caller holds the live switch.
+    async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
     /// Ends the record of `deployment`; with `None` every record of `app` (its live side follows
     /// the live manifest now, whatever an earlier release left).

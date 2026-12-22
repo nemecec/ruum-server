@@ -3352,3 +3352,73 @@ async fn the_stage_checks_the_deployer_on_the_branch_itself() {
     assert_eq!(w.tables(branch).await, ["beds", "plants"]);
     assert!(w.tables(live).await.is_empty());
 }
+
+/// Card PUBLISH-2: a release that was cut off after its migrations ran and before it went live
+/// opens one issue of the app that names them; nothing is undone. Migrations that did not run and
+/// a release that went live open none.
+#[tokio::test]
+async fn migrations_of_a_cut_release_open_one_issue() {
+    use crate::apps::store::{NewReleaseRun, RunMigration};
+    let w = world().await;
+    let live_db = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    w.s.apps
+        .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+    let store = w.s.apps.store();
+    let issues = async || {
+        w.s.issues
+            .list(&w.s, &w.a(), Default::default())
+            .await
+            .unwrap()
+            .items
+    };
+    let run = |deployment_id: Uuid| NewReleaseRun {
+        app_node_id: app,
+        deployment_id,
+        grants_complete: true,
+        migrations: ["0001_plants", "0002_beds"]
+            .map(|name| RunMigration {
+                database_id: live_db,
+                name: name.into(),
+            })
+            .into(),
+    };
+    // Cut off before anything ran.
+    store
+        .begin_release_run(&w.a(), run(Uuid::now_v7()))
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(issues().await.is_empty());
+    // Cut off after the first one.
+    w.s.databases
+        .apply_migration(
+            &w.a(),
+            live_db,
+            crate::databases::migrations::ApplyMigration {
+                name: "0001_plants".into(),
+                up: PLANTS.into(),
+                approval_id: None,
+                data_classes: None,
+                dry_run: None,
+            },
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let cut = Uuid::now_v7();
+    for _ in 0..2 {
+        store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+    }
+    let open = issues().await;
+    assert_eq!(open.len(), 1, "one issue per release");
+    let got = w.s.issues.get(&w.s, &w.a(), open[0].node.id).await.unwrap();
+    assert_eq!(got.content.links.app_id, Some(app));
+    let body = got.content.body;
+    assert!(body.contains("0001_plants"), "{body}");
+    assert!(!body.contains("0002_beds"), "{body}");
+    assert!(body.contains(&cut.to_string()), "{body}");
+    assert_eq!(w.tables(live_db).await, ["plants"], "nothing is undone");
+}

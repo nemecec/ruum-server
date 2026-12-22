@@ -108,7 +108,7 @@
 mod migrations_tests;
 pub mod node22;
 pub mod preview_migrations;
-pub(crate) mod runs;
+pub mod runs;
 mod source;
 mod stages;
 #[cfg(test)]
@@ -920,9 +920,7 @@ impl AppService {
         let view = deployment_view(&row, &urls, true);
         let me = self.clone();
         let ctx = ctx.clone();
-        // While they run, this server holds a lease on the preview (card PUBLISH-2). The task
-        // takes it: nothing waits between the row and the task, so a caller that goes away
-        // never leaves a row whose stages did not start.
+        // While they run, this server renews the lease that the row began with (card PUBLISH-2).
         let (store, tenant, id) = (self.deps.store.clone(), ctx.tenant, row.id);
         let working = self.background.begin();
         let run = stages::Run {
@@ -1572,9 +1570,33 @@ impl AppService {
                 }
                 // From here on the live side changes. The record lets the sweeper put it right when
                 // this server stops before the end (card PUBLISH-2).
+                let grants_complete = match before.as_ref() {
+                    Some(live) => {
+                        self.live_bindings_complete(ctx.tenant, app.node_id, live)
+                            .await?
+                    }
+                    None => true,
+                };
+                let migrations = allowed_migrations
+                    .iter()
+                    .flat_map(|(db, names)| {
+                        names.iter().map(|name| store::RunMigration {
+                            database_id: *db,
+                            name: name.clone(),
+                        })
+                    })
+                    .collect();
                 self.deps
                     .store
-                    .begin_release_run(ctx, app.node_id, id)
+                    .begin_release_run(
+                        ctx,
+                        store::NewReleaseRun {
+                            app_node_id: app.node_id,
+                            deployment_id: id,
+                            grants_complete,
+                            migrations,
+                        },
+                    )
                     .await?;
                 // Card W-4: the generated secrets follow the options of the new manifest (no value
                 // changes), under the switch that rotations take too. A failure stops the release;

@@ -4165,7 +4165,7 @@ async fn a_publish_goes_on_when_its_caller_is_gone() {
     let app = w.app("Closed tab").await;
     let site = w
         .folder(
-            "closed tab",
+            "closed tab site",
             &[("app.yaml", MANIFEST), ("index.html", INDEX)],
         )
         .await;
@@ -4204,7 +4204,10 @@ async fn a_preview_whose_server_stopped_ends_as_failed() {
     let w = world().await;
     let app = w.app("Restart").await;
     let site = w
-        .folder("restart", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .folder(
+            "restart site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
         .await;
     let store = w.s.apps.store();
     let state = |id: Uuid| async move {
@@ -4276,4 +4279,47 @@ async fn a_preview_whose_server_stopped_ends_as_failed() {
             .is_err()
     );
     assert_eq!(state(cut).await, DeploymentState::Failed);
+}
+
+/// RELIABILITY-3: a preview that a server of the release before left in `running` has no lease. The
+/// sweeper leaves it and its files alone unless the operator turned that on.
+#[tokio::test]
+async fn old_stuck_previews_end_only_when_the_operator_says_so() {
+    for on in [false, true] {
+        let mut w = world().await;
+        let mem = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let mut parts = crate::apps::AppParts::memory(None);
+        parts.store = mem.clone();
+        parts.config.end_old_previews = on;
+        crate::apps::install(&mut w.s, parts).unwrap();
+        let app = w.app("Stuck").await;
+        let site = w
+            .folder(
+                "stuck site",
+                &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+            )
+            .await;
+        let p = w.preview(app, site, None).await;
+        let store = w.s.apps.store();
+        store
+            .set_deployment_state(w.team.id, p.id, DeploymentState::Running)
+            .await
+            .unwrap();
+        mem.drop_preview_lease(w.team.id, p.id);
+        mem.age_deployment(w.team.id, p.id, super::runs::PREVIEW_RUN_MAX * 2);
+        w.s.apps.sweep_previews().await.unwrap();
+        let state = store
+            .get_deployment(w.team.id, app, p.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        let index = w.s.apps.sites().read_index(w.team.id, p.id).await.unwrap();
+        let (want, kept) = if on {
+            (DeploymentState::Failed, false)
+        } else {
+            (DeploymentState::Running, true)
+        };
+        assert_eq!((state, index.is_some()), (want, kept));
+    }
 }

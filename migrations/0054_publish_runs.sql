@@ -3,10 +3,12 @@
 --
 -- Expand only (design 12.7, decision 42): one nullable column and one tenant-scoped table with
 -- forced row-level security. The previous release does not read or write either: its inserts
--- leave the column null, and a preview without a lease is judged by its age.
+-- leave the column null, and the sweeper only counts a preview without a lease unless the
+-- operator says that it may end them (RUUM_APPS_END_OLD_PREVIEWS).
 --
 -- `app_deployments.run_lease_until`: until when the server that runs the stages of a `pending`
--- or `running` preview says that it still does. It renews the lease every minute; a preview
+-- or `running` preview says that it still does. The row starts with a lease, and the server
+-- renews it every minute; a preview
 -- whose lease ran out has no runner any more (a restart), and the preview sweeper fails it.
 --
 -- `app_release_runs`: one row per publish or rollback that is changing the live side of an app.
@@ -14,7 +16,11 @@
 -- once everything follows the live manifest again. A server that stops in between leaves the
 -- row. The sweeper takes the live switch (so no release of the app runs), puts the role flags,
 -- the secret options and the live grants right and deletes the row. The actor is who published:
--- the repair grants only with that person's rights of now.
+-- the repair grants only with that person's rights of now. `grants_complete`: whether the live
+-- version had all its grants when the release began (else a release that did not go live gives
+-- none back). `migrations`: what the release was about to run on live databases
+-- (`[{database_id, name}]`), so a release that was cut off before it went live can say in an
+-- issue which of them ran.
 
 alter table app_deployments add column run_lease_until timestamptz;
 
@@ -25,6 +31,8 @@ create table app_release_runs (
     actor_kind     principal_kind not null,
     actor_id       uuid not null,
     actor_obo      uuid,
+    grants_complete boolean not null,
+    migrations     jsonb not null default '[]',
     started_at     timestamptz not null default now(),
     primary key (tenant_id, deployment_id),
     foreign key (tenant_id, app_node_id)

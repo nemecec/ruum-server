@@ -134,6 +134,11 @@ pub async fn services_with(
         .set_image_loss_notice(Arc::new(ruum_core::apps::image_heal::IssueNotice::new(
             services.clone(),
         )));
+    // The owner of an app whose publish was cut off after its migrations gets one too (card
+    // PUBLISH-2).
+    services.apps.set_cut_release_notice(Arc::new(
+        ruum_core::apps::deployments::runs::CutReleaseIssues::new(services.clone()),
+    ));
     Ok(services)
 }
 

@@ -1416,6 +1416,48 @@ impl DatabaseService {
         Ok(None)
     }
 
+    /// Of the migrations `names` of a release that was cut off (card PUBLISH-2), the ones that ran
+    /// on the live database `node` or that may have run ([`OUTCOME_UNKNOWN`]), sorted.
+    pub(crate) async fn left_by_a_cut_release(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        names: &HashSet<&str>,
+    ) -> Result<Vec<String>> {
+        let d = self.deps();
+        let mut out = std::collections::BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let page = d
+                .store
+                .list_migrations(
+                    tenant,
+                    node,
+                    &PageRequest {
+                        cursor,
+                        limit: Some(200),
+                    },
+                )
+                .await?;
+            for row in page.items {
+                let unknown = row.status == MigrationStatus::Failed
+                    && row
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN));
+                if names.contains(row.name.as_str())
+                    && (unknown || row.status == MigrationStatus::Applied)
+                {
+                    out.insert(row.name);
+                }
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(out.into_iter().collect()),
+            }
+        }
+    }
+
     /// The `applied` migration rows of a database.
     async fn applied_rows(&self, tenant: TenantId, node: NodeId) -> Result<HashSet<Uuid>> {
         let d = self.deps();

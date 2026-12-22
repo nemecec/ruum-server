@@ -9,7 +9,7 @@ use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::apps::CreateApp;
 use crate::apps::deployments::{CreateDeployment, PublishDeployment, Published, SourceRequest};
-use crate::apps::store::DeploymentState;
+use crate::apps::store::{DeploymentState, NewReleaseRun};
 use crate::identity::VerifiedLogin;
 use crate::journal::EventType;
 use crate::journal::memory::MemoryJournal;
@@ -2504,7 +2504,23 @@ async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
     let store = w.s.apps.store();
     assert!(store.release_runs(10).await.unwrap().is_empty());
     let agent = w.agent(w.member, None, Role::Manage).await;
-    for (publisher, given) in [(agent, false), (w.m(), true)] {
+    let run = |deployment_id: Uuid, grants_complete: bool| NewReleaseRun {
+        app_node_id: app,
+        deployment_id,
+        grants_complete,
+        migrations: Vec::new(),
+    };
+    let other = Uuid::now_v7();
+    for (publisher, run, given) in [
+        (agent, run(live, true), false),
+        // It never went live, and the grants had ended before it began (a restore from the
+        // trash): nobody asked for them.
+        (w.m(), run(other, false), false),
+        // It never went live, but it ended grants of the live version.
+        (w.m(), run(other, true), true),
+        (w.m(), run(live, true), true),
+    ] {
+        let id = run.deployment_id;
         let rows = w
             .rows(BindingQuery {
                 principal: Some(app.0),
@@ -2520,14 +2536,11 @@ async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
                 .unwrap();
         }
         assert!(!w.sees(app.0, w.docs).await);
-        store
-            .begin_release_run(&publisher, app, live)
-            .await
-            .unwrap();
+        store.begin_release_run(&publisher, run).await.unwrap();
         // A release that runs now holds the live switch: its record is left alone.
         let held = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
         w.s.apps.sweep_previews().await.unwrap();
-        assert!(store.release_run(w.team.id, live).await.unwrap().is_some());
+        assert!(store.release_run(w.team.id, id).await.unwrap().is_some());
         assert!(!w.sees(app.0, w.docs).await);
         drop(held);
         w.s.apps.sweep_previews().await.unwrap();
