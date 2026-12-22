@@ -1,0 +1,189 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # fail is netpol-probe.sh's
+# Section 6 of ops/netpol-probe.sh (card SBX-2, finding S-8), sourced by it: what the sandboxes and
+# the build pods must never reach besides the platform's Services:
+# - every node's own addresses: the kubelet (10250), the Kubernetes API (6443, and its Service),
+#   the Talos API (50000, 50001) and etcd (2379, 2380). A pod-to-node path is not covered by a
+#   policy on a pod, only by the sandboxes' and the builds' own egress policies;
+# - another sandbox's pod address, on the same node and on another one (docs/STEP3.md "How an app
+#   runs": never each other);
+# - from a build pod (ruum-builds has its own policies): the same, and the platform's Services.
+# The probes run from a sandbox on two nodes and from a build pod. Positive controls, so that a
+# "closed" is the policy's: an unknown pod, whose egress no policy bounds, finds every node port
+# open that is open to pods at all; the gateway reaches the other sandbox; the sandboxes and the
+# build pod reach the egress proxy, and the build pod the build channel.
+# And the policy agent itself (finding S-4): it must run with --fail-open=false, or a sandbox that
+# floods the agent's queue gets past every policy.
+# Uses probe, check, pod_probe, inside, sandbox_spec, IMG, fail and NODE22_BASE of netpol-probe.sh.
+# Makes short pods: sandbox-peer (ends itself after 15 minutes when its delete is lost),
+# sandbox-probe-iso-<node> in ruum-apps and build-probe in ruum-builds.
+
+# iso_cmd <targets...>: a shell line like probe_cmd's that tries all targets at once (a refused
+# path takes the whole 3 s of nc's timeout) and prints the answers together at the end: kubectl run
+# -i shows only what a pod prints after it attached. It waits 2 s first: see the build probe below.
+iso_cmd() {
+  local s="" t
+  for t in "$@"; do
+    s+="(if nc -z -w 3 ${t%:*} ${t##*:} 2>/dev/null; then echo '$t open'; else echo '$t closed'; fi) & "
+  done
+  printf 'sleep 2; out=$( %swait ); sleep 2; echo "$out"' "$s"
+}
+
+# iso_sandbox <name> <node> <targets...>: a sandbox pod on that node that probes the targets.
+iso_sandbox() {
+  local name="$1" node="$2" spec
+  shift 2
+  pod_gone ruum-apps "$name" || { echo "could not remove a leftover probe pod ruum-apps/$name: $(kread_err)"; return 1; }
+  spec="$(sandbox_spec "$(iso_cmd "$@")" | jq -c --arg n "$node" '.spec.nodeName = $n')"
+  kubectl -n ruum-apps run "$name" --image="$IMG" --restart=Never --rm -i --quiet --overrides="$spec" 2>&1
+}
+
+# iso_build_spec <targets...>: the pod overrides of a build probe: the shape that the admission
+# rules of ruum-builds want (k8s/manifests/builds-admission.yaml): the node22 base image, whose
+# Node.js runs the probe.
+# The program prints every answer together at the end: kubectl run -i shows only what a pod prints
+# after it attached. It tries the targets twice: at its first moment (an answer "<target> open-at-start",
+# only a NOTE below) and after 2 s, the answer that counts. Found on staging 2026-12-22 (card
+# SBX-2): the policy agent lets a new pod's connections of its first 100 ms or so pass.
+# shellcheck disable=SC2016
+ISO_BUILD_JS='const net = require("net");
+const targets = process.argv.slice(1);
+const tried = (answers) => {
+  for (const t of targets) {
+    const i = t.lastIndexOf(":");
+    const s = net.connect({ host: t.slice(0, i), port: Number(t.slice(i + 1)) });
+    s.on("connect", () => { answers.set(t, "open"); s.destroy(); });
+    s.on("error", () => {});
+  }
+  return answers;
+};
+const first = tried(new Map());
+setTimeout(() => {
+  const answers = tried(new Map());
+  setTimeout(() => {
+    for (const t of first.keys()) console.log(t + " open-at-start");
+    for (const t of targets) console.log(t + " " + (answers.get(t) || "closed"));
+    process.exit(0);
+  }, 3000);
+}, 2000);'
+iso_build_spec() {
+  jq -cn --arg img "$NODE22_BASE" --arg js "$ISO_BUILD_JS" '{spec: {
+    restartPolicy: "Never", runtimeClassName: "gvisor", serviceAccountName: "ruum-build",
+    automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: 120,
+    dnsPolicy: "None", dnsConfig: { nameservers: ["127.0.0.1"] },
+    securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: { type: "RuntimeDefault" } },
+    containers: [{
+      name: "build-probe", image: $img, command: (["node", "-e", $js] + $ARGS.positional),
+      resources: { requests: { cpu: "50m", memory: "128Mi" }, limits: { cpu: "500m", memory: "256Mi" } },
+      securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+    }]
+  }}' --args "$@"
+}
+iso_build() {
+  local name="$1"
+  shift
+  pod_gone ruum-builds "$name" || { echo "could not remove a leftover probe pod ruum-builds/$name: $(kread_err)"; return 1; }
+  kubectl -n ruum-builds run "$name" --image="$NODE22_BASE" --restart=Never --rm -i --quiet --overrides="$(iso_build_spec "$@")" 2>&1
+}
+
+# iso_peer <node>: a sandbox on that node that listens on 8080, and prints its address.
+iso_peer() {
+  local spec
+  pod_gone ruum-apps sandbox-peer || return 1
+  spec="$(sandbox_spec 'while :; do nc -l -p 8080 </dev/null >/dev/null 2>&1; done' |
+    jq -c --arg n "$1" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = 900 | .spec.terminationGracePeriodSeconds = 0')"
+  kubectl -n ruum-apps run sandbox-peer --image="$IMG" --restart=Never --overrides="$spec" >/dev/null 2>"$KREAD_ERR" || return 1
+  pod_ready ruum-apps sandbox-peer 45 || return 1
+  kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o jsonpath='{.status.podIP}'
+}
+
+# iso_ip <namespace> <service>: the Service's address, or a failure line and nothing.
+iso_ip() { kread --nonempty kubectl -n "$1" get service "$2" -o jsonpath='{.spec.clusterIP}'; }
+
+isolation() {
+  local snap out t n nodes=() ips=() node_t=() closed=() ctl builder dep peer="" api eg srv v
+  if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
+    echo "SKIP the isolation of sandboxes and builds: no ruum-gateway pod (a release without the app runtime)"
+    return
+  fi
+  if ! snap="$(bash "$(dirname "${BASH_SOURCE[0]}")/node-snapshot.sh")"; then
+    echo "FAIL the isolation of sandboxes and builds: the nodes could not be read, so nothing was checked"; fail=1
+    return
+  fi
+  while read -r n t; do nodes+=("$n"); ips+=("$t"); done <<<"$snap"
+  if ((${#nodes[@]} < 2)); then
+    echo "FAIL the isolation of sandboxes: one node only, so no path to another node was checked"; fail=1
+    return
+  fi
+  for t in "${ips[@]}"; do
+    for n in 10250 6443 50000 50001 2379 2380; do node_t+=("$t:$n"); done
+  done
+  # The Services the build pod must not reach, and the addresses of the controls.
+  local -A a=()
+  for v in "api default kubernetes 443" "eg ruum ruum-egress 3128" "gw ruum ruum-gateway 8494" "srv ruum ruum-server 8491" \
+    "int ruum ruum-server-internal 8493" "rt ruum ruum-runtime-api 80" "pg data pg-rw 5432" "spice authz spicedb 8443" \
+    "dns kube-system kube-dns 53" "reg ruum-registry ruum-registry 5000"; do
+    read -r n t out ctl <<<"$v"
+    if ! t="$(iso_ip "$t" "$out")"; then
+      echo "FAIL the isolation of sandboxes and builds: cannot read the Service $out: $(kread_err)"; fail=1
+      return
+    fi
+    a[$n]="$t:$ctl"
+  done
+  if ! srv="$(kread --nonempty kubectl -n ruum get pods -l app=ruum-server --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}')"; then
+    echo "FAIL the isolation of sandboxes and builds: cannot read a server pod's address: $(kread_err)"; fail=1
+    return
+  fi
+  api="${a[api]}" eg="${a[eg]}"
+
+  if ! t="$(kread --nonempty kubectl -n kube-system get daemonset kube-network-policies -o jsonpath='{.spec.template.spec.containers[0].args}')"; then
+    echo "FAIL the policy agent: cannot read the DaemonSet kube-system/kube-network-policies: $(kread_err)"; fail=1
+  elif [[ "$t" == *'"--fail-open=false"'* ]]; then
+    echo "PASS the policy agent drops what it cannot check (--fail-open=false)"
+  else
+    echo "FAIL the policy agent lets packets pass when its queue is full (no --fail-open=false: k8s/manifests/kube-network-policies.yaml, applied by k8s/apply.sh)"; fail=1
+  fi
+
+  # The control of the node ports: they listen, and a pod without an egress policy reaches them.
+  out="$(probe pod_probe probe-iso "${nodes[0]}" -- "${node_t[@]}" "$api")"
+  for t in "${node_t[@]}" "$api"; do check "unknown-pod (control)" "$out" "$t" open; done
+
+  if ! peer="$(iso_peer "${nodes[0]}")"; then
+    echo "FAIL the isolation of sandboxes: the other sandbox (ruum-apps/sandbox-peer) did not start: $(kread_err)"; fail=1
+    peer=""
+  else
+    peer="$peer:8080"
+    out="$(probe inside ruum app=ruum-gateway -- "$peer")"
+    check "gateway (control)" "$out" "$peer" open
+  fi
+  closed=("${node_t[@]}" "$api" "$srv:8092")
+  [[ -z "$peer" ]] || closed+=("$peer")
+  # A sandbox on the other sandbox's node and one on another node.
+  for n in "${nodes[0]}" "${nodes[1]}"; do
+    out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}")"
+    check "sandbox@$n" "$out" "$eg" open
+    for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
+  done
+
+  # A build pod, while the release runs the builder (it mirrors the base image).
+  if ! dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
+    ! builder="$(jq -er '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // ""' <<<"$dep" 2>&1)"; then
+    echo "FAIL the isolation of builds: cannot read the live release (deployment ruum/ruum-server): $(kread_err)"; fail=1
+  elif [[ "$builder" != kubernetes ]]; then
+    echo "SKIP the isolation of builds: the live release runs no Kubernetes builder"
+  else
+    closed=("${node_t[@]}" "$api" "${a[gw]}" "${a[srv]}" "${a[int]}" "${a[rt]}" "${a[pg]}" "${a[spice]}" "${a[dns]}" "${a[reg]}"
+      "$srv:8091" "$srv:8493" 169.254.169.254:80 1.1.1.1:443)
+    [[ -z "$peer" ]] || closed+=("$peer")
+    out="$(probe iso_build build-probe -- "$eg" "$srv:8092" "${closed[@]}")"
+    check build-pod "$out" "$eg" open
+    check build-pod "$out" "$srv:8092" open
+    for t in "${closed[@]}"; do check build-pod "$out" "$t" closed; done
+    # Only the platform's fixed program runs in a build pod's first moment (npm and the app's code
+    # come after the source arrived), so this is a note, not a failure.
+    n="$(awk '{ sub(/\r$/, "") } NF == 2 && $2 == "open-at-start" { print $1 }' <<<"$out" | sort -u | grep -vxF -e "$eg" -e "$srv:8092" | grep -c .)"
+    [[ "$n" == 0 ]] || echo "NOTE build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (card SBX-2)"
+  fi
+  kread kubectl -n ruum-apps delete pod sandbox-peer --ignore-not-found --wait=false >/dev/null || true
+}
+isolation

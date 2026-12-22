@@ -3195,6 +3195,12 @@ bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
 # Card REL-2: the netpol probe's retries and infrastructure errors (ops/netpol-probe.sh).
 echo "== netpol probe retries (card REL-2)"
 bash "$HERE/netpol-probe.sh" || bad "netpol-probe: tests/netpol-probe.sh failed (above)"
+# Card SBX-2: its section 6, node addresses, sandbox to sandbox and build pods (S-8), and the
+# policy agent that never lets unchecked packets pass (S-4).
+echo "== netpol probe: isolation (card SBX-2)"
+bash "$HERE/netpol-isolation.sh" || bad "netpol-isolation: tests/netpol-isolation.sh failed (above)"
+grep -qF '/netpol-isolation.sh"' "$STG/ops/netpol-probe.sh" && grep -qxF '        - --fail-open=false' "$STG/k8s/manifests/kube-network-policies.yaml" &&
+  ok "netpol-probe.sh runs the isolation section, and the policy agent runs with --fail-open=false" || bad "netpol-probe.sh lacks the isolation section, or the policy agent fails open"
 # Card SBX-1: the first-sandbox checks (ops/first-sandbox-check.sh, README "Turning the Kubernetes
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"
