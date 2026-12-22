@@ -1846,6 +1846,103 @@ impl AppStore for PgAppStore {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn admit_sandbox_restart(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        ended: Uuid,
+        crash: bool,
+        policy: RestartPolicy,
+    ) -> Result<bool> {
+        // Read first, without a lock (most requests of a backoff end here), then a compare and
+        // set on what was read: of two replicas one records the restart, the other reads again
+        // and finds its instance recorded.
+        for _ in 0..3 {
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            let row = sqlx::query(
+                "select instance_id, restart_count, restarted_at, restarted_instance, \
+                 (extract(epoch from now() - restarted_at) * 1000)::bigint as since_ms \
+                 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+                 and environment = $3::text::app_environment",
+            )
+            .bind(tenant)
+            .bind(deployment)
+            .bind(environment.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                tx.commit().await?;
+                return Ok(true);
+            };
+            let instance: Option<Uuid> = row.try_get("instance_id")?;
+            let replaced: Option<Uuid> = row.try_get("restarted_instance")?;
+            if instance != Some(ended) || replaced == Some(ended) {
+                tx.commit().await?;
+                return Ok(true);
+            }
+            let count: i32 = row.try_get("restart_count")?;
+            let at: Option<OffsetDateTime> = row.try_get("restarted_at")?;
+            let since_ms: Option<i64> = row.try_get("since_ms")?;
+            let last = since_ms.map(|ms| {
+                (
+                    u32::try_from(count).unwrap_or(0),
+                    std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0)),
+                )
+            });
+            let Some(next) = policy.step(last, crash) else {
+                tx.commit().await?;
+                return Ok(false);
+            };
+            let done = sqlx::query(
+                "update sandbox_slots set restart_count = $5, restarted_at = now(), \
+                 restarted_instance = $4, \
+                 crashed_instance = case when $6 then $4 else crashed_instance end, \
+                 crashed_at = case when $6 then now() else crashed_at end, updated_at = now() \
+                 where tenant_id = $1 and deployment_id = $2 \
+                 and environment = $3::text::app_environment and instance_id = $4 \
+                 and restart_count = $7 and restarted_at is not distinct from $8",
+            )
+            .bind(tenant)
+            .bind(deployment)
+            .bind(environment.as_str())
+            .bind(ended)
+            .bind(i32::try_from(next).unwrap_or(i32::MAX))
+            .bind(crash)
+            .bind(count)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if done.rows_affected() == 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn last_sandbox_crash(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<(Uuid, OffsetDateTime)>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "select crashed_instance, crashed_at from sandbox_slots \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment \
+             and crashed_instance is not null and crashed_at is not null",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     async fn admit_sandbox(
         &self,
         tenant: TenantId,

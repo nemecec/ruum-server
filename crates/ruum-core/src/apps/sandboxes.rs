@@ -24,8 +24,14 @@
 //!   one runs in the background, and every request in the meantime waits for the same one. A
 //!   request waits at most [`WAKE_WAIT`] (below the gateway client's 5 s timeout) and then gets
 //!   `starting`; the gateway asks again until its own hold limit.
-//! - **Crashes are not restarted here.** An instance that exited answers `crashed`; restarting a
-//!   crash loop is the supervisor's job, not the job of a visitor's request.
+//! - **An instance that ended starts again** (card SANDBOX-2, RUNTIME-2; design 9.10 "restart on
+//!   crash with backoff"). Nothing below the directory restarts an app: the sandbox supervisor
+//!   exits with its app, and the pod is never restarted. So the next request replaces an
+//!   instance that exited, as one that was stopped. After a crash of the app
+//!   ([`is_app_crash`]) the first restart comes at once and the next ones wait longer and longer
+//!   ([`RestartPolicy`], in the shared slot, so all replicas agree); until then the answer is
+//!   `crashed`. An end that the platform caused (a lost node, a launch that failed) waits a few
+//!   seconds at most, answers `starting` and counts as no crash.
 //! - **One instance across all server replicas** (card I6-15). The map above is this process's
 //!   cache. The store's shared slot of the key ([`AppStore::claim_sandbox_slot`], table
 //!   `sandbox_slots`) names the one instance; a start claims the slot first, writes the
@@ -65,15 +71,17 @@
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
 
+use crate::apps::rollback::is_app_crash;
 use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{
-    AppRow, AppStore, DeploymentRow, DeploymentState, SandboxSlot, SlotClaim, SlotClaimed,
+    AppRow, AppStore, DeploymentRow, DeploymentState, RestartPolicy, SandboxSlot, SlotClaim,
+    SlotClaimed,
 };
 use crate::identity::app_sign_in::AppEnv;
 use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use crate::runtime::{
-    Environment, InstanceId, InstanceState, InstanceStatus, RuntimeDriver, RuntimeError,
-    WorkloadSpec,
+    Environment, ExitStatus, InstanceId, InstanceState, InstanceStatus, RuntimeDriver,
+    RuntimeError, WorkloadSpec,
 };
 use crate::{Error, Result, TenantId};
 use futures::FutureExt;
@@ -342,6 +350,17 @@ fn names_key(st: &InstanceStatus, key: &Key, app: crate::ids::NodeId) -> bool {
         && st.identity.environment == key.2
 }
 
+/// The answer for an instance that ended and is not replaced yet: `crashed` when the app caused
+/// the end; `starting` when the platform did (the gateway asks again, and no automatic rollback
+/// counts it).
+fn ended_answer(exit: ExitStatus) -> UpstreamAnswer {
+    if is_app_crash(exit) {
+        UpstreamAnswer::Crashed
+    } else {
+        UpstreamAnswer::Starting
+    }
+}
+
 type Key = (TenantId, Uuid, Environment);
 
 /// The result of a flight, and the instance it leaves in the slot with its secret revision.
@@ -437,6 +456,8 @@ struct Inner {
     limit: Option<SandboxLimit>,
     /// The rebuild of a lost image (card APP-HEAL); `None`: a lost image is `not_running`.
     image_lost: Option<ImageLost>,
+    /// When an instance that ended by itself is replaced (card SANDBOX-2).
+    restarts: RestartPolicy,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -460,6 +481,7 @@ impl SandboxDirectory {
                 lease: SLOT_LEASE,
                 limit: None,
                 image_lost: None,
+                restarts: RestartPolicy::default(),
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -505,6 +527,12 @@ impl SandboxDirectory {
     /// `image_not_found` (card APP-HEAL; see [`ImageLost`]).
     pub fn with_image_lost(self, lost: ImageLost) -> Self {
         self.rebuild(|i| i.image_lost = Some(lost))
+    }
+
+    /// When an instance that ended by itself is replaced (default [`RestartPolicy::default`];
+    /// tests).
+    pub fn with_restarts(self, policy: RestartPolicy) -> Self {
+        self.rebuild(|i| i.restarts = policy)
     }
 
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
@@ -748,7 +776,16 @@ impl SandboxDirectory {
                         InstanceState::Starting => Action::Poll(id),
                         InstanceState::ScaledToZero => Action::Wake(id),
                         InstanceState::Stopped => Action::Start(Some(id)),
-                        InstanceState::Exited(_) => return Ok(UpstreamAnswer::Crashed),
+                        // Nothing can start here: reported as before.
+                        InstanceState::Exited(_) if self.inner.spec.is_none() => {
+                            return Ok(UpstreamAnswer::Crashed);
+                        }
+                        InstanceState::Exited(exit) => {
+                            if !self.inner.may_replace(&key, id, exit).await? {
+                                return Ok(ended_answer(exit));
+                            }
+                            Action::Start(Some(id))
+                        }
                     },
                     Err(RuntimeError::NotFound { .. }) => {
                         self.inner.drop_instance(&key, id);
@@ -786,7 +823,7 @@ impl SandboxDirectory {
                     InstanceState::Starting | InstanceState::ScaledToZero => {
                         UpstreamAnswer::Starting
                     }
-                    InstanceState::Exited(_) => UpstreamAnswer::Crashed,
+                    InstanceState::Exited(exit) => ended_answer(exit),
                     InstanceState::Stopped => UpstreamAnswer::NotRunning,
                 },
             });
@@ -802,6 +839,27 @@ impl Inner {
             .get(key)
             .map(|s| (s.instance, s.epoch))
             .unwrap_or((None, 0))
+    }
+
+    /// Whether the instance `id` of the key, which ended by itself, may be replaced now (card
+    /// SANDBOX-2, [`AppStore::admit_sandbox_restart`]).
+    async fn may_replace(&self, key: &Key, id: InstanceId, exit: ExitStatus) -> Result<bool> {
+        let crash = is_app_crash(exit);
+        let go = self
+            .store
+            .admit_sandbox_restart(
+                key.0,
+                key.1,
+                record_env_of(key.2),
+                id.0,
+                crash,
+                self.restarts,
+            )
+            .await?;
+        if go {
+            tracing::info!(target: "ruum::apps", tenant = %key.0, deployment = %key.1, crash, "a sandbox instance that ended is replaced");
+        }
+        Ok(go)
     }
 
     /// Stops the live instances of the key's deployment that the shared slot replaced (card
@@ -1301,8 +1359,8 @@ impl Inner {
         }
     }
 
-    /// The slot's instance `id`: settled, woken, or reported. `None` when it is stopped, gone
-    /// or not the key's (the slot may replace it).
+    /// The slot's instance `id`: settled, woken, or reported. `None` when it is stopped, gone,
+    /// not the key's, or ended by itself and due for its restart (the slot may replace it).
     async fn use_instance(
         &self,
         key: Key,
@@ -1353,7 +1411,14 @@ impl Inner {
             InstanceState::Running | InstanceState::Starting => {
                 (self.settle(tenant, st).await, Some((id, rev)))
             }
-            InstanceState::Exited(_) => (Flight::Status(Box::new(st)), Some((id, rev))),
+            InstanceState::Exited(exit) => match self.may_replace(&key, id, exit).await {
+                Ok(true) => return None,
+                Ok(false) => (Flight::Status(Box::new(st)), Some((id, rev))),
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", error = %e, "the restart of a sandbox cannot be asked for");
+                    (Flight::NotRunning, None)
+                }
+            },
         })
     }
 
@@ -2584,7 +2649,9 @@ mod tests {
         assert_eq!(w.driver.starts.load(Ordering::SeqCst), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_ne!(d.instance_of(&q), Some(st.id));
-        // A crashed instance: `crashed`, and no restart.
+        // A crashed instance is replaced by the next request (card SANDBOX-2, RUNTIME-2: design
+        // 9.10 asks for "restart on crash with backoff"; before, this test held `crashed` and no
+        // restart). The second crash in a row waits: `crashed`, and nothing starts.
         let crashing = w
             .driver
             .start(spec_for(identity_of(&row), vec!["exit:1".into()]))
@@ -2600,8 +2667,167 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Crashed);
-        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 3);
+        let answers = futures::future::join_all((0..20).map(|_| d.upstream(&q))).await;
+        for a in answers {
+            assert!(matches!(a.unwrap(), UpstreamAnswer::Ready { .. }));
+        }
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 4, "one restart");
+        assert_ne!(d.instance_of(&q), Some(crashing.id));
+        let again = w
+            .driver
+            .start(spec_for(identity_of(&row), vec!["exit:1".into()]))
+            .await
+            .unwrap();
+        d.register(a.tenant, again.id).await.unwrap();
+        wait_exited(&w.driver, a.tenant, again.id).await;
+        for _ in 0..3 {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Crashed);
+        }
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 5, "no restart yet");
+    }
+
+    /// Waits until the instance ended by itself.
+    async fn wait_exited(driver: &Counting, tenant: TenantId, id: InstanceId) {
+        for _ in 0..500 {
+            if matches!(
+                driver.status(tenant, id).await.unwrap().state,
+                InstanceState::Exited(_)
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the instance did not end");
+    }
+
+    /// Card SANDBOX-2 (RUNTIME-2): an app that crashes at every start follows the backoff,
+    /// whichever replica gets the request: the first crash is replaced at once, the next one
+    /// only after its wait; and a replica that does not know the instance yet follows the same
+    /// state.
+    #[tokio::test]
+    async fn a_crash_loop_follows_the_backoff_on_every_replica() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        let wait = Duration::from_millis(1500);
+        let policy = RestartPolicy {
+            crash: [wait; 4],
+            platform: Duration::ZERO,
+            quiet: Duration::from_secs(600),
+        };
+        // Crashes right after its start.
+        let maker: SpecMaker = Arc::new(|row: DeploymentRow| {
+            let spec = spec_for(identity_of(&row), vec!["exit:1".into()]);
+            Box::pin(async move { Some(spec) })
+        });
+        let q = query(&row, AppEnv::Live);
+        let one = w.directory(Some(maker.clone())).with_restarts(policy);
+        let two = w.directory(Some(maker.clone())).with_restarts(policy);
+        let starts = || w.driver.starts.load(Ordering::SeqCst);
+        // The first start, and its crash.
+        one.upstream(&q).await.unwrap();
+        let first = one.instance_of(&q).expect("the first instance");
+        wait_exited(&w.driver, a.tenant, first).await;
+        assert_eq!(starts(), 1);
+        // Another replica replaces it at once.
+        two.upstream(&q).await.unwrap();
+        let restarted = tokio::time::Instant::now();
+        assert_eq!(starts(), 2, "the first crash is replaced at once");
+        let second = two.instance_of(&q).expect("the second instance");
+        assert_ne!(second, first);
+        wait_exited(&w.driver, a.tenant, second).await;
+        // Now every replica waits, one that never saw the app too.
+        let three = w.directory(Some(maker)).with_restarts(policy);
+        for d in [&one, &two, &three] {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Crashed);
+        }
+        assert!(
+            restarted.elapsed() < wait,
+            "the machine is too slow for this test's wait"
+        );
+        assert_eq!(starts(), 2, "a restart before its time");
+        tokio::time::sleep_until(restarted + wait + Duration::from_millis(100)).await;
+        three.upstream(&q).await.unwrap();
+        assert_eq!(starts(), 3, "no restart after the wait");
+    }
+
+    /// Card SANDBOX-2 (RUNTIME-2): an end that the platform caused (here a job limit, which the
+    /// memory driver reports as `TimedOut`) is no crash: the answer is never `crashed`, the next
+    /// request starts the app again also right after a crash, and it is not recorded as one.
+    #[tokio::test]
+    async fn an_end_that_the_platform_caused_starts_again_and_is_no_crash() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        let hour = Duration::from_secs(3600);
+        let policy = RestartPolicy {
+            crash: [hour; 4],
+            platform: Duration::ZERO,
+            quiet: hour,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let d = w
+            .directory(Some(counting_spec(calls)))
+            .with_restarts(policy);
+        let q = query(&row, AppEnv::Live);
+        let ended = |job: bool| {
+            let w = &w;
+            let d = d.clone();
+            let row = row.clone();
+            async move {
+                let mut spec = spec_for(identity_of(&row), vec!["exit:1".into()]);
+                if job {
+                    spec.command = vec!["sleep:5000".into()];
+                    spec.kind = WorkloadKind::Job(crate::runtime::JobSpec {
+                        timeout: Duration::from_millis(20),
+                    });
+                }
+                let id = w.driver.start(spec).await.unwrap().id;
+                d.register(row.tenant_id, id).await.unwrap();
+                wait_exited(&w.driver, row.tenant_id, id).await;
+                id
+            }
+        };
+        let crashed = ended(false).await;
+        assert!(matches!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        // Right after that restart: a crash would wait an hour, this end does not.
+        let killed = ended(true).await;
+        assert!(matches!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        assert_ne!(d.instance_of(&q), Some(killed));
+        let last =
+            w.s.apps
+                .store()
+                .last_sandbox_crash(a.tenant, row.id, RecordEnv::Live)
+                .await
+                .unwrap();
+        assert_eq!(last.map(|c| c.0), Some(crashed.0));
+        // Not yet due: `starting`, never `crashed`.
+        let d = w
+            .directory(Some(counting_spec(Arc::new(AtomicUsize::new(0)))))
+            .with_restarts(RestartPolicy {
+                platform: hour,
+                ..policy
+            });
+        let waiting = {
+            let mut spec = spec_for(identity_of(&row), vec!["sleep:5000".into()]);
+            spec.kind = WorkloadKind::Job(crate::runtime::JobSpec {
+                timeout: Duration::from_millis(20),
+            });
+            w.driver.start(spec).await.unwrap().id
+        };
+        d.register(a.tenant, waiting).await.unwrap();
+        wait_exited(&w.driver, a.tenant, waiting).await;
+        assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
     }
 
     #[tokio::test]
