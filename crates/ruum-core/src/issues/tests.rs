@@ -3315,13 +3315,9 @@ mod report_origin {
         assert!(text.contains("alice-order-17"), "{text}");
         assert!(!text.contains("bob-order-99") && !text.contains("bob-in-alice-visit"));
         assert_eq!(p.records[0].personal_fields[0].field, "order");
-        let filed = app_reports::file(
-            &sc.w.s,
-            sc.report(visit, &[("order", "include"), ("someone", "include")]),
-            &reporter,
-        )
-        .await
-        .unwrap();
+        let mut report = sc.report(visit, &[("order", "include"), ("someone", "include")]);
+        report.records = Some(p.records.iter().filter_map(|r| r.id.clone()).collect());
+        let filed = app_reports::file(&sc.w.s, report, &reporter).await.unwrap();
         assert!(
             filed.receipt_token.is_none(),
             "a member gets no receipt token"
@@ -3423,6 +3419,19 @@ mod report_origin {
         }
     }
 
+    /// A report of a reporter who saw the preview of `visit` just before.
+    async fn after_preview(
+        sc: &Scene,
+        me: &Reporter,
+        visit: ReportVisitWire,
+        choices: &[(&str, &str)],
+    ) -> AppReportWire {
+        let p = app_reports::preview(&sc.w.s, &visit, me).await.unwrap();
+        let mut report = sc.report(visit, choices);
+        report.records = Some(p.records.iter().filter_map(|r| r.id.clone()).collect());
+        report
+    }
+
     fn order_and_phone(order: &str) -> LogBody {
         LogBody::Template {
             template: "Cannot save {order} for {phone}".into(),
@@ -3443,14 +3452,15 @@ mod report_origin {
         let records = sc.log(&me.subject, id, order_and_phone("order-17")).await;
         let visit = sc.visit("v_priv2", id, records);
 
-        let report = sc.report(visit.clone(), &[("order", "remove"), ("phone", "remove")]);
+        let both = [("order", "remove"), ("phone", "remove")];
+        let report = after_preview(&sc, &me, visit.clone(), &both).await;
         let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
         let row = sc.row(&filed).await;
         assert!(row.raw_copy_hold_until.is_none(), "a removal held the copy");
         assert_eq!(row.raw_records, json!([]));
         assert_eq!(row.revealed, json!({}));
 
-        let report = sc.report(visit, &[("order", "remove")]);
+        let report = after_preview(&sc, &me, visit, &[("order", "remove")]).await;
         let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
         let row = sc.row(&filed).await;
         assert!(row.raw_copy_hold_until.is_some());
@@ -3511,6 +3521,49 @@ mod report_origin {
         assert!(row.raw_copy_hold_until.is_none());
     }
 
+    /// Kimi review of PRIV-2, findings 10, 12 and 13: the preview shows both values of a name
+    /// that a record has twice; a report without the IDs of a preview reveals and holds nothing;
+    /// a record whose raw copy went away after the preview stays, with its stand-ins.
+    #[tokio::test]
+    async fn only_shown_values_are_revealed() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let id = Uuid::now_v7();
+        let twice = LogBody::Template {
+            template: "Merge {order}".into(),
+            fields: vec![
+                Attribute::new("order", "first-1"),
+                Attribute::new("order", "second-2"),
+            ],
+        };
+        let records = sc.log(&me.subject, id, twice).await;
+        let visit = sc.visit("v_priv2", id, records);
+        let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        assert_eq!(
+            p.records[0].personal_fields[0].value.as_deref(),
+            Some("first-1, second-2")
+        );
+
+        let old = sc.report(visit.clone(), &[("order", "include")]);
+        let filed = app_reports::file(&sc.w.s, old, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert_eq!(row.records, 1);
+        assert_eq!(
+            row.revealed,
+            json!({}),
+            "a report without IDs revealed a value"
+        );
+        assert_eq!(row.choices["order"], json!("pseudonymise"));
+        assert!(row.raw_copy_hold_until.is_none());
+
+        let mut late = after_preview(&sc, &me, visit, &[("order", "include")]).await;
+        late.visit.records.clear();
+        let filed = app_reports::file(&sc.w.s, late, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert_eq!(row.records, 1, "a record that the reporter saw was dropped");
+        assert_eq!(row.revealed, json!({}));
+    }
+
     /// Review T-5, PV-4: free text may hold a name that no pattern finds, so the report page
     /// lists it with its stored text; a server's text is named but never shown to a visitor.
     #[tokio::test]
@@ -3525,7 +3578,7 @@ mod report_origin {
             source: sc.id,
             time: crate::now(),
             severity: Severity::Error,
-            template: None,
+            template: Some("server text about Jaan".into()),
             text: Some("server text about Jaan".into()),
             fields: vec![],
             attributes: vec![t::StoredAttribute::text(t::LOG_TRACE_ID, trace)],
@@ -3579,7 +3632,7 @@ mod report_origin {
                     .await
                     .unwrap();
             let stored = serde_json::to_value(&stored.logs[0].fields[0]).unwrap();
-            let report = sc.report(visit, &[("order", "include")]);
+            let report = after_preview(&sc, &me, visit, &[("order", "include")]).await;
             let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
             let row = sc.row(&filed).await;
             let shown = reports::project_revealed(&row.revealed, false);

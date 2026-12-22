@@ -139,8 +139,8 @@ pub(crate) fn person_marker(canonical: &str, pseudonymizer: &HmacPseudonymizer) 
 }
 
 /// The matches of all patterns in the text and in its decoded views, sorted, without overlaps.
-/// Matches that overlap become one match over all their bytes: a secret wins over a person (a
-/// card number or a long run inside an email or an IBAN does not count), then the longer one.
+/// Matches that overlap become one match over all their bytes: a secret wins over a person (only
+/// a card number inside an IBAN does not count), then the longer one.
 pub fn find(text: &str) -> Vec<Match> {
     hits(text)
         .into_iter()
@@ -190,6 +190,9 @@ struct Hit {
     end: usize,
     pattern: Pattern,
     canonical: String,
+    /// A person read from text with an escape in it that a decoded view reads better: it only
+    /// says which bytes go.
+    weak: bool,
 }
 
 /// A decoded view of a text. For each byte of `text`, `map` has the byte range of the original
@@ -296,6 +299,7 @@ fn scan(text: &str) -> Vec<Hit> {
                 start: m.start,
                 end: m.end,
                 pattern: m.pattern,
+                weak: false,
             })
             .collect(),
     )
@@ -320,15 +324,11 @@ fn join(c: &mut Hit, h: Hit) {
     let end = c.end.max(h.end);
     let takes = match (c.pattern.found(), h.pattern.found()) {
         (Found::Hidden, _) => false,
-        // Digits or letters of an email or an IBAN that look like a card number or a long run.
+        // One IBAN in ten has digits that also pass as a card number.
         (Found::Pseudonym, Found::Hidden) => {
-            !(inside
-                && matches!(c.pattern, Pattern::Email | Pattern::Iban)
-                && matches!(
-                    h.pattern,
-                    Pattern::Card | Pattern::LongHex | Pattern::LongBase64
-                ))
+            !(inside && c.pattern == Pattern::Iban && h.pattern == Pattern::Card)
         }
+        (Found::Pseudonym, Found::Pseudonym) if c.weak != h.weak => c.weak,
         (Found::Pseudonym, Found::Pseudonym) => match (c.pattern, h.pattern) {
             (Pattern::PersonalCode, Pattern::Phone) => false,
             (Pattern::Phone, Pattern::PersonalCode) => true,
@@ -338,6 +338,7 @@ fn join(c: &mut Hit, h: Hit) {
     if takes {
         c.pattern = h.pattern;
         c.canonical = h.canonical;
+        c.weak = h.weak;
     }
     c.end = end;
 }
@@ -355,34 +356,41 @@ fn meets(h: &Hit, others: &[Hit], covered: bool) -> bool {
     })
 }
 
+/// Whether the text has a `+` that can be a space of a form encoding.
+fn has_form_space(text: &str) -> bool {
+    let b = text.as_bytes();
+    (1..b.len().saturating_sub(1))
+        .any(|i| b[i] == b'+' && is_alnum(b[i - 1]) && (is_alnum(b[i + 1]) || b[i + 1] == b'%'))
+}
+
 /// The matches of a text and of its decoded views (see the module docs).
 fn hits(text: &str) -> Vec<Hit> {
-    let b = text.as_bytes();
-    let escaped = has_escape(text);
-    let form = (1..b.len().saturating_sub(1))
-        .any(|i| b[i] == b'+' && is_alnum(b[i - 1]) && (is_alnum(b[i + 1]) || b[i + 1] == b'%'));
-    let base = scan(text);
-    if !escaped && !form {
-        return base;
+    let one = has_escape(text).then(|| decode(text, None, false));
+    let two = one
+        .as_ref()
+        .filter(|v| has_escape(&v.text))
+        .map(|v| decode(&v.text, Some(&v.map), false));
+    // The percent escapes, the deepest first.
+    let mut found = scan(text);
+    if let Some(one) = &one {
+        let mut deeper = original(one, scan(&one.text));
+        if let Some(two) = &two {
+            deeper = overlay(text, deeper, original(two, scan(&two.text)));
+        }
+        found = overlay(text, found, deeper);
     }
-    // The percent escapes, at most two levels, the deepest first.
-    let mut found = if escaped {
-        let one = decode(text, None, false);
-        let first = original(&one, scan(&one.text));
-        let deeper = if has_escape(&one.text) {
-            let two = decode(&one.text, Some(&one.map), false);
-            let second = original(&two, scan(&two.text));
-            overlay(text, first, second)
-        } else {
-            first
-        };
-        overlay(text, base, deeper)
-    } else {
-        base
-    };
-    // A form encoding: a match inside another one says nothing new (`mari+tag@acme.ee`).
-    if form {
-        let mut view = decode(text, None, true);
+    // A form encoding, at each level: a match inside another one says nothing new
+    // (`mari+tag@acme.ee`).
+    let levels = std::iter::once((text, None)).chain(
+        one.iter()
+            .chain(&two)
+            .map(|v| (v.text.as_str(), Some(&v.map[..]))),
+    );
+    for (level, map) in levels {
+        if !has_form_space(level) {
+            continue;
+        }
+        let mut view = decode(level, map, true);
         if has_escape(&view.text) {
             view = decode(&view.text, Some(&view.map), false);
         }
@@ -410,14 +418,14 @@ fn original(view: &View, hits: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// The matches of a text over those of its decoded view. A person found in the text whose bytes
-/// hold an escape is read better in the view (`q%20mari@acme.ee` is not `q%20mari`), so the
-/// view's match replaces it where they meet.
+/// hold an escape is read better in the view (`q%20mari@acme.ee` is not the person `q%20mari`),
+/// so the view's match names the person, and all the bytes of both go.
 fn overlay(text: &str, mut upper: Vec<Hit>, deeper: Vec<Hit>) -> Vec<Hit> {
-    upper.retain(|h| {
-        h.pattern.found() == Found::Hidden
-            || !has_escape(&text[h.start..h.end])
-            || !meets(h, &deeper, false)
-    });
+    for h in &mut upper {
+        h.weak = h.pattern.found() == Found::Pseudonym
+            && has_escape(&text[h.start..h.end])
+            && meets(h, &deeper, false);
+    }
     upper.extend(deeper);
     settle(upper)
 }
@@ -427,7 +435,16 @@ fn canonical_match(matched: &str, pattern: Pattern) -> String {
     match pattern {
         Pattern::Email => matched.nfc().collect::<String>().to_lowercase(),
         Pattern::Iban => matched.chars().filter(|c| *c != ' ').collect(),
-        Pattern::PersonalCode => matched.to_owned(),
+        // Two registers can give the same digits to two people; a code without a country is
+        // read as an Estonian one.
+        Pattern::PersonalCode => {
+            let digits = &matched[matched.len() - 11..];
+            if matched.len() > 11 && matched.contains("LT") {
+                format!("LT{digits}")
+            } else {
+                digits.to_owned()
+            }
+        }
         Pattern::Phone => canonical_phone(matched),
         _ => String::new(),
     }
@@ -617,7 +634,7 @@ fn emails(text: &str, out: &mut Vec<Match>) {
         while let Some((k, c)) = walk.next() {
             // An apostrophe only inside a name (`o'brien`), so a quote before it stays.
             let inner = c == '\''
-                && text[k + 1..].chars().next().is_some_and(word_char)
+                && left[k + 1..].chars().next().is_some_and(word_char)
                 && walk.peek().is_some_and(|&(_, p)| word_char(p));
             if !local_char(c) && !inner {
                 break;
@@ -677,6 +694,9 @@ pub fn personal_code_valid(digits: &[u8]) -> bool {
     check == d[10]
 }
 
+/// What a certificate writes before a personal code.
+const COUNTRIES: &[&str] = &["PNOEE-", "PNOLT-", "EE", "LT"];
+
 fn personal_codes(b: &[u8], out: &mut Vec<Match>) {
     let mut i = 0;
     while i < b.len() {
@@ -685,17 +705,19 @@ fn personal_codes(b: &[u8], out: &mut Vec<Match>) {
             continue;
         }
         let end = run_end(b, i, |c| c.is_ascii_digit());
-        // `EE38001085718`, as in a certificate (`PNOEE-38001085718` has a dash).
-        let country =
-            i >= 2 && matches!(&b[i - 2..i], b"EE" | b"LT") && !prev_is(b, i - 2, is_alnum);
+        // The country before it, as in a certificate: `EE38001085718`, `PNOEE-38001085718`.
+        let country = COUNTRIES.iter().find_map(|c| {
+            let start = i.checked_sub(c.len())?;
+            (b[start..i] == *c.as_bytes() && !prev_is(b, start, is_alnum)).then_some(start)
+        });
         if end - i == 11
-            && (country || !prev_is(b, i, |p| is_alnum(p) || p == b'+'))
+            && (country.is_some() || !prev_is(b, i, |p| is_alnum(p) || p == b'+'))
             && !(end < b.len() && is_alnum(b[end]))
             && !in_decimal(b, i, end)
             && personal_code_valid(&b[i..end])
         {
             out.push(Match {
-                start: i,
+                start: country.unwrap_or(i),
                 end,
                 pattern: Pattern::PersonalCode,
             });
@@ -948,9 +970,10 @@ fn after_phone_word(b: &[u8], i: usize) -> bool {
 }
 
 /// Whether two groups of digits are written as an Estonian mobile number: `5123 4567` and `512
-/// 3456`, or `5123-4567` when it cannot be a range that goes up (`5000-5999`). `500 1234` to
-/// `511 1234` is the status and the size in an access log, and `51 234 567` a number with
-/// thousands, so they count only after a phone word.
+/// 3456`, or `5123-4567` when it cannot be a range that goes up (`5000-5999`). A status
+/// code in use (`500` to `511`, `520` to `530`) before the last group, or any such number after a
+/// quote, is the status and the size in an access log, and
+/// `51 234 567` a number with thousands, so they count only after a phone word.
 fn mobile_groups(s: &[u8]) -> bool {
     let Some(at) = s.iter().position(|c| phone_sep(*c)) else {
         return false;
@@ -961,9 +984,24 @@ fn mobile_groups(s: &[u8]) -> bool {
     }
     match first.len() {
         4 => sep == b' ' || first > second,
-        3 => sep == b' ' && !(first[1] == b'0' || (first[1] == b'1' && first[2] <= b'1')),
+        3 => {
+            let status = (*b"500"..=*b"511").contains(&[first[0], first[1], first[2]])
+                || (*b"520"..=*b"530").contains(&[first[0], first[1], first[2]]);
+            sep == b' ' && !status
+        }
         _ => false,
     }
+}
+
+/// Whether ` 2026-12-22` follows at `i`.
+fn date_follows(b: &[u8], i: usize) -> bool {
+    b.get(i..i + 11).is_some_and(|s| {
+        s.iter().enumerate().all(|(k, c)| match k {
+            0 => *c == b' ',
+            5 | 8 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+    })
 }
 
 fn estonian_mobiles(b: &[u8], out: &mut Vec<Match>) {
@@ -978,7 +1016,7 @@ fn estonian_mobiles(b: &[u8], out: &mut Vec<Match>) {
             && estonian_mobile(&digits)
             && !(end < b.len() && is_alnum(b[end]))
             && !in_decimal(b, i, end)
-            && (mobile_groups(&b[i..end]) || after_phone_word(b, i))
+            && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && !b[..i].ends_with(b"\" ")))
         {
             out.push(Match {
                 start: i,
@@ -1060,6 +1098,22 @@ fn phones(b: &[u8], out: &mut Vec<Match>) {
             && !prev_is(b, i, |p| is_alnum(p) || p == b'+')
             && !continues_number(b, i);
         if digit_start && let Some(end) = dotted_nanp(b, i) {
+            out.push(Match {
+                start: i,
+                end,
+                pattern: Pattern::Phone,
+            });
+            i = end;
+            continue;
+        }
+        // `tel 5123 4567 2026-12-22 10:00`: a mobile number before other groups. The rules below
+        // take up to 15 digits as one number; here there are more.
+        if digit_start
+            && c == b'5'
+            && digit_group(b, i, 15, phone_sep).3
+            && let Some(end) = international_groups(b, i, 7, 8)
+            && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && date_follows(b, end)))
+        {
             out.push(Match {
                 start: i,
                 end,
