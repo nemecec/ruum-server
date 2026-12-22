@@ -405,7 +405,17 @@ async fn the_repair_ends_old_damage(pool: PgPool) {
     let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
         .await
         .unwrap();
-    let waits = [RelationshipUpdate::Touch(role("member"))];
+    // The same for a person who is gone and for the place of a node: nothing of the older row
+    // comes after the repair.
+    let gone = UserId::new();
+    let old = |r: &str| tuples::tenant_role(w.a, r, gone);
+    let waits = [
+        RelationshipUpdate::Touch(role("member")),
+        RelationshipUpdate::Delete(old("guest")),
+        RelationshipUpdate::Touch(old("member")),
+        RelationshipUpdate::Touch(old("content_editor")),
+        RelationshipUpdate::Touch(tuples::node_parent(twice, lost)),
+    ];
     crate::authz::outbox::enqueue(&mut tx, w.a, &waits)
         .await
         .unwrap();
@@ -419,15 +429,27 @@ async fn the_repair_ends_old_damage(pool: PgPool) {
     .unwrap();
     tx.commit().await.unwrap();
     w.authz
-        .write(vec![RelationshipUpdate::Delete(role("owner"))])
+        .write(vec![
+            RelationshipUpdate::Delete(role("owner")),
+            RelationshipUpdate::Touch(old("guest")),
+            RelationshipUpdate::Touch(tuples::node_parent(twice, p2)),
+        ])
         .await
         .unwrap();
     let done = repair::run(&pool, &*w.authz, true).await.unwrap();
-    assert_eq!(
-        done.differences[0].updates,
-        [RelationshipUpdate::Touch(role("owner"))]
+    let updates: Vec<_> = done.differences.iter().flat_map(|d| &d.updates).collect();
+    assert!(updates.contains(&&RelationshipUpdate::Touch(role("owner"))));
+    let same = RelationshipUpdate::Touch(role("member"));
+    assert!(
+        !updates.contains(&&same),
+        "the differences only: {updates:?}"
     );
     let all = w.authz.all();
+    assert!(!all.iter().any(|r| r.subject == old("guest").subject));
+    assert_eq!(
+        tuples_of(&w, twice, "parent").await,
+        [tuples::node_parent(twice, p1)]
+    );
     assert!(all.contains(&role("owner")) && all.contains(&role("member")));
 }
 

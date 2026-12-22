@@ -123,9 +123,15 @@ async fn node(
         .cloned()
         .map(RelationshipUpdate::Delete)
         .collect();
-    // A node in the trash can be the tombstone of a purged typed node, which has no tuples.
-    if !found.contains(&parent) && row.trashed_at.is_none() {
-        updates.push(RelationshipUpdate::Touch(parent));
+    // The row for the outbox always names the right place, as a move does (`authz::outbox`,
+    // `before_newer`). But a node in the trash can be the tombstone of a purged typed node, which
+    // has no tuples.
+    let mut whole = updates.clone();
+    if found.contains(&parent) {
+        whole.push(RelationshipUpdate::Touch(parent));
+    } else if row.trashed_at.is_none() {
+        updates.push(RelationshipUpdate::Touch(parent.clone()));
+        whole.push(RelationshipUpdate::Touch(parent));
     }
     finish(
         tx,
@@ -133,7 +139,7 @@ async fn node(
         authz,
         tenant,
         ObjectRef::node(node),
-        (updates.clone(), updates),
+        (updates, whole),
         apply,
         report,
     )
@@ -185,17 +191,21 @@ async fn members(
     // The row for the outbox states the whole role of each person that it touches, as every row
     // about a role does (`authz::outbox`, `before_newer`). The report has the differences only.
     let people: HashSet<&SubjectRef> = updates.iter().map(|u| &u.relationship().subject).collect();
-    let whole = updates
-        .iter()
-        .filter(|u| matches!(u, RelationshipUpdate::Delete(_)))
-        .cloned()
-        .chain(
-            want.iter()
-                .filter(|r| people.contains(&r.subject))
-                .cloned()
-                .map(RelationshipUpdate::Touch),
-        )
-        .collect();
+    let mut whole = Vec::new();
+    for person in people {
+        for relation in relations::MEMBER_RELATIONS {
+            let r = Relationship {
+                object: object.clone(),
+                relation: relation.into(),
+                subject: person.clone(),
+            };
+            whole.push(if want.contains(&r) {
+                RelationshipUpdate::Touch(r)
+            } else {
+                RelationshipUpdate::Delete(r)
+            });
+        }
+    }
     let updates = (updates, whole);
     finish(tx, pool, authz, tenant, object, updates, apply, report).await
 }
