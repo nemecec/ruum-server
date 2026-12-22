@@ -66,9 +66,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
 /// How long the core may take to answer `start`, `address` and `alive`.
 const ASK_TIMEOUT: Duration = CORE_TIMEOUT.saturating_mul(2);
 
-// Two tries of `alive` fit in the time before the core gives a run up.
-const _: () =
-    assert!(2 * (ALIVE_EVERY.as_secs() + ASK_TIMEOUT.as_secs()) < jobs::LOST_GRACE.as_secs());
+// Two tries of `alive` fit in the shortest lease of a run that is long enough for one, which is
+// also the time before the core gives it up.
+const _: () = assert!(
+    2 * (ALIVE_EVERY.as_secs() + ASK_TIMEOUT.as_secs())
+        < jobs::CONNECT_LIMIT.as_secs() + ALIVE_EVERY.as_secs() + jobs::LEASE_MARGIN.as_secs()
+);
 
 /// The core's routes of the scheduler.
 #[async_trait]
