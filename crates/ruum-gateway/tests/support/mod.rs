@@ -56,7 +56,7 @@ use ruum_gateway::telemetry::{HttpTelemetrySink, TelemetryConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The host of the platform origin of the cases (the report origin, card G-4).
-const PLATFORM_HOST: &str = "ruum.localhost";
+pub const PLATFORM_HOST: &str = "ruum.localhost";
 /// The life of a report handoff code in the world's gateway (60 s in production).
 const REPORT_CODE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 pub const APPS_DOMAIN: &str = "ruumapps.net";
@@ -139,6 +139,8 @@ pub struct Opts {
     pub proxy: ProxyConfig,
     /// Card GW-2: the limits of the gateway's connections.
     pub connections: ruum_gateway::connections::ConnectionConfig,
+    /// Card GW-2: the limits of the bodies that the gateway reads for itself.
+    pub own_bodies: ruum_gateway::own_bodies::OwnBodyConfig,
     /// The core gets no link signer: it serves no static file (the server without S3).
     pub no_static_links: bool,
     /// Browser script and telemetry settings (card G-2).
@@ -656,6 +658,7 @@ impl World {
             .with_sandboxes(Arc::new(sandboxes), opts.hold.clone())
             .with_proxy(opts.proxy.clone())
             .with_connections(opts.connections)
+            .with_own_bodies(opts.own_bodies)
             .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
             // The report origin (card G-4) on the platform host of the cases, with a short code
             // life so a case can see an expired code.

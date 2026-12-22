@@ -77,7 +77,7 @@
 //!   (`RUUM_GATEWAY_WS_IDLE`) closes the same way (`1001`).
 
 use crate::check::Visitor;
-use crate::connections::Client;
+use crate::connections::{Client, Warning};
 use crate::reports::address;
 use crate::sandbox::Places;
 use crate::{Gateway, Site, pages};
@@ -557,14 +557,18 @@ pub(crate) fn visitor_key(site: &Site, visitor: &Visitor, client: Option<IpAddr>
     Uuid::from_bytes(key)
 }
 
-/// Logs a request over a share of open requests.
+/// Logs a request over a share of open requests (see [`Warning`]).
 pub(crate) fn log_busy(site: &Site) {
-    tracing::warn!(
-        target: "ruum::gateway",
-        tenant = %site.resolved.tenant_id,
-        app = %site.resolved.app_id,
-        "the share of open requests of an app, a tenant or the gateway is full"
-    );
+    static WARNING: Warning = Warning::new();
+    if let Some(more) = WARNING.due() {
+        tracing::warn!(
+            target: "ruum::gateway",
+            tenant = %site.resolved.tenant_id,
+            app = %site.resolved.app_id,
+            more,
+            "the share of open requests of an app, a tenant or the gateway is full"
+        );
+    }
 }
 
 /// `body` with an open slot (card GW-2): the slot is free once the body is read to its end or

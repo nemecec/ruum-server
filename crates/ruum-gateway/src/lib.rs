@@ -32,7 +32,7 @@
 //! 0008-4).
 //!
 //! The module tree of `docs/STEP3.md` "Shared files": `host`, `session`, `check`, `token`,
-//! `static_files`, `proxy`, `sandbox` (G-1b), `connections` (GW-2), `telemetry` (G-2), `reports` (G-4: the report
+//! `static_files`, `proxy`, `sandbox` (G-1b), `connections` and `own_bodies` (GW-2), `telemetry` (G-2), `reports` (G-4: the report
 //! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
 pub mod check;
@@ -41,6 +41,7 @@ pub mod core_api;
 pub mod domains;
 pub mod host;
 pub mod metrics;
+pub mod own_bodies;
 pub mod pages;
 pub mod partner;
 pub mod proxy;
@@ -143,6 +144,8 @@ pub struct Gateway {
     pub proxy: proxy::ProxyConfig,
     /// The limits of the listener's connections (card GW-2).
     pub connections: connections::ConnectionConfig,
+    /// The bodies of requests that the gateway answers itself (card GW-2).
+    pub own_bodies: own_bodies::OwnBodies,
     /// The browser script and frontend telemetry (card G-2).
     pub telemetry: telemetry::TelemetryState,
     /// The report handoff and the report origin (card G-4).
@@ -181,6 +184,7 @@ impl Gateway {
             upstream_http: proxy::client(&proxy),
             proxy,
             connections: connections::ConnectionConfig::default(),
+            own_bodies: own_bodies::OwnBodies::default(),
         }
     }
 
@@ -262,6 +266,12 @@ impl Gateway {
     /// The limits of the listener's connections (card GW-2).
     pub fn with_connections(mut self, connections: connections::ConnectionConfig) -> Self {
         self.connections = connections;
+        self
+    }
+
+    /// The limits of the bodies that the gateway reads for itself (card GW-2).
+    pub fn with_own_bodies(mut self, config: own_bodies::OwnBodyConfig) -> Self {
+        self.own_bodies = own_bodies::OwnBodies::new(config);
         self
     }
 
@@ -592,7 +602,17 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Some(platform) = gw.reports.platform_host()
         && host::normalize(&raw_host).as_deref() == Some(platform)
     {
-        return reports::platform(&gw, req).await;
+        let kind = own_bodies::Kind::of_report_origin(req.uri().path());
+        let Some((req, admitted)) = gw.own_bodies.admit(kind, None, req) else {
+            own_bodies::log_refused(kind);
+            return own_bodies::report_busy();
+        };
+        let resp = reports::platform(&gw, req).await;
+        return if admitted.late() {
+            own_bodies::report_late()
+        } else {
+            resp
+        };
     }
     let site = match site_of(&gw, &raw_host, req.method()).await {
         Ok(s) => s,
@@ -611,7 +631,18 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         return telemetry::serve_script(&gw, &site, req.method());
     }
     if path == telemetry::TELEMETRY_PATH {
-        return telemetry::ingest(&gw, &site, req).await;
+        let kind = own_bodies::Kind::Telemetry;
+        let app = (site.resolved.tenant_id, site.resolved.app_id.0);
+        let Some((req, admitted)) = gw.own_bodies.admit(kind, Some(app), req) else {
+            own_bodies::log_refused(kind);
+            return pages::busy(site.look());
+        };
+        let resp = telemetry::ingest(&gw, &site, req).await;
+        return if admitted.late() {
+            pages::body_late(site.look())
+        } else {
+            resp
+        };
     }
     if path == "/.ruum" || path.starts_with("/.ruum/") {
         return session::gateway_path(&gw, &site, req.method(), req.uri(), req.headers()).await;

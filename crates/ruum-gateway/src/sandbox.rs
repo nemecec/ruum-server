@@ -281,10 +281,10 @@ type Asked = Shared<BoxFuture<'static, Result<(UpstreamAnswer, Instant), String>
 /// The limits of one kind of slot: per share key (a deployment or an app), per tenant and in
 /// all.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
-    per_key: usize,
-    per_tenant: usize,
-    global: usize,
+pub(crate) struct Limits {
+    pub(crate) per_key: usize,
+    pub(crate) per_tenant: usize,
+    pub(crate) global: usize,
 }
 
 #[derive(Default)]
@@ -296,7 +296,7 @@ struct Counts {
 
 /// Counts slots per share key, per tenant and in all.
 #[derive(Default)]
-struct Counter {
+pub(crate) struct Counter {
     state: Mutex<Counts>,
 }
 
@@ -310,7 +310,7 @@ fn take_one<K: std::hash::Hash + Eq>(m: &mut HashMap<K, usize>, k: &K) {
 }
 
 impl Counter {
-    fn acquire(
+    pub(crate) fn acquire(
         self: &Arc<Self>,
         tenant: ruum_core::TenantId,
         key: Uuid,
@@ -339,7 +339,7 @@ impl Counter {
         st.total = st.total.saturating_sub(1);
     }
 
-    fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.state.lock().expect("slot lock").total
     }
 }
