@@ -6,13 +6,15 @@
 //! it wants, and enough of them take the whole connection cap ([`crate::connections`]), so every
 //! app of every tenant. So such a body has:
 //!
-//! - **a total time** ([`Share::time`]), not only an idle time, which a byte now and then would
+//! - **a total time** from the request's arrival ([`Share::time`]), not only an idle time, which a byte now and then would
 //!   start again: over it the read fails, the client gets `408` and its connection closes;
 //! - **a place** until the gateway's answer is ready: of one client address
 //!   ([`Share::per_address`]; for telemetry of one app), of a tenant ([`Share::per_tenant`],
 //!   telemetry only: the report origin knows no tenant yet) and in all ([`Share::global`]). Over
 //!   a share: `503` with `Retry-After`, and the body is not read. The shares in all are together
-//!   far below the connection cap.
+//!   far below the connection cap;
+//! - for a report **a size** ([`REPORT_BYTES`]), because the memory for a report is a multiple of
+//!   it: the parts are copied and their JSON is parsed. Over it: `413`.
 //!
 //! Telemetry, report sessions and reports have a share each, so a flood of one stops no other. A
 //! request without a body takes no place. The address is counted as [`crate::reports::address`]
@@ -39,8 +41,15 @@ use uuid::Uuid;
 pub const TELEMETRY_BODIES: usize = 128;
 /// Requests for a report session in all.
 pub const SESSION_BODIES: usize = 64;
-/// Reports in all: few, because the gateway holds each whole (5 MiB, twice for a moment).
+/// Reports in all: few, because of the memory for each (see [`REPORT_BYTES`]).
 pub const REPORT_BODIES: usize = 8;
+/// The most bytes of a report. The report page sends only text: a description (5000 characters), a
+/// few details and one choice per field. JSON made for it takes about 130 times its size once
+/// parsed (one-entry objects in one another), so about 17 MiB for a report of this size
+/// (`tests/report_memory.rs` measures it). [`reports::MAX_REPORT_BODY`] has room for a screenshot,
+/// which the gateway still refuses: the card that stores screenshots first bounds the text parts
+/// there, then raises this.
+pub const REPORT_BYTES: usize = 128 * 1024;
 
 /// The limits of one kind of body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,8 +60,10 @@ pub struct Share {
     pub per_tenant: usize,
     /// Bodies in all.
     pub global: usize,
-    /// How long a body may take from the request's head to its end.
+    /// How long a body may take, from the time the gateway has the request's head to its end.
     pub time: Duration,
+    /// The most bytes of a body, where the handler's own limit is too high.
+    pub bytes: usize,
 }
 
 /// The limits of the bodies that the gateway reads for itself (see the module docs).
@@ -71,19 +82,21 @@ impl Default for OwnBodyConfig {
                 per_tenant: 32,
                 global: TELEMETRY_BODIES,
                 time: Duration::from_secs(20),
+                bytes: usize::MAX,
             },
             session: Share {
                 per_address: 8,
                 per_tenant: usize::MAX,
                 global: SESSION_BODIES,
                 time: Duration::from_secs(20),
+                bytes: usize::MAX,
             },
-            // 5 MiB within 90 s: about 0.5 Mbit/s.
             report: Share {
                 per_address: 2,
                 per_tenant: usize::MAX,
                 global: REPORT_BODIES,
-                time: Duration::from_secs(90),
+                time: Duration::from_secs(20),
+                bytes: REPORT_BYTES,
             },
         }
     }
@@ -117,16 +130,27 @@ pub struct OwnBodies {
     report: Arc<Counter>,
 }
 
-/// A request that was let in: its place, and whether its body took too long.
+/// A request that was let in: its place, and why its body was cut, if it was.
 pub(crate) struct Admitted {
     _place: Option<Slot>,
-    late: Arc<AtomicBool>,
+    cut: Arc<Cut>,
+}
+
+#[derive(Default)]
+struct Cut {
+    late: AtomicBool,
+    large: AtomicBool,
 }
 
 impl Admitted {
     /// Whether the body did not end in time.
     pub(crate) fn late(&self) -> bool {
-        self.late.load(Ordering::SeqCst)
+        self.cut.late.load(Ordering::SeqCst)
+    }
+
+    /// Whether the body was over [`Share::bytes`].
+    pub(crate) fn large(&self) -> bool {
+        self.cut.large.load(Ordering::SeqCst)
     }
 }
 
@@ -143,12 +167,14 @@ impl OwnBodies {
         self.telemetry.total() + self.session.total() + self.report.total()
     }
 
-    /// Lets `req` in: takes its place and bounds the time of its body. `None` over a share. `app`:
-    /// the tenant and the app of a telemetry batch.
+    /// Lets `req` in: takes its place and bounds the time and the size of its body. `None` over a
+    /// share. `app`: the tenant and the app of a telemetry batch. `arrived`: when the gateway got
+    /// the request's head.
     pub(crate) fn admit(
         &self,
         kind: Kind,
         app: Option<(TenantId, Uuid)>,
+        arrived: Instant,
         req: Request,
     ) -> Option<(Request, Admitted)> {
         let (counter, share) = match kind {
@@ -156,9 +182,9 @@ impl OwnBodies {
             Kind::Session => (&self.session, self.config.session),
             Kind::Report => (&self.report, self.config.report),
         };
-        let late = Arc::new(AtomicBool::new(false));
+        let cut = Arc::<Cut>::default();
         if req.body().is_end_stream() {
-            return Some((req, Admitted { _place: None, late }));
+            return Some((req, Admitted { _place: None, cut }));
         }
         let (tenant, app) = app.unwrap_or((TenantId(Uuid::nil()), Uuid::nil()));
         let limits = Limits {
@@ -167,11 +193,11 @@ impl OwnBodies {
             global: share.global,
         };
         let place = counter.acquire(tenant, address_key(tenant, app, &req), limits)?;
-        let until = Instant::now() + share.time;
-        let req = req.map(|body| timed(body, until, late.clone()));
+        let until = arrived + share.time;
+        let req = req.map(|body| bounded(body, until, share.bytes, cut.clone()));
         let admitted = Admitted {
             _place: Some(place),
-            late,
+            cut,
         };
         Some((req, admitted))
     }
@@ -189,21 +215,38 @@ fn address_key(tenant: TenantId, app: Uuid, req: &Request) -> Uuid {
     Uuid::from_bytes(key)
 }
 
-/// `body`, which fails when it has not ended at `until` (and notes that in `late`).
-fn timed(body: Body, until: Instant, late: Arc<AtomicBool>) -> Body {
+/// `body`, which fails when it has not ended at `until` or is over `max` bytes (and notes that in
+/// `cut`).
+fn bounded(body: Body, until: Instant, max: usize, cut: Arc<Cut>) -> Body {
     Body::from_stream(futures::stream::try_unfold(
-        body.into_data_stream(),
-        move |mut data| {
-            let late = late.clone();
+        (body.into_data_stream(), 0usize),
+        move |(mut data, seen)| {
+            let cut = cut.clone();
             async move {
-                match tokio::time::timeout_at(until, data.next()).await {
+                let chunk = match tokio::time::timeout_at(until, data.next()).await {
                     Err(_) => {
-                        late.store(true, Ordering::SeqCst);
-                        Err(std::io::Error::other("the body took too long"))
+                        cut.late.store(true, Ordering::SeqCst);
+                        return Err(std::io::Error::other("the body took too long"));
                     }
-                    Ok(None) => Ok(None),
-                    Ok(Some(chunk)) => Ok(Some((chunk.map_err(std::io::Error::other)?, data))),
+                    Ok(None) => return Ok(None),
+                    Ok(Some(chunk)) => chunk.map_err(std::io::Error::other)?,
+                };
+                let seen = seen + chunk.len();
+                if seen > max {
+                    cut.large.store(true, Ordering::SeqCst);
+                    // The rest is read and thrown away, within the time and up to the largest
+                    // report, so the client gets the answer and not a broken connection.
+                    let mut seen = seen;
+                    while let Ok(Some(Ok(more))) = tokio::time::timeout_at(until, data.next()).await
+                    {
+                        seen += more.len();
+                        if seen > reports::MAX_REPORT_BODY {
+                            break;
+                        }
+                    }
+                    return Err(std::io::Error::other("the body is over the limit"));
                 }
+                Ok(Some((chunk, (data, seen))))
             }
         },
     ))
@@ -234,6 +277,15 @@ pub(crate) fn report_busy() -> Response {
         HeaderValue::from(pages::RETRY_AFTER_SECS),
     );
     r
+}
+
+/// The report origin's answer to a report over [`REPORT_BYTES`].
+pub(crate) fn report_large() -> Response {
+    report_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "The report is too large. Screenshots and drawings are not stored yet.",
+    )
 }
 
 /// The report origin's answer to a body that took too long.

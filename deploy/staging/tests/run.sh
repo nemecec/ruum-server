@@ -3713,7 +3713,7 @@ o="$(gwv openGlobal)" w="$(gwv wsGlobal)" h="$(gwv holdGlobal)" c="$(gwv connect
 gwb() { grep -oE "^pub const $1: usize = [0-9]+;" "$STG/../../crates/ruum-gateway/src/own_bodies.rs" | grep -oE '[0-9]+;' | tr -dc '0-9'; }
 t="$(gwb TELEMETRY_BODIES)" s="$(gwb SESSION_BODIES)" r="$(gwb REPORT_BODIES)"
 [[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && -n "$t" && -n "$s" && -n "$r" &&
-   $(( o * 110 + w * 60 + h * 20 + c * 2 + t * 30 + s * 10 + r * 1100 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h + t + s + r )) ]] &&
+   $(( o * 110 + w * 60 + h * 20 + c * 2 + t * 30 + s * 10 + r * 2000 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h + t + s + r )) ]] &&
   ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets, $h held requests and $(( t + s + r )) bodies of its own at their worst; $c connections are above them" ||
   bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets, $h held requests and '$t' '$s' '$r' bodies of its own"
 # The key set script keeps the seed out of files (review of RT-DEPLOY, 4).
