@@ -276,6 +276,18 @@ impl crate::authz::Authz for Slow {
         tokio::time::sleep(PAST_IDLE).await;
         self.0.read(object).await
     }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &crate::authz::SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<crate::authz::Relationship>> {
+        self.0
+            .find(object_type, object_id, relation, subject, limit)
+            .await
+    }
 }
 
 /// The purge of a folder reads the relationships of each node from the engine inside its
