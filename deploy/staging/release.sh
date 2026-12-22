@@ -32,8 +32,9 @@
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
-#      ops/error-log-check.sh or ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
-#      the real cluster; a probe that fails fails the release): a check that crashed prints no
+#      ops/error-log-check.sh, ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
+#      the real cluster; a probe that fails fails the release), ops/report-replicas-check.sh or
+#      ops/report-edge-check.sh (the last two may SKIP without a report host): a check that crashed prints no
 #      FAIL line); status.sh --netpol;
 #      tool.sh bash deploy/staging/ops/rbac-check.sh live. The netpol probe's exit 2 (paths
 #      without an answer after its retries: the admin tunnel or the API) is named as an
@@ -659,7 +660,8 @@ unread="$(grep -F '(a cluster read, not a check result)' "$out" || true)"
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$' \
-  '^(report replicas: all checks passed|SKIP report replicas: no RUUM_REPORT_HOST)'; do
+  '^(report replicas: all checks passed|SKIP report replicas: no RUUM_REPORT_HOST)' \
+  '^(report edge: all checks passed|SKIP report edge: no RUUM_REPORT_HOST)'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
   [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
@@ -674,6 +676,10 @@ fi
 # host of a public live app; without it the check SKIPs and the release says so.
 if grep -q '^SKIP report replicas: ' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the report handoff across the gateway pods was not tested (no STG_SMOKE_REPORT_HOST in secrets.env)" >&2
+fi
+# The same for the client address of a report request through the edge (backlog T-348).
+if grep -q '^SKIP report edge: ' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: the X-Forwarded-For of a report request through the edge was not tested (no STG_SMOKE_REPORT_HOST in secrets.env)" >&2
 fi
 rc=0
 run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?

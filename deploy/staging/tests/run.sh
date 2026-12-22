@@ -86,6 +86,9 @@
 # - (backlog T-326, card REPORT-5) ops/report-replicas-check.sh: both orders of the two gateway
 #   pods, a per-pod store, the missing credential, a frame, one ready pod, no value printed, with
 #   a fake kubectl and curl (tests/report-replicas.sh);
+# - (backlog T-348, card REPORT-6) ops/report-edge-check.sh: a handoff through the edge, the
+#   gateway's warning of a missing X-Forwarded-For in any pod's log, unreadable logs, changed
+#   pods, no value printed, with a fake kubectl, curl and openssl (tests/report-edge.sh);
 # - (backlog T-327, card REPORT-5) the connection budget of the platform cluster in README.md
 #   against the charts and the code (tests/connection-budget.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
@@ -3162,6 +3165,8 @@ grep -qF 'RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)"' "$STG/statu
   ok "status.sh --checks runs report-replicas-check.sh with STG_SMOKE_REPORT_HOST" || bad "status.sh --checks does not run report-replicas-check.sh"
 echo "== report replicas check (backlog T-326)"
 bash "$HERE/report-replicas.sh" || bad "report-replicas: tests/report-replicas.sh failed (above)"
+echo "== report edge check (backlog T-348)"
+bash "$HERE/report-edge.sh" || bad "report-edge: tests/report-edge.sh failed (above)"
 echo "== connection budget of the platform cluster (backlog T-327)"
 bash "$HERE/connection-budget.sh" || bad "connection-budget: tests/connection-budget.sh failed (above)"
 if [[ $have_docker == 1 ]]; then
