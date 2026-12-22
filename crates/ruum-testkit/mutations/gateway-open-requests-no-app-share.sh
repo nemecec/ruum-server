@@ -2,6 +2,6 @@
 # that keeps its answers open cannot take the places of the other apps of its tenant.
 DESCRIPTION="the open requests of an app are not bounded"
 FILE="crates/ruum-gateway/src/sandbox.rs"
-PERL='s/per_key: self\.config\.open_per_app,/per_key: usize::MAX,/'
+PERL='s/per_key: c\.open_per_app,/per_key: usize::MAX,/'
 TESTS="-p ruum-gateway --test open_requests"
 PLACEHOLDER=0

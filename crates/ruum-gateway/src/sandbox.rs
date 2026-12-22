@@ -26,7 +26,8 @@
 //!   of one app, or of many deployments of one tenant, cannot take the slots of other tenants
 //!   (both shares are far below the global cap). Open WebSockets have their own shares: per app
 //!   ([`HoldConfig::ws_per_app`], all deployments of the app together), per tenant
-//!   ([`HoldConfig::ws_per_tenant`]) and in all ([`HoldConfig::ws_global`]) (review-g1b 3).
+//!   ([`HoldConfig::ws_per_tenant`]), per visitor of an app ([`HoldConfig::ws_per_visitor`], card
+//!   GW-2) and in all ([`HoldConfig::ws_global`]) (review-g1b 3).
 //! - **Open requests** (card GW-2). Every other request that goes to an app, and every static file, takes an open slot
 //!   from the time it is sent until its answer's body has gone out and its own body has come in
 //!   ([`SandboxHold::open_request`], [`crate::proxy::send`]), so also while a streaming app keeps
@@ -205,6 +206,9 @@ pub struct HoldConfig {
     pub global: usize,
     /// Open WebSockets per app, all its deployments together (`RUUM_GATEWAY_WS_PER_APP`).
     pub ws_per_app: usize,
+    /// Open WebSockets of one visitor to an app (`RUUM_GATEWAY_WS_PER_VISITOR`; who counts as one:
+    /// [`HoldConfig::open_per_visitor`]).
+    pub ws_per_visitor: usize,
     /// Open WebSockets per tenant (`RUUM_GATEWAY_WS_PER_TENANT`).
     pub ws_per_tenant: usize,
     /// Open WebSockets in all (`RUUM_GATEWAY_WS_GLOBAL`).
@@ -231,6 +235,7 @@ impl Default for HoldConfig {
             per_tenant: 256,
             global: 1024,
             ws_per_app: 256,
+            ws_per_visitor: 64,
             ws_per_tenant: 2048,
             ws_global: 8192,
             open_per_app: 128,
@@ -355,7 +360,7 @@ impl Drop for Slot {
 /// The places of one open request or WebSocket.
 pub struct Places {
     _app: Slot,
-    _visitor: Option<Slot>,
+    _visitor: Slot,
 }
 
 /// The hold of sandbox requests (see the module docs).
@@ -368,6 +373,7 @@ pub struct SandboxHold {
     sockets: Arc<Counter>,
     open: Arc<Counter>,
     visitors: Arc<Counter>,
+    socket_visitors: Arc<Counter>,
 }
 
 impl SandboxHold {
@@ -381,6 +387,7 @@ impl SandboxHold {
             sockets: Arc::default(),
             open: Arc::default(),
             visitors: Arc::default(),
+            socket_visitors: Arc::default(),
         }
     }
 
@@ -394,25 +401,38 @@ impl SandboxHold {
         self.sockets.total()
     }
 
-    /// Takes a WebSocket slot of the app of `tenant`, or `None` over the app's share, the
-    /// tenant's share or the global cap.
+    /// Takes the places of a WebSocket of `visitor` (a key of the app and its visitor) to the app of
+    /// `tenant`, or `None` over the app's, the visitor's or the tenant's share or the global cap.
     pub fn open_socket(
         &self,
         tenant: ruum_core::TenantId,
         app: ruum_core::NodeId,
+        visitor: Uuid,
     ) -> Option<Places> {
-        let slot = self.sockets.acquire(
-            tenant,
-            app.0,
-            Limits {
-                per_key: self.config.ws_per_app,
-                per_tenant: self.config.ws_per_tenant,
-                global: self.config.ws_global,
-            },
-        )?;
+        let c = &self.config;
+        let limits = Limits {
+            per_key: c.ws_per_app,
+            per_tenant: c.ws_per_tenant,
+            global: c.ws_global,
+        };
+        let mine = (&self.socket_visitors, visitor, c.ws_per_visitor);
+        Self::places(tenant, mine, (&self.sockets, app, limits))
+    }
+
+    /// The place of a visitor, then the place of the app.
+    fn places(
+        tenant: ruum_core::TenantId,
+        (visitors, visitor, most): (&Arc<Counter>, Uuid, usize),
+        (apps, app, limits): (&Arc<Counter>, ruum_core::NodeId, Limits),
+    ) -> Option<Places> {
+        let only = Limits {
+            per_key: most,
+            per_tenant: usize::MAX,
+            global: usize::MAX,
+        };
         Some(Places {
-            _app: slot,
-            _visitor: None,
+            _visitor: visitors.acquire(tenant, visitor, only)?,
+            _app: apps.acquire(tenant, app.0, limits)?,
         })
     }
 
@@ -429,28 +449,14 @@ impl SandboxHold {
         app: ruum_core::NodeId,
         visitor: Uuid,
     ) -> Option<Places> {
-        let mine = self.visitors.acquire(
-            tenant,
-            visitor,
-            Limits {
-                per_key: self.config.open_per_visitor,
-                per_tenant: usize::MAX,
-                global: usize::MAX,
-            },
-        )?;
-        let slot = self.open.acquire(
-            tenant,
-            app.0,
-            Limits {
-                per_key: self.config.open_per_app,
-                per_tenant: self.config.open_per_tenant,
-                global: self.config.open_global,
-            },
-        )?;
-        Some(Places {
-            _app: slot,
-            _visitor: Some(mine),
-        })
+        let c = &self.config;
+        let limits = Limits {
+            per_key: c.open_per_app,
+            per_tenant: c.open_per_tenant,
+            global: c.open_global,
+        };
+        let mine = (&self.visitors, visitor, c.open_per_visitor);
+        Self::places(tenant, mine, (&self.open, app, limits))
     }
 
     /// Forgets the cached address of a query (the instance did not take a connection).
@@ -778,20 +784,25 @@ mod tests {
         );
         let (t1, t2, t3) = (TenantId::new(), TenantId::new(), TenantId::new());
         let app1 = NodeId::new();
-        let s1 = hold.open_socket(t1, app1).unwrap();
-        assert!(hold.open_socket(t1, app1).is_none(), "over the app's share");
-        let _s2 = hold.open_socket(t1, NodeId::new()).unwrap();
+        let s1 = hold.open_socket(t1, app1, Uuid::now_v7()).unwrap();
         assert!(
-            hold.open_socket(t1, NodeId::new()).is_none(),
+            hold.open_socket(t1, app1, Uuid::now_v7()).is_none(),
+            "over the app's share"
+        );
+        let _s2 = hold.open_socket(t1, NodeId::new(), Uuid::now_v7()).unwrap();
+        assert!(
+            hold.open_socket(t1, NodeId::new(), Uuid::now_v7())
+                .is_none(),
             "over the tenant's share"
         );
-        let _s3 = hold.open_socket(t2, NodeId::new()).unwrap();
+        let _s3 = hold.open_socket(t2, NodeId::new(), Uuid::now_v7()).unwrap();
         assert!(
-            hold.open_socket(t3, NodeId::new()).is_none(),
+            hold.open_socket(t3, NodeId::new(), Uuid::now_v7())
+                .is_none(),
             "over the global cap"
         );
         drop(s1);
-        assert!(hold.open_socket(t1, app1).is_some());
+        assert!(hold.open_socket(t1, app1, Uuid::now_v7()).is_some());
     }
 
     #[tokio::test]

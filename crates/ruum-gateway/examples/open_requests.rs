@@ -140,9 +140,11 @@ async fn gateway(port: u16, app: u16) {
         core,
         HoldConfig {
             open_per_app: usize::MAX,
+            open_per_visitor: usize::MAX,
             open_per_tenant: usize::MAX,
             open_global: usize::MAX,
             ws_per_app: usize::MAX,
+            ws_per_visitor: usize::MAX,
             ws_per_tenant: usize::MAX,
             ws_global: usize::MAX,
             ..HoldConfig::default()

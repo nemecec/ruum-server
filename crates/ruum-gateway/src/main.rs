@@ -31,6 +31,7 @@
 //!   (default 10): how long a request is held while its app starts; `RUUM_GATEWAY_HOLD_PER_APP`
 //!   (64), `RUUM_GATEWAY_HOLD_PER_TENANT` (256) and `RUUM_GATEWAY_HOLD_GLOBAL` (1024): held
 //!   requests per deployment, per tenant and in all; `RUUM_GATEWAY_WS_PER_APP` (256),
+//!   `RUUM_GATEWAY_WS_PER_VISITOR` (64, one visitor of an app),
 //!   `RUUM_GATEWAY_WS_PER_TENANT` (2048) and `RUUM_GATEWAY_WS_GLOBAL` (8192): open WebSockets per
 //!   app, per tenant and in all; `RUUM_GATEWAY_OPEN_PER_APP` (128),
 //!   `RUUM_GATEWAY_OPEN_PER_VISITOR` (100), `RUUM_GATEWAY_OPEN_PER_TENANT`
@@ -115,6 +116,7 @@ fn hold_config() -> Result<HoldConfig, String> {
         per_tenant: size("RUUM_GATEWAY_HOLD_PER_TENANT", d.per_tenant)?,
         global: size("RUUM_GATEWAY_HOLD_GLOBAL", d.global)?,
         ws_per_app: size("RUUM_GATEWAY_WS_PER_APP", d.ws_per_app)?,
+        ws_per_visitor: size("RUUM_GATEWAY_WS_PER_VISITOR", d.ws_per_visitor)?,
         ws_per_tenant: size("RUUM_GATEWAY_WS_PER_TENANT", d.ws_per_tenant)?,
         ws_global: size("RUUM_GATEWAY_WS_GLOBAL", d.ws_global)?,
         open_per_app: size("RUUM_GATEWAY_OPEN_PER_APP", d.open_per_app)?,
