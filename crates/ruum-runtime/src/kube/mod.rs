@@ -2330,6 +2330,19 @@ impl Inner {
         Ok(None)
     }
 
+    /// After a launch that registered `pod` (the run of `rec`) and then failed: when the run is not
+    /// live any more, its end may have unregistered the pod before that registration, so it goes
+    /// again. A live run keeps it: its supervisor asks again, or its end unregisters the pod.
+    async fn take_back(&self, rec: &Record, pod: &str) {
+        let now = self.record(rec.identity.tenant, rec.instance).await;
+        let live = now.is_ok_and(|(r, _)| {
+            matches!(r.state, InstanceState::Starting | InstanceState::Running) && r.run == rec.run
+        });
+        if !live {
+            self.unregister(pod, rec.identity.tenant).await;
+        }
+    }
+
     /// Waits at most `bound` until the log followers of this process for the instance ended.
     async fn drain(&self, id: InstanceId, bound: Duration) {
         let Some(local) = self.local(id) else { return };
@@ -3403,6 +3416,7 @@ impl Inner {
         // than risk a second launch.
         let mut claim: Option<RecordRef> = None;
         let mut maybe_written = false;
+        let mut registered: Option<Record> = None;
         let out = self
             .launch_once(
                 &pod_n,
@@ -3416,8 +3430,22 @@ impl Inner {
                 started,
                 &mut claim,
                 &mut maybe_written,
+                &mut registered,
             )
             .await;
+        // A launch that was written proves that the run was live after its registration. One that
+        // failed may have registered the pod after the end of its run.
+        if out.is_err()
+            && let Some(rec) = registered
+        {
+            let back = self.take_back(&rec, &pod_n);
+            if tokio::time::timeout(LAUNCH_RELEASE_WITHIN, back)
+                .await
+                .is_err()
+            {
+                tracing::warn!(target: "ruum::runtime", pod = %pod_n, "the egress registration of a launch that did not happen was not checked; it ends with its lease");
+            }
+        }
         if out.is_err() && maybe_written {
             // This pod never gets its launch data (its claim stays), so it ends now: with "ask
             // again" it would wait until the claim is too old to be in work.
@@ -3608,7 +3636,8 @@ impl Inner {
     }
 
     /// The body of [`Inner::supervisor`] after the review: `claim` is set once this request
-    /// claimed the launch in the ledger, `maybe_written` once a seal that lists it may be stored.
+    /// claimed the launch in the ledger, `maybe_written` once a seal that lists it may be stored,
+    /// `registered` (the record it read) once it asked the egress proxy.
     /// `started`: when the request came ([`LAUNCH_CLAIM_WITHIN`], [`LAUNCH_WRITE_WITHIN`]).
     #[allow(clippy::too_many_arguments)]
     async fn launch_once(
@@ -3620,6 +3649,7 @@ impl Inner {
         started: tokio::time::Instant,
         claim: &mut Option<RecordRef>,
         maybe_written: &mut bool,
+        registered: &mut Option<Record>,
     ) -> Result<Vec<u8>, LaunchRefusal> {
         let (launch, token_key) = match ask {
             Ask::Launch => (true, None),
@@ -3639,7 +3669,6 @@ impl Inner {
             tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a supervisor request took too long; the supervisor asks again");
             LaunchRefusal::NotReady
         };
-        let mut registered = false;
         for _ in 0..SEAL_TRIES {
             let (s, mut rec, rv, rec_uid) =
                 tokio::time::timeout_at(claim_by, self.authorize(pod_n, pod_uid, peer, launch))
@@ -3685,8 +3714,8 @@ impl Inner {
             }
             // The internet is open before the app runs, so its first request is not refused.
             // Before the claim: a proxy that does not answer uses up no launch.
-            if rec.routes.contains(&Route::EgressProxy) && !registered {
-                registered = true;
+            if rec.routes.contains(&Route::EgressProxy) && registered.is_none() {
+                *registered = Some(rec.clone());
                 let ip = canonical(peer).to_string();
                 let call = self.register_uid(&rec, pod_n, pod_uid, &ip);
                 match tokio::time::timeout(LAUNCH_REGISTER_WITHIN, call).await {
@@ -3768,7 +3797,7 @@ impl Inner {
             next.token_key_sha256 = Some(key_digest(&key));
             next.launched.push(pod_uid.to_owned());
             // The record names the registration made above, so the end of the run removes it.
-            if registered && rec.registered.is_none() {
+            if registered.is_some() && rec.registered.is_none() {
                 rec.registered = Some(pod_n.to_owned());
             }
             while next.launched.len() > MAX_LAUNCHED {

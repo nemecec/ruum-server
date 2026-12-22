@@ -865,8 +865,8 @@ has "FAIL egress: the app's address alone" "shows the failed internet probe"
 setup egressblocked
 printf "${eg_base}egress-check: all checks passed (app path BLOCKED)\n" >"$S/checks-out"
 release ops/x
-code 0 "an internet check before the person's step lets the release go on"
-has "no app with an npm dependency and an egress.allow list was tested" "warns that the app path was not tested"
+code 1 "an internet check that did not test an app stops the release"
+has "no line matching ^egress-check: " "names the line of the complete internet check"
 setup egressoff
 printf "${eg_base}egress-check: the internet of apps and builds is off\n" >"$S/checks-out"
 release ops/x

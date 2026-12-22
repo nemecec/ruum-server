@@ -182,18 +182,21 @@ mod tests {
 /// supervisor listener's TLS identity, and the registry is a `registry:2` of the run. So the base
 /// mirror, the program's pin, the token, the address check, `npm ci` with an install script, the
 /// build command, the output upload, the assembly and the push all run for real, and the built
-/// image then serves on `$PORT` in gVisor. A build whose command fails ends with its log.
+/// image then serves on `$PORT` in gVisor. A build whose command fails ends with its log. A stand-in
+/// egress proxy takes a tunnel of the build command with the build's credential, which is not in
+/// the raw log of the container, although the install script prints its environment.
 #[cfg(test)]
 mod e2e {
     use super::*;
     use axum::routing::post;
+    use base64::Engine as _;
     use ruum_core::ids::{NodeId, TenantId};
     use ruum_core::runtime::{
         BuildInput, Builder, Environment, Limits, MemoryUsage, RuntimeError, WorkloadIdentity,
     };
-    use ruum_runtime::NoEgress;
     use ruum_runtime::builder::kube::{ChannelTls, KubeBuilderConfig, LABEL_BUILD};
     use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
     use std::collections::HashMap;
     use std::process::Command;
     use std::sync::Mutex;
@@ -215,6 +218,8 @@ mod e2e {
         /// pod name -> container name
         pods: Mutex<HashMap<String, String>>,
         label: String,
+        /// The raw logs that were read, as the container runtime holds them.
+        raw: Mutex<String>,
     }
 
     type K = Arc<Kubelet>;
@@ -259,6 +264,11 @@ mod e2e {
                 e["name"].as_str().unwrap(),
                 e["value"].as_str().unwrap()
             ));
+        }
+        for h in pod["spec"]["hostAliases"].as_array().into_iter().flatten() {
+            let (name, ip) = (h["hostnames"][0].as_str(), h["ip"].as_str());
+            args.push("--add-host".into());
+            args.push(format!("{}:{}", name.unwrap(), ip.unwrap()));
         }
         // A pod's `command` replaces the image's entrypoint.
         let command = c["command"].as_array().unwrap();
@@ -329,6 +339,7 @@ mod e2e {
         let o = Command::new("docker").args(["logs", &c]).output().unwrap();
         let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&o.stderr));
+        k.raw.lock().unwrap().push_str(&text);
         text.into_response()
     }
 
@@ -338,6 +349,21 @@ mod e2e {
             w.file(n.as_bytes(), 0o644, d.as_bytes());
         }
         bytes::Bytes::from(w.finish())
+    }
+
+    /// Takes every registration and keeps the credentials.
+    #[derive(Default)]
+    struct Registered(Mutex<Vec<ruum_runtime::EgressCredential>>);
+
+    #[async_trait::async_trait]
+    impl ruum_runtime::EgressRegistry for Registered {
+        async fn register(&self, n: &ruum_runtime::EgressNetwork) -> Result<(), RuntimeError> {
+            self.0.lock().unwrap().extend(n.credential.clone());
+            Ok(())
+        }
+        async fn unregister(&self, _: &str, _: Option<TenantId>) -> Result<(), RuntimeError> {
+            Ok(())
+        }
     }
 
     #[tokio::test]
@@ -350,6 +376,7 @@ mod e2e {
         let kubelet = Arc::new(Kubelet {
             pods: Mutex::default(),
             label: label.clone(),
+            raw: Mutex::default(),
         });
         let base = "/api/v1/namespaces/ruum-builds/pods";
         let api = Router::new()
@@ -424,8 +451,34 @@ mod e2e {
         );
         // The platform of this engine (the build server is arm64; staging's nodes are amd64).
         cfg.node_arch = docker(&["info", "-f", "{{.Architecture}}"]).expect("docker info");
+        // The stand-in egress proxy: refuses every request and keeps its head.
+        let l = tokio::net::TcpListener::bind((gateway.as_str(), 0))
+            .await
+            .unwrap();
+        cfg.egress_proxy = Some(ruum_runtime::kube::SharedService {
+            address: gateway.clone(),
+            alias: "ruum-egress".into(),
+            port: l.local_addr().unwrap().port(),
+        });
+        let heads = Arc::new(Mutex::new(String::new()));
+        let noted = heads.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut head = [0u8; 2048];
+                let n = s.read(&mut head).await.unwrap_or(0);
+                noted
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&head[..n]));
+                let _ = s
+                    .write_all(b"HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let registered = Arc::new(Registered::default());
         let builder = Arc::new(
-            KubeBuilder::new(cfg, Arc::new(MemoryUsage::new()), Arc::new(NoEgress)).unwrap(),
+            KubeBuilder::new(cfg, Arc::new(MemoryUsage::new()), registered.clone()).unwrap(),
         );
         let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(crate::supervisor::serve(
@@ -454,16 +507,20 @@ mod e2e {
             },
             timeout: Duration::from_secs(300),
         };
-        let pkg = r#"{"name":"hello","version":"1.0.0","scripts":{"postinstall":"echo postinstall ran > post.txt"}}"#;
+        let pkg = r#"{"name":"hello","version":"1.0.0","scripts":{"postinstall":"env; echo postinstall ran > post.txt"}}"#;
         let lock = r#"{"name":"hello","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"hello","version":"1.0.0","hasInstallScript":true}}}"#;
         // A build whose output arrives: it ends at the missing registry, after the output was read.
         let ok = tar(&[
             (
                 "app.yaml",
-                "runtime: node22\nstart: node server.js\nbuild: test -f post.txt && echo built > dist.txt\n",
+                "runtime: node22\nstart: node server.js\nbuild: node tunnel.js && test -f post.txt && echo built > dist.txt\n",
             ),
             ("package.json", pkg),
             ("package-lock.json", lock),
+            (
+                "tunnel.js",
+                "const p = new URL(process.env.HTTPS_PROXY);\nconst r = require('http').request({ host: p.hostname, port: p.port, method: 'CONNECT', path: 'registry.npmjs.org:443', agent: false });\nr.on('connect', (a) => process.exit(a.statusCode === 403 ? 0 : 1));\nr.on('error', (e) => { console.error(e); process.exit(1); });\nr.end();\n",
+            ),
             (
                 "server.js",
                 "require('http').createServer((q,s)=>s.end('hi')).listen(process.env.PORT)\n",
@@ -523,6 +580,38 @@ mod e2e {
             "{:?}",
             out.logs
         );
+        let raw = kubelet.raw.lock().unwrap().clone();
+        let heads = heads.lock().unwrap().clone();
+        // The credential as the proxy got it, and that it is the registered one.
+        let basic = heads
+            .lines()
+            .find_map(|l| l.strip_prefix("Proxy-Authorization: Basic "))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let secret = base64::engine::general_purpose::STANDARD
+            .decode(&basic)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|b| b.strip_prefix("ruum:").map(str::to_owned))
+            .unwrap_or_default();
+        let shown = Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let right = registered
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.sha256() == shown);
+        let relayed = raw.contains("HTTPS_PROXY=http://127.0.0.1:");
+        if !right || !relayed || raw.contains(&secret) || raw.contains(&basic) {
+            cleanup();
+            panic!(
+                "the build's credential: at the proxy {right}, a relay {relayed}, or it is in the raw log"
+            );
+        }
         // The image runs in gVisor and serves on $PORT: the build's output and its start command.
         let image = format!(
             "{node_registry}/{}@{digest}",

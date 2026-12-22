@@ -23,7 +23,8 @@ and section G, STEP3 "How an app runs" rule 2). A small Rust `CONNECT` proxy:
   which share one bucket of 600 a minute, 128 at once) only if the new socket takes it without
   waiting, and is closed in the accept loop. The socket is usually not yet known writable then,
   so the client usually sees a close, or a reset when its head was already sent. Such refusals are logged as one line per identity and 10 s with
-  `refused=<count>`; each one is counted as denied at once (backlog S-69).
+  `refused=<count>`; each one is counted as denied at once (backlog S-69). An address with a
+  credential pays at its door first ("Before the credential").
 
 Plain `http://` is not proxied: an app that calls a plain HTTP API through the proxy gets `405`
 (absolute-form requests carry the path). UDP is not proxied at all.
@@ -61,6 +62,23 @@ request head, and counts it against that identity at once:
 
 So connections that send nothing (slowloris) use up only their own app's share, and many apps of
 one tenant only their tenant's, never the egress of others.
+
+#### Before the credential
+
+An address with a credential ("Credentials and leases") may be another pod's by now, so its
+connections are nobody's until the head has shown the credential. Until then they use only the door
+of that address:
+
+- twice the rate and the burst of the registration, so the pod's own refusals over its rate are
+  still read and counted for the app;
+- at most 32 connections at once, and half of `RUUM_EGRESS_MAX_TENANT_CONNECTIONS` for all addresses
+  that are registered for one tenant. (This keeps the pods of one tenant from filling the proxy
+  with silent connections. It is not a part of the tenant's own share.)
+
+A refusal at the door (`limit`, or `407 credential`) is logged with `network=-` and counted for
+nobody. With the credential the connection pays the identity's rate and takes its slots, as above.
+A renewal keeps the door; the registration of another pod gets a new one. These limits are
+provisional.
 
 ### Name lookups
 

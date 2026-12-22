@@ -3,6 +3,6 @@
 # token and writes one log line each.
 DESCRIPTION="refused egress requests do not pay the connection rate"
 FILE="crates/ruum-egress/src/proxy.rs"
-PERL='s/Some\(w\) => w\.limit_state\.take_connection_token\(&w\.limits\),/Some(_) => Ok(()),/'
+PERL='s/= who\.limit_state\.take_connection_token\(&who\.limits\)/= Ok::<(), Option<u64>>(())/'
 TESTS="-p ruum-egress"
 PLACEHOLDER=0

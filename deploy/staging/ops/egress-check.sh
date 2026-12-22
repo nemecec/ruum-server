@@ -14,7 +14,8 @@
 # 2. A new build (`ruum-server build-check` in a server pod): one build pod, as every build pod,
 #    installs a real npm dependency through the proxy; the package registry opens, and an
 #    undeclared host (403, `allow`), the metadata address and the pod's address without its
-#    credential are refused, and nothing opens around the proxy. No image is pushed.
+#    credential are refused, nothing opens around the proxy, and the build's scripts do not see the
+#    credential. No image is pushed.
 # 3. The sandbox's own way out: the check wakes the app at RUUM_EGRESS_HOST and takes its running
 #    pod (found by the app's identity in the platform database, as ops/runtime-api-check.sh).
 #    Inside that pod, with the credential of the app's own process: a tunnel to registry.npmjs.org
@@ -23,14 +24,14 @@
 #    ruum-server pod and a name of the cluster are refused (403, `address`), and port 22
 #    (403, `port`).
 # 4. Another app's registration: the credential, copied through a pipe (never printed or stored),
-#    from a stand-in pod of the sandbox shape in ruum-apps is refused (403, `unknown_source`).
+#    from a stand-in pod of the sandbox shape in ruum-apps is refused: 403 `unknown_source`, or 407
+#    `credential` when the stand-in got the address of a pod whose registration still runs.
 # 5. With RUUM_EGRESS_APP_HOST (testapps/node22-egress, deployed once by the person): the app was
 #    built with an npm dependency and uses it, an ordinary fetch of its declared host works, and
-#    an undeclared host is refused (403, `allow`). Without the setting: BLOCKED, and the last line
-#    says so (release.sh shows it as a warning; with the setting the app path is required).
+#    an undeclared host is refused (403, `allow`). Without the setting: a FAIL. The internet is on
+#    only together with this proof (card EGRESS-1), so the release fails until the app is there.
 #
-# Prints PASS/FAIL/BLOCKED/ERROR lines, and "egress-check: all checks passed" when nothing failed
-# (with " (app path BLOCKED)" before the person's step). Exit 1 on a FAIL, else 2 on an ERROR line
+# Prints PASS/FAIL/ERROR lines, and "egress-check: all checks passed" when nothing failed. Exit 1 on a FAIL, else 2 on an ERROR line
 # (a cluster read that kept failing, ops/kube-read.sh). Writes nothing but the stand-in pod
 # (deleted at once) and the build pod, and sends one request to each app. No credential is printed.
 set -uo pipefail
@@ -43,14 +44,13 @@ HOST="${RUUM_EGRESS_HOST:-}"
 APP="${RUUM_EGRESS_APP_HOST:-}"
 WAKE_WAIT="${RUUM_EGRESS_WAKE_WAIT:-240}"
 [[ "$WAKE_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "egress-check: RUUM_EGRESS_WAKE_WAIT must be a number" >&2; exit 64; }
-failed=0 readerr=0 app_path=tested
+failed=0 readerr=0
 pass() { printf 'PASS egress: %s\n' "$*"; }
 fail() { printf 'FAIL egress: %s\n' "$*"; failed=1; }
 unread() { printf 'ERROR egress: %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
 finish() {
   if [[ $failed != 0 ]]; then echo "egress-check: FAILED"; exit 1
   elif [[ $readerr != 0 ]]; then echo "egress-check: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
-  elif [[ $app_path == blocked ]]; then echo "egress-check: all checks passed (app path BLOCKED)"
   else echo "egress-check: all checks passed"
   fi
   exit 0
@@ -83,7 +83,7 @@ server_ip="$(kread --nonempty kubectl -n ruum get pods -l app=ruum-server --fiel
 # 2. A new build. Its output is the server's own words: no app and no script writes into it.
 out="$(knet kubectl -n ruum exec deploy/ruum-server -c server -- /app/ruum-server build-check)"
 build_rc=$?
-if [[ $build_rc == 0 && "$(grep -c '^PASS ' <<<"$out")" == 6 ]]; then
+if [[ $build_rc == 0 && "$(grep -c '^PASS ' <<<"$out")" == 7 ]]; then
   sed -n 's/^PASS /PASS egress: /p' <<<"$out"
 elif net_error "$out"; then
   unread "the check build lost the admin tunnel: $(tail -n 1 <<<"$out")"
@@ -132,13 +132,13 @@ JS_CONNECT='(async()=>{const http=require("http");const[,h,p,...ts]=process.argv
 out="$(knet kubectl -n $NS exec "$pod" -c app -- node -e "$JS_CRED;$JS_CONNECT" "$proxy" 3128 \
   own=registry.npmjs.org:443 none=registry.npmjs.org:443=none metadata=169.254.169.254:443 server="$server_ip:443" \
   name=kubernetes.default.svc.cluster.local:443 port=registry.npmjs.org:22)"
-# want OUTPUT LABEL ANSWER TEXT: the answer of one probe.
+# want OUTPUT LABEL ANSWER TEXT [ANSWER2]: the answer of one probe.
 want() {
   local got
   got="$(awk -v l="$2" '{ sub(/\r$/, "") } $1 == l { print $2 " " $3; exit }' <<<"$1")"
-  if [[ "$got" == "$3" ]]; then pass "$4 ($3)"
+  if [[ "$got" == "$3" || ( -n "${5:-}" && "$got" == "$5" ) ]]; then pass "$4 ($got)"
   elif [[ -z "$got" ]] && net_error "$1"; then unread "no answer for '$4': $(tail -n 1 <<<"$1")"
-  else fail "$4: got '${got:-no answer}', want '$3'"
+  else fail "$4: got '${got:-no answer}', want '$3'${5:+ or '$5'}"
   fi
 }
 [[ "$out" != *"credential missing"* ]] || fail "no process of the sandbox $pod has a proxy credential (HTTPS_PROXY of its launch data)"
@@ -172,14 +172,13 @@ else
   if [[ "$out" == *"credential missing"* ]]; then
     fail "the stand-in got no credential from the sandbox $pod: the copied credential is unproven"
   else
-    want "$out" copied "403 unknown_source" "another pod gets nothing with the app's credential"
+    want "$out" copied "403 unknown_source" "another pod gets nothing with the app's credential" "407 credential"
   fi
 fi
 
 # 5. The app with a dependency and an allow list.
 if [[ -z "$APP" ]]; then
-  echo "BLOCKED egress: no app with a dependency and an allow list (RUUM_EGRESS_APP_HOST; status.sh takes STG_SMOKE_EGRESS_HOST): the person deploys testapps/node22-egress once (README \"Internet for apps and builds\")"
-  app_path=blocked
+  fail "the internet is on, but no app with a dependency and an allow list proves it (RUUM_EGRESS_APP_HOST; status.sh takes STG_SMOKE_EGRESS_HOST): the person deploys testapps/node22-egress once, or egress.control goes to false (README \"Internet for apps and builds\")"
   finish
 fi
 page=""

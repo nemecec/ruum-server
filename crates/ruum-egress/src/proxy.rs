@@ -8,6 +8,11 @@
 //! [`crate::limits::RATE_REPORT_INTERVAL`] with the number of such refusals instead of one line
 //! each. So a flood of refused requests costs the proxy, its log and the usage counters no more
 //! than the rate allows.
+//!
+//! A pod's address can be another pod's by now (backlog I6-17). So a connection from an address
+//! with a credential pays and waits at the address's own [`Door`](crate::limits::Door), as nobody,
+//! until its head has shown the credential; only then it pays the identity's rate and takes the
+//! slots of the identity and its tenant ([`Admission::Unproven`]).
 
 use std::fmt;
 use std::io;
@@ -23,7 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::addr::{BadHost, Host, canonical, parse_host};
 use crate::api::{DENY_HEADER, DenyReason, WorkloadIdentity};
 use crate::credential::proxy_credential_ok;
-use crate::limits::{ConnectionPermit, LimitConfig, LimitState, TenantPermit};
+use crate::limits::{ConnectionPermit, DoorPermit, LimitConfig, LimitState, TenantPermit};
 use crate::policy::{Decision, EgressPolicy, Identified};
 use crate::resolver::Resolver;
 use crate::usage::Usage;
@@ -189,10 +194,14 @@ pub async fn serve(listener: TcpListener, state: Arc<ProxyState>, max_connection
             continue;
         };
         let admission = match admit(&state, peer) {
-            Admission::OverRate { who, report } => {
+            Admission::OverRate {
+                who,
+                reason,
+                report,
+            } => {
                 // Refused in this loop: the fixed answer if the socket takes it now, then
                 // closed. No task and no read.
-                let answer = over_rate(&state, peer, who, report);
+                let answer = over_rate(&state, peer, who, reason, report);
                 let _ = stream.try_write(answer);
                 drop(stream);
                 drop(slot);
@@ -295,13 +304,9 @@ fn over_rate(
     state: &ProxyState,
     peer: SocketAddr,
     who: Option<Identified>,
+    reason: DenyReason,
     report: Option<u64>,
 ) -> &'static [u8] {
-    let reason = if who.is_some() {
-        DenyReason::Limit
-    } else {
-        DenyReason::UnknownSource
-    };
     if let Some(w) = &who {
         state.usage.add_denied(&w.identity);
     }
@@ -361,16 +366,26 @@ pub enum Admission {
     /// The connection holds a slot: its identity's connection slot, or one of the unknown
     /// sources' slots (`who` is `None`).
     Admitted { who: Option<Identified>, slot: Slot },
+    /// The address is registered for `claimed`, whose credential the head must show first. Until
+    /// then the connection is nobody's: it holds a place at the address's door only.
+    Unproven {
+        claimed: Identified,
+        slot: DoorPermit,
+    },
     /// No slot was free: the identity holds `max_tunnels + PENDING_ALLOWANCE` connections, its
-    /// tenant holds its share ([`crate::limits::TenantLimits`]), or the unknown sources hold [`MAX_UNKNOWN_CONNECTIONS`]. The connection is refused at once,
+    /// tenant holds its share ([`crate::limits::TenantLimits`]), the address's door is full, or the unknown sources hold [`MAX_UNKNOWN_CONNECTIONS`]. The connection is refused at once,
     /// without waiting for its head.
-    Full { who: Option<Identified> },
-    /// The connection rate is used up (the identity's bucket, or [`UNKNOWN_RATE`]): refused
+    Full {
+        who: Option<Identified>,
+        reason: DenyReason,
+    },
+    /// The connection rate is used up (the identity's bucket, the door's, or [`UNKNOWN_RATE`]): refused
     /// at once with a fixed answer. `report` is the number of such refusals to log now, at most
     /// once per [`crate::limits::RATE_REPORT_INTERVAL`]
     /// ([`LimitState::take_connection_token`]).
     OverRate {
         who: Option<Identified>,
+        reason: DenyReason,
         report: Option<u64>,
     },
 }
@@ -384,33 +399,64 @@ pub enum Slot {
 /// Identifies a new connection by its source address (only the network it came from), takes a
 /// token of its connection rate and a connection slot for it. Called right after accept and
 /// before anything is read, so a connection that sends nothing, or a request that will be
-/// refused, counts against its own identity, never against other apps.
+/// refused, counts against its own identity, never against other apps. An address with a
+/// credential names nobody yet: such a connection counts at the address's door.
 pub fn admit(state: &ProxyState, peer: SocketAddr) -> Admission {
-    let who = state.policy.identify(canonical(peer.ip()));
-    let bucket = match &who {
-        Some(w) => w.limit_state.take_connection_token(&w.limits),
-        None => state.unknown_rate.take_connection_token(&UNKNOWN_RATE),
-    };
-    if let Err(report) = bucket {
-        return Admission::OverRate { who, report };
-    }
-    match who {
-        Some(w) => {
-            let own = w.limit_state.try_open_connection(&w.limits);
-            match own.and_then(|p| Some((p, w.tenant.try_open_connection()?))) {
-                Some((p, t)) => Admission::Admitted {
-                    who: Some(w),
-                    slot: Slot::Identity(p, t),
-                },
-                None => Admission::Full { who: Some(w) },
-            }
+    let Some(who) = state.policy.identify(canonical(peer.ip())) else {
+        let reason = DenyReason::UnknownSource;
+        if let Err(report) = state.unknown_rate.take_connection_token(&UNKNOWN_RATE) {
+            return Admission::OverRate {
+                who: None,
+                reason,
+                report,
+            };
         }
-        None => match state.unknown.clone().try_acquire_owned() {
+        return match state.unknown.clone().try_acquire_owned() {
             Ok(p) => Admission::Admitted {
                 who: None,
                 slot: Slot::Unknown(p),
             },
-            Err(_) => Admission::Full { who: None },
+            Err(_) => Admission::Full { who: None, reason },
+        };
+    };
+    let Some(door) = &who.door else {
+        return admit_identity(who);
+    };
+    // The refusals here name and charge nobody.
+    let reason = DenyReason::Limit;
+    if let Err(report) = door.take_connection_token(&who.limits) {
+        return Admission::OverRate {
+            who: None,
+            reason,
+            report,
+        };
+    }
+    match door.try_enter(&who.tenant) {
+        Some(slot) => Admission::Unproven { claimed: who, slot },
+        None => Admission::Full { who: None, reason },
+    }
+}
+
+/// Takes a token of the identity's rate and a connection of the identity and its tenant, for a
+/// connection that is `who`'s: by its network alone, or because it has shown the credential.
+fn admit_identity(who: Identified) -> Admission {
+    let reason = DenyReason::Limit;
+    if let Err(report) = who.limit_state.take_connection_token(&who.limits) {
+        return Admission::OverRate {
+            who: Some(who),
+            reason,
+            report,
+        };
+    }
+    let own = who.limit_state.try_open_connection(&who.limits);
+    match own.and_then(|p| Some((p, who.tenant.try_open_connection()?))) {
+        Some((p, t)) => Admission::Admitted {
+            who: Some(who),
+            slot: Slot::Identity(p, t),
+        },
+        None => Admission::Full {
+            who: Some(who),
+            reason,
         },
     }
 }
@@ -437,29 +483,55 @@ where
         port: 0,
         resolved: None,
     };
+    // The door first, when the address needs a credential: the head must show it.
+    let (admission, read) = match admission {
+        Admission::Unproven { claimed, slot } => {
+            let Some(read) = read_head(&mut client, state.head_timeout).await else {
+                return;
+            };
+            // Another pod may have the address by now (I6-17). The credential can only refuse,
+            // never name another app. A request without it is nobody's, so neither the log nor
+            // the counters name the app.
+            let head_text = String::from_utf8_lossy(&read.0);
+            let shown = claimed.credential.as_ref();
+            if !shown.is_some_and(|want| proxy_credential_ok(&head_text, want)) {
+                return deny(state, &ctx, &mut client, DenyReason::Credential).await;
+            }
+            // From here on the connection is the identity's and pays as every other one.
+            let admission = admit_identity(claimed);
+            drop(slot);
+            (admission, Some(read))
+        }
+        a => (a, None),
+    };
     let _slot = match admission {
         Admission::Admitted { who, slot } => {
             ctx.who = who;
             slot
         }
-        Admission::Full { who } => {
-            // Answered at once (the head is not read) and closed.
-            let reason = if who.is_some() {
-                DenyReason::Limit
-            } else {
-                DenyReason::UnknownSource
-            };
+        // Not reached: `admit_identity` never answers it.
+        Admission::Unproven { .. } => return,
+        Admission::Full { who, reason } => {
+            // Answered at once (without a door the head is not read) and closed.
             ctx.who = who;
             return deny(state, &ctx, &mut client, reason).await;
         }
-        Admission::OverRate { who, report } => {
-            let answer = over_rate(state, peer, who, report);
+        Admission::OverRate {
+            who,
+            reason,
+            report,
+        } => {
+            let answer = over_rate(state, peer, who, reason, report);
             let _ = client.write_all(answer).await;
             let _ = client.shutdown().await;
             return;
         }
     };
-    let Some((head, rest)) = read_head(&mut client, state.head_timeout).await else {
+    let read = match read {
+        Some(r) => Some(r),
+        None => read_head(&mut client, state.head_timeout).await,
+    };
+    let Some((head, rest)) = read else {
         return;
     };
     let head_text = String::from_utf8_lossy(&head);
@@ -470,19 +542,10 @@ where
     let version = parts.next().unwrap_or_default();
 
     // 1. Who: only the network the connection came from, decided at accept (`admit`), never
-    // from anything in the head.
+    // from anything in the head (a credential was checked above).
     let Some(who) = ctx.who.clone() else {
         return deny(state, &ctx, &mut client, DenyReason::UnknownSource).await;
     };
-    // The credential of a pod's network: another pod may have the address by now (I6-17). It can
-    // only refuse, never name another app. A request without it is nobody's, so neither the log
-    // nor the counters name the app.
-    if let Some(want) = &who.credential
-        && !proxy_credential_ok(&head_text, want)
-    {
-        ctx.who = None;
-        return deny(state, &ctx, &mut client, DenyReason::Credential).await;
-    }
 
     // 2. CONNECT only: the proxy never sees a path or a query string.
     if method != "CONNECT" {

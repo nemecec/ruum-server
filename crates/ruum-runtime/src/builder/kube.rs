@@ -39,7 +39,8 @@
 //!
 //! **No secret reaches a build**: the pod's environment is a fixed list ([`pod_body`]): the
 //! npm settings, the proxy, the build channel's address, pin, certificate (public) and the
-//! build's token, which opens only this build's source and output. The registry credential and
+//! build's token, which opens only this build's source and output. The build's credential at the
+//! egress proxy comes with the source and stays in the pod's fixed program. The registry credential and
 //! the egress control token live only in this process. The pod mounts no Secret and no service
 //! account token.
 //!
@@ -106,10 +107,15 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(10);
 /// optional `build` command reaches it as `RUUM_BUILD_COMMAND`. It removes the channel's
 /// values from the environment before it starts npm, its install scripts and the build
 /// command, so they inherit none of them (a script can still read the program's own initial
-/// environment, which opens only this build's source and output). npm's output goes to standard
+/// environment, which opens only this build's source and output). The build's credential at the
+/// egress proxy stays in this program: npm and the scripts get the address of its `relay` on
+/// `127.0.0.1`, so a script that prints its environment puts no credential into the pod's log,
+/// which no supervisor redacts (Kimi review of EGRESS-1). npm's output goes to standard
 /// error; the output leaves only through the channel.
 pub const BUILD_SCRIPT: &str = r#"'use strict';
 const https = require('https');
+const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const base = process.env.RUUM_BUILD_CHANNEL;
@@ -144,17 +150,46 @@ async function source() {
     await new Promise((r) => setTimeout(r, 500));
   }
 }
+// A proxy on 127.0.0.1 that passes each CONNECT to the egress proxy with this build's credential.
+function relay(proxy) {
+  const to = new URL(proxy);
+  const auth = 'Basic ' + Buffer.from(to.username + ':' + to.password).toString('base64');
+  const server = http.createServer((req, res) => {
+    res.writeHead(405, { 'x-ruum-egress-deny': 'method', connection: 'close' });
+    res.end();
+  });
+  server.on('connect', (req, socket, head) => {
+    const up = net.connect({ host: to.hostname, port: Number(to.port), allowHalfOpen: true });
+    up.on('error', () => socket.destroy());
+    socket.on('error', () => up.destroy());
+    socket.on('close', () => up.destroy());
+    up.write('CONNECT ' + req.url + ' HTTP/1.1\r\nHost: ' + req.url + '\r\nProxy-Authorization: ' + auth + '\r\n\r\n');
+    if (head.length) up.write(head);
+    up.pipe(socket);
+    socket.pipe(up);
+  });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve('http://127.0.0.1:' + server.address().port));
+  });
+}
+async function online(proxy) {
+  if (!proxy) return;
+  const local = await relay(proxy);
+  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) process.env[k] = local;
+  // Without the credential: the check build asks the proxy itself what the address alone opens.
+  process.env.RUUM_BUILD_EGRESS = new URL(proxy).host;
+}
 function take() {
   return new Promise((resolve, reject) => {
     const req = https.request(opts('GET', '/source'), (res) => {
       if (res.statusCode === 503) { res.resume(); resolve(false); return; }
       if (res.statusCode !== 200) { res.resume(); reject(new Error('the source: HTTP ' + res.statusCode)); return; }
-      // The proxy address with this build's credential: npm and the scripts inherit it.
-      const proxy = res.headers['ruum-build-proxy'];
-      if (proxy) for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) process.env[k] = proxy;
-      const tar = spawn('tar', ['-x', '-f', '-', '-C', '/work/app'], { stdio: ['pipe', 2, 2] });
-      res.pipe(tar.stdin);
-      tar.on('close', (code) => code === 0 ? resolve(true) : reject(new Error('unpacking the source: tar ' + code)));
+      online(res.headers['ruum-build-proxy']).then(() => {
+        const tar = spawn('tar', ['-x', '-f', '-', '-C', '/work/app'], { stdio: ['pipe', 2, 2] });
+        res.pipe(tar.stdin);
+        tar.on('close', (code) => code === 0 ? resolve(true) : reject(new Error('unpacking the source: tar ' + code)));
+      }).catch(reject);
     });
     req.on('error', reject);
     req.end();
@@ -1356,8 +1391,8 @@ impl KubeBuilder {
     }
 
     /// Reads the end of the build log into `log` (best effort).
-    /// Without the build's credential at the egress proxy: a script can print its environment, and
-    /// the log goes into the deployment's messages.
+    /// The scripts of a build never get its credential at the egress proxy ([`BUILD_SCRIPT`]); should
+    /// it be in the log all the same, it does not go into the deployment's messages.
     async fn read_log(&self, pod: &str, egress: &EgressCredential, log: &Mutex<job::LogTail>) {
         match self
             .api

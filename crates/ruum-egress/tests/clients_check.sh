@@ -76,9 +76,13 @@ check "npm ci with the credential works" "$(npm_ci "ruum:$build_cred@")" yes
 sed -n '/^const CHECK: &str = r#"/,/^"#;/p' "$root/crates/ruum-runtime/src/builder/check.rs" |
   sed -e '1s/^const CHECK: &str = r#"//' -e '$d' >"$tmp/app/check.js"
 chmod a+r "$tmp/app/check.js"
-docker exec -e "HTTPS_PROXY=http://ruum:$build_cred@ruum-egress:$port" "$net-build" node check.js
+# It runs as in a build: behind the relay of the build program, which keeps the credential.
+relay="$(sed -n '/^function relay(proxy) {/,/^}/p' "$root/crates/ruum-runtime/src/builder/kube.rs")"
+docker exec "$net-build" node -e "const http=require('http'),net=require('net');$relay
+relay('http://ruum:$build_cred@ruum-egress:$port').then((u)=>{process.env.HTTPS_PROXY=u;process.env.RUUM_BUILD_EGRESS='ruum-egress:$port';
+require('child_process').spawn('node',['check.js'],{stdio:'inherit'}).on('close',(c)=>process.exit(c));})"
 # "direct open": this Docker network has the internet, so the probe can tell open from closed.
-check "the check build's answers" "$(paste -sd';' "$tmp/app/check.txt")" "dependency works;registry 200 -;undeclared 403 allow;metadata 403 allow;anonymous 407 credential;direct open"
+check "the check build's answers" "$(paste -sd';' "$tmp/app/check.txt")" "dependency works;registry 200 -;undeclared 403 allow;metadata 403 allow;anonymous 407 credential;direct open;credential hidden"
 
 # The app: its process has the credential, the container's own environment has not.
 app_cred="$(openssl rand -hex 32)"

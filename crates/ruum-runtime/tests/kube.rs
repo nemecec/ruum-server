@@ -786,7 +786,7 @@ async fn a_stop_succeeds_only_once_its_pod_is_deleted() {
     assert!(w.fake.pod(NS, &pod).is_some());
     d.stop(id.tenant, s.id).await.unwrap();
     assert!(w.fake.pod(NS, &pod).is_none(), "the pod outlived the stop");
-    assert_unregistered(&w, &pod);
+    assert_unregistered(&w, &pod).await;
     // A stop of a stopped instance whose pod is gone succeeds.
     d.stop(id.tenant, s.id).await.unwrap();
 }
@@ -981,8 +981,15 @@ async fn one_log_stream_without_split_streams() {
     }
 }
 
-/// The last event of a pod at the egress proxy is its unregistration.
-fn assert_unregistered(w: &World, pod: &str) {
+/// The last event of a pod at the egress proxy is its unregistration. A launch in flight at the
+/// stop registers the pod after it and takes that back at once (`Inner::take_back`), so this waits
+/// a moment for the end; a registration that stays fails.
+async fn assert_unregistered(w: &World, pod: &str) {
+    let gone = format!("unregister {pod}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.egress.of(pod).last() != Some(&gone) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let events = w.egress.of(pod);
     assert!(
         events.iter().any(|e| e.starts_with("register ")),
@@ -1027,7 +1034,7 @@ async fn a_stop_during_a_registration_leaves_no_registration() {
         .unwrap()
         .unwrap();
     assert_eq!(st, InstanceState::Stopped);
-    assert_unregistered(&w, &pod);
+    assert_unregistered(&w, &pod).await;
     assert!(w.fake.pod(NS, &pod).is_none());
 }
 
@@ -1059,7 +1066,7 @@ async fn a_stop_during_a_reregistration_leaves_no_registration() {
         .await
         .unwrap()
         .unwrap();
-    assert_unregistered(&w, &pod);
+    assert_unregistered(&w, &pod).await;
 }
 
 /// After another process scaled an instance to zero and woke a new run, this process never
@@ -3540,7 +3547,7 @@ async fn a_record_cannot_unregister_another_tenants_pod() {
             .all(|(n, t)| n != &victim_pod || *t == victim_id.tenant),
         "the victim's pod was registered under another tenant"
     );
-    assert_unregistered(&w, &pod);
+    assert_unregistered(&w, &pod).await;
     assert_eq!(
         d.status(victim_id.tenant, victim.id).await.unwrap().state,
         InstanceState::Running
@@ -3579,7 +3586,7 @@ async fn a_record_key_of_another_run_does_not_keep_a_registration_or_a_pod() {
         InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
         other => panic!("the state is {}", other.name()),
     }
-    assert_unregistered(w, &pod);
+    assert_unregistered(w, &pod).await;
     // A record moved to a run without a pod, still naming the real pod.
     let id = identity();
     let (inst, pod) = running(id).await;
@@ -3596,7 +3603,7 @@ async fn a_record_key_of_another_run_does_not_keep_a_registration_or_a_pod() {
     );
     d.sweep().await;
     assert!(w.fake.pod(NS, &pod).is_none(), "the real pod stayed");
-    assert_unregistered(w, &pod);
+    assert_unregistered(w, &pod).await;
 }
 
 /// Backlog I620-14: values that do not fit one ConfigMap once escaped and sealed are refused at
@@ -4259,7 +4266,7 @@ async fn a_pod_that_does_not_go_ends_its_run() {
         InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
         other => panic!("the state is {}", other.name()),
     }
-    assert_unregistered(&w, &pod);
+    assert_unregistered(&w, &pod).await;
 }
 
 /// RUNTIME-2: a wake whose pod surely was not made (a shared service does not resolve for a
@@ -5080,6 +5087,34 @@ async fn every_run_has_its_own_egress_credential() {
             .all(|n| n.allow == Some(vec!["api.example.com".to_owned()])),
         "the app's list goes with every registration"
     );
+}
+
+/// A stop while the registration of a launch is in flight leaves no registration behind: the
+/// launch then fails, and takes back what it registered after the end of the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_that_lost_its_run_takes_its_registration_back() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    w.egress.hold.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    tokio::time::timeout(Duration::from_secs(10), w.egress.held.notified())
+        .await
+        .expect("the launch registers the pod");
+    d.stop(id.tenant, s.id).await.unwrap();
+    w.egress.release.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = w.egress.of(&pod);
+        let at = events.iter().position(|e| e.starts_with("register "));
+        if at.is_some_and(|i| events[i..].contains(&format!("unregister {pod}"))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "it stays: {events:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_unregistered(&w, &pod).await;
 }
 
 /// The list of hosts is one of the fixed fields of a record: a writer of ConfigMaps who drops it
