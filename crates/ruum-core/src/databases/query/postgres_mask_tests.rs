@@ -8,7 +8,7 @@
 //! N-9); the `read_personal` grant; agent writes (`write_live`, `class_read_required`, the
 //! destructive statements, the engine's own line); the lens after a change of classes and after
 //! a drift of the manifest (review-K-1 C-1); dynamic SQL in a string (`query_to_xml`, review-Q-1
-//! S-1); `pg_stats` and `EXPLAIN`.
+//! S-1); `pg_stats` and `EXPLAIN`; the classes of children and partitions (deep review 1, SQL-3).
 
 use super::super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
@@ -543,14 +543,15 @@ async fn agents_read_markers_in_every_clause_and_never_a_value() {
         .await,
         json!(0)
     );
-    let r = pg
-        .ok(
+    // `EXPLAIN` never runs for the agent (deep review 1, SQL-4).
+    let (status, code, hint) = pg
+        .refused(
             &agent,
             sql("explain (verbose, costs off) select * from people p join orders o on o.name_copy = p.name"),
         )
         .await;
-    no_raw(&r);
-    assert_eq!(r.columns[0].data_class, DataClass::Normal);
+    assert_eq!((status, code.as_str()), (422, "statement_not_allowed"));
+    assert_eq!(hint.as_deref(), Some(rules::HINT_CATALOG_TEXT));
     pg.drop().await;
 }
 
@@ -1595,7 +1596,7 @@ async fn errors_raised_by_tenant_code_name_nothing() {
 
 /// Review-Q-2-2 P-4, side channels and the survivor `other-schema-normal`: whole rows and
 /// renamed columns are never labelled `normal`; a column of another schema is `personal`;
-/// `EXPLAIN` with costs gives the agent no estimate that depends on a hidden value.
+/// `EXPLAIN` gives the agent no estimate that depends on a hidden value (it never runs, SQL-4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn labels_of_whole_rows_and_estimates_of_plans() {
     let Some(pg) = setup().await else { return };
@@ -1638,31 +1639,23 @@ async fn labels_of_whole_rows_and_estimates_of_plans() {
     ])
     .await;
     as_owner(&pg, "analyze big").await;
-    let rows_estimate = |plan: &QueryResult| -> String {
-        let text = plan.rows[0][0].as_str().unwrap_or_default().to_string();
-        let at = text.find("rows=").expect("an estimate");
-        text[at..].split_whitespace().next().unwrap().to_string()
-    };
-    for (common, rare) in [
-        (
-            "explain select * from big where email = 'common@x.test'",
-            "explain select * from big where email = 'rare950@x.test'",
-        ),
-        (
-            "explain select * from big where token = 'tokcommon'",
-            "explain select * from big where token = 'tok950'",
-        ),
+    for text in [
+        "explain select * from big where email = 'common@x.test'",
+        "explain select * from big where token = 'tok950'",
     ] {
-        let owner = (
-            rows_estimate(&pg.ok(&a, sql(common)).await),
-            rows_estimate(&pg.ok(&a, sql(rare)).await),
+        let plan = pg.ok(&a, sql(text)).await;
+        assert!(
+            plan.rows[0][0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("rows="),
+            "control: the owner sees the estimates"
         );
-        assert_ne!(owner.0, owner.1, "control: the owner's estimates differ");
-        let seen = (
-            rows_estimate(&pg.ok(&agent, sql(common)).await),
-            rows_estimate(&pg.ok(&agent, sql(rare)).await),
-        );
-        assert_eq!(seen.0, seen.1, "{common}");
+        for who in [&agent, &pg.bob()] {
+            let (_, code, hint) = pg.refused(who, sql(text)).await;
+            assert_eq!(code, "statement_not_allowed", "{text}");
+            assert_eq!(hint.as_deref(), Some(rules::HINT_CATALOG_TEXT), "{text}");
+        }
     }
     pg.drop().await;
 }
@@ -2396,5 +2389,200 @@ async fn a_cached_public_answer_ends_when_a_column_behind_a_view_is_hidden() {
     pg.confirm(&[("members", "email", DataClass::Personal)])
         .await;
     assert_eq!(ask().await, (false, vec![2000, 3000, 4000, 5000, 6000]));
+    pg.drop().await;
+}
+
+/// Runs `up` as a migration with the platform's own catalog sync (the statement rules do not parse
+/// `INHERIT` and `ATTACH PARTITION`; `applyDatabaseMigration` runs them this way).
+async fn migrate(pg: &Pg, up: &str) {
+    let d = pg.w.s.databases.deps();
+    let row = d.store.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
+    let key = d
+        .queries
+        .keys
+        .engine_key(pg.w.team.id, row.key_node_id)
+        .await
+        .unwrap();
+    let sync =
+        crate::privacy::postgres::strict_sync(&pg.w.s.databases, pg.w.team.id, pg.db, row.engine)
+            .await
+            .unwrap();
+    let engine = d.engines.postgres.as_ref().unwrap();
+    run_schema_change_with(
+        &**engine,
+        &row.database_ref(),
+        &key,
+        &sync,
+        up,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{up}: {e:?}"));
+    sync.columns().finish().await.unwrap();
+}
+
+async fn ask_public(pg: &Pg, text: &str) -> std::result::Result<QueryResult, Error> {
+    query_public(
+        &pg.w.s,
+        pg.w.team.id,
+        pg.db,
+        None,
+        PublicQueryRequest {
+            sql: text.into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &PublicQueryConfig::default(),
+        &PublicQueryCache::new(),
+    )
+    .await
+    .map(|a| a.result)
+}
+
+/// Deep review 1, SQL-3: a published table of company contacts becomes the parent of the table of
+/// the members. Its rows now hold members, so neither an agent nor the public reads them in
+/// clear, and the public cannot filter by them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_never_shows_the_personal_values_of_its_children() {
+    let Some(pg) = members_database(DataClass::Personal).await else {
+        return;
+    };
+    migrate(&pg, "create table directory (id integer, email text)").await;
+    as_owner(&pg, "insert into directory values (1, 'info@company.test')").await;
+    pg.confirm(&[
+        ("directory", "id", DataClass::Normal),
+        ("directory", "email", DataClass::Normal),
+    ])
+    .await;
+    publish_listed(&pg, "public.directory").await;
+    let agent = pg.agent();
+    let text = "select id, email from directory order by id";
+    let before = [
+        pg.ok(&agent, sql(text)).await,
+        ask_public(&pg, text).await.unwrap(),
+    ];
+    for r in &before {
+        assert_eq!(r.rows, [[json!(1), json!("info@company.test")]]);
+    }
+    ask_public(&pg, "select id from directory where email = 'x'")
+        .await
+        .unwrap();
+
+    migrate(&pg, "alter table members inherit directory").await;
+    for r in [
+        pg.ok(&agent, sql(text)).await,
+        ask_public(&pg, text).await.unwrap(),
+    ] {
+        assert_eq!(r.columns[1].data_class, DataClass::Personal);
+        assert!(r.rows.len() > 1, "the members are in the answer");
+        let all = serde_json::to_string(&r.rows).unwrap();
+        assert!(!all.contains('@'), "an address in clear: {:?}", r.rows[1]);
+    }
+    let err = ask_public(&pg, "select id from directory where email = 'x'")
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_api().code, ErrorCode::StatementNotAllowed);
+    pg.drop().await;
+}
+
+/// Deep review 1, SQL-3 (the skeptic's correction): a new partition of a confirmed table takes its
+/// classes, so the table stays readable; an attached table with its own classes tightens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_partition_leaves_its_table_readable() {
+    let Some(pg) = setup().await else { return };
+    let agent = pg.agent();
+    migrate(
+        &pg,
+        "create table events (id integer, email text, label text) partition by range (id); \
+         create table events_1 partition of events for values from (0) to (100); \
+         create table old_events (id integer, email text, label text)",
+    )
+    .await;
+    pg.confirm(&[
+        ("events", "id", DataClass::Normal),
+        ("events", "email", DataClass::Personal),
+        ("events", "label", DataClass::Normal),
+    ])
+    .await;
+    migrate(
+        &pg,
+        "create table events_2 partition of events for values from (100) to (200)",
+    )
+    .await;
+    as_owner(
+        &pg,
+        "insert into events values (1, 'e1@x.test', 'one'), (101, 'e2@x.test', 'two')",
+    )
+    .await;
+    for (text, want) in [
+        (
+            "select id, label, email from events order by id",
+            vec![(1, "one"), (101, "two")],
+        ),
+        ("select id, label, email from events_2", vec![(101, "two")]),
+    ] {
+        let r = pg.ok(&agent, sql(text)).await;
+        assert_eq!(r.columns[1].data_class, DataClass::Normal, "{text}");
+        assert_eq!(r.rows.len(), want.len(), "{text}");
+        for (row, (id, label)) in r.rows.iter().zip(want) {
+            assert_eq!(row[0], json!(id), "{text}");
+            assert_eq!(row[1], json!(label), "{text}");
+            assert!(!row[2].to_string().contains('@'), "{text}: {}", row[2]);
+        }
+    }
+    migrate(
+        &pg,
+        "alter table events attach partition old_events for values from (200) to (300)",
+    )
+    .await;
+    let r = pg.ok(&agent, sql("select label from events")).await;
+    assert_eq!(r.columns[0].data_class, DataClass::Personal);
+    assert!(r.rows.iter().all(|c| c[0].is_object()), "{:?}", r.rows);
+    pg.drop().await;
+}
+
+/// Deep review 1, SQL-4: a plan prints the constants of a view, a policy and a default. Only a
+/// person with manage gets a plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_never_shows_the_constants_of_a_view_or_a_default() {
+    let Some(pg) = setup().await else { return };
+    let a = pg.alice();
+    for s in [
+        "create view vip as select id, score from people where email in ('vip1@x.test', 'vip2@x.test')",
+        "create table keys (id integer primary key, token text default 'tok-default')",
+    ] {
+        pg.ok(&a, write(s)).await;
+    }
+    pg.grant(GrantKind::WriteLive).await;
+    let plan = pg.ok(&a, sql("explain select * from vip")).await;
+    assert!(
+        serde_json::to_string(&plan.rows)
+            .unwrap()
+            .contains("vip1@x.test"),
+        "control: the plan holds the constants of the view: {:?}",
+        plan.rows
+    );
+    for (who, name) in [(pg.agent(), "agent"), (pg.bob(), "bob")] {
+        for r in [
+            sql("explain select * from vip"),
+            sql("explain (verbose, format json) select * from vip"),
+            sql("explain analyze select * from vip"),
+            write("explain (verbose) insert into keys (id) values (1)"),
+        ] {
+            let text = r.sql.clone();
+            let (status, code, hint) = pg.refused(&who, r).await;
+            assert_eq!(
+                (status, code.as_str()),
+                (422, "statement_not_allowed"),
+                "{name}: {text}"
+            );
+            assert_eq!(
+                hint.as_deref(),
+                Some(rules::HINT_CATALOG_TEXT),
+                "{name}: {text}"
+            );
+        }
+    }
     pg.drop().await;
 }

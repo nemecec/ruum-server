@@ -9,6 +9,7 @@ mod allow_list;
 mod app_roles;
 mod hostile_copy;
 mod lens_rebuild;
+mod limits;
 
 mod security;
 mod spike;

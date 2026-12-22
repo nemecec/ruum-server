@@ -1053,6 +1053,17 @@ unlisted table behind a listed view. **Not covered**: an order that the owner st
 rewritten in the order of a hidden column (`CLUSTER`), a materialized view with `order by` a
 hidden column, and partitions by a hidden column still show that order.
 
+Card SQL-SAFE (run 43) bounds what one statement costs before it runs. **The parser**: `sqlparser`
+0.63 reads the text in `IN (...)` and `POSITION (...)` twice when the first attempt fails, so nested
+levels double the work, on a thread that nothing can stop. Every parse of a tenant's SQL (the public
+path, `queryDatabase`, the migration requests) first counts the reads in the worst case on the
+tokens, and refuses a statement over 500,000 reads (a longer text: 8 per token) with
+`422 statement_not_allowed`. Check the speculative parses again at every update of `sqlparser`.
+**Types**: on Postgres a public statement casts only to a short list of common types, because every
+relation has a row type of its name, and a cast to it showed the columns of a table that is not
+published. The limit of one large cell and the classes of
+children and partitions are in STEP2 ("The engine security model", 9).
+
 ## Apps calling apps (design 9.10)
 
 - **API bindings** (`bindings.<name>.api` + `scopes`) give the calling app's principal

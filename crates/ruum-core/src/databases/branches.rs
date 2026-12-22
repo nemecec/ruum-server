@@ -144,6 +144,8 @@ pub fn branch_columns(
             let mut r = r.clone();
             r.identity = l.identity;
             r.data_type = l.data_type.clone();
+            // The copy has the source's inheritance; its parents may have other OIDs.
+            r.parents = l.parents.clone();
             if let Some(c) = &mut r.confirmed {
                 c.version = version;
             }
@@ -334,7 +336,10 @@ pub(super) async fn make_branch(
             .manifest(tenant, version)
             .await?
             .ok_or_else(|| Error::Internal("the manifest of a branch is missing".into()))?;
-        let sync = super::query::interim_catalog_sync(src.engine, &manifest);
+        let source_rows = deps.columns.list(tenant, source).await?;
+        let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
+        // A new partition that follows its parent has no key in the manifest (SQL-3).
+        sync.classes = super::classes::manifest_with_followers(&source_rows, &sync.classes);
         let catalog = engine
             .sync_lens(&created.database, &key, &sync)
             .await
@@ -358,12 +363,7 @@ pub(super) async fn make_branch(
             size_bytes,
         };
         let live = live_columns(&catalog, user_schema(src.engine));
-        let columns = branch_columns(
-            &deps.columns.list(tenant, source).await?,
-            &live,
-            version,
-            crate::now(),
-        );
+        let columns = branch_columns(&source_rows, &live, version, crate::now());
         // One transaction: the `databases` row, the roles, the copied migration rows and the
         // column rows (review D-3a 1). A catalog sync never sees the row without its columns,
         // and a restart never leaves a row (`ready`) without them.

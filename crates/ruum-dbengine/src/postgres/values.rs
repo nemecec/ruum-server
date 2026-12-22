@@ -330,6 +330,18 @@ fn time_text(micros: i64) -> String {
     s
 }
 
+/// A JSON cell. Postgres holds JSON that `serde_json` does not read (`1e400`, more than 128
+/// nested arrays): the caller can read it as text (deep review 1, SQL-9), so this is no failure
+/// of the engine.
+fn json(bytes: &[u8]) -> Result<Value, EngineError> {
+    serde_json::from_slice(bytes).map(Value::Json).map_err(|_| {
+        EngineError::Unsupported(
+            "a JSON value with a number out of range or too many levels; cast it to text"
+                .to_string(),
+        )
+    })
+}
+
 /// Decodes a binary cell of a known type OID. `None` for a type the engine does not decode.
 pub(crate) fn decode(
     type_oid: u32,
@@ -375,10 +387,10 @@ pub(crate) fn decode(
             Value::Text(text(bytes)?)
         }
         oid::BYTEA => Value::Bytes(bytes.to_vec()),
-        oid::JSON => Value::Json(serde_json::from_slice(bytes).map_err(|_| bad())?),
+        oid::JSON => json(bytes)?,
         oid::JSONB => {
             let body = bytes.get(1..).ok_or_else(bad)?;
-            Value::Json(serde_json::from_slice(body).map_err(|_| bad())?)
+            json(body)?
         }
         oid::UUID => Value::Uuid(uuid::Uuid::from_slice(bytes).map_err(|_| bad())?),
         oid::DATE => match be_i32(bytes).ok_or_else(bad)? {

@@ -35,8 +35,6 @@ use sqlparser::ast::{
     TableAlias, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions, WindowFrameBound,
     WindowType,
 };
-use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
-use sqlparser::parser::Parser;
 use std::collections::{BTreeSet, HashSet};
 
 /// The stack size of the AST parse thread (matches `rules::PARSE_STACK_BYTES`).
@@ -71,13 +69,6 @@ pub struct PublicAstOutcome {
     /// Exact distinct base tables/views referenced anywhere in the query (canonicalized to the
     /// database's relation names where known, or lower-cased as written).
     pub referenced_tables: BTreeSet<String>,
-}
-
-fn dialect(engine: EngineKind) -> Box<dyn Dialect> {
-    match engine {
-        EngineKind::Postgres => Box::new(PostgreSqlDialect {}),
-        EngineKind::Sqlite => Box::new(SQLiteDialect {}),
-    }
 }
 
 fn run_on_large_stack<T, F>(name: &str, f: F) -> Option<T>
@@ -228,9 +219,123 @@ fn single_ident(name: &ObjectName) -> Result<&Ident, Refusal> {
     Ok(ident)
 }
 
-/// Checks a SQL `DataType` string against forbidden catalog/OID cast targets (`regclass`, etc.).
-fn check_data_type(dt: &sqlparser::ast::DataType) -> Result<(), Refusal> {
+/// The names of the types that a public query on Postgres may cast to: the first word of the type.
+/// Every relation of the database has a row type of the same name, so any other name in a cast
+/// could name a table that is not public and show its columns (deep review 1, SQL-7). Postgres
+/// finds its own types before a relation of the same name; for the types of an extension see
+/// [`EXTENSION_TYPES`].
+const POSTGRES_TYPES: &[&str] = &[
+    // Numbers, truth values, text and bytes.
+    "smallint",
+    "integer",
+    "int",
+    "bigint",
+    "int2",
+    "int4",
+    "int8",
+    "numeric",
+    "decimal",
+    "dec",
+    "real",
+    "float",
+    "float4",
+    "float8",
+    "double",
+    "boolean",
+    "bool",
+    "text",
+    "varchar",
+    "char",
+    "character",
+    "bpchar",
+    "citext",
+    "bytea",
+    // Dates and times.
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    // Others.
+    "uuid",
+    "json",
+    "jsonb",
+    "inet",
+    "tsvector",
+    "tsquery",
+    "point",
+    "polygon",
+    // PostGIS.
+    "geometry",
+    "geography",
+];
+
+/// The names of [`POSTGRES_TYPES`] that an extension makes. A database without the extension can
+/// have a table of that name, whose row type a cast would name.
+const EXTENSION_TYPES: &[&str] = &["citext", "geometry", "geography"];
+
+/// The words that follow the name of a type. Alone each can be the name of a table
+/// (`null::year`), so none of them starts a type.
+const POSTGRES_TYPE_WORDS: &[&str] = &[
+    "precision",
+    "varying",
+    "with",
+    "without",
+    "time",
+    "zone",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "to",
+    // The kinds of a PostGIS type: `geometry(Point, 4326)`.
+    "point",
+    "linestring",
+    "polygon",
+    "multipoint",
+    "multilinestring",
+    "multipolygon",
+    "geometrycollection",
+];
+
+/// The words of the text of a type.
+fn type_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether a type starts with a name of [`POSTGRES_TYPES`] and every other word of it is on
+/// [`POSTGRES_TYPE_WORDS`] or a number (a length, a scale). A quoted or a qualified name and a
+/// name outside ASCII are not. `double` is a type of Postgres only as `double precision`.
+fn is_listed_postgres_type(text: &str) -> bool {
+    if !text.is_ascii() || text.contains(['"', '.']) {
+        return false;
+    }
+    let mut words = type_words(text);
+    let Some(name) = words.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = words.collect();
+    POSTGRES_TYPES.contains(&name)
+        && (name != "double" || rest.first() == Some(&"precision"))
+        && rest
+            .iter()
+            .all(|w| w.bytes().all(|b| b.is_ascii_digit()) || POSTGRES_TYPE_WORDS.contains(w))
+}
+
+/// Checks a SQL `DataType` string against forbidden catalog/OID cast targets (`regclass`, etc.),
+/// and on Postgres against the list of [`is_listed_postgres_type`] (SQLite has no row types).
+fn check_data_type(engine: EngineKind, dt: &sqlparser::ast::DataType) -> Result<(), Refusal> {
     let text = dt.to_string().to_ascii_lowercase();
+    if engine == EngineKind::Postgres && !is_listed_postgres_type(&text) {
+        return Err(query_not_allowed(
+            "a public database query casts only to the common types (numbers, text, boolean, \
+             dates and times, uuid, json, geometry), written without quotes",
+        ));
+    }
     for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if word.is_empty() {
             continue;
@@ -378,6 +483,26 @@ struct Validator<'a> {
 }
 
 impl<'a> Validator<'a> {
+    /// [`check_data_type`], and no type of an extension whose name is also a table of the
+    /// database ([`EXTENSION_TYPES`]; Phase 2 only, which knows the tables).
+    fn check_type(&self, dt: &sqlparser::ast::DataType) -> Result<(), Refusal> {
+        check_data_type(self.engine, dt)?;
+        if self.engine == EngineKind::Postgres
+            && let Some(all) = self.all_tables
+        {
+            let text = dt.to_string().to_ascii_lowercase();
+            if let Some(name) = type_words(&text).next()
+                && EXTENSION_TYPES.contains(&name)
+                && all.table_names().any(|t| t == name)
+            {
+                return Err(query_not_allowed(
+                    "this type has the name of a table of the database",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn record_table(&mut self, canonical: &str) -> Result<(), Refusal> {
         self.referenced_tables.insert(canonical.to_string());
         if self.referenced_tables.len() > PUBLIC_MAX_TABLES {
@@ -1250,7 +1375,7 @@ impl<'a> Validator<'a> {
             }
             Expr::Value(_) => Ok(DataClass::Normal),
             Expr::TypedString(ts) => {
-                check_data_type(&ts.data_type)?;
+                self.check_type(&ts.data_type)?;
                 Ok(DataClass::Normal)
             }
             Expr::UnaryOp { expr, .. }
@@ -1322,7 +1447,7 @@ impl<'a> Validator<'a> {
             Expr::Cast {
                 expr, data_type, ..
             } => {
-                check_data_type(data_type)?;
+                self.check_type(data_type)?;
                 self.validate_expr(expr, scopes, output_aliases)
             }
             Expr::Trim {
@@ -1677,8 +1802,7 @@ fn check_public_structure_here(
     sql: &str,
     allowed_tables: &HashSet<String>,
 ) -> Result<(), Refusal> {
-    let d = dialect(engine);
-    let parsed = Parser::parse_sql(&*d, sql).map_err(|_| unparsed())?;
+    let parsed = super::rules::parse_sql(engine, sql)?;
     let [statement] = parsed.as_slice() else {
         return Err(Refusal {
             code: RefusalCode::ValidationFailed,
@@ -1725,8 +1849,7 @@ fn check_public_hidden_columns_here(
     public_classes: &ClassMap,
     all_classes: &ClassMap,
 ) -> PublicAstOutcome {
-    let d = dialect(engine);
-    let Ok(parsed) = Parser::parse_sql(&*d, sql) else {
+    let Ok(parsed) = super::rules::parse_sql(engine, sql) else {
         return PublicAstOutcome {
             uses_hidden: true,
             referenced_tables: BTreeSet::new(),
@@ -1962,6 +2085,54 @@ mod tests {
             check_public_structure(EngineKind::Postgres, "select id from \"PLANTS\"", &allowed)
                 .is_err()
         );
+    }
+
+    /// Deep review 1, SQL-7: a cast to a row type names a table that is not public and shows its
+    /// columns.
+    #[test]
+    fn casts_go_to_listed_types_only_on_postgres() {
+        let allowed = allowed_public();
+        let check = |sql: &str| check_public_structure(EngineKind::Postgres, sql, &allowed);
+        for sql in [
+            "select null::private_notes",
+            "select cast(null as private_notes)",
+            "select '(,)'::\"private_notes\"",
+            "select null::private_notes[]",
+            "select to_json('(,)'::private_notes)",
+            "select to_json('(,)'::plants)",
+            "select null::public.private_notes",
+            "select null::\"date time\"",
+            "select null::datetime",
+            // A word of a type name alone is the name of a table.
+            "select null::year",
+            "select null::zone",
+            "select null::double",
+            "select null::linestring",
+            "select 'x'::regclass",
+        ] {
+            assert!(check(sql).is_err(), "expected refused: {sql}");
+        }
+        for sql in [
+            "select id::text, id::bigint, id::numeric(10, 2) from plants",
+            "select created_at::date, created_at::timestamptz from plants",
+            "select cast(created_at as timestamp with time zone) from plants",
+            "select cast(id as double precision), cast(id as character varying(20)) from plants",
+            "select '{1,2}'::int[], '{}'::jsonb, date '2026-01-02' from plants",
+            "select interval '1 day'",
+            "select null::uuid, 'POINT(1 2)'::geometry",
+        ] {
+            assert!(check(sql).is_ok(), "expected allowed: {sql}");
+        }
+        // A private table with the name of an extension's type.
+        let mut m = test_map();
+        let sql = "select id, null::geometry from plants";
+        let hidden = |m: &ClassMap| {
+            let public = m.only(&allowed, EngineKind::Postgres);
+            check_public_hidden_columns(EngineKind::Postgres, sql, &allowed, &public, m).uses_hidden
+        };
+        assert!(!hidden(&m));
+        m.add("geometry", "note", DataClass::Normal);
+        assert!(hidden(&m));
     }
 
     /// Card CORE-3, T-258: a public query calls only the functions on the engine's list; every

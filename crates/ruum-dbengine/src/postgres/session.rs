@@ -8,6 +8,11 @@
 //! transaction is still open (the second line): the transaction start time (`now()`) must be
 //! the one recorded at `BEGIN`. A failed or ended transaction closes the connection; a clean one
 //! goes back to the pool after `DISCARD ALL`.
+//!
+//! The driver reads each message of the server whole, and one row can have 1 GB, so the caps of a
+//! request act too late for one large cell. While an untrusted statement runs, the connection
+//! refuses a message over [`message_limit`] by its header (deep review 1, SQL-2): a read ends as
+//! `truncated`, anything else fails with `54000`, and the connection is closed.
 
 use super::errors::{self, internal};
 use super::pool::Lease;
@@ -240,7 +245,16 @@ pub(crate) async fn execute(
             let _ = sqlx::Connection::close(owner).await;
         }
     }
-    let result = run_statement(lease.conn(), request, read_only).await;
+    let result = match run_statement(lease.conn(), request, read_only).await {
+        Ok((outcome, true)) => Ok(outcome),
+        Ok((outcome, false)) => {
+            // A row over the message limit ended a read. The rest of the answer cannot be read;
+            // closing the connection ends the statement and rolls back its read-only transaction.
+            lease.close().await;
+            return Ok(outcome);
+        }
+        Err(e) => Err(e),
+    };
     let tx = transaction_state(lease.conn(), marker).await;
     let result = match result {
         Ok(outcome) if guarded && tx == TransactionState::Open => {
@@ -253,15 +267,20 @@ pub(crate) async fn execute(
     match (result, tx) {
         (Ok(outcome), TransactionState::Open) => {
             let end = if read_only { "rollback" } else { "commit" };
+            // A deferred trigger runs at `COMMIT`, and its error text can be large too.
+            lease
+                .conn()
+                .set_max_message_len(Some(message_limit(request.max_bytes)));
             match sqlx::raw_sql(end).execute(lease.conn()).await {
                 Ok(_) => {
+                    lease.conn().set_max_message_len(None);
                     lease.release(engine).await;
                     Ok(outcome)
                 }
                 Err(e) => {
                     // A failure at COMMIT (a deferred constraint) fails like the statement.
                     lease.close().await;
-                    Err(errors::untrusted(e))
+                    Err(errors::at_end(e))
                 }
             }
         }
@@ -397,12 +416,44 @@ async fn sources(
 /// A result column: its name, its type OID and the table column it comes from.
 type ColumnInfo = (String, u32, Option<(u32, i16)>);
 
-/// Runs the statement inside the open transaction and reads its result with the caps.
+/// What a message may have on top of the byte cap of the request: the lengths and the framing of
+/// its cells, and types whose text is longer on the wire than in the result.
+const MESSAGE_MARGIN: u64 = 1024 * 1024;
+/// The message limit of a statement without a byte cap (a statement of `up`, whose rows nobody
+/// reads).
+const MESSAGE_LIMIT_WITHOUT_CAP: u64 = 64 * 1024 * 1024;
+
+/// The longest message of the server that an untrusted statement may send (see the module docs).
+pub(crate) fn message_limit(max_bytes: Option<u64>) -> usize {
+    let limit = max_bytes.map_or(MESSAGE_LIMIT_WITHOUT_CAP, |cap| {
+        cap.saturating_add(MESSAGE_MARGIN)
+    });
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+/// Runs the statement inside the open transaction with the message limit, and reads its result
+/// with the caps. The flag is false when a row over the message limit ended a read: the
+/// connection cannot be used any more.
 async fn run_statement(
     conn: &mut PgConnection,
     request: &StatementRequest,
     read_only: bool,
-) -> Result<StatementOutcome, EngineError> {
+) -> Result<(StatementOutcome, bool), EngineError> {
+    conn.set_max_message_len(Some(message_limit(request.max_bytes)));
+    let out = run_limited(conn, request, read_only).await;
+    if matches!(out, Ok((_, true))) {
+        conn.set_max_message_len(None);
+    }
+    // After a failure the limit stays: a part of a large message can still wait in the socket, and
+    // the caller asks for the state of the transaction before it closes the connection.
+    out
+}
+
+async fn run_limited(
+    conn: &mut PgConnection,
+    request: &StatementRequest,
+    read_only: bool,
+) -> Result<(StatementOutcome, bool), EngineError> {
     let types = param_types(&request.params);
     let statement = (&mut *conn)
         .prepare_with(
@@ -444,6 +495,7 @@ async fn run_statement(
     let mut bytes_out: u64 = 0;
     let mut truncated = false;
     let mut rows_affected: u64 = 0;
+    let mut readable = true;
     let lookup = |oid: u32| facts.get(&oid).cloned();
     {
         // One statement only (the server refuses more in a prepared statement); `fetch_many`
@@ -452,7 +504,18 @@ async fn run_statement(
         let mut stream = sqlx::query_with(sqlx::AssertSqlSafe(request.sql.clone()), args)
             .persistent(false)
             .fetch_many(&mut *conn);
-        while let Some(item) = stream.try_next().await.map_err(errors::untrusted)? {
+        loop {
+            let item = match stream.try_next().await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                // A write fails instead: its changes need the end of its transaction.
+                Err(e) if read_only && errors::is_large_row(&e) => {
+                    truncated = true;
+                    readable = false;
+                    break;
+                }
+                Err(e) => return Err(errors::untrusted(e)),
+            };
             match item {
                 Either::Left(done) => rows_affected += done.rows_affected(),
                 Either::Right(row) => {
@@ -490,12 +553,13 @@ async fn run_statement(
             source: origin.and_then(|o| sources.get(&o).cloned()),
         })
         .collect();
-    Ok(StatementOutcome {
+    let outcome = StatementOutcome {
         columns,
         rows: rows_out,
         truncated,
         rows_affected: (!read_only).then_some(rows_affected),
-    })
+    };
+    Ok((outcome, readable))
 }
 
 /// `apply_migration` (decision 0004-34 f): drop the lens views; run `up` in an `owner`
@@ -608,6 +672,7 @@ async fn run_up(
             }
         };
     let users = (session_user, current_user);
+    lease.conn().set_max_message_len(Some(message_limit(None)));
     let mut failure = None;
     for stmt in &statements {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -657,6 +722,7 @@ async fn run_up(
         lease.close().await;
         return Err(e);
     }
+    lease.conn().set_max_message_len(None);
     let catalog = match catalog::read(lease.conn()).await {
         Ok(c) => c,
         Err(e) => {
@@ -669,14 +735,17 @@ async fn run_up(
     } else {
         "commit"
     };
+    // Deferred triggers of the migration run at `COMMIT`.
+    lease.conn().set_max_message_len(Some(message_limit(None)));
     match sqlx::raw_sql(end).execute(lease.conn()).await {
         Ok(_) => {
+            lease.conn().set_max_message_len(None);
             lease.release(engine).await;
             Ok(catalog)
         }
         Err(e) => {
             lease.close().await;
-            Err(errors::untrusted(e))
+            Err(errors::at_end(e))
         }
     }
 }

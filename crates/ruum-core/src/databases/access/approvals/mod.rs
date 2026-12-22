@@ -61,8 +61,6 @@ use ruum_dbengine::{DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, ObjectName, Statement};
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use sqlparser::parser::Parser;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -501,11 +499,7 @@ fn parse_planned(
     up: &str,
     classes: &HashMap<String, DataClass>,
 ) -> Result<Vec<PlannedColumn>> {
-    let statements = match engine {
-        EngineKind::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, up),
-        EngineKind::Sqlite => Parser::parse_sql(&SQLiteDialect {}, up),
-    }
-    .map_err(|_| unparsed_migration())?;
+    let statements = rules::parse_sql(engine, up).map_err(|_| unparsed_migration())?;
     let mut out = Vec::new();
     let mut push = |schema: &str,
                     table: &str,

@@ -29,6 +29,20 @@ pub(crate) fn sqlstate(e: &sqlx::Error) -> Option<String> {
     }
 }
 
+/// The message of the server that was over the limit of the connection (deep review 1, SQL-2;
+/// `session::message_limit`).
+fn large_message(e: &sqlx::Error) -> Option<&sqlx::postgres::PgMessageTooLarge> {
+    match e {
+        sqlx::Error::Io(io) => io.get_ref()?.downcast_ref(),
+        _ => None,
+    }
+}
+
+/// Whether a row of the result was over the message limit.
+pub(crate) fn is_large_row(e: &sqlx::Error) -> bool {
+    large_message(e).is_some_and(|m| m.format == b'D')
+}
+
 /// Whether the connection broke (the server ended it, the socket closed).
 pub(crate) fn is_connection_lost(e: &sqlx::Error) -> bool {
     match e {
@@ -41,8 +55,26 @@ pub(crate) fn is_connection_lost(e: &sqlx::Error) -> bool {
     }
 }
 
+/// Maps the error of a `COMMIT` or `ROLLBACK`, which can run tenant code (a deferred trigger). A
+/// large error text means that the transaction rolled back. After any other large message (a
+/// notice) the server may still commit, so the outcome is open, as after a lost connection.
+pub(crate) fn at_end(e: sqlx::Error) -> EngineError {
+    match large_message(&e) {
+        Some(m) if m.format != b'E' => EngineError::NotReady,
+        _ => untrusted(e),
+    }
+}
+
 /// Maps the error of an untrusted statement (a query or a statement of a migration's `up`).
 pub(crate) fn untrusted(e: sqlx::Error) -> EngineError {
+    if let Some(m) = large_message(&e) {
+        // Not a lost connection: the same statement fails again (`program_limit_exceeded`).
+        return EngineError::Sql {
+            code: "54000".to_string(),
+            message: m.to_string(),
+            in_routine: false,
+        };
+    }
     if is_connection_lost(&e) {
         // The drain of a TEMPLATE copy ended the session (decision 0004-27): retry.
         return EngineError::NotReady;
