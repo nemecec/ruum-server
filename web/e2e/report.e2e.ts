@@ -124,6 +124,7 @@ test('full report and receipt flow strips callback code, sends explicit per-fiel
         records_without_personal_fields: 4,
         records: [
           {
+            id: 'rec-email',
             at: '2026-12-12T10:15:00Z',
             level: 'error',
             template: 'Failed saving for {email} on {order_id}',
@@ -199,10 +200,10 @@ test('full report and receipt flow strips callback code, sends explicit per-fiel
   expect(referers.filter((r) => r.includes(handoffCode))).toEqual([])
 
   // Preview and privacy disclosures are visible before sending.
-  await expect(page.getByText('Ruum found 5 records of your visit. 1 of them holds personal details.')).toBeVisible()
+  await expect(page.getByText('Ruum found 5 records of your visit. 1 of them may hold personal details.')).toBeVisible()
   await expect(page.getByText("Screenshots and drawings aren't available yet, so none are attached.")).toBeVisible()
   await expect(
-    page.getByText("Server records from your visit's requests can still carry stand-ins for other people's fields."),
+    page.getByText("Records from the app's server can hold stand-ins for other people, and text that this page doesn't show."),
   ).toBeVisible()
   await axe(page, 'report page')
 
@@ -217,6 +218,8 @@ test('full report and receipt flow strips callback code, sends explicit per-fiel
   expect(capturedMultipart).toContain('name="description"')
   expect(capturedMultipart).toContain('Hours form went blank after saving')
   expect(capturedMultipart).toContain('{"email":"include","order_id":"pseudonymise"}')
+  // The report names the records that this page showed.
+  expect(capturedMultipart).toContain('["rec-email"]')
   expect(capturedMultipart).not.toContain('"*"')
   expect(capturedMultipart).not.toContain('name="screenshot"')
   expect(capturedMultipart).not.toContain('name="drawing"')
