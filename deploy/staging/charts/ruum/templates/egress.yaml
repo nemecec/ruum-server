@@ -1,12 +1,14 @@
 {{- if include "ruum.apps" . }}
+{{- $control := and .Values.egress.control .Values.runtime.kubernetes }}
 # The egress proxy (card I-6; crates/ruum-egress, card R-2e; docs/STEP3.md "How an app runs" rule
 # 2): the only way from a sandbox (namespace ruum-apps) to the internet, CONNECT on port 443 only,
 # with the address rules after resolution and EGRESS_DENY (the cluster ranges and every public
 # address of staging: ConfigMap ruum/ruum-egress-deny, k8s/apply.sh). Network policy: only pods of
 # ruum-apps reach it; it reaches DNS and public addresses on 443, never a private range.
-# The control listener is a Unix socket in the pod (an emptyDir): no network reaches it. The
-# Kubernetes runtime driver (backlog I6-1) cannot reach it yet (backlog I6-2), so no sandbox is
-# registered and every connection gets deny=unknown_source: it fails closed.
+# The control listener (card EGRESS-1, backlog I6-2): with egress.control a TLS port that only
+# ruum-server reaches (network policy) and that takes only its certificate; without it a Unix
+# socket in the pod (an emptyDir) that nobody uses, so no sandbox is registered and every
+# connection gets deny=unknown_source: it fails closed.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,16 +45,31 @@ spec:
           image: {{ include "ruum.appImage" (list "egress" .Values.images.egress) }}
           env:
             - { name: RUUM_EGRESS_LISTEN, value: "0.0.0.0:3128" }
+            {{- if $control }}
+            - { name: RUUM_EGRESS_CONTROL, value: "tls://0.0.0.0:3129" }
+            - { name: RUUM_EGRESS_CONTROL_CERT_FILE, value: /control/proxy.pem }
+            - { name: RUUM_EGRESS_CONTROL_KEY_FILE, value: /control/proxy.pem }
+            - { name: RUUM_EGRESS_CONTROL_CLIENT_CA_FILE, value: /control/ca.pem }
+            {{- else }}
             - { name: RUUM_EGRESS_CONTROL, value: "unix:/run/ruum-egress/control.sock" }
+            {{- end }}
             - { name: RUUM_EGRESS_CONTROL_TOKEN_FILE, value: /secrets/control-token }
             - { name: RUUM_EGRESS_PORTS, value: "443" }
             - name: EGRESS_DENY
               valueFrom: { configMapKeyRef: { name: ruum-egress-deny, key: deny } }
           ports:
             - { name: proxy, containerPort: 3128 }
+            {{- if $control }}
+            - { name: control, containerPort: 3129 }
+            {{- end }}
           readinessProbe:
             tcpSocket: { port: proxy }
             periodSeconds: 5
+            {{- if $control }}
+            # A new proxy knows no pod. ruum-server finds it through ruum-egress-control before it
+            # is ready, within a sweep (5 s), and registers everything; then the old one may go.
+            initialDelaySeconds: 20
+            {{- end }}
           livenessProbe:
             tcpSocket: { port: proxy }
             periodSeconds: 30
@@ -61,11 +78,21 @@ spec:
             {{- toYaml .Values.egress.resources | nindent 12 }}
           {{- include "ruum.restricted" . | nindent 10 }}
           volumeMounts:
+            {{- if $control }}
+            - { name: control, mountPath: /control, readOnly: true }
+            {{- else }}
             - { name: control, mountPath: /run/ruum-egress }
+            {{- end }}
             - { name: token, mountPath: /secrets, readOnly: true }
       volumes:
         - name: control
+          {{- if $control }}
+          # The proxy's certificate and key, and the authority of ruum-server's (k8s/apply.sh). The
+          # server's own key is in another Secret, which only the server pods mount.
+          secret: { secretName: ruum-egress-control, items: [{ key: proxy.pem, path: proxy.pem }, { key: ca.pem, path: ca.pem }], defaultMode: 0440 }
+          {{- else }}
           emptyDir: { sizeLimit: 1Mi }
+          {{- end }}
         - name: token
           secret: { secretName: ruum-egress, items: [{ key: control-token, path: control-token }] }
 ---
@@ -78,4 +105,20 @@ spec:
   selector: { app: ruum-egress }
   ports:
     - { name: proxy, port: 3128, targetPort: proxy }
+{{- if $control }}
+---
+# The control port of every proxy pod (headless: ruum-server registers at each address), also of
+# one that is not ready yet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruum-egress-control
+  namespace: ruum
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: ruum-egress }
+  ports:
+    - { name: control, port: 3129, targetPort: control }
+{{- end }}
 {{- end }}

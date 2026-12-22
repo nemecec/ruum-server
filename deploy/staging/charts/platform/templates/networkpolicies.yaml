@@ -276,6 +276,24 @@ spec:
       ports:
         - { protocol: TCP, port: 3128 }
 ---
+# The control port of the egress proxy (card EGRESS-1): only ruum-server reaches it, never a
+# sandbox or a build (the proxy also asks for ruum-server's certificate).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-control-from-server
+  namespace: ruum
+spec:
+  podSelector:
+    matchLabels: { app: ruum-egress }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: ruum-server }
+      ports:
+        - { protocol: TCP, port: 3129 }
+---
 # The egress proxy reaches DNS and public addresses on 443 only, never a private range (it
 # refuses them itself too, after resolution, with EGRESS_DENY).
 apiVersion: networking.k8s.io/v1

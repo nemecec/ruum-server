@@ -33,7 +33,7 @@ mod seal;
 pub mod tls;
 
 use crate::driver::{RESERVED_ENV, repository};
-use crate::egress::{EgressNetwork, EgressRegistry};
+use crate::egress::{EgressCredential, EgressNetwork, EgressRegistry};
 use crate::logs::{LogBudget, Redactors, Ring};
 use api::{Api, Kind, LogAnswer, Write};
 use async_trait::async_trait;
@@ -42,7 +42,9 @@ use ledger::{MemoryLedger, RecordRef, SealLedger};
 use places::{LaunchPlaces, Place};
 use pod::{HostAlias, KindRec, PodView, Record};
 use ruum_core::ids::TenantId;
-use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value};
+use ruum_core::runtime::redact::{
+    MAX_KEPT_TOKENS, MAX_SECRET_VALUES, check_secret_set, check_secret_value,
+};
 use ruum_core::runtime::run_tokens::{RENEW_AFTER, RunTokens, is_fresh, renewal_due};
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
@@ -58,6 +60,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -75,6 +78,54 @@ pub const MANAGED: &str = "ruum-runtime";
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// The tries of one egress unregistration in a state change; the sweep tries again later.
 const UNREGISTER_TRIES: u32 = 3;
+/// The longest a launch waits for the egress proxy. A run whose registration failed starts all
+/// the same: it stays `starting` until an observation registered it.
+const LAUNCH_REGISTER_WITHIN: Duration = Duration::from_secs(3);
+/// The room in a launch's values to redact for the proxy address and its credential
+/// ([`Inner::add_proxy_env`]).
+const PROXY_REDACT_BYTES: usize = 1024;
+/// The records that one sweep looks at together (RUNTIME-5).
+const SWEEP_AT_ONCE: usize = 16;
+
+tokio::task_local! {
+    /// Set inside a round of the sweep: whether an egress call of this round failed. The rest of
+    /// the round makes no more, so a listener that hangs costs one wait and not one per pod
+    /// (RUNTIME-5). Outside the sweep it is not set.
+    static ROUND_EGRESS_FAILED: AtomicBool;
+}
+
+fn in_sweep() -> bool {
+    ROUND_EGRESS_FAILED.try_with(|_| ()).is_ok()
+}
+
+/// Whether this is a round of the sweep that already had a failed egress call.
+fn egress_given_up() -> bool {
+    ROUND_EGRESS_FAILED
+        .try_with(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+fn egress_answered(ok: bool) {
+    if !ok {
+        let _ = ROUND_EGRESS_FAILED.try_with(|f| f.store(true, Ordering::Relaxed));
+    }
+}
+
+/// `items` in an order that takes one of every group in turn, so that a tenant with many records
+/// does not hold up the others.
+fn in_turns<T, K: std::hash::Hash + Eq + Clone>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen: HashMap<K, usize> = HashMap::new();
+    let mut ranked: Vec<(usize, T)> = items
+        .into_iter()
+        .map(|i| {
+            let n = seen.entry(key(&i)).or_insert(0);
+            *n += 1;
+            (*n, i)
+        })
+        .collect();
+    ranked.sort_by_key(|(n, _)| *n);
+    ranked.into_iter().map(|(_, i)| i).collect()
+}
 /// A job that the API server did not end this long after its timeout is ended by the driver.
 const JOB_DEADLINE_SLACK: Duration = Duration::from_secs(5);
 /// How long a run may have a record that says starting and no pod yet (the pod is made right
@@ -169,6 +220,16 @@ fn own_registration(id: InstanceId, reg: &str) -> bool {
         .and_then(|r| r.strip_prefix('-'))
         .and_then(|r| r.parse::<u32>().ok())
         .is_some_and(|run| pod_name(id, run) == reg)
+}
+
+/// The tenant in a pod's labels, for the unregistration of a pod whose record is gone. Labels
+/// that name none give a tenant that nobody is, so the proxy keeps whatever the key holds.
+fn pod_tenant(pod: &Value) -> TenantId {
+    let label = pod
+        .pointer("/metadata/labels")
+        .and_then(|l| l.get(crate::LABEL_TENANT))
+        .and_then(Value::as_str);
+    TenantId(label.and_then(|t| t.parse().ok()).unwrap_or_default())
 }
 
 /// A shared service of a route (the egress proxy, the internal gateway, the pooler), as the
@@ -1567,9 +1628,14 @@ impl Inner {
         }
     }
 
-    async fn unregister(&self, pod: &str) -> bool {
-        for _ in 0..UNREGISTER_TRIES {
-            if self.egress.unregister(pod).await.is_ok() {
+    async fn unregister(&self, pod: &str, tenant: TenantId) -> bool {
+        if egress_given_up() {
+            return false;
+        }
+        for _ in 0..if in_sweep() { 1 } else { UNREGISTER_TRIES } {
+            let ok = self.egress.unregister(pod, Some(tenant)).await.is_ok();
+            egress_answered(ok);
+            if ok {
                 self.last_register
                     .lock()
                     .expect("register lock")
@@ -1587,18 +1653,25 @@ impl Inner {
     /// runs is unregistered. Another key is left alone. The key of the run's own pod always goes
     /// too (the record may have named it before the change; an unregistration is idempotent).
     /// Independent Kimi review of I620-R, finding 4, and its re-check.
-    async fn unregister_recorded(&self, id: InstanceId, run: u32, reg: &str) -> bool {
-        let current = pod_name(id, run);
-        if reg != current {
-            if own_registration(id, reg) {
-                if !self.unregister(reg).await {
-                    return false;
-                }
-            } else {
-                tracing::warn!(target: "ruum::runtime", instance = %id.0, "an instance record names an egress registration of another pod; that one is not unregistered");
-            }
+    async fn unregister_recorded(&self, rec: &Record, reg: &str) -> bool {
+        self.unregister_earlier(rec, reg).await
+            && self
+                .unregister(&pod_name(rec.instance, rec.run), rec.identity.tenant)
+                .await
+    }
+
+    /// The unregistration of `reg` when it is the pod of another run of this instance. The key
+    /// of the run's own pod stays: another process may have registered it a moment ago, and the
+    /// record read here may be older (backlog S-103).
+    async fn unregister_earlier(&self, rec: &Record, reg: &str) -> bool {
+        if reg == pod_name(rec.instance, rec.run) {
+            return true;
         }
-        self.unregister(&current).await
+        if !own_registration(rec.instance, reg) {
+            tracing::warn!(target: "ruum::runtime", instance = %rec.instance.0, "an instance record names an egress registration of another pod; that one is not unregistered");
+            return true;
+        }
+        self.unregister(reg, rec.identity.tenant).await
     }
 
     fn record_usage(&self, rec: &Record) {
@@ -1890,7 +1963,7 @@ impl Inner {
         pod: Option<&str>,
     ) -> Left {
         if let Some(reg) = registered {
-            if !self.unregister_recorded(rec.instance, rec.run, &reg).await {
+            if !self.unregister_recorded(&rec, &reg).await {
                 return Left::Registration;
             }
             // Clear `registered` (best effort: a lost race leaves it for the sweep, and an
@@ -2189,9 +2262,16 @@ impl Inner {
                             // starting (the proxy refuses it anyway: fails closed). The record
                             // names the registration first, so a process that ends the run
                             // meanwhile always unregisters it (an unregistration is idempotent).
+                            // Only for a record that the run's seal vouches for, with this pod:
+                            // a writer of ConfigMaps must not register the pod for another app or
+                            // with a wider list (Kimi review of EGRESS-1, finding 3). A run whose
+                            // seal is not written yet waits as starting.
+                            if !pod.as_ref().is_some_and(|p| self.run_sealed(&cm, &rec, p)) {
+                                return Ok(self.status_of(&rec, Health::Unknown));
+                            }
                             if rec.registered.as_deref() != Some(pod_n.as_str()) {
                                 if let Some(old) = rec.registered.clone()
-                                    && !self.unregister_recorded(id, rec.run, &old).await
+                                    && !self.unregister_earlier(&rec, &old).await
                                 {
                                     return Ok(self.status_of(&rec, Health::Unknown));
                                 }
@@ -2201,7 +2281,7 @@ impl Inner {
                                     continue;
                                 }
                             }
-                            if let Err(e) = self.register(&rec, &pod_n, &ip).await {
+                            if let Err(e) = self.register(&rec, &pod_n, pod.as_ref(), &ip).await {
                                 tracing::warn!(target: "ruum::runtime", code = e.code(), "registering a sandbox at the egress proxy failed");
                                 return Ok(self.status_of(&rec, Health::Unknown));
                             }
@@ -2261,7 +2341,7 @@ impl Inner {
             Err(RuntimeError::NotFound { .. }) => None,
             Err(e) => {
                 // Unknown: take the registration back, the next observation registers again.
-                self.unregister(pod).await;
+                self.unregister(pod, rec.identity.tenant).await;
                 return Err(e);
             }
         };
@@ -2272,7 +2352,7 @@ impl Inner {
         {
             return Ok(Some((r.clone(), rv.clone())));
         }
-        if !self.unregister(pod).await
+        if !self.unregister(pod, rec.identity.tenant).await
             && let Some((mut r, rv)) = now
             && r.registered.is_none()
             && !matches!(r.state, InstanceState::Starting | InstanceState::Running)
@@ -2349,20 +2429,91 @@ impl Inner {
         }
     }
 
-    async fn register(&self, rec: &Record, pod: &str, ip: &str) -> Result<(), RuntimeError> {
+    /// The proxy variables of a launch, with the run's credential at the egress proxy: over the
+    /// ones of the pod, which have none (a pod's variables can be read in the API). The
+    /// credential is redacted like a secret value.
+    fn add_proxy_env(
+        &self,
+        rec: &Record,
+        pod: &str,
+        pod_uid: &str,
+        env: &mut Vec<(String, String)>,
+        redact: &mut Vec<String>,
+    ) {
+        if !rec.routes.contains(&Route::EgressProxy) {
+            return;
+        }
+        let Some(proxy) = self.cfg.routes.get(&Route::EgressProxy) else {
+            return;
+        };
+        let credential = self.egress_credential(pod, pod_uid);
+        let url = credential.proxy_url(&proxy.alias, proxy.port);
+        for name in pod::PROXY_ENV {
+            env.push(((*name).to_owned(), url.clone()));
+        }
+        // The largest spec leaves room for one more value, the whole address: a launch with more
+        // values than the supervisor takes would not start.
+        if env.len() + redact.len() + 2 < MAX_SECRET_VALUES + MAX_KEPT_TOKENS {
+            redact.push(credential.expose().to_owned());
+        }
+    }
+
+    /// What the pod with the uid `pod_uid` shows the egress proxy (backlog I6-17): derived from
+    /// the record key, so every server process knows it and no record holds it. Only the pod
+    /// itself gets it, with its launch data. A pod's uid never comes back.
+    fn egress_credential(&self, pod: &str, pod_uid: &str) -> EgressCredential {
+        let label = format!("ruum-egress-credential-v1\0{pod}\0{pod_uid}");
+        EgressCredential::new(self.key().derive(&label))
+    }
+
+    /// Registers the address `ip` of `pod` (its object as the API server has it) at the egress
+    /// proxy.
+    async fn register(
+        &self,
+        rec: &Record,
+        pod: &str,
+        object: Option<&Value>,
+        ip: &str,
+    ) -> Result<(), RuntimeError> {
+        let uid = object
+            .and_then(|p| p.pointer("/metadata/uid"))
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| RuntimeError::Internal {
+                reason: "a pod without a uid is not registered".to_owned(),
+            })?;
+        self.register_uid(rec, pod, uid, ip).await
+    }
+
+    async fn register_uid(
+        &self,
+        rec: &Record,
+        pod: &str,
+        pod_uid: &str,
+        ip: &str,
+    ) -> Result<(), RuntimeError> {
+        if egress_given_up() {
+            return Err(RuntimeError::Unavailable {
+                reason: "the egress proxy did not answer in this round of the sweep".to_owned(),
+            });
+        }
         let subnet = if ip.contains(':') {
             format!("{ip}/128")
         } else {
             format!("{ip}/32")
         };
-        self.egress
+        let r = self
+            .egress
             .register(&EgressNetwork {
                 network: pod.to_owned(),
                 subnet,
                 identity: rec.identity,
-                allow: None,
+                allow: rec.egress_allow.clone(),
+                credential: Some(self.egress_credential(pod, pod_uid)),
             })
-            .await?;
+            .await;
+        egress_answered(r.is_ok());
+        r?;
         self.last_register
             .lock()
             .expect("register lock")
@@ -2506,6 +2657,12 @@ impl Inner {
     /// One round: every instance of this driver (by its labels), the state changes their pods
     /// show, cleanup of what a failed step or a crash left, and the retention.
     async fn sweep(self: &Arc<Self>) {
+        ROUND_EGRESS_FAILED
+            .scope(AtomicBool::new(false), self.sweep_round())
+            .await;
+    }
+
+    async fn sweep_round(self: &Arc<Self>) {
         self.drop_passed_backoffs();
         let mut sel: Vec<(&str, &str)> = vec![(LABEL_MANAGED, MANAGED)];
         for (k, v) in &self.cfg.extra_labels {
@@ -2518,107 +2675,45 @@ impl Inner {
                 return;
             }
         };
-        let mut live_pods: HashMap<String, bool> = HashMap::new();
-        let mut seen: std::collections::HashSet<InstanceId> = std::collections::HashSet::new();
         let now = pod::now_ms();
-        for cm in records {
-            let Some((rec, _)) = pod::read_record(&cm) else {
-                continue;
-            };
-            let id = rec.instance;
-            let record_uid = cm
-                .pointer("/metadata/uid")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            seen.insert(id);
-            match rec.state {
-                InstanceState::Starting | InstanceState::Running => {
-                    live_pods.insert(pod_name(id, rec.run), true);
-                    // The tokens that a launch, a renewal or a wake of another server process
-                    // sealed: this process follows the log, so it redacts them too (card
-                    // RT-TOKEN). Before a new run's followers start below.
-                    if let Some(l) = self.local(id)
-                        && let Ok((r, _, uid)) = record_parts(&cm)
-                        && let Some(s) = self.unsealed(&r, &uid)
-                    {
-                        self.learn_tokens(
-                            &l,
-                            s.earlier_tokens
-                                .iter()
-                                .map(String::as_str)
-                                .chain(std::iter::once(s.token.as_str())),
-                        );
-                    }
-                    match self.observe(cm).await {
-                        Ok(st) => {
-                            if let Some(l) = self.local(id)
-                                && matches!(
-                                    st.state,
-                                    InstanceState::Starting | InstanceState::Running
-                                )
-                            {
-                                let run = self
-                                    .record(rec.identity.tenant, id)
-                                    .await
-                                    .map(|(r, _)| r.run)
-                                    .unwrap_or(rec.run);
-                                self.follow(&l, run);
-                            }
-                            if st.state == InstanceState::Running {
-                                self.reregister(&rec).await;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(target: "ruum::runtime", code = e.code(), "the sweep could not observe an instance")
-                        }
-                    }
-                }
-                _ => {
-                    // Another process may have ended it: its logs here start their retention. Or
-                    // scaled it to zero: its logs here count to the byte cap.
-                    if let Some(l) = self.local(id) {
-                        let mut st = l.st.lock().expect("local lock");
-                        if matches!(rec.state, InstanceState::Stopped | InstanceState::Exited(_)) {
-                            st.set_ended();
-                        } else if rec.state == InstanceState::ScaledToZero {
-                            st.set_parked();
-                        }
-                    }
-                    // A registration or a pod that a failed step left.
-                    if let Some(reg) = rec.registered.clone() {
-                        live_pods.insert(reg.clone(), true);
-                        let pod = pod_name(id, rec.run);
-                        let _ = self
-                            .finish_cleanup(rec.clone(), Some(reg), Some(&pod))
-                            .await;
-                    }
-                    // An exited pod stays a short time, for the log followers.
-                    if matches!(rec.state, InstanceState::Exited(_))
-                        && rec.ended_ms.is_some_and(|t| now - t < ms(EXITED_POD_KEEP))
-                    {
-                        live_pods.insert(pod_name(id, rec.run), true);
-                    }
-                    let expired = rec
-                        .ended_ms
-                        .is_some_and(|t| now - t > ms(self.cfg.ended_retention));
-                    if expired && rec.registered.is_none() {
-                        let deleted = self
-                            .api
-                            .delete(Kind::ConfigMap, &object_name(id), None)
-                            .await;
-                        // The record's uid never comes back, so its marks in the shared ledger
-                        // go with it once it is gone (backlog I620-9). A failure leaves rows that
-                        // no seal opens.
-                        if deleted.is_ok() && !record_uid.is_empty() {
-                            self.forget_deleted(rec.identity.tenant, id, &record_uid)
-                                .await;
-                        }
-                        self.drop_local(id);
-                    }
-                }
+        let records: Vec<(Record, Value)> = records
+            .into_iter()
+            .filter_map(|cm| pod::read_record(&cm).map(|(rec, _)| (rec, cm)))
+            .collect();
+        let seen: std::collections::HashSet<InstanceId> =
+            records.iter().map(|(rec, _)| rec.instance).collect();
+        // The tokens that a launch, a renewal or a wake of another server process sealed: this
+        // process follows the log, so it redacts them too (card RT-TOKEN). For all records
+        // before the first slow call, and before a new run's followers start (RUNTIME-5).
+        for (rec, cm) in &records {
+            if matches!(rec.state, InstanceState::Starting | InstanceState::Running)
+                && let Some(l) = self.local(rec.instance)
+                && let Ok((r, _, uid)) = record_parts(cm)
+                && let Some(s) = self.unsealed(&r, &uid)
+            {
+                self.learn_tokens(
+                    &l,
+                    s.earlier_tokens
+                        .iter()
+                        .map(String::as_str)
+                        .chain(std::iter::once(s.token.as_str())),
+                );
             }
         }
+        // A proxy that started again knows nobody: everything that runs is registered again now,
+        // not after `reregister_every`.
+        if self.egress.restarted().await {
+            self.last_register.lock().expect("register lock").clear();
+        }
+        // Several records at once, one of each tenant in turn (RUNTIME-5): neither a slow call
+        // nor a tenant with many sandboxes holds up the scale to zero and the exits of the rest.
+        let records = in_turns(records, |(rec, _)| rec.identity.tenant);
+        let live_pods: std::collections::HashSet<String> = futures::stream::iter(records)
+            .map(|(rec, cm)| self.sweep_record(rec, cm, now))
+            .buffer_unordered(SWEEP_AT_ONCE)
+            .flat_map(futures::stream::iter)
+            .collect()
+            .await;
         // Pods without a running record (a crash between the record and the delete).
         let listed = Instant::now();
         if let Ok(pods) = self.api.list(Kind::Pod, &sel).await {
@@ -2630,9 +2725,9 @@ impl Inner {
                 // The unregistration first (idempotent; the pod of an earlier run may still be
                 // registered when its record moved on): a failure keeps the pod, so its address
                 // is not reused while the proxy may still name this app for it.
-                if !live_pods.contains_key(name)
+                if !live_pods.contains(name)
                     && self.orphan(name).await
-                    && self.unregister(name).await
+                    && self.unregister(name, pod_tenant(&p)).await
                 {
                     let grace = self.cfg.stop_timeout.as_secs();
                     let _ = self.api.delete(Kind::Pod, name, Some(grace)).await;
@@ -2664,6 +2759,87 @@ impl Inner {
         // Logs of ended instances after the retention, and within the caps.
         let _ = self.trim_locals(None);
         self.shed_live();
+    }
+
+    /// The part of a sweep for one record: the names of the pods that belong to it still.
+    async fn sweep_record(self: &Arc<Self>, rec: Record, cm: Value, now: i64) -> Vec<String> {
+        let mut live_pods = Vec::new();
+        let id = rec.instance;
+        let record_uid = cm
+            .pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        match rec.state {
+            InstanceState::Starting | InstanceState::Running => {
+                live_pods.push(pod_name(id, rec.run));
+                let listed = cm.clone();
+                match self.observe(cm).await {
+                    Ok(st) => {
+                        if let Some(l) = self.local(id)
+                            && matches!(st.state, InstanceState::Starting | InstanceState::Running)
+                        {
+                            let run = self
+                                .record(rec.identity.tenant, id)
+                                .await
+                                .map(|(r, _)| r.run)
+                                .unwrap_or(rec.run);
+                            self.follow(&l, run);
+                        }
+                        if st.state == InstanceState::Running {
+                            self.reregister(&listed, &rec).await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(target: "ruum::runtime", code = e.code(), "the sweep could not observe an instance")
+                    }
+                }
+            }
+            _ => {
+                // Another process may have ended it: its logs here start their retention. Or
+                // scaled it to zero: its logs here count to the byte cap.
+                if let Some(l) = self.local(id) {
+                    let mut st = l.st.lock().expect("local lock");
+                    if matches!(rec.state, InstanceState::Stopped | InstanceState::Exited(_)) {
+                        st.set_ended();
+                    } else if rec.state == InstanceState::ScaledToZero {
+                        st.set_parked();
+                    }
+                }
+                // A registration or a pod that a failed step left.
+                if let Some(reg) = rec.registered.clone() {
+                    live_pods.push(reg.clone());
+                    let pod = pod_name(id, rec.run);
+                    let _ = self
+                        .finish_cleanup(rec.clone(), Some(reg), Some(&pod))
+                        .await;
+                }
+                // An exited pod stays a short time, for the log followers.
+                if matches!(rec.state, InstanceState::Exited(_))
+                    && rec.ended_ms.is_some_and(|t| now - t < ms(EXITED_POD_KEEP))
+                {
+                    live_pods.push(pod_name(id, rec.run));
+                }
+                let expired = rec
+                    .ended_ms
+                    .is_some_and(|t| now - t > ms(self.cfg.ended_retention));
+                if expired && rec.registered.is_none() {
+                    let deleted = self
+                        .api
+                        .delete(Kind::ConfigMap, &object_name(id), None)
+                        .await;
+                    // The record's uid never comes back, so its marks in the shared ledger
+                    // go with it once it is gone (backlog I620-9). A failure leaves rows that
+                    // no seal opens.
+                    if deleted.is_ok() && !record_uid.is_empty() {
+                        self.forget_deleted(rec.identity.tenant, id, &record_uid)
+                            .await;
+                    }
+                    self.drop_local(id);
+                }
+            }
+        }
+        live_pods
     }
 
     /// Brings the live log budget back under its bound (S-91): the oldest lines of the tenant
@@ -3525,6 +3701,7 @@ impl Inner {
             tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a supervisor request took too long; the supervisor asks again");
             LaunchRefusal::NotReady
         };
+        let mut registered = false;
         for _ in 0..SEAL_TRIES {
             let (s, mut rec, rv, rec_uid) =
                 tokio::time::timeout_at(claim_by, self.authorize(pod_n, pod_uid, peer, launch))
@@ -3565,6 +3742,19 @@ impl Inner {
                     Err(e) => {
                         tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "the workload token of a launch could not be made; the supervisor asks again");
                         return Err(LaunchRefusal::NotReady);
+                    }
+                }
+            }
+            // The internet is open before the app runs, so its first request is not refused.
+            // Before the claim: a proxy that does not answer uses up no launch.
+            if rec.routes.contains(&Route::EgressProxy) && !registered {
+                registered = true;
+                let ip = canonical(peer).to_string();
+                let call = self.register_uid(&rec, pod_n, pod_uid, &ip);
+                match tokio::time::timeout(LAUNCH_REGISTER_WITHIN, call).await {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a sandbox starts before its egress registration; the next observation registers it");
                     }
                 }
             }
@@ -3639,6 +3829,10 @@ impl Inner {
             }
             next.token_key_sha256 = Some(key_digest(&key));
             next.launched.push(pod_uid.to_owned());
+            // The record names the registration made above, so the end of the run removes it.
+            if registered && rec.registered.is_none() {
+                rec.registered = Some(pod_n.to_owned());
+            }
             while next.launched.len() > MAX_LAUNCHED {
                 next.launched.remove(0);
             }
@@ -3686,11 +3880,13 @@ impl Inner {
                     }
                     // Backlog P-148: one line per launch, with ids only.
                     tracing::info!(target: "ruum::runtime", pod = %pod_n, instance = %rec.instance.0, run = rec.run, "a sandbox run took its launch data");
-                    let redact = launch_redact(&next);
+                    let mut redact = launch_redact(&next);
+                    let mut env = next.env;
+                    self.add_proxy_env(&rec, pod_n, pod_uid, &mut env, &mut redact);
                     let answer = Launch {
                         v: LAUNCH_VERSION,
                         argv: next.argv,
-                        env: next.env,
+                        env,
                         redact,
                         token: Some(next.token),
                         pids_limit: self.cfg.pids_limit,
@@ -3913,7 +4109,8 @@ impl Inner {
         }
     }
 
-    async fn reregister(&self, rec: &Record) {
+    /// Registers a running pod again. `cm` is the object that `rec` was read from.
+    async fn reregister(&self, cm: &Value, rec: &Record) {
         let Some(pod) = rec.registered.clone() else {
             return;
         };
@@ -3933,14 +4130,16 @@ impl Inner {
             return;
         }
         // A pod being deleted (`Terminating`) is not registered again.
-        let ip = match self.api.get(Kind::Pod, &pod).await {
-            Ok(Some(p)) => match pod::view(&p) {
-                PodView::Running { ip: Some(ip), .. } => ip,
-                _ => return,
-            },
-            _ => return,
+        let Ok(Some(object)) = self.api.get(Kind::Pod, &pod).await else {
+            return;
         };
-        if let Err(e) = self.register(rec, &pod, &ip).await {
+        let PodView::Running { ip: Some(ip), .. } = pod::view(&object) else {
+            return;
+        };
+        if !self.run_sealed(cm, rec, &object) {
+            return;
+        }
+        if let Err(e) = self.register(rec, &pod, Some(&object), &ip).await {
             tracing::warn!(target: "ruum::runtime", code = e.code(), "registering a sandbox at the egress proxy again failed");
             return;
         }
@@ -4122,6 +4321,13 @@ fn push_lines(
 impl RuntimeDriver for KubeDriver {
     fn name(&self) -> &str {
         "kubernetes"
+    }
+
+    /// The list goes to the proxy with each registration. Without a proxy connection the driver
+    /// still takes a spec with a list (nothing reaches the internet then), but no new app should
+    /// count on it.
+    fn narrows_egress(&self) -> bool {
+        self.inner.egress.connected()
     }
 
     async fn start(&self, spec: WorkloadSpec) -> Result<InstanceStatus, RuntimeError> {
@@ -4548,7 +4754,7 @@ impl RuntimeDriver for KubeDriver {
             // The previous run's registration goes first: a new run would forget it, and its
             // pod would be deleted while the proxy still names this app for its address.
             if let Some(reg) = rec.registered.clone() {
-                if !inner.unregister_recorded(rec.instance, rec.run, &reg).await {
+                if !inner.unregister_recorded(&rec, &reg).await {
                     return Err(RuntimeError::Unavailable {
                         reason: "the previous run's egress registration is not removed yet"
                             .to_owned(),
@@ -4783,7 +4989,8 @@ fn launch_redact(s: &Sealed) -> Vec<String> {
         }
     }
     let mut bytes: usize = seen.iter().map(|v| v.len()).sum();
-    let budget = MAX_SECRET_TOTAL_BYTES + MAX_KEPT_TOKENS * MAX_SECRET_VALUE_BYTES;
+    let budget =
+        MAX_SECRET_TOTAL_BYTES + MAX_KEPT_TOKENS * MAX_SECRET_VALUE_BYTES - PROXY_REDACT_BYTES;
     for t in s.earlier_tokens.iter().rev() {
         if t.is_empty() || seen.contains(t.as_str()) {
             continue;

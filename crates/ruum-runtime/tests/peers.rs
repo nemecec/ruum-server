@@ -51,6 +51,7 @@ fn spec(h: &Harness, identity: WorkloadIdentity, idle: Option<Duration>) -> Work
             disk_bytes: 16 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     }
 }
 

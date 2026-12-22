@@ -6,13 +6,16 @@ use std::time::Duration;
 
 use crate::addr::DenyList;
 use crate::control::ControlToken;
-use crate::limits::LimitConfig;
+use crate::limits::{LimitConfig, MAX_LOOKUPS, TenantLimits};
+use crate::tls::ControlTls;
 
 /// Where the control listener is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlAddr {
     Unix(PathBuf),
     Tcp(SocketAddr),
+    /// TLS with a client certificate, on a network the proxy may serve too.
+    Tls(SocketAddr),
 }
 
 impl std::fmt::Display for ControlAddr {
@@ -20,6 +23,7 @@ impl std::fmt::Display for ControlAddr {
         match self {
             ControlAddr::Unix(p) => write!(f, "unix:{}", p.display()),
             ControlAddr::Tcp(a) => write!(f, "{a}"),
+            ControlAddr::Tls(a) => write!(f, "tls://{a}"),
         }
     }
 }
@@ -29,10 +33,15 @@ pub struct Config {
     pub listen: SocketAddr,
     pub control: ControlAddr,
     pub token: ControlToken,
+    /// The certificates of a [`ControlAddr::Tls`] listener.
+    pub control_tls: Option<ControlTls>,
     pub ports: Vec<u16>,
     pub deny: DenyList,
     pub dev: bool,
     pub limits: LimitConfig,
+    pub tenant_limits: TenantLimits,
+    /// Name lookups at once, all tenants together.
+    pub max_lookups: usize,
     pub connect_timeout: Duration,
     pub head_timeout: Duration,
     pub max_networks: usize,
@@ -53,7 +62,7 @@ pub enum ConfigError {
     #[error("{0}")]
     BadDeny(String),
     #[error(
-        "the control address {control} is on a network the proxy also serves ({listen}): use unix:/path, or a loopback control address with a proxy listener on a specific non-loopback address"
+        "the control address {control} is on a network the proxy also serves ({listen}): use unix:/path, tls:// with certificates on a port of its own, or a loopback control address with a proxy listener on a specific non-loopback address"
     )]
     ControlOnServedNetwork { control: String, listen: SocketAddr },
 }
@@ -80,17 +89,22 @@ where
 
 /// The control address must be on no network the proxy serves. A Unix socket is never on one;
 /// a TCP control address must be loopback, and the proxy must then listen on a specific address
-/// that is neither unspecified (every network, loopback too) nor loopback.
+/// that is neither unspecified (every network, loopback too) nor loopback. A `tls://` address may
+/// be on any network (the client certificate decides who passes), but on a port of its own.
 pub fn validate_control(listen: SocketAddr, control: &ControlAddr) -> Result<(), ConfigError> {
-    let ControlAddr::Tcp(c) = control else {
-        return Ok(());
+    let on_served_network = || ConfigError::ControlOnServedNetwork {
+        control: control.to_string(),
+        listen,
+    };
+    let c = match control {
+        ControlAddr::Unix(_) => return Ok(()),
+        ControlAddr::Tls(c) if c.port() != listen.port() || c.port() == 0 => return Ok(()),
+        ControlAddr::Tls(_) => return Err(on_served_network()),
+        ControlAddr::Tcp(c) => c,
     };
     let l = listen.ip();
     if !c.ip().is_loopback() || l.is_unspecified() || l.is_loopback() || *c == listen {
-        return Err(ConfigError::ControlOnServedNetwork {
-            control: control.to_string(),
-            listen,
-        });
+        return Err(on_served_network());
     }
     Ok(())
 }
@@ -115,11 +129,22 @@ impl Config {
                         "RUUM_EGRESS_CONTROL unix: needs a path".into(),
                     ));
                 }
-                None => ControlAddr::Tcp(v.trim().parse().map_err(|_| {
-                    ConfigError::Invalid(format!(
-                        "RUUM_EGRESS_CONTROL `{v}` is neither unix:/path nor address:port"
-                    ))
-                })?),
+                None => {
+                    let (tls, addr) = match v.trim().strip_prefix("tls://") {
+                        Some(a) => (true, a),
+                        None => (false, v.trim()),
+                    };
+                    let addr = addr.parse().map_err(|_| {
+                        ConfigError::Invalid(format!(
+                            "RUUM_EGRESS_CONTROL `{v}` is none of unix:/path, tls://address:port and address:port"
+                        ))
+                    })?;
+                    if tls {
+                        ControlAddr::Tls(addr)
+                    } else {
+                        ControlAddr::Tcp(addr)
+                    }
+                }
             },
         };
         validate_control(listen, &control)?;
@@ -135,6 +160,23 @@ impl Config {
         let value = raw.strip_suffix('\n').unwrap_or(&raw);
         let value = value.strip_suffix('\r').unwrap_or(value);
         let token = ControlToken::new(value).map_err(ConfigError::Invalid)?;
+
+        let file = |name: &'static str| {
+            get(name)
+                .map(PathBuf::from)
+                .ok_or(ConfigError::Missing(name))
+        };
+        let control_tls = match &control {
+            ControlAddr::Tls(_) => Some(
+                ControlTls::load(
+                    &file("RUUM_EGRESS_CONTROL_CERT_FILE")?,
+                    &file("RUUM_EGRESS_CONTROL_KEY_FILE")?,
+                    &file("RUUM_EGRESS_CONTROL_CLIENT_CA_FILE")?,
+                )
+                .map_err(ConfigError::Invalid)?,
+            ),
+            _ => None,
+        };
 
         let ports = match get("RUUM_EGRESS_PORTS") {
             None => vec![443],
@@ -180,14 +222,35 @@ impl Config {
                 1,
             )?),
         };
+        let max_connections = num(&get, "RUUM_EGRESS_MAX_CONNECTIONS", 4096, 1)?;
+        let max_lookups = num(&get, "RUUM_EGRESS_MAX_LOOKUPS", MAX_LOOKUPS, 1)?;
+        let tenant_limits = TenantLimits {
+            connections: num(
+                &get,
+                "RUUM_EGRESS_MAX_TENANT_CONNECTIONS",
+                u32::try_from(max_connections / 8)
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+                1,
+            )?,
+            lookups: num(
+                &get,
+                "RUUM_EGRESS_MAX_TENANT_LOOKUPS",
+                (max_lookups / 8).max(1),
+                1,
+            )?,
+        };
         Ok(Config {
             listen,
             control,
             token,
+            control_tls,
             ports,
             deny,
             dev,
             limits,
+            tenant_limits,
+            max_lookups,
             connect_timeout: Duration::from_secs(num(
                 &get,
                 "RUUM_EGRESS_CONNECT_TIMEOUT_SECS",
@@ -196,7 +259,7 @@ impl Config {
             )?),
             head_timeout: Duration::from_secs(10),
             max_networks: num(&get, "RUUM_EGRESS_MAX_NETWORKS", 4096, 1)?,
-            max_connections: num(&get, "RUUM_EGRESS_MAX_CONNECTIONS", 4096, 1)?,
+            max_connections,
         })
     }
 }

@@ -177,10 +177,10 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   the engine gave on the app network), not by Docker's embedded DNS: under runsc the sandbox
   cannot reach 127.0.0.11, so there an app resolves no other name (under runc the embedded DNS
   answers for the containers of the same network only).
-- The spec has no `egress.allow`: the driver registers no allow list (`None`: every public host
-  passes the allow step; the address rules still apply). In R-2e's API an empty list
-  (`Some(vec![])`) would let no host pass. A network holds one app and environment; its
-  registration carries the deployment of its first instance.
+- The Docker driver refuses a spec with `egress_allow`: a network holds one app and environment,
+  its registration carries the deployment of its first instance, and so it cannot keep one
+  deployment to a list. It registers no allow list (every public host passes the allow step; the
+  address rules still apply). The Kubernetes driver registers each pod with its own list.
 
 ### The peer record (card RT-GATE)
 
@@ -323,14 +323,30 @@ The egress unregistration comes before the pod's deletion. When it fails (three 
 stays and the record keeps `registered`, so the address is not given to another pod while the
 proxy still names this app for it; the sweep tries again. A wake waits until the previous run's
 registration is gone (`runtime_unavailable` until then), and the sweep unregisters a left-over
-pod before it deletes it. **This does not fail closed for a pod that ended by itself** (an exit,
-an eviction, a lost node): its address is free as soon as the pod is, and until the sweep
-unregisters it (up to `sweep_every`, longer while the proxy cannot be reached), a new pod that
-gets the address runs as the old app at the egress proxy, whatever tenant it belongs to (the new
-pod's own registration gets `subnet_overlap` and it stays `starting`, but its process runs).
-Backlog I6-17 keeps `RUUM_KUBE_EGRESS_CONTROL` off until this window is closed, and the server
-refuses the setting until backlog S-86 (a registration that outlives its pod with no record of
-it) is fixed (Kimi run 15, I6-1 finding 3).
+pod before it deletes it. This is order, not safety: a pod that ends by itself (an exit, an
+eviction, a lost node) gives its address back at once, whatever the proxy still holds.
+
+**An address alone is nobody** (card EGRESS-1, backlog I6-17, S-86). Each pod has a credential at
+the egress proxy: SHA-256 of a label with the pod's name and uid and of the record key
+(`Inner::egress_credential`), so every server process knows it and no record or pod object holds
+it. The app gets it with its launch data, inside `HTTPS_PROXY` (over the plain value of the pod's
+own environment), and the supervisor redacts it. The proxy gets its SHA-256 with the registration
+and refuses a request without it. The registration has a lease (`EGRESS_LEASE`, 240 s) that the
+sweep renews every `reregister_every`, so one that no record names any more ends by itself.
+A pod is registered only from a record that the run's seal vouches for with that pod's uid, so a
+writer of ConfigMaps cannot register it for another app or with a wider list.
+The launch registers the pod before it answers, so the app's first request passes; a proxy that
+does not answer within 3 s does not stop the launch (the run stays `starting` until an observation
+registered it). Every removal names the tenant, and the proxy refuses another tenant's (S-102).
+
+`TlsEgressRegistry` registers at **every** proxy behind the headless Service (each holds its
+registrations in memory): a call succeeds when one proxy took it and none refused it. Each sweep
+asks every proxy which start of it runs (`GET /v1/status`); after a new one the sweep registers
+every running pod at once.
+
+The sweep looks at 16 records at once, one of each tenant in turn, after it learned the tokens of
+all of them for the redaction. An egress call in the sweep is one try, and after the first failure
+the rest of the round makes none (RUNTIME-5).
 
 ### Logs
 
@@ -367,7 +383,7 @@ right fails the tests until the chart has it; it also runs the admission rules, 
 reviews the projected tokens, and plays the supervisor in each pod.
 Outside the API: `HEAD` and `GET {registry}/v2/ruum/{tenant}/{app}/manifests/{digest}` (and the
 platform's manifest of an index) and `GET .../blobs/{config digest}` (each object checked against
-its digest), and the egress proxy's control listener (`EgressRegistry`, as the Docker driver).
+its digest), and the egress proxies' control listener (`TlsEgressRegistry`).
 
 ### Settings (read by `ruum-server`, `crates/ruum-server/src/config.rs`)
 
@@ -378,7 +394,7 @@ its digest), and the egress proxy's control listener (`EgressRegistry`, as the D
 | `RUUM_KUBE_NAMESPACE`, `RUUM_KUBE_RUNTIME_CLASS` | `ruum-apps`, `gvisor` by default. |
 | `RUUM_REGISTRY` | The registry the nodes pull from; unset: every app image is `image_not_found`. |
 | `RUUM_KUBE_EGRESS_PROXY` | The egress proxy's Service, `host:port` (the route `egress_proxy`, alias `ruum-egress`). |
-| `RUUM_KUBE_EGRESS_CONTROL`, `RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE` | The proxy's control listener (a Unix socket, `unix:/path`; backlog I6-2, I6-17). **Refused** until backlog S-86 is fixed; unset: no registration, the proxy refuses every sandbox. |
+| `RUUM_KUBE_EGRESS_CONTROL` | The proxies' control listener, `host:port` (a headless Service), always TLS with a certificate on both sides (card EGRESS-1). Set together with `RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE`, `RUUM_KUBE_EGRESS_CONTROL_CA_FILE` (the authority of the proxies' certificate) and `RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE` (this server's certificate and key), all PEM. Unset (the default): no registration, the proxy refuses every sandbox and build, and an app with `egress.allow` is refused at its deploy. |
 | `RUUM_KUBE_SPLIT_LOG_STREAMS` | `on` or `off` (default). |
 | `RUUM_KUBE_RECORD_KEY_FILE` | The record key, 64 hexadecimal characters (backlog S-89). Required. |
 | `RUUM_KUBE_SUPERVISOR_IMAGE` | The supervisor's image, by digest. Required. |
@@ -709,6 +725,14 @@ staging side.
   supervisor listener's certificate (pinned by the program with `RUUM_BUILD_PIN`), the build's
   token (SHA-256 compared), the caller's address against the pod's `status.podIP`, the source
   once, the output once under `output_max` (over it: `413` and the build fails).
+- **The internet of a build** (card EGRESS-1): the pod's address is registered at the egress proxy
+  with the npm registry as its allow list and a random credential of its own. The credential comes
+  with the source (the header `ruum-build-proxy`), not in the pod's object, and the builder takes it
+  out of the log. The source waits (`503`, the program asks again) until the registration is there,
+  so `npm ci` is never refused for being early. The registration is renewed every 20 s
+  (`KubeBuilderConfig::egress_renew`); a renewal that fails does not end the build.
+  `KubeBuilder::check` (`ruum-server build-check`) runs one such pod with a real npm dependency and
+  pushes nothing: the live check of a release.
 - **API calls** (the Role of `deploy/staging/charts/platform/templates/builder-rbac.yaml`):
   `POST pods`, `GET pods/<name>` (the phase, the address, waiting reasons), `GET pods/<name>/log`
   (`limitBytes` 256 KiB, `tailLines` 1000, read under the cap), `DELETE pods/<name>`

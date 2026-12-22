@@ -540,6 +540,11 @@ pub struct WorkloadSpec {
     pub limits: Limits,
     /// The routes of rule 2. Empty for a static image.
     pub routes: Vec<Route>,
+    /// `egress.allow` of the manifest: the only hosts the workload reaches through
+    /// [`Route::EgressProxy`] (`Some(vec![])`: none). `None`: every public host. A driver that
+    /// cannot narrow the proxy refuses a spec with a list
+    /// ([`RuntimeDriver::narrows_egress`]).
+    pub egress_allow: Option<Vec<String>>,
 }
 
 impl WorkloadSpec {
@@ -1007,6 +1012,13 @@ impl RuntimeUsageSink for MemoryUsage {
 pub trait RuntimeDriver: Send + Sync {
     /// A short name for reports (`memory`, `docker`, `docker-runsc`).
     fn name(&self) -> &str;
+
+    /// Whether [`WorkloadSpec::egress_allow`] reaches the egress proxy, so that an app with an
+    /// `egress.allow` list gets the internet it declares and nothing more. The default says no,
+    /// and the app is then refused before its deployment starts.
+    fn narrows_egress(&self) -> bool {
+        false
+    }
 
     /// Checks the spec ([`WorkloadSpec::validate`]) and starts an instance. A service runs until
     /// it is stopped or scales to zero; a job runs until it ends or times out. Returns the first

@@ -175,6 +175,12 @@ AI-written code is untrusted code (design 9.5). Eight rules, each with a test:
    (no pseudonym oracle on a masked branch; decisions 0004-24, 0006-8). Never the platform
    database, SpiceDB, OpenBao, NATS, Garage, the metadata endpoint or another tenant's sandbox.
    A hostile test (R-2a) tries each from inside a sandbox and from inside a build.
+   **The egress proxy knows an app by its network** (decision 0006). On Kubernetes a network is one
+   pod's address, which the next pod can get, so there the proxy also asks for the pod's own
+   credential, which the pod gets with its launch data (card EGRESS-1; `crates/ruum-egress/README.md`
+   "Credentials and leases"). A registration that nobody renews ends after 4 minutes. A build
+   reaches the package registry only; an app the hosts of `egress.allow`, or every public host
+   without the list, on port 443.
 3. **The gateway checks every request** (`contracts/apps/gateway.openapi.yaml`): `use` for live,
    `open_preview` for previews. It removes `Ruum-*` headers, its own cookies (`__Host-ruum_app`,
    `__Host-ruum_visit`), partner keys and agent tokens from the forwarded request, drops an

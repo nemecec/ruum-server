@@ -235,9 +235,16 @@ runtimeApi:
 # The egress proxy (card R-2e, crates/ruum-egress): the only way from a sandbox to the internet.
 # Only pods of ruum-apps reach it (charts/platform networkpolicies.yaml).
 egress:
-  # One: registrations live in the proxy's memory, and its control socket is in the pod
-  # (crates/ruum-egress/README.md "Control listener"). A restart denies every app until the
-  # runtime driver registers again (fails closed).
+  # Internet for apps and builds (card EGRESS-1; README "Internet for apps and builds"): the proxy
+  # takes registrations on a TLS port of its own (3129, a certificate on both sides), and
+  # ruum-server registers each sandbox and build pod there. Needs runtime.kubernetes and the
+  # Secrets ruum-egress-control and ruum-egress-client (the platform step). ops/egress-check.sh
+  # proves it at every release and fails the release. Off: no pod is registered, the proxy refuses
+  # them all, an app with `egress.allow` is refused at its deploy, and only builds without
+  # dependencies work.
+  control: true
+  # One. Registrations live in the proxy's memory; ruum-server registers at every proxy behind the
+  # headless Service ruum-egress-control, so more would work, each with the full limits.
   replicas: 1
   resources:
     requests: { cpu: 20m, memory: 32Mi }

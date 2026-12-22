@@ -57,6 +57,7 @@ pub mod builder;
 mod config;
 mod driver;
 mod egress;
+mod egress_tls;
 pub mod images;
 pub mod kube;
 mod logs;
@@ -66,7 +67,10 @@ pub use driver::{
     DockerDriver, LABEL_APP, LABEL_DEPLOYMENT, LABEL_ENV, LABEL_INSTANCE, LABEL_MANAGED,
     LABEL_TENANT, RESERVED_ENV, SANDBOX_USER, label_keys, network_name, repository,
 };
-pub use egress::{EgressNetwork, EgressRegistry, HttpEgressRegistry, NoEgress};
+pub use egress::{
+    EGRESS_LEASE, EgressCredential, EgressNetwork, EgressRegistry, HttpEgressRegistry, NoEgress,
+};
+pub use egress_tls::TlsEgressRegistry;
 
 pub use builder::{BuilderConfig, DockerBuilder, RegistryCredential};
 pub use kube::{KubeConfig, KubeDriver, PodPriority, SharedService};

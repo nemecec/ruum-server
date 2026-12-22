@@ -2228,6 +2228,8 @@ mod node22_pipeline {
         started: Mutex<Vec<crate::runtime::InstanceId>>,
         stopped: Mutex<Vec<crate::runtime::InstanceId>>,
         stall: std::sync::atomic::AtomicBool,
+        /// What [`RuntimeDriver::narrows_egress`] answers.
+        narrows: std::sync::atomic::AtomicBool,
         /// A start takes this long before it reaches the memory driver.
         start_delay: Mutex<Duration>,
         /// A status request takes this long.
@@ -2276,6 +2278,9 @@ mod node22_pipeline {
     impl RuntimeDriver for Counting {
         fn name(&self) -> &str {
             "counting"
+        }
+        fn narrows_egress(&self) -> bool {
+            self.narrows.load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn start(
             &self,
@@ -2397,6 +2402,7 @@ mod node22_pipeline {
             started: Mutex::default(),
             stopped: Mutex::default(),
             stall: std::sync::atomic::AtomicBool::new(false),
+            narrows: std::sync::atomic::AtomicBool::new(false),
             start_delay: Mutex::new(Duration::ZERO),
             status_delay: Mutex::new(Duration::ZERO),
         });
@@ -3129,6 +3135,53 @@ mod node22_pipeline {
         assert!(page.items.is_empty());
     }
 
+    /// Card EGRESS-1: an app with an `egress.allow` list deploys only on a driver that keeps it
+    /// to the list, and the list reaches the driver as it is, also an empty one.
+    #[tokio::test]
+    async fn an_allow_list_reaches_a_driver_that_narrows_the_proxy() {
+        let (w, driver) = node22_world().await;
+        let app = w.app("Narrow node").await;
+        let manifest = b"runtime: node22\nstart: node s.js\negress:\n  allow: [api.example.com]\n";
+        let src = w
+            .folder("narrow", &[("app.yaml", &manifest[..]), ("s.js", b"//\n")])
+            .await;
+        let refused = w.deploy(&w.m(), app, src, None).await;
+        assert!(refused.is_err(), "the driver does not narrow the proxy");
+        driver
+            .narrows
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        w.deploy(&w.m(), app, src, None).await.unwrap();
+
+        let m = |egress: Value| serde_json::json!({"runtime": "node22", "start": "x", "egress": egress});
+        let allow = |m: &Value| {
+            n22::workload_spec(
+                crate::runtime::WorkloadIdentity {
+                    tenant: TenantId::new(),
+                    app,
+                    deployment: Uuid::now_v7(),
+                    environment: crate::runtime::Environment::Live,
+                },
+                m,
+                Some(&format!("sha256:{}", "a".repeat(64))),
+                &AppPlanLimits::of(crate::tenants::Plan::Free),
+                &Node22Settings::default(),
+                crate::runtime::SecretValue::new("t"),
+                Vec::new(),
+            )
+            .map(|s| s.egress_allow)
+        };
+        let hosts = |h: &[&str]| Some(h.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>());
+        let listed = m(serde_json::json!({"allow": ["api.example.com", "*.example.org"]}));
+        assert_eq!(
+            allow(&listed),
+            Ok(hosts(&["api.example.com", "*.example.org"]))
+        );
+        assert_eq!(allow(&m(serde_json::json!({"allow": []}))), Ok(hosts(&[])));
+        assert_eq!(allow(&m(serde_json::json!({}))), Ok(None));
+        // Never "every host" for a list that does not read.
+        assert!(allow(&m(serde_json::json!({"allow": "api.example.com"}))).is_err());
+    }
+
     #[test]
     fn always_on_and_any_allow_list_are_refused_for_node22() {
         for (m, pointer) in [
@@ -3141,7 +3194,7 @@ mod node22_pipeline {
                 "/egress/allow",
             ),
         ] {
-            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m) else {
+            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false) else {
                 panic!("{m} is not refused");
             };
             assert_eq!(
@@ -3154,25 +3207,29 @@ mod node22_pipeline {
         }
         assert!(
             n22::refuse_unbuilt(
-                &serde_json::json!({"runtime": "node22", "start": "x", "resources": {"min_instances": 0}})
+                &serde_json::json!({"runtime": "node22", "start": "x", "resources": {"min_instances": 0}}),
+                false,
             )
             .is_ok()
         );
         // Cards B-3a and B-3b: external and internal http APIs pass on node22; events stay refused.
         for vis in ["external", "internal"] {
             assert!(
-                n22::refuse_unbuilt(&serde_json::json!({
-                    "runtime": "node22",
-                    "start": "x",
-                    "apis": {
-                        "orders": {
-                            "visibility": vis,
-                            "protocol": "http",
-                            "spec": "openapi/orders.yaml",
-                            "scopes": ["orders.read"]
+                n22::refuse_unbuilt(
+                    &serde_json::json!({
+                        "runtime": "node22",
+                        "start": "x",
+                        "apis": {
+                            "orders": {
+                                "visibility": vis,
+                                "protocol": "http",
+                                "spec": "openapi/orders.yaml",
+                                "scopes": ["orders.read"]
+                            }
                         }
-                    }
-                }))
+                    }),
+                    false
+                )
                 .is_ok(),
                 "{vis} http API should pass on node22"
             );
@@ -3189,7 +3246,7 @@ mod node22_pipeline {
                 }
             }
         });
-        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m) else {
+        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false) else {
             panic!("{m} is not refused");
         };
         assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));

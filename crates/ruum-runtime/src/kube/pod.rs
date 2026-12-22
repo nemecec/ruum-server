@@ -108,6 +108,12 @@ pub(crate) struct Record {
     pub image: String,
     pub command: Vec<String>,
     pub env: Vec<EnvRec>,
+    /// The hosts the app may reach (`WorkloadSpec::egress_allow`). One of the fixed fields, but
+    /// written only when there is a list, so the digest of every other record stays the same. A
+    /// release from before card EGRESS-1 finds another digest for a record with a list and ends
+    /// the run: it never opens more than the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_allow: Option<Vec<String>>,
     pub started_at_ms: i64,
     pub state: InstanceState,
     /// The run (1 for the first; each cold start adds one).
@@ -183,6 +189,7 @@ impl Record {
                     },
                 })
                 .collect(),
+            egress_allow: spec.egress_allow.clone(),
             started_at_ms: now,
             state: InstanceState::Starting,
             run: 1,
@@ -281,6 +288,8 @@ fn fixed_bytes(rec: &Record) -> Vec<u8> {
         image: &'a str,
         command: &'a [String],
         env: &'a [EnvRec],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        egress_allow: &'a Option<Vec<String>>,
         started_at_ms: i64,
     }
     let f = Fixed {
@@ -293,6 +302,7 @@ fn fixed_bytes(rec: &Record) -> Vec<u8> {
         image: &rec.image,
         command: &rec.command,
         env: &rec.env,
+        egress_allow: &rec.egress_allow,
         started_at_ms: rec.started_at_ms,
     };
     serde_json::to_vec(&f).unwrap_or_default()
@@ -356,6 +366,9 @@ pub(crate) const INIT_CONTAINER: &str = "ruum-supervisor";
 /// The projected service account token's lifetime (the kubelet renews it at 80 %).
 pub(crate) const IDENTITY_EXPIRY_SECS: u64 = 600;
 
+/// The variables that name the egress proxy.
+pub(crate) const PROXY_ENV: &[&str] = &["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
+
 /// The container security context of every container of a sandbox.
 fn container_security() -> Value {
     json!({
@@ -395,8 +408,9 @@ pub(crate) fn pod_body(
     if rec.routes.contains(&Route::EgressProxy)
         && let Some(p) = cfg.routes.get(&Route::EgressProxy)
     {
+        // Without the credential, which only the launch data have (`Inner::add_proxy_env`).
         let proxy = format!("http://{}:{}", p.alias, p.port);
-        for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+        for name in PROXY_ENV {
             env.push(json!({ "name": name, "value": proxy }));
         }
         // The binding addresses under ruum.internal skip the proxy too (Kimi review of

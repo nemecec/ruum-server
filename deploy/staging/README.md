@@ -215,6 +215,8 @@ check the files).
 | `ruum/ruum-local-kek` | the key-encryption key of the tenant keys (`kek`: 32 raw bytes, from `STG_RUUM_LOCAL_KEK` of `secrets-init.sh`). `apply.sh` creates it once, immutable, with `kubectl create`; it never replaces it, and it stops on any read error other than "not found", because the tenant keys it wraps would be lost (backlog KEK-1: OpenBao). The value goes from `steps.sh` to `apply.sh` on file descriptor 3, never in a process environment or an argument list | ruum-server (a read-only file, `RUUM_LOCAL_KEK_FILE`); see "Who can read the server Secrets" |
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
+| `ruum/ruum-egress-control` | the certificate and key of the egress proxy's control port (`proxy.pem`) and the authority of both sides (`ca.pem`), from `STG_EGRESS_CONTROL_PROXY` and `STG_EGRESS_CONTROL_CA` of `secrets-init.sh` (card EGRESS-1). The authority's key exists nowhere | ruum-egress (read-only files) |
+| `ruum/ruum-egress-client` | ruum-server's certificate and key for that port (`client.pem`, `STG_EGRESS_CONTROL_CLIENT`), `ca.pem` and the control token (`control-token`) | ruum-server (read-only files) |
 | `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry, report and request count (`metrics`) routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
 | `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
@@ -804,9 +806,7 @@ separation.
 **Not on staging yet** (backlog I6-2 to I6-6): node22 deploys (built by card I6-13, off on
 staging: the server has no builder, so the pipeline refuses `runtime: node22` with
 `runtime_not_ready` and the node22 smoke check prints BLOCKED; "node22 apps on staging" below
-turns on the Kubernetes builder and the cluster registry); the registration of sandboxes at the
-egress proxy (its identity is a registered address, and its control socket is inside the
-proxy's pod: backlog I6-2, a panel question); the database pooler, the telemetry listeners, the
+turns on the Kubernetes builder and the cluster registry); the database pooler, the telemetry listeners, the
 key set of user tokens for apps (P-97).
 
 ### The runtime driver (backlog I6-1, I6-20, S-89)
@@ -865,8 +865,7 @@ refuses to render.
   `runtime_launches`, migration 0018), shared by both server replicas; a seal put back into a
   ConfigMap opens no second launch on any replica.
 - **Not yet**: no registry on staging (`runtime.registry` empty: every app image is
-  `image_not_found`; the cluster registry of card I6-13 is off, "node22 apps on staging" below), no
-  egress registration (I6-2: the proxy refuses every sandbox, fails closed), logs are read only
+  `image_not_found`; the cluster registry of card I6-13 is off, "node22 apps on staging" below), logs are read only
   by the replica that started the instance, and stdout and
   stderr come as one stream unless the API server has the feature gate
   `PodLogsQuerySplitStreams` (`runtime.splitLogStreams`).
@@ -977,8 +976,8 @@ The orchestrator (the platform first, then the checks, then the switch):
 9. **Checks after the deploy**:
    - `deploy/staging/tool.sh kubectl -n ruum logs deploy/ruum-server | grep -E 'runtime driver|supervisor listener|the sweep|seal ledger'`:
      per pod one line `runtime driver: Kubernetes (backlog I6-1)` and one `supervisor listener
-     (sandboxes only) listening` with `tls=true`, the expected warnings (no egress control
-     listener, no registry), and no `the sweep cannot list the instance records` and no `the seal
+     (sandboxes only) listening` with `tls=true`, the expected warnings (no
+     registry; no egress control listener while `egress.control` is false), and no `the sweep cannot list the instance records` and no `the seal
      ledger failed`.
    - `deploy/staging/tool.sh kubectl -n ruum get service ruum-supervisor` shows port 8091.
    - `deploy/staging/tool.sh kubectl -n ruum get deploy ruum-server -o yaml | grep -A1 -E
@@ -1151,9 +1150,8 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   can take for 2 minutes fails the stage `build` with "not enough capacity to build" (the
   server log has the scheduler's message). Check the room with
   `deploy/staging/tool.sh kubectl describe nodes` ("Allocated resources") before a change.
-- **No internet for builds yet**: the egress proxy refuses every pod until the egress control is
-  allowed (backlog S-86, I6-17), so only apps whose `package-lock.json` has no dependency build
-  (`testapps/node22-smoke`).
+- **The internet of builds**: "Internet for apps and builds" below. While it is off, only apps whose
+  `package-lock.json` has no dependency build (`testapps/node22-smoke`).
 - **One instance per replica** (backlog I6-15) is still open: two server replicas can each start
   an instance of the same deployment (a cost, not a leak between apps).
 
@@ -1408,6 +1406,65 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   (p95 43 ms, p99 86 ms) one at a time, and 48 lookups a second with 8 workers (p50 100 ms, p95
   140 ms; the 100m client pod was the limit). The same in kube-system (20 pods). No cache was
   added (impl notes of RT-DEPLOY).
+
+## Internet for apps and builds (card EGRESS-1)
+
+Apps and builds reach the internet only through the egress proxy (`crates/ruum-egress/README.md`):
+HTTPS on port 443, public addresses only. A build reaches the npm registry and nothing else. An app
+reaches the hosts of `egress.allow` in its `app.yaml`; without the list, every public host. ruum-server
+registers each pod at the proxy's control port (3129), over TLS with a certificate on both sides
+(`egress.control` in `charts/ruum/values.yaml`; on). Only ruum-server reaches that port
+(`charts/platform` `networkpolicies.yaml`; the netpol probe has a row for each other caller).
+
+**The first release with it** (the orchestrator; nothing in a console):
+
+1. `deploy/staging/secrets-init.sh` on the Mac, once: it adds `STG_EGRESS_CONTROL_CA`,
+   `STG_EGRESS_CONTROL_PROXY` and `STG_EGRESS_CONTROL_CLIENT` (names only are printed). Without them
+   `secrets-push.sh` stops before it changes anything.
+2. `deploy/staging/release.sh` as always. Its platform step makes the Secrets
+   `ruum/ruum-egress-control` (the proxy's key) and `ruum/ruum-egress-client` (the server's key) and the
+   network policy; its deploy turns the control port on; its checks run `ops/egress-check.sh`, and a
+   FAIL there fails the release.
+3. The person, once: deploy the folder `testapps/node22-egress` as a public app, publish it, and put
+   its host into `secrets.env` as `STG_SMOKE_EGRESS_HOST=<app>.<space>.apps.staging.ruumapps.net`. Until
+   then `release.sh` prints a warning ("app path BLOCKED": the `egress.allow` of a running app is not
+   tested live; that of a build is); with the setting, the app path is required.
+4. Apps that already run keep running without internet until their next start: their process has no
+   credential. Publish an app again, or wait until it scales to zero, to give it one.
+
+`ops/egress-check.sh` proves on the live cluster, at every release: a **new build pod**
+(`ruum-server build-check` in a server pod, with its channel on port 8098; it pushes no image) installs
+an npm dependency and is refused an undeclared host and the metadata address; an app's own
+credential opens a public host; the same address without it, another pod with a copy of it, the
+metadata address, a platform pod, a name of the cluster and another port are refused; and with step
+3, an app with a dependency works and an undeclared host is refused. It fails when the chart has the
+internet on and the running server has not. The check build needs room for a small build pod (300m,
+448 MiB with the gVisor overhead).
+
+**Turn it off at once** (an egress abuse, a fault of the proxy):
+
+1. `deploy/staging/tool.sh kubectl -n ruum set env deployment/ruum-server RUUM_KUBE_EGRESS_CONTROL-
+   RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE- RUUM_KUBE_EGRESS_CONTROL_CA_FILE-
+   RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE-` and wait for `rollout status deployment/ruum-server`: no
+   server registers a pod any more. Apps still start and answer, without internet.
+2. `deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-egress`: the proxy forgets
+   every registration and closes every tunnel. (Without this step the registrations end within 4
+   minutes.) To cut everything before step 1 is through, scale `ruum-egress` to 0 first; but until
+   step 1 is done no app starts then, because a start waits for its registration.
+3. Set `egress.control: false` in `charts/ruum/values.yaml` on main: the next deploy turns it on again
+   without that, and `status.sh --checks` fails until the chart and the cluster agree.
+
+While it is off, a deploy with `egress.allow` is refused (`runtime_not_ready`), and builds with
+dependencies fail. A sleeping app with a list still wakes.
+
+**A rollback to a release from before this card**: that release does not know the allow list of a
+running app, so it ends the runs of apps with `egress.allow` (they never get more than their list).
+They need a new publish after the next release. Other apps are not affected; they lose the internet.
+
+**New certificates** (they are valid for 10 years; a leaked key): delete the three `STG_EGRESS_CONTROL_*`
+lines with a certificate from `secrets.env`, run `secrets-init.sh` and `secrets-push.sh platform`, then
+`deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-egress deployment/ruum-server`.
+Between the two, apps that start wait; running apps keep their internet for up to 4 minutes.
 
 ## Recreate
 

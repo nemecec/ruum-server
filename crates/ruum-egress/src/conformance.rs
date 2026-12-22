@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -30,12 +33,12 @@ use tower::ServiceExt;
 
 use crate::addr::DenyList;
 use crate::api::{
-    DENY_HEADER, DenyReason, Environment, Limits, NetworkRegistration, UsageReport,
-    WorkloadIdentity,
+    DENY_HEADER, DenyReason, Environment, Limits, MAX_LEASE_SECS, NetworkRegistration, ProxyStatus,
+    UsageReport, WorkloadIdentity,
 };
 use crate::config::{Config, ConfigError};
 use crate::control::{ControlState, ControlToken, router};
-use crate::limits::{LimitConfig, PENDING_ALLOWANCE};
+use crate::limits::{LimitConfig, MAX_LOOKUPS, PENDING_ALLOWANCE, TenantLimits};
 use crate::policy::MemoryPolicy;
 use crate::proxy::{MAX_UNKNOWN_CONNECTIONS, MemoryLog, ProxyState, UNKNOWN_RATE, admit, run};
 use crate::resolver::FakeResolver;
@@ -56,6 +59,8 @@ pub const PRIVATE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 6));
 pub const TEST_DENY: &str = "95.217.0.10, 2a01:4f9:c010:1234::/64 37.27.0.0/24";
 /// The control token of the suite (test only).
 pub const TOKEN: &str = "conformance-control-token-0123456789abcdef";
+/// The connections of one tenant in the suite (the share of a small proxy).
+pub const TEST_TENANT_CONNECTIONS: u32 = 100;
 /// The greeting of the test upstreams.
 pub const GREETING: &[u8] = b"hello\n";
 
@@ -243,6 +248,8 @@ impl Env {
             identity,
             allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
             limits,
+            credential_sha256: None,
+            lease_secs: None,
         };
         let body = serde_json::to_string(&reg).unwrap();
         self.h
@@ -254,6 +261,42 @@ impl Env {
             )
             .await
             .0
+    }
+
+    /// Registers a pod's address (one address, a credential, a lease); returns the status.
+    pub async fn register_pod(
+        &self,
+        id: &str,
+        source: IpAddr,
+        identity: WorkloadIdentity,
+        credential: &str,
+        lease_secs: u64,
+    ) -> u16 {
+        let reg = NetworkRegistration {
+            subnet: format!("{source}/32"),
+            identity,
+            allow: None,
+            limits: None,
+            credential_sha256: Some(credential_digest(credential)),
+            lease_secs: Some(lease_secs),
+        };
+        let body = serde_json::to_string(&reg).unwrap();
+        let path = format!("/v1/networks/{id}");
+        self.h
+            .control("PUT", &path, Some(TOKEN), Some(body))
+            .await
+            .0
+    }
+
+    /// `CONNECT host:port` from `source` with a proxy credential.
+    pub async fn connect_as(&self, source: IpAddr, host: &str, credential: &str) -> Outcome {
+        let basic = STANDARD.encode(format!("ruum:{credential}"));
+        let p = self.port;
+        self.request(
+            source,
+            &format!("CONNECT {host}:{p} HTTP/1.1\r\nHost: {host}:{p}\r\nProxy-Authorization: Basic {basic}\r\n\r\n"),
+        )
+        .await
     }
 
     pub async fn unregister(&self, id: &str) {
@@ -414,6 +457,27 @@ impl Outcome {
             up.addr
         );
         s
+    }
+}
+
+/// The digest of a credential, as a registration names it.
+pub fn credential_digest(credential: &str) -> String {
+    Sha256::digest(credential.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether the proxy closes `s` within `wait`.
+async fn closed_within(s: &mut Box<dyn Stream>, wait: Duration) -> bool {
+    let mut b = [0u8; 64];
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(until, s.read(&mut b)).await {
+            Err(_) => return false,
+            Ok(Ok(0) | Err(_)) => return true,
+            Ok(Ok(_)) => {}
+        }
     }
 }
 
@@ -810,6 +874,8 @@ pub async fn case_method(env: &Env) {
         identity: identity(9),
         allow: None,
         limits: None,
+        credential_sha256: None,
+        lease_secs: None,
     })
     .unwrap();
     env.request(
@@ -1080,8 +1146,7 @@ pub async fn case_refused_floods(env: &Env) {
     // No resolution for a refused request: the port and the rate come first.
     assert_eq!(env.resolver.calls("ok.example.net"), 1, "only B's tunnel");
     assert_eq!(env.resolver.calls("other.example.net"), 0);
-    // The counters hold the six refusals and those of the sampled lines; the others come with
-    // the next sampled line.
+    // Every refusal is counted, also those after the last sampled line (backlog S-69).
     let report = env.usage().await;
     let denied: u64 = report
         .entries
@@ -1089,14 +1154,7 @@ pub async fn case_refused_floods(env: &Env) {
         .filter(|e| e.identity == identity(1))
         .map(|e| e.denied)
         .sum();
-    if sampled == 1 {
-        assert_eq!(denied, 7, "A's refusals counted");
-    } else {
-        assert!(
-            (8..=307).contains(&denied),
-            "A's refusals counted: {denied}"
-        );
-    }
+    assert_eq!(denied, 6 + 301, "A's refusals counted");
 
     // Unknown sources: the shared bucket refuses most of a flood at accept.
     let unknown_head = format!(
@@ -1557,6 +1615,8 @@ pub async fn case_control_auth(env: &Env) {
         identity: identity(1),
         allow: None,
         limits: None,
+        credential_sha256: None,
+        lease_secs: None,
     })
     .unwrap();
     let wrong_long = format!("{TOKEN}x");
@@ -1572,6 +1632,7 @@ pub async fn case_control_auth(env: &Env) {
             ("DELETE", "/v1/networks/a", None),
             ("GET", "/v1/usage", None),
             ("POST", "/v1/usage/batches", Some("{}".to_owned())),
+            ("GET", "/v1/status", None),
         ] {
             let (status, text) = env.h.control(method, path, token, b).await;
             assert_eq!(status, 401, "{what}: {method} {path}");
@@ -1591,6 +1652,254 @@ pub async fn case_control_auth(env: &Env) {
     assert_eq!(status, 204);
     let (status, _) = env.h.control("GET", "/v1/nothing", Some(TOKEN), None).await;
     assert_eq!(status, 404);
+}
+
+/// Backlog I6-17: an address goes from an ended pod to a new one while the proxy still holds the
+/// old registration. The new pod never runs as the old app: not before its own registration, not
+/// after it, and not when the old one comes late again. The refusals name and charge nobody.
+pub async fn case_address_reuse(env: &Env) {
+    env.resolver.set("ok.example.net", vec![vec![PUBLIC_IP]]);
+    let host = "ok.example.net";
+    assert_eq!(
+        env.register_pod("old", SOURCE_A, identity(1), "cred-old", 60)
+            .await,
+        204
+    );
+    let mut old = env
+        .connect_as(SOURCE_A, host, "cred-old")
+        .await
+        .reached(&env.public, "the old pod")
+        .await;
+    let _ = env.usage().await;
+    // The old pod is gone, its registration is not. The new pod has the address.
+    env.connect(SOURCE_A, host, env.port)
+        .await
+        .denied(DenyReason::Credential, "the new pod without a credential");
+    env.connect_as(SOURCE_A, host, "cred-new").await.denied(
+        DenyReason::Credential,
+        "the new pod before its registration",
+    );
+    let line = env.wait_log(&["deny=credential"]).await;
+    assert!(line.contains("network=- "), "nobody is named: {line}");
+    assert!(env.usage().await.entries.is_empty(), "nobody is charged");
+    assert_eq!(
+        env.resolver.calls(host),
+        1,
+        "no lookup for a refused request"
+    );
+    // Its registration takes the address, and the old pod's tunnel ends.
+    assert_eq!(
+        env.register_pod("new", SOURCE_A, identity(2), "cred-new", 60)
+            .await,
+        204
+    );
+    assert!(
+        closed_within(&mut old, Duration::from_secs(5)).await,
+        "the old tunnel"
+    );
+    env.connect_as(SOURCE_A, host, "cred-old")
+        .await
+        .denied(DenyReason::Credential, "the old credential");
+    let mut new = env
+        .connect_as(SOURCE_A, host, "cred-new")
+        .await
+        .reached(&env.public, "the new pod")
+        .await;
+    env.wait_log(&["network=old", "status=200"]).await;
+    // A renewal keeps the open tunnel; the late removal of the old registration touches nothing.
+    assert_eq!(
+        env.register_pod("new", SOURCE_A, identity(2), "cred-new", 60)
+            .await,
+        204
+    );
+    env.unregister("old").await;
+    assert!(
+        !closed_within(&mut new, Duration::from_millis(500)).await,
+        "the new tunnel"
+    );
+    // A late PUT of the old registration opens nothing for the new pod under the old app.
+    assert_eq!(
+        env.register_pod("old", SOURCE_A, identity(1), "cred-old", 60)
+            .await,
+        204
+    );
+    env.connect_as(SOURCE_A, host, "cred-new").await.denied(
+        DenyReason::Credential,
+        "after a late registration of the old pod",
+    );
+    // A network without a credential never gives way, and never takes a pod's address.
+    let status = env
+        .register_status("plain", "127.0.0.2/32", identity(3), None, None)
+        .await;
+    assert_eq!(status, 409, "a plain network on a pod's address");
+    env.register("b", SOURCE_B, identity(3), None, None).await;
+    let status = env
+        .register_pod("c", SOURCE_B, identity(4), "cred-c", 60)
+        .await;
+    assert_eq!(status, 409, "a pod on a plain network's address");
+}
+
+/// Backlog S-86: a registration that nobody knows of ends with its lease, and its tunnels too.
+pub async fn case_lease(env: &Env) {
+    env.resolver.set("ok.example.net", vec![vec![PUBLIC_IP]]);
+    let host = "ok.example.net";
+    assert_eq!(
+        env.register_pod("a", SOURCE_A, identity(1), "cred-a", 2)
+            .await,
+        204
+    );
+    assert_eq!(
+        env.register_pod("b", SOURCE_B, identity(2), "cred-b", 60)
+            .await,
+        204
+    );
+    let mut a = env
+        .connect_as(SOURCE_A, host, "cred-a")
+        .await
+        .reached(&env.public, "within the lease")
+        .await;
+    assert!(
+        closed_within(&mut a, Duration::from_secs(10)).await,
+        "the tunnel ends"
+    );
+    env.connect_as(SOURCE_A, host, "cred-a")
+        .await
+        .denied(DenyReason::UnknownSource, "after the lease");
+    drop(
+        env.connect_as(SOURCE_B, host, "cred-b")
+            .await
+            .reached(&env.public, "a longer lease")
+            .await,
+    );
+    let (status, body) = env.h.control("GET", "/v1/status", Some(TOKEN), None).await;
+    assert_eq!(status, 200, "{body}");
+    let s: ProxyStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(s.networks, 1);
+    for lease in [0, MAX_LEASE_SECS + 1] {
+        assert_eq!(
+            env.register_pod("a", SOURCE_A, identity(1), "c", lease)
+                .await,
+            400
+        );
+    }
+}
+
+/// Backlog S-102: a removal that names a tenant removes only that tenant's registration, and no
+/// registration replaces another tenant's.
+pub async fn case_registrations_belong_to_a_tenant(env: &Env) {
+    env.resolver.set("ok.example.net", vec![vec![PUBLIC_IP]]);
+    env.register("a", SOURCE_A, identity(1), None, None).await;
+    let of = |app: u8| format!("/v1/networks/a?tenant={}", identity(app).tenant);
+    let (status, body) = env.h.control("DELETE", &of(2), Some(TOKEN), None).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("wrong_tenant"), "{body}");
+    let status = env
+        .register_status("a", "127.0.0.2/32", identity(2), None, None)
+        .await;
+    assert_eq!(status, 403, "replacing another tenant's registration");
+    drop(
+        env.connect(SOURCE_A, "ok.example.net", env.port)
+            .await
+            .reached(&env.public, "A is still registered")
+            .await,
+    );
+    for bad in ["/v1/networks/a?tenant=x", "/v1/networks/a?tennant=1"] {
+        assert_eq!(
+            env.h.control("DELETE", bad, Some(TOKEN), None).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        env.h.control("DELETE", &of(1), Some(TOKEN), None).await.0,
+        204
+    );
+    env.connect(SOURCE_A, "ok.example.net", env.port)
+        .await
+        .denied(DenyReason::UnknownSource, "removed by its tenant");
+}
+
+/// RUNTIME-6: the cluster's own names and names without a dot are refused before any lookup, so
+/// the answer does not tell which of them exist.
+pub async fn case_internal_names(env: &Env) {
+    env.register("a", SOURCE_A, identity(1), None, None).await;
+    for name in [
+        "kubernetes",
+        "localhost",
+        "kubernetes.default.svc",
+        "KUBERNETES.default.svc.cluster.local.",
+        "no-such-service.ruum.svc.cluster.local",
+        "app.localhost",
+        "metadata.google.internal",
+        "printer.local",
+    ] {
+        env.connect(SOURCE_A, name, env.port)
+            .await
+            .denied(DenyReason::Address, name);
+        let asked = name.trim_end_matches('.').to_ascii_lowercase();
+        assert_eq!(env.resolver.calls(&asked), 0, "{name} was looked up");
+    }
+    env.resolver.set("local.example.net", vec![vec![PUBLIC_IP]]);
+    drop(
+        env.connect(SOURCE_A, "local.example.net", env.port)
+            .await
+            .reached(&env.public, "a public name")
+            .await,
+    );
+}
+
+/// Backlog S-55: the apps of one tenant share its connections, so many apps of one tenant leave
+/// the proxy to the others.
+pub async fn case_tenant_share(env: &Env) {
+    let tenant = identity(1).tenant;
+    let app = |n: u8| WorkloadIdentity {
+        tenant,
+        ..identity(n)
+    };
+    let source = |n: u8| IpAddr::V4(Ipv4Addr::new(127, 0, 1, n));
+    let limits = Limits {
+        max_tunnels: Some(4),
+        ..Limits::default()
+    };
+    let each = 4 + PENDING_ALLOWANCE as usize;
+    // One app more than the share holds.
+    let apps = TEST_TENANT_CONNECTIONS as usize / each + 1;
+    let mut held = Vec::new();
+    for n in 1..=apps as u8 {
+        env.register(&format!("a{n}"), source(n), app(n), None, Some(limits))
+            .await;
+        for _ in 0..each {
+            held.push(env.h.connect(source(n)).await.unwrap());
+        }
+    }
+    env.wait_log(&["deny=limit"]).await;
+    refused_at_once(
+        env,
+        source(1),
+        "ok.example.net",
+        DenyReason::Limit,
+        "over the share",
+    )
+    .await;
+    // Another tenant is not affected.
+    env.register("b", SOURCE_B, identity(2), None, None).await;
+    env.resolver.set("ok.example.net", vec![vec![PUBLIC_IP]]);
+    drop(
+        env.connect(SOURCE_B, "ok.example.net", env.port)
+            .await
+            .reached(&env.public, "another tenant")
+            .await,
+    );
+    drop(held);
+    // The share comes back.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Outcome::Tunnel(_) = env.connect(source(1), "ok.example.net", env.port).await {
+            break;
+        }
+        assert!(Instant::now() < until, "the share did not come back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The start-up checks: a bad deny entry, an empty deny list outside dev mode, a control address
@@ -1676,6 +1985,25 @@ pub fn case_startup_checks() {
         ("RUUM_EGRESS_CONTROL", "127.0.0.1:9000"),
     ])
     .expect("loopback control beside a specific proxy address");
+    // TLS may be on any network, on a port of its own, and never without its certificates.
+    assert!(matches!(
+        base(&[("RUUM_EGRESS_CONTROL", "tls://0.0.0.0:3128")]),
+        Err(ConfigError::ControlOnServedNetwork { .. })
+    ));
+    assert!(matches!(
+        base(&[("RUUM_EGRESS_CONTROL", "tls://0.0.0.0:3129")]),
+        Err(ConfigError::Missing("RUUM_EGRESS_CONTROL_CERT_FILE"))
+    ));
+    let no_pem = token_file.display().to_string();
+    match base(&[
+        ("RUUM_EGRESS_CONTROL", "tls://0.0.0.0:3129"),
+        ("RUUM_EGRESS_CONTROL_CERT_FILE", &no_pem),
+        ("RUUM_EGRESS_CONTROL_KEY_FILE", &no_pem),
+        ("RUUM_EGRESS_CONTROL_CLIENT_CA_FILE", &no_pem),
+    ]) {
+        Err(ConfigError::Invalid(m)) => assert!(!m.contains(TOKEN), "{m}"),
+        other => panic!("files without PEM: {other:?}"),
+    }
 
     let short = short_file.display().to_string();
     let missing = dir.path.join("missing").display().to_string();
@@ -1738,7 +2066,7 @@ pub struct MemoryHarness {
 }
 
 pub async fn memory_harness(setup: Setup) -> Box<dyn Harness> {
-    let policy = Arc::new(MemoryPolicy::new(
+    let policy = MemoryPolicy::new(
         DenyList::parse(TEST_DENY).unwrap(),
         setup.ports,
         // A large burst, so the cases that make many requests are not limited; the limit
@@ -1748,13 +2076,26 @@ pub async fn memory_harness(setup: Setup) -> Box<dyn Harness> {
             ..LimitConfig::default()
         },
         64,
-    ));
+    );
+    let policy = Arc::new(policy.with_tenant_limits(TenantLimits {
+        connections: TEST_TENANT_CONNECTIONS,
+        ..TenantLimits::default()
+    }));
     policy.set_test_public(setup.test_public);
+    let leases = Arc::downgrade(&policy);
+    tokio::spawn(async move {
+        while let Some(p) = leases.upgrade() {
+            p.purge();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
     let usage = Arc::new(Usage::new());
     let router = router(ControlState {
         policy: policy.clone(),
         usage: usage.clone(),
         token: ControlToken::new(TOKEN).unwrap(),
+        instance: uuid::Uuid::now_v7(),
+        pods: false,
     });
     let state = Arc::new(ProxyState {
         policy,
@@ -1765,6 +2106,7 @@ pub async fn memory_harness(setup: Setup) -> Box<dyn Harness> {
         head_timeout: Duration::from_secs(5),
         unknown: ProxyState::unknown_slots(),
         unknown_rate: ProxyState::unknown_rate(),
+        lookups: Arc::new(tokio::sync::Semaphore::new(MAX_LOOKUPS)),
     });
     Box::new(MemoryHarness {
         state,
@@ -1842,6 +2184,10 @@ pub async fn binary_harness(setup: Setup) -> Box<dyn Harness> {
         ("RUUM_EGRESS_CONNECT_TIMEOUT_SECS", "2".into()),
         ("RUUM_EGRESS_MAX_NETWORKS", "64".into()),
         ("RUUM_EGRESS_BURST", "1000".into()),
+        (
+            "RUUM_EGRESS_MAX_TENANT_CONNECTIONS",
+            TEST_TENANT_CONNECTIONS.to_string(),
+        ),
     ];
     let config = Config::from_vars(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()))
         .expect("the suite's configuration");
@@ -1953,6 +2299,11 @@ macro_rules! conformance_tests {
             counters => case_counters,
             logs => case_logs,
             control_auth => case_control_auth,
+            address_reuse => case_address_reuse,
+            lease => case_lease,
+            registrations_belong_to_a_tenant => case_registrations_belong_to_a_tenant,
+            internal_names => case_internal_names,
+            tenant_share => case_tenant_share,
         );
     };
     (@cases $make:path; $($name:ident => $case:ident),* $(,)?) => {

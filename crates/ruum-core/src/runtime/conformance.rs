@@ -397,6 +397,7 @@ impl Ctx<'_> {
             workload_token: token(),
             limits: limits(),
             routes: vec![Route::InternalGateway, Route::EgressProxy],
+            egress_allow: None,
         }
     }
 

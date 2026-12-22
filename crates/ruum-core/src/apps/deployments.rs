@@ -435,6 +435,7 @@ pub(crate) fn checked_manifest(
     node22_on: bool,
     secrets_on: bool,
     jobs_on: bool,
+    narrows_egress: bool,
 ) -> Result<Value> {
     let Some(entry) = unpacked.get("app.yaml") else {
         return Err(Error::Api(
@@ -465,7 +466,7 @@ pub(crate) fn checked_manifest(
     if !result.valid {
         return Err(manifest_error(&result.problems));
     }
-    fail_closed(&manifest, node22_on, secrets_on, jobs_on)?;
+    fail_closed(&manifest, node22_on, secrets_on, jobs_on, narrows_egress)?;
     Ok(manifest)
 }
 
@@ -473,11 +474,14 @@ pub(crate) fn checked_manifest(
 /// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]);
 /// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4);
 /// `jobs_on`: the server runs scheduled jobs ([`AppService::jobs_enabled`], card R-5).
+/// `narrows_egress`: the runtime driver keeps an app to its `egress.allow` list
+/// ([`crate::runtime::RuntimeDriver::narrows_egress`], card EGRESS-1).
 pub(crate) fn fail_closed(
     m: &Value,
     node22_on: bool,
     secrets_on: bool,
     jobs_on: bool,
+    narrows_egress: bool,
 ) -> Result<()> {
     let runtime = m.get("runtime").and_then(Value::as_str);
     let server = node22_on && runtime == Some(node22::RUNTIME);
@@ -489,7 +493,7 @@ pub(crate) fn fail_closed(
         ));
     }
     if server {
-        node22::refuse_unbuilt(m)?;
+        node22::refuse_unbuilt(m, narrows_egress)?;
     }
     let non_empty = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
@@ -759,11 +763,19 @@ impl AppService {
         let node22_on = self.node22().is_some();
         let secrets_on = self.secrets().is_some();
         let jobs_on = self.jobs_enabled();
+        let narrows_egress = self.deps.runtime.narrows_egress();
         let ((packed, manifest, files, need, privacy, migrations), slot) =
             blocking_with_slot(slot, move || {
                 let unpacked =
                     archive::unpack(&packed.bytes, &limits).map_err(|r| r.into_error())?;
-                let manifest = checked_manifest(&unpacked, &plan, node22_on, secrets_on, jobs_on)?;
+                let manifest = checked_manifest(
+                    &unpacked,
+                    &plan,
+                    node22_on,
+                    secrets_on,
+                    jobs_on,
+                    narrows_egress,
+                )?;
                 // Card W-2d: the migrations of the archive (a direct `422` when one is bad).
                 let migrations = preview_migrations::planned(&unpacked, &manifest)?;
                 // Card O-2: the privacy file's suggestions (a direct `422` when it is bad).
@@ -1298,6 +1310,7 @@ impl AppService {
             self.node22().is_some(),
             self.secrets().is_some(),
             self.jobs_enabled(),
+            self.deps.runtime.narrows_egress(),
         )?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)

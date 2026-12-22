@@ -1065,8 +1065,8 @@ if has helm; then
   ! grep -qE 'kind: ClusterRole' "$TMP/builder-rbac.yaml" && ok "the builder has no cluster-wide right" || bad "builder-rbac.yaml has a cluster-wide right"
   awk 'BEGIN{RS="---"} /name: ruum-build\n/' "$TMP/builder-rbac.yaml" | grep -qxF 'automountServiceAccountToken: false' &&
     ok "the build pods' account mounts no token" || bad "the account ruum-build mounts a token"
-  awk 'BEGIN{RS="---"} /name: builds-only-to-egress-and-channel\n/' "$TMP/builder-rbac.yaml" | grep -cE 'port: (3128|8092) \}' | grep -qx 2 &&
-    ok "build pods reach only the egress proxy and the build channel" || bad "the build pods' egress policy differs"
+  awk 'BEGIN{RS="---"} /name: builds-only-to-egress-and-channel\n/' "$TMP/builder-rbac.yaml" | grep -oE 'port: [0-9]+' | tr '\n' ' ' | grep -qx 'port: 3128 port: 8092 port: 8098 ' &&
+    ok "build pods reach only the egress proxy and the build channel (its check build's port too)" || bad "the build pods' egress policy differs"
   # Decision 0008-5 (2026-11-29): the cluster registry is on by default; off renders none.
   grep -q 'kind: Deployment' <(awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/platform.yaml") &&
     ok "the cluster registry is on by default (card I6-13, decision 0008-5)" || bad "the cluster registry does not render by default"
@@ -1532,7 +1532,21 @@ YAML
   [[ -z "$extra" ]] && ok "the egress Deployment sets only settings the proxy reads ($(wc -l <"$TMP/eg-sets" | tr -d ' '))" || bad "the egress Deployment sets $extra, which the proxy does not read"
   grep -qF 'RUUM_EGRESS_DEV' "$TMP/eg.yaml" && bad "the egress proxy runs in dev mode (an empty EGRESS_DENY passes)" || ok "the egress proxy is not in dev mode"
   grep -qF 'configMapKeyRef: { name: ruum-egress-deny, key: deny }' "$TMP/eg.yaml" && ok "EGRESS_DENY comes from ruum/ruum-egress-deny (k8s/apply.sh)" || bad "EGRESS_DENY is not from ruum-egress-deny"
-  grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/eg.yaml" && ok "the egress control listener is a Unix socket in the pod (no network reaches it)" || bad "the egress control listener is not a Unix socket"
+  # The control port (card EGRESS-1): TLS with a client certificate, each side with its own key
+  # only; with egress.control false both sides go together and the listener is a Unix socket.
+  doc_of "$TMP/ruum-apps.yaml" Deployment ruum-server >"$TMP/srv-egc.yaml"
+  grep -qF 'RUUM_EGRESS_CONTROL, value: "tls://0.0.0.0:3129"' "$TMP/eg.yaml" && grep -qF 'RUUM_EGRESS_CONTROL_CLIENT_CA_FILE, value: /control/ca.pem' "$TMP/eg.yaml" &&
+    grep -qF 'secretName: ruum-egress-control, items: [{ key: proxy.pem, path: proxy.pem }, { key: ca.pem, path: ca.pem }]' "$TMP/eg.yaml" && ! grep -q 'client.pem\|ruum-egress-client' "$TMP/eg.yaml" &&
+    ok "the egress control listener is TLS and asks for a certificate of its authority; the proxy does not hold the server's key" || bad "the egress control listener is not TLS with a client authority"
+  grep -qF 'RUUM_KUBE_EGRESS_CONTROL, value: "ruum-egress-control.ruum.svc.cluster.local:3129"' "$TMP/srv-egc.yaml" && ! grep -q 'proxy.pem\|secretName: ruum-egress-control' "$TMP/srv-egc.yaml" &&
+    [[ "$(grep -c 'name: RUUM_KUBE_EGRESS_CONTROL' "$TMP/srv-egc.yaml")" == 4 ]] &&
+    ok "ruum-server registers at the proxies' control port with its own certificate" || bad "ruum-server's egress control settings are not complete"
+  doc_of "$TMP/ruum-apps.yaml" Service ruum-egress-control >"$TMP/svc-egc.yaml"
+  grep -qF 'clusterIP: None' "$TMP/svc-egc.yaml" && grep -qF 'publishNotReadyAddresses: true' "$TMP/svc-egc.yaml" &&
+    ok "ruum-egress-control names every proxy pod, also a new one" || bad "ruum-egress-control is not headless with the pods that are not ready"
+  expect 0 "render charts/ruum with egress.control false" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set egress.control=false
+  ! grep -qE 'RUUM_KUBE_EGRESS_CONTROL|ruum-egress-control|ruum-egress-client|tls://' "$TMP/out" && grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/out" &&
+    ok "egress.control false turns the internet of apps and builds off on both sides" || bad "egress.control false leaves a part of the control port"
   # The apps domain: the server and the gateway agree; the apps site goes to the gateway only.
   sd="$(doc_of "$TMP/ruum-apps.yaml" Deployment ruum-server | grep -oE 'name: RUUM_APPS_DOMAIN, value: "[^"]*"' | head -1)"
   gd="$(grep -oE 'name: RUUM_APPS_DOMAIN, value: "[^"]*"' "$TMP/gw.yaml" | head -1)"
@@ -1606,6 +1620,11 @@ YAML
     grep -qF 'cidr: 2000::/3' "$f" && ! grep -qF 'cidr: ::/0' "$f" || bad "an egress policy of the app runtime allows IPv6 outside 2000::/3"
   done
   ok "the gateway and the egress proxy reach no private or special range by address block"
+  # Only one policy opens the control port, and only to ruum-server.
+  doc_of "$P" NetworkPolicy egress-control-from-server >"$TMP/np-egc.yaml"
+  [[ "$(cat "$P" "$TMP/builder-rbac.yaml" 2>/dev/null | grep -c 'port: 3129')" == 1 && "$(grep -c 'port: 3129' "$TMP/np-egc.yaml")" == 1 && "$(grep -c 'Selector:' "$TMP/np-egc.yaml")" == 2 ]] &&
+    grep -qF 'matchLabels: { app: ruum-egress }' "$TMP/np-egc.yaml" && grep -A3 'from:' "$TMP/np-egc.yaml" | grep -qF 'matchLabels: { app: ruum-server }' &&
+    ok "only ruum-server reaches the egress control port" || bad "the egress control port is open to more than ruum-server"
   doc_of "$P" NetworkPolicy egress-from-sandboxes | grep -F 'kubernetes.io/metadata.name: ruum-apps' >/dev/null && ok "only ruum-apps reaches the egress proxy" || bad "the egress proxy's ingress is not ruum-apps"
   doc_of "$P" NetworkPolicy pg-clients | grep -F 'matchLabels: { app: ruum-gateway }' >/dev/null && ok "the gateway reaches Postgres (pg-clients)" || bad "pg-clients does not let the gateway in"
   doc_of "$P" NetworkPolicy ruum-server-internal-from-gateway | grep -F '{ protocol: TCP, port: 8493 }' >/dev/null && ok "the gateway reaches ruum-server's internal listener only (8493)" || bad "no policy lets the gateway reach the internal listener"
@@ -2809,11 +2828,11 @@ grep -qF 'resources: ["secrets"]' "$va" && grep -qF 'expression: "false"' "$va" 
   ok "the admission policy of ruum-apps admits no Secret" || bad "apps-admission.yaml admits Secrets in ruum-apps"
 grep -qF 'refused_secret "named for an instance (Opaque)"' "$gc" && grep -qF 'refused_secret "of the type kubernetes.io/service-account-token"' "$gc" &&
   ok "gvisor-check.sh proves the Secret rule live (an Opaque Secret, a token Secret)" || bad "gvisor-check.sh does not check the Secret rule of ruum-apps"
-# Kimi run 15, I6-1 finding 3 (S-86): the server refuses the egress control listener, and the
-# chart does not set it.
-! grep -rqF 'RUUM_KUBE_EGRESS_CONTROL' "$STG/charts/ruum/templates/" "$STG/charts/ruum/values.yaml" &&
-  grep -qF 'RUUM_KUBE_EGRESS_CONTROL is refused until backlog S-86 is fixed' "$ROOT/crates/ruum-server/src/config.rs" &&
-  ok "the egress control listener stays off (the chart does not set it, the server refuses it until S-86)" || bad "RUUM_KUBE_EGRESS_CONTROL can be set before S-86 is fixed"
+# Card EGRESS-1: the internet of apps is on only together with its live check, whose success line
+# release.sh requires.
+grep -qE '^  control: true$' "$STG/charts/ruum/values.yaml" && grep -qF 'ops/egress-check.sh' "$STG/status.sh" &&
+  grep -qF "'^egress-check: (all checks passed" "$STG/release.sh" &&
+  ok "egress.control is on and the release needs ops/egress-check.sh" || bad "egress.control is on without its live check in the release"
 for i in ruum-gateway ruum-egress; do
   [[ "$(grep -cE "^ +- \{ image: $i, file: " "$ROOT/.github/workflows/images.yml")" == 2 ]] && ok "images.yml builds, scans and attests $i" || bad "images.yml does not publish $i"
 done
@@ -2916,7 +2935,7 @@ expect 1 "ghcr_revision refuses a config that does not match its digest" ghcr_tr
 cp "$TMP/cfg.json" "$srv/v2_${gimg//\//_}_blobs_$cfgd"
 cp "$TMP/man.json" "$srv/v2_${gimg//\//_}_manifests_$idxd"
 expect 1 "ghcr_revision refuses a manifest that does not match its digest" ghcr_try ghcr_revision "ghcr.io/$gimg@$idxd"
-for n in STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_REGISTRY_SWEEP_PASSWORD; do
+for n in STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_CONTROL_CA STG_EGRESS_CONTROL_PROXY STG_EGRESS_CONTROL_CLIENT STG_REGISTRY_SWEEP_PASSWORD; do
   grep -qF "add $n " "$STG/secrets-init.sh" && grep -qx "$n" <<<"$(bash "$STG/secrets-push.sh" --list)" || bad "$n is not generated by secrets-init.sh and sent by secrets-push.sh"
 done
 # The KEK of the tenant keys (staging 2026-12-02): generated once, sent, required, and written by
@@ -3255,6 +3274,10 @@ fi
 # Card ERR-1: the ERROR lines since the last deploy (ops/error-log-check.sh, status.sh --checks).
 echo "== error log check (card ERR-1)"
 bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
+
+# Card EGRESS-1: the internet of apps and builds (ops/egress-check.sh).
+echo "== internet check (card EGRESS-1)"
+bash "$HERE/egress-check.sh" || bad "egress-check: tests/egress-check.sh failed (above)"
 
 # Card REL-1: the release script (release.sh).
 echo "== release script (card REL-1)"

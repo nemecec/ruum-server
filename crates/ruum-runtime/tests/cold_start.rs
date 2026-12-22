@@ -51,6 +51,7 @@ async fn a_stopped_service_answers_within_three_seconds() {
             disk_bytes: 64 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     let s = driver.start(spec).await.expect("start");
     let tenant = identity.tenant;

@@ -73,4 +73,23 @@ add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"
 # server pods (Secret ruum/ruum-gateway-telemetry, k8s/apply.sh). It does not turn the report
 # widget on (reports.widgetEnabled of charts/ruum, decision P-204).
 add STG_GATEWAY_TELEMETRY_TOKEN "$(rand_alnum 48)"
+# The certificates of the egress proxy's control port (card EGRESS-1; egress-control-certs.sh): the
+# authority's certificate, the proxy's and ruum-server's (each with its key), base64 of the PEM.
+# The three belong together: all are made, or none. New ones: delete the three lines, run this
+# script and secrets-push.sh, then restart both sides (README "Internet for apps and builds").
+have="$(grep -cE '^(export +)?STG_EGRESS_CONTROL_(CA|PROXY|CLIENT)=.' "$FILE" || true)"
+if [[ "$have" == 0 ]]; then
+  certs="$(mktemp -d)"
+  trap 'rm -rf "$certs"' EXIT
+  bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/egress-control-certs.sh" "$certs"
+  for n in ca proxy client; do
+    [[ -s "$certs/$n.pem" ]] || { echo "secrets-init: egress-control-certs.sh made no $n.pem" >&2; exit 1; }
+  done
+  add STG_EGRESS_CONTROL_CA "$(openssl base64 -A -in "$certs/ca.pem")"
+  add STG_EGRESS_CONTROL_PROXY "$(openssl base64 -A -in "$certs/proxy.pem")"
+  add STG_EGRESS_CONTROL_CLIENT "$(openssl base64 -A -in "$certs/client.pem")"
+elif [[ "$have" != 3 ]]; then
+  echo "secrets-init: $FILE has only $have of STG_EGRESS_CONTROL_CA, _PROXY and _CLIENT, which belong together: delete them and run this again" >&2
+  exit 1
+fi
 echo "secrets-init: done (names only above; keep a copy of TOFU_STATE_PASSPHRASE in the password manager)"

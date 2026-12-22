@@ -1,13 +1,16 @@
 //! The driver's side of the seam with the egress proxy (card R-2e): the proxy finds the app of a
 //! connection by the network it came from, so the driver registers each app network (its
 //! subnet and the workload identity) when it attaches the proxy to it, and unregisters it before
-//! it removes the network.
+//! it removes the network. On Kubernetes a network is one pod's address, which another pod can
+//! get at once, so a registration there has a credential and a lease (backlog I6-17, S-86).
 
 use async_trait::async_trait;
+use ruum_core::ids::TenantId;
 use ruum_core::runtime::{Environment, RuntimeError, SecretValue, WorkloadIdentity};
 use ruum_core::usage::runtime::{EgressBatch, EgressHour, EgressUsage};
 use ruum_core::{NodeId, TenantId};
 use ruum_egress::api;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -21,11 +24,79 @@ pub struct EgressNetwork {
     /// The identity of the instance that created the network. A network holds the instances of
     /// one app and environment, so tenant, app and environment are the same for all of them.
     pub identity: WorkloadIdentity,
-    /// The app's `egress.allow` list. `None`: every host passes the allow step (the address
-    /// rules still apply); `Some(vec![])` would let no host pass. The spec has no such field
-    /// yet (a trait gap reported by R-2a), so the driver registers `None`.
+    /// The app's `egress.allow` list (`WorkloadSpec::egress_allow`), or the package registry of
+    /// a build. `None`: every host passes the allow step (the address rules still apply);
+    /// `Some(vec![])` lets no host pass.
     pub allow: Option<Vec<String>>,
+    /// The credential of a pod's address on Kubernetes (backlog I6-17). `None`: a Docker
+    /// network, which only its own containers join.
+    pub credential: Option<EgressCredential>,
 }
+
+/// What a pod shows the egress proxy besides its address: the address goes to another pod as
+/// soon as this one ends. The proxy gets only the SHA-256; the pod gets the value inside its
+/// proxy address ([`EgressCredential::proxy_url`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct EgressCredential(String);
+
+impl std::fmt::Debug for EgressCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EgressCredential(<hidden>)")
+    }
+}
+
+impl EgressCredential {
+    pub(crate) fn new(bytes: [u8; 32]) -> Self {
+        Self(hex::encode(bytes))
+    }
+
+    /// A credential for one build or one test.
+    pub fn random() -> Self {
+        Self::new(rand::random())
+    }
+
+    /// `http://ruum:<credential>@<proxy>:<port>`.
+    pub(crate) fn proxy_url(&self, proxy: &str, port: u16) -> String {
+        format!("http://{}:{}@{proxy}:{port}", api::CREDENTIAL_USER, self.0)
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// `text` without the credential, also as npm and Node.js write it into a header.
+    pub(crate) fn redact(&self, text: &[u8]) -> Vec<u8> {
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            api::CREDENTIAL_USER,
+            self.0
+        ));
+        let mut out = text.to_vec();
+        for secret in [self.0.as_bytes(), basic.as_bytes()] {
+            let mut clean = Vec::with_capacity(out.len());
+            let mut rest = out.as_slice();
+            while let Some(at) = rest.windows(secret.len()).position(|w| w == secret) {
+                clean.extend_from_slice(&rest[..at]);
+                clean.extend_from_slice(b"<hidden secret>");
+                rest = &rest[at + secret.len()..];
+            }
+            clean.extend_from_slice(rest);
+            out = clean;
+        }
+        out
+    }
+
+    pub fn sha256(&self) -> String {
+        hex::encode(Sha256::digest(self.0.as_bytes()))
+    }
+}
+
+/// How long a pod's registration lives without a renewal: a few times the drivers' renewal
+/// interval (`KubeConfig::reregister_every`, 60 s; the builder's poll), so a proxy or a server
+/// that is away for a moment ends nobody's internet, and a registration that nobody knows of
+/// goes away by itself (backlog S-86, I613-14).
+pub const EGRESS_LEASE: Duration = Duration::from_secs(240);
 
 /// Registers app networks with the egress proxy.
 #[async_trait]
@@ -33,8 +104,21 @@ pub trait EgressRegistry: Send + Sync {
     /// Called after the proxy container joined the network, before any app container starts
     /// on it.
     async fn register(&self, network: &EgressNetwork) -> Result<(), RuntimeError>;
-    /// Called before the proxy leaves the network and the network is removed.
-    async fn unregister(&self, network: &str) -> Result<(), RuntimeError>;
+    /// Called before the proxy leaves the network and the network is removed. With a `tenant`
+    /// the proxy removes only that tenant's registration (backlog S-102).
+    async fn unregister(&self, network: &str, tenant: Option<TenantId>)
+    -> Result<(), RuntimeError>;
+
+    /// Whether registrations reach a proxy, so a registered workload can use the internet.
+    fn connected(&self) -> bool {
+        true
+    }
+
+    /// Whether a proxy started since the last call (or this is the first one): it knows no
+    /// registration, so the caller registers everything again.
+    async fn restarted(&self) -> bool {
+        false
+    }
 }
 
 /// The registry for a driver without an egress proxy (and for specs without the egress route,
@@ -46,8 +130,11 @@ impl EgressRegistry for NoEgress {
     async fn register(&self, _network: &EgressNetwork) -> Result<(), RuntimeError> {
         Ok(())
     }
-    async fn unregister(&self, _network: &str) -> Result<(), RuntimeError> {
+    async fn unregister(&self, _: &str, _: Option<TenantId>) -> Result<(), RuntimeError> {
         Ok(())
+    }
+    fn connected(&self) -> bool {
+        false
     }
 }
 
@@ -89,10 +176,29 @@ impl HttpEgressRegistry {
     }
 }
 
-fn unavailable(what: &str, e: impl std::fmt::Display) -> RuntimeError {
+pub(crate) fn unavailable(what: &str, e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Unavailable {
         reason: format!("the egress proxy {what}: {e}"),
     }
+}
+
+/// The body of a registration.
+pub(crate) fn registration(n: &EgressNetwork) -> api::NetworkRegistration {
+    api::NetworkRegistration {
+        subnet: n.subnet.clone(),
+        identity: proxy_identity(&n.identity),
+        allow: n.allow.clone(),
+        limits: None,
+        credential_sha256: n.credential.as_ref().map(EgressCredential::sha256),
+        lease_secs: n.credential.as_ref().map(|_| EGRESS_LEASE.as_secs()),
+    }
+}
+
+/// The query of a removal: the tenant whose registration may go.
+pub(crate) fn removal_query(tenant: Option<TenantId>) -> String {
+    tenant
+        .map(|t| format!("?tenant={}", t.0))
+        .unwrap_or_default()
 }
 
 /// The proxy's form of the identity (the same fields; R-2e does not depend on `ruum-core`).
@@ -111,12 +217,7 @@ pub(crate) fn proxy_identity(id: &WorkloadIdentity) -> api::WorkloadIdentity {
 #[async_trait]
 impl EgressRegistry for HttpEgressRegistry {
     async fn register(&self, n: &EgressNetwork) -> Result<(), RuntimeError> {
-        let body = api::NetworkRegistration {
-            subnet: n.subnet.clone(),
-            identity: proxy_identity(&n.identity),
-            allow: n.allow.clone(),
-            limits: None,
-        };
+        let body = registration(n);
         let r = self
             .client
             .put(self.url(&n.network))
@@ -131,10 +232,14 @@ impl EgressRegistry for HttpEgressRegistry {
         Ok(())
     }
 
-    async fn unregister(&self, network: &str) -> Result<(), RuntimeError> {
+    async fn unregister(
+        &self,
+        network: &str,
+        tenant: Option<TenantId>,
+    ) -> Result<(), RuntimeError> {
         let r = self
             .client
-            .delete(self.url(network))
+            .delete(format!("{}{}", self.url(network), removal_query(tenant)))
             .bearer_auth(self.token.expose())
             .send()
             .await

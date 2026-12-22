@@ -16,10 +16,10 @@ use crate::supervisor::Caps;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use ruum_runtime::builder::kube::KubeBuilder;
+use ruum_runtime::builder::kube::{KubeBuilder, PROXY_HEADER};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,15 +70,25 @@ async fn source(
         .channel_source(&build, &bearer(&headers), peer.ip())
         .await
     {
-        Ok(tar) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/x-tar"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            tar,
-        )
-            .into_response(),
+        Ok(tar) => {
+            let mut answer = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/x-tar"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                tar,
+            )
+                .into_response();
+            // The proxy address with the build's credential (card EGRESS-1).
+            if let Some(proxy) = builder.channel_proxy(&build)
+                && let Ok(mut v) = HeaderValue::from_str(&proxy)
+            {
+                v.set_sensitive(true);
+                answer.headers_mut().insert(PROXY_HEADER, v);
+            }
+            answer
+        }
         Err(r) => refused(r.status()),
     }
 }

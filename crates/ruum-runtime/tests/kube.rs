@@ -22,7 +22,7 @@ use ruum_runtime::kube::{LaunchRefusal, RecordKey};
 use ruum_runtime::{EgressNetwork, EgressRegistry};
 use ruum_runtime::{KubeConfig, KubeDriver, SharedService, repository};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,12 +37,27 @@ struct Recording {
     /// The tenant of every registration, by network (key).
     tenants: Mutex<Vec<(String, TenantId)>>,
     refuse: AtomicBool,
+    /// Every registration as the driver made it.
+    seen: Mutex<Vec<EgressNetwork>>,
+    /// The tenants that unregistrations name.
+    removals: Mutex<Vec<(String, Option<TenantId>)>>,
+    /// An unregistration takes this long (milliseconds) and fails: a listener that hangs.
+    hang_ms: AtomicU64,
+    /// A proxy started since the driver asked last.
+    restarted: AtomicBool,
     hold: AtomicBool,
     held: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
 impl Recording {
+    /// The credential digest of the last registration of `pod`.
+    fn credential(&self, pod: &str) -> Option<String> {
+        let seen = self.seen.lock().unwrap();
+        let n = seen.iter().rev().find(|n| n.network == pod)?;
+        Some(n.credential.as_ref()?.sha256())
+    }
+
     /// The events about one pod.
     fn of(&self, pod: &str) -> Vec<String> {
         self.events
@@ -70,10 +85,26 @@ impl EgressRegistry for Recording {
             .lock()
             .unwrap()
             .push((n.network.clone(), n.identity.tenant));
+        self.seen.lock().unwrap().push(n.clone());
         Ok(())
     }
-    async fn unregister(&self, network: &str) -> Result<(), RuntimeError> {
-        if self.refuse.load(Ordering::SeqCst) {
+    async fn restarted(&self) -> bool {
+        self.restarted.swap(false, Ordering::SeqCst)
+    }
+    async fn unregister(
+        &self,
+        network: &str,
+        tenant: Option<TenantId>,
+    ) -> Result<(), RuntimeError> {
+        self.removals
+            .lock()
+            .unwrap()
+            .push((network.to_owned(), tenant));
+        let hang = self.hang_ms.load(Ordering::SeqCst);
+        if hang > 0 {
+            tokio::time::sleep(Duration::from_millis(hang)).await;
+        }
+        if hang > 0 || self.refuse.load(Ordering::SeqCst) {
             return Err(RuntimeError::Unavailable {
                 reason: "the proxy is down".into(),
             });
@@ -324,6 +355,7 @@ impl World {
                 disk_bytes: 16 << 20,
             },
             routes: vec![Route::EgressProxy],
+            egress_allow: None,
         }
     }
 }
@@ -5090,4 +5122,254 @@ async fn a_sandbox_older_than_the_token_life_passes_the_runtime_api_check() {
     }
     assert!(distinct.len() >= 4, "renewed {} times", distinct.len());
     d.stop(id.tenant, s.id).await.unwrap();
+}
+
+// ------------------------------------------------------------------ the internet (EGRESS-1)
+
+/// The proxy variables in the launch data of `pod`: the one value they all have.
+fn launched_proxy(w: &World, pod: &str) -> String {
+    let answer = kube_fake::launch_answer(&w.pod_token(pod).0).expect("a launch");
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    let mut values: Vec<String> = answer["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e[0].as_str().unwrap().eq_ignore_ascii_case("https_proxy"))
+        .map(|e| e[1].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(values.len(), 2, "HTTPS_PROXY and https_proxy");
+    values.dedup();
+    assert_eq!(values.len(), 1);
+    values.remove(0)
+}
+
+fn sha256_hex(s: &str) -> String {
+    OciDigest::of(s.as_bytes())
+        .as_str()
+        .trim_start_matches("sha256:")
+        .to_owned()
+}
+
+/// Backlog I6-17: every run has its own credential at the egress proxy. The pod gets it with
+/// its launch data and nowhere else, the proxy gets its digest before the app runs, and a new
+/// run never has the one of the run before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_run_has_its_own_egress_credential() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let mut spec = w.service(id, Some(Duration::from_secs(1)));
+    spec.egress_allow = Some(vec!["api.example.com".into()]);
+    let s = d.start(spec).await.unwrap();
+    let mut digests = Vec::new();
+    for run in 1..=2 {
+        let pod = ruum_runtime::kube::pod_name(s.id, run);
+        assert_eq!(wait_launched(&w, &pod).await, 200);
+        // The launch registered it: nothing observed the instance since.
+        let digest = w.egress.credential(&pod).expect("registered at the launch");
+        let url = launched_proxy(&w, &pod);
+        let secret = url
+            .strip_prefix("http://ruum:")
+            .and_then(|u| u.strip_suffix("@ruum-egress:3128"))
+            .unwrap_or_else(|| panic!("the proxy variable is {url}"))
+            .to_owned();
+        assert_eq!(sha256_hex(&secret), digest);
+        // Nobody who reads the API sees it.
+        for o in w.fake.pods().into_iter().chain(w.fake.config_maps()) {
+            assert!(!o.to_string().contains(&secret), "the API holds it");
+        }
+        wait_running(&d, id.tenant, s.id).await;
+        assert_eq!(
+            w.egress.credential(&pod),
+            Some(digest.clone()),
+            "always one"
+        );
+        digests.push(digest);
+        if run == 1 {
+            wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+            d.wake(id.tenant, s.id).await.unwrap();
+        }
+    }
+    assert_ne!(digests[0], digests[1]);
+    let seen = w.egress.seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|n| n.allow == Some(vec!["api.example.com".to_owned()])),
+        "the app's list goes with every registration"
+    );
+}
+
+/// The list of hosts is one of the fixed fields of a record: a writer of ConfigMaps who drops it
+/// gets no run with a wider internet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_without_its_allow_list_launches_nothing() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let mut spec = w.service(id, None);
+    spec.egress_allow = Some(Vec::new());
+    let s = d.start(spec).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod).await, 200);
+    w.change_record(s.id, |r| {
+        assert_eq!(r["egress_allow"], serde_json::json!([]));
+        r.as_object_mut().unwrap().remove("egress_allow");
+    })
+    .await;
+    let (token, ip) = w.pod_token(&pod);
+    let key = kube_fake::key_for(&token);
+    let r = d.supervisor_token(&token, ip, key.as_deref()).await;
+    assert!(r.is_err(), "the changed record still serves the run");
+}
+
+/// Kimi review of EGRESS-1, finding 3: a writer of ConfigMaps changes the app, the tenant or the
+/// list of a young run and sets it back to starting. No observation and no sweep registers the pod
+/// from such a record, although a run gets a minute before a bad seal ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_record_registers_nothing() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    for (what, field, value) in [
+        ("the list", "egress_allow", serde_json::json!(null)),
+        (
+            "the deployment",
+            "identity/deployment",
+            serde_json::json!(uuid::Uuid::now_v7()),
+        ),
+    ] {
+        let id = identity();
+        let mut spec = w.service(id, None);
+        spec.egress_allow = Some(vec!["api.example.com".into()]);
+        let s = d.start(spec).await.unwrap();
+        wait_running(&d, id.tenant, s.id).await;
+        let pod = ruum_runtime::kube::pod_name(s.id, 1);
+        assert_eq!(wait_launched(&w, &pod).await, 200);
+        let before = w.egress.of(&pod).len();
+        for state in ["starting", "running"] {
+            w.change_record(s.id, |r| {
+                *r.pointer_mut(&format!("/{field}")).unwrap() = value.clone();
+                r["state"] = serde_json::json!(state);
+            })
+            .await;
+            let _ = d.status(id.tenant, s.id).await;
+            // Past `reregister_every`.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            d.sweep().await;
+            let events = w.egress.of(&pod);
+            assert_eq!(events.len(), before, "{what}, {state}: {events:?}");
+        }
+    }
+}
+
+/// Backlog S-103: an observation from a record that names an earlier run's registration removes
+/// that one only, never the one another process made for the current pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_record_removes_only_the_old_registration() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    let old = ruum_runtime::kube::pod_name(s.id, 9);
+    assert_eq!(wait_launched(&w, &pod).await, 200);
+    w.change_record(s.id, |r| r["registered"] = serde_json::json!(old))
+        .await;
+    d.status(id.tenant, s.id).await.unwrap();
+    assert_eq!(w.egress.of(&old), [format!("unregister {old}")]);
+    let of = w.egress.of(&pod);
+    assert!(of.iter().all(|e| e.starts_with("register ")), "{of:?}");
+    // Every removal names the tenant (S-102).
+    d.stop(id.tenant, s.id).await.unwrap();
+    let removals = w.egress.removals.lock().unwrap();
+    assert!(
+        removals.iter().all(|(_, t)| *t == Some(id.tenant)),
+        "{removals:?}"
+    );
+}
+
+/// A proxy that started again knows nobody: the next sweep registers every running pod, not
+/// only after `reregister_every`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_proxy_gets_every_registration_at_once() {
+    let mut w = world(false).await;
+    w.cfg.reregister_every = Duration::from_secs(3600);
+    let d = w.quiet_driver();
+    let mut pods = Vec::new();
+    for _ in 0..3 {
+        let id = identity();
+        let s = d.start(w.service(id, None)).await.unwrap();
+        wait_running(&d, id.tenant, s.id).await;
+        let pod = ruum_runtime::kube::pod_name(s.id, 1);
+        assert_eq!(wait_launched(&w, &pod).await, 200);
+        pods.push(pod);
+    }
+    let count = |pod: &str| w.egress.of(pod).len();
+    let before: Vec<usize> = pods.iter().map(|p| count(p)).collect();
+    d.sweep().await;
+    let same: Vec<usize> = pods.iter().map(|p| count(p)).collect();
+    assert_eq!(before, same, "not due yet");
+    w.egress.restarted.store(true, Ordering::SeqCst);
+    d.sweep().await;
+    for (pod, n) in pods.iter().zip(before) {
+        assert_eq!(count(pod), n + 1, "{pod}");
+    }
+}
+
+/// RUNTIME-5: an egress control listener that hangs does not hold up the sweep. Twenty pods of
+/// one tenant wait for their unregistration, and an idle service of another tenant still scales
+/// to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hanging_egress_listener_does_not_stop_the_sweep() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let busy = identity();
+    let mut stuck = Vec::new();
+    for _ in 0..20 {
+        let s = d.start(w.service(busy, None)).await.unwrap();
+        wait_running(&d, busy.tenant, s.id).await;
+        stuck.push(s.id);
+    }
+    // Their runs ended, and the proxy did not take the unregistrations.
+    w.egress.refuse.store(true, Ordering::SeqCst);
+    for s in &stuck {
+        d.stop(busy.tenant, *s).await.unwrap_err();
+    }
+    w.egress.refuse.store(false, Ordering::SeqCst);
+    let id = identity();
+    let mut spec = w.service(id, Some(Duration::from_millis(1)));
+    spec.routes = Vec::new();
+    let idle = d.start(spec).await.unwrap();
+    // One call that hangs costs a second here (the client's limit in production is 5 s).
+    w.egress.hang_ms.store(1000, Ordering::SeqCst);
+    let calls = w.egress.removals.lock().unwrap().len();
+    let begun = Instant::now();
+    let state = |s: &serde_json::Value| {
+        s["data"]["record"]
+            .as_str()
+            .unwrap()
+            .contains("scaled_to_zero")
+    };
+    while !state(&w.record(idle.id)) {
+        d.sweep().await;
+        assert!(
+            begun.elapsed() < Duration::from_secs(15),
+            "the idle service still runs"
+        );
+    }
+    let calls = w.egress.removals.lock().unwrap().len() - calls;
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "the sweeps took {:?} ({calls} calls)",
+        begun.elapsed()
+    );
+    // Once the listener answers, everything goes.
+    w.egress.hang_ms.store(0, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !w.fake.pods().is_empty() {
+        assert!(Instant::now() < until, "{} pods stay", w.fake.pods().len());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        d.sweep().await;
+    }
 }

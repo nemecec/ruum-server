@@ -1,11 +1,12 @@
 //! The control listener: network registrations and the byte counters (crate README). App
-//! networks never reach it (a Unix socket, or a loopback address while the proxy listens on a
-//! specific other address; `config` checks this at start).
+//! networks never reach it: a Unix socket, a loopback address while the proxy listens on a
+//! specific other address (`config` checks this at start), or a TLS port that only a client
+//! with a certificate of the control authority passes ([`crate::tls`]).
 
 use std::sync::Arc;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,9 +15,10 @@ use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    ApiError, ApiErrorBody, NETWORKS_PATH, NetworkRegistration, USAGE_BATCHES_PATH, USAGE_PATH,
-    UsageBatchRequest,
+    ApiError, ApiErrorBody, NETWORKS_PATH, NetworkRegistration, ProxyStatus, STATUS_PATH,
+    USAGE_BATCHES_PATH, USAGE_PATH, UsageBatchRequest,
 };
+use crate::credential::digest_matches;
 use crate::policy::{EgressPolicy, RegisterError};
 use crate::usage::Usage;
 
@@ -51,12 +53,7 @@ impl ControlToken {
 
     /// Constant time: both sides are hashed to the same length, then every byte is compared.
     pub fn matches(&self, given: &[u8]) -> bool {
-        let d: [u8; 32] = Sha256::digest(given).into();
-        let diff = d
-            .iter()
-            .zip(self.digest.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        diff == 0
+        digest_matches(given, &self.digest)
     }
 }
 
@@ -65,6 +62,19 @@ pub struct ControlState {
     pub policy: Arc<dyn EgressPolicy>,
     pub usage: Arc<Usage>,
     pub token: ControlToken,
+    /// New at each start ([`ProxyStatus::instance`]).
+    pub instance: uuid::Uuid,
+    /// The TLS control listener serves pods, whose addresses go from one to the next: every
+    /// registration needs a credential and a lease, and every removal names its tenant.
+    pub pods: bool,
+}
+
+/// The query of `DELETE /v1/networks/{id}`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Removal {
+    /// Remove the registration only when it is this tenant's (backlog S-102).
+    tenant: Option<uuid::Uuid>,
 }
 
 fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -120,6 +130,13 @@ async fn put_network(
         Ok(Json(r)) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request", e.body_text()),
     };
+    if s.pods && (reg.credential_sha256.is_none() || reg.lease_secs.is_none()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "a registration on this listener needs credential_sha256 and lease_secs",
+        );
+    }
     match s.policy.register(&id, &reg) {
         Ok(()) => {
             tracing::info!(
@@ -143,10 +160,20 @@ async fn put_network(
         Err(e @ RegisterError::TooMany(_)) => {
             error(StatusCode::CONFLICT, "too_many_networks", e.to_string())
         }
+        Err(e @ RegisterError::WrongTenant(_)) => wrong_tenant(&id, &e),
     }
 }
 
-async fn delete_network(State(s): State<ControlState>, Path(id): Path<String>) -> Response {
+fn wrong_tenant(id: &str, e: &RegisterError) -> Response {
+    tracing::warn!(target: "ruum::security", network = %id, "a control request for a network of another tenant was refused");
+    error(StatusCode::FORBIDDEN, "wrong_tenant", e.to_string())
+}
+
+async fn delete_network(
+    State(s): State<ControlState>,
+    Path(id): Path<String>,
+    query: Result<Query<Removal>, QueryRejection>,
+) -> Response {
     if !valid_id(&id) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -154,7 +181,20 @@ async fn delete_network(State(s): State<ControlState>, Path(id): Path<String>) -
             "the network id is 1 to 128 characters of A-Z a-z 0-9 _ . -",
         );
     }
-    s.policy.unregister(&id);
+    let tenant = match query {
+        Ok(Query(q)) => q.tenant,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request", e.body_text()),
+    };
+    if s.pods && tenant.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "a removal on this listener names the tenant",
+        );
+    }
+    if let Err(e) = s.policy.unregister(&id, tenant) {
+        return wrong_tenant(&id, &e);
+    }
     tracing::info!(network = %id, "egress network removed");
     StatusCode::NO_CONTENT.into_response()
 }
@@ -173,6 +213,14 @@ async fn next_usage_batch(
     }
 }
 
+async fn get_status(State(s): State<ControlState>) -> Response {
+    Json(ProxyStatus {
+        instance: s.instance,
+        networks: s.policy.registered(),
+    })
+    .into_response()
+}
+
 /// The control API.
 pub fn router(state: ControlState) -> Router {
     Router::new()
@@ -182,6 +230,7 @@ pub fn router(state: ControlState) -> Router {
         )
         .route(USAGE_PATH, get(get_usage))
         .route(USAGE_BATCHES_PATH, post(next_usage_batch))
+        .route(STATUS_PATH, get(get_status))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", "no such control path") })
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(DefaultBodyLimit::max(64 * 1024))

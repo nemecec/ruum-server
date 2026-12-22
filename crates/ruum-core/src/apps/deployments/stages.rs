@@ -320,6 +320,7 @@ fn static_spec(identity: WorkloadIdentity, image: StaticImage) -> WorkloadSpec {
             disk_bytes: 16 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     }
 }
 

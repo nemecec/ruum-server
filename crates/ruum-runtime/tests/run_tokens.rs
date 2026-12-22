@@ -108,6 +108,7 @@ fn spec_of(
             disk_bytes: 16 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     }
 }
 

@@ -836,6 +836,7 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
             disk_bytes: 64 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     let inst = w.driver.start(spec).await.unwrap();
     w.s.apps
@@ -925,6 +926,7 @@ async fn a_crash_that_was_replaced_still_rolls_back() {
                 disk_bytes: 64 * 1024 * 1024,
             },
             routes: Vec::new(),
+            egress_allow: None,
         };
         let store = w.s.apps.store();
         let ended = w.driver.start(spec(Step::Exit(1))).await.unwrap();
@@ -1003,6 +1005,7 @@ async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not(
             disk_bytes: 64 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     let inst = w.driver.start(spec).await.unwrap();
     w.s.apps
@@ -1059,6 +1062,7 @@ async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not(
                 disk_bytes: 64 * 1024 * 1024,
             },
             routes: Vec::new(),
+            egress_allow: None,
         })
         .await
         .unwrap();
@@ -1209,6 +1213,7 @@ async fn platform_stops_never_count_as_crashes() {
                 disk_bytes: 64 * 1024 * 1024,
             },
             routes: Vec::new(),
+            egress_allow: None,
         })
         .await
         .unwrap();

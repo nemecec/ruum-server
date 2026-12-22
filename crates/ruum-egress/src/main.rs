@@ -25,12 +25,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let opts = Options {
-        resolver: Arc::new(SystemResolver),
-        log: Arc::new(TracingLog),
-        #[cfg(feature = "test-hooks")]
-        test_public: None,
-    };
+    let opts = Options::new(Arc::new(SystemResolver), Arc::new(TracingLog));
     let running = match start(config, opts).await {
         Ok(r) => r,
         Err(e) => {

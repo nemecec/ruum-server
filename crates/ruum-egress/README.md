@@ -4,7 +4,10 @@ The only way from an app or build sandbox to the internet (decision 23, decision
 and section G, STEP3 "How an app runs" rule 2). A small Rust `CONNECT` proxy:
 
 - It identifies the app **by the network the connection comes from** (the source address inside
-  a registered subnet), never by a header or a credential that the app sends.
+  a registered subnet), never by a header or a credential that the app sends. On Kubernetes the
+  network is one pod's address, which the next pod can get, so there the request must also carry
+  the pod's credential ("Credentials and leases"). The credential can only refuse: it never names
+  another app.
 - It accepts `CONNECT host:port` only. Every other method gets `405`, so the proxy never sees a
   path, a query string, a header of the app's request or a body.
 - It checks the host against the network's `egress.allow`, resolves the name **once**, refuses
@@ -20,7 +23,7 @@ and section G, STEP3 "How an app runs" rule 2). A small Rust `CONNECT` proxy:
   which share one bucket of 600 a minute, 128 at once) only if the new socket takes it without
   waiting, and is closed in the accept loop. The socket is usually not yet known writable then,
   so the client usually sees a close, or a reset when its head was already sent. Such refusals are logged as one line per identity and 10 s with
-  `refused=<count>`, and counted as denied with that line.
+  `refused=<count>`; each one is counted as denied at once (backlog S-69).
 
 Plain `http://` is not proxied: an app that calls a plain HTTP API through the proxy gets `405`
 (absolute-form requests carry the path). UDP is not proxied at all.
@@ -34,6 +37,7 @@ Plain `http://` is not proxied: an app that calls a plain HTTP API through the p
 | `200 Connection Established` | The tunnel is open. |
 | `403` with `X-Ruum-Egress-Deny: <reason>` | The proxy refused. Reasons: `address`, `allow`, `port`, `unknown_source`, `limit`. |
 | `405` with `X-Ruum-Egress-Deny: method` | Not a `CONNECT` request. |
+| `407` with `X-Ruum-Egress-Deny: credential` | The network needs a credential and the request has none, or another pod's. The log line and the counters name no app. |
 | `400` | The request head is not a valid `CONNECT host:port` request (no deny header). |
 | `502` (no deny header) | The name did not resolve, or the checked address did not answer. |
 
@@ -52,9 +56,20 @@ request head, and counts it against that identity at once:
   `deny=unknown_source` at once and is closed.
 - `RUUM_EGRESS_MAX_CONNECTIONS` stays the last bound over all sources.
 
-So connections that send nothing (slowloris) use up only their own app's share, never the
-egress of other apps. Size `RUUM_EGRESS_MAX_CONNECTIONS` for the expected number of apps: each
-identity can hold up to `max_tunnels + 16` of it.
+- All identities of one tenant together hold at most `RUUM_EGRESS_MAX_TENANT_CONNECTIONS` (an
+  eighth of the global cap; backlog S-55). Above it: `deny=limit`.
+
+So connections that send nothing (slowloris) use up only their own app's share, and many apps of
+one tenant only their tenant's, never the egress of others.
+
+### Name lookups
+
+`getaddrinfo` blocks a thread, also after its request gave up. So a lookup holds a permit until its
+thread is free: `RUUM_EGRESS_MAX_LOOKUPS` in all, `RUUM_EGRESS_MAX_TENANT_LOOKUPS` per tenant
+(above it `deny=limit`; RUNTIME-6). The limits are provisional. A name is looked up as an absolute
+name, never with the pod's search list. A name without a dot and a name that ends in `svc`,
+`local`, `localhost` or `internal` gets `deny=address` before any lookup, so the answers do not
+tell which names of the cluster exist.
 
 ### Address rules (decision 0006 G point 1)
 
@@ -84,9 +99,14 @@ hex `0xa9fea9fe`, short forms `127.1`) and then checked like any answer. The pro
 
 ## Control listener
 
-A separate listener that app networks can never reach. `RUUM_EGRESS_CONTROL` is either
-`unix:/path/to/socket` (the normal case: a socket on a volume that only the server mounts) or
-`<loopback IP>:<port>`. The proxy refuses to start when the control address is on a network it
+A separate listener that app networks can never reach. `RUUM_EGRESS_CONTROL` is
+`unix:/path/to/socket` (the laptop: a socket on a volume that only the server mounts),
+`<loopback IP>:<port>`, or `tls://<IP>:<port>` (the cluster, card EGRESS-1): TLS 1.3 that takes
+only a client with a certificate of the authority in `RUUM_EGRESS_CONTROL_CLIENT_CA_FILE`, on a port
+of its own. The TLS listener closes a connection from a registered address before the handshake,
+and it takes only registrations of pods: each needs `credential_sha256` and `lease_secs`, and each
+removal names its tenant. `deploy/staging/egress-control-certs.sh` makes the certificates (the
+proxy's name is `ruum-egress-control`). The proxy refuses to start when the control address is on a network it
 also serves: a TCP control address must be loopback, and then the proxy listener must be on a
 specific address that is neither unspecified nor loopback.
 
@@ -122,11 +142,29 @@ driver uses the Docker network name or id).
   case and one trailing dot. The address rules still apply after the allow step.
 - `limits` is optional; each field may only lower the proxy's configured limit. Every value must
   be at least 1 (`0` is `400 invalid_request`).
+- `credential_sha256` (optional; 64 hex characters) and `lease_secs` (optional; 1 to 3600): see
+  "Credentials and leases".
 - Unknown fields are refused (`400`), so a misspelled `allow` never means "every host". So a
   new optional field needs a rollout order: upgrade the proxy first, then let the server send
   the field.
 - Answers: `204` (registered), `400 invalid_request`, `401 unauthorized`, `409 subnet_overlap`
-  (another id holds an overlapping subnet), `409 too_many_networks` (`RUUM_EGRESS_MAX_NETWORKS`).
+  (another id holds an overlapping subnet), `409 too_many_networks` (`RUUM_EGRESS_MAX_NETWORKS`),
+  `403 wrong_tenant` (the id holds a registration of another tenant).
+
+#### Credentials and leases
+
+A pod's address is free as soon as the pod ends, and the next pod may have another tenant (backlog
+I6-17). So a registration can carry the SHA-256 of a credential that only its pod has. Every
+request must send it: `Proxy-Authorization: Basic`, any user name, the credential as the
+password (`HTTPS_PROXY=http://ruum:<credential>@<proxy>:3128`; npm, Node.js and curl send it).
+
+- A registration of a single address with a credential takes the address from another such
+  registration: the newest one holds. The old one's open tunnels are closed. (Two pods never have
+  one credential, so whichever holds, neither pod runs as the other.) A network without a
+  credential never gives way (`409`).
+- With `lease_secs` the registration ends that long after its last `PUT`, with its tunnels. So a
+  registration that nobody knows of any more goes away (backlog S-86).
+- A `PUT` with the same id, subnet and credential renews it: open tunnels stay.
 
 Registrations live only in the proxy's memory. After a proxy restart every app gets
 `deny=unknown_source` until the runtime driver registers its networks again. The driver (or the
@@ -136,8 +174,15 @@ network Docker removed whose subnet it gave to a new network). The proxy fails c
 
 ### `DELETE /v1/networks/{id}`
 
-Removes the registration. `204` (also when it did not exist). Open tunnels of the network keep
-running until they end or hit a limit; new connections from the subnet get `unknown_source`.
+Removes the registration. `204` (also when it did not exist). With `?tenant=<uuid>` only that
+tenant's registration goes; another tenant's is `403 wrong_tenant` (backlog S-102). Open tunnels of
+a network without a credential keep running until they end or hit a limit; those of a pod close.
+New connections from the subnet get `unknown_source`.
+
+### `GET /v1/status`
+
+`{"instance": "<uuid>", "networks": 12}`: `instance` is new at each start of the proxy, so a caller
+that sees another value registers everything again.
 
 ### `GET /v1/usage`
 
@@ -163,7 +208,8 @@ Errors use the API's form: `{"error": {"code": "...", "message": "...", "hint": 
 | Variable | Default | Meaning |
 |---|---|---|
 | `RUUM_EGRESS_LISTEN` | `0.0.0.0:3128` | The proxy listener (the service port on app networks). |
-| `RUUM_EGRESS_CONTROL` | required | `unix:/path` or `<loopback IP>:<port>`. |
+| `RUUM_EGRESS_CONTROL` | required | `unix:/path`, `<loopback IP>:<port>` or `tls://<IP>:<port>`. |
+| `RUUM_EGRESS_CONTROL_CERT_FILE`, `RUUM_EGRESS_CONTROL_KEY_FILE`, `RUUM_EGRESS_CONTROL_CLIENT_CA_FILE` | required with `tls://` | PEM files: the listener's certificate and key (one file may hold both), and the authority of its clients. |
 | `RUUM_EGRESS_CONTROL_TOKEN_FILE` | required | The file with the control token (32 bytes or more). |
 | `RUUM_EGRESS_PORTS` | `443` | The ports a `CONNECT` may name, separated by commas. |
 | `EGRESS_DENY` | required, unless dev mode | The platform ranges and the host's public addresses: addresses or CIDR prefixes, separated by commas or spaces. An entry that does not parse stops the start. |
@@ -176,6 +222,9 @@ Errors use the API's form: `{"error": {"code": "...", "message": "...", "hint": 
 | `RUUM_EGRESS_CONNECT_TIMEOUT_SECS` | `10` | Resolving plus connecting to the upstream. |
 | `RUUM_EGRESS_MAX_NETWORKS` | `4096` | Registered networks at most. |
 | `RUUM_EGRESS_MAX_CONNECTIONS` | `4096` | Client connections at once, all sources together (the proxy's memory bound). Each identity also has its own cap of `max_tunnels + 16`, unknown sources 64 together. |
+| `RUUM_EGRESS_MAX_TENANT_CONNECTIONS` | an eighth of the line above | Client connections at once of one tenant. |
+| `RUUM_EGRESS_MAX_LOOKUPS` | `256` | Name lookups at once. |
+| `RUUM_EGRESS_MAX_TENANT_LOOKUPS` | an eighth of the line above | Name lookups at once of one tenant. |
 | `RUUM_EGRESS_LOG` | `info` | The log filter (`tracing` syntax). |
 
 The request head must arrive within 10 seconds and be at most 8 KiB.

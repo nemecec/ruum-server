@@ -3,7 +3,8 @@
 //! - [`api`]: the control interface types (the seam with the runtime driver, card R-2a).
 //! - [`policy`]: the `EgressPolicy` module border and its in-memory implementation.
 //! - [`addr`]: the address rules, `EGRESS_DENY`, host parsing.
-//! - [`proxy`]: the `CONNECT` listener; [`control`]: the control listener.
+//! - [`proxy`]: the `CONNECT` listener; [`credential`]: the credential of a pod's network.
+//! - [`control`]: the control listener; [`tls`]: its TLS form with client certificates.
 //! - [`conformance`]: the conformance suite (test builds only).
 
 pub mod addr;
@@ -11,10 +12,12 @@ pub mod allow;
 pub mod api;
 pub mod config;
 pub mod control;
+pub mod credential;
 pub mod limits;
 pub mod policy;
 pub mod proxy;
 pub mod resolver;
+pub mod tls;
 pub mod usage;
 
 #[cfg(feature = "test-hooks")]
@@ -24,6 +27,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::config::{Config, ControlAddr};
@@ -31,7 +35,11 @@ use crate::control::ControlState;
 use crate::policy::MemoryPolicy;
 use crate::proxy::{LogSink, ProxyState};
 use crate::resolver::Resolver;
+use crate::tls::ControlListener;
 use crate::usage::Usage;
+
+/// How often the tunnels of ended leases are closed. (An ended lease identifies nobody at once.)
+const LEASE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What [`start`] needs besides the configuration. The binary passes the system resolver and the
 /// `tracing` log; the conformance suite passes fakes.
@@ -43,6 +51,17 @@ pub struct Options {
     pub test_public: Option<SocketAddr>,
 }
 
+impl Options {
+    pub fn new(resolver: Arc<dyn Resolver>, log: Arc<dyn LogSink>) -> Options {
+        Options {
+            resolver,
+            log,
+            #[cfg(feature = "test-hooks")]
+            test_public: None,
+        }
+    }
+}
+
 /// A started proxy.
 pub struct Running {
     /// The proxy listener's address (the real port when the configuration asked for port 0).
@@ -52,23 +71,29 @@ pub struct Running {
     pub usage: Arc<Usage>,
     pub proxy_task: JoinHandle<()>,
     pub control_task: JoinHandle<()>,
+    /// Ends the registrations whose lease ran out.
+    pub lease_task: JoinHandle<()>,
 }
 
 impl Running {
     pub fn abort(&self) {
         self.proxy_task.abort();
         self.control_task.abort();
+        self.lease_task.abort();
     }
 }
 
 /// Binds both listeners and serves them. The binary's `main` and the suite both start here.
 pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
-    let policy = Arc::new(MemoryPolicy::new(
-        config.deny.clone(),
-        config.ports.clone(),
-        config.limits,
-        config.max_networks,
-    ));
+    let policy = Arc::new(
+        MemoryPolicy::new(
+            config.deny.clone(),
+            config.ports.clone(),
+            config.limits,
+            config.max_networks,
+        )
+        .with_tenant_limits(config.tenant_limits),
+    );
     #[cfg(feature = "test-hooks")]
     if let Some(a) = opts.test_public {
         policy.set_test_public(a);
@@ -79,8 +104,11 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         policy: policy.clone(),
         usage: usage.clone(),
         token: config.token.clone(),
+        instance: uuid::Uuid::now_v7(),
+        pods: matches!(config.control, ControlAddr::Tls(_)),
     };
     let app = control::router(control_state);
+    let mut control = config.control.clone();
     let control_task = match &config.control {
         ControlAddr::Unix(path) => {
             // A stale socket of an earlier run would stop the bind.
@@ -94,6 +122,18 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
                 std::fs::remove_file(path)?;
             }
             let l = UnixListener::bind(path)?;
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(l, app).await {
+                    tracing::error!("egress control listener failed: {e}");
+                }
+            })
+        }
+        ControlAddr::Tls(addr) => {
+            let tls = config.control_tls.as_ref().ok_or_else(|| {
+                std::io::Error::other("the TLS control listener has no certificates")
+            })?;
+            let l = ControlListener::bind(*addr, tls, policy.clone()).await?;
+            control = ControlAddr::Tls(l.addr());
             tokio::spawn(async move {
                 if let Err(e) = axum::serve(l, app).await {
                     tracing::error!("egress control listener failed: {e}");
@@ -121,9 +161,17 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         head_timeout: config.head_timeout,
         unknown: ProxyState::unknown_slots(),
         unknown_rate: ProxyState::unknown_rate(),
+        lookups: Arc::new(Semaphore::new(config.max_lookups)),
     });
     let max = config.max_connections;
     let proxy_task = tokio::spawn(proxy::serve(listener, state, max));
+    let leases = policy.clone();
+    let lease_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LEASE_CHECK).await;
+            leases.purge();
+        }
+    });
 
     tracing::info!(
         listen = %proxy_addr,
@@ -140,10 +188,11 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
     }
     Ok(Running {
         proxy_addr,
-        control: config.control,
+        control,
         policy,
         usage,
         proxy_task,
         control_task,
+        lease_task,
     })
 }

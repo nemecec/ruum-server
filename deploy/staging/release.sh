@@ -32,8 +32,8 @@
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
-#      ops/error-log-check.sh, ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
-#      the real cluster; a probe that fails fails the release), ops/report-replicas-check.sh or
+#      ops/error-log-check.sh, ops/egress-check.sh (card EGRESS-1), ops/runtime-api-check.sh (card
+#      RT-DEPLOY: the runtime API on the real cluster; a probe that fails fails the release), ops/report-replicas-check.sh or
 #      ops/report-edge-check.sh (the last two need STG_SMOKE_REPORT_HOST in secrets.env;
 #      their SKIP stops the release): a check that crashed prints no FAIL line);
 #      status.sh --netpol;
@@ -666,6 +666,7 @@ skips="$(grep -E '^SKIP report (replicas|edge): ' < <(tr -d '\r' <"$out") || tru
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$' \
+  '^egress-check: (all checks passed( \(app path BLOCKED\))?|the internet of apps and builds is off)$' \
   '^report replicas: all checks passed$' '^report edge: all checks passed$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
@@ -676,6 +677,12 @@ done
 # on staging"): until then the release says so; with STG_SMOKE_RTAPI_CALLER_HOST it is required.
 if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
+fi
+# The internet of apps (card EGRESS-1): the release says when a part was not tested, or is off.
+if grep -qx 'egress-check: all checks passed (app path BLOCKED)' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: no app with an npm dependency and an egress.allow list was tested (no STG_SMOKE_EGRESS_HOST; the person's step in README \"Internet for apps and builds\")" >&2
+elif grep -qx 'egress-check: the internet of apps and builds is off' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: apps and builds have no internet: egress.control is false in charts/ruum (README \"Internet for apps and builds\")" >&2
 fi
 # A log of the gateway that is not complete proves less, but it is no failure (an app can make the
 # gateway log a lot; card REPORT-6): the release says so.

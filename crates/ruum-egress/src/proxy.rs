@@ -22,7 +22,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::addr::{BadHost, Host, canonical, parse_host};
 use crate::api::{DENY_HEADER, DenyReason, WorkloadIdentity};
-use crate::limits::{ConnectionPermit, LimitConfig, LimitState};
+use crate::credential::proxy_credential_ok;
+use crate::limits::{ConnectionPermit, LimitConfig, LimitState, TenantPermit};
 use crate::policy::{Decision, EgressPolicy, Identified};
 use crate::resolver::Resolver;
 use crate::usage::Usage;
@@ -59,6 +60,8 @@ pub struct ProxyState {
     pub unknown: Arc<Semaphore>,
     /// The token bucket of [`UNKNOWN_RATE`] (see [`ProxyState::unknown_rate`]).
     pub unknown_rate: Arc<LimitState>,
+    /// Name lookups at once, all tenants together ([`crate::limits::MAX_LOOKUPS`]).
+    pub lookups: Arc<Semaphore>,
 }
 
 impl ProxyState {
@@ -236,13 +239,16 @@ impl Ctx {
 
 async fn deny<S: AsyncWrite + Unpin>(state: &ProxyState, ctx: &Ctx, client: &mut S, r: DenyReason) {
     let status = r.status();
-    let text = if status == 405 {
-        "Method Not Allowed"
-    } else {
-        "Forbidden"
+    let (text, more) = match status {
+        405 => ("Method Not Allowed", ""),
+        407 => (
+            "Proxy Authentication Required",
+            "Proxy-Authenticate: Basic realm=\"ruum-egress\"\r\n",
+        ),
+        _ => ("Forbidden", ""),
     };
     let answer = format!(
-        "HTTP/1.1 {status} {text}\r\n{DENY_HEADER}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {text}\r\n{DENY_HEADER}: {}\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n",
         r.as_str()
     );
     let _ = client.write_all(answer.as_bytes()).await;
@@ -282,8 +288,9 @@ fn fixed_deny(r: DenyReason) -> String {
     )
 }
 
-/// A connection over the rate: writes the sampled log line (and adds its refusals to the usage
-/// counters) when `report` says so, and returns the fixed answer. Nothing here waits.
+/// A connection over the rate: counts it (each one at once, so a flood that stops leaves no
+/// refusal uncounted: backlog S-69), writes the sampled log line when `report` says so, and
+/// returns the fixed answer. Nothing here waits.
 fn over_rate(
     state: &ProxyState,
     peer: SocketAddr,
@@ -295,10 +302,10 @@ fn over_rate(
     } else {
         DenyReason::UnknownSource
     };
+    if let Some(w) = &who {
+        state.usage.add_denied(&w.identity);
+    }
     if let Some(n) = report {
-        if let Some(w) = &who {
-            state.usage.add_denied_many(&w.identity, n);
-        }
         let ctx = Ctx {
             start: Instant::now(),
             source: canonical(peer.ip()),
@@ -354,8 +361,8 @@ pub enum Admission {
     /// The connection holds a slot: its identity's connection slot, or one of the unknown
     /// sources' slots (`who` is `None`).
     Admitted { who: Option<Identified>, slot: Slot },
-    /// No slot was free: the identity holds `max_tunnels + PENDING_ALLOWANCE` connections, or
-    /// the unknown sources hold [`MAX_UNKNOWN_CONNECTIONS`]. The connection is refused at once,
+    /// No slot was free: the identity holds `max_tunnels + PENDING_ALLOWANCE` connections, its
+    /// tenant holds its share ([`crate::limits::TenantLimits`]), or the unknown sources hold [`MAX_UNKNOWN_CONNECTIONS`]. The connection is refused at once,
     /// without waiting for its head.
     Full { who: Option<Identified> },
     /// The connection rate is used up (the identity's bucket, or [`UNKNOWN_RATE`]): refused
@@ -370,7 +377,7 @@ pub enum Admission {
 
 /// The slot an admitted connection holds until it closes.
 pub enum Slot {
-    Identity(ConnectionPermit),
+    Identity(ConnectionPermit, TenantPermit),
     Unknown(OwnedSemaphorePermit),
 }
 
@@ -388,13 +395,16 @@ pub fn admit(state: &ProxyState, peer: SocketAddr) -> Admission {
         return Admission::OverRate { who, report };
     }
     match who {
-        Some(w) => match w.limit_state.try_open_connection(&w.limits) {
-            Some(p) => Admission::Admitted {
-                who: Some(w),
-                slot: Slot::Identity(p),
-            },
-            None => Admission::Full { who: Some(w) },
-        },
+        Some(w) => {
+            let own = w.limit_state.try_open_connection(&w.limits);
+            match own.and_then(|p| Some((p, w.tenant.try_open_connection()?))) {
+                Some((p, t)) => Admission::Admitted {
+                    who: Some(w),
+                    slot: Slot::Identity(p, t),
+                },
+                None => Admission::Full { who: Some(w) },
+            }
+        }
         None => match state.unknown.clone().try_acquire_owned() {
             Ok(p) => Admission::Admitted {
                 who: None,
@@ -464,6 +474,15 @@ where
     let Some(who) = ctx.who.clone() else {
         return deny(state, &ctx, &mut client, DenyReason::UnknownSource).await;
     };
+    // The credential of a pod's network: another pod may have the address by now (I6-17). It can
+    // only refuse, never name another app. A request without it is nobody's, so neither the log
+    // nor the counters name the app.
+    if let Some(want) = &who.credential
+        && !proxy_credential_ok(&head_text, want)
+    {
+        ctx.who = None;
+        return deny(state, &ctx, &mut client, DenyReason::Credential).await;
+    }
 
     // 2. CONNECT only: the proxy never sees a path or a query string.
     if method != "CONNECT" {
@@ -507,7 +526,11 @@ where
     let resolved = match &host {
         Host::Ip(ip) => vec![*ip],
         Host::Name(name) => {
-            match tokio::time::timeout_at(deadline, state.resolver.resolve(name)).await {
+            // The permit goes with the lookup, not with this request (RUNTIME-6).
+            let Some(lookup) = who.tenant.try_lookup(&state.lookups) else {
+                return deny(state, &ctx, &mut client, DenyReason::Limit).await;
+            };
+            match tokio::time::timeout_at(deadline, state.resolver.resolve(name, lookup)).await {
                 Ok(Ok(a)) if !a.is_empty() => a,
                 _ => return plain(state, &ctx, &mut client, 502).await,
             }
@@ -566,11 +589,19 @@ where
             return;
         }
     }
+    let gone = who.gone.clone();
     let (up, down) = relay(
         client,
         upstream,
         who.limits.idle_timeout,
         who.limits.max_lifetime,
+        async move {
+            match gone {
+                // Nothing is ever sent: this ends when the registration does.
+                Some(mut g) => while g.changed().await.is_ok() {},
+                None => std::future::pending().await,
+            }
+        },
         |n| usage.add_bytes(&identity, n, 0),
         |n| usage.add_bytes(&identity, 0, n),
     )
@@ -581,13 +612,14 @@ where
         .tunnel(&ctx.record(200, None, early_up + up, down));
 }
 
-/// Copies both ways until both sides close, an error, the idle timeout or the lifetime. Returns
-/// the bytes up (client to upstream) and down.
+/// Copies both ways until both sides close, an error, the idle timeout, the lifetime or the end
+/// of `gone`. Returns the bytes up (client to upstream) and down.
 pub async fn relay<C, U>(
     client: C,
     upstream: U,
     idle: Duration,
     lifetime: Duration,
+    gone: impl Future<Output = ()>,
     on_up: impl Fn(u64),
     on_down: impl Fn(u64),
 ) -> (u64, u64)
@@ -623,6 +655,7 @@ where
     tokio::select! {
         _ = pumps => {}
         _ = watchdog => {}
+        _ = gone => {}
         _ = tokio::time::sleep_until(start + lifetime) => {}
     }
     let _ = cw.shutdown().await;
@@ -654,5 +687,112 @@ where
         on_bytes(n as u64);
         w.write_all(&buf[..n]).await?;
         touch();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addr::DenyList;
+    use crate::api::{Environment, NetworkRegistration};
+    use crate::limits::{LookupPermit, TenantLimits};
+    use crate::policy::MemoryPolicy;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    /// A name server that never answers: each lookup keeps its permit, as the thread of a
+    /// blocked `getaddrinfo` does, after the request gave up.
+    #[derive(Default)]
+    struct Stuck(Mutex<Vec<LookupPermit>>);
+
+    #[async_trait::async_trait]
+    impl Resolver for Stuck {
+        async fn resolve(&self, _: &str, permit: LookupPermit) -> io::Result<Vec<IpAddr>> {
+            self.0.lock().unwrap().push(permit);
+            std::future::pending().await
+        }
+    }
+
+    /// RUNTIME-6: the lookups that one tenant leaves behind are bounded, whichever of its apps
+    /// asks, and the other tenants still get theirs.
+    #[tokio::test]
+    async fn stuck_lookups_of_one_tenant_are_bounded() {
+        let share = TenantLimits {
+            connections: 100,
+            lookups: 3,
+        };
+        let policy = MemoryPolicy::new(DenyList::default(), vec![443], LimitConfig::default(), 16)
+            .with_tenant_limits(share);
+        let policy = Arc::new(policy);
+        let (t1, t2) = (Uuid::now_v7(), Uuid::now_v7());
+        let register = |i: usize, tenant: Uuid| {
+            let reg = NetworkRegistration {
+                subnet: format!("10.0.0.{i}/32"),
+                identity: WorkloadIdentity {
+                    tenant,
+                    app: Uuid::now_v7(),
+                    deployment: Uuid::now_v7(),
+                    environment: Environment::Live,
+                },
+                allow: None,
+                limits: None,
+                credential_sha256: None,
+                lease_secs: None,
+            };
+            policy.register(&format!("n{i}"), &reg).unwrap();
+        };
+        for (i, tenant) in [t1, t1, t2].into_iter().enumerate() {
+            register(i, tenant);
+        }
+        let resolver = Arc::new(Stuck::default());
+        let state = Arc::new(ProxyState {
+            policy: policy.clone(),
+            resolver: resolver.clone(),
+            usage: Arc::new(Usage::new()),
+            log: Arc::new(MemoryLog::default()),
+            connect_timeout: Duration::from_millis(50),
+            head_timeout: Duration::from_secs(5),
+            unknown: ProxyState::unknown_slots(),
+            unknown_rate: ProxyState::unknown_rate(),
+            lookups: Arc::new(Semaphore::new(16)),
+        });
+        let ask = |app: u8| {
+            let state = state.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(4096);
+                let peer = SocketAddr::from(([10, 0, 0, app], 40000));
+                let head = b"CONNECT slow.example.net:443 HTTP/1.1\r\n\r\n";
+                client.write_all(head).await.unwrap();
+                handle(&state, peer, server).await;
+                let mut answer = String::new();
+                client.read_to_string(&mut answer).await.unwrap();
+                answer
+            }
+        };
+        for app in [0, 1, 0] {
+            let a = ask(app).await;
+            assert!(a.starts_with("HTTP/1.1 502 "), "app {app}: {a}");
+        }
+        for app in [0, 1] {
+            let a = ask(app).await;
+            assert!(a.contains("X-Ruum-Egress-Deny: limit"), "app {app}: {a}");
+        }
+        assert!(ask(2).await.starts_with("HTTP/1.1 502 "), "another tenant");
+        assert_eq!(resolver.0.lock().unwrap().len(), 4);
+        // Leaving and coming back gives no new share (Kimi review of EGRESS-1, finding 4).
+        for i in [0, 1] {
+            policy.unregister(&format!("n{i}"), None).unwrap();
+        }
+        policy.purge();
+        register(0, t1);
+        register(1, t1);
+        let a = ask(0).await;
+        assert!(
+            a.contains("X-Ruum-Egress-Deny: limit"),
+            "registered again: {a}"
+        );
+        // The threads come back, and so does the share.
+        resolver.0.lock().unwrap().clear();
+        assert!(ask(1).await.starts_with("HTTP/1.1 502 "));
     }
 }

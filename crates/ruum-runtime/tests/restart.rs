@@ -34,7 +34,7 @@ impl EgressRegistry for Recording {
             .push(format!("put {}", n.network));
         Ok(())
     }
-    async fn unregister(&self, network: &str) -> Result<(), RuntimeError> {
+    async fn unregister(&self, network: &str, _: Option<TenantId>) -> Result<(), RuntimeError> {
         self.calls.lock().unwrap().push(format!("delete {network}"));
         Ok(())
     }
@@ -68,6 +68,7 @@ fn spec(h: &Harness, identity: WorkloadIdentity) -> WorkloadSpec {
             disk_bytes: 16 * 1024 * 1024,
         },
         routes: vec![Route::EgressProxy, Route::InternalGateway],
+        egress_allow: None,
     }
 }
 
