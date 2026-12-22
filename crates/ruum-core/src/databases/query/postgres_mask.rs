@@ -552,8 +552,10 @@ pub struct Footprint {
     derived: bool,
     /// A view definition that is `select * from ...` and gives its columns no names of its own.
     star: bool,
-    /// The tables that a view definition reads ([`Footprint::of_view`] only). Such a name in an
-    /// expression can be the whole row, also when a column has the name too.
+    /// A view definition ([`Footprint::of_view`]).
+    view: bool,
+    /// The tables that a view definition reads. Such a name in an expression can be the whole row,
+    /// also when a column has the name too.
     row_tables: HashSet<String>,
 }
 
@@ -948,12 +950,14 @@ impl Footprint {
         }
         let mut f = Footprint {
             fold,
+            view: true,
             derived: ts.iter().filter(|t| t.is_kw("SELECT")).count() != 1,
             ..Footprint::default()
         };
         f.read_names(&ts, tables);
-        f.row_tables = (0..ts.len())
-            .filter(|&i| !in_expression(&ts, i))
+        let from = ts.iter().position(|t| t.is_kw("FROM"));
+        f.row_tables = (from.unwrap_or(ts.len())..ts.len())
+            .filter(|&i| ts[i - 1] != T::Period && ts.get(i + 1) != Some(&T::Period))
             .filter_map(|i| tables.table_name(&ts[i].name(fold)?))
             .collect();
         f.all = f.refs_in(&ts, tables);
@@ -1239,11 +1243,17 @@ impl Footprint {
                 continue;
             }
             // A table, an alias or a CTE name; else a column.
+            // In a view, `people AS mark` in the select list is the row too (Kimi's re-check of
+            // PRIV-1); `FROM people AS p` stays a table.
+            let expression = in_expression(ts, i)
+                || (self.view
+                    && next.is_some_and(|t| t.is_kw("AS"))
+                    && in_expression(&ts[..=i], i));
             let is_table = tables.table_name(&name).is_some() && !tables.has_column(&name);
             if is_table || self.alias(&name).is_some() {
                 // A table or alias in an expression is its whole row (`p::text`,
                 // `row_to_json(p)`, `select p`): every column of it (review-Q-2-2 P-3, P-4).
-                if in_expression(ts, i) {
+                if expression {
                     refs.push(Ref::Whole(Some(name)));
                 }
                 i += 1;
@@ -1252,7 +1262,7 @@ impl Footprint {
             // A column named like a table counts as both (stricter). `people::text` in a view is the
             // row of `people`, unless `people` has a column `people` (Kimi review of PRIV-1,
             // finding 2).
-            if in_expression(ts, i)
+            if expression
                 && tables
                     .table_name(&name)
                     .is_some_and(|t| self.row_tables.contains(&t))

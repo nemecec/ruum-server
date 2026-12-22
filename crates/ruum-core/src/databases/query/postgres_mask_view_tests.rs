@@ -23,8 +23,9 @@ fn view_classes(
         ("teams", "id", N),
         ("teams", "label", N),
         ("teams", "since", N),
-        // A column with the name of a table.
+        // Columns with the name of a table.
         ("teams", "people", N),
+        ("people", "people", N),
     ] {
         m.add(t, c, k);
     }
@@ -67,10 +68,26 @@ fn a_view_column_computed_from_a_restricted_one_is_restricted_for_the_public() {
             &["id", "j"],
             &[N, S],
         ),
+        // As Postgres writes it back (`people.*`), and as a person writes it.
         (
             " SELECT md5((people.*)::text) AS a, md5(people::text) AS b, id FROM people;",
             &["a", "b", "id"],
             &[S, S, N],
+        ),
+        (
+            " SELECT people.*::people AS a, id FROM people;",
+            &["a", "id"],
+            &[S, N],
+        ),
+        (
+            " SELECT id, people AS a FROM people;",
+            &["id", "a"],
+            &[N, S],
+        ),
+        (
+            " SELECT people AS a, t.id FROM (people JOIN teams t ON ((t.id = 1)));",
+            &["a", "id"],
+            &[S, N],
         ),
         // The same name as a column of a table that the view reads alone.
         (" SELECT people AS head FROM teams;", &["head"], &[N]),
@@ -162,8 +179,8 @@ fn restricted_views_read_sqlite_statements() {
         ),
         (
             "create view v as select * from people",
-            &["id", "team", "email"],
-            &[N, N, P],
+            &["id", "team", "email", "people"],
+            &[N, N, P, N],
         ),
         // New names for the columns of a `*`: the names say nothing.
         (
