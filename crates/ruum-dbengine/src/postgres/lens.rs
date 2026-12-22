@@ -987,6 +987,43 @@ async fn view_definitions(conn: &mut PgConnection) -> Result<HashMap<String, Str
         .collect())
 }
 
+/// The views of `public` with their columns and definitions
+/// ([`crate::DatabaseEngine::view_definitions`]). `conn` is a connection of its own: the search
+/// path stays changed.
+pub(crate) async fn view_columns_and_definitions(
+    conn: &mut PgConnection,
+) -> Result<Vec<ViewDefinition>, EngineError> {
+    let mut definitions = view_definitions(conn).await?;
+    let rows = sqlx::query(
+        "select c.relname::pg_catalog.text as name,
+                pg_catalog.array_agg(a.attname::pg_catalog.text order by a.attnum) as columns
+           from pg_catalog.pg_class c
+           join pg_catalog.pg_attribute a on a.attrelid operator(pg_catalog.=) c.oid
+          where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+            and c.relkind operator(pg_catalog.=) 'v'::pg_catalog.\"char\"
+            and a.attnum operator(pg_catalog.>) 0
+            and not a.attisdropped
+          group by c.relname",
+    )
+    .persistent(false)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| internal("read the columns of the views", e))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let name: String = r.get("name");
+            Some(ViewDefinition {
+                // A view that came between the two reads has no definition here. Its columns are
+                // not confirmed yet, so they count as `personal` anyway.
+                sql: definitions.remove(&name)?,
+                columns: r.get("columns"),
+                name,
+            })
+        })
+        .collect())
+}
+
 /// Whether an error of a statement that rebuilds a view means "this view cannot be rebuilt over
 /// the lens" (an undefined function, operator, type or column, a type that does not fit, a
 /// feature that Postgres does not support here) and not a failure of the connection.
