@@ -357,6 +357,35 @@ export class UserTokenVerifier {
   }
 }
 
+/**
+ * Whether a verified request comes from Ruum's job scheduler: a scheduled job of this app itself
+ * (`jobs` in `app.yaml`). The path of a job is an ordinary path of the app, so whoever may use the
+ * app can call it: check this first in the handler of every job, and refuse every other caller.
+ *
+ * It reads the verified claims only: `actor` is `app`, `sub` is the app that the token is for (`aud`),
+ * and nothing says that the call came through a binding or for somebody (`api`, `scopes`,
+ * `on_behalf_of`, `chain`). A person, an agent, a partner and another app never pass. Previews
+ * run no jobs, so it is always `false` there. `false` for a missing user.
+ *
+ * @example
+ * if (url.pathname === "/jobs/report") {
+ *   if (!isOwnJob(user)) return forbidden();
+ *   await writeReport();
+ * }
+ */
+export function isOwnJob(user: RuumUser | null | undefined): boolean {
+  const c = user?.claims;
+  if (!c) return false;
+  return (
+    c["actor"] === "app" &&
+    c["env"] === "live" &&
+    isString(c["sub"]) &&
+    CHAIN_APP.test(c["sub"]) &&
+    c["sub"] === c["aud"] &&
+    !["api", "scopes", "on_behalf_of", "chain"].some((k) => hasOwn(c, k))
+  );
+}
+
 let defaultVerifier: UserTokenVerifier | null = null;
 /** One verifier (and so one key set and one refresh rate limit) per config object. */
 const verifiers = new WeakMap<VerifierConfig, UserTokenVerifier>();

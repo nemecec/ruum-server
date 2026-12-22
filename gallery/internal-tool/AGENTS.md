@@ -43,6 +43,29 @@ safe.
 - If the app needs a key of another service, declare it under `secrets` in `app.yaml`; a person
   with `manage` enters the value in Ruum.
 
+## Scheduled jobs
+
+- An app with a server (`runtime: node22`) can have jobs: `jobs` in `app.yaml` calls a path of the app
+  on a schedule (cron, UTC), at most every 5 minutes. The path is an ordinary path: everybody who
+  may use the app can call it.
+- So the handler of every job checks the caller first and refuses all others with `403`:
+
+  ```js
+  import { isOwnJob } from "@ruum/app";
+
+  if (req.method === "POST" && url.pathname === "/jobs/report") {
+    if (!isOwnJob(user)) return send(res, 403, "text/plain; charset=utf-8", "Only the scheduler.\n");
+    await writeReport();
+    return send(res, 200, "text/plain; charset=utf-8", "ok\n");
+  }
+  ```
+
+  `user` is the verified user of `withRuumUser`. Do not check `user.actor` alone: other apps have
+  the same one.
+- A failed run is not repeated, and a run past its timeout may overlap with the next one. Write the job
+  so that it does what is left to do.
+- Previews run no jobs.
+
 ## Previews and publishing
 
 - Every deploy makes a **preview** first: its own address, a masked branch of the database

@@ -45,7 +45,7 @@ The manifest of a web app: the file `app.yaml` at the root of a deployment archi
 | `health` | object |  | The path the platform calls before a deployment takes traffic (server runtimes). Default `/`. A `2xx` or `3xx` within 30 s passes. |
 | `health.path` | string |  |  |
 | `health.timeout_seconds` | integer |  |  |
-| `jobs` | object |  | Scheduled jobs (decision 21): the scheduler calls the path on schedule (cron, UTC) through the internal gateway, with a user token whose `actor` is the app itself. At most one run of a job at a time; a run that is still going skips the next one; a suspended app runs no jobs. Previews run no jobs. |
+| `jobs` | object |  | Scheduled jobs (decision 21): the scheduler calls the path on schedule (cron, UTC) through the internal gateway, with a user token whose `actor` is `app` and whose `sub` is the app itself. The path is an ordinary path of the app that everybody who may use the app can call, so the app checks that token (`isOwnJob` of the SDK). At most one run of a job at a time; a run that is still going skips the next one; a suspended app runs no jobs. Previews run no jobs. |
 | `jobs.<name>.path` | string | yes |  |
 | `jobs.<name>.schedule` | string | yes |  |
 | `jobs.<name>.timeout_seconds` | integer |  |  |

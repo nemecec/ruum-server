@@ -69,6 +69,13 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   deadline, the caller gets `503 unavailable` ("the called app is starting", with
   `Retry-After`) or `504 unavailable` with `hint: upstream_timeout`. Give a call to another
   app a client timeout longer than the deadline, for example 35 s.
+- **The path of a scheduled job is an ordinary path.** The scheduler sends `POST <path>` (`jobs` in
+  `app.yaml`) with a `Ruum-User` whose `actor` is `app` and whose `sub` is the app itself (the same value
+  as `aud`), without `api`, `scopes`, `on_behalf_of` and `chain`. Everybody who may use the app can
+  call the same path, with their own token. So the app checks the caller in the handler of each
+  job and refuses all others: `isOwnJob(user)` of the Node SDK, or the same rule in another
+  language. `actor: app` alone is not enough: a call from another app has it too, with that app's
+  `sub`.
 - **App tokens never work against the REST API** (another `aud` and `typ`), and API tokens never
   work against the runtime API.
 
