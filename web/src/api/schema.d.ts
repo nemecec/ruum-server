@@ -810,7 +810,7 @@ export interface paths {
         };
         /**
          * Changes made by an agent
-         * @description The journal entries where the agent is the actor, newest first. The owner of the agent or a tenant admin. Agents (also the agent itself) get `403` or `404`.
+         * @description The journal entries where the agent is the actor, newest first. An entry of a grant to an email address has the address only for callers who may see it (`ShownGranteeEmail`). The owner of the agent or a tenant admin. Agents (also the agent itself) get `403` or `404`.
          */
         get: operations["listAgentActivity"];
         put?: never;
@@ -5890,9 +5890,21 @@ export interface components {
              * @enum {string}
              */
             type: "email";
+            /** Format: email */
+            email: string;
+        };
+        /** @description Who has the role, as an answer shows it (`Grantee` is the form of the requests). */
+        ShownGrantee: components["schemas"]["GranteeUser"] | components["schemas"]["ShownGranteeEmail"] | components["schemas"]["GranteeTenantMembers"];
+        /** @description A person by email, as an answer shows it (see `GranteeEmail`). */
+        ShownGranteeEmail: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "email";
             /**
              * Format: email
-             * @description Required in requests (`422 validation_failed` without it). In answers that list or change grants, and in the changes feed, it is there only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ "type": "email" }`: somebody is invited, not who.
+             * @description Only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ "type": "email" }`: somebody is invited, not who. The entries of the changes feed (`listChanges`) and of `listAgentActivity` follow the rule of the node. The answer to `addGrant` and `addAppRoleGrant` repeats the address that the caller sent.
              */
             email?: string;
         };
@@ -5907,7 +5919,7 @@ export interface components {
         Grant: {
             id: components["schemas"]["Uuid"];
             node_id: components["schemas"]["Uuid"];
-            grantee: components["schemas"]["Grantee"];
+            grantee: components["schemas"]["ShownGrantee"];
             role: components["schemas"]["Role"];
             /** @description The ancestor that holds the grant, or `null` for a direct grant. */
             inherited_from: components["schemas"]["Uuid"] | null;
@@ -7251,7 +7263,7 @@ export interface components {
             id: components["schemas"]["Uuid"];
             app_id: components["schemas"]["Uuid"];
             role: components["schemas"]["AppRoleName"];
-            grantee: components["schemas"]["Grantee"];
+            grantee: components["schemas"]["ShownGrantee"];
             granted_by: components["schemas"]["ActorPair"];
             created_at: components["schemas"]["Timestamp"];
         };

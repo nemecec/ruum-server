@@ -23,6 +23,10 @@ fn view_classes(
         ("teams", "id", N),
         ("teams", "label", N),
         ("teams", "since", N),
+        ("safe", "id", N),
+        ("safe", "note", N),
+        ("secrets", "id", N),
+        ("secrets", "note", P),
         // Columns with the name of a table.
         ("teams", "people", N),
         ("people", "people", N),
@@ -128,6 +132,65 @@ fn a_view_column_computed_from_a_restricted_one_is_restricted_for_the_public() {
             &["label"],
             &[N],
         ),
+        // A function in FROM with the name of a table (review of PRIV-1): the column is not the one
+        // of the table.
+        (
+            " SELECT p.id, teams.label FROM people p, LATERAL substr(p.email, 3) teams(label);",
+            &["id", "label"],
+            &[P, P],
+        ),
+        (
+            " SELECT p.id, teams.label FROM (people p CROSS JOIN LATERAL \
+             unnest(string_to_array(p.email, '@'::text)) WITH ORDINALITY teams(label, n));",
+            &["id", "label"],
+            &[P, P],
+        ),
+        (
+            " SELECT p.id, teams.teams FROM people p, LATERAL substr(p.email, 3) AS teams;",
+            &["id", "x"],
+            &[P, P],
+        ),
+        // A function over plain columns, and one in WHERE, change nothing.
+        (
+            " SELECT t.id, x.label FROM teams t, LATERAL substr(t.label, 3) x(label);",
+            &["id", "label"],
+            &[N, N],
+        ),
+        (
+            " SELECT p.id FROM people p WHERE (lower(p.email) = 'x'::text) ORDER BY (abs(p.id));",
+            &["id"],
+            &[N],
+        ),
+        // Quoted aliases that differ only in case (Kimi's second review of PRIV-1).
+        (
+            " SELECT \"PA\".id, \"PA\".people AS ref, \"PA\".email AS e \
+             FROM (teams \"Pa\" JOIN people \"PA\" ON (true));",
+            &["id", "ref", "e"],
+            &[N, N, P],
+        ),
+        (
+            " SELECT \"PA\".note AS n, \"Pa\".note AS m \
+             FROM (safe \"Pa\" JOIN secrets \"PA\" ON (true));",
+            &["n", "m"],
+            &[P, N],
+        ),
+        // A quoted alias in lower case is the unquoted one.
+        (
+            " SELECT p.note AS n FROM (secrets \"p\" JOIN safe s ON (true));",
+            &["n"],
+            &[P],
+        ),
+        // One name for two relations: the strictest of them.
+        (
+            " SELECT s.id, x.note FROM safe s, LATERAL ( SELECT s.note FROM secrets s) x;",
+            &["id", "note"],
+            &[P, P],
+        ),
+        (
+            " SELECT safe.id, x.note FROM secrets safe, LATERAL ( SELECT safe.note FROM safe) x;",
+            &["id", "note"],
+            &[P, P],
+        ),
         // A column that the server does not know counts as restricted.
         (" SELECT id, fresh AS f FROM teams;", &["id", "f"], &[N, P]),
     ];
@@ -182,6 +245,12 @@ fn restricted_views_read_sqlite_statements() {
             &["id", "team", "email", "people"],
             &[N, N, P, N],
         ),
+        // SQLite takes a literal after a point for a column name.
+        (
+            "create view v as select people.'email' as a, id from people",
+            &["a", "id"],
+            &[P, P],
+        ),
         // New names for the columns of a `*`: the names say nothing.
         (
             "create view v(email, id, x, y) as select * from people",
@@ -197,12 +266,29 @@ fn restricted_views_read_sqlite_statements() {
 
 #[test]
 fn too_much_text_to_read_restricts_every_column() {
-    let long = "x".repeat(MAX_VIEW_BYTES_READ);
+    let long = "x".repeat(VIEW_LIMITS.bytes);
     let sql = format!(" SELECT label FROM teams WHERE label <> '{long}';");
     assert_eq!(
         view_classes(EngineKind::Postgres, &sql, &["label"], &[]),
         [P]
     );
+}
+
+/// The engine gives the published views without text when they are over the limits: every column that
+/// the server knows of them is restricted, and nothing else changes.
+#[test]
+fn a_view_that_was_not_read_has_only_restricted_columns() {
+    for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
+        let mut m = ClassMap::default();
+        m.add("v", "a", N);
+        m.add("v", "b", S);
+        m.add("teams", "label", N);
+        let names: HashSet<String> = ["v".to_string(), "teams".to_string()].into();
+        m.restrict_views(engine, &[ViewDefinition::unread("v".into())], &names);
+        let class = |t, c| m.class(t, c).unwrap();
+        assert_eq!([class("v", "a"), class("v", "b")], [P, S]);
+        assert_eq!(class("teams", "label"), N);
+    }
 }
 
 /// The second lock: no cell of a public answer holds a pseudonym, whatever the class says.

@@ -208,6 +208,37 @@ impl SpiceDbAuthz {
             .map_err(|e| engine_error(path, e))?;
         Self::json_of(res, path).await
     }
+
+    async fn read_relationships(&self, body: Value) -> Result<Vec<Relationship>> {
+        let res = self
+            .http
+            .post(format!("{}/v1/relationships/read", self.base))
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| engine_error("read", e))?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| engine_error("read", e))?;
+        if !status.is_success() {
+            return Err(engine_error("read", format!("{status}: {text}")));
+        }
+        // The gateway streams one JSON object per line: `{"result": {...}}` or `{"error": ...}`.
+        let mut out = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).map_err(|e| engine_error("read", e))?;
+            if let Some(err) = v.get("error") {
+                return Err(engine_error("read", err));
+            }
+            let r = v
+                .get("result")
+                .and_then(|r| r.get("relationship"))
+                .and_then(relationship_from)
+                .ok_or_else(|| engine_error("read", line))?;
+            out.push(r);
+        }
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -300,40 +331,42 @@ impl Authz for SpiceDbAuthz {
     }
 
     async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {
-        let res = self
-            .http
-            .post(format!("{}/v1/relationships/read", self.base))
-            .bearer_auth(&self.key)
-            .json(&json!({
-                "consistency": self.consistency(None),
-                "relationshipFilter": {
-                    "resourceType": object.object_type,
-                    "optionalResourceId": object.object_id,
+        self.read_relationships(json!({
+            "consistency": self.consistency(None),
+            "relationshipFilter": {
+                "resourceType": object.object_type,
+                "optionalResourceId": object.object_id,
+            },
+        }))
+        .await
+    }
+
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        self.read_relationships(json!({
+            "consistency": self.consistency(None),
+            "relationshipFilter": {
+                "resourceType": object_type,
+                "optionalResourceId": object_id.unwrap_or_default(),
+                "optionalRelation": relation,
+                "optionalSubjectFilter": {
+                    "subjectType": subject.object.object_type,
+                    "optionalSubjectId": subject.object.object_id,
+                    // An empty relation is the object itself, not "any relation".
+                    "optionalRelation": {
+                        "relation": subject.relation.as_deref().unwrap_or_default(),
+                    },
                 },
-            }))
-            .send()
-            .await
-            .map_err(|e| engine_error("read", e))?;
-        let status = res.status();
-        let text = res.text().await.map_err(|e| engine_error("read", e))?;
-        if !status.is_success() {
-            return Err(engine_error("read", format!("{status}: {text}")));
-        }
-        // The gateway streams one JSON object per line: `{"result": {...}}` or `{"error": ...}`.
-        let mut out = Vec::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line).map_err(|e| engine_error("read", e))?;
-            if let Some(err) = v.get("error") {
-                return Err(engine_error("read", err));
-            }
-            let r = v
-                .get("result")
-                .and_then(|r| r.get("relationship"))
-                .and_then(relationship_from)
-                .ok_or_else(|| engine_error("read", line))?;
-            out.push(r);
-        }
-        Ok(out)
+            },
+            "optionalLimit": limit,
+        }))
+        .await
     }
 }
 

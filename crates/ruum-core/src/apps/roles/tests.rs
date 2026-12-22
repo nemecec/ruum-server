@@ -294,6 +294,18 @@ impl Authz for Recording {
     async fn read(&self, o: &ObjectRef) -> Result<Vec<Relationship>> {
         self.inner.read(o).await
     }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        self.inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await
+    }
 }
 
 fn touches(w: &[RelationshipUpdate], r: &Relationship) -> bool {
@@ -697,6 +709,19 @@ impl Authz for Counting {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.read(o).await
     }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await
+    }
 }
 
 /// A role store that counts its calls.
@@ -1014,6 +1039,18 @@ impl Authz for Blind {
     }
     async fn read(&self, _: &ObjectRef) -> Result<Vec<Relationship>> {
         Ok(Vec::new())
+    }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        self.inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await
     }
 }
 

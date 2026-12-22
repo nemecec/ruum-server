@@ -260,4 +260,31 @@ impl Authz for MemoryAuthz {
         v.sort_by_key(|r| r.to_string());
         Ok(v)
     }
+
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        let st = self.state.read().expect("authz lock");
+        Ok(st
+            .tuples
+            .iter()
+            .filter(|((o, r), subjects)| {
+                o.object_type == object_type
+                    && object_id.is_none_or(|id| o.object_id == id)
+                    && r == relation
+                    && subjects.contains(subject)
+            })
+            .take(limit as usize)
+            .map(|((o, r), _)| Relationship {
+                object: o.clone(),
+                relation: r.clone(),
+                subject: subject.clone(),
+            })
+            .collect())
+    }
 }

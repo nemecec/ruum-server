@@ -96,6 +96,7 @@ pub async fn run(authz: &dyn Authz, p: &str) {
     schema_assertions(authz, p).await;
     writes_are_idempotent(authz, p).await;
     bulk_matches_single(authz, p).await;
+    find_is_exact_and_bounded(authz, p).await;
     invalid_writes_fail(authz, p).await;
     editors_can_share_follows_the_tuples(authz, p).await;
 }
@@ -210,6 +211,42 @@ async fn bulk_matches_single(authz: &dyn Authz, p: &str) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// `find` gives the tuples of exactly one subject (no wildcard, no set that holds it), on one object
+/// or on any, and never more than the limit.
+async fn find_is_exact_and_bounded(authz: &dyn Authz, p: &str) {
+    let all = [
+        "node:f1#viewer@user:finder",
+        "node:f2#viewer@user:finder",
+        "node:f3#viewer@user:finder",
+        "node:f1#editor@user:finder",
+        "node:f1#viewer@user:*",
+        "node:f1#viewer@user:other",
+        "node:f4#viewer@group:fg#member",
+        "group:fg#member@user:finder",
+    ]
+    .map(|r| prefixed(r, p));
+    let updates = all.iter().cloned().map(RelationshipUpdate::Touch).collect();
+    authz.write(updates).await.unwrap();
+    let find = async |id: Option<&str>, subject: &SubjectRef, limit: u32| {
+        let mut found = authz
+            .find("node", id, "viewer", subject, limit)
+            .await
+            .unwrap();
+        found.sort_by_key(|r| r.to_string());
+        found
+    };
+    let finder = &all[0].subject;
+    assert_eq!(find(None, finder, 10).await, all[..3]);
+    assert_eq!(find(None, finder, 2).await.len(), 2);
+    let f2 = Some(all[1].object.object_id.as_str());
+    assert_eq!(find(f2, finder, 10).await, all[1..2]);
+    assert_eq!(find(None, &all[6].subject, 10).await, all[6..7]);
+    let f4 = Some(all[6].object.object_id.as_str());
+    assert!(find(f4, finder, 10).await.is_empty());
+    let groups = authz.find("group", None, "member", finder, 10).await;
+    assert_eq!(groups.unwrap(), all[7..]);
 }
 
 /// Relationships that the schema does not allow are refused, and nothing of the batch is written.

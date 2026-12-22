@@ -71,6 +71,7 @@ conformance_cases!(
     drop_database,
     isolation,
     catalog,
+    view_definitions,
     read_only_query,
     write,
     timeout,

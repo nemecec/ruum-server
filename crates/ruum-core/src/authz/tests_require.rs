@@ -431,6 +431,122 @@ async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
     assert!(!own_view(&w.authz, &subject, app).await.unwrap());
 }
 
+/// Counts the calls and the tuples that [`own_view_bulk`] costs. `read` must not be called: it has
+/// no limit.
+struct Costs<'a> {
+    inner: &'a MemoryAuthz,
+    calls: std::sync::atomic::AtomicUsize,
+    tuples: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Authz for Costs<'_> {
+    async fn check(
+        &self,
+        _: &SubjectRef,
+        _: &str,
+        _: &ObjectRef,
+        _: Option<&ConsistencyToken>,
+    ) -> Result<bool> {
+        panic!("own_view asks in bulk")
+    }
+    async fn check_bulk(&self, s: &SubjectRef, p: &str, o: &[ObjectRef]) -> Result<Vec<bool>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.check_bulk(s, p, o).await
+    }
+    async fn write(&self, _: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        panic!("own_view writes nothing")
+    }
+    async fn read(&self, _: &ObjectRef) -> Result<Vec<Relationship>> {
+        panic!("a read of every tuple of a node has no limit")
+    }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        let found = self
+            .inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await?;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.tuples
+            .fetch_add(found.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok(found)
+    }
+}
+
+/// Kimi's second review of PRIV-1, finding 2: neither a full page of published apps nor an app with
+/// many grants makes `own_view` read more.
+#[tokio::test]
+async fn own_view_costs_the_same_for_many_nodes_and_many_grants() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = world(true).await;
+    let touch = |r: String| RelationshipUpdate::Touch(r.parse().unwrap());
+    let apps: Vec<NodeId> = (0..1000).map(|_| NodeId::new()).collect();
+    let mut updates = Vec::new();
+    for app in &apps {
+        updates.push(RelationshipUpdate::Touch(tuples::node_parent(
+            *app, w.private,
+        )));
+        updates.push(touch(format!("node:{app}#viewer@user:*")));
+    }
+    // The first app has many grants; the guest has one on the second, a nested group on the third.
+    for _ in 0..3000 {
+        updates.push(touch(format!(
+            "node:{}#viewer@user:{}",
+            apps[0],
+            UserId::new()
+        )));
+    }
+    updates.push(touch(format!("node:{}#viewer@user:{}", apps[1], w.guest)));
+    updates.push(touch(format!("group:inner#member@user:{}", w.guest)));
+    updates.push(touch("group:outer#member@group:inner#member".into()));
+    updates.push(touch(format!("node:{}#viewer@group:outer#member", apps[2])));
+    w.authz.write(updates).await.unwrap();
+
+    let costs = |inner| Costs {
+        inner,
+        calls: Default::default(),
+        tuples: Default::default(),
+    };
+    let objects: Vec<ObjectRef> = apps.iter().map(|a| ObjectRef::node(*a)).collect();
+    let guest = SubjectRef::user(w.guest);
+    let c = costs(&w.authz);
+    let sees = own_view_bulk(&c, &guest, &objects).await.unwrap();
+    let shown: Vec<usize> = (0..sees.len()).filter(|i| sees[*i]).collect();
+    assert_eq!(shown, [1, 2]);
+    assert!(c.calls.load(SeqCst) <= 14, "{}", c.calls.load(SeqCst));
+    assert!(c.tuples.load(SeqCst) <= 8, "{}", c.tuples.load(SeqCst));
+
+    let c = costs(&w.authz);
+    assert!(!own_view(&c, &guest, apps[0]).await.unwrap());
+    assert!(c.calls.load(SeqCst) <= 14 && c.tuples.load(SeqCst) <= 8);
+
+    // A member sees all of them through the team, with no read of a tuple.
+    let c = costs(&w.authz);
+    let member = SubjectRef::user(w.member);
+    let sees = own_view_bulk(&c, &member, &objects).await.unwrap();
+    assert!(sees.iter().all(|s| *s));
+    assert!(c.calls.load(SeqCst) <= 4 && c.tuples.load(SeqCst) == 0);
+
+    // More direct grants than one read gives: the rest is asked one by one, within the limit.
+    let many: Vec<NodeId> = (0..VIEWER_ROWS + 500).map(|_| NodeId::new()).collect();
+    let grants = many
+        .iter()
+        .map(|n| touch(format!("node:{n}#viewer@user:{}", w.guest)));
+    w.authz.write(grants.collect()).await.unwrap();
+    let c = costs(&w.authz);
+    let sees = own_view_bulk(&c, &guest, &objects[1..11]).await.unwrap();
+    assert_eq!(&sees[..3], [true, true, false]);
+    let c = costs(&w.authz);
+    own_view_bulk(&c, &guest, &objects).await.unwrap();
+    assert!(c.calls.load(SeqCst) <= 5 + VIEWER_READS);
+}
+
 /// Card PRIV-1: `public_user` (the relation that replaces the wildcard one release later) gives
 /// `use` and nothing else, so this release already serves an app that the next one published.
 #[tokio::test]

@@ -987,41 +987,101 @@ async fn view_definitions(conn: &mut PgConnection) -> Result<HashMap<String, Str
         .collect())
 }
 
-/// The views of `public` with their columns and definitions
+/// The views `names` of `public` and the views that they read, with their columns and definitions
 /// ([`crate::DatabaseEngine::view_definitions`]). `conn` is in a transaction of its own: the search
-/// path stays changed until its end.
+/// path and the timeout stay changed until its end.
+///
+/// The limits hold in the statement: Postgres writes out at most `limits.views` + 1 definitions, and
+/// sends none of them when they are together over a limit.
 pub(crate) async fn view_columns_and_definitions(
     conn: &mut PgConnection,
+    names: &[String],
+    limits: ViewLimits,
 ) -> Result<Vec<ViewDefinition>, EngineError> {
-    let mut definitions = view_definitions(conn).await?;
-    let rows = sqlx::query(
-        "select c.relname::pg_catalog.text as name,
-                pg_catalog.array_agg(a.attname::pg_catalog.text order by a.attnum) as columns
+    run_sql(conn, "set local statement_timeout to 2000", "set a timeout").await?;
+    set_search_path(conn, "public, pg_catalog").await?;
+    // Every operator with its schema: the tenant can make operators in `public`.
+    let wanted: Vec<String> = sqlx::query_scalar(
+        "select c.relname::pg_catalog.text
            from pg_catalog.pg_class c
-           join pg_catalog.pg_attribute a on a.attrelid operator(pg_catalog.=) c.oid
           where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
             and c.relkind operator(pg_catalog.=) 'v'::pg_catalog.\"char\"
-            and a.attnum operator(pg_catalog.>) 0
-            and not a.attisdropped
-          group by c.relname",
+            and c.relname::pg_catalog.text operator(pg_catalog.=) any ($1::pg_catalog.text[])",
     )
+    .bind(names)
     .persistent(false)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| internal("read the columns of the views", e))?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| {
-            let name: String = r.get("name");
-            Some(ViewDefinition {
-                // A view that came between the two reads has no definition here. Its columns are
-                // not confirmed yet, so they count as `personal` anyway.
-                sql: definitions.remove(&name)?,
-                columns: r.get("columns"),
-                name,
+    .map_err(|e| internal("read the names of the views", e))?;
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let as_i64 = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let rows = sqlx::query(
+        "with recursive reached(oid) as (
+           select c.oid
+             from pg_catalog.pg_class c
+            where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+              and c.relkind operator(pg_catalog.=) 'v'::pg_catalog.\"char\"
+              and c.relname::pg_catalog.text operator(pg_catalog.=) any ($1::pg_catalog.text[])
+           union
+           select c.oid
+             from reached v
+             join pg_catalog.pg_rewrite w on w.ev_class operator(pg_catalog.=) v.oid
+             join pg_catalog.pg_depend d on d.objid operator(pg_catalog.=) w.oid
+              and d.classid operator(pg_catalog.=)
+                  'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid
+              and d.refclassid operator(pg_catalog.=)
+                  'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+             join pg_catalog.pg_class c on c.oid operator(pg_catalog.=) d.refobjid
+            where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+              and c.relkind operator(pg_catalog.=) 'v'::pg_catalog.\"char\"
+         ), few as materialized (
+           select oid from reached limit $2::pg_catalog.int8 operator(pg_catalog.+) 1::pg_catalog.int8
+         ), views as materialized (
+           select c.relname::pg_catalog.text as name,
+                  pg_catalog.pg_get_viewdef(c.oid, false) as def,
+                  coalesce((select pg_catalog.array_agg(a.attname::pg_catalog.text order by a.attnum)
+                     from pg_catalog.pg_attribute a
+                    where a.attrelid operator(pg_catalog.=) c.oid
+                      and a.attnum operator(pg_catalog.>) 0::pg_catalog.int2
+                      and not a.attisdropped), '{}') as columns
+             from few
+             join pg_catalog.pg_class c on c.oid operator(pg_catalog.=) few.oid
+         ), total as (
+           select pg_catalog.count(*) as views,
+                  pg_catalog.sum(pg_catalog.octet_length(name)
+                    operator(pg_catalog.+) pg_catalog.octet_length(def)
+                    operator(pg_catalog.+)
+                      pg_catalog.octet_length(pg_catalog.array_to_string(columns, ''))) as bytes
+             from views
+         )
+         select name, def, columns
+           from views, total
+          where total.views operator(pg_catalog.<=) $2::pg_catalog.int8
+            and total.bytes operator(pg_catalog.<=) $3::pg_catalog.int8",
+    )
+    .bind(names)
+    .bind(as_i64(limits.views))
+    .bind(as_i64(limits.bytes))
+    .persistent(false)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| internal("read the definitions of the views", e))?;
+    if rows.is_empty() {
+        // Over a limit (or the views went between the two reads).
+        return Ok(wanted.into_iter().map(ViewDefinition::unread).collect());
+    }
+    rows.into_iter()
+        .map(|r| {
+            let get = |e| internal("read a view definition", e);
+            Ok(ViewDefinition {
+                name: r.try_get("name").map_err(get)?,
+                columns: r.try_get("columns").map_err(get)?,
+                sql: r.try_get("def").map_err(get)?,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Whether an error of a statement that rebuilds a view means "this view cannot be rebuilt over
