@@ -279,7 +279,9 @@ signing_jwks() {
   doc="$(k -n ruum get secret "$1" --ignore-not-found -o json)" || die "cannot read the Secret ruum/$1"
   [[ -n "$doc" ]] || return 0
   # Pipes, not here-strings: bash may keep a here-string in a temporary file (printf is a builtin).
-  printf '%s' "$doc" | jq -e '.data["token-key"] | type == "string"' >/dev/null || return 0
+  # Only an absent Secret means "no signer yet": an existing one that cannot be read stops the step.
+  printf '%s' "$doc" | jq -e '(.data["token-key"] | type) == "string" and .data["token-key"] != ""' >/dev/null 2>&1 ||
+    die "the Secret ruum/$1 exists but has no readable token-key; the signing keys did not change"
   printf '%s' "$doc" | jq -r '.data["token-key"]' | base64 -d | bash "$HERE/ed25519-jwks.sh" ||
     die "cannot derive the key set of the Secret ruum/$1"
 }
@@ -331,7 +333,10 @@ runtime_api_lacks() {
   dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
   [[ -n "$dep" ]] || return 0
-  dep="$(printf '%s' "$dep" | jq -r 'if (.spec.template.spec | type) == "object" then any(.spec.template.spec.volumes[]?; .name == "workload-key") else error("no pod template") end')" ||
+  dep="$(printf '%s' "$dep" | jq -r '
+    .spec.template.spec
+    | if type != "object" then error("no pod template") else (.volumes // []) end
+    | if type == "array" and all(.[]; type == "object" and (.name | type) == "string") then any(.[]; .name == "workload-key") else error("odd volumes") end')" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
   case "$dep" in
     true) ;;

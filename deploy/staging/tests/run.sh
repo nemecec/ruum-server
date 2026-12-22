@@ -3388,6 +3388,7 @@ kubectl() {
     *"-n ruum replace -f -") n="$(cat)"; rv="$(jq -r .metadata.resourceVersion "$C/lease")"
       [[ "$(jq -r .metadata.resourceVersion <<<"$n")" == "$rv" ]] || { echo Conflict >&2; return 1; }
       jq --arg v "$((rv + 1))" '.metadata.resourceVersion = $v' <<<"$n" >"$C/lease" ;;
+    *"get secret ruum-workload-token-key"*) if [[ -e "$C/bad-secret" ]]; then cat "$C/bad-secret"; elif [[ -s "$C/secret-$5" ]]; then jq -nc --arg v "$(base64 <"$C/secret-$5" | tr -d '\n')" '{data: {"token-key": $v}}'; fi ;;
     *"get secret "*) [[ ! -s "$C/secret-$5" ]] || jq -nc --arg v "$(base64 <"$C/secret-$5" | tr -d '\n')" '{data: {"token-key": $v}}' ;;
     *"get configmap "*) [[ ! -s "$C/cm" ]] || cat "$C/cm" ;;
     *"create configmap ruum-runtime-api-jwks"*)
@@ -3475,12 +3476,22 @@ rot_run two "$seed_c" && r2=0 || r2=1
   ok "key rotation: a fifth key is refused while four may be in use, and passes after 20 minutes" || bad "key rotation: the limit of four keys is wrong ($r1$r2$f1): $(tr '\n' ';' <"$C/events") $(tail -3 "$C/out-two")"
 # A Deployment ruum-server that cannot be read never counts as a core without the workload key.
 f1=""
-for bad_doc in 'not json' '{}' '[]'; do
+for bad_doc in 'not json' '{}' '[]' '{"spec":{"template":{"spec":{"volumes":"bad"}}}}' '{"spec":{"template":{"spec":{"volumes":["bad"]}}}}'; do
   rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/bad-server"
   rot_run one "$seed_b" && f1+=passed
   [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] && ! grep -qE 'secret|publish|restart' "$C/events" || f1+=changed
 done
 [[ -z "$f1" ]] && ok "key rotation: an unreadable Deployment ruum-server stops it before any key changes" || bad "key rotation: goes on with an unreadable Deployment ruum-server ($f1)"
+# The same for a signing Secret that exists but cannot be read: it is not a first install.
+f1=""
+for bad_doc in 'not json' '[]' '{}' '{"data":{}}' '{"data":{"token-key":7}}' '{"data":{"token-key":""}}'; do
+  rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/bad-secret"
+  rot_run one "$seed_b" && f1+=passed
+  [[ ! -s "$C/events" && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] || f1+=changed
+done
+rot_reset "$seed_a" "$seed_a" "$kid_a"; rm "$C/secret-ruum-workload-token-key"
+rot_run one "$seed_b" && [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_b" ]] || f1+=first-install
+[[ -z "$f1" ]] && ok "key rotation: an unreadable signing Secret stops it before any change; an absent one is a first install" || bad "key rotation: an unreadable signing Secret ($f1): $(tail -3 "$C/out-one")"
 # A core that did not load the new key stops the rotation before the signing Secrets.
 rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/old-core"
 rot_run one "$seed_b" && r1=0 || r1=1
