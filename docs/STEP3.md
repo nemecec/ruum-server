@@ -1036,10 +1036,12 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
 
 Card CORE-3 (T-258) closes the two gaps that were left. **Functions**: a public statement calls
 only the functions on the list of its engine (`databases/query/public_functions.rs`; before, a
-deny-list); a quoted name, a function of an extension or of the tenant, a function that returns
+deny-list); a quoted name, a function whose name is not listed (of an extension or of the tenant), a function that returns
 rows, the one-call memory amplifiers (`repeat`, `lpad`, `format`) and the aggregates whose value
 grows with the table (`string_agg`, `json_agg`) are `422 statement_not_allowed`. The list is about
-what the visitor writes: a published view runs what its owner wrote in it. **Row order**: an index that holds a hidden column gives rows in the order
+what the visitor writes: a published view runs what its owner wrote in it. It compares names only: a
+function of the tenant with a listed name passes it, and the engine's own rules decide (on Postgres,
+the functions that a masked session may run). **Row order**: an index that holds a hidden column gives rows in the order
 of the hidden values, also when the statement never names the column. When the database has a
 hidden column, the engine runs a public statement with the index-ordered scans off
 (`DatabaseEngine::execute_without_index_order`; `enable_indexscan` and `enable_indexonlyscan` off
@@ -1589,8 +1591,20 @@ publish) ends, rolled back for certain (Postgres never cuts a `COMMIT` by the st
 and the app's live switch is free again. The client gets
 `503 unavailable` with `Retry-After`; the log line is an ERROR with the SQLSTATE (`57014`,
 `55P03`). The values rest on a measurement on the build server (the constants name it;
-`nodes::statement_times_tests` repeats it): the longest statement of a space with 200,000 files
-took 9 s, and 120 s is what a request has anyway. Exceptions: the migration step has no limit;
+`nodes::statement_times_tests` repeats it; an unoptimised build, not staging): in a space with
+200,000 files and 600,000 versions the longest statements that end are two steps of the purge of a
+folder with all the files (50 s and 45 s), then its trash (9 s); 120 s is what a request has
+anyway. The lock limit rests on an estimate: a copy of 2,000 nodes held the tenant's journal
+counter for 17.7 s, so the largest copy (10,000 nodes) would hold it for about 90 s; that copy was
+not measured. **What exceeds the limits**: a search inside a folder of 200,000 files is cut at 120
+s (over 3 minutes without the limit; 1.8 s with 20,000 files), and the whole purge of such a folder
+takes 270 s, so its request ends first and the content stays in the trash (11 s with 20,000 files).
+Neither fitted in a request before. The purge was far worse without the indexes of migrations 0055
+to 0057: Postgres scanned a table of the tenant for each deleted row, three times (for
+`versions.restored_from`, `nodes.head_version` and `nodes.parent_id`), so the delete of the versions
+alone took 273 s with 20,000 files. The check of `nodes.head_version` runs inside the `COMMIT`,
+which no limit ends. The price: a save of a file writes one more index entry and is no longer a
+heap-only update of `nodes` (about 0.1 ms per save). Exceptions: the migration step has no limit;
 maintenance (identity sweep, content maintenance) may run statements of 10 minutes; a transaction
 that is idle because it guards work outside the database (the live switch, site, migration and
 error-group locks, a provider delivery, a mail, the database role lock, a purge) has no idle

@@ -1,0 +1,17 @@
+-- no-transaction
+--
+-- The index of the foreign key `nodes.parent_id` (card CORE-3, review 1), for the same reason as
+-- migration 0055: a deleted node is looked up as the parent of others. The two indexes that start
+-- with these columns hold live nodes only, and the check has no such condition, so it read every
+-- node of the tenant: 53 s of the purge of 20,000 files.
+--
+-- Expand only (design 12.7, decision 42): a new index that the previous release does not need. As
+-- in migration 0015 it is built with `CONCURRENTLY` (a plain `create index` holds a SHARE lock on
+-- the table and blocks every write while it builds), so this file opts out of the migration
+-- transaction (the first line) and holds this one statement only.
+--
+-- If the build fails, Postgres leaves an INVALID index of this name and sqlx records nothing, so
+-- the next migration step fails with "already exists". Repair: `drop index concurrently
+-- nodes_parent_idx;` as the owner, then run the step again. No `if not exists` on purpose: that
+-- would accept the invalid index, which the planner ignores.
+create index concurrently nodes_parent_idx on nodes (tenant_id, parent_id);
