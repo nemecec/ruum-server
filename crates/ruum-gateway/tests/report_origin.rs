@@ -174,6 +174,8 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
         preview["records"][0]["personal_fields"],
         json!([{ "field": "order", "value": "g4-order-42" }])
     );
+    // The page sends the IDs of the records that it showed (review T-5, PV-4).
+    let seen = json!([preview["records"][0]["id"]]).to_string();
 
     let filed = file(
         &w,
@@ -182,6 +184,7 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
         &[
             ("description", "Saving an order fails"),
             ("choices", "{\"order\":\"include\"}"),
+            ("records", &seen),
             (
                 "context",
                 "{\"route\":\"/orders?id=9\",\"browser\":\"Firefox\"}",

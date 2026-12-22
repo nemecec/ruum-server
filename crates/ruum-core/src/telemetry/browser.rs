@@ -19,8 +19,8 @@ use super::*;
 /// The most segments of a route that are read one by one; the rest becomes one pseudonym.
 const MAX_SEGMENTS: usize = 32;
 
-/// Common words of routes, in English and Estonian. No names, no words that are also common
-/// first names or surnames, sorted.
+/// Common words of routes, in English and Estonian. No first names and no common
+/// surnames (so `day`, `jobs` and `arved` are not here).
 const WORDS: &[&str] = &[
     "about",
     "access",
@@ -72,7 +72,6 @@ const WORDS: &[&str] = &[
     "customers",
     "dashboard",
     "data",
-    "day",
     "delete",
     "details",
     "devices",
@@ -119,7 +118,6 @@ const WORDS: &[&str] = &[
     "issues",
     "item",
     "items",
-    "jobs",
     "legal",
     "library",
     "list",
@@ -189,7 +187,6 @@ const WORDS: &[&str] = &[
     "static",
     "stats",
     "status",
-    "stock",
     "store",
     "summary",
     "support",
@@ -209,7 +206,6 @@ const WORDS: &[&str] = &[
     "uploads",
     "user",
     "users",
-    "v",
     "verify",
     "videos",
     "week",
@@ -217,7 +213,6 @@ const WORDS: &[&str] = &[
     // Estonian
     "ajalugu",
     "aruanded",
-    "arved",
     "avaleht",
     "dokumendid",
     "failid",

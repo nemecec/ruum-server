@@ -635,7 +635,8 @@ pub mod wire {
         #[serde(default = "attach_logs_default")]
         pub attach_logs: bool,
         /// The IDs of the preview records that the reporter saw: no other record with
-        /// `personal` fields is attached. `None` from an older page or gateway.
+        /// `personal` fields is attached. `None` from an older page or gateway: no value is
+        /// included.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub records: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

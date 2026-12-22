@@ -174,15 +174,20 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
         "{preview}"
     );
     let raw_value = preview["records"][0]["personal_fields"][0]["value"].clone();
-    let body = "--r5\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n\
-                Saving fails\r\n--r5--\r\n";
+    // The page sends the IDs of the records that it showed (review T-5, PV-4).
+    let seen = json!([preview["records"][0]["id"]]);
+    let body = format!(
+        "--r5\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n\
+         Saving fails\r\n--r5\r\nContent-Disposition: form-data; name=\"records\"\r\n\r\n\
+         {seen}\r\n--r5--\r\n"
+    );
     let filed = send_at(
         a,
         Req::post(PLATFORM, "/.ruum-report/v1/reports")
             .header("Cookie", &report)
             .header("Ruum-Report-Csrf", &csrf)
             .header("Content-Type", "multipart/form-data; boundary=r5")
-            .body(body.to_string()),
+            .body(body),
     )
     .await;
     assert_eq!(filed.status, 201, "{}", filed.text());
