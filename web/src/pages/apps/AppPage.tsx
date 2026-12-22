@@ -46,7 +46,7 @@ import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote, appErrorText } from './AppError'
 import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
-import { PublicPrivacy } from './AppPrivacy'
+import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
@@ -525,6 +525,8 @@ export function PublishDialog(props: {
   // app.yaml's role when a person wrote it and may configure the app: the server decides the same
   // (it never replaces a stored role at a publish).
   const isPublicAfter = alreadyPublic && accessKnown && approval === true
+  const log = useLogDays(tenant.id, opensPublic || isPublicAfter)
+  const noticeShown = !(opensPublic || isPublicAfter) || log.days !== undefined
   const newRoles = (d.manifest as { roles?: unknown } | null)?.roles
   const declared = (role: string) =>
     Boolean(newRoles && typeof newRoles === 'object' && !Array.isArray(newRoles) && Object.hasOwn(newRoles, role))
@@ -605,7 +607,7 @@ export function PublishDialog(props: {
         {(opensPublic || isPublicAfter) && (
           <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
-        {(opensPublic || isPublicAfter) && <PublicPrivacy app={app} />}
+        {(opensPublic || isPublicAfter) && <PublicPrivacy app={app} log={log} />}
         {staysShared && (
           <Note tone="warning">
             <Stack gap={2}>
@@ -627,7 +629,7 @@ export function PublishDialog(props: {
           <Button onClick={props.onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" disabled={busy || changes === null || !accessKnown} busy={busy} onClick={() => void confirm()}>
+          <Button variant="primary" disabled={busy || changes === null || !accessKnown || !noticeShown} busy={busy} onClick={() => void confirm()}>
             {back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
           </Button>
         </Actions>

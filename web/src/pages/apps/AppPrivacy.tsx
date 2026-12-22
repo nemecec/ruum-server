@@ -6,7 +6,7 @@ import { useState, type FormEvent } from 'react'
 import { client, unwrap } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { useTenant } from '../../app/tenant'
-import { Actions, Button, Card, CopyField, Field, Fieldset, Note, Radio, Select, Stack, Text, useToast } from '../../ui'
+import { Actions, Button, Card, CopyField, Field, Fieldset, Loading, Note, Radio, Select, Stack, Text, useToast } from '../../ui'
 import { t } from '../../i18n'
 import { updateSettings, type App } from './api'
 import { AppErrorNote } from './AppError'
@@ -16,36 +16,59 @@ type Mode = 'privacy' | 'full'
 /** The usual choices for the encrypted copy; the server takes 0 to 30. */
 const RAW_DAYS = [0, 1, 7, 14, 30]
 
-/** The paragraph for these settings. Every sentence is true for them: change it with the code. */
+/**
+ * The paragraph for these settings. Every sentence is true for them: change it with the code. The
+ * encrypted copy is in the log records, so it never lives longer than they do.
+ */
 export function noticeText(mode: Mode, rawDays: number, logDays: number): string {
   return [
     t('apps.privacy.notice.errors'),
     ...(mode === 'full' ? [t('apps.privacy.notice.full')] : []),
     t('apps.privacy.notice.cookies'),
-    ...(rawDays > 0 ? [t('apps.privacy.notice.raw', { days: rawDays })] : []),
+    ...(rawDays > 0 ? [t('apps.privacy.notice.raw', { days: Math.min(rawDays, logDays) })] : []),
     t('apps.privacy.notice.deleted', { days: logDays }),
   ].join(' ')
 }
 
-/** The paragraph with a copy button. Without the plan's days there is none: a wrong number is worse. */
-function PrivacyParagraph({ mode, rawDays }: { mode: Mode; rawDays: number }) {
-  const { tenant } = useTenant()
+/** How long the space's plan keeps log records: the paragraph needs it. */
+export type LogDays = { days: number | undefined; failed: boolean; retry: () => void }
+
+/** Reads [`LogDays`]; `wanted` false reads nothing. */
+export function useLogDays(tenantId: string, wanted = true): LogDays {
   const limits = useApi(
-    () => unwrap(client.GET('/v1/tenants/{tenant_id}/limits', { params: { path: { tenant_id: tenant.id } } })),
-    [tenant.id],
+    () =>
+      wanted
+        ? unwrap(client.GET('/v1/tenants/{tenant_id}/limits', { params: { path: { tenant_id: tenantId } } }))
+        : Promise.resolve(null),
+    [tenantId, wanted],
   )
   const days = limits.data?.limits.apps?.telemetry_days
-  if (days === undefined) return limits.loading ? null : <Note tone="warning">{t('apps.privacy.notice.failed')}</Note>
-  return <CopyField wrap mono={false} label={t('apps.privacy.notice')} value={noticeText(mode, rawDays, days)} />
+  return { days, failed: wanted && days === undefined && !limits.loading, retry: limits.reload }
 }
 
-/** What the person who opens an app to everyone must know: shown before it happens. */
-export function PublicPrivacy({ app }: { app: App }) {
+/** The paragraph with a copy button. Without the plan's days there is none: a wrong number is worse. */
+function PrivacyParagraph({ mode, rawDays, log }: { mode: Mode; rawDays: number; log: LogDays }) {
+  if (log.days !== undefined) {
+    return <CopyField wrap mono={false} label={t('apps.privacy.notice')} value={noticeText(mode, rawDays, log.days)} />
+  }
+  if (!log.failed) return <Loading />
+  return (
+    <Note tone="warning" action={<Button onClick={log.retry}>{t('common.tryAgain')}</Button>}>
+      {t('apps.privacy.notice.failed')}
+    </Note>
+  )
+}
+
+/**
+ * What the person who opens an app to everyone must know. The caller lets the person go on only
+ * when `log.days` is there: then the paragraph was on the screen.
+ */
+export function PublicPrivacy({ app, log }: { app: App; log: LogDays }) {
   return (
     <Stack gap={2}>
       <Text>{t('apps.privacy.public')}</Text>
       <Text>{t('apps.privacy.ownCookies')}</Text>
-      <PrivacyParagraph mode={app.settings.telemetry_mode ?? 'privacy'} rawDays={app.settings.raw_copy_days ?? 0} />
+      <PrivacyParagraph mode={app.settings.telemetry_mode ?? 'privacy'} rawDays={app.settings.raw_copy_days ?? 0} log={log} />
     </Stack>
   )
 }
@@ -62,7 +85,9 @@ export function PrivacyCard({ app, onChanged }: { app: App; onChanged: () => voi
   const [error, setError] = useState<unknown>()
   const canChange = Boolean(app.my_permissions?.configure)
   const dirty = mode !== savedMode || rawDays !== savedDays
-  const choices = [...new Set([...RAW_DAYS, savedDays])].sort((a, b) => a - b)
+  const log = useLogDays(tenant.id)
+  // No longer than the records that hold the copy.
+  const choices = [...new Set([...RAW_DAYS.filter((d) => d <= (log.days ?? 30)), savedDays])].sort((a, b) => a - b)
 
   async function save(e: FormEvent) {
     e.preventDefault()
@@ -117,7 +142,7 @@ export function PrivacyCard({ app, onChanged }: { app: App; onChanged: () => voi
             ))}
           </Select>
         </Field>
-        <PrivacyParagraph mode={mode} rawDays={rawDays} />
+        <PrivacyParagraph mode={mode} rawDays={rawDays} log={log} />
         {dirty && <Text size="sm">{t('apps.privacy.notice.unsaved')}</Text>}
         <Note>{t('apps.privacy.ownCookies')}</Note>
         {!canChange && (

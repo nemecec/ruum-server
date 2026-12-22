@@ -24,7 +24,8 @@ pub struct AppPlanLimits {
     /// The largest memory per instance.
     pub memory_mb: u32,
     pub max_instances: u32,
-    /// How long logs, metrics, traces and error events are kept.
+    /// How long log records are kept ([`crate::telemetry::retention`]); metrics and traces end
+    /// with the stores' own retention.
     pub telemetry_days: u32,
     /// The plan allows an app that never scales to zero (`resources.min_instances` above 0):
     /// "always on" is an option of the team plan only (design 4.3). Not in the contract's

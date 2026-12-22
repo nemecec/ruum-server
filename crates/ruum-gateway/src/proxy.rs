@@ -639,6 +639,33 @@ pub(crate) fn bounded(body: Body, idle: Duration) -> Body {
     Body::from_stream(stream)
 }
 
+/// Whether the browser says that a page of this origin, or the visitor's own navigation, asked:
+/// only then the proof of the trace goes into the answer. Another origin that shows a picture of
+/// the app could read `Server-Timing` when the app allows it (`Timing-Allow-Origin`).
+fn own_origin_asked(headers: &HeaderMap) -> bool {
+    let value = |name: &str| headers.get(name).map_or(&b""[..], HeaderValue::as_bytes);
+    matches!(value("sec-fetch-site"), b"same-origin" | b"none")
+        || value("sec-fetch-mode") == b"navigate"
+}
+
+/// Whether a cache between the browser and the gateway (a CDN in front of an own domain) does not
+/// keep the answer for others: the proof in it is for one browser.
+fn no_shared_cache(answer: &HeaderMap) -> bool {
+    let mut all = String::new();
+    for v in answer.get_all(header::CACHE_CONTROL) {
+        all.push_str(&String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase());
+        all.push(',');
+    }
+    let has = |name: &str| {
+        all.split(',')
+            .any(|d| d.trim().split('=').next() == Some(name))
+    };
+    if has("private") || has("no-store") {
+        return true;
+    }
+    !(has("public") || has("s-maxage") || has("max-age") || answer.contains_key(header::EXPIRES))
+}
+
 /// Sends a request that passed the check to `upstream` (`http://<host>:<port>`), cleaned both
 /// ways (see the module docs). A WebSocket upgrade that the app accepts is joined here.
 pub async fn send(
@@ -704,6 +731,7 @@ pub async fn send(
             ruum_core::now().unix_timestamp(),
         )
     });
+    let asked = own_origin_asked(&out.headers);
     let mut headers = clean_request(&out.headers, from.strip_authorization);
     // One framing only: the validated length, or chunked; no length without a body.
     if out.chunked || out.body.is_none() {
@@ -816,6 +844,8 @@ pub async fn send(
     }
     // Not a cookie and not kept by the browser: the page reads it from memory (card CONSENT-1).
     if let Some(proof) = proof
+        && asked
+        && no_shared_cache(&headers)
         && let Ok(v) = HeaderValue::from_str(&format!(
             "{};desc=\"{proof}\"",
             crate::session::TRACE_TIMING
@@ -1019,6 +1049,52 @@ async fn splice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_proof_of_a_trace_goes_to_one_browser_only() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut out = HeaderMap::new();
+            for (n, v) in pairs {
+                out.append(HeaderName::from_static(n), HeaderValue::from_static(v));
+            }
+            out
+        };
+        for (site, mode, goes) in [
+            ("same-origin", "cors", true),
+            ("none", "navigate", true),
+            ("cross-site", "navigate", true),
+            ("cross-site", "no-cors", false),
+            ("same-site", "cors", false),
+        ] {
+            let asked = h(&[("sec-fetch-site", site), ("sec-fetch-mode", mode)]);
+            assert_eq!(own_origin_asked(&asked), goes, "{site} {mode}");
+        }
+        assert!(!own_origin_asked(&HeaderMap::new()));
+        for (cache, goes) in [
+            ("no-store", true),
+            ("private, max-age=60", true),
+            ("no-cache", true),
+            ("public", false),
+            ("Public, max-age=60", false),
+            ("max-age=60", false),
+            ("no-cache, s-maxage=5", false),
+        ] {
+            assert_eq!(
+                no_shared_cache(&h(&[("cache-control", cache)])),
+                goes,
+                "{cache}"
+            );
+        }
+        assert!(no_shared_cache(&HeaderMap::new()));
+        assert!(!no_shared_cache(&h(&[(
+            "expires",
+            "Thu, 01 Jan 2099 00:00:00 GMT"
+        )])));
+        assert!(!no_shared_cache(&h(&[
+            ("cache-control", "no-cache"),
+            ("cache-control", "public")
+        ])));
+    }
 
     #[test]
     fn frame_borders_are_followed() {

@@ -798,6 +798,23 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     expect(within(d).getByText(/^Cookies and other storage that your app's own code sets are your responsibility\./)).toBeInTheDocument()
   })
 
+  // Kimi's review of CONSENT-1, finding 9: nobody opens an app without having seen the paragraph.
+  it('does not open an app to everyone while the paragraph is missing', async () => {
+    approve(true)
+    const apps = db.limits[ids.team].limits.apps
+    delete db.limits[ids.team].limits.apps
+    const { user } = renderApp(`${app}/settings`)
+    await user.click(await screen.findByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await dialog('Open Garden planner to everyone on the internet?')
+    expect(await within(d).findByText(/^Couldn't load how long records are kept/)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Open to everyone' })).toBeDisabled()
+    db.limits[ids.team].limits.apps = apps
+    await user.click(within(d).getByRole('button', { name: 'Try again' }))
+    expect(await within(d).findByRole('textbox', { name: 'Paragraph for your privacy notice' })).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Open to everyone' })).toBeEnabled()
+  })
+
   it('changes what the app records, and the paragraph with it', async () => {
     const seen = recordRequests()
     const { user } = renderApp(`${app}/settings`)
@@ -808,8 +825,8 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     expect(save).toBeDisabled()
     await user.click(within(card).getByRole('radio', { name: /^Errors, clicks and failed requests/ }))
     await user.selectOptions(within(card).getByLabelText('Encrypted copy of original details'), '7')
-    expect(text.value).toContain('If you agree, Ruum also records the buttons you press')
-    expect(text.value).toContain('keeps the original details for 7 days')
+    expect(text.value).toContain('If you agree, Ruum also records the buttons and links you press')
+    expect(text.value).toContain('keeps the original details, encrypted, for 7 days')
     expect(within(card).getByText(/^The paragraph is for the choices above\./)).toBeInTheDocument()
     await user.click(within(card).getByRole('button', { name: 'Copy Paragraph for your privacy notice' }))
     expect(await navigator.clipboard.readText()).toBe(text.value)

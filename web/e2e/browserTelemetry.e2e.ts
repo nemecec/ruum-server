@@ -373,10 +373,11 @@ test("an app with a dialog of its own passes its answer, and Ruum asks and store
       expect(clicks(fixture.beacons)).toHaveLength(sent)
     }
     await save(0)
+    // The open page, then the click.
     await call(true)
-    await save(1)
+    await save(2)
     await call(false)
-    await save(1)
+    await save(2)
     await expect(page.locator('[data-ruum-recording]')).toHaveCount(0)
     expect(await stored(page)).toEqual(NOTHING)
   } finally {

@@ -15,6 +15,7 @@ use support::*;
 
 use ruum_core::apps::settings::{SettingsInput, WidgetInput};
 use ruum_gateway::reports::{MemoryReportStore, ReportStore};
+use ruum_gateway::session::page_visit;
 use ruum_gateway::visit_store::{MemoryVisitStore, PgVisitStore, VisitStore};
 use ruum_testkit::gateway::{self, GatewayWorld, Req};
 use serde_json::json;
@@ -31,8 +32,8 @@ async fn send_at(at: SocketAddr, req: Req) -> gateway::Resp {
 }
 
 /// Signs `u` in on `host` (replica A): the cookie header (the session, and the
-/// page as after the press of the report button) and the page's code.
-async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String) {
+/// page as after the press of the report button), the visit and the page's code.
+async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
         .gateway_get(host, &target, Some(&format!("__Host-ruum_auth={nonce}")))
@@ -43,6 +44,7 @@ async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String)
     let page = ruum_gateway::session::random_value();
     (
         format!("__Host-ruum_app={session}; __Host-ruum_page={page}"),
+        page_visit(&page, Some(&session)),
         page,
     )
 }
@@ -127,8 +129,14 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
     let echo = gateway::Echo::start().await;
     w.set_upstream(&live, &echo.url).await.unwrap();
     // The page that reports is that proxied request; its answer has the proof of its trace.
-    let (cookies, visit) = signed_in(w, &u, &host).await;
-    let first = send_at(a, Req::get(&host, "/").header("Cookie", &cookies)).await;
+    let (cookies, visit, page) = signed_in(w, &u, &host).await;
+    let first = send_at(
+        a,
+        Req::get(&host, "/")
+            .header("Cookie", &cookies)
+            .header("Sec-Fetch-Site", "none"),
+    )
+    .await;
     let proof = trace_proof(&first).expect("a proof of the trace");
     assert!(w.gw.visits.traces(&visit).is_empty(), "nothing is kept yet");
     assert_eq!(echo.hits(), 1);
@@ -137,7 +145,7 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(
-                &json!({ "page": visit, "traces": [proof], "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                &json!({ "page": page, "traces": [proof], "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
                 "template": "Cannot save {order}", "fields": { "order": "r5-order-7" } }] }),
             ),
     )

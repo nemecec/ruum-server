@@ -10,6 +10,7 @@ use support::*;
 
 use ruum_core::apps::settings::SettingsInput;
 use ruum_gateway::reports::{MemoryReportStore, PgReportStore, ReportLimits, ReportStore};
+use ruum_gateway::session::page_visit;
 use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Req};
 use serde_json::json;
 use std::sync::Arc;
@@ -24,8 +25,8 @@ async fn send(w: &World, req: Req) -> gateway::Resp {
 }
 
 /// Signs `u` in on `host`: the cookie header (the session, and the page as after the press
-/// of the report button) and the page's code.
-async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String) {
+/// of the report button), the visit and the page's code.
+async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
         .gateway_get(host, &target, Some(&format!("__Host-ruum_auth={nonce}")))
@@ -36,6 +37,7 @@ async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String)
     let page = ruum_gateway::session::random_value();
     (
         format!("__Host-ruum_app={session}; __Host-ruum_page={page}"),
+        page_visit(&page, Some(&session)),
         page,
     )
 }
@@ -134,13 +136,13 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
         )
         .await
         .unwrap();
-    let (cookies, visit) = signed_in(&w, &u, &host).await;
+    let (cookies, visit, page) = signed_in(&w, &u, &host).await;
     let r = send(
         &w,
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(
-                &json!({ "page": visit, "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                &json!({ "page": page, "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
                 "template": "Cannot save {order}", "fields": { "order": "g4-order-42" } }] }),
             ),
     )
@@ -473,7 +475,7 @@ async fn a_signed_in_outsider_reports_on_a_public_app() {
     let (a, host) = public_app(&w, "plaza", "board").await;
     let elsewhere = w.seed_tenant("globex").await.unwrap();
     let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
-    let (cookies, visit) = signed_in(&w, &outsider, &host).await;
+    let (cookies, visit, _) = signed_in(&w, &outsider, &host).await;
     let (report, csrf) = report_session(&w, &host, &cookies).await;
     let p = send(
         &w,
@@ -520,12 +522,12 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
     let (a, host) = public_app(&w, "plaza", "board").await;
     let elsewhere = w.seed_tenant("globex").await.unwrap();
     let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
-    let (cookies, _) = signed_in(&w, &outsider, &host).await;
+    let (cookies, _, _) = signed_in(&w, &outsider, &host).await;
     let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "first")]).await;
     assert_eq!(r.status, 201, "{}", r.text());
     // A new app session of the same person: the person's allowance is spent.
-    let (cookies, _) = signed_in(&w, &outsider, &host).await;
+    let (cookies, _, _) = signed_in(&w, &outsider, &host).await;
     let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "second")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
@@ -539,7 +541,7 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
         201
     );
     let other = w.seed_user(&elsewhere, "olev").await.unwrap();
-    let (cookies, _) = signed_in(&w, &other, &host).await;
+    let (cookies, _, _) = signed_in(&w, &other, &host).await;
     let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "fourth")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
@@ -735,7 +737,7 @@ async fn signed_in_visitors_do_not_count_by_address() {
     let (_, host) = public_app(&w, "plaza", "board").await;
     let elsewhere = w.seed_tenant("globex").await.unwrap();
     let u = w.seed_user(&elsewhere, "ines").await.unwrap();
-    let (cookies, _) = signed_in(&w, &u, &host).await;
+    let (cookies, _, _) = signed_in(&w, &u, &host).await;
     assert_eq!(handoff_from(&w, &host, "203.0.113.7", "").await.status, 302);
     assert_eq!(handoff_from(&w, &host, "203.0.113.7", "").await.status, 429);
     for _ in 0..3 {

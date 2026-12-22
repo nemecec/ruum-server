@@ -14,6 +14,7 @@ use crate::journal::Written;
 use crate::privacy::Pseudonym;
 use crate::services::Services;
 use crate::telemetry::raw_copy::{RecordId, ReportVisit};
+use crate::telemetry::retention::holds_for;
 use crate::tenants::mail::check_address;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -688,7 +689,8 @@ impl IssueService {
         };
         let mut raw_copy_hold_until = None;
         if req.hold_raw_copy {
-            let until = capped_hold_until(now, None);
+            let plan = s.tenants.find(tenant).await?.plan;
+            let until = capped_hold_until(now, Some(now + holds_for(plan)));
             held = true;
             let exists = match rc.hold(&raw, Some(until)).await {
                 Ok(()) => rc.exists(&raw).await,
@@ -875,7 +877,8 @@ impl IssueService {
     ///
     /// - Closing (`from != Closed`, `to == Closed`): clears `raw_copy_hold_until` and schedules
     ///   `reporter_email` deletion for `now + 30 days`.
-    /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (so
+    /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (or
+    ///   less, by the plan's log days: [`holds_for`]; so
     ///   the 30-day hold window can still apply) and the raw copy still exists, clears
     ///   `reporter_email_delete_at` and shows the hold until `report.created_at + 30 days`; when
     ///   the raw copy is gone the deletion date stays (backlog T-200), and when the copy turns
@@ -908,7 +911,9 @@ impl IssueService {
             }));
         }
         if from == super::IssueStatus::Closed {
-            let cap = report.created_at + MAX_RAW_COPY_HOLD;
+            let plan = s.tenants.find(tenant).await?.plan;
+            let kept = report.created_at + holds_for(plan);
+            let cap = capped_hold_until(report.created_at, Some(kept));
             if now < cap {
                 let exists = match report_raw_copy(tenant, app_id, &report) {
                     Some(raw) => self.raw_copy(s).exists(&raw).await?,

@@ -54,7 +54,7 @@ import {
   type RoleGrant,
 } from './api'
 import { AppErrorNote } from './AppError'
-import { PrivacyCard, PublicPrivacy } from './AppPrivacy'
+import { PrivacyCard, PublicPrivacy, useLogDays } from './AppPrivacy'
 
 export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => void }) {
   const { tenant } = useTenant()
@@ -155,6 +155,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
   const [error, setError] = useState<unknown>()
   const live = app.live_deployment?.id ?? ''
   const [dismissed, setDismissed] = useState(() => dismissedAccessNote(me.user.id, app.node.id))
+  const log = useLogDays(tenant.id, manifestAsksPublic(app))
   if (!manifestAsksPublic(app) || !app.my_permissions?.configure) return null
   if (dismissed !== null && dismissed === live) return null
 
@@ -198,7 +199,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
       action={
         <Actions>
           {canSwitch && (
-            <Button busy={busy} disabled={busy} onClick={() => void open()}>
+            <Button busy={busy} disabled={busy || log.days === undefined} onClick={() => void open()}>
               {t('apps.settings.public.confirm')}
             </Button>
           )}
@@ -218,7 +219,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
           <>
             <Text>{t('apps.settings.public.text')}</Text>
             <Text>{wantedRole ? t('apps.settings.publicRole.role', { role: wantedRole }) : t('apps.settings.publicRole.none')}</Text>
-            <PublicPrivacy app={app} />
+            <PublicPrivacy app={app} log={log} />
           </>
         ) : null}
         <AppErrorNote error={error} space={tenant.name} />
@@ -252,6 +253,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState(false)
+  const log = useLogDays(tenant.id, confirm)
   const canChange = Boolean(app.my_permissions?.configure)
   const notApproved = publicApproved === false
   const notAdmin = tenant.kind === 'team' && !isAdmin
@@ -359,10 +361,11 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
                   ? t('apps.settings.public.textWithRole', { role: effectivePublicRole })
                   : t('apps.settings.public.textNoRole')}
               </Text>
-              <PublicPrivacy app={app} />
+              <PublicPrivacy app={app} log={log} />
             </Stack>
           }
           confirmLabel={t('apps.settings.public.confirm')}
+          confirmDisabled={log.days === undefined}
           onClose={() => setConfirm(false)}
           onConfirm={async () => {
             setConfirm(false)

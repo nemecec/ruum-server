@@ -376,7 +376,8 @@ struct Visit {
     environment: AppEnv,
     /// The app session secret of a signed-in visitor.
     session: Option<String>,
-    /// The code of the page the report is about (random when the window came without one).
+    /// The visit of the page the report is about ([`session::page_visit`]; of a random code when
+    /// the window came without one).
     visit: String,
     /// The app is open to everyone (the gateway's `public_open`): its reports count in the
     /// tenant's and the app's buckets, signed in or not.
@@ -803,11 +804,13 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
                 return pages::forbidden(site.look());
             }
         };
-        let proofs = form.get("traces").map_or("", String::as_str);
-        crate::telemetry::keep_proven(gw, site, page, session, proofs.split_ascii_whitespace());
-        // Now, not with the next round: the report page may ask another replica at once.
-        if let Err(e) = gw.shared_visits.flush(&gw.visits).await {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the shared visit map write failed");
+        // Over the limit the report goes on without these traces.
+        if crate::telemetry::admits_press(gw, site, session) {
+            let proofs = form.get("traces").map_or("", String::as_str);
+            let proofs = proofs.split_ascii_whitespace();
+            crate::telemetry::keep_proven(gw, site, page, session, proofs);
+            // The report page may ask another replica at once.
+            gw.shared_visits.flush_soon();
         }
     }
     let query: String = url::form_urlencoded::Serializer::new(String::new())
@@ -920,8 +923,11 @@ async fn hand_off(
         app: site.resolved.app_id,
         deployment: site.resolved.deployment_id,
         environment: site.info.environment,
+        visit: session::page_visit(
+            &page.unwrap_or_else(session::random_value),
+            session.as_deref(),
+        ),
         session,
-        visit: page.unwrap_or_else(session::random_value),
         public: site.info.environment == AppEnv::Live
             && site.info.access == "public"
             && site.info.public_approved,

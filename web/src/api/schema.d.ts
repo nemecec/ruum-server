@@ -6716,7 +6716,7 @@ export interface components {
             /** @description The largest memory per instance. */
             memory_mb: number;
             max_instances: number;
-            /** @description How long logs, metrics, traces and error events are kept. */
+            /** @description How long log records are kept, those of the app and those of its visitors' browsers (the encrypted raw copy is in them). Metrics and traces end with the retention of the instance's stores, the same for all tenants. */
             telemetry_days: number;
         };
         /** @description The app use of the tenant in the current month. Step 3. */

@@ -947,7 +947,9 @@ struct InboundBatch {
     /// The proofs of the page's traces.
     #[serde(default)]
     traces: Vec<String>,
-    /// The visitor said yes to the full recording.
+    /// The page says that the visitor agreed to the full recording. The app's own code can say so
+    /// too, by design (its own dialog passes the answer): this guards against a script that did not
+    /// ask, not against the app.
     #[serde(default)]
     agreed: bool,
 }
@@ -1017,6 +1019,14 @@ fn normalize_time(raw: &str) -> OffsetDateTime {
     }
 }
 
+/// Whether the press of the report button may keep traces: it counts as a batch of one event in
+/// the limits of telemetry, so presses cannot fill the visit map faster than batches.
+pub(crate) fn admits_press(gw: &Gateway, site: &Site, session_secret: Option<&str>) -> bool {
+    let (tenant, app) = (site.resolved.tenant_id, site.resolved.app_id);
+    let key = session_secret.map(credential_key);
+    gw.telemetry.limiter.admit(tenant, app, key, 1).is_ok()
+}
+
 /// Keeps for the page `page` the traces of `proofs` that hold for this site and session (at most
 /// [`session::TRACES_PER_VISIT`] are looked at).
 pub(crate) fn keep_proven<'a>(
@@ -1032,7 +1042,8 @@ pub(crate) fn keep_proven<'a>(
     for proof in proofs.take(session::TRACES_PER_VISIT) {
         if let Some(trace) = session::proven_trace(key, here, session_secret, proof, now) {
             let share = reports_on(gw, site);
-            gw.visits.record(page, session_secret, here, trace, share);
+            let visit = session::page_visit(page, session_secret);
+            gw.visits.record(&visit, session_secret, here, trace, share);
         }
     }
 }
@@ -1054,7 +1065,7 @@ fn verified_trace_id(
     let here = session::VisitSite::of(site);
     let found = gw
         .visits
-        .traces(page)
+        .traces(&session::page_visit(page, session_secret))
         .into_iter()
         .any(|t| t.trace_id == raw && t.site == here && t.session == session_hash);
     found.then(|| raw.to_owned())
@@ -1187,8 +1198,9 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         .page
         .filter(|p| session::is_page_code(p))
         .unwrap_or_else(session::random_value);
-    let visit = session::visit_id(&page);
-    let user = user.unwrap_or_else(|| session::anonymous_subject(&page));
+    let page_visit = session::page_visit(&page, session_secret);
+    let visit = session::visit_id(&page_visit);
+    let user = user.unwrap_or_else(|| session::anonymous_subject(&page_visit));
 
     // 4. Rate limit per visitor and per app (`429`; dropped events are counted).
     let event_count = inbound.events.len();
@@ -1296,7 +1308,8 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
 
     // A signed-in visitor's batch names the visit, so the core keeps the raw copy of its
     // `personal` values (card G-4, backlog T-168); the locators come back for the visit map.
-    let raw_visit = matches!(visitor, Visitor::User { .. }).then(|| session::visit_uuid(&page));
+    let raw_visit =
+        matches!(visitor, Visitor::User { .. }).then(|| session::visit_uuid(&page_visit));
     if !cleaned.is_empty() {
         let count = cleaned.len() as u64;
         let out = BrowserTelemetryRequest {
@@ -1316,7 +1329,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         }
         match gw.telemetry.sink.send(&out).await {
             Ok(answer) => gw.visits.record_raw(
-                &page,
+                &page_visit,
                 session_secret,
                 session::VisitSite::of(site),
                 answer.records,

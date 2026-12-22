@@ -39,6 +39,14 @@ pub fn keeps_from(plan: Plan, now: OffsetDateTime) -> OffsetDateTime {
     now - Duration::days(i64::from(days.saturating_sub(1).max(1)))
 }
 
+/// How long after a report the encrypted copies of its records can still be there on `plan`: the
+/// copies are in the log records, which are up to a day old when the report is made
+/// (`issues::app_reports::VISIT_WINDOW`). A hold for longer would promise what is gone.
+pub fn holds_for(plan: Plan) -> Duration {
+    let days = AppPlanLimits::of(plan).telemetry_days;
+    Duration::days(i64::from(days.saturating_sub(2).max(1)))
+}
+
 impl LogRetention {
     pub fn new(store: Arc<dyn TelemetryStore>) -> Self {
         Self {
@@ -173,6 +181,17 @@ mod tests {
                     .await
                     .unwrap()
             );
+        }
+    }
+
+    /// A record of the oldest age that a report takes is there until the hold ends.
+    #[test]
+    fn a_hold_never_outlives_the_records() {
+        let window = crate::issues::app_reports::VISIT_WINDOW;
+        for plan in [Plan::Free, Plan::Personal, Plan::Team] {
+            let filed = crate::now();
+            let last_sweep = filed + holds_for(plan);
+            assert!(filed - window >= keeps_from(plan, last_sweep));
         }
     }
 

@@ -885,7 +885,13 @@ build and deploy events ──────────────────�
   `sub` in `Ruum-User` is new for each request. The full mode starts after the visitor's yes (the
   script's question, or `ruum.recording(yes)` from the app's own dialog); the gateway drops
   full-mode events of a live app without it. The settings show the paragraph for the app's privacy
-  notice, and so does each step that makes an app public.
+  notice, and each step that makes an app public waits until the person has it on the screen. The
+  gateway cannot check who agreed (the app's code runs in the same page): `agreed` stops a script
+  that did not ask, and whoever runs the app answers for a dialog of their own.
+  **Roll-out**: gateway pods of the release before still set the old cookie and record in full
+  without asking, until the last of them is gone. So before the first public app with real
+  visitors is in full mode, every gateway runs this release. The other direction is safe: a new
+  pod drops full-mode events of an old script and removes the old cookie.
 - **Access**: `edit` on the app; every API answer marks log text as untrusted. Every filter of the
   read operations is escaped into the store's query language by the server, which builds the
   selector (tenant, app, environment); no LogQL, PromQL or TraceQL is passed through.
@@ -900,7 +906,8 @@ build and deploy events ──────────────────�
   served; the error pipeline maps frames before storage.
 - **Retention** by plan (`AppPlanLimits.telemetry_days`): once a day `telemetry::retention` deletes
   each tenant's log records (backend and browser) one day before they reach the limit, through
-  Loki's deletion requests (T-323). Metrics and traces end with the stores' own retention for all
+  Loki's deletion requests (T-323). The encrypted raw copies are in the log records, so a hold for
+  a report ends with them too (`retention::holds_for`: 5 days on Free, 28 on Team). Metrics and traces end with the stores' own retention for all
   tenants, which must not be longer than the longest plan. The storage tenant of a Ruum tenant is
   deleted with the tenant.
 

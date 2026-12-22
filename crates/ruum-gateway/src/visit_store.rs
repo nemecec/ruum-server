@@ -65,6 +65,8 @@ pub const PUT_BATCH: usize = 512;
 pub const PAYLOAD_MAX: usize = 4096;
 /// How often the flusher writes the outbox.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// The pause after a round that a press of the report button asked for.
+const SOONEST: Duration = Duration::from_millis(100);
 /// The sweep runs every this many flushes (about a minute).
 const SWEEP_EVERY_FLUSHES: u32 = 60;
 /// The most connections of the visit store's own pool (Kimi's final re-check of run 39). The
@@ -555,6 +557,8 @@ pub struct SharedVisits {
     hash_key: [u8; 32],
     max: usize,
     tenant_max: usize,
+    /// Wakes the flusher before its next round.
+    soon: tokio::sync::Notify,
 }
 
 impl SharedVisits {
@@ -565,6 +569,7 @@ impl SharedVisits {
             hash_key: [0u8; 32],
             max: VISIT_ENTRIES_MAX,
             tenant_max: VISIT_ENTRIES_PER_TENANT,
+            soon: tokio::sync::Notify::new(),
         }
     }
 
@@ -575,6 +580,7 @@ impl SharedVisits {
             hash_key: tokens.visit_map_keys().1,
             max: VISIT_ENTRIES_MAX,
             tenant_max: VISIT_ENTRIES_PER_TENANT,
+            soon: tokio::sync::Notify::new(),
         }
     }
 
@@ -592,6 +598,12 @@ impl SharedVisits {
     /// The row key of a visit: a keyed hash of the hash of its page code.
     fn row_key(&self, visit_hash: &[u8; 32]) -> [u8; 32] {
         *blake3::keyed_hash(&self.hash_key, visit_hash).as_bytes()
+    }
+
+    /// Asks the flusher ([`spawn_visit_flusher`]) for a round now. Many calls are one round, and no
+    /// request waits for it.
+    pub(crate) fn flush_soon(&self) {
+        self.soon.notify_one();
     }
 
     /// Writes the waiting entries of `visits` (all of them, in batches). Per visit and kind only
@@ -675,7 +687,10 @@ pub fn spawn_visit_flusher(gw: Arc<Gateway>, every: Duration) -> tokio::task::Jo
         let mut flushes = 0u32;
         let mut dropped = 0u64;
         loop {
-            tick.tick().await;
+            let asked = tokio::select! {
+                _ = tick.tick() => false,
+                () = gw.shared_visits.soon.notified() => true,
+            };
             if !gw.shared_visits.is_on() {
                 continue;
             }
@@ -686,6 +701,11 @@ pub fn spawn_visit_flusher(gw: Arc<Gateway>, every: Duration) -> tokio::task::Jo
             if now > dropped {
                 tracing::warn!(target: "ruum::gateway", count = now - dropped, "the shared visit map outbox was full");
                 dropped = now;
+            }
+            if asked {
+                // At most ten rounds a second, so the reads of reports get the connection too.
+                tokio::time::sleep(SOONEST).await;
+                continue;
             }
             flushes += 1;
             if flushes >= SWEEP_EVERY_FLUSHES {

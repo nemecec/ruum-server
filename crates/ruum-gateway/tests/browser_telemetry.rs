@@ -13,7 +13,7 @@ use ruum_core::telemetry::{
     TelemetryFilter, TelemetryStore as _, attr, counts_for_rollback, is_browser_log, log_origin,
     log_trace_id,
 };
-use ruum_gateway::session::VisitSite;
+use ruum_gateway::session::{VisitSite, page_visit};
 use ruum_gateway::telemetry::{
     BUILT_SCRIPT, DROPPED_TOO_LONG, MAX_BATCH_BYTES, MAX_FORWARD_BYTES, TelemetryConfig,
     TelemetryRateLimits,
@@ -656,7 +656,7 @@ async fn trace_id_is_linked_only_when_the_page_proved_it() {
     let other_app_trace = "33333333333333333333333333333333";
     let here = live_site(&w, &t, &a).await;
     w.gw.visits.record(
-        &page,
+        &page_visit(&page, Some(&session_secret)),
         Some(&session_secret),
         here,
         known_trace.to_owned(),
@@ -668,7 +668,7 @@ async fn trace_id_is_linked_only_when_the_page_proved_it() {
         ..here
     };
     w.gw.visits.record(
-        &page,
+        &page_visit(&page, Some(&session_secret)),
         Some(&session_secret),
         elsewhere,
         other_app_trace.to_owned(),
@@ -856,7 +856,7 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
     let forged_trace = "22222222222222222222222222222222";
     let here = live_site(&w, &t, &a).await;
     w.gw.visits.record(
-        &page,
+        &page_visit(&page, Some(&session_secret)),
         Some(&session_secret),
         here,
         known_trace.to_owned(),

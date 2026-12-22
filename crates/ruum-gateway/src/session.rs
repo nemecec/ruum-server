@@ -351,6 +351,19 @@ pub fn remove_old_visit(headers: &HeaderMap) -> Option<HeaderValue> {
     HeaderValue::from_str(&set_cookie(OLD_VISIT_COOKIE, "", Some(0))).ok()
 }
 
+/// The visit of a page in an app session, or without one: the page's code alone, or with the
+/// session in it. So the records of two people who sign in while one page stays open have two
+/// identifiers, and neither reads as the other's.
+pub fn page_visit(page: &str, session: Option<&str>) -> String {
+    match session {
+        None => page.to_owned(),
+        Some(s) => {
+            let h = blake3::hash(format!("ruum-visit-of-session\0{page}\0{s}").as_bytes());
+            URL_SAFE_NO_PAD.encode(h.as_bytes())
+        }
+    }
+}
+
 /// The subject of an anonymous request in the user token: `anonymous:<id>` with a **new** ID for
 /// each request. The gateway keeps nothing in the browser to know a visitor again. A new ID, and
 /// not one fixed value: an app that keeps something per `sub` then never shows one visitor what
@@ -412,7 +425,9 @@ fn trace_tag(
 /// The proof that the gateway started `trace` for the browser that gets the answer (card
 /// CONSENT-1): `<trace>.<end>.<tag>`. The page reads it from `Server-Timing` and sends it back, so
 /// the gateway needs no cookie to know which traces belong to a page. A page cannot make one, and
-/// it holds only for the same app, deployment and app session. `now` in Unix seconds.
+/// it holds only for the same app, deployment and app session. The first page that shows it keeps
+/// it ([`Visits::record`]), and [`crate::proxy`] puts it only into an answer that a shared cache does
+/// not keep and that another origin did not ask for. `now` in Unix seconds.
 pub fn trace_proof(
     key: &[u8; 32],
     site: VisitSite,
@@ -500,26 +515,92 @@ pub struct VisitRecord {
     pub site: VisitSite,
 }
 
-#[derive(Default)]
+/// The keys of a bounded map by tenant, each tenant's in the order they came. A tenant has at
+/// most an eighth of all, and to make room a tenant's own oldest key goes first, so one busy
+/// tenant never pushes out what another one still needs.
+struct Shares<K> {
+    max: usize,
+    len: usize,
+    keys: HashMap<ruum_core::TenantId, VecDeque<K>>,
+}
+
+impl<K> Shares<K> {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            len: 0,
+            keys: HashMap::new(),
+        }
+    }
+
+    /// Notes `key`; the key that goes for it, if any.
+    fn push(&mut self, tenant: ruum_core::TenantId, key: K) -> Option<K> {
+        let mine = self.keys.get(&tenant).map_or(0, VecDeque::len);
+        let from = if mine >= self.max / 8 || (self.len >= self.max && mine > 0) {
+            Some(tenant)
+        } else if self.len >= self.max {
+            let largest = self.keys.iter().max_by_key(|(_, k)| k.len());
+            largest.map(|(t, _)| *t)
+        } else {
+            None
+        };
+        let gone = from.and_then(|t| {
+            let list = self.keys.get_mut(&t)?;
+            let gone = list.pop_front();
+            if list.is_empty() {
+                self.keys.remove(&t);
+            }
+            gone
+        });
+        self.keys.entry(tenant).or_default().push_back(key);
+        self.len += 1 - usize::from(gone.is_some());
+        gone
+    }
+}
+
 struct VisitMap {
-    order: VecDeque<[u8; 32]>,
+    order: Shares<[u8; 32]>,
+    /// The visit that showed a trace's proof first.
+    owners: HashMap<String, [u8; 32]>,
+    owned: Shares<String>,
     traces: HashMap<[u8; 32], VecDeque<VisitTrace>>,
     records: HashMap<[u8; 32], VecDeque<VisitRecord>>,
 }
 
+impl Default for VisitMap {
+    fn default() -> Self {
+        Self {
+            order: Shares::new(VISITS_MAX),
+            owners: HashMap::new(),
+            owned: Shares::new(VISITS_MAX),
+            traces: HashMap::new(),
+            records: HashMap::new(),
+        }
+    }
+}
+
 impl VisitMap {
-    /// Makes room for `key` (the oldest visit goes first) and notes it.
-    fn admit(&mut self, key: [u8; 32]) {
+    /// Whether the trace is this visit's: nobody showed it before, or this visit did.
+    fn own(&mut self, tenant: ruum_core::TenantId, trace: &str, key: [u8; 32]) -> bool {
+        if let Some(owner) = self.owners.get(trace) {
+            return *owner == key;
+        }
+        if let Some(old) = self.owned.push(tenant, trace.to_owned()) {
+            self.owners.remove(&old);
+        }
+        self.owners.insert(trace.to_owned(), key);
+        true
+    }
+
+    /// Makes room for `key` ([`Shares`]) and notes it.
+    fn admit(&mut self, tenant: ruum_core::TenantId, key: [u8; 32]) {
         if self.traces.contains_key(&key) || self.records.contains_key(&key) {
             return;
         }
-        if self.order.len() >= VISITS_MAX
-            && let Some(old) = self.order.pop_front()
-        {
+        if let Some(old) = self.order.push(tenant, key) {
             self.traces.remove(&old);
             self.records.remove(&old);
         }
-        self.order.push_back(key);
     }
 }
 
@@ -614,7 +695,8 @@ impl Visits {
     /// Notes a trace that the gateway started for a visit. With `share` (the app's reports are
     /// on: [`crate::telemetry::reports_on`]) and the shared visit map on, the trace also waits
     /// in the outbox; without it the trace stays in this replica's own map only (review of
-    /// REPORT-5: no shared row for data that no report reads).
+    /// REPORT-5: no shared row for data that no report reads). A trace that another visit showed
+    /// first stays that visit's (in this replica): a proof copied from a cache gives nothing.
     pub fn record(
         &self,
         visit: &str,
@@ -631,7 +713,10 @@ impl Visits {
         };
         {
             let mut m = self.inner.lock().expect("visits lock");
-            m.admit(key);
+            if !m.own(site.tenant, &trace.trace_id, key) {
+                return;
+            }
+            m.admit(site.tenant, key);
             let list = m.traces.entry(key).or_default();
             // A page shows the proof of its document with each batch.
             if list.contains(&trace) {
@@ -701,7 +786,7 @@ impl Visits {
             .collect();
         {
             let mut m = self.inner.lock().expect("visits lock");
-            m.admit(key);
+            m.admit(site.tenant, key);
             let list = m.records.entry(key).or_default();
             for r in &added {
                 if list.len() >= RECORDS_PER_VISIT {
@@ -733,7 +818,7 @@ impl Visits {
 
     /// How many visits the map holds.
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("visits lock").order.len()
+        self.inner.lock().expect("visits lock").order.len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -891,6 +976,53 @@ mod tests {
         let anonymous = trace_proof(&key, site, None, &trace, now);
         assert!(check(key, site, None, &anonymous, now));
         assert!(!check(key, site, Some("s1"), &anonymous, now));
+    }
+
+    #[test]
+    fn one_page_in_two_sessions_is_two_visits() {
+        let page = random_value();
+        let all = [None, Some("a"), Some("b")].map(|s| page_visit(&page, s));
+        assert_eq!(all[0], page);
+        assert!(all[0] != all[1] && all[1] != all[2] && is_page_code(&all[1]));
+        assert_eq!(page_visit(&page, Some("a")), all[1]);
+    }
+
+    #[test]
+    fn a_busy_tenant_pushes_out_only_its_own() {
+        let mut shares = Shares::new(16);
+        let (busy, quiet, late) = (
+            ruum_core::TenantId::new(),
+            ruum_core::TenantId::new(),
+            ruum_core::TenantId::new(),
+        );
+        assert_eq!(shares.push(quiet, 100), None);
+        // Two of 16 are a tenant's share.
+        let gone: Vec<_> = (0..5).filter_map(|i| shares.push(busy, i)).collect();
+        assert_eq!(gone, vec![0, 1, 2]);
+        // Full: a tenant with a key lets its own go, a new one the oldest of the largest.
+        for i in 0..13 {
+            assert_eq!(shares.push(ruum_core::TenantId::new(), 200 + i), None);
+        }
+        assert_eq!(shares.len, 16);
+        assert_eq!(shares.push(quiet, 101), Some(100));
+        assert_eq!(shares.push(late, 300), Some(3));
+        assert_eq!(shares.len, 16);
+    }
+
+    #[test]
+    fn the_first_page_that_shows_a_trace_keeps_it() {
+        let m = Visits::default();
+        let (first, second) = (random_value(), random_value());
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        let trace = format!("{:032x}", 7);
+        m.record(&first, None, site, trace.clone(), true);
+        m.record(&second, None, site, trace.clone(), true);
+        assert_eq!(m.traces(&first).len(), 1);
+        assert!(m.traces(&second).is_empty());
     }
 
     #[test]

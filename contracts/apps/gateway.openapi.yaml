@@ -94,7 +94,9 @@ info:
     `Server-Timing: ruum;desc="<proof>"`, the ID of the trace that the gateway started, an end time
     (one hour) and a tag of the gateway that is bound to the app, the deployment and the app
     session. The page sends proofs back (`traces`). The gateway takes a trace only with its proof,
-    never one that a client only names (review R1).
+    never one that a client only names (review R1), and the first page that shows a proof keeps the
+    trace. An answer that a shared cache may keep (`public`, `max-age` without `private`), and one
+    that a page of another origin asked for, carries no proof.
 
     **For the author of an app**: a visitor without sign-in is `actor: anonymous`, and `sub` is
     `anonymous:<id>` with a **new ID for each request**. An app that must know a visitor again
@@ -107,7 +109,10 @@ info:
     a yes. The gateway drops such events from a batch without `agreed: true`. The answer stays in
     `sessionStorage` (`ruum.recording`) until the tab closes. An app with a consent dialog of its own
     has `<meta name="ruum-recording" content="app">` in its page and calls `ruum.recording(true)` or
-    `ruum.recording(false)` on each page; then the script asks and stores nothing. Previews, which
+    `ruum.recording(false)` on each page; then the script asks and stores nothing. The app's code
+    runs in the same page, so the gateway cannot check who said yes: `agreed` stops a script that
+    did not ask, not an app that says yes for its visitors. Whoever runs the app answers for that.
+    Previews, which
     only invited people who sign in can open, record in full without the question.
 
     ## Paths the gateway keeps for itself
