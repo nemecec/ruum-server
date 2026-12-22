@@ -159,8 +159,8 @@ const MAX_PERSON_BYTES: usize = 512;
 /// The canonical form of a whole value: when the value (without spaces around it) is one email,
 /// phone number, IBAN or personal code, the form that [`scrub`] hashes for it in free text, else
 /// the value as it is. So a `personal` field, a match in free text and a lookup give one
-/// pseudonym for one person. A whole value of 7 or 8 digits that starts with 5 counts as an
-/// Estonian mobile number, also without a word before it: this only names the pseudonym.
+/// pseudonym for one person. A whole value of 7 or 8 digits that starts with 5, also after `372`,
+/// counts as an Estonian mobile number without a word before it: this only names the pseudonym.
 pub fn canonical_value(value: &str) -> Cow<'_, str> {
     let v = value.trim();
     if v.is_empty() || v.len() > MAX_PERSON_BYTES {
@@ -174,9 +174,9 @@ pub fn canonical_value(value: &str) -> Cow<'_, str> {
         return Cow::Owned(h.canonical.clone());
     }
     let digits: Vec<u8> = v.bytes().filter(u8::is_ascii_digit).collect();
-    if estonian_mobile(&digits)
+    if (estonian_mobile(&digits) || estonian_with_code(&digits))
         && v.bytes().all(|c| c.is_ascii_digit() || phone_sep(c))
-        && v.as_bytes()[0] == b'5'
+        && v.as_bytes()[0].is_ascii_digit()
     {
         return Cow::Owned(canonical_phone(v));
     }
@@ -379,8 +379,8 @@ fn hits(text: &str) -> Vec<Hit> {
         }
         found = overlay(text, found, deeper);
     }
-    // A form encoding, at each level: a match inside another one says nothing new
-    // (`mari+tag@acme.ee`).
+    // A form encoding, at each level: a person inside another match says nothing new
+    // (`mari+tag@acme.ee`); a secret does.
     let levels = std::iter::once((text, None)).chain(
         one.iter()
             .chain(&two)
@@ -395,7 +395,7 @@ fn hits(text: &str) -> Vec<Hit> {
             view = decode(&view.text, Some(&view.map), false);
         }
         let mut more = original(&view, scan(&view.text));
-        more.retain(|h| !meets(h, &found, true));
+        more.retain(|h| h.pattern.found() == Found::Hidden || !meets(h, &found, true));
         if !more.is_empty() {
             found.extend(more);
             found = settle(found);
@@ -616,10 +616,12 @@ fn is_tld(tld: &str) -> bool {
         && tld
             .chars()
             .all(|c| c.is_alphabetic() || is_combining_mark(c));
-    letters
-        || tld
-            .strip_prefix("xn--")
-            .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| is_alnum(c) || c == b'-'))
+    let ascii_form = tld.split_at_checked(4).is_some_and(|(xn, rest)| {
+        xn.eq_ignore_ascii_case("xn--")
+            && !rest.is_empty()
+            && rest.bytes().all(|c| is_alnum(c) || c == b'-')
+    });
+    letters || ascii_form
 }
 
 fn emails(text: &str, out: &mut Vec<Match>) {
@@ -925,18 +927,33 @@ fn estonian_mobile(digits: &[u8]) -> bool {
     matches!(digits.len(), 7 | 8) && digits[0] == b'5' && digits.iter().all(u8::is_ascii_digit)
 }
 
+/// The digits of an Estonian mobile number with its country code and without the `+`.
+fn estonian_with_code(digits: &[u8]) -> bool {
+    digits.strip_prefix(b"372").is_some_and(estonian_mobile)
+}
+
 /// Whether the word before the number at `i` says that a phone number follows: `tel`, `mob`,
 /// `gsm`, `sms`, `cell`, or a word with `phone`, `telef` or `mobii` (`phone_number`,
-/// `telefoninumber`), with at most four signs between (`"phone": "`) and one word such as `nr`.
+/// `telefoninumber`), with at most eight signs between (`"phone" : "`) and one word such as `nr`.
 fn after_phone_word(b: &[u8], i: usize) -> bool {
     let mut end = i;
     for _ in 0..2 {
         let mut gap = 0;
         while end > 0
-            && gap < 4
+            && gap < 8
             && matches!(
                 b[end - 1],
-                b' ' | b'\t' | b':' | b'=' | b'.' | b'"' | b'\'' | b'(' | b'-' | b'#'
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b':'
+                    | b'='
+                    | b'.'
+                    | b'"'
+                    | b'\''
+                    | b'('
+                    | b'-'
+                    | b'#'
             )
         {
             end -= 1;
@@ -1007,13 +1024,16 @@ fn date_follows(b: &[u8], i: usize) -> bool {
 fn estonian_mobiles(b: &[u8], out: &mut Vec<Match>) {
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'5' || prev_is(b, i, |p| is_alnum(p) || p == b'+') || continues_number(b, i) {
+        if !matches!(b[i], b'5' | b'3')
+            || prev_is(b, i, |p| is_alnum(p) || p == b'+')
+            || continues_number(b, i)
+        {
             i += 1;
             continue;
         }
-        let (digits, end, _, more) = digit_group(b, i, 9, phone_sep);
+        let (digits, end, _, more) = digit_group(b, i, 11, phone_sep);
         if !more
-            && estonian_mobile(&digits)
+            && (estonian_mobile(&digits) || (estonian_with_code(&digits) && after_phone_word(b, i)))
             && !(end < b.len() && is_alnum(b[end]))
             && !in_decimal(b, i, end)
             && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && !b[..i].ends_with(b"\" ")))

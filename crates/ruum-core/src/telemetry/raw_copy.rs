@@ -101,6 +101,18 @@ pub struct RecordId {
 }
 
 impl RecordId {
+    /// A time at which the raw copy of this record still exists when no report holds it and
+    /// the app keeps raw copies for `days` days. The ID holds the time of the capture; ten
+    /// minutes less, so a capture around midnight counts for the earlier day.
+    pub(crate) fn kept_without_hold(&self, days: u32) -> Option<OffsetDateTime> {
+        let (seconds, _) = self.id.get_timestamp()?.to_unix();
+        let at = OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).ok()?).ok()?;
+        Some(day_keys::deadline(
+            (at - Duration::minutes(10)).date(),
+            days,
+        ))
+    }
+
     pub(super) fn filter(&self, app: NodeId) -> TelemetryFilter {
         TelemetryFilter {
             signal: Some(if self.trace_id.is_some() {

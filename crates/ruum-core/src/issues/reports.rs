@@ -682,8 +682,15 @@ impl IssueService {
             }
         };
         let mut raw_copy_hold_until = None;
-        if req.hold_raw_copy {
-            let until = capped_hold_until(now, None);
+        let removes = req.choices.values().any(|c| *c == FieldChoice::Remove);
+        let until = match self
+            .hold_end(s, tenant, app, removes, &req.raw_records, now, now)
+            .await?
+        {
+            Some(until) if req.hold_raw_copy => Some(until),
+            _ => None,
+        };
+        if let Some(until) = until {
             held = true;
             let exists = match rc.hold(&raw, Some(until)).await {
                 Ok(()) => rc.exists(&raw).await,
@@ -807,6 +814,39 @@ impl IssueService {
         })
     }
 
+    /// Until when a report of `created_at` may hold its raw copies: 30 days, but when the
+    /// reporter removed a field (`removes`), only as long as the copies live without a report.
+    /// All fields of a visit's day have one key, so a longer hold for another field would keep
+    /// the removed value too (review T-5, PV-4). `None`: that time is over.
+    #[allow(clippy::too_many_arguments)]
+    async fn hold_end(
+        &self,
+        s: &Services,
+        tenant: TenantId,
+        app: NodeId,
+        removes: bool,
+        records: &[RecordId],
+        created_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>> {
+        let mut until = capped_hold_until(created_at, None);
+        if removes && !records.is_empty() {
+            let days = s
+                .apps
+                .store()
+                .get_app(tenant, app)
+                .await?
+                .map_or(0, |a| a.settings.raw_copy_days);
+            for r in records {
+                match r.kept_without_hold(days) {
+                    Some(end) => until = until.min(end),
+                    None => return Ok(None),
+                }
+            }
+        }
+        Ok((until > now).then_some(until))
+    }
+
     /// Writes the `issue_reports` row of a new report issue.
     async fn insert_report_row(
         &self,
@@ -905,13 +945,26 @@ impl IssueService {
         if from == super::IssueStatus::Closed {
             let cap = report.created_at + MAX_RAW_COPY_HOLD;
             if now < cap {
-                let exists = match report_raw_copy(tenant, app_id, &report) {
-                    Some(raw) => self.raw_copy(s).exists(&raw).await?,
-                    None => false,
+                let hold_until = match report_raw_copy(tenant, app_id, &report) {
+                    Some(raw) if self.raw_copy(s).exists(&raw).await? => {
+                        let removes = report.choices.as_object().is_some_and(|m| {
+                            m.values()
+                                .any(|c| c.as_str() == Some(FieldChoice::Remove.as_str()))
+                        });
+                        self.hold_end(
+                            s,
+                            tenant,
+                            raw.app,
+                            removes,
+                            &raw.records,
+                            report.created_at,
+                            now,
+                        )
+                        .await?
+                    }
+                    _ => None,
                 };
-                return Ok(Some(ReportHoldChange::Reopen {
-                    hold_until: exists.then_some(cap),
-                }));
+                return Ok(Some(ReportHoldChange::Reopen { hold_until }));
             }
         }
         Ok(None)
