@@ -6,6 +6,11 @@
 //!   the app; a live host refuses it (`403`). Any other platform credential (an API token, a
 //!   share-link token, another audience) is refused (`401`) and never reaches the app. A token
 //!   that is not the platform's is the app's own scheme and passes unchanged.
+//! - Any other `Authorization` that holds a platform secret (`secret::PLATFORM_SECRET_PREFIXES`:
+//!   agent keys, app passwords, refresh tokens, invitations and so on; card GW-2) gets `401`
+//!   before the session and the public checks, and never reaches the app: as a bearer value,
+//!   under any other scheme, and in the user or password of `Basic` ([`refused_secret`]). A
+//!   partner key passes only as the bearer value.
 //! - Otherwise the app session (`__Host-ruum_app`): the core says whether it is live, bound to
 //!   this app, environment and preview, and whether the person has `use` (live) or
 //!   `open_preview` (preview). Without a session the visitor is sent to the sign-in; with a
@@ -140,6 +145,53 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         });
     (jwt || token.starts_with(PARTNER_KEY_PREFIX)).then_some(token)
+}
+
+/// The bytes that a lenient base64 reader (Node's `Buffer.from`) gets from `value`: both alphabets,
+/// other characters skipped, no padding needed.
+fn lenient_base64(value: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    use base64::alphabet::STANDARD;
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+    let mut clean: Vec<u8> = value
+        .iter()
+        .take_while(|b| **b != b'=')
+        .filter_map(|b| match b {
+            b'-' => Some(b'+'),
+            b'_' => Some(b'/'),
+            b if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/') => Some(*b),
+            _ => None,
+        })
+        .collect();
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    let config = GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true);
+    GeneralPurpose::new(&STANDARD, config)
+        .decode(clean)
+        .unwrap_or_default()
+}
+
+/// The prefix of the platform secret that `Authorization` holds and that this gateway does not
+/// take there (card GW-2): the raw value, or what base64 hides (`Basic`; read under every scheme,
+/// as an app may name its own). A partner key as the bearer value is not refused here:
+/// [`check_partner`] decides on it.
+fn refused_secret(headers: &HeaderMap) -> Option<&'static str> {
+    use ruum_core::identity::secret::platform_secret_in;
+    let value = headers.get(http::header::AUTHORIZATION)?.as_bytes();
+    if bearer(headers).is_some_and(|t| t.starts_with(PARTNER_KEY_PREFIX)) {
+        return None;
+    }
+    platform_secret_in(value).or_else(|| {
+        let credentials = value
+            .trim_ascii()
+            .splitn(2, |b| b.is_ascii_whitespace())
+            .last()?;
+        platform_secret_in(&lenient_base64(credentials))
+    })
 }
 
 /// Whether the request has at most one `Authorization` header.
@@ -296,6 +348,17 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
 async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate: bool) -> Outcome {
     if !one_authorization(headers) {
         return Outcome::BadRequest;
+    }
+    if let Some(kind) = refused_secret(headers) {
+        tracing::warn!(
+            target: "ruum::security",
+            event = "gateway.platform_secret_refused",
+            kind,
+            tenant = %site.resolved.tenant_id,
+            app = %site.resolved.app_id,
+            "a request with a platform secret in Authorization was refused; it did not reach the app"
+        );
+        return Outcome::Unauthorized;
     }
     if let Some(token) = bearer(headers) {
         if token.starts_with(PARTNER_KEY_PREFIX) {
@@ -492,6 +555,59 @@ mod tests {
             &custom,
             "apps.example"
         ));
+    }
+
+    /// Card GW-2: a platform secret in `Authorization` is found in every form; the app's own
+    /// values are not.
+    #[test]
+    fn platform_secrets_in_authorization_are_refused_in_every_form() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        for p in ruum_core::identity::secret::PLATFORM_SECRET_PREFIXES {
+            let s = format!("{p}{}", "Ab1-_".repeat(9));
+            let user = STANDARD.encode(format!("{s}:"));
+            let password = STANDARD.encode(format!("mari@example.com:{s}"));
+            let urlsafe = URL_SAFE_NO_PAD.encode(format!("\u{ff}\u{fe}:{s}"));
+            let mut forms = vec![
+                s.clone(),
+                format!("Token {s}"),
+                format!("ApiKey id=1,key=\"{s}\""),
+                format!("Bearer x {s}"),
+                format!("Basic {s}"),
+                format!("Basic {user}"),
+                format!("basic\t{password}"),
+                format!("Basic   {password}"),
+                format!("Custom {password}"),
+                format!("Basic {urlsafe}"),
+                format!("Token {}", s.to_ascii_uppercase()),
+            ];
+            if *p != PARTNER_KEY_PREFIX {
+                forms.push(format!("Bearer {s}"));
+                forms.push(format!("Bearer {s}.b.c"));
+            }
+            for f in forms {
+                assert_eq!(refused_secret(&auth(&f)), Some(*p), "{f}");
+            }
+        }
+        // A header value that is not text.
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_bytes(b"Token \xff ruum_agent_x").unwrap(),
+        );
+        assert_eq!(refused_secret(&raw), Some("ruum_agent_"));
+        for own in [
+            "Basic YXBwOnQ2b3du",
+            "Bearer opaque-session-id",
+            "Bearer aaa.bbb.ccc",
+            "Bearer ruum_appkey_abc",
+            "Bearer ruum-things",
+            "Basic",
+            "",
+        ] {
+            assert_eq!(refused_secret(&auth(own)), None, "{own}");
+        }
+        assert_eq!(refused_secret(&HeaderMap::new()), None);
     }
 
     #[test]
