@@ -49,6 +49,7 @@ items() {
   jq -er 'if type == "array" then . elif (.items | type) == "array" then .items else error("no list") end | map(.metadata.name // .name) | if all(type == "string") then join("\n") else error("no name") end' <<<"$doc" 2>/dev/null ||
     die "cannot read $what: the answer is not a list"
 }
+# Helm 4 lists the releases of every status without a flag, also a pending or a failed one.
 releases() { items "the helm releases of $NS" helm list -n "$NS" -o json; }
 # claims: "<name> <uid>" per volume claim, sorted.
 claims() {
@@ -151,15 +152,15 @@ prove_empty() {
   log "proven: $claim holds no stream and no file"
 }
 
-# close_namespace PODS: a ResourceQuota that lets the API server refuse every new controller in the
-# namespace, and more than PODS pods at a time, so that nothing can start to write to the volume
+# close_namespace PODS: a ResourceQuota that lets the API server refuse every new controller and
+# volume claim in the namespace (what is there already stays), and more than PODS pods at a time, so that nothing can start to write to the volume
 # while this script looks at it and deletes it (an older checkout's platform step, for example).
 # The quota counts only when the API server has taken it over into its status.
 close_namespace() {
   local i got
   jq -cn --arg ns "$NS" --arg pods "$1" '{apiVersion: "v1", kind: "ResourceQuota", metadata: {name: "nats-closed", namespace: $ns},
     spec: {hard: {pods: $pods, "count/statefulsets.apps": "0", "count/deployments.apps": "0", "count/replicasets.apps": "0",
-      "count/daemonsets.apps": "0", "count/jobs.batch": "0", "count/cronjobs.batch": "0"}}}' |
+      "count/daemonsets.apps": "0", "count/jobs.batch": "0", "count/cronjobs.batch": "0", persistentvolumeclaims: "0"}}}' |
     kubectl apply -f - >/dev/null || die "cannot close the namespace $NS (ResourceQuota nats-closed)"
   for ((i = 1; ; i++)); do
     got="$(read_or_die "the ResourceQuota nats-closed" kubectl -n "$NS" get resourcequota nats-closed -o json)" || exit 1
