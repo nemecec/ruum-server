@@ -988,8 +988,8 @@ async fn view_definitions(conn: &mut PgConnection) -> Result<HashMap<String, Str
 }
 
 /// The views of `public` with their columns and definitions
-/// ([`crate::DatabaseEngine::view_definitions`]). `conn` is a connection of its own: the search
-/// path stays changed.
+/// ([`crate::DatabaseEngine::view_definitions`]). `conn` is in a transaction of its own: the search
+/// path stays changed until its end.
 pub(crate) async fn view_columns_and_definitions(
     conn: &mut PgConnection,
 ) -> Result<Vec<ViewDefinition>, EngineError> {

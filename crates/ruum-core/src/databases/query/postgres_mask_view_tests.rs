@@ -23,6 +23,8 @@ fn view_classes(
         ("teams", "id", N),
         ("teams", "label", N),
         ("teams", "since", N),
+        // A column with the name of a table.
+        ("teams", "people", N),
     ] {
         m.add(t, c, k);
     }
@@ -65,6 +67,13 @@ fn a_view_column_computed_from_a_restricted_one_is_restricted_for_the_public() {
             &["id", "j"],
             &[N, S],
         ),
+        (
+            " SELECT md5((people.*)::text) AS a, md5(people::text) AS b, id FROM people;",
+            &["a", "b", "id"],
+            &[S, S, N],
+        ),
+        // The same name as a column of a table that the view reads alone.
+        (" SELECT people AS head FROM teams;", &["head"], &[N]),
         // A filter by a restricted column shows no value of it.
         (
             " SELECT team, count(*) AS n FROM people WHERE email IS NOT NULL GROUP BY team;",
@@ -148,8 +157,8 @@ fn restricted_views_read_sqlite_statements() {
         ),
         (
             "create view v as select * from teams",
-            &["id", "label", "since"],
-            &[N, N, N],
+            &["id", "label", "since", "people"],
+            &[N, N, N, N],
         ),
         (
             "create view v as select * from people",

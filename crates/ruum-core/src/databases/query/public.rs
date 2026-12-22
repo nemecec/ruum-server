@@ -68,6 +68,11 @@ pub const PUBLIC_CACHE_MAX_ENTRIES: usize = 512;
 pub const PUBLIC_CACHE_MAX_PER_TENANT: usize = 32;
 /// Maximum serialized result size to cache (64 KiB).
 pub const PUBLIC_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
+/// The most text of view definitions that is read for one database. Past it, the definitions are
+/// left out and every column of every view counts as restricted ([`bounded_views`]).
+pub const PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE: usize = 1024 * 1024;
+/// The most memory of the kept view definitions in the whole process.
+pub const PUBLIC_VIEWS_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Default rate limit per visitor (IP or user) per minute.
 pub const PUBLIC_RATE_LIMIT_PER_VISITOR: u32 = 30;
 /// Default rate limit per published database per minute.
@@ -144,12 +149,14 @@ struct CacheEntry {
 #[derive(Default)]
 pub struct PublicQueryCache {
     entries: Mutex<HashMap<CacheKey, CacheEntry>>,
-    views: Mutex<HashMap<ViewsKey, (Instant, Arc<Vec<ViewDefinition>>)>>,
+    views: Mutex<HashMap<ViewsKey, KeptViews>>,
 }
 
 /// The view definitions of one database, for the classes that the database has now: a changed
 /// view loses the confirmation of its columns, which changes the fingerprint.
 type ViewsKey = (TenantId, NodeId, [u8; 32]);
+/// The definitions, and until when they may be used.
+type KeptViews = (Instant, Arc<Vec<ViewDefinition>>);
 
 impl PublicQueryCache {
     pub fn new() -> Self {
@@ -226,13 +233,15 @@ impl PublicQueryCache {
         ttl: Duration,
         now: Instant,
     ) {
-        let bytes: usize = views.iter().map(|v| v.sql.len()).sum();
-        if ttl.is_zero() || bytes > PUBLIC_CACHE_MAX_ENTRY_BYTES {
-            return;
-        }
         let mut map = self.views.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|k, (until, _)| now < *until && (k.0, k.1) != (key.0, key.1));
-        if map.len() < PUBLIC_CACHE_MAX_ENTRIES {
+        if ttl.is_zero() {
+            return;
+        }
+        let held: usize = map.values().map(|(_, v)| views_bytes(v)).sum();
+        if map.len() < PUBLIC_CACHE_MAX_ENTRIES
+            && held.saturating_add(views_bytes(&views)) <= PUBLIC_VIEWS_MAX_BYTES
+        {
             map.insert(key, (now + ttl, views));
         }
     }
@@ -246,6 +255,27 @@ impl PublicQueryCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn views_bytes(views: &[ViewDefinition]) -> usize {
+    let names = |v: &ViewDefinition| v.columns.iter().map(String::len).sum::<usize>();
+    views
+        .iter()
+        .map(|v| v.name.len() + v.sql.len() + names(v))
+        .sum()
+}
+
+/// The definitions as they are kept and checked: without their text when it is more than
+/// [`PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE`]. A view without a text has only restricted columns
+/// ([`postgres_mask::ClassMap::restrict_views`]), so a huge schema costs one read per
+/// [`PublicQueryConfig::cache_ttl`] and not one per request (Kimi review of PRIV-1, finding 4).
+fn bounded_views(mut views: Vec<ViewDefinition>) -> Vec<ViewDefinition> {
+    if views.iter().map(|v| v.sql.len()).sum::<usize>() > PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE {
+        for v in &mut views {
+            v.sql = String::new();
+        }
+    }
+    views
 }
 
 /// Runs one read-only SQL query against a published database's `public_schema` (card V-1b).
@@ -531,8 +561,15 @@ async fn query_public_authorized_here(
         .ok_or_else(|| Error::Internal("the engine of the database is gone".into()))?;
     // A view column that is computed from a restricted column is restricted for the public,
     // whatever a person confirmed: the lens fills it from pseudonyms (card PRIV-1, PV-10).
+    // The definitions are kept only on Postgres, where a changed view loses the confirmation of its
+    // columns, so the key changes with it. SQLite has no column identity (Kimi review, finding 3);
+    // there the read is a query on an open file.
     let views_key = (tenant, id, classes.fingerprint_all());
-    let views = match cache.views(&views_key, Instant::now()) {
+    let kept = match engine {
+        EngineKind::Postgres => cache.views(&views_key, Instant::now()),
+        EngineKind::Sqlite => None,
+    };
+    let views = match kept {
         Some(v) => v,
         None => {
             let db = row.database_ref();
@@ -541,8 +578,10 @@ async fn query_public_authorized_here(
                 .await
                 .map_err(|_| engine_problem(EngineError::Timeout, false))?
                 .map_err(|e| engine_problem(e, false))?;
-            let v = Arc::new(v);
-            cache.insert_views(views_key, v.clone(), config.cache_ttl, Instant::now());
+            let v = Arc::new(bounded_views(v));
+            if engine == EngineKind::Postgres {
+                cache.insert_views(views_key, v.clone(), config.cache_ttl, Instant::now());
+            }
             v
         }
     };
@@ -805,6 +844,37 @@ fn cap_serialized_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_view_definitions_are_bounded_and_replaced() {
+        let view = |bytes: usize| ViewDefinition {
+            name: "v".into(),
+            columns: vec!["a".into()],
+            sql: "x".repeat(bytes),
+        };
+        let kept = bounded_views(vec![view(10)]);
+        assert_eq!(kept[0].sql.len(), 10);
+        let left_out = bounded_views(vec![view(PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE), view(1)]);
+        assert!(left_out.iter().all(|v| v.sql.is_empty()));
+
+        let cache = PublicQueryCache::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(5);
+        let (tenant, db) = (TenantId::new(), NodeId::new());
+        let full = Arc::new(vec![view(PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE)]);
+        cache.insert_views((tenant, db, [1; 32]), full.clone(), ttl, now);
+        assert!(cache.views(&(tenant, db, [1; 32]), now).is_some());
+        assert!(cache.views(&(tenant, db, [1; 32]), now + ttl).is_none());
+        // Other classes: the older set of the database goes.
+        cache.insert_views((tenant, db, [2; 32]), full.clone(), ttl, now);
+        assert!(cache.views(&(tenant, db, [1; 32]), now).is_none());
+        for _ in 0..40 {
+            cache.insert_views((tenant, NodeId::new(), [0; 32]), full.clone(), ttl, now);
+        }
+        let map = cache.views.lock().unwrap();
+        let held: usize = map.values().map(|(_, v)| views_bytes(v)).sum();
+        assert!(held <= PUBLIC_VIEWS_MAX_BYTES && map.len() > 20);
+    }
 
     #[test]
     fn the_byte_cap_holds_on_the_serialized_answer() {

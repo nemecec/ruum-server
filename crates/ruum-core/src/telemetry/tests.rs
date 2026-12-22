@@ -1562,4 +1562,8 @@ async fn an_app_call_record_joins_no_person_to_a_pseudonym() {
     assert_eq!(view.fields.get(ATTR_STATUS), Some(&StoredValue::Int(200)));
     let all = serde_json::to_string(&view).unwrap();
     assert!(!all.contains("Subject_of") && !all.contains(&call.to_string()));
+    // A search does not confirm what the answer hides (Kimi review, finding 1).
+    let found = |w: &str| log_has_words(&log, &[w.to_owned()]);
+    assert!(found("orders") && found("200"));
+    assert!(!found(&call.to_string()) && !found("Subject_of_the_person_"));
 }
