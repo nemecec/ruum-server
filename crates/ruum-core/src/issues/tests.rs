@@ -3969,3 +3969,138 @@ async fn the_report_sweep_removes_unfinished_report_issues() {
     let s2 = w.s.issues.sweep_reports(&w.s, later).await.unwrap();
     assert_eq!(s2.unfinished_removed, 0);
 }
+
+/// Card PRIV-1 (finding PV-5): the values that a reporter revealed, and asking for more, need
+/// `edit` on the issue's app, as the masked error records do. Sharing the issue's folder, or moving
+/// the issue to a folder with other editors, opens neither.
+#[tokio::test]
+async fn revealed_values_and_reveal_requests_need_edit_on_the_app() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, visit_id, reporter) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    let id = issue.node.id;
+    raw.insert(
+        w.team.id,
+        Some(app),
+        &visit_id,
+        &reporter,
+        "customer",
+        RevealedEntry {
+            value: json!("kati@example.test"),
+            pseudonym: crate::privacy::Pseudonym::parse("p_112233445566").unwrap(),
+        },
+    );
+    w.s.issues
+        .decide_reveal(
+            &w.s,
+            DecideIssueReveal {
+                token,
+                request_id: None,
+                fields: vec![FieldDecision {
+                    field: "customer".into(),
+                    choice: RevealChoice::Allow,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // The issue goes to a folder that an outside tester may edit; the app stays where it is.
+    let issues =
+        w.s.nodes
+            .create(
+                &w.o(),
+                NewNode {
+                    parent_id: w.team.root_node_id,
+                    name: "Issues".into(),
+                    kind: NodeKind::Folder,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+    w.s.sharing
+        .add_grant(
+            &w.o(),
+            issues,
+            Grantee::User { id: w.commenter },
+            Role::Edit,
+        )
+        .await
+        .unwrap();
+    w.s.nodes
+        .move_node(
+            &w.o(),
+            id,
+            crate::nodes::MoveRequest {
+                parent_id: issues,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let ask = |c: Context| {
+        let w = &w;
+        async move {
+            w.s.issues
+                .create_reveal_request(
+                    &w.s,
+                    &c,
+                    id,
+                    CreateRevealRequest {
+                        fields: vec!["phone".into()],
+                        reason: "which phone".into(),
+                    },
+                )
+                .await
+        }
+    };
+    // The tester has `edit` on the issue and only `comment` on the app: the report without values.
+    let tester = w.c();
+    let agent = w.agent(w.commenter, Role::Manage).await;
+    for c in [&tester, &agent] {
+        let read = w.s.issues.get(&w.s, c, id).await.unwrap();
+        let report = read.report.expect("the rest of the report needs edit here");
+        assert!(report.revealed.is_empty(), "{:?}", report.revealed);
+        assert_eq!(report.records, 2);
+        let all = ListIssues::default();
+        let listed = w.s.issues.list(&w.s, c, all).await.unwrap();
+        let mine = listed.items.iter().find(|i| i.node.id == id).unwrap();
+        assert!(mine.report.as_ref().unwrap().revealed.is_empty());
+    }
+    let changed = w.update(&tester, id, json!({ "title": "Seen" })).await;
+    assert!(changed.unwrap().report.unwrap().revealed.is_empty());
+    assert_eq!(code(ask(tester.clone()).await), ErrorCode::PermissionDenied);
+
+    // The member may edit both, also after the move; so may the tester with `edit` on the app.
+    w.s.sharing
+        .add_grant(&w.o(), app, Grantee::User { id: w.commenter }, Role::Edit)
+        .await
+        .unwrap();
+    for c in [w.m(), tester] {
+        let read = w.s.issues.get(&w.s, &c, id).await.unwrap();
+        let revealed = read.report.unwrap().revealed;
+        assert_eq!(revealed[0].values, vec![json!("kati@example.test")]);
+        ask(c).await.unwrap();
+    }
+}
