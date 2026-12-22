@@ -14,12 +14,14 @@ use super::super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::databases::access::grants::{CreateGrant, GrantKind};
+use crate::databases::branches::CreateBranch;
 use crate::databases::classes::{ConfirmItem, ConfirmRequest};
 use crate::databases::tests::{World, ctx, world};
-use crate::databases::{CreateDatabase, DatabaseParts, Engines, UpdateManifest, install};
+use crate::databases::{CreateDatabase, DataCopy, DatabaseParts, Engines, UpdateManifest, install};
 use crate::ids::{AgentId, UserId};
-use crate::nodes::OnConflict;
+use crate::nodes::{CopyRequest, OnConflict};
 use crate::providers::ProviderState;
+use crate::providers::deliveries::{Backoff, DeliveryWorker};
 use serde_json::{Value, json};
 
 fn sql(text: &str) -> QueryRequest {
@@ -2583,6 +2585,169 @@ async fn a_plan_never_shows_the_constants_of_a_view_or_a_default() {
                 "{name}: {text}"
             );
         }
+    }
+    pg.drop().await;
+}
+
+/// Kimi review of SQL-SAFE, round 1: a full branch and a full copy start with the stricter class
+/// of the store and the manifest, also for the parent of a child table. The manifest alone can be
+/// weaker after a drift, and the values are the real ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest() {
+    let Some(pg) = setup().await else { return };
+    migrate(
+        &pg,
+        "create table directory (id integer, code text); \
+         create table staff () inherits (directory); \
+         insert into staff values (1, 'raw-code')",
+    )
+    .await;
+    pg.confirm(&[
+        ("directory", "id", DataClass::Normal),
+        ("directory", "code", DataClass::Normal),
+        ("staff", "id", DataClass::Normal),
+        ("staff", "code", DataClass::Secret),
+        ("people", "nick", DataClass::Secret),
+    ])
+    .await;
+    // The drift: a manifest version with weaker classes, not written through the store.
+    let d = pg.w.s.databases.deps();
+    let typed = d.typed.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
+    let current = d
+        .store
+        .manifest(pg.w.team.id, typed.desired_version)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut manifest = current.clone();
+    for key in ["public.staff.code", "public.people.nick"] {
+        assert_eq!(manifest["data_classes"][key], "secret");
+        manifest["data_classes"][key] = json!("normal");
+    }
+    let manifest = crate::databases::manifest::check(&manifest, Some(&current), false).unwrap();
+    d.store
+        .put_manifest(
+            &pg.alice(),
+            pg.db,
+            &manifest,
+            Some("drift"),
+            typed.desired_version,
+            None,
+        )
+        .await
+        .unwrap();
+    let round = crate::providers::reconciler::Reconciler::new(
+        pg.w.s.typed_nodes.clone(),
+        pg.w.s.providers.clone(),
+    )
+    .settled(Duration::ZERO)
+    .run_once()
+    .await
+    .unwrap();
+    assert_eq!(round.applied, 1, "{round:?}");
+
+    let branch =
+        pg.w.s
+            .databases
+            .create_branch(
+                &pg.alice(),
+                pg.db,
+                CreateBranch {
+                    name: "full".into(),
+                    data: DataCopy::Full,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+    let copy =
+        pg.w.s
+            .nodes
+            .copy(
+                &pg.alice(),
+                pg.db,
+                CopyRequest {
+                    parent_id: pg.w.folder,
+                    name: None,
+                    on_conflict: OnConflict::Rename,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+    DeliveryWorker::new(
+        pg.w.s.typed_nodes.clone(),
+        pg.w.s.providers.clone(),
+        Backoff::default(),
+    )
+    .run_once(100)
+    .await
+    .unwrap();
+    for (what, node) in [("branch", branch), ("copy", copy)] {
+        for i in 0.. {
+            let state =
+                pg.w.s
+                    .databases
+                    .get(&pg.alice(), node)
+                    .await
+                    .unwrap()
+                    .status
+                    .state;
+            if state == ProviderState::Ready {
+                break;
+            }
+            assert!(i < 600, "the {what} is {state:?} after 60 s");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The views of the engine, not the query API: they decide what a filter can find.
+        let row = d.store.get(pg.w.team.id, node).await.unwrap().unwrap();
+        let engine = d.engines.postgres.as_ref().unwrap();
+        let key = d
+            .queries
+            .keys
+            .engine_key(pg.w.team.id, row.key_node_id)
+            .await
+            .unwrap();
+        let count = async |kind: RoleKind, text: &str| {
+            engine
+                .execute(
+                    &RoleRef::new(row.database_ref(), kind).unwrap(),
+                    &key,
+                    &StatementRequest {
+                        sql: text.into(),
+                        params: vec![],
+                        mode: StatementMode::Read,
+                        timeout: Duration::from_secs(10),
+                        max_rows: 10,
+                        max_bytes: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .rows[0][0]
+                .clone()
+        };
+        for text in [
+            "select count(*) from people where nick = 'nick-1'",
+            "select count(*) from staff where code = 'raw-code'",
+            "select count(*) from directory where code = 'raw-code'",
+        ] {
+            assert_eq!(
+                count(RoleKind::SecretRead, text).await,
+                ruum_dbengine::Value::Int(1),
+                "control, the {what} holds the real value: {text}"
+            );
+            assert_eq!(
+                count(RoleKind::MaskedRead, text).await,
+                ruum_dbengine::Value::Int(0),
+                "the {what} shows a secret: {text}"
+            );
+        }
+        engine.drop_database(&row.database_ref()).await.unwrap();
     }
     pg.drop().await;
 }

@@ -1155,6 +1155,47 @@ fn reads_whole_pg_class(sig: &[&Token]) -> bool {
     })
 }
 
+/// [`reads_whole_pg_class`] for a statement of a migration, also inside its strings and bodies
+/// (`DO $$ ... $$`, `language sql as '...'`), whose text is SQL that the platform does not run
+/// itself. A string that only names the table (`'pg_class'::regclass`) reads nothing. A body that
+/// the tokenizer does not read, or with strings in strings over four levels, counts as a read.
+fn migration_reads_whole_pg_class(engine: EngineKind, sig: &[&Token], depth: u8) -> bool {
+    if reads_whole_pg_class(sig) {
+        return true;
+    }
+    sig.iter().any(|t| {
+        let text = match t {
+            Token::DollarQuotedString(d) => d.value.clone(),
+            Token::Word(_) => return false,
+            // `''` in a quoted body is one quote of its SQL.
+            other => {
+                let shown = other.to_string();
+                let Some((_, body)) = shown.split_once('\'') else {
+                    return false;
+                };
+                body.strip_suffix('\'').unwrap_or(body).replace("''", "'")
+            }
+        };
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("pg_class") || matches!(lower.trim(), "pg_class" | "pg_catalog.pg_class")
+        {
+            return false;
+        }
+        if depth == 0 {
+            return true;
+        }
+        let Ok(tokens) = Tokenizer::new(&*dialect(engine), &text)
+            .with_unescape(false)
+            .tokenize()
+        else {
+            return true;
+        };
+        tokens
+            .split(|t| matches!(t, Token::SemiColon))
+            .any(|group| migration_reads_whole_pg_class(engine, &significant(group), depth - 1))
+    })
+}
+
 /// Whether the comma at `comma` separates the tables of a `FROM`: going back at the same depth,
 /// the first word of a clause is `FROM` or `JOIN`.
 fn comma_of_from(sig: &[&Token], comma: usize) -> bool {
@@ -1305,6 +1346,10 @@ pub fn migration_catalog_text_refusal(engine: EngineKind, up: &str) -> Option<(u
             {
                 return Some((n, refusal(what.into())));
             }
+        }
+        // The bounds of a partition in a whole row of `pg_class` (SQL-8), as in a query.
+        if migration_reads_whole_pg_class(engine, &sig, 4) {
+            return Some((n, refusal("a whole row of pg_class".into())));
         }
         // The words of the statement, in order; a word of a string or body is marked.
         let mut words: Vec<(String, bool)> = Vec::new();
@@ -1740,6 +1785,21 @@ mod migration_tests {
         );
         refused("insert into sink select query from pg_stat_activity");
         refused("insert into sink select relpartbound::text from pg_class");
+        // Whole rows of `pg_class` hold the bounds too (Kimi review, round 1).
+        for up in [
+            "insert into sink select c::text from pg_class c",
+            "create table sink2 as select * from pg_class",
+            "do $$ begin insert into sink select c::text from pg_class c; end $$",
+            "do $$ declare r pg_class; begin null; end $$",
+            "do $$ declare r pg_class%rowtype; begin null; end $$",
+            "do 'begin insert into sink select row_to_json(c) from pg_catalog.pg_class c; end'",
+            "create function f() returns setof text language sql as 'select c::text from pg_class c \
+             where relname <> ''x'''",
+            "do $a$ begin create function f() returns setof text language sql as \
+             $b$ select c::text from pg_class c $b$; end $a$",
+        ] {
+            refused(up);
+        }
         // Escaped names and strings (review of D-2 landing, run 17, 1).
         refused(
             "do $$ begin insert into sink(id, v) select 1, U&\"\\0070g_get_expr\"(adbin, adrelid) \
@@ -1770,6 +1830,9 @@ mod migration_tests {
             "create trigger t before insert on beds for each row execute procedure f()",
             "create function f() returns trigger language plpgsql as $$ begin return new; end $$",
             "insert into beds select 1, relname from pg_class limit 1",
+            "do $$ begin if not exists (select 1 from pg_class c where c.relname = 'beds') then \
+             insert into log values (1); end if; end $$",
+            "insert into beds select 1, 'x' where 'pg_class'::regclass is not null",
             "insert into beds select 1, table_name from information_schema.tables limit 1",
             "-- pg_proc in a comment\ncreate table c (id int)",
             "insert into beds values (1, E'no escape here'), (2, 'menu & \"more\"'), (3, 'e')",
