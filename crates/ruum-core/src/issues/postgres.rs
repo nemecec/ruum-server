@@ -67,6 +67,55 @@ pub(super) async fn apply_report_hold(
     Ok(())
 }
 
+/// The most reports whose shared values one sweep deletes; the next sweep takes the rest.
+const VALUES_PER_SWEEP: i64 = 1000;
+
+/// Deletes the values that reporters shared, 30 days after the issue closed. A reopen may come at
+/// the same time: so first the reports' rows are locked (as a status change does, in that order;
+/// a report that somebody changes now waits for the next sweep), then the issues' rows, whose
+/// status is read again under the lock.
+async fn delete_shared_values(tx: &mut sqlx::PgConnection, now: OffsetDateTime) -> Result<u64> {
+    let closed_before = now - super::reports::SHARED_VALUES_RETENTION;
+    let (mut tenants, mut nodes): (Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(
+        "select r.tenant_id, r.issue_node_id from issue_reports r \
+         join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+         where r.revealed <> '{}'::jsonb and i.status = 'closed' and i.closed_at <= $1 \
+         order by r.tenant_id, r.issue_node_id limit $2 for update of r skip locked",
+    )
+    .bind(closed_before)
+    .bind(VALUES_PER_SWEEP)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .unzip();
+    if nodes.is_empty() {
+        return Ok(0);
+    }
+    (tenants, nodes) = sqlx::query_as(
+        "select i.tenant_id, i.node_id from issues i \
+         join unnest($1::uuid[], $2::uuid[]) k(tenant, node) \
+         on i.tenant_id = k.tenant and i.node_id = k.node \
+         where i.status = 'closed' and i.closed_at <= $3 for share of i",
+    )
+    .bind(&tenants)
+    .bind(&nodes)
+    .bind(closed_before)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .unzip();
+    let done = sqlx::query(
+        "update issue_reports r set revealed = '{}'::jsonb \
+         from unnest($1::uuid[], $2::uuid[]) k(tenant, node) \
+         where r.tenant_id = k.tenant and r.issue_node_id = k.node",
+    )
+    .bind(&tenants)
+    .bind(&nodes)
+    .execute(&mut *tx)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// See the module docs.
 pub struct PgIssueStore {
     pool: PgPool,
@@ -1021,17 +1070,7 @@ impl IssueStore for PgIssueStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        // Both sides are checked under the row's lock, so a reopen in between keeps the values.
-        let values_deleted = sqlx::query(
-            "update issue_reports r set revealed = '{}'::jsonb \
-             from issues i \
-             where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
-             and i.status = 'closed' and i.closed_at <= $1 and r.revealed <> '{}'::jsonb",
-        )
-        .bind(now - crate::issues::reports::SHARED_VALUES_RETENTION)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        let values_deleted = delete_shared_values(&mut tx, now).await?;
         let rows = sqlx::query(
             "update issue_reports r set raw_copy_hold_until = null \
              from issues i \
@@ -1731,6 +1770,54 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        // A reopen that is not committed yet keeps them, whether it locked the report's row
+        // first (within 30 days of the report) or only the issue's.
+        for lock_report in [true, false] {
+            let mut reopen = begin_tenant(&pool, tenant).await.unwrap();
+            if lock_report {
+                sqlx::query(
+                    "select 1 from issue_reports \
+                     where tenant_id = $1 and issue_node_id = $2 for update",
+                )
+                .bind(tenant.0)
+                .bind(issue.0)
+                .execute(&mut *reopen)
+                .await
+                .unwrap();
+            }
+            let status = "update issues set status = $3::issue_status, closed_at = $4 \
+                          where tenant_id = $1 and node_id = $2";
+            sqlx::query(status)
+                .bind(tenant.0)
+                .bind(issue.0)
+                .bind("open")
+                .bind(None::<OffsetDateTime>)
+                .execute(&mut *reopen)
+                .await
+                .unwrap();
+            let sweeper = PgIssueStore::new(pool.clone());
+            let sweep = tokio::spawn(async move {
+                sweeper
+                    .sweep_reports(now + time::Duration::days(40))
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            reopen.commit().await.unwrap();
+            assert_eq!(sweep.await.unwrap().values_deleted, 0, "{lock_report}");
+            let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+            assert_ne!(row.revealed, json!({}), "a reopened issue lost its values");
+            let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+            sqlx::query(status)
+                .bind(tenant.0)
+                .bind(issue.0)
+                .bind("closed")
+                .bind(Some(now))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
         for (days, deleted) in [(29, 0), (30, 1), (31, 0)] {
             let at = now + time::Duration::days(days);
             let swept = store.sweep_reports(at).await.unwrap();

@@ -87,6 +87,8 @@ export function ConfirmDialog(props: {
   title: string
   message: ReactNode
   confirmLabel: string
+  /** True while the person cannot confirm yet (the message still loads). */
+  confirmDisabled?: boolean
   danger?: boolean
   onConfirm: () => Promise<unknown> | void
   onClose: () => void
@@ -104,7 +106,7 @@ export function ConfirmDialog(props: {
           <Button onClick={props.onClose}>{t('ui.cancel')}</Button>
           <Button
             variant={props.danger ? 'danger' : 'primary'}
-            disabled={busy}
+            disabled={busy || props.confirmDisabled}
             busy={busy}
             onClick={async () => {
               setBusy(true)

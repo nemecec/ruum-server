@@ -10599,7 +10599,7 @@ components:
           type: integer
         telemetry_days:
           type: integer
-          description: How long logs, metrics, traces and error events are kept.
+          description: How long log records are kept, those of the app and those of its visitors' browsers (the encrypted raw copy is in them). Metrics and traces end with the retention of the instance's stores, the same for all tenants.
     AppUsage:
       type: object
       description: The app use of the tenant in the current month. Step 3.

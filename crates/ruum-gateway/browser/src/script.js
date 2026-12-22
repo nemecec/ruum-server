@@ -537,6 +537,8 @@
         fields: { route: currentRoute() },
       });
     };
+    // The page that is open now, then each one that the app shows without a new load.
+    recordNav();
     window.addEventListener("popstate", recordNav);
     if (typeof history !== "undefined") {
       var wrapHistory = function (fnName) {
@@ -713,9 +715,9 @@
     en: {
       title: "May this app record how you use it?",
       text:
-        "If you say yes, Ruum also records the buttons you press, the pages you open and the " +
-        "requests that fail, so the app's team can find problems. It doesn't record what you " +
-        "type into forms. The app works the same if you say no.",
+        "If you say yes, Ruum also records the buttons and links you press, the pages you open and " +
+        "the requests that fail, so the app's team can find problems. It doesn't read form " +
+        "fields. The app works the same if you say no.",
       yes: "Yes",
       no: "No",
       on: "Recording is on. Change",
@@ -723,9 +725,9 @@
     et: {
       title: "Kas see rakendus võib salvestada, kuidas sa seda kasutad?",
       text:
-        "Kui vastad jah, salvestab Ruum ka nupud, mida vajutad, lehed, mida avad, ja päringud, " +
-        "mis ebaõnnestuvad. Nii leiab rakenduse meeskond vead üles. Seda, mida sa vormidesse " +
-        "kirjutad, ei salvestata. Kui vastad ei, töötab rakendus samamoodi.",
+        "Kui vastad jah, salvestab Ruum ka nupud ja lingid, mida vajutad, lehed, mida avad, ja " +
+        "päringud, mis ebaõnnestuvad. Nii leiab rakenduse meeskond vead üles. Vormivälju Ruum " +
+        "ei loe. Kui vastad ei, töötab rakendus samamoodi.",
       yes: "Jah",
       no: "Ei",
       on: "Salvestamine on sees. Muuda",

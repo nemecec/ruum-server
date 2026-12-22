@@ -286,7 +286,7 @@ the action noun in -mine.
 | Rotate confirm | Title: Rotate *SESSION_KEY* now? Body: Ruum makes a new value. The old one keeps working for *24 hours*, then stops. Button: Rotate now |
 | Secrets, agent note | Agents see which secrets are missing, never their values. |
 | What the live app records | Errors only (recommended) / Errors, clicks and failed requests, if the visitor agrees |
-| Errors only, help | Errors and page speed. No cookie, no IP address, nothing that people type into forms. |
+| Errors only, help | Errors and page speed. No cookie, no IP address, and Ruum doesn't read form fields. |
 | If the visitor agrees, help | Ruum asks each visitor a short question with Yes and No, and records more only after a yes. If your app has its own cookie dialog, it can pass the answer on. |
 | Encrypted copy | Encrypted copy of original details / No copy / *7* days. Help: Ruum replaces personal details in records with codes. With a copy, a signed-in person who reports a problem can choose to show you the original. |
 | Raw copy, people only | Only people can turn this on or make it longer. |
@@ -294,7 +294,7 @@ the action noun in -mine.
 | Privacy notice | Paragraph for your privacy notice / Copy. The text is in the catalogue (`apps.privacy.notice.*`), one message for each part; each part must stay true: change it with the code. |
 | Own cookies | Cookies and other storage that your app's own code sets are your responsibility. Unless the app can't work without them, the app must ask visitors first. |
 | Before an app becomes public | A public app needs a privacy notice. Add this paragraph to yours: it says what Ruum records. |
-| The question in the app (full mode) | Title: May this app record how you use it? Text: If you say yes, Ruum also records the buttons you press, the pages you open and the requests that fail, so the app's team can find problems. It doesn't record what you type into forms. The app works the same if you say no. Buttons, equal: Yes / No. After a yes: Recording is on. Change |
+| The question in the app (full mode) | Title: May this app record how you use it? Text: If you say yes, Ruum also records the buttons and links you press, the pages you open and the requests that fail, so the app's team can find problems. It doesn't read form fields. The app works the same if you say no. Buttons, equal: Yes / No. After a yes: Recording is on. Change |
 | Widget | Show it in the live app / Place: Bottom right / Bottom left / Top right / Top left |
 | Widget off, public | Off for apps on the internet until you turn it on. |
 | Auto rollback | Go back to the previous version when errors go up after a publish / When errors are at least *3* times higher than before, and above 1%. |

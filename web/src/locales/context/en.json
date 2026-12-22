@@ -1507,7 +1507,7 @@
     "apps.privacy.notice.full": {
       "description": "Part of the same paragraph, only for the full mode.",
       "tone": "calm",
-      "maxLength": 260
+      "maxLength": 320
     },
     "apps.privacy.notice.cookies": {
       "description": "Part of the same paragraph.",
@@ -1522,7 +1522,7 @@
     "apps.privacy.notice.deleted": {
       "description": "Last part of the same paragraph.",
       "tone": "calm",
-      "maxLength": 360
+      "maxLength": 560
     },
     "apps.privacy.ownCookies": {
       "description": "Note in the settings and before an app becomes public.",

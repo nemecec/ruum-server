@@ -14,6 +14,7 @@ use crate::journal::Written;
 use crate::privacy::Pseudonym;
 use crate::services::Services;
 use crate::telemetry::raw_copy::{RecordId, ReportVisit};
+use crate::telemetry::retention::holds_for;
 use crate::tenants::mail::check_address;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -840,8 +841,8 @@ impl IssueService {
         })
     }
 
-    /// Until when a report of `created_at` shows its raw copies as there: 30 days, the time of
-    /// the hold. A report that holds no key ([`holds_no_key`]) shows the time that the copies
+    /// Until when a report of `created_at` shows its raw copies as there: 30 days, or less by the
+    /// plan's log days ([`holds_for`]), the time of the hold. A report that holds no key ([`holds_no_key`]) shows the time that the copies
     /// have without a report, by today's setting of the app; when a key goes earlier, the sync
     /// of the report ends the shown time. `None`: that time is over.
     #[allow(clippy::too_many_arguments)]
@@ -855,7 +856,8 @@ impl IssueService {
         created_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<Option<OffsetDateTime>> {
-        let mut until = capped_hold_until(created_at, None);
+        let plan = s.tenants.find(tenant).await?.plan;
+        let mut until = capped_hold_until(created_at, Some(created_at + holds_for(plan)));
         if holds_no_key(removes, records) {
             let days = s
                 .apps
@@ -936,7 +938,8 @@ impl IssueService {
     ///
     /// - Closing (`from != Closed`, `to == Closed`): clears `raw_copy_hold_until` and schedules
     ///   `reporter_email` deletion for `now + 30 days`.
-    /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (so
+    /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (or
+    ///   less, by the plan's log days: [`holds_for`]; so
     ///   the 30-day hold window can still apply) and the raw copy still exists, clears
     ///   `reporter_email_delete_at` and shows the hold until `report.created_at + 30 days`; when
     ///   the raw copy is gone the deletion date stays (backlog T-200), and when the copy turns
@@ -969,7 +972,9 @@ impl IssueService {
             }));
         }
         if from == super::IssueStatus::Closed {
-            let cap = report.created_at + MAX_RAW_COPY_HOLD;
+            let plan = s.tenants.find(tenant).await?.plan;
+            let kept = report.created_at + holds_for(plan);
+            let cap = capped_hold_until(report.created_at, Some(kept));
             if now < cap {
                 let hold_until = match report_raw_copy(tenant, app_id, &report) {
                     Some(raw) if self.raw_copy(s).exists(&raw).await? => {

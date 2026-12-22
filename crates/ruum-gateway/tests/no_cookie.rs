@@ -273,7 +273,7 @@ async fn a_page_keeps_the_traces_it_proves() {
     let (_, other_host, _echo2) = public_app(&w, "store", true).await;
     let mut proofs = Vec::new();
     for h in [&host, &host, &other_host] {
-        let r = send(&w, Req::get(h, "/")).await;
+        let r = send(&w, Req::get(h, "/").header("Sec-Fetch-Site", "none")).await;
         proofs.push(trace_proof(&r).expect("the answer has the proof of its trace"));
     }
     let trace = |i: usize| proofs[i][..32].to_string();
@@ -300,6 +300,22 @@ async fn a_page_keeps_the_traces_it_proves() {
     let r = send(&w, press(&host, &page, &proofs[1..].join(" "))).await;
     assert_eq!(r.status, 200);
     assert_eq!(kept(), vec![trace(0), trace(1)]);
+
+    // Another page that got the same proofs (from a cache, say) keeps nothing with them.
+    let other = random_value();
+    let r = send(&w, press(&host, &other, &proofs.join(" "))).await;
+    assert_eq!(r.status, 200);
+    assert!(w.gw.visits.traces(&other).is_empty());
+    // A page of another origin that asks for the same address gets no proof.
+    let r = send(
+        &w,
+        Req::get(&host, "/")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "no-cors"),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(trace_proof(&r), None);
 }
 
 /// One question for the whole app: the gateway tells the script to ask in a live app only.
