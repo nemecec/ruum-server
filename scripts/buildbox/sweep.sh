@@ -60,13 +60,15 @@ read_list() { # read_list COMMAND...: $LIST; a failed read is an error, never an
 # oldest_live: when the oldest run that is alive began (seconds; now, when there is none). run.sh
 # writes the files at the start of a run; one of an older run.sh writes only the PID.
 oldest_live() {
-  local f at oldest
+  local f at oldest # a run without a readable ID counts as alive (run_live)
   oldest="$(date +%s)"
   for f in "$HOME"/w/.*.run "$HOME"/w/.*.pid; do
     [[ -s "$f" ]] || continue
     case "$f" in
       *.run) run_live "$(cat "$f")" || continue ;;
-      *) kill -0 -- "-$(cat "$f")" 2>/dev/null || continue ;;
+      *) # A run ID with this PID says more: a killed run leaves its PID file, and PIDs come back.
+        [[ "$(cat "${f%.pid}.run" 2>/dev/null)" != *."$(cat "$f")".* ]] || continue
+        kill -0 -- "-$(cat "$f")" 2>/dev/null || continue ;;
     esac
     at="$(stat -c %Y "$f" 2>/dev/null)" || at=0 # not readable: older than everything
     ((at >= oldest)) || oldest="$at"
