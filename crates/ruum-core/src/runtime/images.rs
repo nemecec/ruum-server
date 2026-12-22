@@ -9,7 +9,8 @@
 //! the tag ([`image_tag`]): only tagged manifests can be listed through the distribution API, so
 //! the tag is what lets the sweep find an image whose deployment never recorded it (a preview
 //! that ended while it built, a server that stopped between the push and the record). The tag
-//! is never moved: the push credential may create, not update. The runtime still runs every
+//! is never moved: the push credential may create, not update. Only after its image was deleted
+//! can a tag come again with another digest (a rebuilt release, card APP-HEAL). The runtime still runs every
 //! image by its digest only.
 //!
 //! The reader of this border holds a delete right of its own (on `ruum/**` only, never on the
@@ -125,6 +126,22 @@ pub trait ImageRegistry: Send + Sync {
     /// exist).
     async fn tagged(&self, repo: ImageRepo) -> Result<Vec<StoredImage>, RuntimeError>;
 
+    /// The image that the build of `deployment` tagged ([`image_tag`]), as the registry holds it
+    /// now: never from a cache, since a rebuilt release has another digest under its tag than
+    /// the image that was lost (card APP-HEAL). `None` when there is no such tag. This default
+    /// suits an implementation whose [`ImageRegistry::tagged`] keeps no cache.
+    async fn tagged_by(
+        &self,
+        repo: ImageRepo,
+        deployment: Uuid,
+    ) -> Result<Option<StoredImage>, RuntimeError> {
+        Ok(self
+            .tagged(repo)
+            .await?
+            .into_iter()
+            .find(|i| i.deployment() == Some(deployment)))
+    }
+
     /// One image of the repository by its digest (tagged or not); `None` when it is not there.
     async fn image(
         &self,
@@ -210,6 +227,12 @@ pub async fn run_images(f: &dyn ImagesFixture) {
         "a repository that does not exist has no images"
     );
 
+    // By the deployment of its build: only its own tag, in its own repository.
+    let got = r.tagged_by(a, d1).await.unwrap().expect("image one");
+    assert_eq!((got.deployment(), got.digest), (Some(d1), i1.clone()));
+    assert!(r.tagged_by(a, d3).await.unwrap().is_none());
+    assert!(r.tagged_by(other, d1).await.unwrap().is_none());
+
     // By digest: only in its own repository.
     let got = r.image(a, &i1).await.unwrap().expect("image one");
     assert_eq!(got.digest, i1);
@@ -225,6 +248,7 @@ pub async fn run_images(f: &dyn ImagesFixture) {
     );
     assert!(r.image(a, &i1).await.unwrap().is_none());
     assert!(!r.contains(a, &i1).await.unwrap());
+    assert!(r.tagged_by(a, d1).await.unwrap().is_none());
     let left: Vec<OciDigest> = r
         .tagged(a)
         .await

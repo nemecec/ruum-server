@@ -32,7 +32,7 @@
 //!   live deployment first.
 //! - **A rollback (or publish) needs it.** A release of a deployment whose image is gone begins
 //!   a rebuild and answers `409 conflict` (reason `image_rebuilding`, `Retry-After`).
-//! - **An operator asks** (`ruum-server image-heal <app host>`), and waits for the end.
+//! - **An operator asks** (`ruum-server image-heal <tenant> <app>`), and waits for the end.
 //!
 //! # Bounds
 //!
@@ -45,7 +45,12 @@
 //! [`HEAL_RETRY_AFTER`] before the next. A rebuild also holds a build slot of the workspace
 //! (card LIM-1) and one of this server's push places, and checks the room of the tenant's
 //! images (card REG-CAP) like every build: a visitor can never make the platform build more
-//! than the owner could.
+//! than the owner could. A start that no rebuild follows (a used bound, a failure a short time
+//! ago, a source that is gone) is not tried again for [`LOST_IMAGE_CACHE`] by this process, so
+//! requests for such an app cost the registry and the store nothing meanwhile.
+//!
+//! Each release that moves to a rebuilt image is in the tenant's audit log
+//! (`app.image_rebuilt`, actor: the app), written with the move.
 //!
 //! # A rebuild that did not end, and a purge
 //!
@@ -66,6 +71,7 @@
 //! builder, the registry) are tried again later.
 
 use super::AppService;
+use super::sandboxes::{HEALING_CACHE, ImageLostAnswer, LOST_IMAGE_CACHE};
 use super::store::{
     DeploymentRow, Environment, HealBegin, HealBound, HealState, HealTrigger, ImageHeal,
 };
@@ -162,6 +168,9 @@ pub trait ImageLossNotice: Send + Sync {
 pub enum HealAnswer {
     /// A rebuild runs (this call began it, or another one did): ask again soon.
     Rebuilding,
+    /// The release names another image than the caller read (a rebuild just ended): read it
+    /// again.
+    Moved,
     /// The registry holds the image: nothing to rebuild.
     Present,
     /// Nothing can be rebuilt: no node22 builder or image registry on this server, not a
@@ -190,9 +199,18 @@ pub enum HealOutcome {
     },
 }
 
+/// The image that [`AppService::drop_live_image_for_check`] deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedImage {
+    pub deployment: Uuid,
+    pub digest: String,
+}
+
 /// The rebuild state of one [`AppService`].
 #[derive(Default)]
 pub(crate) struct Heals {
+    /// The audit log of the services ([`AppService::set_heal_audit`]).
+    audit: RwLock<Option<Arc<dyn crate::audit::AuditLog>>>,
     notice: RwLock<Option<Arc<dyn ImageLossNotice>>>,
     /// The service itself, for the rebuilds that run in the background
     /// ([`AppService::bind_heals`]).
@@ -206,6 +224,7 @@ pub(crate) struct Heals {
 }
 
 /// Why the source of a release cannot be read.
+#[derive(Debug)]
 enum SourceError {
     /// Gone or changed: no rebuild can bring the image back.
     Gone(&'static str),
@@ -254,6 +273,12 @@ impl AppService {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The audit log that names each rebuilt image ([`super::store::image_rebuilt_entry`];
+    /// `install` gives the one of the services). Without it no release moves to a rebuilt image.
+    pub fn set_heal_audit(&self, audit: Arc<dyn crate::audit::AuditLog>) {
+        *self.heals.audit.write().unwrap_or_else(|e| e.into_inner()) = Some(audit);
+    }
+
     /// Where the owner is told about a lost image that is not rebuilt (the server's issues).
     pub fn set_image_loss_notice(&self, notice: Arc<dyn ImageLossNotice>) {
         *self.heals.notice.write().unwrap_or_else(|e| e.into_inner()) = Some(notice);
@@ -268,18 +293,26 @@ impl AppService {
     }
 
     /// The hook of the sandbox directory for a start that failed with `image_not_found`:
-    /// [`Self::request_image_heal`] with the trigger `start`; true while a rebuild runs.
+    /// [`Self::request_image_heal`] with the trigger `start`. While a rebuild runs, or when one
+    /// just ended, the app is starting; else it does not run, and the directory asks again only
+    /// after a time that fits the reason.
     pub fn image_lost_hook(self: &Arc<Self>) -> super::sandboxes::ImageLost {
         let me = Arc::downgrade(self);
         Arc::new(move |row: DeploymentRow| {
             let me = me.clone();
             Box::pin(async move {
-                match me.upgrade() {
-                    Some(me) => {
-                        me.request_image_heal(&row, HealTrigger::Start).await
-                            == HealAnswer::Rebuilding
+                let Some(me) = me.upgrade() else {
+                    return ImageLostAnswer::NotRunning(HEALING_CACHE);
+                };
+                match me.request_image_heal(&row, HealTrigger::Start).await {
+                    HealAnswer::Rebuilding | HealAnswer::Moved => ImageLostAnswer::Rebuilding,
+                    // The registry may hold it or answer again in a moment.
+                    HealAnswer::Present | HealAnswer::Unavailable => {
+                        ImageLostAnswer::NotRunning(HEALING_CACHE)
                     }
-                    None => false,
+                    HealAnswer::NotPossible | HealAnswer::SourceGone | HealAnswer::Later => {
+                        ImageLostAnswer::NotRunning(LOST_IMAGE_CACHE)
+                    }
                 }
             })
         })
@@ -334,6 +367,20 @@ impl AppService {
         }
     }
 
+    /// Refuses a release of `dep` while the platform rebuilds its lost image (`409 conflict`,
+    /// reason `image_rebuilding`): a release of the release history whose image is lost begins
+    /// its rebuild here. A release whose image is there, or that cannot be rebuilt, passes (the
+    /// start and the check before the switch refuse a missing image).
+    pub(crate) async fn refuse_a_lost_image(&self, dep: &DeploymentRow) -> Result<()> {
+        if dep.image_digest.is_none() || dep.version_id.is_none() {
+            return Ok(());
+        }
+        match self.request_image_heal(dep, HealTrigger::Release).await {
+            HealAnswer::Rebuilding | HealAnswer::Moved => Err(Self::image_rebuilding()),
+            _ => Ok(()),
+        }
+    }
+
     /// The rebuild of the lost image of the release `row` now, waiting for its end (the
     /// operator's command). `Err` with the answer when none begins.
     pub async fn heal_image_now(
@@ -375,17 +422,50 @@ impl AppService {
     }
 
     /// For the staging check of card APP-HEAL only (`ruum-server image-heal <tenant> <app>
-    /// --drop-for-check`): deletes the live image of `app` from the registry, as a lost
+    /// --drop-for-check <host>`): deletes the live image of `app` from the registry, as a lost
     /// registry volume would, and stops the live deployment's instances, so the next request
-    /// starts it and finds the image gone. The digest that was deleted. Needs the sweep user
+    /// starts it and finds the image gone. The image that was deleted. Needs the sweep user
     /// of the registry (the delete right).
-    pub async fn drop_live_image_for_check(&self, tenant: TenantId, app: NodeId) -> Result<String> {
+    ///
+    /// Nothing is deleted unless `host` is the live host of `app` (the check asks that host, so
+    /// mixed arguments would break one app and watch another), and unless this server could
+    /// rebuild the image: the builder is on and the stored source is whole. An error after the
+    /// delete says so; the caller then asks for the rebuild ([`Self::heal_live_image_now`]).
+    pub async fn drop_live_image_for_check(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        host: &str,
+    ) -> Result<DroppedImage> {
+        let app_row = self
+            .deps
+            .store
+            .get_app(tenant, app)
+            .await?
+            .ok_or_else(|| Error::not_found("app"))?;
+        let live_host = self.live_host(&app_row).await?;
+        if live_host != host {
+            return Err(Error::Internal(format!(
+                "nothing was deleted: the live host of the app is {live_host}, not the host given"
+            )));
+        }
         let images = self
             .images()
             .ok_or_else(|| Error::Internal("no image registry (the sweep user)".into()))?;
         let row = self.live_release(tenant, app).await?;
         let digest = rebuildable(&row)
             .ok_or_else(|| Error::Internal("the live deployment has no node22 image".into()))?;
+        if self.node22().is_none() {
+            return Err(Error::Internal(
+                "nothing was deleted: this server has no node22 builder".into(),
+            ));
+        }
+        if let Err(e) = self.stored_archive(&row).await {
+            return Err(Error::Internal(format!(
+                "nothing was deleted: the image could not be rebuilt, its stored source fails \
+                 ({e:?})"
+            )));
+        }
         let repo = ImageRepo { tenant, app };
         images
             .registry
@@ -403,17 +483,26 @@ impl AppService {
             environment: crate::runtime::Environment::Live,
         };
         let runtime = &self.deps.runtime;
-        for id in runtime
-            .instances_of(&identity)
-            .await
-            .map_err(|e| Error::Internal(format!("the runtime: {}", e.code())))?
-        {
-            runtime
-                .stop(tenant, id)
-                .await
-                .map_err(|e| Error::Internal(format!("the runtime: {}", e.code())))?;
+        let after = |e: crate::runtime::RuntimeError| {
+            Error::Internal(format!(
+                "the image {digest} is deleted, but not every instance stopped (the runtime: {}); \
+                 rebuild it with `ruum-server image-heal {tenant} {app}`",
+                e.code()
+            ))
+        };
+        let mut failed = None;
+        for id in runtime.instances_of(&identity).await.map_err(after)? {
+            if let Err(e) = runtime.stop(tenant, id).await {
+                failed = Some(e);
+            }
         }
-        Ok(digest.to_string())
+        match failed {
+            Some(e) => Err(after(e)),
+            None => Ok(DroppedImage {
+                deployment: row.id,
+                digest: digest.to_string(),
+            }),
+        }
     }
 
     /// The checks and the claim of a rebuild.
@@ -428,13 +517,7 @@ impl AppService {
         if self.node22().is_none() || self.images().is_none() {
             return Err(HealAnswer::NotPossible);
         }
-        // The registry decides, never the driver's error alone: a start can fail with
-        // `image_not_found` for other reasons (a driver without a registry).
-        match self.image_held(row, &digest).await {
-            Some(true) => return Err(HealAnswer::Present),
-            Some(false) => {}
-            None => return Err(HealAnswer::Unavailable),
-        }
+        // This process rebuilds it: nothing to ask the registry or the store.
         if self
             .heals
             .running
@@ -443,6 +526,13 @@ impl AppService {
             .contains(&(row.tenant_id, row.id))
         {
             return Err(HealAnswer::Rebuilding);
+        }
+        // The registry decides, never the driver's error alone: a start can fail with
+        // `image_not_found` for other reasons (a driver without a registry).
+        match self.image_held(row, &digest).await {
+            Some(true) => return Err(HealAnswer::Present),
+            Some(false) => {}
+            None => return Err(HealAnswer::Unavailable),
         }
         let begun = self
             .deps
@@ -466,7 +556,23 @@ impl AppService {
                 Ok(heal)
             }
             Ok(HealBegin::Running) => Err(HealAnswer::Rebuilding),
-            Ok(HealBegin::Changed) => Err(HealAnswer::NotPossible),
+            Ok(HealBegin::Changed) => {
+                // A rebuild that ended after the caller read the row: the release names its image.
+                let now = self
+                    .deps
+                    .store
+                    .get_deployment(row.tenant_id, row.app_node_id, row.id)
+                    .await;
+                Err(match now {
+                    Ok(Some(d))
+                        if d.image_digest.is_some() && d.image_digest != row.image_digest =>
+                    {
+                        HealAnswer::Moved
+                    }
+                    Ok(_) => HealAnswer::NotPossible,
+                    Err(_) => HealAnswer::Unavailable,
+                })
+            }
             Ok(HealBegin::SourceGone(heal)) => {
                 // A notice that failed before is tried again (an issue is filed once).
                 if heal.issue_node_id.is_none() {
@@ -535,7 +641,8 @@ impl AppService {
         };
         tracing::info!(target: "ruum::audit", event = "app.image_heal_ended",
             tenant = %row.tenant_id, app = %row.app_node_id, deployment = %row.id,
-            heal = %heal.id, state = state.as_str(), new_digest = digest.unwrap_or(""),
+            heal = %heal.id, state = state.as_str(), old_digest = %heal.old_digest,
+            new_digest = digest.unwrap_or(""),
             reason = reason.unwrap_or(""), "a rebuild of a lost app image ended");
         if self.end_heal(&heal, state, digest, reason).await {
             let tell = match &outcome {
@@ -719,8 +826,9 @@ impl AppService {
     }
 
     /// The image that the release's own tag names, if any: only a rebuild of this release
-    /// pushes under that tag (a preview's build tags the preview). `Err` when the registry did
-    /// not answer.
+    /// pushes under that tag (a preview's build tags the preview). The registry is asked now:
+    /// another server may have deleted the image that this one read under the tag before. `Err`
+    /// when the registry did not answer.
     async fn release_tagged_image(
         &self,
         row: &DeploymentRow,
@@ -732,14 +840,11 @@ impl AppService {
             tenant: row.tenant_id,
             app: row.app_node_id,
         };
-        match images.registry.tagged(repo).await {
-            Ok(found) => Ok(found
-                .into_iter()
-                .find(|i| i.deployment() == Some(row.id))
-                .map(|i| i.digest)),
+        match images.registry.tagged_by(repo, row.id).await {
+            Ok(found) => Ok(found.map(|i| i.digest)),
             Err(e) => {
                 tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id,
-                    deployment = %row.id, error = %e, "the registry did not list a release's images");
+                    deployment = %row.id, error = %e, "the registry did not answer for a release's tag");
                 Err(())
             }
         }
@@ -764,10 +869,23 @@ impl AppService {
                 };
             }
         }
+        let audit = self
+            .heals
+            .audit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(audit) = audit else {
+            tracing::error!(target: "ruum::apps",
+                "a release cannot move to a rebuilt image: the service has no audit log");
+            return HealOutcome::Failed {
+                reason: "store_unavailable",
+            };
+        };
         match self
             .deps
             .store
-            .replace_image_digest(heal, digest.as_str())
+            .replace_image_digest(heal, digest.as_str(), &*audit)
             .await
         {
             Ok(true) => HealOutcome::Done {
@@ -797,9 +915,13 @@ impl AppService {
                     reason: "release_changed",
                 }
             }
-            Err(_) => HealOutcome::Failed {
-                reason: "store_unavailable",
-            },
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", %tenant, deployment = %row.id, error = %e,
+                    "a release could not move to its rebuilt image; the next rebuild adopts it");
+                HealOutcome::Failed {
+                    reason: "store_unavailable",
+                }
+            }
         }
     }
 

@@ -1014,7 +1014,9 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   starts with node22 deployments off and logs an error that names the two settings. An erasure
   request: `ruum-server registry-sweep <tenant>` in a server pod deletes the tenant's image
   manifests now, also those of a deleted tenant (the periodic sweep and the command without a
-  tenant never erase a tenant whose row is missing; they log an error that names it). The
+  tenant never erase a tenant whose row is missing; they log an error that names it). For a deleted
+  tenant a run that deleted images ends with an error on purpose: a build may still push, so run
+  it again 2 hours after the deletion; the erasure is proven when that run deletes nothing. The
   bytes of the deleted images stay on the registry volume until zot's garbage collection
   (`gcDelay` 24 h from the push, a run every `gcInterval` of 6 h): within about 30 hours. It
   cannot be forced today (`docs/STEP3.md` "App images: sweep, quota, erasure").

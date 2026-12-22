@@ -526,6 +526,38 @@ async fn manifests_are_read_once_and_a_delete_forgets_them() {
 /// The last check before a release asks the registry, not the cache: an image that another
 /// server deleted is gone also where this server read it before (Kimi re-check 3 of REG-CAP).
 #[tokio::test]
+async fn a_tag_that_came_back_names_its_new_image() {
+    let fake = Fake::default();
+    let r = repo();
+    let release = Uuid::now_v7();
+    let tag = image_tag(release);
+    let lost = fake.put(&r.name(), Some(&tag), b"first build");
+    let s = serve(&fake).await;
+    let (here, elsewhere) = (client(&s), client(&s));
+    // This server has the tag in its cache.
+    assert_eq!(here.tagged(r).await.unwrap()[0].digest, lost);
+    // Another server deletes the image, and a rebuild pushes another one under the same tag.
+    assert!(elsewhere.delete(r, &lost).await.unwrap());
+    assert!(here.tagged_by(r, release).await.unwrap().is_none());
+    assert!(here.tagged(r).await.unwrap().is_empty());
+    let first = fake.put(&r.name(), Some(&tag), b"second build");
+    assert_eq!(here.tagged(r).await.unwrap()[0].digest, first);
+    assert!(elsewhere.delete(r, &first).await.unwrap());
+    let rebuilt = fake.put(&r.name(), Some(&tag), b"third build");
+    // Never the cached one, and one request, not a listing.
+    fake.0.lock().unwrap().reads.clear();
+    let got = here.tagged_by(r, release).await.unwrap().expect("the tag");
+    assert_eq!((got.digest, got.tag), (rebuilt.clone(), Some(tag.clone())));
+    assert_eq!(fake.0.lock().unwrap().reads, vec![tag.clone()]);
+    assert_eq!(here.tagged(r).await.unwrap()[0].digest, rebuilt);
+    // A digest that is gone takes the cached tag that named it with it.
+    assert!(elsewhere.delete(r, &rebuilt).await.unwrap());
+    let last = fake.put(&r.name(), Some(&tag), b"fourth build");
+    assert!(!here.contains(r, &rebuilt).await.unwrap());
+    assert_eq!(here.tagged(r).await.unwrap()[0].digest, last);
+}
+
+#[tokio::test]
 async fn contains_asks_the_registry_and_not_the_cache() {
     let fake = Fake::default();
     let r = repo();

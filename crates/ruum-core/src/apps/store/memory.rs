@@ -1883,6 +1883,9 @@ impl AppStore for MemoryAppStore {
                             d.state,
                             DeploymentState::Pending | DeploymentState::Running
                         ) && d.created_at > wall - clock.drain,
+                        release: d.environment == Environment::Live && d.version_id.is_some(),
+                        live: d.state == DeploymentState::Live,
+                        created_at: d.created_at,
                     }
                 })
                 .filter(|d| d.keep || !d.swept)
@@ -2760,35 +2763,61 @@ impl AppStore for MemoryAppStore {
         })
     }
 
-    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool> {
+    async fn replace_image_digest(
+        &self,
+        heal: &ImageHeal,
+        new: &str,
+        audit: &dyn crate::audit::AuditLog,
+    ) -> Result<bool> {
         super::check_image_digest(new)?;
         let now = crate::now();
-        let (tenant, deployment) = (heal.tenant_id, heal.deployment_id);
-        let mut st = self.st();
-        let held = st
-            .image_heals
-            .get(&(tenant, heal.id))
-            .is_some_and(|(h, until)| {
-                h.claim_token == heal.claim_token && h.state == HealState::Running && *until > now
-            });
-        if !held {
-            return Ok(false);
-        }
-        let done = match st.deployments.get_mut(&(tenant, deployment)) {
-            Some(d)
-                if d.version_id.is_some()
-                    && d.image_digest.as_deref() == Some(heal.old_digest.as_str()) =>
-            {
-                d.image_digest = Some(new.to_owned());
-                true
+        let key = (heal.tenant_id, heal.deployment_id);
+        let (swept, unkept) = {
+            let mut st = self.st();
+            let held = st
+                .image_heals
+                .get(&(heal.tenant_id, heal.id))
+                .is_some_and(|(h, until)| {
+                    h.claim_token == heal.claim_token
+                        && h.state == HealState::Running
+                        && *until > now
+                });
+            if !held {
+                return Ok(false);
             }
-            _ => false,
+            match st.deployments.get_mut(&key) {
+                Some(d)
+                    if d.version_id.is_some()
+                        && d.image_digest.as_deref() == Some(heal.old_digest.as_str()) =>
+                {
+                    d.image_digest = Some(new.to_owned());
+                }
+                _ => return Ok(false),
+            }
+            (st.images_swept.remove(&key), st.images_unkept.remove(&key))
         };
-        if done {
-            st.images_swept.remove(&(tenant, deployment));
-            st.images_unkept.remove(&(tenant, deployment));
-        }
-        Ok(done)
+        // As the rollback of the Postgres transaction: a failed audit record puts the release
+        // back, while it still names what this call wrote.
+        let (old, named) = (heal.old_digest.clone(), new.to_owned());
+        let undo = Undo::new(self, move |st: &mut Inner| {
+            if let Some(d) = st.deployments.get_mut(&key)
+                && d.image_digest.as_deref() == Some(named.as_str())
+            {
+                d.image_digest = Some(old);
+                if swept {
+                    st.images_swept.insert(key);
+                }
+                if let Some(at) = unkept {
+                    st.images_unkept.insert(key, at);
+                }
+            }
+        });
+        let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
+        audit
+            .record(&ctx, super::image_rebuilt_entry(heal, new))
+            .await?;
+        undo.disarm();
+        Ok(true)
     }
 }
 

@@ -713,6 +713,12 @@ pub struct ImageDeployment {
     /// It is `pending` or `running` and younger than [`ImageClock::drain`]: a build of it may
     /// still push an image.
     pub in_flight: bool,
+    /// It is a release of the release history: a live deployment with an app version (card
+    /// APP-HEAL: only its lost image is rebuilt).
+    pub release: bool,
+    /// Its state is `live`: the release the app serves now.
+    pub live: bool,
+    pub created_at: OffsetDateTime,
 }
 
 /// What started a rebuild of a lost app image (card APP-HEAL, `app_image_heals.trigger`).
@@ -2200,7 +2206,31 @@ pub trait AppStore: Send + Sync {
     /// the lost one and while `heal` runs under its live claim, in one unit. Its sweep marks are
     /// cleared (the new image is kept as the row is). False otherwise. `new` is checked as
     /// [`check_image_digest`].
-    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool>;
+    ///
+    /// The change is in the tenant's audit log, in the same unit ([`image_rebuilt_entry`], actor:
+    /// the app): Postgres writes the entry in its transaction and ignores `audit`; the in-memory
+    /// store records it in `audit` and puts the digest back when that fails.
+    async fn replace_image_digest(
+        &self,
+        heal: &ImageHeal,
+        new: &str,
+        audit: &dyn crate::audit::AuditLog,
+    ) -> Result<bool>;
+}
+
+/// The audit entry of [`AppStore::replace_image_digest`]: the release of `heal` names the image
+/// `new` instead of the lost one. IDs, digests and the trigger only (`command`: an operator
+/// asked).
+pub(crate) fn image_rebuilt_entry(heal: &ImageHeal, new: &str) -> crate::audit::NewAuditEntry {
+    crate::audit::NewAuditEntry::new(crate::audit::events::actions::APP_IMAGE_REBUILT)
+        .target("node", heal.app_node_id)
+        .data(serde_json::json!({
+            "deployment_id": heal.deployment_id,
+            "rebuild_id": heal.id,
+            "old_digest": heal.old_digest,
+            "new_digest": new,
+            "trigger": heal.trigger.as_str(),
+        }))
 }
 
 /// The name of the migration that brings `app_release_starts`, as sqlx records it (the file name

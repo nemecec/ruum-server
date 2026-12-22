@@ -820,6 +820,10 @@ impl AppService {
         }
         let now = self.requested(ctx, app, dep, force).await?;
         check_bound(&a, &dep.archive.content_hash, &now)?;
+        // A rollback to a release whose image is lost waits for its rebuild (card APP-HEAL).
+        // Asked before the approval is taken: the answer invites the same call again, and the
+        // person does not approve twice.
+        self.refuse_a_lost_image(dep).await?;
         let taken = self
             .deps
             .store

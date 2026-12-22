@@ -259,6 +259,10 @@ pub struct ImageSweepReport {
     pub held: u64,
     /// Releases whose lost image this sweep began to rebuild (card APP-HEAL).
     pub rebuilding: u64,
+    /// The erasure of a deleted tenant deleted images in this run, so it is not proven yet: a
+    /// build that still ran may push after it (card APP-HEAL). It is once a run at least
+    /// [`BUILD_DRAIN`] after the deletion finds no image.
+    pub unsettled: bool,
 }
 
 impl std::ops::AddAssign for ImageSweepReport {
@@ -271,6 +275,7 @@ impl std::ops::AddAssign for ImageSweepReport {
         self.delete_failed += o.delete_failed;
         self.held += o.held;
         self.rebuilding += o.rebuilding;
+        self.unsettled |= o.unsettled;
     }
 }
 
@@ -615,7 +620,7 @@ impl AppService {
             // A deleted tenant: its repositories go whole. An erasure that left images is an
             // error, never a success (Kimi review of SWEEP-FIX, 1).
             Err(e) if crate::nodes::rules::is_not_found(&e) => {
-                let report = self.erase_repos(&images, tenant, &repos, &[]).await?;
+                let mut report = self.erase_repos(&images, tenant, &repos, &[]).await?;
                 if report.delete_failed > 0 {
                     return Err(Error::Internal(format!(
                         "{} images of a deleted tenant could not be deleted from the registry",
@@ -639,6 +644,9 @@ impl AppService {
                          erasure (a build pushed meanwhile): run it again"
                     )));
                 }
+                // One look at the registry proves nothing about a push that is still on its way
+                // (Kimi review 2 of APP-HEAL): the caller says that the erasure is not proven.
+                report.unsettled = report.deleted > 0;
                 Ok(report)
             }
             Err(e) => Err(e),
@@ -773,11 +781,10 @@ impl AppService {
         Ok(report)
     }
 
-    /// The sweep's own inventory of lost images (card APP-HEAL): a kept row whose recorded
-    /// digest the listing does not hold is read; a release of the release history among them
+    /// The sweep's own inventory of lost images (card APP-HEAL): [`lost_releases`] picks at most
+    /// [`HEAL_CHECKS_PER_SWEEP`] releases from the rows the sweep read; each is read in full and
     /// begins a rebuild ([`AppService::request_image_heal`], which asks the registry itself, so
-    /// an image pushed without a tag before card REG-CAP counts as held). The live deployment
-    /// goes first, then the newest. At most [`HEAL_CHECKS_PER_SWEEP`] rows are asked about and
+    /// an image pushed without a tag before card REG-CAP counts as held). At most
     /// [`HEALS_PER_SWEEP`] rebuilds begin per tenant and sweep. The count of rebuilds begun.
     async fn heal_lost_releases(
         &self,
@@ -788,52 +795,25 @@ impl AppService {
         if self.node22().is_none() {
             return 0;
         }
-        let held: HashSet<(NodeId, OciDigest)> = listed
-            .iter()
-            .flat_map(|(r, found)| found.iter().map(move |i| (r.app, i.digest.clone())))
-            .collect();
-        let mut lost = Vec::new();
-        for r in rows.iter().filter(|r| r.keep) {
-            let Some(d) = r
-                .image_digest
-                .as_deref()
-                .and_then(|d| OciDigest::parse(d).ok())
-            else {
-                continue;
-            };
-            if held.contains(&(r.app_node_id, d)) {
-                continue;
+        let mut begun = 0u64;
+        for r in lost_releases(listed, rows) {
+            if begun >= HEALS_PER_SWEEP {
+                break;
             }
-            match self
+            let dep = match self
                 .deps
                 .store
                 .get_deployment(tenant, r.app_node_id, r.id)
                 .await
             {
-                Ok(Some(dep))
-                    if dep.environment == super::store::Environment::Live
-                        && dep.version_id.is_some() =>
-                {
-                    lost.push(dep);
-                }
-                Ok(_) => {}
+                Ok(Some(dep)) => dep,
+                Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(%tenant, deployment = %r.id, error = %e,
                         "the sweep could not read a release whose image it did not list");
+                    continue;
                 }
-            }
-        }
-        lost.sort_by_key(|d| {
-            (
-                d.state != super::store::DeploymentState::Live,
-                std::cmp::Reverse(d.created_at),
-            )
-        });
-        let mut begun = 0u64;
-        for dep in lost.into_iter().take(HEAL_CHECKS_PER_SWEEP) {
-            if begun >= HEALS_PER_SWEEP {
-                break;
-            }
+            };
             let answer = self
                 .request_image_heal(&dep, super::store::HealTrigger::Sweep)
                 .await;
@@ -1101,6 +1081,33 @@ impl AppService {
     }
 }
 
+/// The kept releases of the release history among `rows` whose recorded digest the listing of
+/// the tenant's repositories does not hold (card APP-HEAL): the live ones first, then the newest,
+/// at most [`HEAL_CHECKS_PER_SWEEP`]. The bound comes before any read of a full row or question
+/// to the registry, so a long release history costs a sweep no more (Kimi review 2 of
+/// APP-HEAL).
+fn lost_releases<'a>(
+    listed: &[(ImageRepo, Vec<StoredImage>)],
+    rows: &'a [ImageDeployment],
+) -> Vec<&'a ImageDeployment> {
+    let held: HashSet<(NodeId, &str)> = listed
+        .iter()
+        .flat_map(|(r, found)| found.iter().map(move |i| (r.app, i.digest.as_str())))
+        .collect();
+    let mut lost: Vec<&ImageDeployment> = rows
+        .iter()
+        .filter(|r| r.keep && r.release)
+        .filter(|r| {
+            r.image_digest
+                .as_deref()
+                .is_some_and(|d| OciDigest::parse(d).is_ok() && !held.contains(&(r.app_node_id, d)))
+        })
+        .collect();
+    lost.sort_by_key(|r| (!r.live, std::cmp::Reverse((r.created_at, r.id))));
+    lost.truncate(HEAL_CHECKS_PER_SWEEP);
+    lost
+}
+
 /// Which repositories of an app whose row is missing a sweep of one tenant may erase.
 #[derive(Clone, Copy)]
 enum GhostApps<'a> {
@@ -1306,6 +1313,9 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         unkept: !keep,
         ripe: !keep,
         in_flight: false,
+        release: keep,
+        live: keep,
+        created_at: crate::now(),
     };
     let rows = vec![
         row(kept, repo.app, &needed, true),
@@ -1375,5 +1385,69 @@ impl super::provider::PurgeHook for ImagePurge {
         let n = service.erase_app_images(tenant, app).await?;
         tracing::debug!(%tenant, %app, images = n, "deleted the images of a purged app");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bound of the sweep's inventory of lost images holds before anything is read (Kimi
+    /// review 2 of APP-HEAL): of a long history with every image missing, the live release and
+    /// then the newest ones, and never a preview, an ended row or an image that is listed.
+    #[test]
+    fn the_inventory_of_lost_releases_is_bounded() {
+        let app = NodeId(Uuid::now_v7());
+        let repo = ImageRepo {
+            tenant: TenantId(Uuid::now_v7()),
+            app,
+        };
+        let start = crate::now();
+        let row = |n: u32| ImageDeployment {
+            id: Uuid::now_v7(),
+            app_node_id: app,
+            image_digest: Some(OciDigest::of(&n.to_be_bytes()).to_string()),
+            keep: true,
+            swept: false,
+            unkept: false,
+            ripe: false,
+            in_flight: false,
+            release: true,
+            live: false,
+            created_at: start + Duration::from_secs(u64::from(n)),
+        };
+        let mut rows: Vec<ImageDeployment> = (0..100).map(row).collect();
+        // The oldest one is live: it goes first.
+        rows[0].live = true;
+        // The newest ones are a preview, an ended row, one without an image, and one whose image
+        // is listed.
+        rows[99].release = false;
+        rows[98].keep = false;
+        rows[97].image_digest = None;
+        let listed = vec![(
+            repo,
+            vec![StoredImage {
+                digest: OciDigest::of(&96u32.to_be_bytes()),
+                tag: None,
+                manifest_size: 1,
+                blobs: Vec::new(),
+            }],
+        )];
+        let got: Vec<Uuid> = lost_releases(&listed, &rows).iter().map(|r| r.id).collect();
+        let want: Vec<Uuid> = std::iter::once(0)
+            .chain((0..96).rev())
+            .take(HEAL_CHECKS_PER_SWEEP)
+            .map(|n| rows[n].id)
+            .collect();
+        assert_eq!(got, want);
+        // The same digest in the repository of another app is not this app's image.
+        let elsewhere = vec![(
+            ImageRepo {
+                app: NodeId(Uuid::now_v7()),
+                ..repo
+            },
+            listed[0].1.clone(),
+        )];
+        assert_eq!(lost_releases(&elsewhere, &rows)[1].id, rows[96].id);
     }
 }

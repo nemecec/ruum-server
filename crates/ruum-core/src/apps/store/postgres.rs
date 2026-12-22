@@ -2770,9 +2770,11 @@ impl AppStore for PgAppStore {
               image_unkept_at is not null as unkept, \
               coalesce(image_unkept_at < now() - make_interval(secs => $2), false) as ripe, \
               (state in ('pending', 'running') \
-               and created_at > now() - make_interval(secs => $3)) as in_flight \
+               and created_at > now() - make_interval(secs => $3)) as in_flight, \
+              (environment = 'live' and version_id is not null) as release, \
+              state = 'live' as live, created_at \
              from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
-              d.image_unkept_at, d.state, d.created_at, \
+              d.image_unkept_at, d.state, d.created_at, d.environment, d.version_id, \
               ((d.environment = 'live' and (d.version_id is not null \
                  or d.state in ('pending', 'running'))) \
                or d.state in ('pending', 'running', 'ready') \
@@ -2800,6 +2802,9 @@ impl AppStore for PgAppStore {
                     unkept: r.try_get("unkept")?,
                     ripe: r.try_get("ripe")?,
                     in_flight: r.try_get("in_flight")?,
+                    release: r.try_get("release")?,
+                    live: r.try_get("live")?,
+                    created_at: r.try_get("created_at")?,
                 })
             })
             .collect()
@@ -3847,9 +3852,14 @@ impl AppStore for PgAppStore {
             tx.commit().await?;
             return Ok(HealBegin::Changed);
         }
+        // Locked, so an end of that rebuild in progress is waited for and then read: an expired
+        // claim that ends `source_gone` or `failed` now is never overwritten or passed over
+        // (Kimi review 2 of APP-HEAL). The order is the deployment, then its rebuild, as in
+        // `replace_image_digest`.
         let last = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {IMAGE_HEAL_COLUMNS}, claimed_until from app_image_heals \
-             where tenant_id = $1 and deployment_id = $2 order by started_at desc, id desc limit 1"
+             where tenant_id = $1 and deployment_id = $2 order by started_at desc, id desc limit 1 \
+             for update"
         )))
         .bind(tenant)
         .bind(deployment)
@@ -4020,9 +4030,27 @@ impl AppStore for PgAppStore {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool> {
+    async fn replace_image_digest(
+        &self,
+        heal: &ImageHeal,
+        new: &str,
+        _audit: &dyn crate::audit::AuditLog,
+    ) -> Result<bool> {
         super::check_image_digest(new)?;
         let mut tx = begin_tenant(&self.pool, heal.tenant_id).await?;
+        // The deployment first, then its rebuild: the lock order of `begin_image_heal`.
+        let names: Option<bool> = sqlx::query_scalar(
+            "select true from app_deployments where tenant_id = $1 and id = $2 \
+             and version_id is not null and image_digest = $3 for update",
+        )
+        .bind(heal.tenant_id)
+        .bind(heal.deployment_id)
+        .bind(&heal.old_digest)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if names.is_none() {
+            return Ok(false);
+        }
         // The claim is locked with the write: a takeover or an end waits for this commit.
         let held: Option<bool> = sqlx::query_scalar(
             "select true from app_image_heals where tenant_id = $1 and id = $2 \
@@ -4048,8 +4076,14 @@ impl AppStore for PgAppStore {
         .bind(new)
         .execute(&mut *tx)
         .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
+        crate::audit::postgres::record_in(&mut tx, &ctx, super::image_rebuilt_entry(heal, new))
+            .await?;
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        Ok(true)
     }
 }
 

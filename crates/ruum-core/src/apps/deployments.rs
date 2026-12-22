@@ -1314,15 +1314,7 @@ impl AppService {
         // rebuilds it from the release's stored source, and the caller tries again then. A
         // release whose image is there, or that cannot be rebuilt, goes on (the start and the
         // check before the switch refuse a missing image).
-        if image_digest.is_some()
-            && dep.version_id.is_some()
-            && self
-                .request_image_heal(dep, store::HealTrigger::Release)
-                .await
-                == super::image_heal::HealAnswer::Rebuilding
-        {
-            return Err(Self::image_rebuilding());
-        }
+        self.refuse_a_lost_image(dep).await?;
         // The bindings with the publisher's right for the live principal (card B-1), on the
         // targets the deployment recorded.
         let planned = if auto.is_some() {

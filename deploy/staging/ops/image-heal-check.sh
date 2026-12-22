@@ -7,18 +7,22 @@
 #   --tenant, --app  the IDs of a public node22 test app with a live deployment (node22-smoke:
 #                    its repository in the cluster registry is ruum/<tenant>/<app>)
 #   --host           its live host, for example node22-smoke.<tenant slug>.apps.staging.ruumapps.net
+#                    (the server compares it with the app: a host of another app deletes nothing)
 #   --body           a text its page must hold (node22-smoke: ruum-node22-smoke)
 #
 # 1. Before: https://<host>/ answers 200 (and holds the text).
-# 2. `ruum-server image-heal <tenant> <app> --drop-for-check` in one ruum-server pod deletes the
-#    live image from the registry and stops the live deployment's instances (what a lost registry
-#    volume does). It prints the deleted digest.
+# 2. `ruum-server image-heal <tenant> <app> --drop-for-check <host>` in one ruum-server pod
+#    deletes the live image from the registry and stops the live deployment's instances (what a
+#    lost registry volume does). It prints the deleted digest and its deployment. It deletes
+#    nothing when the host is not the app's or the stored source could not rebuild the image.
+#    When it fails, the image may be gone already: the script then asks for the rebuild itself
+#    (`ruum-server image-heal <tenant> <app>`), says how that ended, and fails.
 # 3. Then https://<host>/ is asked every RUUM_HEAL_POLL seconds (default 10) until it answers 200
 #    and holds the text, at most RUUM_HEAL_WAIT seconds (default 900): the first request starts
 #    the app, the start finds the image gone, and the platform rebuilds it from the release's
 #    stored source. Meanwhile the gateway shows its starting page (503), never a 502.
 # 4. The ruum-server logs (every pod) hold the audit line `app.image_heal_ended` with
-#    `state="done"` for the app.
+#    `state="done"` for the app, the deployment and the digest that step 2 deleted.
 #
 # Changes: deletes the live image of the named app and stops its instances; the platform then
 # rebuilds the image. Nothing else. No secret is read or printed. Exit 0 when every line is
@@ -28,7 +32,7 @@ SERVER_NS=ruum
 WAIT="${RUUM_HEAL_WAIT:-900}"
 POLL="${RUUM_HEAL_POLL:-10}"
 
-usage() { sed -n '2,11p' "$0" >&2; exit 2; }
+usage() { sed -n '2,12p' "$0" >&2; exit 2; }
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 tenant="" app="" host="" body=""
 while [[ $# -gt 0 ]]; do
@@ -78,10 +82,20 @@ if [[ ! "$pod" =~ ^ruum-server-[a-z0-9-]+$ ]]; then
 fi
 since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if kubectl -n "$SERVER_NS" exec "$pod" -c server -- \
-  ruum-server image-heal "$tenant" "$app" --drop-for-check >"$TMP/drop" 2>&1; then
-  pass "drop: $(grep -oE 'sha256:[0-9a-f]{64}' "$TMP/drop" | head -n 1) deleted, the instances stopped"
+  ruum-server image-heal "$tenant" "$app" --drop-for-check "$host" >"$TMP/drop" 2>&1 &&
+  dropped="$(sed -nE 's/^deleted the live image (sha256:[0-9a-f]{64}) of deployment ([0-9a-f-]{36}) .*/\1 \2/p' "$TMP/drop" | head -n 1)" &&
+  [[ -n "$dropped" ]]; then
+  digest="${dropped% *}" deployment="${dropped#* }"
+  pass "drop: $digest of deployment $deployment deleted, the instances stopped"
 else
   bad "drop: ruum-server image-heal --drop-for-check failed: $(tail -n 3 "$TMP/drop" | tr '\n' ' ')"
+  # The image may be gone although the command failed: never leave the app without it.
+  if kubectl -n "$SERVER_NS" exec "$pod" -c server -- \
+    ruum-server image-heal "$tenant" "$app" >"$TMP/heal" 2>&1; then
+    echo "recovery: $(tail -n 1 "$TMP/heal")"
+  else
+    bad "recovery: ruum-server image-heal $tenant $app failed, the app may be down: $(tail -n 3 "$TMP/heal" | tr '\n' ' ')"
+  fi
   echo "image-heal check: FAILED"; exit 1
 fi
 
@@ -110,14 +124,15 @@ for p in $(kubectl -n "$SERVER_NS" get pods -l app=ruum-server -o jsonpath='{.it
   # The text format colours field names: the codes go before the match.
   if kubectl -n "$SERVER_NS" logs "$p" -c server --since-time="$since" 2>/dev/null |
     LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' |
-    grep -F 'app.image_heal_ended' | grep -F "$app" | grep -qE 'state="?done'; then
+    grep -F 'app.image_heal_ended' | grep -F "$app" | grep -F "$deployment" |
+    grep -E "old_digest=\"?$digest" | grep -qE 'state="?done'; then
     found=1
   fi
 done
 if [[ $found == 1 ]]; then
-  pass "audit: app.image_heal_ended state done for app $app"
+  pass "audit: app.image_heal_ended state done for app $app, deployment $deployment"
 else
-  bad "audit: no app.image_heal_ended line with state done for app $app since $since"
+  bad "audit: no app.image_heal_ended line with state done for app $app, deployment $deployment and $digest since $since"
 fi
 
 if [[ $fail == 1 ]]; then echo "image-heal check: FAILED"; exit 1; fi
