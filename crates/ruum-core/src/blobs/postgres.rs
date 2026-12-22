@@ -393,8 +393,8 @@ fn referenced_versions_sql() -> &'static str {
 
 /// The versions of the file `$2` of the tenant `$1` that a kept deployment names as its source,
 /// without a foreign key (card APP-HEAL, backlog T-286; see `PgContentStore::prune`). The
-/// conditions on `version_id` and `state` are those of the partial indexes of migrations 0048 and
-/// 0049, so ended previews cost nothing here.
+/// conditions on `version_id` and `state` are those of the partial indexes of migrations 0049 and
+/// 0050, so ended previews cost nothing here.
 macro_rules! source_holds {
     () => {
         "select d.source_version_id from app_deployments d \

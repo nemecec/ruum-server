@@ -523,8 +523,8 @@ async fn manifests_are_read_once_and_a_delete_forgets_them() {
     );
 }
 
-/// The last check before a release asks the registry, not the cache: an image that another
-/// server deleted is gone also where this server read it before (Kimi re-check 3 of REG-CAP).
+/// A tag that was deleted and pushed again names its new image, also where a server cached the
+/// old one (Kimi's review of APP-HEAL).
 #[tokio::test]
 async fn a_tag_that_came_back_names_its_new_image() {
     let fake = Fake::default();
@@ -557,6 +557,8 @@ async fn a_tag_that_came_back_names_its_new_image() {
     assert_eq!(here.tagged(r).await.unwrap()[0].digest, last);
 }
 
+/// The last check before a release asks the registry, not the cache: an image that another
+/// server deleted is gone also where this server read it before (Kimi re-check 3 of REG-CAP).
 #[tokio::test]
 async fn contains_asks_the_registry_and_not_the_cache() {
     let fake = Fake::default();
