@@ -667,6 +667,21 @@ impl IssueStore for MemoryIssueStore {
         })
     }
 
+    async fn shorten_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+        until: OffsetDateTime,
+    ) -> Result<()> {
+        if let Some(r) = self.lock().reports.get_mut(&(tenant, node))
+            && r.raw_hold_gen == generation
+        {
+            r.raw_copy_hold_until = r.raw_copy_hold_until.map(|t| t.min(until));
+        }
+        Ok(())
+    }
+
     async fn clear_shown_hold(
         &self,
         tenant: TenantId,

@@ -6840,7 +6840,7 @@ export interface components {
              */
             telemetry_mode: "privacy" | "full";
             /**
-             * @description Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30.
+             * @description Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30. The copies are in the log records, so they never live longer than those (`AppPlanLimits.telemetry_days`, less the day of the daily clean-up).
              * @default 0
              */
             raw_copy_days: number;

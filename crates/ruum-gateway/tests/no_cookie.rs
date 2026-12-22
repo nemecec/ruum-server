@@ -273,7 +273,7 @@ async fn a_page_keeps_the_traces_it_proves() {
     let (_, other_host, _echo2) = public_app(&w, "store", true).await;
     let mut proofs = Vec::new();
     for h in [&host, &host, &other_host] {
-        let r = send(&w, Req::get(h, "/").header("Sec-Fetch-Site", "none")).await;
+        let r = send(&w, Req::get(h, "/").header("Sec-Fetch-Site", "same-origin")).await;
         proofs.push(trace_proof(&r).expect("the answer has the proof of its trace"));
     }
     let trace = |i: usize| proofs[i][..32].to_string();

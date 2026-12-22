@@ -642,6 +642,15 @@ pub trait IssueStore: Send + Sync {
         node: NodeId,
     ) -> Result<Option<(Option<NodeId>, IssueStatus, FullReportRow)>>;
 
+    /// Shows an earlier end of a report's hold, unless its generation moved on. Never a later one.
+    async fn shorten_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+        until: OffsetDateTime,
+    ) -> Result<()>;
+
     /// Clears the shown hold end of the report of `node` while its hold generation is still
     /// `generation` (the open issue's raw copy is gone). A reopened report (generation above 0)
     /// with a reporter e-mail and no deletion date gets `email_delete_at` (backlog T-200: the

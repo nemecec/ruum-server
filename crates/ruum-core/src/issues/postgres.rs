@@ -1127,6 +1127,29 @@ impl IssueStore for PgIssueStore {
         Ok(Some((app.map(NodeId), status, full_report_of(&r)?)))
     }
 
+    async fn shorten_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+        until: OffsetDateTime,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update issue_reports set raw_copy_hold_until = $4 \
+             where tenant_id = $1 and issue_node_id = $2 and raw_hold_gen = $3 \
+             and raw_copy_hold_until > $4",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(generation)
+        .bind(until)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn clear_shown_hold(
         &self,
         tenant: TenantId,
@@ -1768,6 +1791,38 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        // The shown end of a hold only moves back, and only in its own generation.
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        sqlx::query(
+            "update issue_reports set raw_copy_hold_until = $3 \
+             where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .bind(now + time::Duration::days(9))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let held = store.report_full(tenant, issue).await.unwrap().unwrap();
+        for (generation, days, shown) in [(1, 5, 9), (0, 5, 5), (0, 7, 5)] {
+            let (generation, until) = (
+                held.raw_hold_gen + generation,
+                now + time::Duration::days(days),
+            );
+            store
+                .shorten_shown_hold(tenant, issue, generation, until)
+                .await
+                .unwrap();
+            let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+            let left = row.raw_copy_hold_until.unwrap() - now;
+            // Postgres keeps microseconds.
+            assert_eq!((left.as_seconds_f64() / 86_400.0).round(), shown as f64);
+        }
+        store
+            .clear_shown_hold(tenant, issue, held.raw_hold_gen, now)
+            .await
+            .unwrap();
         // A reopen that is not committed yet keeps them, whether it locked the report's row
         // first (within 30 days of the report) or only the issue's.
         for lock_report in [true, false] {
