@@ -1380,7 +1380,8 @@ impl TelemetryStore for LgtmStore {
             .header(TENANT_HEADER, tenant_header(tenant))
             .query(&[
                 ("query", "{service_name=~\".+\"}".to_owned()),
-                ("start", "1".to_owned()),
+                // The year 2001: Loki takes a time in seconds only with ten digits.
+                ("start", "1000000000".to_owned()),
                 ("end", before.unix_timestamp().to_string()),
             ])
             .send()
