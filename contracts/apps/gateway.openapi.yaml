@@ -499,7 +499,7 @@ components:
           default: true
         records:
           type: string
-          description: 'JSON: the `id` of each preview record that the reporter saw. A record with `personal` fields that is not in the list is not attached. Without it, every record of the visit is.'
+          description: 'JSON: the `id` of each preview record that the reporter saw. A record with `personal` fields that is not in the list is not attached. Without it, the records are attached with stand-ins only: no value is included, whatever the choices say.'
         email:
           type: string
           format: email
@@ -545,6 +545,7 @@ components:
                 type: string
               template:
                 type: [string, 'null']
+                description: The message template of a record that the reporter's browser sent; `null` for free text and for records of the app's server.
               personal_fields:
                 type: array
                 items:

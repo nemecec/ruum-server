@@ -13,8 +13,8 @@
 //! - [`preview`] lists the records with `personal` fields and the field names. Free text (the
 //!   text of a record without a template, an exception message, a stack) and an address with a
 //!   stand-in in it count as `personal` fields too: patterns find no names (review T-5, PV-4);
-//!   the preview has their stored text for the records that the reporter's own browser sent, and
-//!   only the names for a server's records. A record with a raw copy in the gateway's visit map shows the reporter's own values, decrypted with the
+//!   the preview has the template and the stored text of the records that the reporter's own
+//!   browser sent, and only the time, level and field names of a server's records. A record with a raw copy in the gateway's visit map shows the reporter's own values, decrypted with the
 //!   reporter's subject (the raw copy's key is bound to it, so another person's copy never
 //!   opens); every other record shows `null`.
 //! - [`file`] attaches only the records that the reporter saw: the page sends the IDs of the
@@ -153,36 +153,51 @@ fn personal_names(l: &StoredLog, raw: Option<&RecordId>) -> Vec<String> {
     names
 }
 
-/// The ID of a record as a preview shows it: a hash of the stored record and of the raw copy
-/// whose values were shown. The same record without its values has another ID, so a value that
-/// the reporter did not see is never covered by a choice.
-pub fn record_key(l: &StoredLog, shown: Option<&RecordId>) -> Result<String> {
-    let bytes = serde_json::to_vec(&(
-        l.time.unix_timestamp_nanos().to_string(),
-        l,
-        shown.map(|r| r.id),
-    ))
-    .map_err(|e| Error::Internal(format!("record key: {e}")))?;
-    Ok(blake3::hash(&bytes).to_hex()[..32].to_string())
+fn short_hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex()[..32].to_string()
 }
 
-/// Leaves the records that the reporter saw: a record without `personal` fields was only
-/// counted and stays; one with them stays with its raw copy when the preview showed its
-/// values, without it when the preview showed none, and else goes.
-fn keep_seen(records: Vec<VisitRecord>, seen: &BTreeSet<&str>) -> Result<Vec<VisitRecord>> {
+/// The ID of a record in a preview: a hash of the stored record. With `shown`, the raw copy
+/// whose values the preview showed, a second hash after a dot proves which one it was.
+pub fn record_key(l: &StoredLog, shown: Option<&RecordId>) -> Result<String> {
+    let bytes = serde_json::to_vec(&(l.time.unix_timestamp_nanos().to_string(), l))
+        .map_err(|e| Error::Internal(format!("record key: {e}")))?;
+    let id = short_hash(&bytes);
+    Ok(match shown {
+        Some(raw) => format!("{id}.{}", short_hash(raw.id.as_bytes())),
+        None => id,
+    })
+}
+
+/// Leaves the records that the reporter saw. A record without `personal` fields was only
+/// counted and stays. One with them stays when the preview had it, and keeps its raw copy only
+/// when the preview showed the values of that copy, so a choice never covers an unseen value.
+fn keep_seen(records: Vec<VisitRecord>, seen: &[String]) -> Result<Vec<VisitRecord>> {
+    let seen: BTreeSet<(&str, &str)> = seen
+        .iter()
+        .map(|s| s.split_once('.').unwrap_or((s, "")))
+        .collect();
     let mut out = Vec::with_capacity(records.len());
-    for mut r in records {
+    for r in records {
         if r.personal.is_empty() {
             out.push(r);
-        } else if r.raw.is_some() && seen.contains(record_key(&r.log, r.raw.as_ref())?.as_str()) {
+            continue;
+        }
+        let id = record_key(&r.log, None)?;
+        let proof = r.raw.as_ref().map(|raw| short_hash(raw.id.as_bytes()));
+        if proof.is_some_and(|p| seen.contains(&(&id, &p))) {
             out.push(r);
-        } else if seen.contains(record_key(&r.log, None)?.as_str()) {
-            r.raw = None;
-            r.personal = personal_names(&r.log, None);
-            out.push(r);
+        } else if seen.iter().any(|(s, _)| *s == id) {
+            out.push(without_raw(r));
         }
     }
     Ok(out)
+}
+
+fn without_raw(mut r: VisitRecord) -> VisitRecord {
+    r.raw = None;
+    r.personal = personal_names(&r.log, None);
+    r
 }
 
 /// The raw-copy locators with only the fields that a person may still see: chosen `include`,
@@ -352,7 +367,8 @@ pub async fn preview(
             out.records_without_personal_fields += 1;
             continue;
         }
-        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        // Every value of a name: a record can have two fields of one name.
+        let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut shown = None;
         if raw_copy && let Some(id) = &r.raw {
             // The reporter's own values: the day key is bound to the reporter's subject, so a
@@ -372,15 +388,20 @@ pub async fn preview(
                 shown = Some(id);
                 for fields in opened.into_values() {
                     for (path, value) in fields {
-                        values
+                        let of = values
                             .entry(crate::telemetry::path_name(&path).to_string())
-                            .or_insert_with(|| text_of(&value));
+                            .or_default();
+                        let text = text_of(&value);
+                        if !of.contains(&text) {
+                            of.push(text);
+                        }
                     }
                 }
             }
         }
         // Only what the reporter's own browser sent: a server's log line is not for a visitor.
-        let mut stored = if is_browser_log(&r.log) {
+        let own = is_browser_log(&r.log);
+        let mut stored = if own {
             personal_fields(&r.log)
         } else {
             BTreeMap::new()
@@ -389,13 +410,13 @@ pub async fn preview(
             id: Some(record_key(&r.log, shown)?),
             at: r.log.time,
             level: level(&r.log).into(),
-            template: r.log.template.clone(),
+            template: r.log.template.clone().filter(|_| own),
             personal_fields: r
                 .personal
                 .iter()
                 .map(|f| ReportPreviewField {
                     field: f.clone(),
-                    value: values.remove(f),
+                    value: values.remove(f).map(|v| v.join(", ")),
                     stored: stored.remove(f).flatten(),
                 })
                 .collect(),
@@ -534,9 +555,10 @@ pub async fn file(
     };
     let raw_copy = reporter.signed_in() && keeps_raw_copy(s, v).await?;
     let records = match &report.records {
-        Some(seen) => keep_seen(records, &seen.iter().map(String::as_str).collect())?,
-        // A page or gateway of the previous release sends no IDs.
-        None => records,
+        Some(seen) => keep_seen(records, seen)?,
+        // A page or gateway of the previous release sends no IDs: nothing says which values the
+        // reporter saw, so none is revealed or held. The records keep their stand-ins.
+        None => records.into_iter().map(without_raw).collect(),
     };
     let choices = choices_of(&report.choices, &records, raw_copy)?;
     let raw_records: Vec<RecordId> = if raw_copy {
