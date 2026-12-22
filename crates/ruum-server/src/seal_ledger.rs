@@ -9,6 +9,7 @@ use ruum_core::journal::postgres::begin_tenant;
 use ruum_core::runtime::RuntimeError;
 use ruum_runtime::kube::ledger::{RecordRef, SealLedger};
 use sqlx::PgPool;
+use std::time::Duration;
 
 pub struct PgSealLedger {
     pool: PgPool,
@@ -101,6 +102,32 @@ impl SealLedger for PgSealLedger {
             .await
             .map_err(|e| unavailable("commit a launch", e))?;
         Ok(row.is_some())
+    }
+
+    async fn claim_age(
+        &self,
+        r: &RecordRef,
+        pod_uid: &str,
+    ) -> Result<Option<Duration>, RuntimeError> {
+        let mut tx = begin_tenant(&self.pool, r.tenant)
+            .await
+            .map_err(|e| unavailable("open a transaction", e))?;
+        let secs: Option<f64> = sqlx::query_scalar(
+            "select greatest(extract(epoch from clock_timestamp() - launched_at), 0)::float8 \
+             from runtime_launches \
+             where tenant_id = $1 and instance_id = $2 and record_uid = $3 and pod_uid = $4",
+        )
+        .bind(r.tenant.0)
+        .bind(r.instance.0)
+        .bind(&r.record_uid)
+        .bind(pod_uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| unavailable("read a launch", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| unavailable("commit a read", e))?;
+        Ok(secs.map(|s| Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX)))
     }
 
     async fn release(&self, r: &RecordRef, pod_uid: &str) -> Result<(), RuntimeError> {

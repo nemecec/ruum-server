@@ -240,6 +240,10 @@ pub struct Fake {
     pub hold_config_map_put_once: Mutex<Option<u16>>,
     pub put_held: Notify,
     pub put_release: Notify,
+    /// The next this many log requests answer `404`, though the pod exists (an API server that
+    /// does not show a new pod yet; backlog T-106), and how many did.
+    pub log_gone: AtomicU32,
+    pub log_gone_answers: AtomicU32,
     /// Every log request answers "waiting to start" (a pod that waits long for its node).
     pub log_never_ready: AtomicBool,
     /// Told when the held read has its answer (from before any later write).
@@ -416,6 +420,8 @@ impl Fake {
             hold_config_map_put_once: Mutex::new(None),
             put_held: Notify::new(),
             put_release: Notify::new(),
+            log_gone: AtomicU32::new(0),
+            log_gone_answers: AtomicU32::new(0),
             log_never_ready: AtomicBool::new(false),
             get_held: Notify::new(),
             get_release: Notify::new(),
@@ -1421,6 +1427,13 @@ async fn pod_log(
             None => return status(StatusCode::NOT_FOUND, "NotFound"),
         }
     };
+    if f.log_gone
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        f.log_gone_answers.fetch_add(1, Ordering::SeqCst);
+        return status(StatusCode::NOT_FOUND, "NotFound");
+    }
     if f.log_not_ready_once.swap(false, Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(300)).await;
         return status(

@@ -217,6 +217,9 @@ pub struct MemoryAppStore {
     /// How many of the next calls of [`AppStore::revoke_bindings`] with this reason fail
     /// before they change anything (tests: a database error in a revocation; none by default).
     failing_revokes: Mutex<Option<(RevokeReason, u32)>>,
+    /// How many of the next calls of [`AppStore::end_sandbox_start`] that name an instance fail
+    /// before they change anything (tests; none by default).
+    failing_start_ends: Mutex<u32>,
     /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
     /// a possible undo run as one unit, as a Postgres transaction does.
     address_ops: tokio::sync::Mutex<()>,
@@ -239,6 +242,7 @@ impl MemoryAppStore {
             raw_retention: Mutex::new(None),
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
+            failing_start_ends: Mutex::new(0),
             address_ops: tokio::sync::Mutex::new(()),
             publications: Mutex::new(None),
         }
@@ -249,6 +253,13 @@ impl MemoryAppStore {
     /// (tests of a failed revocation, Kimi run 13 B-1 finding 1).
     pub fn fail_revokes(&self, reason: RevokeReason, n: u32) {
         *self.failing_revokes.lock().expect("failing revokes") = Some((reason, n));
+    }
+
+    /// Makes the next `n` calls of [`AppStore::end_sandbox_start`] that name an instance fail with
+    /// an internal error before they change anything (tests of a start that cannot be recorded,
+    /// card SANDBOX-2).
+    pub fn fail_sandbox_start_ends(&self, n: u32) {
+        *self.failing_start_ends.lock().expect("failing start ends") = n;
     }
 
     /// Makes [`AppStore::static_deployments`] and [`AppStore::app_deployment_ids_after`] take
@@ -1186,6 +1197,15 @@ impl AppStore for MemoryAppStore {
         instance: Option<Uuid>,
         secrets_rev: Option<i64>,
     ) -> Result<bool> {
+        if instance.is_some() {
+            let mut failing = self.failing_start_ends.lock().expect("failing start ends");
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(Error::Internal(
+                    "the end of a start was not stored (test)".into(),
+                ));
+            }
+        }
         let mut st = self.st();
         Ok(
             match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {

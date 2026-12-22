@@ -401,7 +401,9 @@ secret.
        before this a sandbox got no new token after a release, and a pod of one release could not
        launch at a replica of the other. The runtime class, the sandbox ServiceAccount and the
        token audience are still the current settings: after a change of one of these, old pods
-       are refused. A seal without the copy (made by the release before) is checked against the
+       are refused. So are pods without the current extra labels, because the sweep would not find
+       them. When the record has no room for the copy (a large plain environment is then in it
+       twice), the seal leaves the copy out. A seal without the copy (made by the release before) is checked against the
        current settings. The seal keeps fields it does not know, as the record does.
      - **The pod's provenance.** The driver creates the pod first, then seals its `uid` into the
        record (a `resourceVersion` replace; a conflict reads the record again and seals again
@@ -431,9 +433,12 @@ secret.
        holds when its caller goes away (card SANDBOX-2, RUNTIME-3), and the time limits fit into
        each other (provisional): the claim within 12 s of the request, the write within 18 s, the
        listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s. At most
-       1024 launches are in work at once per replica (`429` above that).
+       1024 launches are in work at once per replica, 256 of one tenant, 512 whose tenant is not
+       known yet and 4 of one address (provisional; `429` above that). A request that finds a
+       claim younger than 23 s, without its launch in the seal, gets `503`: the claim can still
+       be in work and be given back. An older one gets `403`.
        A claim whose write may have gone through (a timeout, a cut answer, `500`, `502`, `504`)
-       or whose answer was lost is kept and not answered again: the run ends as exited
+       or whose answer was lost is kept and not answered again (`403`): the run ends as exited
        (exit 125), as for any failed launch. A second launch would cost more than one run. A record's ledger rows go only when the record is
        gone: the sweep (and a failed start) deletes the record, then reads it again, and forgets
        the rows only when no record of that `uid` is left. A finalizer, which a writer of
@@ -766,8 +771,10 @@ sandbox directory restarts an app. The state is in the shared slot (`sandbox_slo
 - After an **end that the platform caused** (`Killed`: a lost or drained node, a deleted pod, a
   launch or wake that failed) the next restart waits at most 5 s after the last one. The answer
   is `starting`, and it is no crash. After a start that failed, a replica starts nothing for that
-  deployment for the same 5 s (this wait is per replica, not in the slot). A service that ends while its pod is being deleted counts
-  here, whatever its exit code. An eviction by the kubelet (node pressure, or an app that fills
+  deployment for the same 5 s, also when the start could not be recorded (this wait is per
+  replica, not in the slot). A service that ends while its pod is being deleted counts
+  here, whatever its exit code; one that ended at least a second before the delete came is a
+  crash. An eviction by the kubelet (node pressure, or an app that fills
   its `/tmp`) counts as a crash when the container shows an exit code: the two look the same.
 - A pod that is still being deleted 60 s after it should have gone (its node does not answer)
   ends its run as killed. The old process may still run on that node for a time, without an

@@ -109,7 +109,8 @@ pub(crate) struct Sealed {
     /// and maybe other settings, and still knows exactly what this pod must be. Written with
     /// `pod_uid`. It holds no secret value (the pod has none). Absent in seals of the release
     /// before (expand: an older release drops it when it seals again; without it the check takes
-    /// the configuration of the process that checks, as before).
+    /// the configuration of the process that checks, as before), and in a seal without room for
+    /// it (`Inner::seal_into`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_pod: Option<Value>,
     /// Fields this release does not know (design 12.7, decision 42; RUNTIME-7), as
