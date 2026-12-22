@@ -9,8 +9,8 @@
 //! - **a total time** from the request's arrival ([`Share::time`]), not only an idle time, which a byte now and then would
 //!   start again: over it the read fails, the client gets `408` and its connection closes;
 //! - **a place** until the gateway's answer is ready: of one client address
-//!   ([`Share::per_address`]; for telemetry of one app), of a tenant ([`Share::per_tenant`],
-//!   telemetry only: the report origin knows no tenant yet) and in all ([`Share::global`]). Over
+//!   ([`Share::per_address`]; on an app origin of one app), of a tenant ([`Share::per_tenant`],
+//!   telemetry and sign-ins only: the report origin knows no tenant yet) and in all ([`Share::global`]). Over
 //!   a share: `503` with `Retry-After`, and the body is not read. The shares in all are together
 //!   far below the connection cap;
 //! - for a report **a size** ([`REPORT_BYTES`]), because the memory for a report is a multiple of

@@ -233,12 +233,14 @@ total time limit for an answer, so an app may stream for hours; each open stream
 Connections have a cap in all (12288; staging 2048); one that sends nothing for 150 s (longer
 than the edge keeps an unused one) or whose visitor takes no byte for 300 s ends.
 
-**Bodies that the gateway reads for itself** (browser telemetry and the report origin) take no such
+**Bodies that the gateway reads for itself** (browser telemetry, the report origin and, since card
+GATEWAY-3, the code of a sign-in) take no such
 place, so they have limits of their own (`own_bodies.rs`); without them a client that never ends its
 body could take every connection, of every tenant. The body has a total time of 20 s from the
 request's head: over it `408`, and the connection closes. Until the gateway's answer is ready
 it keeps a place: telemetry 8 per client address and app, 32 per tenant, 128 in all; requests for a
-report session 8 per address, 64 in all; reports 2 per address, 8 in all. Over a share: `503` with
+report session 8 per address, 64 in all; reports 2 per address, 8 in all; sign-in codes 8 per address
+and app, 32 per tenant, 128 in all, with a time of 10 s and at most 4 KiB. Over a share: `503` with
 `Retry-After`. These are far below the connection cap. A report has at most 128 KiB (`413`), because
 JSON made for it takes about 130 times its size once parsed. The report page sends no screenshot today;
 the card that stores them first bounds the text parts, then raises this limit.
