@@ -392,7 +392,9 @@ fn referenced_versions_sql() -> &'static str {
 }
 
 /// The versions of the file `$2` of the tenant `$1` that a kept deployment names as its source,
-/// without a foreign key (card APP-HEAL, backlog T-286; see `PgContentStore::prune`).
+/// without a foreign key (card APP-HEAL, backlog T-286; see `PgContentStore::prune`). The
+/// conditions on `version_id` and `state` are those of the partial indexes of migrations 0048 and
+/// 0049, so ended previews cost nothing here.
 macro_rules! source_holds {
     () => {
         "select d.source_version_id from app_deployments d \
@@ -672,13 +674,17 @@ impl PgContentStore {
                     .into_iter()
                     .collect();
             referenced.extend(
-                sqlx::query_scalar::<_, Uuid>(source_holds!())
-                    .bind(tenant.0)
-                    .bind(node.0)
-                    .fetch_all(&mut *conn)
-                    .await?
-                    .into_iter()
-                    .filter(|v| ids.contains(v)),
+                sqlx::query_scalar::<_, Uuid>(concat!(
+                    "select v.id from versions v where v.tenant_id = $1 and v.id = any($3) \
+                     and v.id in (",
+                    source_holds!(),
+                    ")"
+                ))
+                .bind(tenant.0)
+                .bind(node.0)
+                .bind(&ids)
+                .fetch_all(&mut *conn)
+                .await?,
             );
             if referenced.is_empty() {
                 break gone;

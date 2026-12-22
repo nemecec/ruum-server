@@ -622,6 +622,23 @@ impl AppService {
                         report.delete_failed
                     )));
                 }
+                // A build or a rebuild that ran when the tenant was deleted may push after the
+                // listing (Kimi re-check of APP-HEAL): the command says so and is run again.
+                let mut left = 0;
+                for repo in Self::tenant_repos(&images, tenant).await? {
+                    left += images
+                        .registry
+                        .tagged(repo)
+                        .await
+                        .map_err(registry_error)?
+                        .len();
+                }
+                if left > 0 {
+                    return Err(Error::Internal(format!(
+                        "{left} images of a deleted tenant are in the registry after the \
+                         erasure (a build pushed meanwhile): run it again"
+                    )));
+                }
                 Ok(report)
             }
             Err(e) => Err(e),

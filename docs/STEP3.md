@@ -1433,8 +1433,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   swept, so for it the start and the rollback are the triggers.
 - **Bounds and audit.** Table `app_image_heals` (migration 0048): one row per rebuild (trigger,
   lost and new digest, end, reason, the issue), the actor is the app. At most one rebuild of a
-  deployment runs (a claim of 45 minutes; a crashed server's rebuild is taken over and recorded
-  `abandoned`), at most 10 per tenant per 24 hours (5 of them for the sweep and releases, so a
+  deployment runs (a claim of 15 minutes, renewed while it runs; a rebuild that loses it stops, and a
+  crashed server's rebuild is taken over and recorded `abandoned`), at most 10 per tenant per 24 hours (5 of them for the sweep and releases, so a
   visitor of the live app always finds room), 30 minutes after a failed rebuild of the same
   deployment, under the tenant's advisory lock. Each rebuild holds a build slot of the
   workspace, a push place of the server and checks the tenant's image quota (REG-CAP). The
@@ -1443,7 +1443,11 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   pushed and stopped before the release named the new digest left its image under the release's
   tag: the next rebuild adopts it and builds nothing. The purge of an app waits for a running
   rebuild (`409`, tried again), none begins for an app in the trash, and a rebuild whose release
-  is gone at its end deletes the image it pushed.
+  is gone at its end deletes the image it pushed. Only a rebuild with a live claim moves a
+  release to its image. `registry-sweep <tenant>` for a deleted tenant fails when images are
+  there again after it: a build or a rebuild that ran at the deletion pushed meanwhile. Run it
+  again; and run it once more 2 hours after a deletion (no build lives longer), for a server that
+  crashed right after such a push.
 - **Source gone too.** A missing chunk or a hash that does not match ends the rebuild
   `source_gone`: none begins again for that deployment, the app shows the gateway's "not
   running" page, and the owner gets a monitoring issue in the app's folder (actor: the app,

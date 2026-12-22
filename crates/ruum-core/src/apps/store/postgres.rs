@@ -3997,23 +3997,54 @@ impl AppStore for PgAppStore {
         Ok(running)
     }
 
-    async fn replace_image_digest(
+    async fn renew_image_heal(
         &self,
         tenant: TenantId,
-        deployment: Uuid,
-        old: &str,
-        new: &str,
+        id: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
     ) -> Result<bool> {
-        super::check_image_digest(new)?;
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_image_heals set claimed_until = clock_timestamp() + make_interval(secs => $4) \
+             where tenant_id = $1 and id = $2 and claim_token = $3 and state = 'running' \
+             and claimed_until > clock_timestamp()",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(token)
+        .bind(interval_secs(lease))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool> {
+        super::check_image_digest(new)?;
+        let mut tx = begin_tenant(&self.pool, heal.tenant_id).await?;
+        // The claim is locked with the write: a takeover or an end waits for this commit.
+        let held: Option<bool> = sqlx::query_scalar(
+            "select true from app_image_heals where tenant_id = $1 and id = $2 \
+             and claim_token = $3 and state = 'running' and claimed_until > clock_timestamp() \
+             for update",
+        )
+        .bind(heal.tenant_id)
+        .bind(heal.id)
+        .bind(heal.claim_token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if held.is_none() {
+            return Ok(false);
+        }
         let done = sqlx::query(
             "update app_deployments set image_digest = $4, image_swept_at = null, \
              image_unkept_at = null \
              where tenant_id = $1 and id = $2 and version_id is not null and image_digest = $3",
         )
-        .bind(tenant)
-        .bind(deployment)
-        .bind(old)
+        .bind(heal.tenant_id)
+        .bind(heal.deployment_id)
+        .bind(&heal.old_digest)
         .bind(new)
         .execute(&mut *tx)
         .await?;
