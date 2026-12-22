@@ -63,9 +63,10 @@ case "$1 ${2:-}" in
   "volume inspect") get "anon.${!#}" made ;;
   "volume rm") rm "$FAKE/anon.$3" 2>/dev/null || rm "$FAKE/volume.$3" ;;
   "network rm") rm "$FAKE/network.$3" ;;
-  "image inspect") [[ "${!#}" != unreadable ]] || exit 1; get "image.${!#}" run; exit 0 ;;
-  "images "*) cat "$FAKE/imagelist" 2>/dev/null ;;
-  "rmi "*) grep -vF "${2%%[:@]sha*}" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist" ;;
+  "image inspect") [[ "$*" != *RepoDigests* ]] || { cut -d' ' -f2- "$FAKE/imagelist" | grep "^${!#} " | cut -d' ' -f2; exit 0; }
+    [[ "${!#}" != unreadable ]] || exit 1; get "image.${!#}" run; exit 0 ;;
+  "images "*) [[ -e "$FAKE/imagelist" ]] && { case "$*" in *label=ruum.test*) grep '^test ' "$FAKE/imagelist" ;; *) cat "$FAKE/imagelist" ;; esac; } | cut -d' ' -f2; exit 0 ;;
+  "rmi "*) shift; for r in "$@"; do grep -v " $r\$" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist"; done ;;
   "rm -f")
     shift 2; [[ "$1" != -v ]] || shift
     for c in "$@"; do rm -f "$FAKE/container.$c"; done ;;
@@ -124,7 +125,7 @@ echo one >"$TMP/tree/file"; echo two >"$TMP/tree/dir/other"
 box() { env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null BUILDBOX_RECONNECT_PAUSE=0 ${BOXENV[@]+"${BOXENV[@]}"} bash "$TMP/box/run.sh" "$@"; }
 BOXENV=()
 K="$KEYS"
-until_file() { for _ in $(seq 1 100); do [[ -e "$1" ]] && return 0; sleep 0.1; done; return 1; }
+until_file() { for _ in $(seq 1 300); do [[ -e "$1" ]] && return 0; sleep 0.1; done; return 1; }
 
 echo "== run.sh: output, status, files"
 rc=0
@@ -160,9 +161,9 @@ is "$rc:$(cat "$BOXHOME/went-on" 2>/dev/null)" 4:later "the command went on, and
 echo 0.5 >"$FAKE/drop"; rm -f "$FAKE/dropped" "$BOXHOME/next"
 sed -i 's#^  echo dropped#  [[ ! -e "$FAKE/hold" ]] || while [[ -e "$FAKE/hold" ]]; do sleep 0.1; done\n&#' "$TMP/bin/ssh"
 touch "$FAKE/hold"
-(rc=0; box "$K" "$TMP/tree" -- bash -c 'echo first; sleep 1.5; echo last; exit 6' 2>/dev/null || rc=$?; echo "exit $rc") >"$TMP/o" &
+(rc=0; box "$K" "$TMP/tree" -- bash -c 'touch "$HOME/first-on"; echo first; sleep 1.5; echo last; exit 6' 2>/dev/null || rc=$?; echo "exit $rc") >"$TMP/o" &
 first=$!
-sleep 0.5; for _ in $(seq 1 100); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
+until_file "$BOXHOME/first-on"; for _ in $(seq 1 300); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
 rc=0; box "$K" "$TMP/tree" -- bash -c 'echo second' >/dev/null 2>&1 || rc=$?
 is "$rc" 0 "control: the next run ran meanwhile"
 rm -f "$FAKE/hold"; wait "$first"
@@ -282,7 +283,9 @@ printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/network.endednet"
 a1="$(printf 'a%.0s' $(seq 64))" a2="$(printf 'b%.0s' $(seq 64))"
 printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
 printf 'made=%s\n' "$(date -d '1 hour ago' +%FT%TZ -u)" >"$FAKE/anon.$a2"
-printf '127.0.0.1:4001/ruum/a/b <none> sha256:1\n127.0.0.1:4002/ruum/a/b <none> sha256:2\nghcr.io/x latest sha256:3\n' >"$FAKE/imagelist"
+# <label> <image> <name>: a test image with names in three registries, and an image of no test.
+printf '%s\n' 'test i1 127.0.0.1:4001/ruum/a/b@sha256:1' 'test i1 127.0.0.1:4002/ruum/a/b@sha256:1' 'test i1 127.0.0.1:4003/ruum/c/d@sha256:1' \
+  'test i1 ruum-fixture:test' 'none i2 127.0.0.1:4002/other@sha256:2' >"$FAKE/imagelist"
 con registry "" plain "" "" "" 4001
 before="$(ls "$FAKE"; cat "$FAKE/imagelist")"
 out="$(sweep --dry-run --all)"
@@ -306,7 +309,7 @@ away "anon.$a1" "an old anonymous volume without a container goes"
 there "anon.$a2" "a young one stays"
 grep -q ':4002/' "$FAKE/imagelist" && ok "without --all no image is touched" || bad "an image went without --all"
 out="$(sweep --all)"
-is "$(cut -d' ' -f1 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/b ghcr.io/x " "--all: only the image of the registry that is gone goes"
+is "$(cut -d' ' -f3 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/b@sha256:1 ruum-fixture:test 127.0.0.1:4002/other@sha256:2 " "--all: every name in a registry that is gone goes, and no other name or image"
 has "$out" "unowned" "--all lists the test containers without a run label"
 con ended "k.$boot.999999999.5"
 echo "ps -a" >"$FAKE/fail"

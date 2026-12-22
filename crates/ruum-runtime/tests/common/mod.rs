@@ -180,19 +180,20 @@ pub struct Egress {
 /// also when another registry gets the same port later.
 fn pulled_images(registry: &str) -> Vec<String> {
     let filter = format!("reference={registry}/*/*/*");
-    docker(&[
-        "images",
-        "--digests",
-        "--filter",
-        &filter,
-        "--format",
-        "{{.Repository}}@{{.Digest}}",
-    ])
-    .unwrap_or_default()
-    .lines()
-    .filter(|l| l.contains("@sha256:"))
-    .map(str::to_owned)
-    .collect()
+    let ids = docker(&["images", "-q", "--no-trunc", "--filter", &filter]).unwrap_or_default();
+    // `docker images` shows one name of an image; the image can have one for each app.
+    let mut names: Vec<String> = ids
+        .lines()
+        .filter_map(|id| {
+            let format = "{{range .RepoDigests}}{{println .}}{{end}}";
+            docker(&["image", "inspect", "-f", format, id]).ok()
+        })
+        .flat_map(|t| t.lines().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|n| n.starts_with(&format!("{registry}/")))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 impl Drop for Harness {
