@@ -119,9 +119,9 @@ ruum_check_pg_ca >/dev/null && bad "status: an ending server certificate passes"
 unset -f k log die
 
 ap="$STG/k8s/apply.sh"
-ln() { grep -nF -- "$1" "$ap" | tail -n 1 | cut -d: -f1; }
-l1="$(ln 'log "secret $ns/pg-ca (CNPG CA)"')" l2="$(ln '| secret ruum ruum-registry-sweep')" l3="$(grep -nx 'ruum_restart_secret_readers' "$ap" | cut -d: -f1)"
-l4="$(grep -nx 'helmfile --file "$HERE/helmfile.yaml.gotmpl" sync' "$ap" | cut -d: -f1)" l5="$(ln 'zitadel-bootstrap.sh" renew-if-due')"
+line_of() { grep -nF -- "$1" "$ap" | tail -n 1 | cut -d: -f1; }
+l1="$(line_of 'log "secret $ns/pg-ca (CNPG CA)"')" l2="$(line_of '| secret ruum ruum-registry-sweep')" l3="$(grep -nx 'ruum_restart_secret_readers' "$ap" | cut -d: -f1)"
+l4="$(grep -nx 'helmfile --file "$HERE/helmfile.yaml.gotmpl" sync' "$ap" | cut -d: -f1)" l5="$(line_of 'zitadel-bootstrap.sh" renew-if-due')"
 [[ -n "$l1" && -n "$l2" && -n "$l3" && -n "$l4" && -n "$l5" ]] && (( l1 < l3 && l2 < l3 && l3 < l4 && l4 < l5 )) &&
   ok "apply.sh restarts the readers after the last Secret and before the charts, then renews Zitadel's token" || bad "apply.sh: the order ($l1 $l2 $l3 $l4 $l5)"
 grep -qE '^    EXPIRING_CHECK_THRESHOLD: "30"$' "$STG/k8s/values/cnpg.yaml" &&
@@ -220,7 +220,7 @@ zb check && bad "zitadel: check passes with an ended token" || ok "zitadel: chec
 awk '/^zapi_change\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/ops/zitadel-bootstrap.sh" >"$TMP/zapi-change.sh"
 change() { # change <status> <answer>: the exit status of zapi_change
   zreset 60; printf '%s' "$1" >"$Z/put-status"; printf '%s' "$2" >"$Z/put-answer"; mkdir -p "$Z/h"; echo 'Authorization: Bearer tok-1' >"$Z/h/auth"
-  ( export Z; PATH="$TMP/zbin:$PATH" PORT=1 HOST=h HDR="$Z/h"; . "$TMP/zapi-change.sh"; echo '{"clientSecret":"s"}' | zapi_change PUT /admin/v1/idps/google/5 ) >"$TMP/zout" 2>&1
+  ( export Z PATH="$TMP/zbin:$PATH" PORT=1 HOST=h HDR="$Z/h"; . "$TMP/zapi-change.sh"; echo '{"clientSecret":"s"}' | zapi_change PUT /admin/v1/idps/google/5 ) >"$TMP/zout" 2>&1
 }
 change 200 '{"details":{}}' && r1=0 || r1=1
 change 400 '{"code":9,"message":"IDP Configuration has not been changed (X-1)"}' && r2=0 || r2=1
@@ -275,7 +275,7 @@ rtest() { # rtest <description> <0 or a text of the failure> [<file> <content>].
   shift 2
   rm -rf "$RT"; mkdir -p "$RT"
   while [[ $# -gt 0 ]]; do printf '%s\n' "$2" >"$RT/$1"; shift 2; done
-  RT="$RT" PATH="$TMP/rbin:$PATH" RESTORE_TEST_PAUSE=0 RUUM_STAGING_WORK="$RT" bash "$STG/ops/restore-test.sh" >"$RT/out" 2>&1 || rc=$?
+  env RT="$RT" PATH="$TMP/rbin:$PATH" RESTORE_TEST_PAUSE=0 RUUM_STAGING_WORK="$RT" bash "$STG/ops/restore-test.sh" >"$RT/out" 2>&1 || rc=$?
   if [[ "$want" == 0 ]]; then
     [[ $rc == 0 && -e "$RT/recorded" ]] && grep -q '^restore test: passed' "$RT/out" && ok "restore test: $what" || { bad "restore test: $what (exit $rc)"; tail -5 "$RT/out"; }
   else
