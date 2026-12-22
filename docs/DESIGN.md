@@ -1990,6 +1990,12 @@ every restart); this section is the target before real users.
   - drop a column or table: only when the release before no longer reads or writes it;
   - constraints and indexes on large tables: `CREATE INDEX CONCURRENTLY`, constraints added
     `NOT VALID` and validated later, so no long lock.
+- The permission schema of SpiceDB (`contracts/authz/schema.zed`) follows the same split: a new
+  definition, relation or permission comes one release before the first write or check that needs
+  it, and goes one release after the last. A schema write replaces the whole schema, so each
+  schema has a number (`CONTRACT_SCHEMA_VERSION`), Postgres records the highest one written, and a
+  server start writes its schema only when no newer one was written (card OPS-9). A server of the
+  previous release then runs on the newer schema, also after a rollback.
 - Journal event types follow the same split. A release reads unknown types in a generic shape
   (every envelope field, `data` as `{}`; P-57). A release that writes a new type ships only after
   the release before it reads unknown types. A type is never renamed or dropped while the release
@@ -2345,8 +2351,9 @@ The UX designer works one step ahead of the UI implementers, as the architect do
 
 Nothing merges red. Every PR runs: `cargo fmt`, `clippy -D warnings`, unit and conformance tests,
 `cargo-deny`, the migration check, the contract diff, the tenant isolation and permission suites,
-and end-to-end tests against the Compose stack (section 12.2). Nightly: mutation checks, the full
-end-to-end suite on staging, and a restore test of the backups.
+and end-to-end tests against the Compose stack (section 12.2). Nightly: mutation checks and the full
+end-to-end suite on staging. Monthly, from the Mac, because it needs the cluster's admin access: a
+restore test of the backups (`deploy/staging/ops/restore-test.sh`, card OPS-9).
 
 ### 18.6 Memory for the agents
 

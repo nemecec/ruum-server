@@ -9,7 +9,12 @@
 #   zitadel-bootstrap.sh smtp    only the SMTP provider (needs no Google or Microsoft key)
 #   zitadel-bootstrap.sh check   report drift: password login, registration, auto linking,
 #                                Microsoft email trust, IdP IDs in ruum/ruum-oidc, the active SMTP
-#                                provider, human users, the PAT's expiry
+#                                provider, human users; FAIL when the PAT ends in less than 30 days
+#   zitadel-bootstrap.sh renew   a new PAT of the machine user for 90 days (card OPS-9): makes it,
+#                                checks it, writes auth/iam-admin-pat, removes the user's older PATs
+#   zitadel-bootstrap.sh renew-if-due
+#                                the same when less than 45 days are left (k8s/apply.sh, each
+#                                platform step); else nothing
 #   zitadel-bootstrap.sh test-email ADDRESS
 #                                Zitadel sends one test email to ADDRESS through the SMTP provider
 #
@@ -32,6 +37,12 @@ SMTP_HOST=smtp.tem.scaleway.com:587
 SMTP_FROM=no-reply@notify.staging.ruum.space
 SMTP_FROM_NAME='Ruum (staging)'
 SMTP_DESCRIPTION='Scaleway Transactional Email (staging)'
+# The PAT of iam-admin, the only administrator (OPS-3). After its end nobody can change Zitadel, so
+# it is renewed while it is valid. check fails later than renew-if-due acts, so a FAIL means that
+# the renewal did not work or that no platform step ran.
+PAT_DAYS=90
+PAT_RENEW_DAYS=45
+PAT_ALARM_DAYS=30
 log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -67,6 +78,23 @@ idp_id() {
     zapi POST /admin/v1/idps/templates/_search | jq -r '.result[0]?.id // empty'
 }
 
+# zapi_change METHOD PATH: like zapi for an update of what exists. Zitadel can answer a change that
+# changes nothing with an error ("has not been changed"): that is success. Every other error
+# stops the script (OPS-4); the answer is not printed, only its status and code.
+zapi_change() {
+  local answer status body
+  answer="$(curl -sS -X "$1" "http://127.0.0.1:$PORT$2" -w '\n%{http_code}' \
+    -H "Host: $HOST" -H "X-Forwarded-Proto: https" -H "@$HDR/auth" \
+    -H "Content-Type: application/json" --data-binary @-)" || return 1
+  status="${answer##*$'\n'}" body="${answer%$'\n'*}"
+  [[ "$status" =~ ^2[0-9][0-9]$ ]] && return 0
+  if [[ "$status" == 400 ]] && jq -e '.message // "" | test("not been changed|no changes|NotChanged"; "i")' <<<"$body" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf 'Zitadel refused %s %s: HTTP %s, code %s\n' "$1" "$2" "$status" "$(jq -r '.code // "?" | tostring' <<<"$body" 2>/dev/null || echo '?')" >&2
+  return 1
+}
+
 # upsert_idp KIND NAME BODY: finds the provider by name or adds it, and puts it in the login
 # policy. Sets IDP_ID (a global, so that `set -e` still stops the script on an error inside).
 IDP_ID=
@@ -77,7 +105,8 @@ upsert_idp() {
     id="$(printf '%s' "$body" | zapi POST "/admin/v1/idps/$kind" | jq -r .id)"
     log "added the provider $name"
   else
-    printf '%s' "$body" | zapi PUT "/admin/v1/idps/$kind/$id" >/dev/null 2>&1 || true
+    printf '%s' "$body" | zapi_change PUT "/admin/v1/idps/$kind/$id" ||
+      die "the provider $name was not updated: it still has its old client ID and secret"
     log "updated the provider $name"
   fi
   if ! echo '{}' | zapi POST /admin/v1/policies/login/idps/_search | jq -e --arg id "$id" '.result // [] | any(.idpId == $id)' >/dev/null; then
@@ -232,8 +261,86 @@ apply() {
   check
 }
 
+# The machine user that the PAT belongs to.
+pat_user() {
+  local id
+  id="$(zapi GET /auth/v1/users/me | jq -r '.user.id // empty')"
+  [[ "$id" =~ ^[0-9]{1,32}$ ]] || die "Zitadel did not name the user of the PAT"
+  printf '%s' "$id"
+}
+
+# pats USER_ID: "<token ID> <expiry in seconds since 1970>" per PAT of the user (0: no expiry given).
+pats() {
+  jq -n '{query: {limit: 100}}' | zapi POST "/management/v1/users/$1/pats/_search" |
+    jq -r '.result // [] | .[] | "\(.id) \(if .expirationDate then (.expirationDate | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) else 0 end)"'
+}
+
+# The days until the first PAT of the user ends. Zitadel does not say which of several PATs is the
+# one in use; after a renewal there is only one, so the first end is the safe answer.
+pat_days_left() {
+  local user list ends
+  user="$(pat_user)" || return 1
+  list="$(pats "$user")" || return 1
+  ends="$(awk '$2 > 0 { print $2 }' <<<"$list" | sort -n | head -n 1)"
+  [[ "$ends" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$(( (ends - $(date -u +%s)) / 86400 ))"
+}
+
+# In this order, so that a stop at any point leaves a Secret with a token that works: make, check,
+# write, read back, remove the older ones. A token that a stopped run left over goes the next time.
+# Two runs at once (two platform steps) must not remove each other's token: that would lock out the
+# only administrator. So a run removes only tokens that were there before it made its own, and it
+# writes the Secret only when nobody changed it since it read it (resourceVersion). The run that
+# comes second fails at the write and removes nothing.
+renew() {
+  local user expires answer id new now version older other
+  user="$(pat_user)"
+  version="$(kubectl -n "$NS" get secret iam-admin-pat -o jsonpath='{.metadata.resourceVersion}')"
+  [[ -n "$version" ]] || die "cannot read the version of $NS/iam-admin-pat"
+  older="$(pats "$user")"
+  expires="$(jq -nr --argjson d "$PAT_DAYS" 'now + $d * 86400 | floor | todate')"
+  answer="$(jq -n --arg e "$expires" '{expirationDate: $e}' | zapi POST "/management/v1/users/$user/pats")"
+  id="$(jq -r '.tokenId // empty' <<<"$answer")"
+  new="$(jq -r '.token // empty' <<<"$answer")"
+  unset answer
+  [[ "$id" =~ ^[0-9]{1,32}$ && -n "$new" ]] || die "Zitadel made no new PAT; the old one stays"
+  # From here every call uses the new token: it must work before the Secret changes. Zitadel's
+  # views follow its writes with a short delay.
+  printf 'Authorization: Bearer %s\n' "$new" >"$HDR/auth"
+  for _ in $(seq 1 "${PAT_CHECK_TRIES:-15}"); do
+    now="$(zapi GET /auth/v1/users/me 2>/dev/null | jq -r '.user.id // empty' 2>/dev/null)" || now=""
+    [[ "$now" == "$user" ]] && break
+    sleep "${PAT_CHECK_PAUSE:-2}"
+  done
+  [[ "$now" == "$user" ]] || die "the new PAT does not work; $NS/iam-admin-pat keeps the old one"
+  NEW_PAT="$new" jq -n --arg v "$version" '{metadata: {resourceVersion: $v}, data: {pat: (env.NEW_PAT | @base64)}}' |
+    kubectl -n "$NS" patch secret iam-admin-pat --type merge --patch-file /dev/stdin >/dev/null ||
+    die "could not write $NS/iam-admin-pat (or another run renewed it at the same time); no PAT was removed"
+  now="$(kubectl -n "$NS" get secret iam-admin-pat -o jsonpath='{.data.pat}' | base64 -d)" || now=""
+  [[ "$now" == "$new" ]] || die "$NS/iam-admin-pat does not hold the new PAT; the old PATs stay"
+  unset new now
+  while read -r other _; do
+    [[ "$other" =~ ^[0-9]{1,32}$ && "$other" != "$id" ]] || continue
+    zapi DELETE "/management/v1/users/$user/pats/$other" </dev/null >/dev/null ||
+      die "the new PAT is in $NS/iam-admin-pat, but an old one was not removed; run renew again"
+    log "removed an older PAT of the machine user"
+  done <<<"$older"
+  log "the PAT of the machine user is new and ends $expires"
+}
+
+renew_if_due() {
+  local left
+  left="$(pat_days_left)" || die "cannot read when the PAT of the machine user ends"
+  if (( left >= PAT_RENEW_DAYS )); then
+    log "the PAT of the machine user ends in $left days: nothing to do"
+  else
+    log "the PAT of the machine user ends in $left days: renewing it"
+    renew
+  fi
+}
+
 check() {
-  local drift=0 policy humans
+  local drift=0 policy humans left
   policy="$(zapi GET /admin/v1/policies/login | jq -c .policy)"
   jq -e '.allowUsernamePassword != true' <<<"$policy" >/dev/null || { echo "DRIFT: password login is allowed"; drift=1; }
   jq -e '.allowRegister != true' <<<"$policy" >/dev/null || { echo "DRIFT: local registration is allowed"; drift=1; }
@@ -256,7 +363,11 @@ check() {
   smtp_check || drift=1
   humans="$(echo '{"queries":[{"typeQuery":{"type":"TYPE_HUMAN"}}]}' | zapi POST /management/v1/users/_search | jq '.result // [] | length')"
   echo "human users: $humans (before the person's test this must be 0; after it, only users that the providers created)"
-  echo "machine PAT expiry: $(kubectl -n "$NS" get secret iam-admin-pat -o jsonpath='{.metadata.creationTimestamp}') + 90 days (record it in the digest)"
+  if ! left="$(pat_days_left)"; then
+    echo "FAIL: cannot read when the machine user's PAT ends"; drift=1
+  elif (( left < PAT_ALARM_DAYS )); then
+    echo "FAIL: the machine user's PAT ends in $left days and was not renewed: run zitadel-bootstrap.sh renew (README \"Zitadel's administrator\")"; drift=1
+  else echo "machine PAT: ends in $left days"; fi
   [[ $drift == 0 ]] && echo "zitadel: no drift" || { echo "zitadel: DRIFT"; return 1; }
 }
 
@@ -264,6 +375,8 @@ case "$mode" in
   apply) apply ;;
   smtp) smtp && check ;;
   check) check ;;
+  renew) renew ;;
+  renew-if-due) renew_if_due ;;
   test-email) test_email "${2:-}" ;;
-  *) die "usage: zitadel-bootstrap.sh apply|smtp|check|test-email ADDRESS" ;;
+  *) die "usage: zitadel-bootstrap.sh apply|smtp|check|renew|renew-if-due|test-email ADDRESS" ;;
 esac

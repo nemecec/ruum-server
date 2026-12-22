@@ -6,3 +6,9 @@ config:
   data:
     # Instances get the restricted Pod Security profile by default.
     INHERITED_LABELS: ""
+    # The operator's own CA and certificates (secret data/pg-ca, data/pg-server) last 90 days. Renew
+    # them 30 days before the end, not 7 (the default): the platform step copies the CA to its readers
+    # and restarts them, so a release must fall into the time when old and new CA are both valid. The
+    # alarm of status.sh --checks (14 days) then means that a renewal did not happen (card OPS-9).
+    CERTIFICATE_DURATION: "90"
+    EXPIRING_CHECK_THRESHOLD: "30"

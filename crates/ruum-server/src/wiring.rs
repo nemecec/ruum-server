@@ -22,6 +22,8 @@ use ruum_core::Services;
 use ruum_core::audit::postgres::PgAuditLog;
 use ruum_core::authz::Authz;
 use ruum_core::authz::outbox;
+use ruum_core::authz::schema::CONTRACT_SCHEMA;
+use ruum_core::authz::schema_version;
 use ruum_core::authz::spicedb::{SpiceDbAuthz, SpiceDbConfig};
 use ruum_core::blobs::setup::{ContentSettings, install_postgres};
 use ruum_core::databases::engine::postgres::{PostgresConfig, PostgresEngine};
@@ -59,9 +61,23 @@ pub async fn services_with(
     if let Some(pool) = &pool {
         match SpiceDbConfig::from_env() {
             Some(cfg) => {
-                let engine = SpiceDbAuthz::connect(cfg)
-                    .await
-                    .context("connect to SpiceDB and write the schema")?;
+                let engine = SpiceDbAuthz::new(cfg).context("set up the SpiceDB client")?;
+                // Never over the schema of a newer release (card OPS-9, RELIABILITY-5).
+                let wrote = schema_version::write_unless_newer(
+                    pool,
+                    &engine,
+                    schema_version::CONTRACT_SCHEMA_VERSION,
+                    CONTRACT_SCHEMA,
+                )
+                .await
+                .context("connect to SpiceDB and write the schema")?;
+                if let schema_version::SchemaWrite::KeptNewer(newer) = wrote {
+                    tracing::warn!(
+                        newer,
+                        own = schema_version::CONTRACT_SCHEMA_VERSION,
+                        "SpiceDB holds the permission schema of a newer release; it stays"
+                    );
+                }
                 services.authz = Arc::new(engine);
                 tracing::info!("authz engine: SpiceDB");
             }

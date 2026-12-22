@@ -18,8 +18,10 @@
 #   - creates, changes or deletes a DNS record outside the staging names, or a notify.staging one;
 #   - touches anything named ruum-buildbox, or a bucket outside ruum-staging-*;
 #   - has more than 4 servers (child modules included), or a server type other than the pinned one;
-#   - deletes or replaces a server or the firewall (unless --allow-delete for the destroy plan,
-#     or --allow-replace on purpose);
+#   - deletes or replaces any resource, except the few types that hold nothing (may_go: DNS records,
+#     load balancer services and targets, the machine config apply). --allow-delete lets the destroy
+#     plan delete; --allow-replace lets a replace through on purpose, but never of a bucket, the
+#     cluster secrets, the bootstrap or the generation (never_replaced);
 #   - has a firewall rule that is not inbound tcp 50000, tcp 6443 or ICMP from the build server
 #     (STG_ADMIN_CIDRS: a JSON list of exactly one IPv4 /32, the build server's fixed address; the
 #     Mac reaches the APIs through an SSH tunnel over it; without it every firewall rule is
@@ -138,6 +140,14 @@ violations="$(jq -r \
   def val: (.change.after // .change.before // {});
   def acts: (.change.actions | join(","));
   def deletes: (.change.actions | index("delete")) != null;
+  # Types that hold no data and no key, and that the next apply makes again: a normal plan may
+  # delete or replace them. Every other type is refused (card OPS-9, OPS-5): the file buckets have
+  # force_destroy, and new talos_machine_secrets are a new cluster CA under running nodes.
+  def may_go: ["hcloud_zone_rrset","hcloud_load_balancer_service","hcloud_load_balancer_target",
+    "talos_machine_configuration_apply"];
+  # A replace of these loses data or keys: also --allow-replace does not let it through.
+  def never_replaced: ["minio_s3_bucket","scaleway_object_bucket","scaleway_object_bucket_lock_configuration",
+    "talos_machine_secrets","talos_machine_bootstrap","terraform_data"];
   def replaces: deletes and ((.change.actions | index("create")) != null);
   def labels_ok(l): (l != null) and (l.env == "staging") and (l["managed-by"] == "tofu");
   # Every resource of the end state, child modules included (review 2 P-1 plans modules).
@@ -210,13 +220,15 @@ violations="$(jq -r \
     + [ $rc[] | select(.type == "hcloud_server") | select(.change.after != null)
         | select(.change.after.server_type != $server_type)
         | "server \(.address) type \(.change.after.server_type) is not the pinned \($server_type)" ]
-    # 4b. No server or firewall is deleted or replaced by accident (code review F-4): a replace
-    # loses the node data, a firewall delete opens the nodes. destroy-steps.sh passes
+    # 4b. Nothing is deleted or replaced by accident (code review F-4, card OPS-9): a replaced
+    # server loses the node data, a firewall delete opens the nodes, a deleted blob bucket loses
+    # every file of every tenant. destroy-steps.sh passes
     # --allow-delete for the destroy plan; an intended replace needs --allow-replace.
-    + [ $rc[] | select(.type | IN("hcloud_server","hcloud_firewall")) | select(replaces)
-        | select($allow_replace == 0 and $allow_delete == 0)
-        | "\(.address) would be replaced (\(acts)): pass --allow-replace only on purpose" ]
-    + [ $rc[] | select(.type | IN("hcloud_server","hcloud_firewall")) | select(deletes and (replaces | not))
+    + [ $rc[] | select(replaces) | select(.type | IN(may_go[]) | not) | select($allow_delete == 0)
+        | if (.type | IN(never_replaced[])) then "\(.address) would be replaced (\(acts)): it holds data or keys, no option lets this through"
+          elif $allow_replace == 0 then "\(.address) would be replaced (\(acts)): pass --allow-replace only on purpose"
+          else empty end ]
+    + [ $rc[] | select(.type | IN(may_go[]) | not) | select(deletes and (replaces | not))
         | select($allow_delete == 0)
         | "\(.address) would be deleted (\(acts)): only the destroy plan deletes it (--allow-delete)" ]
     # 5. Never the build server (it stays in the project for builds and tests).

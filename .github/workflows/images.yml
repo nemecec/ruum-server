@@ -130,7 +130,6 @@ jobs:
           push: false
           load: true
           tags: local/${{ matrix.image }}:check
-          cache-from: type=gha,scope=${{ matrix.image }}
       - name: Scan the image (vulnerabilities and secrets in the layers)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -214,8 +213,10 @@ jobs:
             org.opencontainers.image.revision=${{ env.SHA }}
           sbom: true
           provenance: mode=max
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # No cache-from and no cache-to (card OPS-9, OPS-2): the GitHub cache of main can be written
+          # by every job of ci.yml, so a layer from it could be somebody else's binary, and this job
+          # signs what it builds. tests/run.sh refuses a cache in this file.
+          no-cache: true
       # Code review F-10: scan the pushed digest itself, so the scanned image and the deployed
       # image are the same. The attestation comes only after a clean scan, and deploy.sh and
       # ops/deploy-chart.sh refuse a digest without it.
