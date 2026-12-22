@@ -3,7 +3,7 @@
 A Hetzner server (cax41: 16 ARM cores, 32 GB RAM, 320 GB disk, Ubuntu 24.04) where agents build
 and test instead of the laptop. Each agent gets its own copy of its worktree, its own cargo
 target, its own Postgres, its own data cluster and its own SpiceDB, so parallel agents do not
-wait for or break one another. They share the rest of the dev stack (Garage, Zitadel, NATS and so
+wait for or break one another. They share the rest of the dev stack (Garage, Zitadel, Mailpit and so
 on of `scripts/dev.sh up`). The e2e scripts (`scripts/e2e_smoke.sh`, `scripts/e2e_browser.sh`)
 also use the agent's own Postgres, data cluster and SpiceDB.
 
@@ -11,8 +11,11 @@ also use the agent's own Postgres, data cluster and SpiceDB.
 |---|---|
 | `hcloud.py` | Creates, shows or deletes the server, its SSH key and its firewall (SSH only from one IP). |
 | `cloud-init.yaml` | The first boot: Docker, build tools, Node.js 22, Rust for the user `ruum`. |
-| `setup.sh` | Run once after a create, and again at any time: Node.js, base copy `~/ruum-server` from GitHub, dev stack, `sqlx-cli`, the PostgreSQL 17 client (`pg_dump` for the engine's export), Playwright's Chromium with its OS packages, status. |
+| `setup.sh` | Run once after a create, and again at any time: Node.js, base copy `~/ruum-server` from GitHub, dev stack, `sqlx-cli`, the pinned helm of `deploy/staging`, a sweep of leftovers, the PostgreSQL 17 client (`pg_dump` for the engine's export), Playwright's Chromium with its OS packages, status. |
 | `run.sh` | Runs a command for one agent on the server. |
+| `sweep.sh` | On the server: removes what ended test runs left in Docker ("Leftovers in Docker"). |
+| `runid.sh` | The ID of a run and whether it is alive (used by the two above). |
+| `tests/run.sh` | The offline tests of these scripts (Linux; CI's job "staging"). |
 | `check.sh` | The full check of a tree (run through `run.sh`): see "The full check". |
 
 ## Cost
@@ -66,7 +69,10 @@ cluster (`postgres-data`) and the agent data clusters (`pgdata-<name>`) do not c
 ## How agents use it
 
 ```sh
-scripts/buildbox/run.sh <name> <worktree> -- <command...>
+scripts/buildbox/run.sh <name> <worktree> [--detach] [--reset-db] -- <command...>
+scripts/buildbox/run.sh <name> --attach          # the whole output of the last run, and its status
+scripts/buildbox/run.sh <name> --status          # running, ended <status>, or lost
+scripts/buildbox/run.sh <name> --fetch <path>    # a file of ~/w/<name>, to stdout
 scripts/buildbox/run.sh <name> --stop
 ```
 
@@ -94,8 +100,20 @@ scripts/buildbox/run.sh <name> --stop
   - free ports for the e2e scripts: `RUUM_E2E_PORT` and `RUUM_E2E_DAV_PORT`
     (`e2e_smoke.sh`), `RUUM_E2E_BROWSER_PORT`, `RUUM_E2E_BROWSER_DAV_PORT`, `RUUM_E2E_WEB_PORT`
     and `RUUM_E2E_MOCK_PORT` (`e2e_browser.sh`). A value that you give with `env` wins.
+  - `TMPDIR=/tmp/ruum-bb-<name>`, which `--stop` deletes;
+  - `RUUM_REQUIRE_GATEWAY_ROLE=1`: the role `ruum_gateway` is in the agent's Postgres, as in CI.
 - The output streams back, and `run.sh` exits with the status of the command. The command gets no
   stdin. Ctrl-C or SIGTERM stops it on the server too.
+- **A dropped SSH connection does not stop the command** (B-70). It runs in a session of its own and
+  writes to log files on the server. `run.sh` connects again and goes on where the output stopped,
+  for up to 30 minutes (`BUILDBOX_RECONNECT_SECONDS`). After that it exits 255, and `--attach`
+  gives the output and the status later. For a long check that must also survive the end of your
+  tool's call, use `--detach`, then `--status` and `--attach`.
+- **One run at a time per name** (B-64). A second call for a name whose command still runs copies
+  nothing and exits 75. Use a second name for side work, and stop it.
+- A tree that lacks migrations or schema relations of an earlier tree of the same name needs
+  `--reset-db` (B-26).
+- Files named `target`, `target.*` and `target-*` are not copied (B-30).
 - Give extra settings with `env`:
 
 ```sh
@@ -107,8 +125,8 @@ scripts/buildbox/run.sh feat-x ../ruum-server-wt/feat-x -- scripts/e2e_browser.s
 ```
 
 - `scripts/e2e_browser.sh` keeps its work folder (the HTML report, traces of failed tests and
-  logs) in `/tmp/ruum-e2e-browser.*` on the server. Copy it to the laptop with
-  `rsync -a -e 'ssh -i ~/.config/ruum/buildbox_ed25519' ruum@<ip>:/tmp/ruum-e2e-browser.XXXXXX ./`.
+  logs) in `/tmp/ruum-bb-<name>/ruum-e2e-browser.*` on the server, until `--stop`. Copy it to the laptop with
+  `rsync -a -e 'ssh -i ~/.config/ruum/buildbox_ed25519' ruum@<ip>:/tmp/ruum-bb-<name>/ruum-e2e-browser.XXXXXX ./`.
 - `run.sh` compares files by content (rsync `--checksum`) and gives each file it writes the time
   of the sync; it does not copy the laptop's file times. So cargo sees every changed file as
   newer than its last build on that key, also after a rebase or when one key checks the tips of
@@ -129,6 +147,9 @@ scripts/buildbox/run.sh <name> <worktree> -- scripts/buildbox/check.sh > check.l
 echo "exit $?"
 grep '=== RESULT [1-9]' check.log
 ```
+
+At most three full checks run on the server at once (`FULL_CHECKS`, provisional: five ran out of
+memory); one more prints `=== WAIT` and starts when a place is free (B-6).
 
 `E2E=smoke|both|none`, `ONLY_E2E=1`, `ONLY_DATA=1` and `CARGO_BUILD_JOBS` are in its header.
 `ruum-core` and `ruum-dbengine` run apart because at the default thread count their data
@@ -163,11 +184,32 @@ Why always, and not only on request (measured on the cax41, 2026-11-09):
 | Disk: volume of a new cluster; image | about 60 MB; the image shares its layers with the other keys |
 | Memory: idle cluster; limit | about 30 MB; 768 MB |
 
+## Leftovers in Docker
+
+On 2026-12-22 leftovers had filled the disk: 184 anonymous volumes (92 GB) and some 1500 images. What
+was found: `docker rm -f` without `-v` keeps the anonymous volume of a Postgres or registry
+container (the two grants tests of `deploy/staging/tests/run.sh`, the build channel test), and the
+sandbox suite never removed the images that it pulled from its own registry. Both are fixed. A test
+that is killed still leaves its containers, so:
+
+- `run.sh` gives each container, network and volume that a command makes the label
+  `ruum.buildbox.run=<run ID>`: with a `docker` in front of `PATH` for the command line, and in
+  the Rust tests with `BUILDBOX_RUN` for what goes over the engine's API.
+- `sweep.sh` removes what carries the ID of a run that is over. A run is alive while its process
+  group is; the ID holds the PID, its start time and the boot of the server. A run that is alive is
+  never touched. `run.sh` sweeps at the start and end of each run and at `--stop`.
+- `setup.sh` runs `sweep.sh --all`: also the images of test registries that are gone, and build
+  cache unused for a week. It lists test containers without a run label; look at them and remove
+  them by hand.
+- To look first: `ssh -i ~/.config/ruum/buildbox_ed25519 ruum@<ip> 'bash ~/ruum-server/scripts/buildbox/sweep.sh --dry-run --all'`.
+- A container that must outlive its command needs a process of that command that lives too, or a
+  start with `/usr/bin/docker` (then remove it yourself, with `-v`).
+
 ## Disk and cleanup
 
 - A cargo target of the whole workspace takes several GB. Run `run.sh <name> --stop` when the
   agent's work is merged or dropped. It deletes `pg-<name>`, `pgdata-<name>` and
-  `spicedb-<name>` with their data, the image `ruum-buildbox-pgdata:<name>`, `~/targets/<name>`, `~/w/<name>` and `~/w/.<name>.dev`. Each agent Postgres may use up
+  `spicedb-<name>` with their data, the image `ruum-buildbox-pgdata:<name>`, `~/targets/<name>` (and `~/targets/<name>-mut*`), `~/w/<name>`, `~/w/.<name>.dev`, the logs and the TMPDIR of the key. Each agent Postgres may use up
   to 2 GB of RAM.
 - Keep at least 50 GB free. Check with
   `ssh -i ~/.config/ruum/buildbox_ed25519 ruum@<ip> 'df -h /; du -sh ~/targets/*'`, or run

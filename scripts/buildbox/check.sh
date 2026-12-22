@@ -20,6 +20,8 @@
 #   ONLY_E2E=1: only the e2e scripts.
 #   ONLY_DATA=1: only ruum-api, ruum-dbengine and ruum-core (the crates with data cluster tests).
 #   DATA_TEST_THREADS (default 4): the test threads of ruum-dbengine and ruum-core.
+#   FULL_CHECKS (default 3, provisional): how many full checks may run on the server at once. Five
+#   at once ran out of memory (run 41). One more waits for a place and says so (backlog B-6).
 #   CARGO_BUILD_JOBS (default 8): use 4 when other agents build too (the linker is OOM-killed,
 #   backlog B-58).
 set -uo pipefail
@@ -29,11 +31,27 @@ st=0
 step() {
   echo "=== STEP $1"
   shift
-  "$@"
+  "$@" 9>&-
   local r=$?
   echo "=== RESULT $r"
   [ $r -ne 0 ] && st=1
   return 0
+}
+# full_check_place: takes one of the FULL_CHECKS places of the server, and keeps it (fd 9) until this
+# script ends. Only on the build server, where run.sh sets BUILDBOX_NAME.
+full_check_place() {
+  local n max=${FULL_CHECKS:-3} said=""
+  [[ -n ${BUILDBOX_NAME:-} ]] || return 0
+  [[ $max =~ ^[1-9]$ ]] || { echo "FULL_CHECKS must be 1 to 9" >&2; exit 2; }
+  while :; do
+    for ((n = 1; n <= max; n++)); do
+      exec 9>"$HOME/w/.full-check.$n.lock"
+      flock -n 9 && { echo "=== PLACE $n of $max"; return 0; }
+    done
+    [[ -n $said ]] || echo "=== WAIT $max full checks run already"
+    said=1
+    sleep "${FULL_CHECK_POLL:-20}"
+  done
 }
 data() {
   step dbengine cargo test -p ruum-dbengine --locked --no-fail-fast -- --test-threads="$threads"
@@ -46,6 +64,7 @@ if [ -n "${ONLY_DATA:-}" ]; then
   exit $st
 fi
 if [ "${ONLY_E2E:-0}" != 1 ]; then
+  full_check_place
   step fmt cargo fmt --all -- --check
   step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
   step workspace cargo test --workspace --exclude ruum-dbengine --exclude ruum-core --locked --no-fail-fast

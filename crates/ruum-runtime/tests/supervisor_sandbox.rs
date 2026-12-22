@@ -182,7 +182,7 @@ fn the_supervisor_holds_as_pid1_of_a_sandbox() {
             break Some(st);
         }
         if Instant::now() > deadline {
-            let _ = docker(&["rm", "-f", &name]);
+            let _ = docker(&["rm", "-f", "-v", &name]);
             let _ = run.wait();
             break None;
         }
@@ -199,7 +199,7 @@ fn the_supervisor_holds_as_pid1_of_a_sandbox() {
         .args(["logs", &name])
         .output()
         .expect("docker logs");
-    let _ = docker(&["rm", "-f", &name]);
+    let _ = docker(&["rm", "-f", "-v", &name]);
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&logs.stdout),
