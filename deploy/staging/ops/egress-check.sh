@@ -14,7 +14,7 @@
 # 2. A new build (`ruum-server build-check` in a server pod): one build pod, as every build pod,
 #    installs a real npm dependency through the proxy; the package registry opens, and an
 #    undeclared host (403, `allow`), the metadata address and the pod's address without its
-#    credential are refused. No image is pushed.
+#    credential are refused, and nothing opens around the proxy. No image is pushed.
 # 3. The sandbox's own way out: the check wakes the app at RUUM_EGRESS_HOST and takes its running
 #    pod (found by the app's identity in the platform database, as ops/runtime-api-check.sh).
 #    Inside that pod, with the credential of the app's own process: a tunnel to registry.npmjs.org
@@ -83,7 +83,7 @@ server_ip="$(kread --nonempty kubectl -n ruum get pods -l app=ruum-server --fiel
 # 2. A new build. Its output is the server's own words: no app and no script writes into it.
 out="$(knet kubectl -n ruum exec deploy/ruum-server -c server -- /app/ruum-server build-check)"
 build_rc=$?
-if [[ $build_rc == 0 && "$(grep -c '^PASS ' <<<"$out")" == 5 ]]; then
+if [[ $build_rc == 0 && "$(grep -c '^PASS ' <<<"$out")" == 6 ]]; then
   sed -n 's/^PASS /PASS egress: /p' <<<"$out"
 elif net_error "$out"; then
   unread "the check build lost the admin tunnel: $(tail -n 1 <<<"$out")"

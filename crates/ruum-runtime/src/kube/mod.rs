@@ -82,7 +82,7 @@ const UNREGISTER_TRIES: u32 = 3;
 /// the same: it stays `starting` until an observation registered it.
 const LAUNCH_REGISTER_WITHIN: Duration = Duration::from_secs(3);
 /// The room in a launch's values to redact for the proxy address and its credential
-/// ([`Inner::add_proxy_env`]).
+/// ([`add_proxy_env`]).
 const PROXY_REDACT_BYTES: usize = 1024;
 /// The records that one sweep looks at together (RUNTIME-5).
 const SWEEP_AT_ONCE: usize = 16;
@@ -105,8 +105,10 @@ fn egress_given_up() -> bool {
         .unwrap_or(false)
 }
 
-fn egress_answered(ok: bool) {
-    if !ok {
+/// Notes a call to the egress control listener that got no answer. A refusal is an answer: a
+/// registration that the proxy will not take must not stop those of the other tenants.
+fn egress_answered(r: &Result<(), RuntimeError>) {
+    if matches!(r, Err(RuntimeError::Unavailable { .. })) {
         let _ = ROUND_EGRESS_FAILED.try_with(|f| f.store(true, Ordering::Relaxed));
     }
 }
@@ -1633,9 +1635,9 @@ impl Inner {
             return false;
         }
         for _ in 0..if in_sweep() { 1 } else { UNREGISTER_TRIES } {
-            let ok = self.egress.unregister(pod, Some(tenant)).await.is_ok();
-            egress_answered(ok);
-            if ok {
+            let r = self.egress.unregister(pod, Some(tenant)).await;
+            egress_answered(&r);
+            if r.is_ok() {
                 self.last_register
                     .lock()
                     .expect("register lock")
@@ -2429,35 +2431,6 @@ impl Inner {
         }
     }
 
-    /// The proxy variables of a launch, with the run's credential at the egress proxy: over the
-    /// ones of the pod, which have none (a pod's variables can be read in the API). The
-    /// credential is redacted like a secret value.
-    fn add_proxy_env(
-        &self,
-        rec: &Record,
-        pod: &str,
-        pod_uid: &str,
-        env: &mut Vec<(String, String)>,
-        redact: &mut Vec<String>,
-    ) {
-        if !rec.routes.contains(&Route::EgressProxy) {
-            return;
-        }
-        let Some(proxy) = self.cfg.routes.get(&Route::EgressProxy) else {
-            return;
-        };
-        let credential = self.egress_credential(pod, pod_uid);
-        let url = credential.proxy_url(&proxy.alias, proxy.port);
-        for name in pod::PROXY_ENV {
-            env.push(((*name).to_owned(), url.clone()));
-        }
-        // The largest spec leaves room for one more value, the whole address: a launch with more
-        // values than the supervisor takes would not start.
-        if env.len() + redact.len() + 2 < MAX_SECRET_VALUES + MAX_KEPT_TOKENS {
-            redact.push(credential.expose().to_owned());
-        }
-    }
-
     /// What the pod with the uid `pod_uid` shows the egress proxy (backlog I6-17): derived from
     /// the record key, so every server process knows it and no record holds it. Only the pod
     /// itself gets it, with its launch data. A pod's uid never comes back.
@@ -2512,7 +2485,7 @@ impl Inner {
                 credential: Some(self.egress_credential(pod, pod_uid)),
             })
             .await;
-        egress_answered(r.is_ok());
+        egress_answered(&r);
         r?;
         self.last_register
             .lock()
@@ -3882,7 +3855,12 @@ impl Inner {
                     tracing::info!(target: "ruum::runtime", pod = %pod_n, instance = %rec.instance.0, run = rec.run, "a sandbox run took its launch data");
                     let mut redact = launch_redact(&next);
                     let mut env = next.env;
-                    self.add_proxy_env(&rec, pod_n, pod_uid, &mut env, &mut redact);
+                    if rec.routes.contains(&Route::EgressProxy)
+                        && let Some(proxy) = self.cfg.routes.get(&Route::EgressProxy)
+                    {
+                        let credential = self.egress_credential(pod_n, pod_uid);
+                        add_proxy_env(proxy, &credential, &mut env, &mut redact);
+                    }
                     let answer = Launch {
                         v: LAUNCH_VERSION,
                         argv: next.argv,
@@ -4966,6 +4944,32 @@ fn swap_token(s: &mut Sealed, new: &str, made_ms: i64) {
     s.token_made_ms = Some(made_ms);
 }
 
+/// The proxy variables of a launch, with the run's credential at the egress proxy: over the ones of
+/// the pod, which have none (a pod's variables can be read in the API). The credential is redacted
+/// like a secret value.
+fn add_proxy_env(
+    proxy: &SharedService,
+    credential: &EgressCredential,
+    env: &mut Vec<(String, String)>,
+    redact: &mut Vec<String>,
+) {
+    let url = credential.proxy_url(&proxy.alias, proxy.port);
+    for name in pod::PROXY_ENV {
+        env.push(((*name).to_owned(), url.clone()));
+    }
+    // The largest spec with every kept token leaves room for one more value, the whole address: a
+    // launch with more values than the supervisor takes would not start. (`+ 1`: the workload
+    // token.)
+    let values: std::collections::HashSet<&str> = env
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .chain(redact.iter().map(String::as_str))
+        .collect();
+    if values.len() + 1 < MAX_SECRET_VALUES + MAX_KEPT_TOKENS {
+        redact.push(credential.expose().to_owned());
+    }
+}
+
 /// The values a launch answer redacts besides the secret values and the current token: the
 /// previous values, then the earlier tokens newest first, each once. A valid spec (at most
 /// `MAX_SECRET_VALUES` values, its token among them) with at most `MAX_KEPT_TOKENS - 1` earlier
@@ -5333,6 +5337,29 @@ mod tests {
             assert!(l.redact.contains(t), "{t} is left out");
         }
         assert_eq!(l.check(), Ok(()));
+    }
+
+    /// Card EGRESS-1: the proxy address of a launch and its credential are redacted, and the largest
+    /// spec with every kept token still starts (its last free place goes to the address).
+    #[test]
+    fn the_proxy_address_fits_the_largest_spec() {
+        let proxy = SharedService {
+            address: "10.0.0.1".into(),
+            alias: "ruum-egress".into(),
+            port: 3128,
+        };
+        let credential = EgressCredential::random();
+        for kept in [0, MAX_KEPT_TOKENS - 2, MAX_KEPT_TOKENS - 1] {
+            let earlier: Vec<String> = (0..kept).map(|i| format!("t{i}")).collect();
+            let refs: Vec<&str> = earlier.iter().map(String::as_str).collect();
+            let mut l = launch_of(&largest("current", &refs));
+            add_proxy_env(&proxy, &credential, &mut l.env, &mut l.redact);
+            assert_eq!(l.check(), Ok(()), "{kept} earlier tokens");
+            let values = l.values();
+            assert!(values.contains(&credential.proxy_url("ruum-egress", 3128)));
+            let alone = values.contains(&credential.expose().to_owned());
+            assert_eq!(alone, kept < MAX_KEPT_TOKENS - 1, "{kept} earlier tokens");
+        }
     }
 
     /// A value given twice (a previous value repeated, a token that is a previous value) is

@@ -51,18 +51,28 @@ const connect = (to, auth) => new Promise((resolve) => {
   req.on('error', (e) => resolve('error ' + (e.code || e.message)));
   req.end();
 });
+// Whether a connection opens without the proxy.
+const direct = (host, port) => new Promise((resolve) => {
+  const s = require('net').connect({ host, port, timeout: 4000 });
+  const end = (open) => { s.destroy(); resolve(open); };
+  s.on('connect', () => end(true));
+  s.on('timeout', () => end(false));
+  s.on('error', () => end(false));
+});
 (async () => {
   const lines = ['dependency ' + (require('ms')('2 days') === 172800000 ? 'works' : 'differs')];
   lines.push('registry ' + await connect('registry.npmjs.org:443', own));
   lines.push('undeclared ' + await connect('example.com:443', own));
   lines.push('metadata ' + await connect('169.254.169.254:443', own));
   lines.push('anonymous ' + await connect('registry.npmjs.org:443'));
+  const open = await Promise.all([direct('1.1.1.1', 443), direct('169.254.169.254', 80)]);
+  lines.push('direct ' + (open.includes(true) ? 'open' : 'closed'));
   fs.writeFileSync('check.txt', lines.join('\n') + '\n');
 })();
 "#;
 
 /// What `check.txt` must say, and what each line proves.
-const WANT: [(&str, &str); 5] = [
+const WANT: [(&str, &str); 6] = [
     ("dependency works", "a build installs an npm dependency"),
     ("registry 200 -", "a build reaches the package registry"),
     ("undeclared 403 allow", "a build reaches no other host"),
@@ -73,6 +83,10 @@ const WANT: [(&str, &str); 5] = [
     (
         "anonymous 407 credential",
         "a build's address without its credential opens nothing",
+    ),
+    (
+        "direct closed",
+        "a build reaches nothing around the proxy (the network policy of the build pods)",
     ),
 ];
 
@@ -159,13 +173,13 @@ mod tests {
     #[test]
     fn only_the_wanted_answers_prove_it() {
         let good: Vec<&str> = WANT.iter().map(|(w, _)| *w).collect();
-        assert_eq!(proved(&output(&good.join("\n"))).unwrap().len(), 5);
+        assert_eq!(proved(&output(&good.join("\n"))).unwrap().len(), 6);
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] = "undeclared 200 -";
             assert!(proved(&output(&bad.join("\n"))).is_err(), "{i}");
         }
-        assert!(proved(&output(&good[..4].join("\n"))).is_err());
+        assert!(proved(&output(&good[..5].join("\n"))).is_err());
         let mut none = TarWriter::new();
         none.file(b"other.txt", 0o644, b"x");
         assert!(proved(&none.finish()).is_err());

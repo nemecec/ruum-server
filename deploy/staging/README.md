@@ -1434,7 +1434,8 @@ registers each pod at the proxy's control port (3129), over TLS with a certifica
 
 `ops/egress-check.sh` proves on the live cluster, at every release: a **new build pod**
 (`ruum-server build-check` in a server pod, with its channel on port 8098; it pushes no image) installs
-an npm dependency and is refused an undeclared host and the metadata address; an app's own
+an npm dependency, is refused an undeclared host and the metadata address, and opens nothing
+around the proxy; an app's own
 credential opens a public host; the same address without it, another pod with a copy of it, the
 metadata address, a platform pod, a name of the cluster and another port are refused; and with step
 3, an app with a dependency works and an undeclared host is refused. It fails when the chart has the

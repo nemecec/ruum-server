@@ -113,7 +113,8 @@ impl TlsEgressRegistry {
         format!("https://{PROXY_NAME}:{}{path}", addr.port())
     }
 
-    /// One call at every proxy. `Ok` when one took it and none refused it. A proxy that is away
+    /// One call at every proxy. `Ok` when one took it and none refused it; `Unavailable` when none
+    /// answered, `Internal` when one refused. A proxy that is away
     /// gets everything again once it answers ([`EgressRegistry::restarted`]).
     async fn all(
         &self,
@@ -141,7 +142,11 @@ impl TlsEgressRegistry {
         for ((addr, _), a) in proxies.iter().zip(answers) {
             match a {
                 Answer::Done => done = true,
-                Answer::Refused(why) => return Err(unavailable(what, why)),
+                Answer::Refused(why) => {
+                    return Err(RuntimeError::Internal {
+                        reason: format!("the egress proxy {what}: {why}"),
+                    });
+                }
                 Answer::Away(why) => {
                     let mut known = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(p) = known.get_mut(addr) {
