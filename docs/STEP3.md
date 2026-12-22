@@ -1468,10 +1468,13 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
   builds to the deployer of the deployment; a run counts while it goes on, and `app_usage_runs`
   keeps what is counted of it), the egress proxy (`POST /v1/usage/batches`, both
   directions: the proxy repeats a batch until the core confirms it, and its ID makes it count
-  once), the telemetry pipeline, migrations and certificates. Requests come from the counts that
+  once; the core charges only a deployment of its own records with that space, app and
+  environment, so the bytes of a start before a release that fails count for nobody), the telemetry pipeline, migrations and certificates. Requests come from the counts that
   the gateways report to the core already (card W-3c; live deployments only, also replaced
   ones): `app_usage_slots` keeps the highest count of each gateway slot and hour, and only the
-  difference is added, to the hour of the report. Storage is one
+  difference is added, to the hour of the report. The core takes the counts only with the
+  gateway's credential (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`, `401` without it), for usage and for
+  the automatic rollback. Storage is one
   measurement a day per space (`app_storage_days`: static objects, images, kept archives), because
   the static objects are shared by content between the apps of a space.
 - **`Usage.apps`** of `getLimits` is the current month (UTC), a few minutes behind.
@@ -1488,8 +1491,9 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
   cannot be read, nothing changes: no app stops and none starts again, and a replica that starts
   takes the stored suspensions (`app_usage_suspensions`) before its first request.
 - **Room in memory**: what waits for the store is bounded per space (20,000 rows) and in all
-  (200,000), and a space always gets its first 100, so one space never stops the metering or the
-  telemetry of another. A batch that cannot be stored for 5 days is given up.
+  (200,000, a hard ceiling). A space may use half of that freely; the other half is kept for the
+  first 100 rows of each space, so one space never stops the metering or the telemetry of
+  another. A batch that cannot be stored for 5 days is given up.
 
 **Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
 0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox

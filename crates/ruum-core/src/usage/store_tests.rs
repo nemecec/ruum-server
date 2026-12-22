@@ -574,7 +574,8 @@ async fn never_records_a_visitor() {
 async fn a_tenant_fills_only_its_share() {
     let store = Arc::new(MemoryUsageStore::new());
     let room = Room {
-        all: 2,
+        all: 3,
+        shared: 2,
         tenant: 2,
         reserved: 1,
     };
@@ -586,6 +587,9 @@ async fn a_tenant_fills_only_its_share() {
     sink.record(tele(a, apps[1])).await.unwrap();
     assert!(sink.record(tele(a, apps[2])).await.is_err());
     sink.record(tele(b, apps[2])).await.unwrap();
+    // The ceiling: a third space gets no counter now.
+    let c = TenantId::new();
+    assert!(sink.record(tele(c, apps[2])).await.is_err());
     sink.record(tele(a, apps[0])).await.unwrap();
     sink.flush().await;
     sink.record(tele(a, apps[2])).await.unwrap();

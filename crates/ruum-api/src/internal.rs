@@ -28,7 +28,8 @@
 //!   object (`static/file`, decision 0008-4: the gateway holds no object store key; only a
 //!   deployment that serves now and is static has files here). The answers name only what the gateway needs: IDs, flags, the pairwise
 //!   subjects of design 9.4 and an instance's `http://<host>:<port>`, never a platform user ID or
-//!   an email.
+//!   an email. The routes that act on the gateway's own word (`telemetry`, `reports/...`,
+//!   `metrics`) take its credential (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`).
 //! - `POST /internal/runtime/v1/...`: the small internal API of the runtime API (card R-3;
 //!   `ruum_core::apps::runtime_api::wire`). Like the gateway, `ruum-runtime-api` holds no tenant
 //!   keys, no signing key and no database credential: it asks the core whether the principal
@@ -1044,7 +1045,8 @@ pub mod gateway {
     }
 
     /// The gateway's credential (the same as for browser telemetry): the report routes act on
-    /// the gateway's word about the visit, so only the gateway may call them (card G-4).
+    /// the gateway's word about the visit, and [`metrics`] on its counts, so only the gateway
+    /// may call them (cards G-4 and I-8).
     fn report_caller(s: &AppState, headers: &HeaderMap) -> bool {
         let bearer = gateway_bearer(headers);
         s.services
@@ -1202,7 +1204,9 @@ pub mod gateway {
     }
 
     /// `POST /internal/gateway/v1/metrics` (card W-3c): stores the cumulative per-slot counts
-    /// of live deployments that `ruum-gateway` reports. Grouped by tenant so every store
+    /// of live deployments that `ruum-gateway` reports. Only with the gateway's credential, which
+    /// is checked before the body is read (`401`): the usage of a space, its caps and the
+    /// automatic rollback follow these counts (independent Kimi review of I-8, I8-01). Grouped by tenant so every store
     /// transaction stays single-tenant. Invalid samples, slots older than the metrics retention
     /// or in the future, and deployments that are not the app's current live one are skipped.
     /// A slot of a rollback watch window takes no report received after the window ends (the
@@ -1211,6 +1215,9 @@ pub mod gateway {
     /// counts twice: when a tenant's write fails, the other tenants are still stored and the
     /// answer is `503`, and the gateway sends the whole report again.
     async fn metrics(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         if let Some(len) = headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -2369,16 +2376,48 @@ mod tests {
                     anonymous_error: false,
                 }],
             };
-            // The report comes twice (its answer was lost).
-            for _ in 0..2 {
-                let req = Request::builder()
+            const TOKEN: &str = "gw-i8-test-token-0123456789abcdef";
+            let send = async |auth: &[&str]| {
+                let mut req = Request::builder()
                     .method("POST")
                     .uri(format!("{PREFIX}/metrics"))
-                    .header("content-type", "application/json")
+                    .header("content-type", "application/json");
+                for a in auth {
+                    req = req.header("authorization", *a);
+                }
+                let req = req
                     .body(Body::from(serde_json::to_vec(&report).unwrap()))
                     .unwrap();
-                let r = routes(state.clone()).oneshot(req).await.unwrap();
-                assert_eq!(r.status(), StatusCode::NO_CONTENT);
+                routes(state.clone()).oneshot(req).await.unwrap().status()
+            };
+            let (good, other) = (format!("Bearer {TOKEN}"), format!("Bearer {TOKEN}x"));
+            let (good, other) = (good.as_str(), other.as_str());
+            // A core without the credential takes no report; with it, only the gateway's. A
+            // refused report changes neither the usage nor the counts of the rollback (I8-01).
+            assert_eq!(send(&[good]).await, StatusCode::UNAUTHORIZED);
+            let auth = ruum_core::telemetry::source::BrowserSourceAuthenticator::with_token(
+                ruum_core::runtime::SecretValue::new(TOKEN),
+            );
+            state
+                .services
+                .telemetry
+                .set_browser_auth(std::sync::Arc::new(auth));
+            for bad in [&[][..], &[other], &[TOKEN], &[good, good]] {
+                assert_eq!(send(bad).await, StatusCode::UNAUTHORIZED, "{bad:?}");
+            }
+            state.services.usage.flush().await;
+            let used = state.services.usage.app_usage(q.tenant_id).await.unwrap();
+            assert_eq!(used.requests, 0);
+            let hour = time::Duration::hours(1);
+            let (from, to) = (ruum_core::now() - hour, ruum_core::now() + hour);
+            let counts = store
+                .gateway_metric_totals(q.tenant_id, q.app_id, id, from, to)
+                .await
+                .unwrap();
+            assert_eq!(counts.requests, 0);
+            // The report comes twice (its answer was lost).
+            for _ in 0..2 {
+                assert_eq!(send(&[good]).await, StatusCode::NO_CONTENT);
             }
             state.services.usage.flush().await;
         }

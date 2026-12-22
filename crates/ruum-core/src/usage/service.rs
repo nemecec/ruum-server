@@ -56,6 +56,13 @@ const RETRY_CHECK: Duration = Duration::from_secs(30);
 /// The most batches of the egress proxy that one flush takes.
 const EGRESS_BATCHES: usize = 4;
 
+/// The end of the hour of `now`: the exclusive end of the current month's use. A row of a later
+/// hour (a clock that is ahead) is not in it, so on the last day of a month nothing of the next
+/// one is.
+fn hour_end(now: OffsetDateTime) -> OffsetDateTime {
+    hour_of(now) + time::Duration::hours(1)
+}
+
 /// `AppUsage` of `openapi.yaml`: the use of a space's apps in the current month (UTC).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUsage {
@@ -144,11 +151,18 @@ impl UsageService {
     /// `Usage.apps` of `getLimits`. It shows what the passes of the server processes have
     /// written, so it is a few minutes behind. The caller checks the right to read it.
     pub async fn app_usage(&self, tenant: TenantId) -> Result<AppUsage> {
-        let now = crate::now();
+        self.app_usage_at(tenant, crate::now()).await
+    }
+
+    pub(super) async fn app_usage_at(
+        &self,
+        tenant: TenantId,
+        now: OffsetDateTime,
+    ) -> Result<AppUsage> {
         let t = self
             .parts
             .store
-            .totals(tenant, month_of(now), now + time::Duration::hours(1))
+            .totals(tenant, month_of(now), hour_end(now))
             .await?;
         Ok(AppUsage {
             apps: self.apps.plan_count(tenant).await?,
@@ -226,7 +240,7 @@ impl UsageService {
             .all(|p| (self.caps)(p) == UsageCaps::OFF);
         let mut levels = HashMap::new();
         if !off {
-            let to = now + time::Duration::hours(1);
+            let to = hour_end(now);
             for (tenant, used) in self.parts.store.all_totals(month_of(now), to).await? {
                 let plan = match self.apps.deps().tenants.find(tenant).await {
                     Ok(t) => t.plan,
@@ -492,6 +506,10 @@ impl UsageService {
     /// Stores the batches of the egress proxy, and confirms each one after every space's part
     /// is stored. The proxy's batch ID is the ID of the stored batches, so a batch that comes
     /// again counts once.
+    ///
+    /// The proxy's word is not enough to charge a space: the core looks up every deployment
+    /// ([`Self::egress_payer`]). An hour that has not begun (the proxy's clock is ahead) counts
+    /// as the current one.
     async fn count_egress(&self, now: OffsetDateTime) -> Result<()> {
         let Some(egress) = &self.egress else {
             return Ok(());
@@ -506,18 +524,25 @@ impl UsageService {
             let mut payers = HashMap::new();
             for h in batch.hours {
                 let w = h.identity;
-                let charged = match w.environment {
-                    runtime::Environment::Live => Some(Charged::App),
-                    runtime::Environment::Preview => self.deployer(&w, &mut payers).await?,
+                if h.bytes <= 0 {
+                    continue;
+                }
+                let payer = match payers.get(&w) {
+                    Some(p) => *p,
+                    None => {
+                        let p = self.egress_payer(&w).await?;
+                        payers.insert(w, p);
+                        p
+                    }
                 };
-                let (Some(charged), true) = (charged, h.bytes > 0) else {
+                let Some(payer) = payer else {
                     continue;
                 };
                 let counter = Counter {
-                    hour: hour_of(h.hour),
+                    hour: hour_of(h.hour).min(hour_of(now)),
                     app: w.app,
                     meter: Meter::EgressBytes,
-                    payer: Payer::of(charged)?,
+                    payer,
                 };
                 let space = spaces.entry(w.tenant).or_insert_with(|| Batch {
                     id: batch.id,
@@ -540,6 +565,32 @@ impl UsageService {
             stored = Some(batch.id);
         }
         Ok(())
+    }
+
+    /// Who pays for the egress of `w`, from the core's own records: the deployment is one of the
+    /// tenant, the app and the environment that the proxy names (a live one may be replaced
+    /// already). `None`: nobody; the use is logged and not counted.
+    ///
+    /// The start before a release runs as a live deployment whose row the release writes only
+    /// after it. Its bytes count when the row is there at the flush, and are left out (an
+    /// undercount) when the flush comes in between or the release fails: without a record, a
+    /// recent ID proves nothing.
+    async fn egress_payer(&self, w: &WorkloadIdentity) -> Result<Option<Payer>> {
+        let store = self.apps.store();
+        let live = w.environment == runtime::Environment::Live;
+        let charged = match store.get_deployment(w.tenant, w.app, w.deployment).await? {
+            Some(d) if live != (d.environment == Environment::Live) => None,
+            Some(_) if live => Some(Charged::App),
+            Some(d) => Charged::deployer(d.created_by).ok(),
+            None => None,
+        };
+        let payer = charged.and_then(|c| Payer::of(c).ok());
+        if payer.is_none() {
+            tracing::warn!(target: "ruum::usage", tenant = %w.tenant, app = %w.app,
+                deployment = %w.deployment,
+                "the egress proxy names a deployment that the core cannot charge; not counted");
+        }
+        Ok(payer)
     }
 
     /// Records what the runtime and the builder reported, with who pays. What cannot be charged

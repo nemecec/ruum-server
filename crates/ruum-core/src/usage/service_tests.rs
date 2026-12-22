@@ -373,6 +373,104 @@ async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
     assert_eq!(other, AppUsage::default());
 }
 
+/// The egress proxy's word charges nobody by itself (I8-02): only a deployment of the tenant, the
+/// app and the environment that it names counts, whatever the age of its ID. An hour that has
+/// not begun counts as the current one.
+async fn egress_is_charged_by_the_records(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let (space, other) = (w.space("egress").await, w.space("other").await);
+    let ctx = space.ctx();
+    let app = w.app(&space, "garden").await;
+    let second = w.app(&space, "second").await;
+    let old = w.deploy(&ctx, app, Environment::Live, "node22").await;
+    let live = w.deploy(&ctx, app, Environment::Live, "node22").await;
+    let preview = w.deploy(&ctx, app, Environment::Preview, "node22").await;
+    let now = crate::now();
+    let id = |tenant, app, deployment, environment| WorkloadIdentity {
+        tenant,
+        app,
+        deployment,
+        environment,
+    };
+    let (on_live, on_preview) = (runtime::Environment::Live, runtime::Environment::Preview);
+    let unknown = Uuid::now_v7();
+    let hour = |identity, bytes| EgressHour {
+        identity,
+        hour: hour_of(now),
+        bytes,
+    };
+    let ahead = EgressHour {
+        hour: hour_of(now) + time::Duration::hours(1),
+        ..hour(identity(&live), 4)
+    };
+    let batch = EgressBatch {
+        id: Uuid::now_v7(),
+        made_at: now,
+        hours: vec![
+            hour(identity(&live), 1),
+            hour(identity(&old), 2),
+            ahead,
+            // Unknown, of another tenant, app or environment.
+            hour(id(space.tenant, app, unknown, on_live), 1000),
+            hour(id(space.tenant, app, unknown, on_preview), 1000),
+            hour(id(other.tenant, app, live.id, on_live), 1000),
+            hour(id(TenantId::new(), app, live.id, on_live), 1000),
+            hour(id(space.tenant, second, old.id, on_live), 1000),
+            hour(id(space.tenant, app, preview.id, on_live), 1000),
+            hour(id(space.tenant, app, live.id, on_preview), 1000),
+        ],
+    };
+    let proxy = Arc::new(FakeEgress(std::sync::Mutex::new(Some(batch))));
+    let service = w.replica().with_egress(proxy.clone());
+    service.flush().await;
+    assert_eq!(*proxy.0.lock().unwrap(), None, "the batch is confirmed");
+    let store = &w.parts.store;
+    let (from, to) = (now - time::Duration::days(1), now + time::Duration::days(1));
+    let rows = store.counters(space.tenant, from, to).await.unwrap();
+    let want = Counter {
+        // The flush may run in the hour after `now`.
+        hour: rows.first().unwrap().0.hour,
+        app,
+        meter: Meter::EgressBytes,
+        payer: Payer::App,
+    };
+    let sum: i64 = rows.iter().map(|r| r.1).sum();
+    assert_eq!(sum, 7);
+    assert!(rows.iter().all(|(c, _)| Counter {
+        hour: want.hour,
+        ..*c
+    } == want));
+    assert!(rows.iter().all(|(c, _)| c.hour <= hour_of(crate::now())));
+    let all = store.all_totals(from, to).await.unwrap();
+    assert_eq!(all.keys().collect::<Vec<_>>(), [&space.tenant]);
+}
+
+/// The month ends with the current hour (I8-04): a row of a later hour is not in the answer, and
+/// not in the check of the caps, also over the end of a month.
+async fn a_later_hour_is_not_in_the_month(store: Arc<dyn UsageStore>) {
+    use time::macros::datetime;
+    let w = world(store);
+    let space = w.space("clock").await;
+    let app = w.app(&space, "garden").await;
+    let new_year = datetime!(2027-01-01 00:00 UTC);
+    w.use_bytes(space.tenant, app, 5, datetime!(2026-12-31 23:10 UTC))
+        .await;
+    w.use_bytes(space.tenant, app, 500, new_year).await;
+    w.parts.sink.flush().await;
+    let service = w.replica().with_caps(caps);
+    for (now, bytes) in [
+        (datetime!(2026-12-31 22:59:59 UTC), 0),
+        (datetime!(2026-12-31 23:00 UTC), 5),
+        (datetime!(2026-12-31 23:59:59 UTC), 5),
+        (new_year, 500),
+    ] {
+        let u = service.app_usage_at(space.tenant, now).await.unwrap();
+        assert_eq!(u.telemetry_bytes, bytes, "{now}");
+        service.enforce(now).await.unwrap();
+        assert_eq!(service.levels().is_empty(), bytes < 100, "{now}");
+    }
+}
+
 /// One replica measures the day; archives count once each, ended previews not.
 async fn storage_is_a_daily_snapshot(store: Arc<dyn UsageStore>) {
     let w = world(store);
@@ -689,6 +787,8 @@ both!(
     opposite_changes_leave_no_app_behind,
     requests_of_live_deployments_count,
     workloads_are_charged,
+    egress_is_charged_by_the_records,
+    a_later_hour_is_not_in_the_month,
     storage_is_a_daily_snapshot,
     a_dead_claim_is_taken_over,
     caps_stop_previews_first,

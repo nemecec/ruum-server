@@ -15,6 +15,7 @@ use ruum_core::identity::app_sign_in::wire::{
     LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
     RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
+use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -98,6 +99,8 @@ pub enum MetricsAnswer {
 /// The core's internal listener over HTTP.
 pub struct HttpCore {
     base: String,
+    /// The gateway's credential for the reports of counts ([`Self::with_token`]).
+    token: Option<SecretValue>,
     client: reqwest::Client,
 }
 
@@ -114,8 +117,18 @@ impl HttpCore {
             .map_err(|e| CoreError(e.to_string()))?;
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
+            token: None,
             client,
         })
+    }
+
+    /// The gateway's bearer credential (the one of browser telemetry,
+    /// `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`). The core takes the counts of the gateway only with
+    /// it, because usage, caps and the automatic rollback follow them (independent Kimi review
+    /// of I-8, I8-01). Without it [`CoreApi::report_metrics`] fails and sends nothing.
+    pub fn with_token(mut self, token: Option<SecretValue>) -> Self {
+        self.token = token;
+        self
     }
 
     async fn post<B: serde::Serialize + Sync>(
@@ -212,7 +225,17 @@ impl CoreApi for HttpCore {
     }
 
     async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
-        let r = self.post("/metrics", report).await?;
+        let Some(token) = &self.token else {
+            return Err(CoreError("/metrics: no gateway credential".into()));
+        };
+        let r = self
+            .client
+            .post(format!("{}{PREFIX}/metrics", self.base))
+            .bearer_auth(token.expose())
+            .json(report)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("/metrics: {}", e.without_url())))?;
         let status = r.status();
         if status.is_success() {
             Ok(MetricsAnswer::Stored)

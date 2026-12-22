@@ -37,7 +37,9 @@
 //!   from the core's internal listener (`RUUM_GATEWAY_INTERNAL_URL`), never from a setting.
 //! - Browser telemetry (card G-2): `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` (optional): the file
 //!   holding the bearer credential the gateway sends to the core's internal browser-telemetry
-//!   route (never an environment value); without it telemetry batches fail closed.
+//!   route (never an environment value); without it telemetry batches fail closed. The request
+//!   counts of the deployments (usage and automatic rollback) use the same credential; without
+//!   it the core takes none.
 //!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
 //!   report widget button in `/.ruum/v1/script.js` (card G-4 serves the handoff; the switch
 //!   stays off until card U-4b builds the report page).
@@ -161,7 +163,6 @@ async fn run() -> Result<(), String> {
     let report_pool = PgReportStore::pool(&database_url)
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
     let internal = required("RUUM_GATEWAY_INTERNAL_URL")?;
-    let core = HttpCore::new(&internal).map_err(|e| e.to_string())?;
     let sandboxes = HttpSandboxes::new(&internal).map_err(|e| e.to_string())?;
     let sites = HttpSiteFiles::new(&internal).map_err(|e| e.to_string())?;
     let telemetry_sink: Arc<dyn TelemetrySink> = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
@@ -171,7 +172,7 @@ async fn run() -> Result<(), String> {
         ),
         None => Arc::new(NoTelemetrySink),
     };
-    let report_token = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+    let gateway_token = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
         Some(path) => {
             let raw = std::fs::read_to_string(&path)
                 .map_err(|e| format!("cannot read {path}: {}", e.kind()))?;
@@ -180,11 +181,20 @@ async fn run() -> Result<(), String> {
         }
         None => None,
     };
+    if gateway_token.is_none() {
+        tracing::warn!(
+            "RUUM_GATEWAY_TELEMETRY_TOKEN_FILE is not set: the core takes no request counts of \
+             this gateway (no request usage, no automatic rollback) and no reports"
+        );
+    }
+    let core = HttpCore::new(&internal)
+        .map_err(|e| e.to_string())?
+        .with_token(gateway_token.clone());
     let report_origin =
         var("RUUM_GATEWAY_REPORT_ORIGIN").unwrap_or_else(|| config.platform_url.clone());
     let report_config = ReportConfig::of_platform_url(&report_origin)
         .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
-    let report_core = HttpReportCore::new(&internal, report_token).map_err(|e| e.to_string())?;
+    let report_core = HttpReportCore::new(&internal, gateway_token).map_err(|e| e.to_string())?;
     // The shared visit map has a pool of its own (one connection, bounded waits), so its
     // flushes, sweeps and reads never take the report state's connections (Kimi's final
     // re-check of run 39). At most 13 connections per replica in all

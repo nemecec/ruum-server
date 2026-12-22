@@ -5,12 +5,13 @@ use crate::ids::TenantId;
 use std::collections::HashMap;
 
 /// The room of a buffer. A tenant holds at most `tenant` rows. When all tenants together hold
-/// `all`, a tenant still gets its first `reserved` rows, so a full buffer refuses only tenants
-/// that hold a share of it. The reserves come on top of `all`: the memory is bounded by `all`
-/// and `reserved` rows for each space that has apps in use, not by `all` alone.
+/// `shared`, a tenant gets only its first `reserved` rows, from the rest of `all`: a few large
+/// tenants never take the room that is kept for the small ones. `all` is a hard ceiling,
+/// reserves included, whatever the number of tenants (independent Kimi review of I-8, I8-03).
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
     pub all: usize,
+    pub shared: usize,
     pub tenant: usize,
     pub reserved: usize,
 }
@@ -20,6 +21,7 @@ impl Room {
     /// bytes a row.
     pub const DEFAULT: Room = Room {
         all: 200_000,
+        shared: 100_000,
         tenant: 20_000,
         reserved: 100,
     };
@@ -50,15 +52,17 @@ impl Quota {
     /// Takes `n` rows for `tenant`; `false` (and nothing taken) when there is no room.
     pub fn take(&mut self, tenant: TenantId, n: usize) -> bool {
         let mine = self.held.get(&tenant).copied().unwrap_or(0) + n;
+        let all = self.all + n;
         if n > 0
-            && (mine > self.room.tenant
-                || (self.all + n > self.room.all && mine > self.room.reserved))
+            && (all > self.room.all
+                || mine > self.room.tenant
+                || (all > self.room.shared && mine > self.room.reserved))
         {
             return false;
         }
         if n > 0 {
             self.held.insert(tenant, mine);
-            self.all += n;
+            self.all = all;
         }
         true
     }
@@ -86,7 +90,8 @@ mod tests {
     #[test]
     fn one_tenant_never_takes_the_room_of_another() {
         let mut q = Quota::new(Room {
-            all: 6,
+            all: 9,
+            shared: 6,
             tenant: 4,
             reserved: 2,
         });
@@ -94,11 +99,26 @@ mod tests {
         assert!(q.take(a, 4));
         assert!(!q.take(a, 1), "a tenant's own share");
         assert!(q.take(b, 2));
-        // The buffer is full: b is at its reserve, and c still gets its own.
+        // The shared part is full: b is at its reserve, and c still gets its own.
         assert!(!q.take(b, 1));
         assert!(q.take(c, 2));
         assert!(!q.take(c, 1));
         q.give_back(a, 4);
         assert!(q.take(b, 1));
+    }
+
+    /// The ceiling holds for any number of tenants, and a refused one leaves no entry.
+    #[test]
+    fn the_ceiling_holds_for_any_number_of_tenants() {
+        let mut q = Quota::new(Room {
+            all: 10,
+            shared: 4,
+            tenant: 4,
+            reserved: 2,
+        });
+        let taken = (0..1000).filter(|_| q.take(TenantId::new(), 2)).count();
+        assert_eq!((taken, q.all, q.held.len()), (5, 10, 5));
+        let big = Quota::new(Room::DEFAULT).room;
+        assert!(big.reserved < big.tenant && big.tenant < big.shared && big.shared < big.all);
     }
 }

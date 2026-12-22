@@ -214,7 +214,7 @@ check the files).
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |
-| `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry and report routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
+| `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry, report and request count (`metrics`) routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
 | `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
 **Who can read the server Secrets (a documented gap, KEK-5).** The chart mounts
