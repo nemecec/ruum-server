@@ -3983,6 +3983,66 @@ fn later_links_are_bounded_and_known_links_still_checked() {
     assert!(c.to_manifest().unwrap()["links"].get("later").is_none());
 }
 
+/// Review T-5, PV-4 (Kimi, rounds 2 and 3): a report with a removed field never places a hold on
+/// the shared key: not when it is filed, not in a sweep, not after a reopen. The time that it
+/// shows follows the app's own retention. Without a removed field the hold is as before.
+#[tokio::test]
+async fn a_report_with_a_removed_field_places_no_hold() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let store = w.s.apps.store();
+    let row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    let mut settings = row.settings.clone();
+    settings.raw_copy_days = 7;
+    store
+        .update_settings(&w.o(), app, &row.settings, &settings, json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    for removes in [false, true] {
+        let visit = Uuid::now_v7().simple().to_string();
+        let mut report = t231_report(&w, &visit, "abcdefghijklmnopqrstuv");
+        report.reporter_member = true;
+        report.hold_raw_copy = true;
+        report.raw_records = vec![crate::telemetry::raw_copy::RecordId {
+            id: Uuid::now_v7(),
+            time: crate::now(),
+            trace_id: None,
+            available_fields: vec!["fields[0].customer".into()],
+        }];
+        if removes {
+            report.choices.insert("phone".into(), FieldChoice::Remove);
+        }
+        let filed =
+            w.s.issues
+                .file_report(&w.s, w.team.id, app, report)
+                .await
+                .unwrap();
+        let issue = filed.issue.value.node.id;
+        let held = || raw.hold_until(w.team.id, issue).is_some();
+        assert_eq!(held(), !removes, "filed");
+        w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+        assert_eq!(held(), !removes, "swept");
+        for status in ["closed", "open"] {
+            w.update(&w.m(), issue, json!({ "status": status }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(held(), !removes, "reopened");
+        let row =
+            w.s.issues
+                .store()
+                .report_full(w.team.id, issue)
+                .await
+                .unwrap()
+                .unwrap();
+        let shown = row.raw_copy_hold_until.expect("the copy is there") - row.created_at;
+        assert_eq!(shown <= time::Duration::days(7), removes, "{shown}");
+    }
+}
+
 /// Review of REPORT-4: the shipped `issue.schema.json` itself (not only `check_schema`, which
 /// strips later keys first) accepts a stored manifest with later `links` keys, so a reader that
 /// validates against the contract agrees with this release; a key that is not snake_case is

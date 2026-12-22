@@ -1128,10 +1128,12 @@ fn phones(b: &[u8], out: &mut Vec<Match>) {
         }
         // `tel 5123 4567 2026-12-22 10:00`: a mobile number before other groups. The rules below
         // take up to 15 digits as one number; here there are more.
+        let code = b[i..].starts_with(b"372");
+        let (min, max) = if code { (10, 11) } else { (7, 8) };
         if digit_start
-            && c == b'5'
+            && (code || c == b'5')
             && digit_group(b, i, 15, phone_sep).3
-            && let Some(end) = international_groups(b, i, 7, 8)
+            && let Some(end) = international_groups(b, i, min, max)
             && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && date_follows(b, end)))
         {
             out.push(Match {

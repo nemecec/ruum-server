@@ -963,8 +963,8 @@ do not federate in the first version of federation (typed nodes are read-only pl
 - **What a report holds (PRIV-2, run 42; provisional)**: "Remove" keeps nothing of the field in
   the report: its locator is dropped, nobody can ask for it later, and a record without a field
   that can still be revealed holds no raw copy. All fields of a person, visit and day have one
-  key, so a report with a removed field holds the copies only as long as they live without a
-  report (`raw_copy_days`), also after a reopen. The app's own logs do not change (they cannot
+  key, so a report with a removed field places no hold on it: the other fields can be allowed only
+  while the copies live anyway (`raw_copy_days`), also after a reopen. The app's own logs do not change (they cannot
   delete one entry), and the report page says so. Free text, exception messages, stacks and
   addresses with a stand-in count as `personal` fields of a preview; the preview has the template
   and stored text only of records that the reporter's own browser sent. The page sends the IDs of
