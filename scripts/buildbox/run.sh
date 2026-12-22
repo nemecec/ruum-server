@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run a command for one agent on the Ruum build server (scripts/buildbox/README.md).
 #
-#   scripts/buildbox/run.sh <name> <worktree> -- <command...>
-#   scripts/buildbox/run.sh <name> --stop
+#   scripts/buildbox/run.sh <name> <worktree> [--detach] [--reset-db] -- <command...>
+#   scripts/buildbox/run.sh <name> --attach | --status | --stop
+#   scripts/buildbox/run.sh <name> --fetch <path in the worktree>  (to stdout)
 #
 # Call it bare, with the calling tool's own timeout: macOS has no GNU `timeout`, and `timeout
 # run.sh ...` prints this usage text instead of running (backlog B-59).
@@ -35,11 +36,31 @@
 #   - free ports for the e2e scripts: RUUM_E2E_PORT and RUUM_E2E_DAV_PORT (e2e_smoke.sh),
 #     RUUM_E2E_BROWSER_PORT, RUUM_E2E_BROWSER_DAV_PORT, RUUM_E2E_WEB_PORT and RUUM_E2E_MOCK_PORT
 #     (e2e_browser.sh). Node.js, npm and Playwright's Chromium come from setup.sh.
+#   - TMPDIR=/tmp/ruum-bb-<name>, which --stop deletes, and a `docker` in front of PATH that gives
+#     each container, network and volume that the command makes the label ruum.buildbox.run=<run
+#     ID> (runid.sh). When the command ends, what it left in Docker is removed (sweep.sh); a
+#     process that it left running keeps its things until it ends. Containers made without the
+#     docker command line need the label from BUILDBOX_RUN.
 # The output streams here; the exit status is the command's. The command gets no stdin. Ctrl-C or
 # SIGTERM stops the command on the server too.
 #
+# The command does not depend on this connection (backlog B-70): it runs in a session of its own and
+# writes to log files on the server. When SSH drops, run.sh connects again and goes on where the
+# output stopped, for up to BUILDBOX_RECONNECT_SECONDS (default 1800); after that it exits 255 and
+# the command goes on. --attach shows the whole output of the last run of <name> and exits with its
+# status, while it runs or after; --status says in one line how it stands. --detach starts the
+# command and returns. Standard output and standard error stay apart, so their lines can change
+# places when both go to one file.
+#
+# One run at a time per name: a call for a name whose command still runs, or that another call
+# prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work.
+# --reset-db starts with a new Postgres, SpiceDB and data cluster: for a tree that lacks migrations
+# or schema relations that an earlier tree of this name had (backlog B-26).
+# Not copied to the server: files named target, target.* and target-* (backlog B-30).
+#
 # --stop stops a running command of <name> and deletes its Postgres, SpiceDB and data cluster (with
-# their data, and the data cluster's image), ~/targets/<name>, ~/w/<name> and its dev root ~/w/.<name>.dev.
+# their data, and the data cluster's image), ~/targets/<name> (and
+# ~/targets/<name>-mut* of mutation checks), ~/w/<name>, its dev root ~/w/.<name>.dev, its logs and TMPDIR.
 #
 # Settings: BUILDBOX_HOST (default 2.31.194.2), BUILDBOX_USER (ruum),
 # BUILDBOX_KEY (~/.config/ruum/buildbox_ed25519).
@@ -48,11 +69,14 @@ set -euo pipefail
 HOST="${BUILDBOX_HOST:-2.31.194.2}"
 DEST="${BUILDBOX_USER:-ruum}@$HOST"
 KEY="${BUILDBOX_KEY:-$HOME/.config/ruum/buildbox_ed25519}"
-SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+RECONNECT="${BUILDBOX_RECONNECT_SECONDS:-1800}"
+PAUSE="${BUILDBOX_RECONNECT_PAUSE:-10}"
 
 say() { printf '\033[1;34mbuildbox:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31mbuildbox error:\033[0m %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # The part that runs on the server: bash -c "$REMOTE" buildbox <action> <name> [args...]
 read -r -d '' REMOTE <<'EOF' || true
@@ -62,18 +86,68 @@ shift 2
 W=$HOME/w/$name T=$HOME/targets/$name C=spicedb-$name BASE=$HOME/ruum-server
 P=pg-$name D=$HOME/w/.$name.dev
 PD=pgdata-$name PDIMAGE=ruum-buildbox-pgdata:$name
-PIDFILE=$HOME/w/.$name.pid
+TD=/tmp/ruum-bb-$name
+PIDFILE=$HOME/w/.$name.pid   # the process group of the running command
+RUNFILE=$HOME/w/.$name.run   # the run ID of the last run (runid.sh), kept after its end
+CLAIM=$HOME/w/.$name.claim   # "<token> <time>" of a call that prepares a run
+STATUS=$HOME/w/.$name.status # "<run ID> <exit status>" of the last run that ended
+OUT=$HOME/w/.$name.out ERR=$HOME/w/.$name.err
+SWEEP=$D/bin/sweep.sh
+STARTED=$HOME/w/.$name.token # the token of the call that started the last run
+CLAIM_SECONDS=900
+mkdir -p "$HOME/w"
 # shellcheck disable=SC1091
 source "$HOME/.cargo/env"
+export PATH="$HOME/.local/bin:$PATH"
 
+# busy: whether a command of this name still runs. An older run.sh writes no run ID: then the
+# process group decides.
+busy() {
+  local pid run
+  [[ -s $PIDFILE ]] || return 1
+  pid=$(cat "$PIDFILE") run=$(cat "$RUNFILE" 2>/dev/null || true)
+  if [[ $run == *."$pid".* ]]; then run_live "$run"; else kill -0 -- "-$pid" 2>/dev/null; fi
+}
 kill_running() {
-  if [[ -s $PIDFILE ]]; then
-    kill -TERM -- "-$(cat "$PIDFILE")" 2>/dev/null || true
-    rm -f "$PIDFILE"
+  if busy; then
+    local pid
+    pid=$(cat "$PIDFILE")
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    # What ignores SIGTERM gets SIGKILL after 10 s.
+    for _ in $(seq 1 50); do busy || break; sleep 0.2; done
+    if busy; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
   fi
+  rm -f "$PIDFILE"
+}
+# claimed_by_other TOKEN: whether another call holds a claim that is not too old.
+claimed_by_other() {
+  local token at
+  { read -r token at <"$CLAIM"; } 2>/dev/null || return 1
+  [[ $token != "$1" && $at =~ ^[0-9]+$ ]] && (( $(date +%s) - at < CLAIM_SECONDS ))
+}
+claim() { # claim TOKEN: takes or renews the claim, or exits 75
+  exec 9>"$HOME/w/.$name.lock"
+  flock 9
+  if busy; then echo "$name is busy: its command still runs (run.sh $name --attach follows it, --stop ends it)" >&2; exit 75; fi
+  if claimed_by_other "$1"; then echo "$name is busy: another run.sh call prepares it" >&2; exit 75; fi
+  echo "$1 $(date +%s)" >"$CLAIM"
+  exec 9>&-
+}
+# still_claimed TOKEN: renews the claim, or exits 75 when it is gone: the caller has given up.
+still_claimed() {
+  local token=""
+  { read -r token _ <"$CLAIM"; } 2>/dev/null || true
+  [[ $token == "$1" ]] || { echo "$name: the call that wanted this run is gone; nothing started" >&2; exit 75; }
+  claim "$1"
 }
 
 case $action in
+  claim) # stdin: the sweep script of the calling checkout
+    claim "$1"
+    mkdir -p "$D/bin"
+    cat >"$SWEEP"
+    ;;
+  release) if ! claimed_by_other "$1"; then rm -f "$CLAIM"; fi ;;
   prune) # stdin: the NUL-separated list of files that the worktree has
     mkdir -p "$W"
     cd "$W"
@@ -84,8 +158,14 @@ case $action in
     done < <(find . \( -name node_modules -o -name target \) -prune -o \( -type f -o -type l \) -print0)
     find . -mindepth 1 \( -name node_modules -o -name target \) -prune -o -type d -empty -print0 | xargs -0r rmdir -p --ignore-fail-on-non-empty 2>/dev/null || true
     ;;
-  run)
+  start) # <token> <reset or keep> <command...>: prints the run ID on stdout, all else on stderr
+    token=$1 reset=$2
+    shift 2
+    exec 7>&1 1>&2
+    still_claimed "$token"
     [[ -d $W ]] || { echo "no $W" >&2; exit 2; }
+    bash "$SWEEP" || true
+    [[ $reset == keep ]] || docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
     eval "$("$BASE/scripts/dev.sh" env)"
     image=$(awk '/image: authzed\/spicedb:/ {print $2; exit}' "$W/deploy/dev/docker-compose.yml" 2>/dev/null || true)
     [[ -n $image ]] || image=$(awk '/image: authzed\/spicedb:/ {print $2; exit}' "$BASE/deploy/dev/docker-compose.yml")
@@ -93,7 +173,7 @@ case $action in
     if [[ $state == "false $image" ]]; then
       docker start "$C" >/dev/null
     elif [[ $state != "true $image" ]]; then
-      [[ -z $state ]] || docker rm -f "$C" >/dev/null
+      [[ -z $state ]] || docker rm -f -v "$C" >/dev/null
       docker run -d --name "$C" --label ruum.buildbox=agent --label "ruum.buildbox.name=$name" \
         --restart unless-stopped --memory 512m -p 127.0.0.1::50051 -p 127.0.0.1::8443 \
         -e "SPICEDB_GRPC_PRESHARED_KEY=$SPICEDB_PRESHARED_KEY" -e SPICEDB_DATASTORE_ENGINE=memory \
@@ -130,6 +210,12 @@ case $action in
       sleep 0.5
     done
     docker exec "$P" pg_isready -q -h 127.0.0.1 -U postgres -d ruum || { echo "$P is not ready" >&2; docker logs --tail 20 "$P" >&2; exit 2; }
+    # The gateway's database role, as in CI (backlog M-239): ruum may act as it.
+    docker exec -i "$P" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d ruum >/dev/null <<'SQL'
+do $$ begin if not exists (select 1 from pg_roles where rolname = 'ruum_gateway') then create role ruum_gateway nologin; end if; end $$;
+do $$ begin if not pg_has_role('ruum', 'ruum_gateway', 'member') then grant ruum_gateway to ruum; end if; end $$;
+SQL
+    export RUUM_REQUIRE_GATEWAY_ROLE=1
     pg=$(docker port "$P" 5432/tcp | head -1 | awk -F: '{print $NF}')
     # A data cluster of its own, built from the tree's deploy/dev/postgres-data, so a branch that
     # changes the cluster set-up tests that set-up, and agents never share databases or roles.
@@ -217,23 +303,108 @@ print(*[x.getsockname()[1] for x in s])')
     mkdir -p "$T"
     cd "$W"
     echo "postgres $P on :$pg; data cluster $( [[ $pgd == none ]] && echo "the stack's (no deploy/dev/postgres-data)" || echo "$PD on :$pgd" ); spicedb $C on grpc :$grpc http :$http; target $T; e2e ports: smoke $RUUM_E2E_PORT $RUUM_E2E_DAV_PORT, browser $RUUM_E2E_BROWSER_PORT $RUUM_E2E_BROWSER_DAV_PORT web $RUUM_E2E_WEB_PORT mock $RUUM_E2E_MOCK_PORT" >&2
-    # A session of its own, so an interrupt can stop the whole process group.
-    status=0
-    setsid -w bash -c 'echo $$ >"$0"; exec "$@"' "$PIDFILE" "$@" || status=$?
-    rm -f "$PIDFILE"
-    exit "$status"
+    mkdir -p -m 700 "$TD"
+    [[ -O $TD && ! -L $TD ]] || { echo "$TD is not ours" >&2; exit 2; }
+    export TMPDIR=$TD
+    # The docker of the command: it labels what the command makes with the run's ID.
+    cat >"$D/bin/docker" <<'WRAPPER'
+#!/usr/bin/env bash
+# docker, but what a run of scripts/buildbox/run.sh makes carries the run's ID (sweep.sh).
+if [[ -n ${BUILDBOX_RUN:-} ]]; then
+  label=(--label "ruum.buildbox.run=$BUILDBOX_RUN")
+  case "${1:-} ${2:-}" in
+    "run "* | "create "*) sub=$1; shift; exec /usr/bin/docker "$sub" "${label[@]}" "$@" ;;
+    "container run" | "container create" | "network create" | "volume create")
+      sub=("$1" "$2"); shift 2; exec /usr/bin/docker "${sub[@]}" "${label[@]}" "$@" ;;
+  esac
+fi
+exec /usr/bin/docker "$@"
+WRAPPER
+    chmod +x "$D/bin/docker"
+    export PATH="$D/bin:$PATH"
+    still_claimed "$token"
+    echo "$token" >"$STARTED"
+    rm -f "$RUNFILE" "$STATUS" "$PIDFILE"
+    : >"$OUT"; : >"$ERR"
+    # A session of its own that no connection holds: a signal reaches the whole process group, and
+    # a dropped connection reaches nothing. The leader stays as the parent of the command, to
+    # write its status.
+    export BUILDBOX_RUNID_LIB=$RUNID_LIB
+    setsid bash -c '
+      eval "$BUILDBOX_RUNID_LIB"
+      unset BUILDBOX_RUNID_LIB
+      runfile=$1 pidfile=$2 statusfile=$3 sweep=$4 name=$5
+      shift 5
+      read -r _ _ started <<<"$(proc_stat $$)"
+      export BUILDBOX_RUN="$name.$(boot_id).$$.$started"
+      trap : TERM INT
+      echo $$ >"$pidfile"
+      echo "$BUILDBOX_RUN" >"$runfile.new" && mv "$runfile.new" "$runfile"
+      "$@"
+      status=$?
+      left=
+      for p in /proc/[0-9]*; do
+        [[ $p != "/proc/$$" ]] || continue
+        { read -r s <"$p/stat"; } 2>/dev/null || continue
+        set -- ${s##*) }
+        [[ $3 != "$$" || $1 == Z ]] || left=1
+      done
+      if [[ -z $left ]]; then bash "$sweep" --run "$BUILDBOX_RUN"
+      else echo "buildbox: the command left processes running; its containers stay until they end" >&2; fi
+      echo "$BUILDBOX_RUN $status" >"$statusfile.new" && mv "$statusfile.new" "$statusfile"
+      rm -f "$pidfile"
+    ' buildbox-run "$RUNFILE" "$PIDFILE" "$STATUS" "$SWEEP" "$name" "$@" >"$OUT" 2>"$ERR" </dev/null 7>&- &
+    for _ in $(seq 1 100); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
+    [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$ERR" >&2; exit 2; }
+    rm -f "$CLAIM"
+    cat "$RUNFILE" >&7
     ;;
-  kill) kill_running ;;
+  follow) # <run ID> <bytes of stdout> <bytes of stderr>: the rest of the output until the run ends
+    [[ $(cat "$RUNFILE" 2>/dev/null) == "$1" ]] || exit 76
+    IFS=. read -r _ _ pid _ <<<"$1"
+    run_live "$1" || pid=
+    # The leader writes the status before it ends, and tail reads once more after that.
+    tail -c "+$(($2 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$OUT" &
+    tail -c "+$(($3 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$ERR" >&2 &
+    wait
+    ;;
+  result) # <run ID>: "running", "ended <status>", or "lost" (killed, or the server restarted)
+    if { read -r run status <"$STATUS"; } 2>/dev/null && [[ $run == "$1" ]]; then echo "ended $status"
+    elif [[ $(cat "$RUNFILE" 2>/dev/null) == "$1" ]] && busy; then echo running
+    else echo lost; fi
+    ;;
+  last) cat "$RUNFILE" 2>/dev/null || true ;;
+  fetch)
+    [[ $1 != /* && "/$1/" != */../* && -f $W/$1 ]] || { echo "no file $1 in $W" >&2; exit 2; }
+    cat -- "$W/$1"
+    ;;
+  kill) # <run ID or token>: only that run, never a newer one of the same name
+    [[ $(cat "$RUNFILE" 2>/dev/null) != "$1" && $(cat "$STARTED" 2>/dev/null) != "$1" ]] || kill_running
+    ;;
   stop)
     kill_running
     docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
     docker rmi "$PDIMAGE" >/dev/null 2>&1 || true
-    rm -rf "$T" "$W" "$D"
-    echo "removed $C, $P, $PD (and image $PDIMAGE), $T, $W and $D"
+    [[ ! -f $SWEEP ]] || bash "$SWEEP" || true
+    # The copies of mutation checks (B-7), but not the target of another name, such as <name>-mut.
+    for t in "$T"-mut* "$T.work"; do
+      n=${t##*/}
+      [[ ! -e $t || -e $HOME/w/$n || -e $HOME/w/${n%.work} && $n != "$name.work" ]] || rm -rf "$t"
+    done
+    # A container that ran as root can have left files that only root removes.
+    if [[ -d $TD && ! -L $TD ]] && ! rm -rf "$TD" 2>/dev/null; then
+      docker run --rm --network none -v "$TD:/t" --entrypoint find ruum-dev/postgres:17-postgis-pgvector /t -mindepth 1 -delete >/dev/null 2>&1 || true
+      rm -rf "$TD" || true
+    fi
+    rm -rf "$T" "$W" "$D" "$RUNFILE" "$STATUS" "$STARTED" "$CLAIM" "$OUT" "$ERR"
+    echo "removed $C, $P, $PD (and image $PDIMAGE), $T, $W, $D and $TD"
     ;;
   *) echo "unknown action $action" >&2; exit 2 ;;
 esac
 EOF
+
+RUNID_LIB="$(cat "$HERE/runid.sh")"
+REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"$REMOTE"
 
 # remote <action> <name> [args...]: run the server part over ssh; extra ssh options come first in SSH_EXTRA.
 remote() {
@@ -247,22 +418,123 @@ remote() {
 NAME="$1"
 shift
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || die "the name must match [a-z0-9][a-z0-9_-]* (it names a container and folders)"
+[[ "$RECONNECT" =~ ^[0-9]+$ && "$PAUSE" =~ ^[0-9]+$ ]] || die "BUILDBOX_RECONNECT_SECONDS and BUILDBOX_RECONNECT_PAUSE must be numbers"
+LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/buildbox.XXXXXX")"
+TOKEN="" RUN="" FOLLOW=""
+cleanup() {
+  [[ -z "$TOKEN" ]] || { SSH_EXTRA=(-n); remote release "$NAME" "$TOKEN" >/dev/null 2>&1 || true; }
+  rm -rf "$LOCAL"
+}
+trap cleanup EXIT
+start=$SECONDS
+# A signal stops the command, also when it comes while the server still prepares: without its claim
+# (cleanup) the server starts nothing any more.
+on_signal() {
+  say "$NAME: interrupted; stopping the command on the server"
+  SSH_EXTRA=(-n)
+  [[ -z "$TOKEN" ]] || remote release "$NAME" "$TOKEN" || true
+  [[ -z "$RUN$TOKEN" ]] || remote kill "$NAME" "${RUN:-$TOKEN}" || true
+  [[ -z "$FOLLOW" ]] || kill "$FOLLOW" 2>/dev/null || true
+  exit 130
+}
 
-if [[ "$1" == "--stop" ]]; then
-  remote stop "$NAME"
-  exit 0
-fi
+# follow_once: one connection that prints the rest of the output. What arrived is counted in
+# $LOCAL/out and $LOCAL/err, so the next connection starts there. ssh writes its own messages to a
+# file (-E), not among the command's. $LOCAL/rc: the status of ssh.
+follow_once() {
+  local o e
+  o="$(wc -c <"$LOCAL/out")" e="$(wc -c <"$LOCAL/err")"
+  SSH_EXTRA=(-n -E "$LOCAL/ssh")
+  {
+    {
+      { local rc=0; remote follow "$NAME" "$RUN" $((o)) $((e)) 2>&3 3>&- 4>&- || rc=$?; echo "$rc" >"$LOCAL/rc"; } |
+        tee -a "$LOCAL/out" >&4 || touch "$LOCAL/closed"
+    } 3>&1 | tee -a "$LOCAL/err" >&2 || touch "$LOCAL/closed"
+  } 4>&1
+}
+
+# follow: prints the output of $RUN until it ends, over as many connections as it takes, and exits
+# with its status.
+follow() {
+  local rc down="" result
+  : >"$LOCAL/out"; : >"$LOCAL/err"
+  trap on_signal INT TERM
+  while :; do
+    # In the background and waited for, so that SIGTERM reaches the trap at once.
+    follow_once &
+    FOLLOW=$!
+    wait "$FOLLOW" || true
+    if [[ -e "$LOCAL/closed" ]]; then
+      say "$NAME: nobody reads the output any more; the command goes on (--attach, --stop)"
+      exit 141
+    fi
+    rc="$(cat "$LOCAL/rc" 2>/dev/null || echo 255)"
+    [[ $rc != 76 ]] || die "$NAME: the server knows this run no more (a newer run, or --stop)"
+    SSH_EXTRA=(-n -E "$LOCAL/ssh")
+    if [[ $rc == 0 ]] && result="$(remote result "$NAME" "$RUN")"; then
+      case "$result" in
+        "ended "*)
+          rc="${result#ended }"
+          say "$NAME: exit $rc after $((SECONDS - start))s"
+          exit "$rc"
+          ;;
+        lost)
+          say "$NAME: the command ended without a status (it was killed, or the server restarted)"
+          exit 137
+          ;;
+      esac
+      down=""
+    else
+      down="${down:-$SECONDS}"
+      if ((SECONDS - down >= RECONNECT)); then
+        say "$NAME: no connection for ${RECONNECT}s ($(tail -n 1 "$LOCAL/ssh" 2>/dev/null)). The command goes on; see it with: run.sh $NAME --attach"
+        exit 255
+      fi
+      say "$NAME: the connection dropped; the command goes on. Connecting again in ${PAUSE}s"
+    fi
+    sleep "$PAUSE"
+  done
+}
+last_run() {
+  SSH_EXTRA=(-n)
+  RUN="$(remote last "$NAME")" || die "cannot reach the server"
+  [[ -n "$RUN" ]] || die "$NAME has no run on the server"
+}
+
+SSH_EXTRA=(-n)
+case "$1" in
+  --stop) remote stop "$NAME"; exit 0 ;;
+  --attach) last_run; follow ;;
+  --status) last_run; echo "$NAME: $(remote result "$NAME" "$RUN") ($RUN)"; exit 0 ;;
+  --fetch) [[ $# == 2 ]] || usage; remote fetch "$NAME" "$2"; exit 0 ;;
+esac
 
 SRC="$1"
 shift
+detach="" reset=keep
+while [[ $# -gt 0 && "$1" != -- ]]; do
+  case "$1" in
+    --detach) detach=1 ;;
+    --reset-db) reset=reset ;;
+    *) usage ;;
+  esac
+  shift
+done
 [[ "${1:-}" == "--" ]] || usage
 shift
 [[ $# -ge 1 ]] || usage
 SRC="$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" || die "$SRC is not a git worktree"
 
-start=$SECONDS
-LIST="$(mktemp "${TMPDIR:-/tmp}/buildbox.XXXXXX")"
-trap 'rm -f "$LIST"' EXIT
+# The claim comes before the sync: a sync under a running command would change its files (B-64).
+rc=0
+token="$$-$RANDOM$RANDOM-$(date +%s)"
+SSH_EXTRA=()
+TOKEN="$token"
+trap on_signal INT TERM
+cat "$HERE/runid.sh" "$HERE/sweep.sh" | remote claim "$NAME" "$token" || rc=$?
+[[ $rc == 0 ]] || { say "$NAME: nothing was copied or started"; exit "$rc"; }
+
+LIST="$LOCAL/list"
 git -C "$SRC" ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; do
   case "$f" in
     target | target/* | target[.-]* | node_modules/* | */node_modules/*) continue ;;
@@ -279,19 +551,11 @@ rsync -lpgoD --checksum -0 --files-from="$LIST" -e "${SSH[*]}" "$SRC/" "$DEST:w/
   die "rsync failed"
 say "$NAME: synced $(tr -cd '\0' <"$LIST" | wc -c | tr -d ' ') files from $SRC in $((SECONDS - start))s"
 
-# Run in the background and wait, so that SIGTERM reaches the trap at once.
 SSH_EXTRA=(-n)
-remote run "$NAME" "$@" &
-pid=$!
-on_signal() {
-  say "$NAME: interrupted; stopping the command on the server"
-  SSH_EXTRA=(-n)
-  remote kill "$NAME" || true
-  kill "$pid" 2>/dev/null || true
-  exit 130
-}
-trap on_signal INT TERM
-status=0
-wait "$pid" || status=$?
-say "$NAME: exit $status after $((SECONDS - start))s"
-exit "$status"
+RUN="$(remote start "$NAME" "$TOKEN" "$reset" "$@")" || { rc=$?; say "$NAME: the command did not start (exit $rc; after a dropped connection, see run.sh $NAME --status)"; exit "$rc"; }
+TOKEN=""
+if [[ -n "$detach" ]]; then
+  say "$NAME: runs on the server ($RUN). Output and status: run.sh $NAME --attach; in short: --status"
+  exit 0
+fi
+follow

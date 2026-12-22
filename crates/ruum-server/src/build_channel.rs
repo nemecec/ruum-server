@@ -304,7 +304,7 @@ mod e2e {
         Path(name): Path<String>,
     ) -> StatusCode {
         if let Some(c) = k.pods.lock().unwrap().remove(&name) {
-            let _ = docker(&["rm", "-f", &c]);
+            let _ = docker(&["rm", "-f", "-v", &c]);
         }
         StatusCode::OK
     }
@@ -462,7 +462,7 @@ mod e2e {
         let cleanup = || {
             if let Ok(ids) = docker(&["ps", "-aq", "--filter", &format!("label={label}")]) {
                 for id in ids.lines().filter(|l| !l.is_empty()) {
-                    let _ = docker(&["rm", "-f", id]);
+                    let _ = docker(&["rm", "-f", "-v", id]);
                 }
             }
         };

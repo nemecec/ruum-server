@@ -37,7 +37,7 @@ curl_was_here=0
 docker image inspect "$CURL" >/dev/null 2>&1 && curl_was_here=1
 
 cleanup() {
-  docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f -v >/dev/null 2>&1 || true
   docker network ls -q --filter "label=$LABEL" | xargs -r docker network rm >/dev/null 2>&1 || true
   docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
   [[ $curl_was_here == 1 ]] || docker image rm -f "$CURL" >/dev/null 2>&1 || true
@@ -65,7 +65,7 @@ docker build -q --label "$LABEL" -f "$repo/deploy/images/ruum-egress/Dockerfile"
 
 cid=$(docker create --label "$LABEL" "$IMAGE")
 docker cp "$cid:/app/ruum-egress" "$work/bin" >/dev/null
-docker rm "$cid" >/dev/null
+docker rm -v "$cid" >/dev/null
 if grep -q "the test upstream is a loopback address" "$work/bin"; then
   bad "the release binary contains the test hook"
 else
