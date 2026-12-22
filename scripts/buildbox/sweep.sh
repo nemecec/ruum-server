@@ -3,7 +3,7 @@
 # 2026-12-22 such leftovers had filled the disk: 184 volumes with 92 GB, and 1500 images.
 #
 #   scripts/buildbox/sweep.sh [--dry-run] [--all]    on the server
-#   sweep.sh --run <run id>                            run.sh, when the command of that run ended
+#   sweep.sh --run <run id>                            supervise.py, when no process of that run is left
 #
 # run.sh calls it at the start and the end of each run and at --stop; setup.sh calls it with
 # --all, which adds the slower parts. It removes only what is provably over:
@@ -49,7 +49,13 @@ gone() { # gone WHAT COMMAND...
   if [[ -n "$dry" ]]; then say "would remove $what"; return; fi
   if "$@" >/dev/null 2>&1; then say "removed $what"; else say "could not remove $what"; failed=1; fi
 }
-# over ID: whether the run is over. With --run only that run, which its own caller has ended.
+# With --run the caller is the leader of the run and has no child left. A process that has the ID
+# but is no descendant (started through another service) still counts.
+if [[ -n "$only" && -n "$(run_pids "$only")" ]]; then
+  say "a process with the ID $only still runs: its things stay"
+  exit 0
+fi
+# over ID: whether the run is over. With --run only that run.
 over() {
   if [[ -n "$only" ]]; then [[ "$1" == "$only" ]]; else ! run_live "$1"; fi
 }
@@ -67,7 +73,7 @@ oldest_live() {
     case "$f" in
       *.run) run_live "$(cat "$f")" || continue ;;
       *) # A run ID with this PID says more: a killed run leaves its PID file, and PIDs come back.
-        [[ "$(cat "${f%.pid}.run" 2>/dev/null)" != *."$(cat "$f")".* ]] || continue
+        ! pid_file_of_run "$f" "${f%.pid}.run" || continue
         kill -0 -- "-$(cat "$f")" 2>/dev/null || continue ;;
     esac
     at="$(stat -c %Y "$f" 2>/dev/null)" || at=0 # not readable: older than everything

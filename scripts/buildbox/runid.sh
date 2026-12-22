@@ -33,10 +33,34 @@ run_pids() {
   done
 }
 
+# run_tree PID: the processes below PID, at any depth. Below the leader of a run (supervise.py) that
+# is all that the run started, also what left its process group and cleared its environment.
+run_tree() {
+  ps -A -o pid=,ppid= | awk -v root="$1" '
+    { up[$1] = $2 }
+    END { for (p in up) { n = 0; for (q = up[p]; q > 1 && q != root && n < 9999; n++) q = up[q]; if (q == root) print p } }'
+}
+
+# leader_live ID: whether the leader of the run (supervise.py) is there.
+leader_live() {
+  local boot pid start now
+  [[ "$1" =~ $RUN_ID_RE ]] || return 1
+  IFS=. read -r _ boot pid start <<<"$1"
+  [[ "$boot" == "$(boot_id)" ]] && now="$(proc_stat "$pid")" && [[ "${now##* }" == "$start" ]]
+}
+
+# pid_file_of_run PIDFILE RUNFILE: whether the PID file belongs to the run of the run file. The same
+# PID does not prove it: an older run.sh writes only the PID file, and can get the PID of a killed
+# run. Its PID file is newer then; a run writes the run file last.
+pid_file_of_run() {
+  [[ "$(cat "$2" 2>/dev/null)" == *."$(cat "$1" 2>/dev/null)".* && ! "$1" -nt "$2" ]]
+}
+
 # run_live ID: whether the run may still run. An ID of another boot is over. When the leader's PID
 # exists, its start time decides: a PID is not given out again while a process group has that
-# number, so another process there means that the whole group is gone. When the leader is gone, a
-# process that is left in its group keeps the run alive, and so does one of run_pids. An ID that cannot be read counts as
+# number, so another process there means that the whole group is gone. The leader ends after every
+# process that the run started. Only when somebody killed the leader itself (SIGKILL), two weaker
+# signs are left: a process in its group, and one of run_pids. An ID that cannot be read counts as
 # alive: nothing is removed on a guess.
 run_live() {
   local boot pid start now
