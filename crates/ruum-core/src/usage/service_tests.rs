@@ -4,14 +4,16 @@
 use super::caps::{CapLevel, MeterCaps, UsageCaps};
 use super::memory::MemoryUsageStore;
 use super::postgres::PgUsageStore;
-use super::runtime::{EgressHour, EgressUsage};
+use super::runtime::{EgressBatch, EgressHour, EgressUsage};
 use super::service::OVER_LIMIT;
-use super::store::{Counter, Payer, UsageStore};
+use super::store::{Counter, Payer, Suspension, UsageStore};
+use super::store_tests::Faulty;
 use super::*;
 use crate::Services;
 use crate::actor::{Context, PrincipalRef};
 use crate::apps::store::{
-    Archive, DeploymentRow, DeploymentSource, DeploymentState, Environment, NewDeployment,
+    Archive, DeploymentRow, DeploymentSource, DeploymentState, Environment, GatewayMetricSlot,
+    NewDeployment,
 };
 use crate::error::ErrorCode;
 use crate::identity::VerifiedLogin;
@@ -236,12 +238,21 @@ fn caps(_: Plan) -> UsageCaps {
     }
 }
 
-struct FakeEgress(std::sync::Mutex<Vec<EgressHour>>);
+/// An egress proxy with one batch, which it gives until the batch is confirmed.
+struct FakeEgress(std::sync::Mutex<Option<EgressBatch>>);
 
 #[async_trait]
 impl EgressUsage for FakeEgress {
-    async fn take(&self) -> Result<Vec<EgressHour>> {
-        Ok(std::mem::take(&mut *self.0.lock().unwrap()))
+    async fn next(&self, stored: Option<Uuid>) -> Result<EgressBatch> {
+        let mut b = self.0.lock().unwrap();
+        if b.as_ref().is_some_and(|b| Some(b.id) == stored) {
+            *b = None;
+        }
+        Ok(b.clone().unwrap_or(EgressBatch {
+            id: Uuid::now_v7(),
+            made_at: crate::now(),
+            hours: Vec::new(),
+        }))
     }
 }
 
@@ -294,10 +305,22 @@ async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
         hour,
         bytes,
     });
-    let service = UsageService::new(w.parts.clone(), w.s.apps.clone())
-        .with_egress(Arc::new(FakeEgress(std::sync::Mutex::new(egress.into()))));
+    let batch = EgressBatch {
+        id: Uuid::now_v7(),
+        made_at: now,
+        hours: egress.into(),
+    };
+    let proxy = Arc::new(FakeEgress(std::sync::Mutex::new(Some(batch.clone()))));
+    // A replica stores the batch, but the answer of the store is lost: nothing is confirmed.
+    let lossy = UsageParts::new(Faulty::new(w.parts.store.clone(), 1));
+    let crashed = UsageService::new(lossy, w.s.apps.clone()).with_egress(proxy.clone());
+    crashed.flush().await;
+    assert_eq!(*proxy.0.lock().unwrap(), Some(batch), "not confirmed");
+    // Another replica gets the same batch, and it counts once.
+    let service = UsageService::new(w.parts.clone(), w.s.apps.clone()).with_egress(proxy.clone());
     service.flush().await;
     service.flush().await;
+    assert_eq!(*proxy.0.lock().unwrap(), None);
 
     let rows = |t| {
         let store = w.parts.store.clone();
@@ -440,9 +463,24 @@ async fn caps_stop_previews_first(store: Arc<dyn UsageStore>) {
     assert!(!w.stopped(other.tenant, ti).await);
     assert_eq!(w.status(&other, theirs).await.0, ProviderState::Ready);
 
-    // Another replica, and one that restarts, find the same and change nothing.
-    let again = w.replica().with_caps(caps);
-    assert!(!again.stops(tenant, Environment::Live));
+    // A replica that starts while the sums cannot be read takes the stored suspensions, and
+    // starts nothing again.
+    let faulty = Faulty::new(w.parts.store.clone(), 0);
+    let no_sums = |on| {
+        faulty
+            .no_sums
+            .store(on, std::sync::atomic::Ordering::SeqCst)
+    };
+    let parts = UsageParts::new(faulty.clone());
+    let again = UsageService::new(parts, w.s.apps.clone()).with_caps(caps);
+    no_sums(true);
+    again.first_check().await.unwrap();
+    assert!(again.stops(tenant, Environment::Live));
+    assert!(!again.stops(other.tenant, Environment::Live));
+    assert_eq!(w.status(&space, app).await, suspended);
+    assert_eq!(w.parts.store.suspensions().await.unwrap().len(), 2);
+    // Then it finds the same and changes nothing.
+    no_sums(false);
     again.enforce(now).await.unwrap();
     assert_eq!(again.levels(), service.levels());
     assert_eq!(w.status(&space, app).await, suspended);
@@ -476,7 +514,97 @@ macro_rules! both {
         }
     };
 }
+/// Opposite changes of two replicas (one still sees the old month) never leave an app
+/// suspended without its suspension, so a later check always finds it.
+async fn opposite_changes_leave_no_app_behind(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let space = w.space("race").await;
+    let app = w.app(&space, "garden").await;
+    w.deploy(&space.ctx(), app, Environment::Live, "static")
+        .await;
+    let s = Suspension {
+        tenant: space.tenant,
+        app,
+    };
+    let (a, b) = (w.replica(), w.replica());
+    for _ in 0..25 {
+        let (x, y, z) = tokio::join!(a.mark_suspended(s), b.resume(s), b.mark_suspended(s));
+        x.unwrap();
+        y.unwrap();
+        z.unwrap();
+        let (state, _) = w.status(&space, app).await;
+        let marked = w.parts.store.suspensions().await.unwrap().contains(&s);
+        assert!(state != ProviderState::Suspended || marked, "left behind");
+        let _ = tokio::join!(a.resume(s), b.mark_suspended(s));
+        let (state, _) = w.status(&space, app).await;
+        let marked = w.parts.store.suspensions().await.unwrap().contains(&s);
+        assert!(state != ProviderState::Suspended || marked, "left behind");
+    }
+    a.enforce(crate::now()).await.unwrap();
+    assert_eq!(w.status(&space, app).await.0, ProviderState::Ready);
+}
+
+/// The gateways' reports count for the live deployments of the app that they name, also for a
+/// replaced one; a preview, or an app of another space, charges nobody. A report that comes
+/// again, also to another replica, adds nothing.
+async fn requests_of_live_deployments_count(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let (space, other) = (w.space("busy").await, w.space("other").await);
+    let ctx = space.ctx();
+    let app = w.app(&space, "garden").await;
+    let old = w.deploy(&ctx, app, Environment::Live, "static").await;
+    let live = w.deploy(&ctx, app, Environment::Live, "static").await;
+    let preview = w.deploy(&ctx, app, Environment::Preview, "static").await;
+    let now = crate::now();
+    let gateway = Uuid::now_v7();
+    let slot = |tenant, deployment, requests| GatewayMetricSlot {
+        tenant_id: tenant,
+        app_node_id: app,
+        deployment_id: deployment,
+        gateway_id: gateway,
+        slot_at: now,
+        requests,
+        upstream_5xx: 0,
+        gateway_5xx: 0,
+        sources: 0,
+        error_sources: 0,
+        anonymous: false,
+        anonymous_error: false,
+    };
+    let requests = |service: &UsageService, tenant| {
+        let store = service.store().clone();
+        async move {
+            let (from, to) = (month_of(now), now + time::Duration::hours(2));
+            let t = store.totals(tenant, from, to).await.unwrap();
+            t.get(Meter::Requests)
+        }
+    };
+    // The first replica loses the store's answer and tries again.
+    let lossy = UsageParts::new(Faulty::new(w.parts.store.clone(), 1));
+    let (one, two) = (UsageService::new(lossy, w.s.apps.clone()), w.replica());
+    one.observe_requests(&[slot(space.tenant, live.id, 5)], now);
+    one.observe_requests(&[slot(space.tenant, live.id, 9)], now);
+    one.observe_requests(&[slot(space.tenant, live.id, 7)], now);
+    one.flush().await;
+    one.flush().await;
+    assert_eq!(requests(&one, space.tenant).await, 9);
+    let more = [
+        slot(space.tenant, live.id, 11),
+        slot(space.tenant, old.id, 100),
+        slot(space.tenant, preview.id, 1000),
+        slot(space.tenant, Uuid::now_v7(), 1000),
+        slot(other.tenant, live.id, 1000),
+    ];
+    two.observe_requests(&more, now);
+    one.observe_requests(&more, now);
+    tokio::join!(one.flush(), two.flush());
+    assert_eq!(requests(&two, space.tenant).await, 111);
+    assert_eq!(requests(&two, other.tenant).await, 0);
+}
+
 both!(
+    opposite_changes_leave_no_app_behind,
+    requests_of_live_deployments_count,
     workloads_are_charged,
     storage_is_a_daily_snapshot,
     caps_stop_previews_first,

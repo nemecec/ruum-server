@@ -9,11 +9,14 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 
-use crate::api::{ApiError, ApiErrorBody, NETWORKS_PATH, NetworkRegistration, USAGE_PATH};
+use crate::api::{
+    ApiError, ApiErrorBody, NETWORKS_PATH, NetworkRegistration, USAGE_BATCHES_PATH, USAGE_PATH,
+    UsageBatchRequest,
+};
 use crate::policy::{EgressPolicy, RegisterError};
 use crate::usage::Usage;
 
@@ -160,6 +163,16 @@ async fn get_usage(State(s): State<ControlState>) -> Response {
     Json(s.usage.drain()).into_response()
 }
 
+async fn next_usage_batch(
+    State(s): State<ControlState>,
+    body: Result<Json<UsageBatchRequest>, JsonRejection>,
+) -> Response {
+    match body {
+        Ok(Json(r)) => Json(s.usage.next_batch(r.stored)).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, "invalid_request", e.body_text()),
+    }
+}
+
 /// The control API.
 pub fn router(state: ControlState) -> Router {
     Router::new()
@@ -168,6 +181,7 @@ pub fn router(state: ControlState) -> Router {
             put(put_network).delete(delete_network),
         )
         .route(USAGE_PATH, get(get_usage))
+        .route(USAGE_BATCHES_PATH, post(next_usage_batch))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", "no such control path") })
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(DefaultBodyLimit::max(64 * 1024))

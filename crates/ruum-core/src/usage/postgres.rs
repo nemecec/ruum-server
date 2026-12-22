@@ -1,7 +1,11 @@
 //! The Postgres [`UsageStore`] (migration 0047).
 
 use super::Meter;
-use super::store::{Batch, Counter, EventRow, Payer, SNAPSHOT_LEASE, Totals, UsageStore};
+use super::requests::SlotCounts;
+use super::store::{
+    BATCH_MEMORY, Batch, Counter, EventRow, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, SpaceLock,
+    Suspension, Totals, UsageStore,
+};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};
 use async_trait::async_trait;
@@ -16,8 +20,8 @@ use uuid::Uuid;
 /// The batch stays with the caller, who sends it again.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const STATEMENT_LIMIT: Duration = Duration::from_secs(30);
-/// The advisory lock of the roll-up of the gateway counts (one process at a time).
-const ROLL_UP_LOCK: i64 = 7_262_408;
+/// The class of the advisory locks of [`UsageStore::lock_space`] (the second key is the space).
+const SPACE_LOCK: i32 = 7_262_408;
 
 pub struct PgUsageStore {
     pool: PgPool,
@@ -64,6 +68,62 @@ fn add_sum(t: &mut Totals, r: &PgRow) -> Result<()> {
     Ok(())
 }
 
+/// Adds `counters` to the rows of `tenant`. The map is sorted, so two processes lock the rows of
+/// a tenant in one order.
+async fn add_counters(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: TenantId,
+    counters: &BTreeMap<Counter, i64>,
+) -> Result<()> {
+    let n = counters.len();
+    let (mut hours, mut apps, mut meters) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    let (mut charged, mut actors, mut obos, mut quantities) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for (c, q) in counters {
+        let (kind, actor, obo) = c.payer.columns();
+        hours.push(c.hour);
+        apps.push(c.app.0);
+        meters.push(c.meter.as_str());
+        charged.push(kind);
+        actors.push(actor);
+        obos.push(obo);
+        quantities.push(*q);
+    }
+    if n > 0 {
+        sqlx::query(
+                "insert into app_usage_hours as h \
+                   (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of, quantity) \
+                 select $1, v.hour, v.app, v.meter, v.charged, v.actor, v.obo, v.quantity \
+                 from unnest($2::timestamptz[], $3::uuid[], $4::text[], $5::text[], $6::uuid[], \
+                             $7::uuid[], $8::bigint[]) with ordinality \
+                   as v (hour, app, meter, charged, actor, obo, quantity, n) \
+                 order by v.n \
+                 on conflict (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of) \
+                 do update set updated_at = now(), quantity = \
+                   least(h.quantity::numeric + excluded.quantity, 9223372036854775807)::bigint",
+            )
+            .bind(tenant)
+            .bind(&hours)
+            .bind(&apps)
+            .bind(&meters)
+            .bind(&charged)
+            .bind(&actors)
+            .bind(&obos)
+            .bind(&quantities)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl UsageStore for PgUsageStore {
     async fn apply(&self, batch: &Batch) -> Result<bool> {
@@ -80,53 +140,7 @@ impl UsageStore for PgUsageStore {
         if !new {
             return Ok(false);
         }
-        // The map is sorted, so two processes lock the rows of a tenant in one order.
-        let n = batch.counters.len();
-        let (mut hours, mut apps, mut meters) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        let (mut charged, mut actors, mut obos, mut quantities) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        for (c, q) in &batch.counters {
-            let (kind, actor, obo) = c.payer.columns();
-            hours.push(c.hour);
-            apps.push(c.app.0);
-            meters.push(c.meter.as_str());
-            charged.push(kind);
-            actors.push(actor);
-            obos.push(obo);
-            quantities.push(*q);
-        }
-        if n > 0 {
-            sqlx::query(
-                "insert into app_usage_hours as h \
-                   (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of, quantity) \
-                 select $1, v.hour, v.app, v.meter, v.charged, v.actor, v.obo, v.quantity \
-                 from unnest($2::timestamptz[], $3::uuid[], $4::text[], $5::text[], $6::uuid[], \
-                             $7::uuid[], $8::bigint[]) with ordinality \
-                   as v (hour, app, meter, charged, actor, obo, quantity, n) \
-                 order by v.n \
-                 on conflict (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of) \
-                 do update set updated_at = now(), quantity = \
-                   least(h.quantity::numeric + excluded.quantity, 9223372036854775807)::bigint",
-            )
-            .bind(batch.tenant)
-            .bind(&hours)
-            .bind(&apps)
-            .bind(&meters)
-            .bind(&charged)
-            .bind(&actors)
-            .bind(&obos)
-            .bind(&quantities)
-            .execute(&mut *tx)
-            .await?;
-        }
+        add_counters(&mut tx, batch.tenant, &batch.counters).await?;
         for e in &batch.events {
             let (kind, actor, obo) = e.payer.columns();
             sqlx::query(
@@ -262,36 +276,59 @@ impl UsageStore for PgUsageStore {
         Ok(out)
     }
 
-    async fn roll_up_requests(&self, now: OffsetDateTime) -> Result<u64> {
-        let mut tx = self.system_tx().await?;
-        let mine: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock($1)")
-            .bind(ROLL_UP_LOCK)
+    async fn add_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<()> {
+        let mut tx = self.tenant_tx(tenant).await?;
+        let mut added: BTreeMap<Counter, i64> = BTreeMap::new();
+        for (k, requests) in slots {
+            sqlx::query(
+                "insert into app_usage_slots (tenant_id, deployment_id, gateway_id, slot_at) \
+                 values ($1, $2, $3, $4) on conflict do nothing",
+            )
+            .bind(tenant)
+            .bind(k.deployment)
+            .bind(k.gateway)
+            .bind(k.slot_at)
+            .execute(&mut *tx)
+            .await?;
+            // The row lock holds until the counters are written: another replica with the same
+            // slot sees what this one counted.
+            let seen: i64 = sqlx::query_scalar(
+                "select requests from app_usage_slots where tenant_id = $1 \
+                 and deployment_id = $2 and gateway_id = $3 and slot_at = $4 for update",
+            )
+            .bind(tenant)
+            .bind(k.deployment)
+            .bind(k.gateway)
+            .bind(k.slot_at)
             .fetch_one(&mut *tx)
             .await?;
-        if !mine {
-            return Ok(0);
+            let new = requests.saturating_sub(seen);
+            if new <= 0 {
+                continue;
+            }
+            sqlx::query(
+                "update app_usage_slots set requests = $5 where tenant_id = $1 \
+                 and deployment_id = $2 and gateway_id = $3 and slot_at = $4",
+            )
+            .bind(tenant)
+            .bind(k.deployment)
+            .bind(k.gateway)
+            .bind(k.slot_at)
+            .bind(*requests)
+            .execute(&mut *tx)
+            .await?;
+            let c = Counter {
+                hour: k.hour,
+                app: k.app,
+                meter: Meter::Requests,
+                payer: Payer::App,
+            };
+            let v = added.entry(c).or_insert(0);
+            *v = v.saturating_add(new);
         }
-        // The gateway counts are kept for two hours (`rollback::METRICS_RETENTION`), so the last
-        // hour is still whole. Each sum stays inside one tenant (grouped by it).
-        let n = sqlx::query(
-            "insert into app_usage_hours as h \
-               (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of, quantity) \
-             select m.tenant_id, date_trunc('hour', m.slot_at, 'UTC'), m.app_node_id, $2, 'app', \
-               $3, $3, least(sum(m.requests), 9223372036854775807)::bigint \
-             from app_gateway_metrics m where m.slot_at >= $1 \
-             group by 1, 2, 3 order by 1, 2, 3 \
-             on conflict (tenant_id, hour, app_node_id, meter, charged, actor_id, on_behalf_of) \
-             do update set quantity = excluded.quantity, updated_at = now() \
-               where excluded.quantity > h.quantity",
-        )
-        .bind(super::hour_of(now) - time::Duration::hours(1))
-        .bind(Meter::Requests.as_str())
-        .bind(Uuid::nil())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        add_counters(&mut tx, tenant, &added).await?;
         tx.commit().await?;
-        Ok(n)
+        Ok(())
     }
 
     async fn claim_storage_day(
@@ -353,7 +390,18 @@ impl UsageStore for PgUsageStore {
         Ok(b)
     }
 
-    async fn suspensions(&self) -> Result<Vec<(TenantId, NodeId)>> {
+    async fn lock_space(&self, tenant: TenantId) -> Result<SpaceLock> {
+        let mut tx = self.tenant_tx(tenant).await?;
+        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(SPACE_LOCK)
+            .bind(tenant.0.to_string())
+            .execute(&mut *tx)
+            .await?;
+        // Dropping the transaction ends it, and the lock with it.
+        Ok(Box::new(tx))
+    }
+
+    async fn suspensions(&self) -> Result<Vec<Suspension>> {
         let mut tx = self.system_tx().await?;
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "select tenant_id, app_node_id from app_usage_suspensions order by 1, 2",
@@ -363,43 +411,51 @@ impl UsageStore for PgUsageStore {
         tx.commit().await?;
         Ok(rows
             .into_iter()
-            .map(|(t, a)| (TenantId(t), NodeId(a)))
+            .map(|(t, a)| Suspension {
+                tenant: TenantId(t),
+                app: NodeId(a),
+            })
             .collect())
     }
 
-    async fn add_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        let mut tx = self.tenant_tx(tenant).await?;
+    async fn add_suspension(&self, s: Suspension) -> Result<()> {
+        let mut tx = self.tenant_tx(s.tenant).await?;
         sqlx::query(
             "insert into app_usage_suspensions (tenant_id, app_node_id) values ($1, $2) \
              on conflict do nothing",
         )
-        .bind(tenant)
-        .bind(app.0)
+        .bind(s.tenant)
+        .bind(s.app.0)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn remove_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        let mut tx = self.tenant_tx(tenant).await?;
+    async fn remove_suspension(&self, s: Suspension) -> Result<()> {
+        let mut tx = self.tenant_tx(s.tenant).await?;
         sqlx::query("delete from app_usage_suspensions where tenant_id = $1 and app_node_id = $2")
-            .bind(tenant)
-            .bind(app.0)
+            .bind(s.tenant)
+            .bind(s.app.0)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn prune_batches(&self, before: OffsetDateTime) -> Result<u64> {
+    async fn prune(&self, now: OffsetDateTime) -> Result<u64> {
         let mut tx = self.system_tx().await?;
-        let n = sqlx::query("delete from app_usage_batches where applied_at < $1")
-            .bind(before)
+        let batches = sqlx::query("delete from app_usage_batches where applied_at < $1")
+            .bind(now - BATCH_MEMORY)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let slots = sqlx::query("delete from app_usage_slots where slot_at < $1")
+            .bind(now - SLOT_MEMORY)
             .execute(&mut *tx)
             .await?
             .rows_affected();
         tx.commit().await?;
-        Ok(n)
+        Ok(batches + slots)
     }
 }

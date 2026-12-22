@@ -5,10 +5,11 @@
 
 use async_trait::async_trait;
 use ruum_core::runtime::{Environment, RuntimeError, SecretValue, WorkloadIdentity};
-use ruum_core::usage::runtime::{EgressHour, EgressUsage};
+use ruum_core::usage::runtime::{EgressBatch, EgressHour, EgressUsage};
 use ruum_core::{NodeId, TenantId};
 use ruum_egress::api;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// One app network as the egress proxy sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,19 +146,20 @@ impl EgressRegistry for HttpEgressRegistry {
     }
 }
 
-/// The byte counters of the proxy (`GET /v1/usage`, card I-8). The proxy knows the workload from
-/// its network registration, never from anything the app sends. Both directions count. The call
-/// takes the counters, so an answer that is lost on the way is an undercount.
+/// The byte counters of the proxy (`POST /v1/usage/batches`, card I-8). The proxy knows the
+/// workload from its network registration, never from anything the app sends. Both directions
+/// count.
 #[async_trait]
 impl EgressUsage for HttpEgressRegistry {
-    async fn take(&self) -> ruum_core::Result<Vec<EgressHour>> {
+    async fn next(&self, stored: Option<Uuid>) -> ruum_core::Result<EgressBatch> {
         let failed = |e: reqwest::Error| {
             ruum_core::Error::Internal(format!("egress usage: {}", e.without_url()))
         };
-        let report: api::UsageReport = self
+        let batch: api::UsageBatch = self
             .client
-            .get(format!("{}{}", self.base, api::USAGE_PATH))
+            .post(format!("{}{}", self.base, api::USAGE_BATCHES_PATH))
             .bearer_auth(self.token.expose())
+            .json(&api::UsageBatchRequest { stored })
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -165,77 +167,87 @@ impl EgressUsage for HttpEgressRegistry {
             .json()
             .await
             .map_err(failed)?;
-        let overflow = report
-            .overflow
-            .bytes_up
-            .saturating_add(report.overflow.bytes_down);
-        if overflow > 0 {
-            tracing::warn!(target: "ruum::usage", bytes = overflow,
-                "the egress proxy counted bytes for no workload; no space is charged for them");
+        let lost = batch.report.overflow;
+        let lost = lost.bytes_up.saturating_add(lost.bytes_down);
+        if lost > 0 {
+            tracing::warn!(target: "ruum::usage", bytes = lost,
+                "the egress proxy had no counter for some bytes; no space is charged for them");
         }
-        Ok(report
-            .entries
-            .into_iter()
-            .map(|e| EgressHour {
-                identity: WorkloadIdentity {
-                    tenant: TenantId(e.identity.tenant),
-                    app: NodeId(e.identity.app),
-                    deployment: e.identity.deployment,
-                    environment: match e.identity.environment {
-                        api::Environment::Live => Environment::Live,
-                        api::Environment::Preview => Environment::Preview,
-                    },
+        let hours = batch.report.entries.into_iter().map(|e| EgressHour {
+            identity: WorkloadIdentity {
+                tenant: TenantId(e.identity.tenant),
+                app: NodeId(e.identity.app),
+                deployment: e.identity.deployment,
+                environment: match e.identity.environment {
+                    api::Environment::Live => Environment::Live,
+                    api::Environment::Preview => Environment::Preview,
                 },
-                hour: e.hour,
-                bytes: i64::try_from(e.bytes_up.saturating_add(e.bytes_down)).unwrap_or(i64::MAX),
-            })
-            .collect())
+            },
+            hour: e.hour,
+            bytes: i64::try_from(e.bytes_up.saturating_add(e.bytes_down)).unwrap_or(i64::MAX),
+        });
+        Ok(EgressBatch {
+            id: batch.id,
+            made_at: batch.made_at,
+            hours: hours.collect(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn takes_the_counters_of_the_proxy() {
+    async fn reads_a_batch_of_the_proxy() {
         let proxy = MockServer::start().await;
         let id = WorkloadIdentity {
             tenant: TenantId::new(),
             app: NodeId::new(),
-            deployment: TenantId::new().0,
+            deployment: Uuid::now_v7(),
             environment: Environment::Preview,
         };
         let hour = time::macros::datetime!(2026-12-01 10:00 UTC);
-        let report = api::UsageReport {
-            entries: vec![api::UsageEntry {
-                identity: proxy_identity(&id),
-                hour,
-                bytes_up: 5,
-                bytes_down: 7,
-                tunnels: 1,
-                denied: 3,
-            }],
-            overflow: api::ByteCounts::default(),
+        let batch = api::UsageBatch {
+            id: Uuid::now_v7(),
+            made_at: hour,
+            report: api::UsageReport {
+                entries: vec![api::UsageEntry {
+                    identity: proxy_identity(&id),
+                    hour,
+                    bytes_up: 5,
+                    bytes_down: 7,
+                    tunnels: 1,
+                    denied: 3,
+                }],
+                overflow: api::ByteCounts::default(),
+            },
         };
-        Mock::given(method("GET"))
-            .and(path("/v1/usage"))
+        let stored = Uuid::now_v7();
+        Mock::given(method("POST"))
+            .and(path("/v1/usage/batches"))
             .and(header("authorization", "Bearer control"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&report))
+            .and(body_json(serde_json::json!({ "stored": stored })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&batch))
             .mount(&proxy)
             .await;
-        let client = HttpEgressRegistry::new(&proxy.uri(), SecretValue::new("control".to_owned()));
-        let got = client.unwrap().take().await.unwrap();
-        let want = EgressHour {
-            identity: id,
-            hour,
-            bytes: 12,
+        let client = |token: &str| {
+            HttpEgressRegistry::new(&proxy.uri(), SecretValue::new(token.to_owned())).unwrap()
         };
-        assert_eq!(got, [want]);
+        let got = client("control").next(Some(stored)).await.unwrap();
+        let want = EgressBatch {
+            id: batch.id,
+            made_at: hour,
+            hours: vec![EgressHour {
+                identity: id,
+                hour,
+                bytes: 12,
+            }],
+        };
+        assert_eq!(got, want);
         // A refusal is an error, never "no bytes".
-        let other = HttpEgressRegistry::new(&proxy.uri(), SecretValue::new("wrong".to_owned()));
-        assert!(other.unwrap().take().await.is_err());
+        assert!(client("wrong").next(Some(stored)).await.is_err());
     }
 }

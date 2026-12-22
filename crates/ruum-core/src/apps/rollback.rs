@@ -845,19 +845,25 @@ impl Release {
         } = self;
         let store = services.apps.store();
         let (tenant, app) = (watch.tenant_id, watch.app_node_id);
-        let released = services
-            .apps
-            .go_live_as(
-                &app_actor_context(tenant, app),
-                &app_row,
-                &prev_dep,
-                ReleaseKind::Rollback,
-                prev_dep.version_id,
-                None,
-                false,
-                Some(details),
-            )
-            .await;
+        // A space over its usage cap starts nothing (card I-8): the issue says so.
+        let released = match services.usage.check_cap(tenant, store::Environment::Live) {
+            Ok(()) => {
+                services
+                    .apps
+                    .go_live_as(
+                        &app_actor_context(tenant, app),
+                        &app_row,
+                        &prev_dep,
+                        ReleaseKind::Rollback,
+                        prev_dep.version_id,
+                        None,
+                        false,
+                        Some(details),
+                    )
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         let e = match released {
             Ok(released) => {
                 // Stop the broken deployment's sandbox instance promptly (best-effort).

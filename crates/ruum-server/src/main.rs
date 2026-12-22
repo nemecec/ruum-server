@@ -210,7 +210,13 @@ async fn main() -> anyhow::Result<()> {
         services.clone(),
         ruum_core::issues::reports::SWEEP_EVERY,
     ));
-    // The usage of apps: request counts, hard caps and the storage snapshot (card I-8).
+    // The usage of apps: the hard caps (known before the first request) and the storage snapshot
+    // (card I-8).
+    services
+        .usage
+        .first_check()
+        .await
+        .context("read the spaces that a usage cap stopped")?;
     tokio::spawn(
         services
             .usage

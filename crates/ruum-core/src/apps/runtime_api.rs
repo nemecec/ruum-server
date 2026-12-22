@@ -1918,6 +1918,10 @@ impl RuntimeApiService {
                 return Ok(ApiCallAnswer::RateLimited { retry_after });
             }
         };
+        // A space over its usage cap (card I-8): the called app neither starts nor answers.
+        if self.s.usage.stops(q.caller.tenant_id, RecordEnv::Live) {
+            return Ok(ApiCallAnswer::OverLimit);
+        }
         let upstream_url = if auth.target_sandbox {
             match &self.s.sandboxes {
                 Some(dir) => {

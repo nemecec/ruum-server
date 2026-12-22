@@ -97,6 +97,28 @@ pub struct Limits {
     pub max_lifetime_secs: Option<u64>,
 }
 
+/// `POST` for the counters in batches that are confirmed (card I-8): [`UsageBatchRequest`] in,
+/// [`UsageBatch`] out.
+pub const USAGE_BATCHES_PATH: &str = "/v1/usage/batches";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBatchRequest {
+    /// The batch that the caller has stored: the proxy forgets it.
+    #[serde(default)]
+    pub stored: Option<Uuid>,
+}
+
+/// The counters since the last batch. Until a call names `id` as stored, every call gets this
+/// batch again, unchanged; newer bytes wait for the next one. A caller that stores a batch once
+/// per `id` counts every byte once, also when an answer is lost or two processes ask.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBatch {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub made_at: OffsetDateTime,
+    pub report: UsageReport,
+}
+
 /// The answer of `GET /v1/usage`. The call drains the counters: a second call returns only what
 /// was counted after the first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

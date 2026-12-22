@@ -1465,10 +1465,12 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
 (an undercount).
 
 - **Sources**: the runtime driver and the builder (`RuntimeMeter`: live to the app, previews and
-  builds to the deployer of the deployment), the egress proxy (`GET /v1/usage`, both directions),
-  the telemetry pipeline, migrations and certificates. Requests come from the counts that the
-  gateways report already (`app_gateway_metrics`, live deployments only): each pass **sets** the
-  counters of this hour and the last one, so any number of replicas may run it. Storage is one
+  builds to the deployer of the deployment), the egress proxy (`POST /v1/usage/batches`, both
+  directions: the proxy repeats a batch until the core confirms it, and its ID makes it count
+  once), the telemetry pipeline, migrations and certificates. Requests come from the counts that
+  the gateways report to the core already (card W-3c; live deployments only, also replaced
+  ones): `app_usage_slots` keeps the highest count of each gateway slot, and only the difference
+  is added, to the hour of the report. Storage is one
   measurement a day per space (`app_storage_days`: static objects, images, kept archives), because
   the static objects are shared by content between the apps of a space.
 - **`Usage.apps`** of `getLimits` is the current month (UTC), a few minutes behind.
@@ -1481,6 +1483,12 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
   deleted; the apps serve again when the space is below its caps (a new month, a higher cap or
   none). **Every cap is off for every plan**: the design gives no numbers, and no app may stop
   because of a guessed limit. Each replica compares the stored sums with the caps every 5 minutes.
+  App-to-app calls and the automatic rollback follow the caps too. When the sums or a plan
+  cannot be read, nothing changes: no app stops and none starts again, and a replica that starts
+  takes the stored suspensions (`app_usage_suspensions`) before its first request.
+- **Room in memory**: what waits for the store is bounded per space (20,000 rows) and in all
+  (200,000), and a space always gets its first 100, so one space never stops the metering or the
+  telemetry of another. A batch that cannot be stored for 5 days is given up.
 
 **Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
 0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox

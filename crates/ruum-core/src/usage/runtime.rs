@@ -4,6 +4,7 @@
 //! charged to the app, a preview and a build to the deployer of the deployment.
 
 use super::hour_of;
+use super::quota::Quota;
 use crate::error::Result;
 use crate::runtime::{RuntimeUsage, RuntimeUsageSink, WorkloadIdentity};
 use async_trait::async_trait;
@@ -11,9 +12,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
-/// The most workload hours and builds that wait; more are lost, with an error in the log.
-const MAX_WAITING: usize = 100_000;
 /// A run is split over at most this many hours (a month and a day); the rest goes into the
 /// first of them.
 const MAX_SPLIT: i64 = 32 * 24;
@@ -23,7 +23,6 @@ const MAX_SPLIT: i64 = 32 * 24;
 pub struct WorkloadHour {
     pub instance_seconds: i64,
     pub memory_mb_seconds: i64,
-    pub egress_bytes: i64,
 }
 
 /// One build.
@@ -34,11 +33,13 @@ pub struct BuildRun {
     pub at: OffsetDateTime,
 }
 
-/// What waits for its payer.
+/// What waits for its payer. Bounded per tenant and in all; over it use is lost, with an error
+/// in the log.
 #[derive(Default)]
 pub struct Waiting {
     pub hours: HashMap<(WorkloadIdentity, OffsetDateTime), WorkloadHour>,
     pub builds: Vec<BuildRun>,
+    quota: Quota,
 }
 
 /// The bytes that a workload sent and received through the egress proxy in one hour.
@@ -49,11 +50,22 @@ pub struct EgressHour {
     pub bytes: i64,
 }
 
-/// The counters of the egress proxy. A call takes them: the next call gives only what was
-/// counted after it, so several server processes may ask.
+/// What the egress proxy counted since its last batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressBatch {
+    pub id: Uuid,
+    pub made_at: OffsetDateTime,
+    pub hours: Vec<EgressHour>,
+}
+
+/// The counters of the egress proxy. It keeps a batch, with its ID and content, until somebody
+/// confirms the ID, and gives the same batch to every server process that asks. The store adds
+/// a batch once, so neither a lost answer nor two processes change a count (Kimi review of I-8,
+/// finding 5).
 #[async_trait]
 pub trait EgressUsage: Send + Sync {
-    async fn take(&self) -> Result<Vec<EgressHour>>;
+    /// Confirms the batch `stored`, and gives the next one (without hours: nothing was counted).
+    async fn next(&self, stored: Option<Uuid>) -> Result<EgressBatch>;
 }
 
 /// The [`RuntimeUsageSink`] of a server process.
@@ -103,8 +115,8 @@ impl RuntimeMeter {
     /// Adds to a workload hour (also one that could not be charged and waits again).
     pub fn add(&self, identity: WorkloadIdentity, hour: OffsetDateTime, h: WorkloadHour) {
         let mut w = self.lock();
-        let full = w.hours.len() + w.builds.len() >= MAX_WAITING;
-        if full && !w.hours.contains_key(&(identity, hour)) {
+        let new = usize::from(!w.hours.contains_key(&(identity, hour)));
+        if !w.quota.take(identity.tenant, new) {
             drop(w);
             tracing::error!(target: "ruum::usage", tenant = %identity.tenant, app = %identity.app,
                 "too much runtime usage waits; an hour of a workload is not counted");
@@ -113,12 +125,11 @@ impl RuntimeMeter {
         let v = w.hours.entry((identity, hour)).or_default();
         v.instance_seconds = v.instance_seconds.saturating_add(h.instance_seconds);
         v.memory_mb_seconds = v.memory_mb_seconds.saturating_add(h.memory_mb_seconds);
-        v.egress_bytes = v.egress_bytes.saturating_add(h.egress_bytes);
     }
 
     pub fn add_build(&self, b: BuildRun) {
         let mut w = self.lock();
-        if w.hours.len() + w.builds.len() >= MAX_WAITING {
+        if !w.quota.take(b.identity.tenant, 1) {
             drop(w);
             tracing::error!(target: "ruum::usage", tenant = %b.identity.tenant,
                 app = %b.identity.app, "too much runtime usage waits; a build is not counted");
@@ -140,7 +151,6 @@ impl RuntimeMeter {
                     let h = WorkloadHour {
                         instance_seconds: secs,
                         memory_mb_seconds: secs.saturating_mul(mb),
-                        egress_bytes: 0,
                     };
                     self.add(identity, hour, h);
                 }

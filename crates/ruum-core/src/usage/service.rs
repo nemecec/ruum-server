@@ -1,9 +1,14 @@
 //! The usage of a server process (card I-8): the periodic work ([`UsageService::pass`]), the
 //! `Usage.apps` of `getLimits`, and what a hard cap stops.
 //!
+//! **An unknown state changes nothing.** When the sums or a plan cannot be read, the levels stay
+//! as they were and no app starts again. A replica that starts takes the stored suspensions
+//! first, so a space that another replica stopped stays stopped until a complete check says
+//! otherwise.
+//!
 //! Every process that records meters flushes them ([`UsageService::run_flusher`]). Every serving
 //! replica runs the same pass. The work is safe to repeat and to run at the same
-//! time: a batch is added once, the request counters are set and never added, one process
+//! time: a batch is added once, a request count only as far as it is new, one process
 //! measures a day's storage, and each replica reads the caps' state from the same stored sums.
 //!
 //! **What a cap stops** ([`super::caps`]). The pass compares the month's sums (UTC) with the
@@ -15,15 +20,17 @@
 
 use super::buffer::BufferedSink;
 use super::caps::{CapLevel, UsageCaps};
-use super::runtime::{BuildRun, EgressUsage, RuntimeMeter, WorkloadHour};
-use super::store::{BATCH_MEMORY, UsageStore};
-use super::{Charged, Meter, UsageEvent, UsageSink, month_of};
+use super::requests::{RequestCounts, SlotCounts};
+use super::runtime::{BuildRun, EgressUsage, RuntimeMeter};
+use super::store::{Batch, Counter, Payer, SLOT_LIFE, Suspension, UsageStore};
+use super::{Charged, Meter, UsageEvent, UsageSink, hour_of, month_of};
 use crate::apps::AppService;
 use crate::apps::sandboxes::is_sandbox;
-use crate::apps::store::{DeploymentState, Environment};
+use crate::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use crate::paging::PageRequest;
+use crate::providers::store::{ReportOutcome, TypedNodeRow};
 use crate::providers::{ProviderState, ProviderStatus};
 use crate::runtime::{self, WorkloadIdentity};
 use crate::tenants::Plan;
@@ -42,6 +49,10 @@ const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// The reason of an app that a cap suspended.
 pub const OVER_LIMIT: &str = "over_limit";
 const PAGE: u32 = 100;
+/// A failed check of the caps is tried again after this.
+const RETRY_CHECK: Duration = Duration::from_secs(30);
+/// The most batches of the egress proxy that one flush takes.
+const EGRESS_BATCHES: usize = 4;
 
 /// `AppUsage` of `openapi.yaml`: the use of a space's apps in the current month (UTC).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +97,7 @@ pub struct UsageService {
     egress: Option<Arc<dyn EgressUsage>>,
     /// The spaces over a cap, as the last pass found them.
     levels: RwLock<HashMap<TenantId, CapLevel>>,
+    requests: RequestCounts,
     /// The day whose storage this process has seen measured for every space.
     storage_done: Mutex<Option<Date>>,
 }
@@ -98,6 +110,7 @@ impl UsageService {
             caps: Arc::new(UsageCaps::of),
             egress: None,
             levels: RwLock::default(),
+            requests: RequestCounts::default(),
             storage_done: Mutex::default(),
         }
     }
@@ -191,8 +204,17 @@ impl UsageService {
     }
 
     /// Compares the month's use of every space with its caps, and stops or starts what changed
-    /// (see the module docs).
+    /// (see the module docs). An error leaves the levels as they were and starts no app again.
     pub async fn enforce(&self, now: OffsetDateTime) -> Result<()> {
+        let suspended = self.parts.store.suspensions().await?;
+        {
+            // What another replica stopped (or this process before a restart) is stopped here
+            // too until the check below is complete.
+            let mut levels = self.levels.write().unwrap_or_else(|e| e.into_inner());
+            for s in &suspended {
+                levels.insert(s.tenant, CapLevel::Suspended);
+            }
+        }
         let off = [Plan::Free, Plan::Personal, Plan::Team]
             .into_iter()
             .all(|p| (self.caps)(p) == UsageCaps::OFF);
@@ -200,16 +222,12 @@ impl UsageService {
         if !off {
             let to = now + time::Duration::hours(1);
             for (tenant, used) in self.parts.store.all_totals(month_of(now), to).await? {
-                let level = match self.apps.deps().tenants.find(tenant).await {
-                    Ok(t) => (self.caps)(t.plan).level(&used),
+                let plan = match self.apps.deps().tenants.find(tenant).await {
+                    Ok(t) => t.plan,
                     Err(e) if crate::nodes::rules::is_not_found(&e) => continue,
-                    // Unknown: what the last pass found holds.
-                    Err(e) => {
-                        tracing::warn!(target: "ruum::usage", %tenant, error = %e,
-                            "could not read the plan of a space; its caps stay as they were");
-                        self.level(tenant)
-                    }
+                    Err(e) => return Err(e),
                 };
+                let level = (self.caps)(plan).level(&used);
                 if level != CapLevel::Open {
                     levels.insert(tenant, level);
                 }
@@ -223,12 +241,12 @@ impl UsageService {
                     "could not stop every app of a space over its cap; the next pass goes on");
             }
         }
-        for (tenant, app) in self.parts.store.suspensions().await? {
-            if levels.get(&tenant) == Some(&CapLevel::Suspended) {
+        for s in suspended {
+            if levels.get(&s.tenant) == Some(&CapLevel::Suspended) {
                 continue;
             }
-            if let Err(e) = self.resume(tenant, app).await {
-                tracing::warn!(target: "ruum::usage", %tenant, %app, error = %e,
+            if let Err(e) = self.resume(s).await {
+                tracing::warn!(target: "ruum::usage", tenant = %s.tenant, app = %s.app, error = %e,
                     "could not start a suspended app again; the next pass tries again");
             }
         }
@@ -323,22 +341,7 @@ impl UsageService {
         let Some(live) = row.live_deployment_id else {
             return Ok(());
         };
-        let Some(typed) = self.apps.deps().typed.get(tenant, app).await? else {
-            return Ok(());
-        };
-        let serves = !matches!(
-            typed.state,
-            ProviderState::Suspended | ProviderState::Failed | ProviderState::Deleted
-        );
-        if serves {
-            // The record first: a process that dies here leaves an app that a later pass
-            // starts again.
-            self.parts.store.add_suspension(tenant, app).await?;
-            self.report(tenant, &typed, ProviderState::Suspended, Some(OVER_LIMIT))
-                .await?;
-            tracing::info!(target: "ruum::usage", %tenant, %app,
-                "an app is suspended: its space is over its usage cap");
-        }
+        self.mark_suspended(Suspension { tenant, app }).await?;
         let sandbox = self
             .apps
             .store()
@@ -352,30 +355,61 @@ impl UsageService {
         Ok(())
     }
 
+    /// Writes the suspension and then the state of the app: an app with the reason
+    /// [`OVER_LIMIT`] always has its suspension, so a later pass finds it and starts it again.
+    pub(super) async fn mark_suspended(&self, s: Suspension) -> Result<()> {
+        let _lock = self.parts.store.lock_space(s.tenant).await?;
+        let Some(typed) = self.apps.deps().typed.get(s.tenant, s.app).await? else {
+            return Ok(());
+        };
+        if matches!(
+            typed.state,
+            ProviderState::Suspended | ProviderState::Failed | ProviderState::Deleted
+        ) {
+            return Ok(());
+        }
+        self.parts.store.add_suspension(s).await?;
+        let reason = Some(OVER_LIMIT);
+        if self
+            .report(s.tenant, &typed, ProviderState::Suspended, reason)
+            .await?
+        {
+            tracing::info!(target: "ruum::usage", tenant = %s.tenant, app = %s.app,
+                "an app is suspended: its space is over its usage cap");
+        }
+        Ok(())
+    }
+
     /// Lets an app that a cap suspended serve again. Any other state stays (for example an app
     /// that went into the trash since).
-    async fn resume(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        if let Some(typed) = self.apps.deps().typed.get(tenant, app).await?
+    pub(super) async fn resume(&self, s: Suspension) -> Result<()> {
+        let _lock = self.parts.store.lock_space(s.tenant).await?;
+        if let Some(typed) = self.apps.deps().typed.get(s.tenant, s.app).await?
             && typed.state == ProviderState::Suspended
             && typed.reason.as_deref() == Some(OVER_LIMIT)
         {
-            self.report(tenant, &typed, ProviderState::Ready, None)
-                .await?;
-            tracing::info!(target: "ruum::usage", %tenant, %app,
+            if !self
+                .report(s.tenant, &typed, ProviderState::Ready, None)
+                .await?
+            {
+                // A newer report came in between: the next pass reads the state again.
+                return Ok(());
+            }
+            tracing::info!(target: "ruum::usage", tenant = %s.tenant, app = %s.app,
                 "a suspended app serves again: its space is below its usage cap");
         }
-        self.parts.store.remove_suspension(tenant, app).await
+        self.parts.store.remove_suspension(s).await
     }
 
-    /// Reports a state one generation after the one that was read: a report that came since
-    /// (the trash, a restore, another replica) wins.
+    /// Reports a state one generation after the one that was read. `false` when a report that
+    /// came since (the trash, a restore) wins.
     async fn report(
         &self,
         tenant: TenantId,
-        read: &crate::providers::store::TypedNodeRow,
+        read: &TypedNodeRow,
         state: ProviderState,
         reason: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let status = ProviderStatus {
             node_id: read.node_id,
             state,
@@ -387,39 +421,124 @@ impl UsageService {
             export: None,
             at: crate::now(),
         };
-        self.apps
-            .deps()
-            .typed
-            .report(tenant, &status)
-            .await
-            .map(|_| ())
+        let typed = &self.apps.deps().typed;
+        Ok(typed.report(tenant, &status).await? == ReportOutcome::Stored)
     }
 
     // ---------------------------------------------------------------------------- the meters
 
-    /// Records what the runtime, the builder and the egress proxy reported, with who pays.
-    /// What cannot be charged now (the database does not answer) waits for the next pass.
-    async fn charge_workloads(&self) {
-        if let Some(egress) = &self.egress {
-            match egress.take().await {
-                Ok(hours) => {
-                    for h in hours {
-                        let egress_bytes = h.bytes;
-                        self.parts.meter.add(
-                            h.identity,
-                            super::hour_of(h.hour),
-                            WorkloadHour {
-                                egress_bytes,
-                                ..WorkloadHour::default()
-                            },
-                        );
-                    }
+    /// Keeps the request counts of a gateway's report for the next flush ([`super::requests`]).
+    pub fn observe_requests(&self, slots: &[GatewayMetricSlot], received_at: OffsetDateTime) {
+        for s in slots {
+            self.requests.observe(s, received_at);
+        }
+    }
+
+    /// Counts the requests of the gateways' reports. What cannot be stored now waits.
+    async fn count_requests(&self, now: OffsetDateTime) {
+        for (tenant, mut slots) in self.requests.take() {
+            slots.retain(|k, _| {
+                let fresh = now - k.slot_at < SLOT_LIFE;
+                if !fresh {
+                    tracing::error!(target: "ruum::usage", %tenant, app = %k.app,
+                        "a request count could not be stored for a day; it is given up");
                 }
-                Err(e) => {
-                    tracing::warn!(target: "ruum::usage", error = %e, "could not read the egress counters")
+                fresh
+            });
+            let stored = async {
+                let slots = self.live_slots(tenant, &slots).await?;
+                self.parts.store.add_slots(tenant, &slots).await
+            };
+            if let Err(e) = stored.await {
+                tracing::warn!(target: "ruum::usage", %tenant, error = %e,
+                    "could not store the request counts of a space; the next flush tries again");
+                for (k, n) in slots {
+                    self.requests.keep(tenant, k, n);
                 }
             }
         }
+    }
+
+    /// The slots whose deployment is a live one (also a replaced one) of the app and the tenant
+    /// that the report names. A gateway's report charges nobody else.
+    async fn live_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<SlotCounts> {
+        let mut known: HashMap<(NodeId, Uuid), bool> = HashMap::new();
+        let mut out = SlotCounts::new();
+        for (k, n) in slots {
+            let id = (k.app, k.deployment);
+            let ok = match known.get(&id) {
+                Some(ok) => *ok,
+                None => {
+                    let store = self.apps.store();
+                    let d = store.get_deployment(tenant, k.app, k.deployment).await?;
+                    let ok = d.is_some_and(|d| d.environment == Environment::Live);
+                    known.insert(id, ok);
+                    ok
+                }
+            };
+            if ok {
+                out.insert(*k, *n);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stores the batches of the egress proxy, and confirms each one after every space's part
+    /// is stored. The proxy's batch ID is the ID of the stored batches, so a batch that comes
+    /// again counts once.
+    async fn count_egress(&self, now: OffsetDateTime) -> Result<()> {
+        let Some(egress) = &self.egress else {
+            return Ok(());
+        };
+        let mut stored = None;
+        for _ in 0..EGRESS_BATCHES {
+            let batch = egress.next(stored).await?;
+            if batch.hours.is_empty() {
+                return Ok(());
+            }
+            let mut spaces: BTreeMap<TenantId, Batch> = BTreeMap::new();
+            let mut payers = HashMap::new();
+            for h in batch.hours {
+                let w = h.identity;
+                let charged = match w.environment {
+                    runtime::Environment::Live => Some(Charged::App),
+                    runtime::Environment::Preview => self.deployer(&w, &mut payers).await?,
+                };
+                let (Some(charged), true) = (charged, h.bytes > 0) else {
+                    continue;
+                };
+                let counter = Counter {
+                    hour: hour_of(h.hour),
+                    app: w.app,
+                    meter: Meter::EgressBytes,
+                    payer: Payer::of(charged)?,
+                };
+                let space = spaces.entry(w.tenant).or_insert_with(|| Batch {
+                    id: batch.id,
+                    tenant: w.tenant,
+                    made_at: batch.made_at,
+                    counters: BTreeMap::new(),
+                    events: Vec::new(),
+                });
+                let v = space.counters.entry(counter).or_insert(0);
+                *v = v.saturating_add(h.bytes);
+            }
+            for b in spaces.values() {
+                if b.is_expired(now) {
+                    tracing::error!(target: "ruum::usage", tenant = %b.tenant,
+                        "a batch of egress counts is days old; it is given up and not counted");
+                } else {
+                    self.parts.store.apply(b).await?;
+                }
+            }
+            stored = Some(batch.id);
+        }
+        Ok(())
+    }
+
+    /// Records what the runtime and the builder reported, with who pays. What cannot be charged
+    /// now (the database does not answer) waits for the next pass.
+    async fn charge_workloads(&self) {
         let waiting = self.parts.meter.take();
         let mut payers: HashMap<WorkloadIdentity, Option<Charged>> = HashMap::new();
         for ((identity, hour), h) in waiting.hours {
@@ -436,18 +555,16 @@ impl UsageService {
                 }
             };
             let Some(charged) = charged else { continue };
-            let mut meters = vec![(Meter::EgressBytes, h.egress_bytes)];
-            if live {
-                meters.push((Meter::InstanceSeconds, h.instance_seconds));
-                meters.push((Meter::MemoryMbSeconds, h.memory_mb_seconds));
+            let seconds = if live {
+                let mb = h.memory_mb_seconds;
+                self.record(&identity, charged, Meter::MemoryMbSeconds, mb, hour)
+                    .await;
+                Meter::InstanceSeconds
             } else {
-                meters.push((Meter::PreviewInstanceSeconds, h.instance_seconds));
-            }
-            for (meter, quantity) in meters {
-                if quantity > 0 {
-                    self.record(&identity, charged, meter, quantity, hour).await;
-                }
-            }
+                Meter::PreviewInstanceSeconds
+            };
+            self.record(&identity, charged, seconds, h.instance_seconds, hour)
+                .await;
         }
         for b in waiting.builds {
             let BuildRun {
@@ -515,7 +632,13 @@ impl UsageService {
 
     /// Writes every meter of this process.
     pub async fn flush(&self) {
+        let now = crate::now();
         self.charge_workloads().await;
+        self.count_requests(now).await;
+        if let Err(e) = self.count_egress(now).await {
+            tracing::warn!(target: "ruum::usage", error = %e,
+                "could not count the egress; the proxy keeps it for the next flush");
+        }
         self.parts.sink.flush().await;
     }
 
@@ -610,25 +733,26 @@ impl UsageService {
         Ok(total)
     }
 
-    /// One pass of a serving process: write the meters, roll up the gateway's request counts, check the caps, then
-    /// the slower measuring. A step that fails does not stop the others.
-    pub async fn pass(&self, now: OffsetDateTime) {
+    /// One pass of a serving process: write the meters, check the caps, then the slower
+    /// measuring. A step that fails does not stop the others. `false` when the check of the
+    /// caps failed.
+    pub async fn pass(&self, now: OffsetDateTime) -> bool {
         self.flush().await;
         let warn = |what: &str, e: Error| {
             tracing::warn!(target: "ruum::usage", error = %e, "{what} failed; the next pass tries again");
         };
-        if let Err(e) = self.parts.store.roll_up_requests(now).await {
-            warn("the roll-up of the request counts", e);
-        }
-        if let Err(e) = self.enforce(now).await {
+        let checked = self.enforce(now).await;
+        let ok = checked.is_ok();
+        if let Err(e) = checked {
             warn("the check of the usage caps", e);
         }
         if let Err(e) = self.measure_storage(now).await {
             warn("the storage snapshot", e);
         }
-        if let Err(e) = self.parts.store.prune_batches(now - BATCH_MEMORY).await {
+        if let Err(e) = self.parts.store.prune(now).await {
             warn("the cleanup of the usage batches", e);
         }
+        ok
     }
 
     /// Runs [`Self::flush`] every `every`: for every process that records meters, also the
@@ -641,15 +765,26 @@ impl UsageService {
         }
     }
 
-    /// Runs [`Self::pass`] every `every` until the process ends (a serving process). The caps
-    /// are checked at once, so a restarted replica knows the stopped spaces.
-    pub async fn run(self: Arc<Self>, every: Duration) {
+    /// The first check of the caps. The server waits for it before it takes requests, so a
+    /// replica that starts knows the stopped spaces. An error only when not even the stored
+    /// suspensions can be read: the server then does not start.
+    pub async fn first_check(&self) -> Result<()> {
         if let Err(e) = self.enforce(crate::now()).await {
-            tracing::warn!(target: "ruum::usage", error = %e, "the first check of the usage caps failed");
+            self.parts.store.suspensions().await?;
+            tracing::error!(target: "ruum::usage", error = %e,
+                "the first check of the usage caps failed; the stored suspensions hold");
         }
+        Ok(())
+    }
+
+    /// Runs [`Self::pass`] every `every` until the process ends (a serving process), sooner
+    /// after a failed check of the caps.
+    pub async fn run(self: Arc<Self>, every: Duration) {
+        let mut wait = every;
         loop {
-            tokio::time::sleep(every).await;
-            self.pass(crate::now()).await;
+            tokio::time::sleep(wait).await;
+            let ok = self.pass(crate::now()).await;
+            wait = if ok { every } else { every.min(RETRY_CHECK) };
         }
     }
 
