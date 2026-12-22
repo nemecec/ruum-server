@@ -223,6 +223,68 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
     assert_eq!(again.status, 401);
 }
 
+/// Review T-5, PV-4: the page sends the IDs of the records that the reporter saw; a record that
+/// arrives after the preview is not attached and its value is not revealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_attaches_only_the_records_of_the_preview() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let tid = World::tenant_id(&t).unwrap();
+    w.state
+        .services
+        .apps
+        .update_settings(
+            &w.owner_ctx(tid).unwrap(),
+            World::node_id(&a.id).unwrap(),
+            SettingsInput {
+                raw_copy_days: Some(7),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (cookies, _) = signed_in(&w, &u, &host).await;
+    let browse = |order: &str| {
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(
+                &json!({ "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                "template": "Cannot save {order}", "fields": { "order": order } }] }),
+            )
+    };
+    assert_eq!(send(&w, browse("seen-42")).await.status, 202);
+    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let p = send(
+        &w,
+        Req::get(PLATFORM, "/.ruum-report/v1/preview")
+            .header("Cookie", &report)
+            .header("Ruum-Report-Csrf", &csrf),
+    )
+    .await;
+    let id = p.json().unwrap()["records"][0]["id"].clone();
+    assert_eq!(send(&w, browse("unseen-43")).await.status, 202);
+    let filed = file(
+        &w,
+        &report,
+        &csrf,
+        &[
+            ("description", "Saving an order fails"),
+            ("choices", "{\"order\":\"include\"}"),
+            ("records", &json!([id]).to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(filed.status, 201, "{}", filed.text());
+    let reports = w.app_reports(&a).await.unwrap();
+    assert_eq!(reports[0]["records"], 1);
+    let revealed = reports[0]["revealed"].to_string();
+    assert!(
+        revealed.contains("seen-42") && !revealed.contains("unseen-43"),
+        "{revealed}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_apps_limit_reports_per_visitor_and_per_app() {
     let w = World::with(Opts {
@@ -304,6 +366,8 @@ async fn bad_reports_are_refused_without_filing() {
         vec![("description", "x"), ("choices", "{\"a\":\"show\"}")],
         vec![("description", "x"), ("error_reference", "nope")],
         vec![("description", "x"), ("attach_logs", "maybe")],
+        vec![("description", "x"), ("records", "all")],
+        vec![("description", "x"), ("records", "{\"a\":1}")],
     ] {
         let r = file(&w, &report, &csrf, &parts).await;
         assert_eq!(r.status, 422, "{parts:?}: {}", r.text());

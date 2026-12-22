@@ -22,6 +22,8 @@ export type FiledMockReport = {
   description: string
   attachLogs: boolean
   choices: Record<string, string>
+  /** The IDs of the preview records that the page sent. */
+  records: string[] | null
   context: Record<string, unknown> | null
   email: string | null
   errorReference: string | null
@@ -47,6 +49,7 @@ function seedState(): MockReportState {
       records_without_personal_fields: 11,
       records: [
         {
+          id: 'rec-1',
           at: '2026-12-12T10:15:00Z',
           level: 'error',
           template: 'Cannot save plant notes for {email} (order {order_id})',
@@ -56,6 +59,7 @@ function seedState(): MockReportState {
           ],
         },
         {
+          id: 'rec-2',
           at: '2026-12-12T10:14:52Z',
           level: 'warn',
           template: 'Retry request for {phone}',
@@ -216,6 +220,9 @@ export const reportHandlers: HttpHandler[] = [
       }
     }
 
+    const recordsRaw = form.get('records')
+    const records = typeof recordsRaw === 'string' ? (JSON.parse(recordsRaw) as string[]) : null
+
     let context: Record<string, unknown> | null = null
     const contextRaw = form.get('context')
     if (typeof contextRaw === 'string' && contextRaw.length > 0) {
@@ -308,6 +315,7 @@ export const reportHandlers: HttpHandler[] = [
       description: description.trim(),
       attachLogs,
       choices,
+      records,
       context,
       email,
       errorReference,

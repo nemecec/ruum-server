@@ -31,6 +31,7 @@ use crate::authz::{self, Role};
 use crate::error::{ApiError, Error, ErrorCode};
 use crate::nodes::{Node, NodeKind};
 use crate::paging::{Cursor, Page, PageRequest};
+#[cfg(test)]
 use crate::privacy::{Pseudonymizer, SqlValue};
 use crate::runtime::SecretValue;
 use base64::Engine as _;
@@ -1644,8 +1645,10 @@ impl TelemetryService {
                 .map_err(|e| Error::Internal(format!("hidden marker: {e}")))?
         } else {
             let key = self.keys.tenant_key(ctx.tenant).await?;
-            let p = crate::privacy::HmacPseudonymizer::new(app_telemetry_key(&key, app))
-                .pseudonym(&SqlValue::Text(value));
+            let p = classify::person_pseudonym(
+                &crate::privacy::HmacPseudonymizer::new(app_telemetry_key(&key, app)),
+                &AttrValue::Str(value.to_owned()),
+            );
             serde_json::to_value(p).map_err(|e| Error::Internal(format!("pseudonym: {e}")))?
         };
         s.audit

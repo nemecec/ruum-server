@@ -3274,6 +3274,7 @@ mod report_origin {
                     .map(|(a, b)| (a.to_string(), b.to_string()))
                     .collect(),
                 attach_logs: true,
+                records: None,
                 email: None,
                 error_reference: Some("7K3QX9M2AB".into()),
             }
@@ -3357,6 +3358,243 @@ mod report_origin {
             Some("7K3QX9M2AB")
         );
         assert_eq!(issue.content.title, "The order page froze");
+    }
+
+    impl Scene {
+        /// One browser record of `user` in the visit `v_priv2` with a raw copy under `visit`.
+        async fn log(&self, user: &str, visit: Uuid, body: LogBody) -> Vec<RecordId> {
+            let meta = t::BrowserMeta {
+                app_host: None,
+                browser: None,
+                user: user.into(),
+                visit: "v_priv2".into(),
+            };
+            let input = t::BrowserBatchInput {
+                logs: vec![t::BrowserLogInput {
+                    record: LogRecord {
+                        time: crate::now(),
+                        severity: Severity::Error,
+                        body,
+                        attributes: vec![],
+                    },
+                    kind: "error".into(),
+                    route: Some("/orders".into()),
+                    trace_id: None,
+                }],
+                ..Default::default()
+            };
+            let v = Visit::new(self.id, user, visit).unwrap();
+            self.w
+                .s
+                .telemetry
+                .ingest_browser_visit(
+                    &self.w.s,
+                    &self.proof,
+                    &self.id,
+                    &meta,
+                    input,
+                    Arc::new(vec![]),
+                    Some(&v),
+                )
+                .await
+                .unwrap()
+                .1
+        }
+
+        async fn row(
+            &self,
+            filed: &crate::identity::app_sign_in::wire::AppReportFiled,
+        ) -> crate::issues::store::FullReportRow {
+            self.w
+                .s
+                .issues
+                .store()
+                .report_full(self.id.tenant, NodeId(filed.issue_id.expect("a member")))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn member(&self) -> Reporter {
+            Reporter {
+                subject: self.subject(self.w.member).await,
+                user: Some(self.w.member),
+            }
+        }
+    }
+
+    fn order_and_phone(order: &str) -> LogBody {
+        LogBody::Template {
+            template: "Cannot save {order} for {phone}".into(),
+            fields: vec![
+                Attribute::new("order", order),
+                Attribute::new("phone", "5123 4567"),
+            ],
+        }
+    }
+
+    /// Review T-5, PV-4: "Remove" keeps nothing of the value and never makes its encrypted
+    /// original live longer. A field that the reporter may still allow keeps the hold.
+    #[tokio::test]
+    async fn a_removed_field_is_not_held() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let id = Uuid::now_v7();
+        let records = sc.log(&me.subject, id, order_and_phone("order-17")).await;
+        let visit = sc.visit("v_priv2", id, records);
+
+        let report = sc.report(visit.clone(), &[("order", "remove"), ("phone", "remove")]);
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert!(row.raw_copy_hold_until.is_none(), "a removal held the copy");
+        assert_eq!(row.raw_records, json!([]));
+        assert_eq!(row.revealed, json!({}));
+
+        let report = sc.report(visit, &[("order", "remove")]);
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert!(row.raw_copy_hold_until.is_some());
+        assert_eq!(
+            row.raw_records[0]["available_fields"],
+            json!(["fields[1].phone"]),
+            "the locator still names the removed field"
+        );
+    }
+
+    /// Review T-5, PV-4: a choice covers only values that the reporter saw. A record that
+    /// arrives between the preview and the report is not attached, and its value is not shown.
+    #[tokio::test]
+    async fn a_record_after_the_preview_is_not_attached() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let id = Uuid::now_v7();
+        let mut records = sc.log(&me.subject, id, order_and_phone("seen-17")).await;
+        let visit = sc.visit("v_priv2", id, records.clone());
+        let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        let seen: Vec<String> = p.records.iter().filter_map(|r| r.id.clone()).collect();
+        assert_eq!(seen.len(), 1);
+
+        records.extend(sc.log(&me.subject, id, order_and_phone("unseen-99")).await);
+        let mut report = sc.report(sc.visit("v_priv2", id, records), &[("order", "include")]);
+        report.records = Some(seen);
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert_eq!(row.records, 1);
+        let revealed = row.revealed.to_string();
+        assert!(revealed.contains("seen-17"), "{revealed}");
+        assert!(!revealed.contains("unseen-99"), "{revealed}");
+    }
+
+    /// The preview showed a record without its value (the raw copy did not open or its locator
+    /// came later): the record is attached, the value is not covered by the choice.
+    #[tokio::test]
+    async fn a_value_that_the_preview_did_not_show_is_not_revealed() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let id = Uuid::now_v7();
+        let records = sc.log(&me.subject, id, order_and_phone("late-17")).await;
+        let early = sc.visit("v_priv2", id, vec![]);
+        let p = app_reports::preview(&sc.w.s, &early, &me).await.unwrap();
+        assert!(
+            p.records[0]
+                .personal_fields
+                .iter()
+                .all(|f| f.value.is_none())
+        );
+        let mut report = sc.report(sc.visit("v_priv2", id, records), &[("order", "include")]);
+        report.records = Some(p.records.iter().filter_map(|r| r.id.clone()).collect());
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let row = sc.row(&filed).await;
+        assert_eq!(row.records, 1);
+        assert_eq!(row.revealed, json!({}));
+        assert_eq!(row.choices["order"], json!("pseudonymise"));
+        assert!(row.raw_copy_hold_until.is_none());
+    }
+
+    /// Review T-5, PV-4: free text may hold a name that no pattern finds, so the report page
+    /// lists it with its stored text; a server's text is named but never shown to a visitor.
+    #[tokio::test]
+    async fn free_text_counts_as_personal() {
+        let sc = scene(0).await;
+        let me = sc.member().await;
+        let text = "Could not save hours for Mari Tamm";
+        sc.log(&me.subject, Uuid::now_v7(), LogBody::Text(text.into()))
+            .await;
+        let trace = "0af7651916cd43dd8448eb211c80319c";
+        let server = t::StoredLog {
+            source: sc.id,
+            time: crate::now(),
+            severity: Severity::Error,
+            template: None,
+            text: Some("server text about Jaan".into()),
+            fields: vec![],
+            attributes: vec![t::StoredAttribute::text(t::LOG_TRACE_ID, trace)],
+        };
+        let batch = t::ClassifiedBatch {
+            logs: vec![server],
+            ..Default::default()
+        };
+        sc.w.s.telemetry.store().write(&sc.id, batch).await.unwrap();
+        let mut visit = sc.visit("v_priv2", Uuid::now_v7(), vec![]);
+        visit.traces = vec![trace.into()];
+        let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        assert_eq!(p.records_without_personal_fields, 0);
+        assert_eq!(p.records.len(), 2);
+        for r in &p.records {
+            assert_eq!(r.personal_fields[0].field, "text");
+            assert!(r.personal_fields[0].value.is_none());
+        }
+        let shown = serde_json::to_string(&p).unwrap();
+        assert!(shown.contains(text), "{shown}");
+        assert!(!shown.contains("server text"), "{shown}");
+    }
+
+    /// Review T-5, PV-9: the stand-in of a value revealed from a preview report is the one in
+    /// the preview's own record, never the live one of the same person.
+    #[tokio::test]
+    async fn a_preview_report_never_shows_the_live_stand_in() {
+        let mut sc = scene(7).await;
+        let me = sc.member().await;
+        let mut seen = Vec::new();
+        for environment in [Environment::Live, Environment::Preview] {
+            sc.id.environment = environment;
+            let id = Uuid::now_v7();
+            let records = sc
+                .log(&me.subject, id, order_and_phone("kati@example.com"))
+                .await;
+            let mut visit = sc.visit("v_priv2", id, records);
+            visit.environment = match environment {
+                Environment::Live => AppEnv::Live,
+                Environment::Preview => AppEnv::Preview,
+            };
+            let filter = t::TelemetryFilter {
+                environment: Some(environment),
+                ..t::TelemetryFilter::app(sc.id.app)
+            };
+            let stored =
+                sc.w.s
+                    .telemetry
+                    .store()
+                    .read(sc.id.tenant, &filter)
+                    .await
+                    .unwrap();
+            let stored = serde_json::to_value(&stored.logs[0].fields[0]).unwrap();
+            let report = sc.report(visit, &[("order", "include")]);
+            let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+            let row = sc.row(&filed).await;
+            let shown = reports::project_revealed(&row.revealed, false);
+            assert_eq!(shown[0].values.len(), 1);
+            let shown = shown[0].values[0]["id"].as_str().unwrap().to_owned();
+            assert!(
+                stored.to_string().contains(&shown),
+                "{environment:?}: {shown} is not in {stored}"
+            );
+            seen.push(shown);
+        }
+        assert_ne!(
+            seen[0], seen[1],
+            "the preview report shows the live stand-in"
+        );
     }
 
     #[tokio::test]

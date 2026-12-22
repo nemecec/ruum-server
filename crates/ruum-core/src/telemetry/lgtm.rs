@@ -1351,6 +1351,22 @@ impl TelemetryStore for LgtmStore {
             .map(str::to_owned))
     }
 
+    async fn raw_record_source(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<SourceIdentity>> {
+        let f = record.filter(app);
+        Ok(if record.trace_id.is_some() {
+            let spans = self.read_spans(tenant, &f, 1).await?;
+            spans.first().map(|r| r.source)
+        } else {
+            let logs = self.read_logs(tenant, &f, 1).await?;
+            logs.first().map(|r| r.source)
+        })
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let limit = f.limit.unwrap_or(MAX_READ).min(MAX_READ);
         let want = |s: Signal| f.signal.is_none_or(|w| w == s);
