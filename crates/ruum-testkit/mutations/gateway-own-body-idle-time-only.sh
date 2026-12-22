@@ -2,6 +2,6 @@
 # of a body that the gateway reads for itself is a total.
 DESCRIPTION="a byte now and then keeps a body open for ever"
 FILE="crates/ruum-gateway/src/own_bodies.rs"
-PERL='s/timeout_at\(until, data/timeout_at(until.max(Instant::now() + Duration::from_secs(1)), data/'
+PERL='s/match tokio::time::timeout_at\(until,/match tokio::time::timeout_at(until.max(Instant::now() + Duration::from_secs(1)),/'
 TESTS="-p ruum-gateway --test own_bodies"
 PLACEHOLDER=0

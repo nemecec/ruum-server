@@ -47,6 +47,7 @@
 //!   the expired ones, and the cache holds at most [`READY_MAX`] entries (kimi-run12-g1b 3), so
 //!   many deployments that are asked for once each do not grow it without end.
 
+use crate::connections::Warning;
 use crate::core_api::{CoreError, CoreResult};
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -538,7 +539,10 @@ impl SandboxHold {
             global: self.config.global,
         };
         let Some(_slot) = self.held.acquire(q.tenant_id, q.deployment_id, limits) else {
-            tracing::warn!(target: "ruum::gateway", "the hold share of an app or a tenant is full");
+            static WARNING: Warning = Warning::new();
+            if let Some(more) = WARNING.due() {
+                tracing::warn!(target: "ruum::gateway", more, "the hold share of an app or a tenant is full");
+            }
             return Route::Busy;
         };
         let deadline = deadline.min(tokio::time::Instant::now() + self.config.hold);
