@@ -433,6 +433,9 @@ struct Slot {
     /// Until when this process answers `not_running` for the key while its deployment names
     /// this image, which is lost and not rebuilt now ([`ImageLostAnswer::NotRunning`]).
     lost_until: Option<(tokio::time::Instant, Option<String>)>,
+    /// Until when this process starts nothing for the key and answers `starting`: its last
+    /// start failed ([`RestartPolicy::platform`], card SANDBOX-2).
+    failed_until: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -805,6 +808,10 @@ impl SandboxDirectory {
             if matches!(action, Action::Start(_)) && self.inner.healing(&key) {
                 return Ok(UpstreamAnswer::Starting);
             }
+            // Its last start failed a moment ago (card SANDBOX-2): no storm of pods.
+            if matches!(action, Action::Start(_)) && self.inner.start_failed(&key) {
+                return Ok(UpstreamAnswer::Starting);
+            }
             // Its image is lost and not rebuilt now: nothing is asked until the cache ends.
             if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.lost(&key, &row) {
                 return Ok(UpstreamAnswer::NotRunning);
@@ -1103,6 +1110,24 @@ impl Inner {
         slots.entry(*key).or_default().healing_until =
             Some(tokio::time::Instant::now() + HEALING_CACHE);
         Flight::Healing
+    }
+
+    /// Whether a start of the key failed in this process within [`RestartPolicy::platform`]
+    /// (card SANDBOX-2; Kimi review, finding 4). The restart of an ended instance is admitted
+    /// once, so without this a start that always fails makes a pod for every request.
+    fn start_failed(&self, key: &Key) -> bool {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        slots
+            .get(key)
+            .and_then(|s| s.failed_until)
+            .is_some_and(|t| t > tokio::time::Instant::now())
+    }
+
+    fn note_failed_start(&self, key: &Key) -> Flight {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        slots.entry(*key).or_default().failed_until =
+            Some(tokio::time::Instant::now() + self.restarts.platform);
+        Flight::NotRunning
     }
 
     /// Whether the image that `row` names is lost and not rebuilt, as this process last heard
@@ -1493,7 +1518,7 @@ impl Inner {
                     };
                     return (out, None);
                 }
-                return (Flight::NotRunning, None);
+                return (self.note_failed_start(&key), None);
             }
         };
         let started = st.id;
@@ -1655,6 +1680,8 @@ mod tests {
         release: tokio::sync::Notify,
         /// Starts under an ID of its own (a driver that does not honour the chosen ID).
         ignore_ids: std::sync::atomic::AtomicBool,
+        /// Every start under a chosen ID fails (a runtime error).
+        failing_starts: std::sync::atomic::AtomicBool,
         /// A stop of this instance fails (a runtime error).
         failing_stop: Mutex<Option<InstanceId>>,
     }
@@ -1669,6 +1696,7 @@ mod tests {
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
                 ignore_ids: std::sync::atomic::AtomicBool::new(false),
+                failing_starts: std::sync::atomic::AtomicBool::new(false),
                 failing_stop: Mutex::new(None),
             }
         }
@@ -1695,6 +1723,11 @@ mod tests {
             if self.hold_first.swap(false, Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
+            }
+            if self.failing_starts.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Unavailable {
+                    reason: "test fault".into(),
+                });
             }
             if self.ignore_ids.load(Ordering::SeqCst) {
                 return self.inner.start(spec).await;
@@ -2751,6 +2784,47 @@ mod tests {
         tokio::time::sleep_until(restarted + wait + Duration::from_millis(100)).await;
         three.upstream(&q).await.unwrap();
         assert_eq!(starts(), 3, "no restart after the wait");
+    }
+
+    /// Card SANDBOX-2 (Kimi review, finding 4): the restart of a crashed app is admitted once, so
+    /// a start that fails after it must not be tried again by every request.
+    #[tokio::test]
+    async fn a_start_that_fails_is_not_tried_again_at_every_request() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        let wait = Duration::from_millis(1500);
+        let d = w
+            .directory(Some(counting_spec(Arc::new(AtomicUsize::new(0)))))
+            .with_restarts(RestartPolicy {
+                platform: wait,
+                ..RestartPolicy::default()
+            });
+        let q = query(&row, AppEnv::Live);
+        let crashed = w
+            .driver
+            .start(spec_for(identity_of(&row), vec!["exit:1".into()]))
+            .await
+            .unwrap();
+        d.register(a.tenant, crashed.id).await.unwrap();
+        wait_exited(&w.driver, a.tenant, crashed.id).await;
+        w.driver.failing_starts.store(true, Ordering::SeqCst);
+        assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::NotRunning);
+        let failed = tokio::time::Instant::now();
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 2);
+        for _ in 0..10 {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        }
+        assert!(failed.elapsed() < wait, "the machine is too slow");
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 2, "a start storm");
+        w.driver.failing_starts.store(false, Ordering::SeqCst);
+        tokio::time::sleep_until(failed + wait + Duration::from_millis(100)).await;
+        assert!(matches!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
     }
 
     /// Card SANDBOX-2 (RUNTIME-2): an end that the platform caused (here a job limit, which the
