@@ -71,6 +71,17 @@ fn encoded_and_national_values_are_found() {
         ("call 512 3456", "+3725123456", "call *"),
         ("call 5923-4567", "+37259234567", "call *"),
         ("tel 51234567", "+37251234567", "tel *"),
+        ("tel 37251234567", "+37251234567", "tel *"),
+        (
+            "{\n  \"phone\" :\n  \"51234567\"\n}",
+            "+37251234567",
+            "{\n  \"phone\" :\n  \"*\"\n}",
+        ),
+        (
+            "to Mari@XN--E1AFMKFD.XN--P1AI",
+            "mari@xn--e1afmkfd.xn--p1ai",
+            "to *",
+        ),
         ("tel nr: 5123456", "+3725123456", "tel nr: *"),
         (
             r#"{"phone_number":"51234567"}"#,
@@ -131,6 +142,7 @@ fn encoded_secrets_are_hidden_and_win() {
         // A long hex run or a card number as the name of an address.
         ["0123456789abcdef", "0123456789abcdef", "@acme.ee"].concat(),
         "4111111111111111@acme.ee".to_owned(),
+        "bearer+abcdefgh1234@acme.ee".to_owned(),
     ] {
         let (out, counts) = scrub::scrub(&text, &p);
         assert!(counts.hidden >= 1, "{text:?}: {out}");
@@ -201,6 +213,7 @@ fn one_person_has_one_pseudonym() {
             "%2B37251234567",
             "0037251234567",
             "372 5123 4567",
+            "37251234567",
             "5123 4567",
             "51234567",
         ],
@@ -598,4 +611,30 @@ async fn labels_and_addresses_are_personal() {
         url.starts_with("https://shop.example/api/clients/<person "),
         "{url}"
     );
+}
+
+/// A value with a secret in it never gets a raw copy, also when it looks like an address.
+#[test]
+fn an_address_with_a_secret_is_never_captured() {
+    let hex = ["0123456789abcdef", "0123456789abcdef", "@acme.ee"].concat();
+    for (value, kept) in [
+        ("mari@acme.ee".to_owned(), true),
+        ("bearer+abcdefgh1234@acme.ee".to_owned(), false),
+        (hex, false),
+    ] {
+        let mut captured = raw_copy::CapturedBatch::default();
+        classify::classify_batch(
+            &identity(),
+            Batch {
+                logs: vec![text_log(&value)],
+                ..Default::default()
+            },
+            &FieldClasses::new(),
+            &pz(),
+            &SecretMatcher::default(),
+            &Limits::default(),
+            Some(&mut captured),
+        );
+        assert_eq!(captured.logs[0].contains_key("text"), kept, "{value}");
+    }
 }

@@ -385,15 +385,22 @@ export async function previewAppReport(csrfToken: string): Promise<ReportPreview
  * Screenshots and drawings are never attached (the gateway refuses them with `422` today).
  */
 export async function createAppReport(csrfToken: string, input: CreateAppReportInput): Promise<AppReportReceipt> {
+  const seen = input.attachLogs && input.preview ? input.preview.records.map((r) => r.id) : []
+  // Without the IDs (an older server) nobody can tell which values the reporter saw, so none is
+  // shared as it is; the reporter can allow it later.
+  const complete = seen.every((id) => id !== undefined)
   const form = new FormData()
   form.append('description', input.description.trim())
   form.append('attach_logs', input.attachLogs ? 'true' : 'false')
   if (input.attachLogs && input.choices && Object.keys(input.choices).length > 0) {
-    form.append('choices', JSON.stringify(input.choices))
+    const choices = Object.entries(input.choices).map(([field, c]) => [
+      field,
+      c === 'include' && !complete ? 'pseudonymise' : c,
+    ])
+    form.append('choices', JSON.stringify(Object.fromEntries(choices)))
   }
-  if (input.attachLogs && input.preview) {
-    const seen = input.preview.records.map((r) => r.id)
-    if (seen.every((id) => id !== undefined)) form.append('records', JSON.stringify(seen))
+  if (input.attachLogs && input.preview && complete) {
+    form.append('records', JSON.stringify(seen))
   }
   if (input.context && Object.keys(input.context).length > 0) {
     form.append('context', JSON.stringify(input.context))

@@ -81,7 +81,7 @@ impl MemoryDayKeys {
     }
 }
 
-fn deadline(day: Date, days: u32) -> OffsetDateTime {
+pub(super) fn deadline(day: Date, days: u32) -> OffsetDateTime {
     day.midnight().assume_utc() + Duration::days(i64::from(days.min(30)))
 }
 
