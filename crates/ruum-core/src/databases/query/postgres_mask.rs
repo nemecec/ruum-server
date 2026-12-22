@@ -27,8 +27,10 @@
 //!   operation, two wildcards), the class is the strictest class of every column the statement
 //!   names, and at least `personal`.
 //!
-//! `EXPLAIN` gives the plan as text: its column is `normal`. A plan names columns and the
-//! statement's own constants; it holds no row value (the lens views are in the plan).
+//! `EXPLAIN` gives the plan as text: its column is `normal`. A plan holds the constants of the
+//! statement and also those of the views, policies and defaults that it uses, which are text of
+//! the schema and can be real values. So only a person with `manage` runs it
+//! ([`super::rules::catalog_text_refusal`]; deep review 1, SQL-4).
 //!
 //! The classes of the columns come from the column store (card K-1) and the head manifest's
 //! `data_classes`, the stricter of the two ([`ClassMap`]): a column that is in neither counts as

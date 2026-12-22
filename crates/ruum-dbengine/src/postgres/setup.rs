@@ -794,6 +794,9 @@ pub(crate) async fn build_lens_with(
     key: LensKey<'_>,
 ) -> Result<(), EngineError> {
     write_lens_spec(conn, spec).await?;
+    // The rows of children and partitions keep their classes when a parent is read (SQL-3). The
+    // stored spec stays as the platform gave it; every build computes this again.
+    let spec = &spec.with_inheritance(catalog);
     remake_mask_objects(conn, roles, key).await?;
     let mask_name = role_of(roles, RoleKind::Mask);
     let mask = ident(mask_name);

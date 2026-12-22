@@ -11,7 +11,10 @@
 //! `data_classes` through `updateDatabaseManifest` or `restoreVersion` without the store
 //! (review-K-1 C-1, backlog P-1). Taking the stricter of the two keeps that drift on the safe
 //! side: a class that either source has taken back is `personal`, and a `secret` in either
-//! source is `secret`.
+//! source is `secret`. Two rules of inheritance come on top (deep review 1, SQL-3): a column of a
+//! new partition that follows its parent takes the parent's class although the manifest has no key
+//! for it ([`manifest_with_followers`]), and the engine makes a parent as strict as its
+//! descendants when it builds the views (`LensSpec::with_inheritance`).
 //!
 //! # When it runs
 //!
@@ -34,7 +37,7 @@
 
 use super::MaskingRules;
 use crate::databases::DatabaseService;
-use crate::databases::classes::ColumnSync;
+use crate::databases::classes::{ColumnRow, ColumnSync, lens_spec, manifest_with_followers};
 use crate::databases::query::postgres_mask::{parse_class_key, stricter};
 use crate::databases::query::{class_key, manifest_classes, own_schema};
 use crate::error::{Error, Result};
@@ -113,8 +116,10 @@ pub fn stricter_spec(
 #[async_trait]
 impl CatalogSync for StrictSync {
     async fn sync(&self, catalog: &Catalog) -> std::result::Result<LensSpec, EngineError> {
-        let spec = self.columns.sync(catalog).await?;
-        Ok(stricter_spec(self.engine, catalog, spec, &self.manifest))
+        let rows = self.columns.sync_rows(catalog).await?;
+        let spec = lens_spec(&rows);
+        let manifest = manifest_with_followers(&rows, &self.manifest);
+        Ok(stricter_spec(self.engine, catalog, spec, &manifest))
     }
 }
 
@@ -124,7 +129,7 @@ impl CatalogSync for StrictSync {
 /// does not name as `personal`).
 pub struct StoredSync {
     engine: EngineKind,
-    spec: LensSpec,
+    rows: Vec<ColumnRow>,
     manifest: HashMap<String, DataClass>,
 }
 
@@ -134,8 +139,8 @@ impl CatalogSync for StoredSync {
         Ok(stricter_spec(
             self.engine,
             catalog,
-            self.spec.clone(),
-            &self.manifest,
+            lens_spec(&self.rows),
+            &manifest_with_followers(&self.rows, &self.manifest),
         ))
     }
 }
@@ -150,7 +155,7 @@ pub async fn stored_sync(
     let rows = svc.deps().columns.list(tenant, node).await?;
     Ok(StoredSync {
         engine,
-        spec: crate::databases::classes::lens_spec(&rows),
+        rows,
         manifest: head_classes(svc, tenant, node).await?,
     })
 }
@@ -387,6 +392,7 @@ mod tests {
                 columns: vec![col("a"), col("b"), col("c"), col("d")],
                 primary_key: vec![],
                 foreign_keys: vec![],
+                parents: vec![],
             }],
         };
         let r = |c: &str| ColumnRef {

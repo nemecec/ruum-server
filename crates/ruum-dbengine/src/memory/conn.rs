@@ -443,6 +443,7 @@ fn table(conn: &Connection, name: &str, kind: &str) -> Result<CatalogTable, Engi
         columns,
         primary_key: pk.into_iter().map(|(_, n)| n).collect(),
         foreign_keys,
+        parents: Vec::new(),
     })
 }
 

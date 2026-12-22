@@ -3695,6 +3695,7 @@ mod tests {
                 type_oid: 25,
                 definition: None,
             }),
+            parents: vec![],
         }];
         let mut columns = plan(&[], &live, now).rows;
         columns[0].unconfirmed_reason = None;

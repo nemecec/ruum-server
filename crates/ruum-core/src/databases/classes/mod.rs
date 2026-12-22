@@ -25,6 +25,14 @@
 //!   column name, and a changed declared type counts as `retyped`. The SQLite resets that come
 //!   from parsing the DDL the platform runs (a rename or a table rebuild, decision 0004-5 b)
 //!   come with the SQLite DDL paths (cards D-2 and E-3).
+//! - **A parent shows its children's rows** (deep review 1, SQL-3). On Postgres a read of a table
+//!   returns the rows of its inheritance children and partitions too, so the class that a reader
+//!   gets for a column of a parent is the strictest of its own and of the same column in every
+//!   descendant, also while a descendant's column is unconfirmed ([`resolved_classes`]). A column
+//!   that was born with its relation as a child (`PARTITION OF`, `INHERITS`) or came with a new
+//!   column of the parent follows the class of the parent while no person confirmed it
+//!   ([`ColumnRow::follows_parent`]), so a new partition of a published table hides nothing. A
+//!   table that existed before and is attached later keeps its own classes.
 //! - **`data_classes` stays equal to the confirmed classes** (wave 4 decision 2). A reset
 //!   removes the key from the head manifest's `data_classes` with a new manifest version by the
 //!   system ([`system_actor`]); so does a key that names no live column. Each sync computes the
@@ -79,6 +87,7 @@ use crate::providers::ApplyManifestRequest;
 use async_trait::async_trait;
 use ruum_dbengine::{
     Catalog, CatalogSync, ColumnIdentity, ColumnRef, DataClass, EngineError, EngineKind, LensSpec,
+    raise_classes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -219,6 +228,12 @@ pub struct ColumnRow {
     pub unconfirmed_reason: Option<UnconfirmedReason>,
     pub suggestion: Option<Suggestion>,
     pub confirmed: Option<Confirmation>,
+    /// The `rel_oid`s of the direct parents of the column's table (Postgres inheritance and
+    /// partitions), in OID order.
+    pub parents: Vec<u32>,
+    /// The column was born as a column of a child table: while it is unconfirmed it has the
+    /// class of the same column of its parents ([`resolved_classes`]).
+    pub follows_parent: bool,
     /// The column is gone from the engine.
     pub dropped_at: Option<OffsetDateTime>,
     pub first_seen_at: OffsetDateTime,
@@ -230,13 +245,85 @@ impl ColumnRow {
     }
 }
 
-/// The effective class of a column: its confirmed class, else `personal` (unconfirmed counts as
-/// `personal`, design 8.5).
+/// The effective class of a column on its own: its confirmed class, else `personal` (unconfirmed
+/// counts as `personal`, design 8.5). What a reader of the table gets can be stricter (a parent
+/// of other tables) or the class of the parent (a new partition): [`resolved_classes`].
 pub fn effective_class(row: &ColumnRow) -> DataClass {
     row.confirmed
         .as_ref()
         .map(|c| c.class)
         .unwrap_or(DataClass::Personal)
+}
+
+/// The class of every live column as the lens and the query API take it (deep review 1, SQL-3).
+///
+/// 1. The column's own class: confirmed, else `personal`. With the head `manifest`, the stricter
+///    of the two; a confirmed column whose key the manifest lacks is `personal` (review-K-1 C-1).
+/// 2. An unconfirmed column that follows its parents ([`ColumnRow::follows_parent`]) has the
+///    strictest class of the same column of its parents instead of `personal`.
+/// 3. A column of a parent is at least as strict as the same column of every descendant, because
+///    a read of the parent returns the descendants' rows.
+pub fn resolved_classes(
+    rows: &[ColumnRow],
+    manifest: Option<&HashMap<String, DataClass>>,
+) -> Vec<(ColumnRef, DataClass)> {
+    let live: Vec<&ColumnRow> = rows.iter().filter(|r| r.is_live()).collect();
+    let places: HashMap<(u32, &str), usize> = live
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            r.identity
+                .map(|id| ((id.rel_oid, r.column.column.as_str()), i))
+        })
+        .collect();
+    // The same column of the direct parents of each column.
+    let above: Vec<Vec<usize>> = live
+        .iter()
+        .map(|r| {
+            r.parents
+                .iter()
+                .filter_map(|p| places.get(&(*p, r.column.column.as_str())).copied())
+                .collect()
+        })
+        .collect();
+    let mut down: Vec<Vec<usize>> = vec![Vec::new(); live.len()];
+    let mut classes = Vec::with_capacity(live.len());
+    for (i, r) in live.iter().enumerate() {
+        let key = manifest.and_then(|m| m.get(&data_class_key(&r.column)).copied());
+        let follows = r.confirmed.is_none() && r.follows_parent && !above[i].is_empty();
+        classes.push(if follows {
+            for parent in &above[i] {
+                down[*parent].push(i);
+            }
+            key.unwrap_or(DataClass::Normal)
+        } else {
+            let missing = match (&r.confirmed, manifest) {
+                (Some(_), None) => DataClass::Normal,
+                _ => DataClass::Personal,
+            };
+            effective_class(r).stricter(key.unwrap_or(missing))
+        });
+    }
+    raise_classes(&mut classes, &down);
+    raise_classes(&mut classes, &above);
+    live.iter()
+        .zip(classes)
+        .map(|(r, class)| (r.column.clone(), class))
+        .collect()
+}
+
+/// `manifest` (the `data_classes` of a database) with the class of every live column whose key it
+/// lacks ([`resolved_classes`]). The steps that take a missing key as `personal` then keep the
+/// class of a column that follows its parent; every other missing key is `personal` here too.
+pub fn manifest_with_followers(
+    rows: &[ColumnRow],
+    manifest: &HashMap<String, DataClass>,
+) -> HashMap<String, DataClass> {
+    let mut out = manifest.clone();
+    for (column, class) in resolved_classes(rows, Some(manifest)) {
+        out.entry(data_class_key(&column)).or_insert(class);
+    }
+    out
 }
 
 /// The `data_classes` key of a column: `<schema>.<table>.<column>`, each part quoted as in SQL
@@ -272,6 +359,8 @@ pub struct LiveColumn {
     pub column: ColumnRef,
     pub data_type: String,
     pub identity: Option<ColumnIdentity>,
+    /// The direct parents of its table ([`ruum_dbengine::CatalogTable::parents`]).
+    pub parents: Vec<u32>,
 }
 
 /// The columns of `catalog` in `schema` (every relation: tables, views, materialized views,
@@ -290,6 +379,7 @@ pub fn live_columns(catalog: &Catalog, schema: &str) -> Vec<LiveColumn> {
                 },
                 data_type: c.data_type.clone(),
                 identity: c.identity,
+                parents: t.parents.clone(),
             })
         })
         .collect()
@@ -322,12 +412,18 @@ pub struct SyncOutcome {
     /// The rows of the store changed (also a type text or an identity that moved without a
     /// change of class).
     pub rows_changed: bool,
+    /// A table got or lost a parent (`INHERIT`, `ATTACH PARTITION`, ...), so the classes of the
+    /// parent can change although no column did (SQL-3).
+    pub parents_changed: bool,
 }
 
 impl SyncOutcome {
-    /// The classes changed: a column came, was reset or went.
+    /// The classes changed: a column came, was reset or went, or a table got or lost a parent.
     pub fn classes_changed(&self) -> bool {
-        !self.new.is_empty() || !self.reset.is_empty() || !self.dropped.is_empty()
+        !self.new.is_empty()
+            || !self.reset.is_empty()
+            || !self.dropped.is_empty()
+            || self.parents_changed
     }
 }
 
@@ -421,9 +517,62 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
             matched[i] = Some((j, false));
         }
     }
+    // Which columns follow the class of their parents (module docs, SQL-3): a column that is new
+    // in a relation that was a child from the first sync that saw it, or that has the same
+    // parents as before (a new column of the parent). A relation that was here before with other
+    // parents was attached (or moved) later: its columns do not follow.
+    let known: HashMap<u32, &Vec<u32>> = existing
+        .iter()
+        .filter(|r| r.is_live())
+        .filter_map(|r| r.identity.map(|i| (i.rel_oid, &r.parents)))
+        .collect();
+    let places: HashMap<(u32, &str), i16> = live
+        .iter()
+        .filter_map(|l| {
+            l.identity
+                .map(|i| ((i.rel_oid, l.column.column.as_str()), i.attnum))
+        })
+        .collect();
+    let names_before: HashMap<(u32, i16), &str> = existing
+        .iter()
+        .filter(|r| r.is_live())
+        .filter_map(|r| {
+            r.identity
+                .map(|i| ((i.rel_oid, i.attnum), r.column.column.as_str()))
+        })
+        .collect();
+    // Whether the column of each parent that `l` stands for now is the one that `old` stood for.
+    // A child that was detached, got other column names and was attached again in one migration
+    // has the same parents, but its values are under another column of them.
+    let same_in_parents = |old: &ColumnRow, l: &LiveColumn| {
+        l.parents.iter().all(|p| {
+            places
+                .get(&(*p, l.column.column.as_str()))
+                .is_none_or(|attnum| {
+                    names_before.get(&(*p, *attnum)) == Some(&old.column.column.as_str())
+                })
+        })
+    };
+    let follows = |l: &LiveColumn, m: &Option<(usize, bool)>| -> bool {
+        let Some(id) = l.identity else { return false };
+        let in_parent = l
+            .parents
+            .iter()
+            .any(|p| places.contains_key(&(*p, l.column.column.as_str())));
+        in_parent
+            && match m {
+                Some((j, true)) => {
+                    existing[*j].follows_parent
+                        && existing[*j].parents == l.parents
+                        && same_in_parents(&existing[*j], l)
+                }
+                _ => known.get(&id.rel_oid).is_none_or(|p| **p == l.parents),
+            }
+    };
     let mut outcome = SyncOutcome::default();
     let mut rows: Vec<ColumnRow> = Vec::with_capacity(existing.len().max(live.len()));
     for (l, m) in live.iter().zip(&matched) {
+        let follows_parent = follows(l, m);
         let fresh = |reason: UnconfirmedReason, first_seen_at: OffsetDateTime| ColumnRow {
             column: l.column.clone(),
             data_type: l.data_type.clone(),
@@ -431,6 +580,8 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
             unconfirmed_reason: Some(reason),
             suggestion: rule_suggestion(&l.column.column, now),
             confirmed: None,
+            parents: l.parents.clone(),
+            follows_parent,
             dropped_at: None,
             first_seen_at,
         };
@@ -471,9 +622,15 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
                         if row.data_type != l.data_type || row.identity != l.identity {
                             outcome.rows_changed = true;
                         }
+                        if row.parents != l.parents || row.follows_parent != follows_parent {
+                            outcome.rows_changed = true;
+                            outcome.parents_changed = true;
+                        }
                         row.column = l.column.clone();
                         row.data_type = l.data_type.clone();
                         row.identity = l.identity;
+                        row.parents = l.parents.clone();
+                        row.follows_parent = follows_parent;
                         rows.push(row);
                     }
                     Some(reason) => {
@@ -509,14 +666,10 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
     Plan { rows, outcome }
 }
 
-/// The lens of the rows: the effective class of every live column.
+/// The lens of the rows: the class of every live column ([`resolved_classes`]).
 pub fn lens_spec(rows: &[ColumnRow]) -> LensSpec {
     LensSpec {
-        columns: rows
-            .iter()
-            .filter(|r| r.is_live())
-            .map(|r| (r.column.clone(), effective_class(r)))
-            .collect(),
+        columns: resolved_classes(rows, None),
     }
 }
 
@@ -874,7 +1027,8 @@ pub struct DatabaseColumn {
     pub column: String,
     #[serde(rename = "type")]
     pub data_type: String,
-    /// The effective class (`personal` while unconfirmed).
+    /// The class that a reader of the table gets ([`resolved_classes`]; `personal` while
+    /// unconfirmed, except for a column that follows its parent table).
     pub data_class: DataClass,
     pub confirmed_class: Option<DataClass>,
     pub confirmed_by: Option<UserId>,
@@ -886,14 +1040,21 @@ pub struct DatabaseColumn {
 }
 
 impl DatabaseColumn {
-    fn of(row: &ColumnRow, names: &HashMap<uuid::Uuid, String>) -> Self {
+    fn of(
+        row: &ColumnRow,
+        names: &HashMap<uuid::Uuid, String>,
+        classes: &HashMap<ColumnRef, DataClass>,
+    ) -> Self {
         let confirmed_by = row.confirmed.as_ref().map(|c| c.by);
         Self {
             schema: row.column.schema.clone(),
             table: row.column.table.clone(),
             column: row.column.column.clone(),
             data_type: row.data_type.clone(),
-            data_class: effective_class(row),
+            data_class: classes
+                .get(&row.column)
+                .copied()
+                .unwrap_or_else(|| effective_class(row)),
             confirmed_class: row.confirmed.as_ref().map(|c| c.class),
             confirmed_by,
             confirmed_by_display_name: confirmed_by.and_then(|u| names.get(&u.0).cloned()),
@@ -1009,25 +1170,33 @@ pub struct ColumnSync {
 #[async_trait]
 impl CatalogSync for ColumnSync {
     async fn sync(&self, catalog: &Catalog) -> std::result::Result<LensSpec, EngineError> {
+        Ok(lens_spec(&self.sync_rows(catalog).await?))
+    }
+}
+
+impl ColumnSync {
+    /// [`CatalogSync::sync`] with the rows of the database after the sync as the answer.
+    pub(crate) async fn sync_rows(
+        &self,
+        catalog: &Catalog,
+    ) -> std::result::Result<Vec<ColumnRow>, EngineError> {
         match self
             .service
             .sync_catalog(self.tenant, self.node, self.schema, catalog)
             .await
         {
-            Ok((spec, outcome)) => {
+            Ok((rows, outcome)) => {
                 if outcome.classes_changed() {
                     self.changed.store(true, Ordering::SeqCst);
                 }
-                Ok(spec)
+                Ok(rows)
             }
             Err(e) => Err(EngineError::CatalogSync(
                 crate::providers::store::error_text(&e),
             )),
         }
     }
-}
 
-impl ColumnSync {
     /// Whether a sync of this value changed the classes.
     pub fn changed(&self) -> bool {
         self.changed.load(Ordering::SeqCst)
@@ -1084,14 +1253,14 @@ impl DatabaseService {
     }
 
     /// Records `catalog` (the schema `schema` only) in the store and removes the stale keys of
-    /// `data_classes`. Returns the lens and what changed. Calls no `classes_changed`.
+    /// `data_classes`. Returns the rows and what changed. Calls no `classes_changed`.
     async fn sync_catalog(
         &self,
         tenant: TenantId,
         node: NodeId,
         schema: &str,
         catalog: &Catalog,
-    ) -> Result<(LensSpec, SyncOutcome)> {
+    ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let live = live_columns(catalog, schema);
         let unfit = live.iter().filter(|l| !fits_store(&l.column)).count();
         if unfit > 0 {
@@ -1117,7 +1286,7 @@ impl DatabaseService {
                 "could not remove reset classes from the manifest"
             );
         }
-        Ok((lens_spec(&rows), outcome))
+        Ok((rows, outcome))
     }
 
     /// Reads the engine catalog of a database and syncs it ([`ColumnSync`]); calls
@@ -1340,10 +1509,12 @@ impl DatabaseService {
             None
         };
         let names = self.column_names(ctx.tenant, &items).await?;
+        let classes: HashMap<ColumnRef, DataClass> =
+            resolved_classes(&rows, None).into_iter().collect();
         Ok(Page {
             items: items
                 .into_iter()
-                .map(|r| DatabaseColumn::of(r, &names))
+                .map(|r| DatabaseColumn::of(r, &names, &classes))
                 .collect(),
             next_cursor,
         })
@@ -1421,9 +1592,11 @@ impl DatabaseService {
             .filter_map(|(c, _, _)| rows.iter().find(|r| r.is_live() && &r.column == c))
             .collect();
         let names = self.column_names(ctx.tenant, &picked).await?;
+        let classes: HashMap<ColumnRef, DataClass> =
+            resolved_classes(&rows, None).into_iter().collect();
         Ok(picked
             .into_iter()
-            .map(|r| DatabaseColumn::of(r, &names))
+            .map(|r| DatabaseColumn::of(r, &names, &classes))
             .collect())
     }
 

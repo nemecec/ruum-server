@@ -50,7 +50,9 @@
 //!
 //! The parse runs on a thread with a large stack: a hostile statement of 100 000 characters can
 //! nest deeply (a long chain of operators), and both the parse and the drop of its syntax tree
-//! recurse.
+//! recurse. A thread cannot be stopped, so the work of the parser is bounded before it starts:
+//! every parse of a tenant's SQL goes through [`parse_sql`] or checks [`parse_work_is_bounded`]
+//! first (deep review 1, SQL-1).
 
 use crate::error::ErrorCode;
 use ruum_dbengine::EngineKind;
@@ -188,6 +190,76 @@ fn dialect(engine: EngineKind) -> Box<dyn Dialect> {
     }
 }
 
+/// The most work, in tokens that the parser reads, of one statement (see
+/// [`parse_work_is_bounded`]). Provisional: it is well above the 100 000 characters that a query
+/// may have with three levels of nested `IN (...)`.
+const PARSE_WORK_LIMIT: u64 = 500_000;
+/// A longer text (a migration) may cost this many reads of each token.
+const PARSE_WORK_PER_TOKEN: u64 = 8;
+
+/// Whether the parser can read `tokens` in bounded time (deep review 1, SQL-1).
+///
+/// `sqlparser` 0.63 parses the text in `IN ( ... )` as a query first and, when that fails, once
+/// more as a list; `POSITION ( ... )` first in its `IN` form and once more as a function call. It
+/// keeps no memory of the failed attempt, so each nested level doubles the work: 22 levels in 500
+/// characters are four million parses, on a thread that nothing can stop. This counts the reads
+/// in the worst case: a token below `n` such parentheses is read `2^n` times. The other
+/// speculative parses of 0.63 remember their failures (`failed_*_positions`) or fail before they
+/// read a nested expression; check them again at every update of `sqlparser`.
+pub(crate) fn parse_work_is_bounded(tokens: &[Token]) -> bool {
+    // One entry per open parenthesis: whether its content can be parsed twice.
+    let mut open: Vec<bool> = Vec::new();
+    let mut doublings: u32 = 0;
+    let mut twice = false;
+    let mut count: u64 = 0;
+    let mut work: u64 = 0;
+    for t in tokens {
+        if matches!(t, Token::Whitespace(_) | Token::EOF) {
+            continue;
+        }
+        count += 1;
+        work = work.saturating_add(1u64.checked_shl(doublings).unwrap_or(u64::MAX));
+        match t {
+            Token::LParen => {
+                open.push(twice);
+                doublings += u32::from(twice);
+            }
+            Token::RParen => {
+                if open.pop() == Some(true) {
+                    doublings -= 1;
+                }
+            }
+            _ => {}
+        }
+        twice = matches!(t, Token::Word(w) if w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("in") || w.value.eq_ignore_ascii_case("position")));
+    }
+    work <= PARSE_WORK_LIMIT.max(count.saturating_mul(PARSE_WORK_PER_TOKEN))
+}
+
+/// The refusal of a statement over [`parse_work_is_bounded`].
+fn too_nested() -> Refusal {
+    Refusal::not_allowed(
+        "the statement nests too many IN (...) or POSITION (...) expressions for the server to \
+         check it",
+        Some("use a join, or fewer levels of nested IN (...)"),
+    )
+}
+
+/// The syntax tree of a tenant's SQL. The only way to parse it outside [`analyze`]: the work of
+/// the parser is checked first ([`parse_work_is_bounded`]).
+pub(crate) fn parse_sql(engine: EngineKind, sql: &str) -> Result<Vec<Statement>, Refusal> {
+    let dialect = dialect(engine);
+    let tokens = Tokenizer::new(&*dialect, sql)
+        .with_unescape(false)
+        .tokenize()
+        .map_err(|_| unparsed())?;
+    if !parse_work_is_bounded(&tokens) {
+        return Err(too_nested());
+    }
+    Parser::parse_sql(&*dialect, sql).map_err(|_| unparsed())
+}
+
 fn unparsed() -> Refusal {
     Refusal::not_allowed(
         "the server could not parse the statement, and it runs only statements that it can check",
@@ -213,6 +285,12 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
             };
         }
     };
+    if !parse_work_is_bounded(&tokens) {
+        return Analysis {
+            verdict: Err(too_nested()),
+            normalized: UNPARSED.to_string(),
+        };
+    }
     let parsed = Parser::parse_sql(&*dialect, sql).ok();
     let normalized = match &parsed {
         Some(_) => normalize_tokens(engine, &tokens),
@@ -867,6 +945,9 @@ const CATALOG_TEXT_NAMES: &[&str] = &[
     "pg_user_mapping",
     "pg_user_mappings",
     "pg_views",
+    // The bounds of a partition: raw values of the partition key (deep review 1, SQL-8). Whole
+    // rows of `pg_class` hold them too: `reads_whole_pg_class`.
+    "relpartbound",
     // Functions.
     "col_description",
     "enum_first",
@@ -890,6 +971,17 @@ const CATALOG_TEXT_NAMES: &[&str] = &[
     "pg_sequence_last_value",
     "pg_sequence_parameters",
     "shobj_description",
+];
+
+/// The names that show the running statements of other callers, with their literals, or end them
+/// (deep review 1, SQL-5): every caller of a kind shares one role of the engine, and Postgres
+/// shows and lets a role end the sessions of the same role.
+const SESSION_NAMES: &[&str] = &[
+    "pg_cancel_backend",
+    "pg_stat_activity",
+    "pg_stat_get_activity",
+    "pg_stat_get_backend_activity",
+    "pg_terminate_backend",
 ];
 
 /// The views of `information_schema` that show such text (`column_default`,
@@ -919,6 +1011,10 @@ const INFORMATION_SCHEMA_TEXT: &[&str] = &[
 /// show them as they are. `None` for SQLite, and when the statement names none of them. Like
 /// the other rules this is a check of names (a first line): a view of the database's own over
 /// the catalog is a relation of `public`, whose columns are masked by their classes.
+///
+/// Also refused, with the same hint: `EXPLAIN` (deep review 1, SQL-4: a plan prints the constants
+/// of the views, policies and defaults that the statement uses, which are the same text), the
+/// names of [`SESSION_NAMES`], and whole rows of `pg_class` ([`reads_whole_pg_class`]).
 pub fn catalog_text_refusal(engine: EngineKind, sql: &str) -> Option<Refusal> {
     if engine != EngineKind::Postgres {
         return None;
@@ -941,9 +1037,30 @@ pub fn catalog_text_refusal(engine: EngineKind, sql: &str) -> Option<Refusal> {
             Some(HINT_CATALOG_TEXT),
         ))
     };
+    // An empty statement before it (`; explain ...`) is not counted, so skip the semicolons.
+    let first = sig.iter().find(|t| !matches!(t, Token::SemiColon));
+    if keyword(first).as_deref() == Some("EXPLAIN") {
+        return Some(Refusal::not_allowed(
+            "EXPLAIN shows the constants of the views, policies and defaults that a statement \
+             uses, which can hold real values: only a person with manage on the database runs it",
+            Some(HINT_CATALOG_TEXT),
+        ));
+    }
+    if reads_whole_pg_class(&sig) {
+        return refusal("a whole row of pg_class");
+    }
     for (i, t) in sig.iter().enumerate() {
         let Token::Word(w) = t else { continue };
         let lower = w.value.to_ascii_lowercase();
+        if SESSION_NAMES.contains(&lower.as_str()) {
+            return Some(Refusal::not_allowed(
+                format!(
+                    "{lower} shows or ends the statements of other callers: only a person with \
+                     manage on the database uses it"
+                ),
+                Some(HINT_CATALOG_TEXT),
+            ));
+        }
         let dump = ["table_to_xml", "schema_to_xml", "database_to_xml"]
             .iter()
             .any(|p| lower.starts_with(p));
@@ -961,6 +1078,107 @@ pub fn catalog_text_refusal(engine: EngineKind, sql: &str) -> Option<Refusal> {
         }
     }
     None
+}
+
+/// Whether a statement that names `pg_class` can read a whole row of it, which holds the raw
+/// bounds of a partition (`relpartbound`): a wildcard, `TABLE pg_class`, an alias (or the name
+/// itself) used without a column after it, or an alias with a column list. A check of tokens that
+/// refuses too much rather than too little; `count(*)` and a product of a column are fine.
+fn reads_whole_pg_class(sig: &[&Token]) -> bool {
+    let word = |i: usize| match sig.get(i) {
+        Some(Token::Word(w)) => Some(w.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    let is_period = |i: usize| matches!(sig.get(i), Some(Token::Period));
+    // The places of the name, and its aliases with the place where each is declared.
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for i in 0..sig.len() {
+        if word(i).as_deref() != Some("pg_class") || is_period(i + 1) {
+            continue;
+        }
+        // The word before the (qualified) name.
+        let start = if i >= 2 && is_period(i - 1) { i - 2 } else { i };
+        let before = start.checked_sub(1).and_then(word);
+        let in_table_place = matches!(before.as_deref(), Some("from" | "join" | "only"))
+            || (start > 0
+                && matches!(sig.get(start - 1), Some(Token::Comma))
+                && comma_of_from(sig, start - 1));
+        if !in_table_place {
+            return true;
+        }
+        let mut at = i + 1;
+        if word(at).as_deref() == Some("as") {
+            at += 1;
+        }
+        match keyword(sig.get(at)).as_deref() {
+            // No alias: the next clause, or the end.
+            Some(
+                "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "NATURAL" | "ON"
+                | "USING" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH" | "UNION"
+                | "INTERSECT" | "EXCEPT" | "WINDOW" | "FOR" | "TABLESAMPLE",
+            ) => {}
+            _ => {
+                if let Some(alias) = word(at) {
+                    if matches!(sig.get(at + 1), Some(Token::LParen)) {
+                        return true;
+                    }
+                    names.push((alias, at));
+                }
+            }
+        }
+        names.push(("pg_class".to_string(), i));
+    }
+    if names.is_empty() {
+        return false;
+    }
+    let declared = |i: usize| names.iter().any(|(_, at)| *at == i);
+    (0..sig.len()).any(|i| match sig[i] {
+        Token::Mul => {
+            let count = i >= 2
+                && matches!(sig[i - 1], Token::LParen)
+                && word(i - 2).as_deref() == Some("count");
+            let operand = i >= 1
+                && match sig[i - 1] {
+                    Token::Word(_) => !matches!(
+                        keyword(sig.get(i - 1)).as_deref(),
+                        Some("SELECT" | "ALL" | "DISTINCT")
+                    ),
+                    Token::Number(..) | Token::RBracket => true,
+                    _ => false,
+                };
+            !count && !operand
+        }
+        // A column of the same name after a period (`x.c`) is not the row.
+        Token::Word(_) => {
+            !declared(i)
+                && !is_period(i + 1)
+                && !(i >= 1 && is_period(i - 1))
+                && names.iter().any(|(n, _)| Some(n) == word(i).as_ref())
+        }
+        _ => false,
+    })
+}
+
+/// Whether the comma at `comma` separates the tables of a `FROM`: going back at the same depth,
+/// the first word of a clause is `FROM` or `JOIN`.
+fn comma_of_from(sig: &[&Token], comma: usize) -> bool {
+    let mut depth = 0u32;
+    for i in (0..comma).rev() {
+        match sig[i] {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return false,
+            Token::LParen => depth -= 1,
+            Token::Word(_) if depth == 0 => match keyword(sig.get(i)).as_deref() {
+                Some("FROM" | "JOIN") => return true,
+                Some("SELECT" | "WHERE" | "BY" | "HAVING" | "VALUES" | "RETURNING" | "SET") => {
+                    return false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
 }
 
 // ------------------------------------------------------------------------- migrations
@@ -1035,7 +1253,8 @@ const TEXT_QUERY_FUNCTIONS: &[&str] = &[
 /// body that names `pg_attrdef` are refused. Refused: the names of [`CATALOG_TEXT_NAMES`],
 /// `information_schema` followed by a view of [`INFORMATION_SCHEMA_TEXT`], the
 /// `table_to_xml*`/`schema_to_xml*`/`database_to_xml*` functions, the functions of
-/// [`TEXT_QUERY_FUNCTIONS`], and dynamic SQL in a body (`EXECUTE` inside a string or body that
+/// [`TEXT_QUERY_FUNCTIONS`], the names of [`SESSION_NAMES`], the word `explain` in a string or
+/// body (a plan shows the constants of views and policies), and dynamic SQL in a body (`EXECUTE` inside a string or body that
 /// is not `EXECUTE FUNCTION` / `EXECUTE PROCEDURE` of a trigger), whose text a check of names
 /// cannot see. Like the other rules this is a check of names: a function that the source
 /// already had and that runs text as SQL is not seen (backlog D2-8). Escapes that hide a
@@ -1108,9 +1327,14 @@ pub fn migration_catalog_text_refusal(engine: EngineKind, up: &str) -> Option<(u
             let dump = ["table_to_xml", "schema_to_xml", "database_to_xml"]
                 .iter()
                 .any(|p| w.starts_with(p));
+            // `for r in explain select ...` in a body reads a plan, which holds the constants of
+            // the views and policies (SQL-4). A string that holds the word counts too.
+            let plan = *in_body && w == "explain";
             if CATALOG_TEXT_NAMES.contains(&w.as_str())
+                || SESSION_NAMES.contains(&w.as_str())
                 || TEXT_QUERY_FUNCTIONS.contains(&w.as_str())
                 || dump
+                || plan
             {
                 return Some((n, refusal(w.clone())));
             }
@@ -1360,7 +1584,7 @@ fn check_public_query_here(
         .tokenize()
         .map_err(|_| unparsed())?;
     let sig = significant(&tokens);
-    let parsed = Parser::parse_sql(&*dialect, sql).map_err(|_| unparsed())?;
+    let parsed = parse_sql(engine, sql)?;
     let [statement] = parsed.as_slice() else {
         return Err(Refusal::validation(
             "send one statement per call",
@@ -1513,6 +1737,13 @@ mod migration_tests {
         refused("insert into sink select table_to_xml('people', true, true, '')::text");
         refused("insert into sink select column_default from information_schema.columns");
         refused("do $$ begin perform 1 from information_schema.routines; end $$");
+        // A plan and the statements of other sessions (deep review 1, SQL-4 and SQL-5).
+        refused(
+            "do $$ declare r record; begin for r in explain (verbose) select * from vip loop \
+             insert into sink values (r.\"QUERY PLAN\"); end loop; end $$",
+        );
+        refused("insert into sink select query from pg_stat_activity");
+        refused("insert into sink select relpartbound::text from pg_class");
         // Escaped names and strings (review of D-2 landing, run 17, 1).
         refused(
             "do $$ begin insert into sink(id, v) select 1, U&\"\\0070g_get_expr\"(adbin, adrelid) \
@@ -1669,6 +1900,33 @@ mod tests {
             "select schema_to_xml('pg_catalog', true, false, '')",
             "select database_to_xmlschema(true, false, '')",
             "select table_to_xml('pg_catalog.pg_proc'::regclass, true, false, '')",
+            // Deep review 1, SQL-4: a plan holds the constants of views, policies and defaults.
+            "explain select * from vip",
+            "EXPLAIN (verbose, costs off) select * from vip",
+            "/* x */ explain analyze select * from vip",
+            "; explain select * from vip",
+            ";;/* x */ explain select * from vip;",
+            "explain (verbose) insert into plants (id) values (1)",
+            // SQL-5: the statements and the sessions of other callers.
+            "select query from pg_stat_activity",
+            "select pg_terminate_backend(pid) from pg_catalog.pg_stat_get_activity(null)",
+            "select pg_cancel_backend(1)",
+            // SQL-8: the bounds of a partition, also in a whole row of `pg_class`.
+            "select relname, relpartbound::text from pg_class where relispartition",
+            "select c.\"relpartbound\" from pg_class c",
+            "select * from pg_class",
+            "select distinct * from pg_catalog.pg_class",
+            "select 1, * from pg_class",
+            "select c.* from pg_class c",
+            "select c from pg_class c",
+            "select c::text from pg_catalog.pg_class as c where c.relispartition",
+            "select row_to_json(c) from pg_namespace n join pg_class c on c.relnamespace = n.oid",
+            "select pg_class from pg_class",
+            "select 1, pg_class from pg_class",
+            "select (pg_class) from pg_class",
+            "select x.c from (select c from pg_class c) x",
+            "select z from pg_class c(a, b, z)",
+            "table pg_class",
         ] {
             let r =
                 catalog_text_refusal(PG, text).unwrap_or_else(|| panic!("{text:?} was not found"));
@@ -1678,6 +1936,12 @@ mod tests {
         for text in [
             "select count(*) from plants",
             "select relname from pg_class where relname = 'people'",
+            "select count(*) from pg_class",
+            "select c.relname, c.relpages * 8 from pg_catalog.pg_class c where c.relkind = 'r'",
+            "select n.nspname, c.relname from pg_namespace n, pg_class as c \
+             where c.relnamespace = n.oid order by c.relname",
+            "select relname from pg_class order by relname limit 5",
+            "select 'explain' as word",
             "select count(*) from pg_stats where tablename = 'people'",
             "select table_name from information_schema.tables",
             "select * from columns",
@@ -2204,6 +2468,126 @@ mod tests {
         assert!(!a.normalized.contains("+1"));
         let nested = format!("select {}1{}", "(".repeat(5_000), ")".repeat(5_000));
         assert!(analyze(PG, &nested).verdict.is_err());
+    }
+
+    /// Runs `f` on a thread and fails when it does not end in `secs` seconds. A parse that
+    /// doubles its work per level never ends, and nothing can stop its thread.
+    fn ends_within<T: Send + 'static>(
+        secs: u64,
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .unwrap_or_else(|e| panic!("{what}: the analysis did not end in {secs} s: {e}"))
+    }
+
+    /// `open` and `close` around `inner`, `levels` times.
+    fn nested(levels: usize, open: &str, inner: &str, close: &str) -> String {
+        format!("{}{inner}{}", open.repeat(levels), close.repeat(levels))
+    }
+
+    /// Deep review 1, SQL-1: a short statement whose nested `IN (...)` or `POSITION (...)` make
+    /// the parser double its work per level is refused before the parse, on every path.
+    #[test]
+    fn nested_speculative_parses_are_refused_before_the_parser() {
+        let allowed: std::collections::HashSet<String> = ["plants".to_string()].into();
+        for (what, expr) in [
+            ("in values", nested(22, "1 in (values (", "1", "), x)")),
+            ("in subquery", nested(20, "1 in (((select ", "1", ") + 1))")),
+            ("position", nested(40, "position(", "1", ")")),
+            (
+                "mixed, with comments",
+                nested(20, "1 IN/**/(values (Position (", "1", ")), x)"),
+            ),
+        ] {
+            let sql = format!("select {expr}");
+            assert!(sql.len() < 1_000, "{what}: {} bytes", sql.len());
+            for e in BOTH {
+                let (text, tables) = (sql.clone(), allowed.clone());
+                let (a, public, parsed) = ends_within(20, what, move || {
+                    (
+                        analyze(e, &text),
+                        check_public_query(e, &text, &tables),
+                        parse_sql(e, &text).map(|_| ()),
+                    )
+                });
+                assert_eq!(a.normalized, UNPARSED, "{what}");
+                for r in [
+                    a.verdict.unwrap_err(),
+                    public.unwrap_err(),
+                    parsed.unwrap_err(),
+                ] {
+                    assert_eq!(r, too_nested(), "{e:?}: {what}");
+                }
+            }
+        }
+    }
+
+    /// The other forms that the parser reads speculatively end, whatever their depth: this is the
+    /// alarm for a new doubling after an update of `sqlparser` (SQL-1).
+    #[test]
+    fn other_nested_forms_end() {
+        for (open, close) in [
+            ("(", ")"),
+            ("((select ", ") + 1)"),
+            ("lower(", ")"),
+            ("cast(", " as text)"),
+            ("cast(", ")"),
+            ("extract(year from ", ")"),
+            ("extract(", ")"),
+            ("substring(", " from 1)"),
+            ("trim(both ' ' from ", ")"),
+            ("trim(", ")"),
+            ("overlay(", ")"),
+            ("ceil(", ")"),
+            ("case when ", " then 1 end"),
+            ("case ", ""),
+            ("interval(", ")"),
+            ("interval (", ") day"),
+            ("array[", "]"),
+            ("exists (select ", ")"),
+            ("not ", ""),
+            ("a.not-", ""),
+            ("x.y(", ")"),
+            ("coalesce(a => ", ")"),
+            ("(select 1 from ((select ", ") a join b on true))"),
+            ("(select 1 from (((", ")))"),
+        ] {
+            for levels in [12, 22, 45] {
+                let sql = format!("select {}", nested(levels, open, "1", close));
+                for e in BOTH {
+                    let text = sql.clone();
+                    ends_within(20, open, move || analyze(e, &text));
+                }
+            }
+        }
+    }
+
+    /// The bound does not touch the statements that people write.
+    #[test]
+    fn ordinary_nesting_and_long_lists_still_run() {
+        let ids = vec!["1"; 45_000].join(",");
+        for sql in [
+            format!("select id from plants where id in ({ids})"),
+            format!(
+                "select id from plants where id in (select id from plants where id in ({ids}))"
+            ),
+            format!("select {}", nested(6, "1 in (select 1 where ", "true", ")")),
+            "select position('a' in name), position('b' in (select 'abc')) from plants".to_string(),
+        ] {
+            for e in BOTH {
+                let text = sql.clone();
+                let a = ends_within(60, "ordinary", move || analyze(e, &text));
+                assert_eq!(a.verdict, Ok(StatementKind::Read), "{e:?}: {:.80}", sql);
+            }
+        }
+        // A long migration is over the fixed limit and has no nesting: the parser may read it.
+        let word = Token::Number("1".into(), false);
+        assert!(parse_work_is_bounded(&vec![word; 600_000]));
     }
 
     /// The normalized statement holds no literal of the statement as sent.

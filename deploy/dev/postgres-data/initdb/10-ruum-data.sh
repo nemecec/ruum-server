@@ -102,8 +102,9 @@ REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC;
 REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC;
 GRANT CONNECT ON DATABASE postgres TO ruum_dbhost;
 -- temp_file_limit is a superuser setting: with SET on it ruum_dbhost sets the limit of every app
--- role, which the app cannot raise (backlog D5-3, card B-1d). Without it the engine issues no
--- app credentials. GRANT is idempotent.
+-- role and of its own query roles, which no session can raise (backlog D5-3, card B-1d; card
+-- SQL-SAFE). Without it the engine issues no app credentials and no query runs: run this script
+-- before a server with SQL-SAFE starts. GRANT is idempotent.
 GRANT SET ON PARAMETER temp_file_limit TO ruum_dbhost;
 SQL
 

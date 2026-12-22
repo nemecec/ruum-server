@@ -79,6 +79,13 @@ pub struct PostgresConfig {
     pub connection_lifetime: Duration,
     /// The most connections of one role at a time.
     pub max_connections_per_role: usize,
+    /// The role setting `temp_file_limit` of the kinds that run queries, in kB, per session (a
+    /// superuser setting; deep review 1, SQL-6): without it one query can fill the cluster's disk.
+    /// Provisional.
+    pub query_temp_file_limit_kb: u64,
+    /// The same for `owner`: a migration that builds an index of a large table sorts on disk.
+    /// Provisional.
+    pub owner_temp_file_limit_kb: u64,
     /// The connection limit of each app role (`CONNECTION LIMIT`, card D-5).
     pub app_connection_limit: u32,
     /// The most connections that all app roles of the cluster may have together (the sum of
@@ -128,6 +135,8 @@ impl PostgresConfig {
             password_validity: Duration::from_secs(15 * 60),
             connection_lifetime: Duration::from_secs(10 * 60),
             max_connections_per_role: 8,
+            query_temp_file_limit_kb: 256 * 1024,
+            owner_temp_file_limit_kb: 8 * 1024 * 1024,
             app_connection_limit: 5,
             app_connection_budget: None,
             app_statement_timeout: Duration::from_secs(30),
@@ -175,6 +184,14 @@ impl PostgresConfig {
             config.app_tenant_share = Some(n);
         }
         Some(config)
+    }
+
+    /// The `temp_file_limit` of a platform role, in kB.
+    pub(crate) fn temp_file_limit_kb(&self, kind: RoleKind) -> u64 {
+        match kind {
+            RoleKind::Owner => self.owner_temp_file_limit_kb,
+            _ => self.query_temp_file_limit_kb,
+        }
     }
 
     /// The connection options of the cluster (host, port, TLS) with no statement cache: every
