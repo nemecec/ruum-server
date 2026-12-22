@@ -1034,7 +1034,8 @@ fn access_log_status(b: &[u8], i: usize) -> bool {
         && b.get(i + 3) == Some(&b' ')
 }
 
-/// `GET /x HTTP/1.1`: a method, a target and a version.
+/// `GET /x HTTP/1.1`: a method, a target and a version. The target can hold spaces: a decoded view
+/// has them for `%20`, and a web server logs a bad request line as it came.
 fn request_line(s: &[u8]) -> bool {
     let rest = match s {
         [rest @ .., major, b'.', minor] if major.is_ascii_digit() && minor.is_ascii_digit() => rest,
