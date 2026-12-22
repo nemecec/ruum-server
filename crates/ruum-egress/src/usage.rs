@@ -10,13 +10,17 @@ use time::OffsetDateTime;
 use crate::api::{ByteCounts, UsageBatch, UsageEntry, UsageReport, WorkloadIdentity};
 use uuid::Uuid;
 
-/// The counters between two drains, before the reserves: when they are used, a tenant gets only
-/// its first [`RESERVED_ENTRIES`], on top of this number. The rest counts into `overflow`.
+/// The most counters between two drains, of all tenants together and the reserves included. The
+/// rest counts into `overflow`. A batch that waits for its confirmation holds at most as many
+/// again, so the proxy never keeps more than twice this number.
 pub const MAX_ENTRIES: usize = 65_536;
+/// When this many counters are used, a tenant gets only its first [`RESERVED_ENTRIES`], from the
+/// rest of [`MAX_ENTRIES`].
+pub const SHARED_ENTRIES: usize = 32_768;
 /// The most counters of one tenant between two drains, so one tenant never takes the counters
 /// of the others (card I-8).
 pub const MAX_TENANT_ENTRIES: usize = 4_096;
-/// A tenant gets its first counters also when [`MAX_ENTRIES`] is reached.
+/// A tenant gets its first counters also when [`SHARED_ENTRIES`] are used.
 pub const RESERVED_ENTRIES: usize = 16;
 
 #[derive(Default, Clone, Copy)]
@@ -27,10 +31,12 @@ struct Counts {
     denied: u64,
 }
 
-/// The room for counters: in all, per tenant, and what a tenant gets in any case.
+/// The room for counters: in all (a hard ceiling), the part that any tenant may use, per tenant,
+/// and what a tenant gets from the rest.
 #[derive(Clone, Copy)]
 struct Room {
     all: usize,
+    shared: usize,
     tenant: usize,
     reserved: usize,
 }
@@ -44,6 +50,7 @@ impl Default for Usage {
     fn default() -> Self {
         Usage::with_room(Room {
             all: MAX_ENTRIES,
+            shared: SHARED_ENTRIES,
             tenant: MAX_TENANT_ENTRIES,
             reserved: RESERVED_ENTRIES,
         })
@@ -53,7 +60,7 @@ impl Default for Usage {
 #[derive(Default)]
 struct Inner {
     map: HashMap<(WorkloadIdentity, i64), Counts>,
-    /// The counters per tenant.
+    /// The counters per tenant; no entry for a tenant without one.
     held: HashMap<Uuid, usize>,
     overflow: ByteCounts,
     /// The batch that nobody has confirmed yet.
@@ -89,14 +96,15 @@ impl Usage {
         } = &mut *g;
         let key = (*id, hour_now());
         if !map.contains_key(&key) {
-            let mine = held.entry(id.tenant).or_default();
-            if *mine >= self.room.tenant
-                || (map.len() >= self.room.all && *mine >= self.room.reserved)
+            let mine = held.get(&id.tenant).copied().unwrap_or(0);
+            if map.len() >= self.room.all
+                || mine >= self.room.tenant
+                || (map.len() >= self.room.shared && mine >= self.room.reserved)
             {
                 f(None, overflow);
                 return;
             }
-            *mine += 1;
+            held.insert(id.tenant, mine + 1);
         }
         f(Some(map.entry(key).or_default()), overflow);
     }
@@ -226,7 +234,8 @@ mod tests {
     #[test]
     fn a_tenant_has_a_share_of_the_counters() {
         let u = Usage::with_room(Room {
-            all: 3,
+            all: 6,
+            shared: 3,
             tenant: 3,
             reserved: 2,
         });
@@ -252,5 +261,28 @@ mod tests {
         // The next batch has room again.
         u.add_bytes(&identity(a), 1, 0);
         assert_eq!(up(&u.next_batch(Some(batch.id))), 1);
+    }
+
+    /// The ceiling holds for any number of tenants (I8-03): what is over it goes to the
+    /// overflow, and a refused tenant leaves no entry behind.
+    #[test]
+    fn the_ceiling_holds_for_any_number_of_tenants() {
+        let u = Usage::with_room(Room {
+            all: 10,
+            shared: 4,
+            tenant: 4,
+            reserved: 2,
+        });
+        for _ in 0..1000 {
+            u.add_bytes(&identity(Uuid::now_v7()), 1, 0);
+        }
+        {
+            let g = u.inner.lock().unwrap();
+            assert_eq!((g.map.len(), g.held.len()), (10, 10));
+        }
+        let batch = u.next_batch(None);
+        assert_eq!((up(&batch), batch.report.overflow.bytes_up), (10, 990));
+        const { assert!(RESERVED_ENTRIES < MAX_TENANT_ENTRIES) };
+        const { assert!(MAX_TENANT_ENTRIES < SHARED_ENTRIES && SHARED_ENTRIES < MAX_ENTRIES) };
     }
 }

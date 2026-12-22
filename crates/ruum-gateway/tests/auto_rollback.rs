@@ -195,7 +195,9 @@ fn gateway(
             },
             hosts,
             Arc::new(SessionCore {
-                http: HttpCore::new(internal_url).unwrap(),
+                http: HttpCore::new(internal_url)
+                    .unwrap()
+                    .with_token(Some(SecretValue::new(TELEMETRY_TOKEN))),
             }),
             UserTokenSigner::generate("https://ruum.localhost"),
             Arc::new(NoSiteFiles),
@@ -929,7 +931,16 @@ async fn a_report_sent_again_is_counted_once() {
             .map(|p| p.sample)
             .collect(),
     };
-    let core = HttpCore::new(&sc.internal_url).unwrap();
+    let core = HttpCore::new(&sc.internal_url)
+        .unwrap()
+        .with_token(Some(SecretValue::new(TELEMETRY_TOKEN)));
+    // Without the gateway's credential, or with another one, the core counts nothing (I8-01).
+    for token in [None, Some(SecretValue::new(format!("{TELEMETRY_TOKEN}x")))] {
+        let forger = HttpCore::new(&sc.internal_url).unwrap().with_token(token);
+        assert!(forger.report_metrics(&report).await.is_err());
+    }
+    let nothing = totals(&sc, sc.v2_id).await;
+    assert_eq!((nothing.requests, nothing.upstream_5xx), (0, 0));
     for _ in 0..3 {
         assert_eq!(
             core.report_metrics(&report).await.unwrap(),
@@ -1029,7 +1040,9 @@ async fn a_flush_of_many_deployments_reaches_the_real_core() {
         .collect();
     samples.insert(700, real);
     let gateway_id = sc.gw.metrics.gateway_id();
-    let core = HttpCore::new(&sc.internal_url).unwrap();
+    let core = HttpCore::new(&sc.internal_url)
+        .unwrap()
+        .with_token(Some(SecretValue::new(TELEMETRY_TOKEN)));
     // A full batch of 500 samples is too large for the core.
     let full = GatewayMetricsReport {
         gateway_id,
