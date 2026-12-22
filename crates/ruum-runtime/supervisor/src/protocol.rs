@@ -52,6 +52,10 @@ pub const MAX_LAUNCH_BYTES: usize = 2 * 1024 * 1024;
 /// The least [`Launch::file_size_limit`]: the supervisor's own writes (the token file, at most
 /// 16 KiB) are under the same limit.
 pub const MIN_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
+/// The file size limit on Kubernetes when the launch answer names none (a server of the release
+/// before [`Launch::file_size_limit`], during a rolling update or after a rollback): 256 MiB, the
+/// default disk limit of an app (Kimi review of SBX-2, finding 1).
+pub const DEFAULT_FILE_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
 /// The most arguments of the app's command, and their bytes in all.
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -80,8 +84,9 @@ pub struct Launch {
     /// `RLIMIT_FSIZE` for the app (Kubernetes; card SBX-2, finding S-1): the largest file it may
     /// write, in bytes. The kubelet mounts [`TERMINATION_LOG`] writable from the node's disk with
     /// no size limit and does not count it as the pod's storage, so without this limit one app
-    /// can fill the node's disk. `None`: no limit from the supervisor (the Docker driver, whose
-    /// sandboxes have no writable path on a disk; a server of an earlier release).
+    /// can fill the node's disk. `None`: no limit from the supervisor with Docker (whose
+    /// sandboxes have no writable path on a disk), and [`DEFAULT_FILE_SIZE_LIMIT`] on Kubernetes
+    /// (a server of an earlier release).
     #[serde(default)]
     pub file_size_limit: Option<u64>,
     /// How often the supervisor asks for the current token (Kubernetes), in seconds.

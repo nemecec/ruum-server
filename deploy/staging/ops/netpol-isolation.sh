@@ -20,13 +20,22 @@
 
 # iso_cmd <targets...>: a shell line like probe_cmd's that tries all targets at once (a refused
 # path takes the whole 3 s of nc's timeout) and prints the answers together at the end: kubectl run
-# -i shows only what a pod prints after it attached. It waits 2 s first: see the build probe below.
+# -i shows only what a pod prints after it attached. It tries them at the container's first moment
+# (an answer "<target> open-at-start") and again after that: see the build probe below.
 iso_cmd() {
-  local s="" t
+  local s="" first="" t
   for t in "$@"; do
+    first+="(nc -z -w 3 ${t%:*} ${t##*:} 2>/dev/null && echo '$t open-at-start') & "
     s+="(if nc -z -w 3 ${t%:*} ${t##*:} 2>/dev/null; then echo '$t open'; else echo '$t closed'; fi) & "
   done
-  printf 'sleep 2; out=$( %swait ); sleep 2; echo "$out"' "$s"
+  printf 'first=$( %swait ); out=$( %swait ); sleep 1; echo "$first"; echo "$out"' "$first" "$s"
+}
+
+# iso_start <output> <targets...>: which of the targets a probe reached at its first moment.
+iso_start() {
+  local out="$1"
+  shift
+  awk '{ sub(/\r$/, "") } NF == 2 && $2 == "open-at-start" { print $1 }' <<<"$out" | sort -u | grep -xF -f <(printf '%s\n' "$@")
 }
 
 # iso_sandbox <name> <node> <targets...>: a sandbox pod on that node that probes the targets.
@@ -43,7 +52,7 @@ iso_sandbox() {
 # Node.js runs the probe.
 # The program prints every answer together at the end: kubectl run -i shows only what a pod prints
 # after it attached. It tries the targets twice: at its first moment (an answer "<target> open-at-start",
-# only a NOTE below) and after 2 s, the answer that counts. Found on staging 2026-12-22 (card
+# only a WARNING below) and after 2 s, the answer that counts. Found on staging 2026-12-22 (card
 # SBX-2): the policy agent lets a new pod's connections of its first 100 ms or so pass.
 # shellcheck disable=SC2016
 ISO_BUILD_JS='const net = require("net");
@@ -163,6 +172,12 @@ isolation() {
     out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}")"
     check "sandbox@$n" "$out" "$eg" open
     for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
+    # App code runs in this container from its start (after the init container), so a path that is
+    # open only then is open for it.
+    v="$(iso_start "$out" "${closed[@]}" | tr '\n' ' ')"
+    if [[ -n "$v" ]]; then
+      echo "FAIL sandbox@$n: refused paths were open in the container's first moment: $v"; fail=1
+    fi
   done
 
   # A build pod, while the release runs the builder (it mirrors the base image).
@@ -179,10 +194,12 @@ isolation() {
     check build-pod "$out" "$eg" open
     check build-pod "$out" "$srv:8092" open
     for t in "${closed[@]}"; do check build-pod "$out" "$t" closed; done
-    # Only the platform's fixed program runs in a build pod's first moment (npm and the app's code
-    # come after the source arrived), so this is a note, not a failure.
-    n="$(awk '{ sub(/\r$/, "") } NF == 2 && $2 == "open-at-start" { print $1 }' <<<"$out" | sort -u | grep -vxF -e "$eg" -e "$srv:8092" | grep -c .)"
-    [[ "$n" == 0 ]] || echo "NOTE build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (card SBX-2)"
+    # Known and open (card SBX-2, N-1): the policy agent learns a new pod's address up to 100 ms
+    # after the pod starts, and lets its packets pass until then. Only the platform's fixed program
+    # runs in a build pod that early (npm and the app's code come after the source arrived), so it
+    # does not fail the release; it is no proof that these paths are closed at that moment.
+    n="$(iso_start "$out" "${closed[@]}" | grep -c .)"
+    [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; not in this probe's result)"
   fi
   kread kubectl -n ruum-apps delete pod sandbox-peer --ignore-not-found --wait=false >/dev/null || true
 }
