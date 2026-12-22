@@ -16,7 +16,8 @@
 //! So the final write of an automatic release, a cleanup write or a person's publish always
 //! gets an answer from Postgres, and nothing keeps an app's live switch for ever. Postgres ends
 //! the statement, never the core: a cut statement is rolled back for certain, so there is no
-//! uncertain commit. A client sees `503 unavailable` with `Retry-After`
+//! uncertain commit. A `COMMIT` is never cut: Postgres turns the statement timer off before it
+//! commits (`finish_xact_command`), and its lock waits come before the commit record. A client sees `503 unavailable` with `Retry-After`
 //! ([`crate::error::Error::to_api`]), and the log line of the request has the SQLSTATE.
 //!
 //! The values come from a measurement (`nodes::statement_times_tests`; the numbers are at the

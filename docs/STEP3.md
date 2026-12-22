@@ -1037,15 +1037,17 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
 Card CORE-3 (T-258) closes the two gaps that were left. **Functions**: a public statement calls
 only the functions on the list of its engine (`databases/query/public_functions.rs`; before, a
 deny-list); a quoted name, a function of an extension or of the tenant, a function that returns
-rows, and the one-call memory amplifiers (`repeat`, `lpad`, `format`) are `422
-statement_not_allowed`. **Row order**: an index that holds a hidden column gives rows in the order
+rows, the one-call memory amplifiers (`repeat`, `lpad`, `format`) and the aggregates whose value
+grows with the table (`string_agg`, `json_agg`) are `422 statement_not_allowed`. The list is about
+what the visitor writes: a published view runs what its owner wrote in it. **Row order**: an index that holds a hidden column gives rows in the order
 of the hidden values, also when the statement never names the column. When the database has a
 hidden column, the engine runs a public statement with the index-ordered scans off
 (`DatabaseEngine::execute_without_index_order`; `enable_indexscan` and `enable_indexonlyscan` off
 for the transaction), so rows come in the order of the table or of the statement's own `order by`,
 and a condition still uses its index through a bitmap scan. The cost: a top-N query sorts its
-rows, inside the 2 s limit. A table that its owner rewrote in the order of a hidden column
-(`CLUSTER`) still shows that order.
+rows, inside the 2 s limit. **Not covered**: an order that the owner stored in the data. A table
+rewritten in the order of a hidden column (`CLUSTER`), a materialized view with `order by` a
+hidden column, and partitions by a hidden column still show that order.
 
 ## Apps calling apps (design 9.10)
 
@@ -1583,7 +1585,8 @@ the egress proxy" and "a preview tries to reach the live database".
 core database with `statement_timeout` 120 s, `lock_timeout` 100 s and
 `idle_in_transaction_session_timeout` 60 s (`ruum_core::db_pool`, in the start-up packet). So a
 write that never gets its answer (the final write of an automatic release, a cleanup write, a
-publish) ends, rolled back for certain, and the app's live switch is free again. The client gets
+publish) ends, rolled back for certain (Postgres never cuts a `COMMIT` by the statement limit),
+and the app's live switch is free again. The client gets
 `503 unavailable` with `Retry-After`; the log line is an ERROR with the SQLSTATE (`57014`,
 `55P03`). The values rest on a measurement on the build server (the constants name it;
 `nodes::statement_times_tests` repeats it): the longest statement of a space with 200,000 files

@@ -3908,7 +3908,7 @@ paths:
         `pg_*`, `sqlite_*`) and `ruum_*` schemas are refused, and `personal` and `secret` columns
         always return the hidden-value marker (never plain text and never pseudonyms, so outsiders
         cannot link records). Branches are never readable through this path. A statement calls only
-        the functions on the server's list for the engine (aggregates, window functions, numbers,
+        the functions on the server's list for the engine (counts and sums, window functions, numbers,
         text, dates, JSON, text search and simple map functions); another function is `422
         statement_not_allowed`. Without `ORDER BY` the order of the rows has no meaning. Enforces a short
         statement timeout (at most 2 s), a low row cap (at most 100 rows), per-visitor and

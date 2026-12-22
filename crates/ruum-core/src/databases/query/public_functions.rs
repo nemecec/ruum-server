@@ -10,9 +10,16 @@
 //!   functions that run a query or read a file given as text;
 //! - one-call memory amplifiers, where a short statement makes a value of any size: `repeat`,
 //!   `lpad`, `rpad`, `array_fill`, `format` and `printf` (a width), `zeroblob`, `randomblob`;
+//! - aggregates whose value grows with the table (`string_agg`, `array_agg`, `json_agg`,
+//!   `group_concat`): the row and byte caps act after the engine has built the value (Kimi review
+//!   of CORE-3, finding 5);
 //! - functions that return rows (`generate_series`, `unnest`, `json_each`,
 //!   `regexp_split_to_table`): a row source is a table of `public_schema`, nothing else;
 //! - functions that evaluate a path or query language of their own (`jsonb_path_query`).
+//!
+//! The list limits what a visitor writes. A view in `public_schema` runs what its owner wrote in
+//! it, under the engine's own list. A value can still grow through nested calls and `||`; the
+//! statement timeout, the 1 GB limit of a value and the rate limits bound that.
 //!
 //! The syntax forms that the parser reads as expressions of their own (`CAST`, `EXTRACT`,
 //! `SUBSTRING`, `TRIM`, `POSITION`, `OVERLAY`, `CEIL`, `FLOOR`) are in `super::public_ast`.
@@ -40,7 +47,6 @@ const BOTH: &[&str] = &[
     "first_value",
     "last_value",
     "nth_value",
-    "string_agg",
     // Nulls.
     "coalesce",
     "nullif",
@@ -97,11 +103,6 @@ const POSTGRES: &[&str] = &[
     "bool_or",
     "every",
     "any_value",
-    "array_agg",
-    "json_agg",
-    "jsonb_agg",
-    "json_object_agg",
-    "jsonb_object_agg",
     "stddev",
     "stddev_pop",
     "stddev_samp",
@@ -213,7 +214,6 @@ const POSTGRES: &[&str] = &[
 
 const SQLITE: &[&str] = &[
     "total",
-    "group_concat",
     "ifnull",
     "iif",
     "instr",
@@ -234,8 +234,6 @@ const SQLITE: &[&str] = &[
     "json_array",
     "json_object",
     "json_array_length",
-    "json_group_array",
-    "json_group_object",
 ];
 
 /// Whether a public query may call the function `name` on `engine`. `name` is folded as the

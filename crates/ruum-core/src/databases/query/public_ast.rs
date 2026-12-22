@@ -2006,6 +2006,10 @@ mod tests {
         // Names that no deny-list had: state, files, memory, row sources, extensions, unknown.
         for call in [
             "repeat('x', 1000000000)",
+            "string_agg(latin_name, '')",
+            "array_agg(id)",
+            "jsonb_agg(id)",
+            "group_concat(latin_name)",
             "lpad('x', 1000000000)",
             "format('%1000000000s', 'x')",
             "printf('%1000000000d', 1)",
