@@ -441,16 +441,20 @@
             if (!el || FORM_TAGS[el.tagName] || el.isContentEditable) {
               return;
             }
-            var tag = el.tagName.toLowerCase();
+            var tag = el.tagName === "BUTTON" ? "button" : el.tagName === "A" ? "a" : "other";
             var label = el.getAttribute("aria-label") || "";
             if (!label && el.textContent) {
               label = el.textContent.trim().replace(/\s+/g, " ");
             }
             label = stripText(truncate(label, 80), 80);
-            enqueue({
-              kind: "breadcrumb",
-              message: label ? "click " + tag + " " + label : "click " + tag,
-            });
+            // The label is a field, never part of the text: it is personal until a person
+            // confirms its class (review T-5, PV-3).
+            var item = { kind: "breadcrumb", template: "click " + tag };
+            if (label) {
+              item.template += " {label}";
+              item.fields = { label: label };
+            }
+            enqueue(item);
           } catch (_) {}
         },
         { capture: true, passive: true }
@@ -460,7 +464,8 @@
     var recordNav = function () {
       enqueue({
         kind: "breadcrumb",
-        message: "navigate " + currentRoute(),
+        template: "navigate {route}",
+        fields: { route: currentRoute() },
       });
     };
     window.addEventListener("popstate", recordNav);
@@ -483,6 +488,20 @@
     }
 
     // Failed requests (fetch & XHR) without request/response bodies, headers or query strings.
+    // The address is a field: the core stores its unclassified parts as pseudonyms.
+    var METHODS = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/;
+    var failedRequest = function (method, url, outcome, status, started) {
+      enqueue({
+        kind: "failed_request",
+        template: (METHODS.test(method) ? method : "OTHER") + " {url} -> " + outcome,
+        fields: {
+          url: stripText(url, MAX_ROUTE) || "/",
+          method: method,
+          status: status,
+          duration_ms: Math.max(0, Date.now() - started),
+        },
+      });
+    };
     if (origFetch) {
       window.fetch = function (input, init) {
         var rawUrl = "";
@@ -509,28 +528,12 @@
         return origFetch(input, init).then(
           function (res) {
             if (res && !res.ok) {
-              enqueue({
-                kind: "failed_request",
-                message: stripText(method + " " + cleanUrl + " -> " + res.status, MAX_MESSAGE),
-                fields: {
-                  method: method,
-                  status: res.status,
-                  duration_ms: Math.max(0, Date.now() - started),
-                },
-              });
+              failedRequest(method, cleanUrl, res.status, res.status, started);
             }
             return res;
           },
           function (err) {
-            enqueue({
-              kind: "failed_request",
-              message: stripText(method + " " + cleanUrl + " -> network_error", MAX_MESSAGE),
-              fields: {
-                method: method,
-                status: 0,
-                duration_ms: Math.max(0, Date.now() - started),
-              },
-            });
+            failedRequest(method, cleanUrl, "network_error", 0, started);
             throw err;
           }
         );
@@ -566,15 +569,7 @@
               try {
                 var st = typeof this.status === "number" ? this.status : 0;
                 if (st === 0 || st >= 400) {
-                  enqueue({
-                    kind: "failed_request",
-                    message: stripText(meta.method + " " + meta.url + " -> " + st, MAX_MESSAGE),
-                    fields: {
-                      method: meta.method,
-                      status: st,
-                      duration_ms: Math.max(0, Date.now() - meta.started),
-                    },
-                  });
+                  failedRequest(meta.method, meta.url, st, st, meta.started);
                 }
               } catch (_) {}
             },

@@ -72,6 +72,19 @@ pub fn effective_class(name: &str, kind: FieldKind, classes: &FieldClasses) -> F
     }
 }
 
+/// The pseudonym of a value of telemetry: the canonical text follows `privacy::canonical_text`,
+/// and a text or a whole number that is one email, phone number, IBAN or personal code gets its
+/// one form first ([`scrub::canonical_value`]). So the same person has one pseudonym in a
+/// field, in free text, in a lookup and in a revealed value (review T-5, PV-2).
+pub(crate) fn person_pseudonym(p: &HmacPseudonymizer, value: &AttrValue) -> Pseudonym {
+    match value {
+        AttrValue::Str(s) => p.pseudonym_of_canonical(&scrub::canonical_value(s)),
+        AttrValue::Int(i) => p.pseudonym_of_canonical(&scrub::canonical_value(&i.to_string())),
+        AttrValue::Float(f) => p.pseudonym(&SqlValue::Float8(*f)),
+        AttrValue::Bool(b) => p.pseudonym(&SqlValue::Bool(*b)),
+    }
+}
+
 /// Whether a name is valid for `telemetry_fields` (`^[A-Za-z_][A-Za-z0-9_.]{0,199}$`).
 pub fn is_field_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -456,15 +469,10 @@ impl Pipeline<'_> {
         self.free_text(text)
     }
 
-    /// The pseudonym of a value; the canonical text follows `privacy::canonical_text`.
+    /// The pseudonym of a value ([`person_pseudonym`]).
     fn pseudonym(&mut self, value: &AttrValue) -> StoredValue {
         self.report.pseudonymized += 1;
-        let p = match value {
-            AttrValue::Str(s) => self.pseudonymizer.pseudonym(&SqlValue::Text(s)),
-            AttrValue::Int(i) => self.pseudonymizer.pseudonym(&SqlValue::Int(*i)),
-            AttrValue::Float(f) => self.pseudonymizer.pseudonym(&SqlValue::Float8(*f)),
-            AttrValue::Bool(b) => self.pseudonymizer.pseudonym(&SqlValue::Bool(*b)),
-        };
+        let p = person_pseudonym(self.pseudonymizer, value);
         StoredValue::Pseudonym(p)
     }
 

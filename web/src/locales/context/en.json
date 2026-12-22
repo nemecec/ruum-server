@@ -9107,7 +9107,7 @@
     "receipt.changeWindow": {
       "description": "Receipt page: retention notice naming {date} until which the reporter can allow personal values.",
       "tone": "calm",
-      "maxLength": 105
+      "maxLength": 240
     },
     "receipt.choice.label": {
       "description": "Receipt page: badge showing the reporter's stored privacy choice ({choice}: include, pseudonymise or remove).",
@@ -9282,12 +9282,12 @@
     "receipt.valuesGone": {
       "description": "Receipt page: note when the raw copy retention window has ended.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 155
     },
     "report.choice.help": {
       "description": "Report page: brief explanation of the three per-field privacy choices.",
       "tone": "calm",
-      "maxLength": 185
+      "maxLength": 400
     },
     "report.choice.include": {
       "description": "Report page: choice to decrypt and include the reporter's own value for a personal field.",
@@ -9507,7 +9507,7 @@
     "report.records.backendStandIns": {
       "description": "Report page: privacy disclosure (backlog P-201) explaining that backend trace records may contain pseudonyms of other people's fields.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 140
     },
     "report.records.forAll": {
       "description": "Report page: label of the select control that sets the privacy choice for all shown personal fields.",
@@ -9532,7 +9532,7 @@
     "report.records.noPersonal": {
       "description": "Report page: summary when {total} visit records were found and none have personal fields.",
       "tone": "calm",
-      "maxLength": 130
+      "maxLength": 185
     },
     "report.records.none": {
       "description": "Report page: summary when no log records were recorded for this visit.",
@@ -9545,9 +9545,9 @@
       "maxLength": 115
     },
     "report.records.ownVisit": {
-      "description": "Report page: privacy reassurance that only the reporter's own visit records and values are shown.",
+      "description": "Report page: only the reporter's own visit is attached, and its records can hold details of other people.",
       "tone": "calm",
-      "maxLength": 130
+      "maxLength": 210
     },
     "report.records.personalFields": {
       "description": "Report page: accessible label for the list of personal fields with privacy choice controls.",
@@ -9557,7 +9557,7 @@
     "report.records.previewList": {
       "description": "Report page: accessible label for the expandable list of candidate records.",
       "tone": "calm",
-      "maxLength": 40
+      "maxLength": 50
     },
     "report.records.previewNeeded": {
       "description": "Report page: shown under the error when the preview of the visit's records failed to load. The Send button stays off until a preview loads or the reporter removes the records (nothing is sent unseen).",
@@ -9577,12 +9577,17 @@
     "report.records.showPreview": {
       "description": "Report page: disclosure summary toggling the list of {n} candidate records with personal fields.",
       "tone": "calm",
-      "maxLength": 55
+      "maxLength": 155
+    },
+    "report.records.storedText": {
+      "description": "Report page: free text of one record as the app's logs keep it, with stand-ins for recognised personal details. {text} is untrusted text.",
+      "tone": "calm",
+      "maxLength": 60
     },
     "report.records.summary": {
       "description": "Report page: summary telling the reporter {total} records were found and {personal} have personal fields.",
       "tone": "calm",
-      "maxLength": 140
+      "maxLength": 215
     },
     "report.redeeming": {
       "description": "Report page: loading label while redeeming the handoff code for a report session.",
@@ -9632,7 +9637,7 @@
     "report.step2.intro": {
       "description": "Report page: calm intro under What Ruum attaches.",
       "tone": "calm",
-      "maxLength": 95
+      "maxLength": 105
     },
     "report.step3.heading": {
       "description": "Report page: heading of section 3 with the optional email and Send report button.",
