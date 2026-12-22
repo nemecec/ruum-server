@@ -86,9 +86,9 @@
 # - (backlog T-326, card REPORT-5) ops/report-replicas-check.sh: both orders of the two gateway
 #   pods, a per-pod store, the missing credential, a frame, one ready pod, no value printed, with
 #   a fake kubectl and curl (tests/report-replicas.sh);
-# - (backlog T-348, card REPORT-6) ops/report-edge-check.sh: a handoff through the edge, the
-#   gateway's warning of a missing X-Forwarded-For in any pod's log, unreadable logs, changed
-#   pods, no value printed, with a fake kubectl, curl and openssl (tests/report-edge.sh);
+# - (backlog T-348, card REPORT-6) ops/report-edge-check.sh: a filing and a handoff through
+#   the edge whose client address the gateway took from the edge, a used-up allowance, the
+#   gateway's warning in any pod's log, rotated and unreadable logs, changed pods, no value printed, with a fake kubectl, curl and openssl (tests/report-edge.sh);
 # - (backlog T-327, card REPORT-5) the connection budget of the platform cluster in README.md
 #   against the charts and the code (tests/connection-budget.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off

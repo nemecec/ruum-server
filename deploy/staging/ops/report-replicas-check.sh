@@ -31,7 +31,8 @@
 # (ops/report-edge-check.sh fails on it; card REPORT-6, backlog T-348).
 # The state, the code, the report cookie and the CSRF token go to curl on stdin (-K -), never in
 # a process's arguments, and live in variables that no child process inherits (`local +x`;
-# Kimi review of REPORT-5).
+# Kimi review of REPORT-5), and a shell trace (bash -x) is turned off: it would print them.
+{ set +x; } 2>/dev/null
 set -uo pipefail
 PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"

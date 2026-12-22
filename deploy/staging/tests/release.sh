@@ -856,25 +856,37 @@ setup replicasmissing
 printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nPASS 2 ready ruum-gateway pods\n' >"$S/checks-out"
 release ops/x
 code 1 "a report replicas check that did not finish (no success line) stops the release (backlog T-326)"
-has "no line matching ^(report replicas: all checks passed" "names the missing report replicas line"
-setup replicasskip
-printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nSKIP report replicas: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app\nSKIP report edge: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app\n' >"$S/checks-out"
-release ops/x
-code 0 "a report replicas check that SKIPs without a report host lets the release go on"
-has "the report handoff across the gateway pods was not tested" "warns that the report handoff was not tested"
-has "the X-Forwarded-For of a report request through the edge was not tested" "warns that the edge's X-Forwarded-For was not tested"
+has "no line matching ^report replicas: all checks passed" "names the missing report replicas line"
+# Kimi review of REPORT-6: a report check that SKIPs (the host is missing) proves nothing.
+report_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\n'
+nohost='no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app'
+for k in replicas edge; do
+  setup "${k}skip"
+  other=edge; [[ $k == edge ]] && other=replicas
+  printf "${report_base}report $other: all checks passed\nSKIP report $k: $nohost\n" >"$S/checks-out"
+  release ops/x
+  code 1 "a report $k check that SKIPs without a report host stops the release"
+  has "a release needs STG_SMOKE_REPORT_HOST" "names the missing setting ($k)"
+  has "SKIP report $k: no RUUM_REPORT_HOST" "shows the skipped check ($k)"
+done
 # Card REPORT-6 (backlog T-348): the report edge check must pass and finish.
 edge_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\n'
 setup edgemissing
 printf "$edge_base" >"$S/checks-out"
 release ops/x
 code 1 "a report edge check that did not finish (no success line) stops the release (backlog T-348)"
-has "no line matching ^(report edge: all checks passed" "names the missing report edge line"
+has "no line matching ^report edge: all checks passed" "names the missing report edge line"
 setup edgewarning
 printf "${edge_base}FAIL report edge: gw-a logged 1 times that a report request came without a usable X-Forwarded-For\nreport edge: FAILED\n" >"$S/checks-out"
 release ops/x
 code 1 "the gateway's warning of a report request without a usable X-Forwarded-For stops the release"
 has "FAIL report edge: gw-a logged 1 times" "shows the report edge failure"
+setup edgenote
+printf "${edge_base}NOTE report edge: the log of gw-a is rotated\nNOTE report edge: gw-b restarted 2 times\nreport edge: all checks passed\n" >"$S/checks-out"
+release ops/x
+code 0 "a gateway log that is not complete does not stop the release"
+has "WARNING: NOTE report edge: the log of gw-a is rotated" "warns of the incomplete log"
+has "WARNING: NOTE report edge: gw-b restarted 2 times" "warns of the second incomplete log"
 setup edgeunread
 printf "${edge_base}ERROR report edge: could not read the log of gw-a: i/o timeout (a cluster read, not a check result)\nreport edge: INCOMPLETE\n" >"$S/checks-out"
 release ops/x

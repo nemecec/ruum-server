@@ -34,8 +34,9 @@
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
 #      ops/error-log-check.sh, ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
 #      the real cluster; a probe that fails fails the release), ops/report-replicas-check.sh or
-#      ops/report-edge-check.sh (the last two may SKIP without a report host): a check that crashed prints no
-#      FAIL line); status.sh --netpol;
+#      ops/report-edge-check.sh (the last two need STG_SMOKE_REPORT_HOST in secrets.env;
+#      their SKIP stops the release): a check that crashed prints no FAIL line);
+#      status.sh --netpol;
 #      tool.sh bash deploy/staging/ops/rbac-check.sh live. The netpol probe's exit 2 (paths
 #      without an answer after its retries: the admin tunnel or the API) is named as an
 #      infrastructure error, not a policy failure; it stops the release too (card REL-2).
@@ -656,12 +657,16 @@ fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 unread="$(grep -F '(a cluster read, not a check result)' "$out" || true)"
 [[ -z "$unread" ]] ||
   die "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result): run deploy/staging/status.sh --checks again:"$'\n'"$unread"
+# A release tests the report path: without its host the two report checks SKIP and prove nothing
+# (Kimi review of REPORT-6). status.sh --checks alone may SKIP them.
+skips="$(grep -E '^SKIP report (replicas|edge): ' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$skips" ]] ||
+  die "the report checks did not run: a release needs STG_SMOKE_REPORT_HOST in secrets.env, the host of a public live app (README \"Turning the report widget on for a test app\"):"$'\n'"$skips"
 # A check that crashed (an unbound variable, a missing tool, error-log-check's exit 2, tool.sh
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$' \
-  '^(report replicas: all checks passed|SKIP report replicas: no RUUM_REPORT_HOST)' \
-  '^(report edge: all checks passed|SKIP report edge: no RUUM_REPORT_HOST)'; do
+  '^report replicas: all checks passed$' '^report edge: all checks passed$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
   [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
@@ -672,15 +677,10 @@ done
 if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
 fi
-# The report handoff across the gateway pods (backlog T-326) needs STG_SMOKE_REPORT_HOST, the
-# host of a public live app; without it the check SKIPs and the release says so.
-if grep -q '^SKIP report replicas: ' < <(tr -d '\r' <"$out"); then
-  echo "WARNING: the report handoff across the gateway pods was not tested (no STG_SMOKE_REPORT_HOST in secrets.env)" >&2
-fi
-# The same for the client address of a report request through the edge (backlog T-348).
-if grep -q '^SKIP report edge: ' < <(tr -d '\r' <"$out"); then
-  echo "WARNING: the X-Forwarded-For of a report request through the edge was not tested (no STG_SMOKE_REPORT_HOST in secrets.env)" >&2
-fi
+# A log of the gateway that is not complete proves less, but it is no failure (an app can make the
+# gateway log a lot; card REPORT-6): the release says so.
+notes="$(grep -E '^NOTE report edge: ' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$notes" ]] || sed 's/^/WARNING: /' <<<"$notes" >&2
 rc=0
 run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
 if [[ $rc == 2 ]]; then
