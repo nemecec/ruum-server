@@ -1192,3 +1192,23 @@ async fn a_panic_does_not_end_the_scheduler() {
     );
     task.abort();
 }
+
+/// Backlog T-472: each time that due times pass without a run is counted (and logged), also when
+/// a younger due time of the job starts one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_due_times_are_counted() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "j": every_five("/j", 5) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let s = Scene::new(&w);
+    let count = || w.state.services.app_jobs.as_ref().unwrap().missed_count();
+    let slot = next_slot();
+    assert_eq!(s.round_at(slot).await, 1);
+    assert_eq!(count(), 0, "a due time in time is not missed");
+    // Two due times at once: the older one is missed, the younger one runs.
+    assert_eq!(s.round_at(slot + FIVE * 2).await, 1);
+    assert_eq!(count(), 1);
+    let all = records(&w, &seed).await;
+    assert_eq!(all, ["j succeeded 200", "j missed", "j succeeded 200"]);
+}

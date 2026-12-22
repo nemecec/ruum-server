@@ -85,13 +85,13 @@ impl Replica {
         std::fs::read_to_string(&self.log).unwrap()
     }
 
-    /// The runs that this process sent to an app.
-    fn runs(&self) -> Vec<String> {
+    /// The runs of the due time `due` that this process sent to an app.
+    fn runs(&self, due: i64) -> Vec<String> {
         self.log()
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .map(|l| l["fields"].clone())
-            .filter(|f| f["message"] == "a job run ended" && f["called"] == true)
+            .filter(|f| f["message"] == "a job run starts" && f["due"].as_i64() == Some(due))
             .map(|f| f["run"].as_str().unwrap().to_owned())
             .collect()
     }
@@ -298,6 +298,7 @@ async fn two_processes_start_each_due_job_once() {
     // Once an hour, 2 minutes ago: due once now, and not again while the test runs.
     let at = ruum_core::now() - time::Duration::minutes(2);
     let schedule = format!("{} * * * *", at.minute());
+    let due = at.unix_timestamp() - at.unix_timestamp().rem_euclid(60);
     let jobs: Value = (0..JOBS)
         .map(|i| {
             let path = format!("/jobs/{i}");
@@ -378,7 +379,7 @@ async fn two_processes_start_each_due_job_once() {
     }
 
     // Both processes took part in the rounds, and each run was sent by one of them.
-    let sent = replicas.each_ref().map(Replica::runs);
+    let sent = replicas.each_ref().map(|r| r.runs(due));
     println!(
         "runs of the two processes: {} and {}",
         sent[0].len(),

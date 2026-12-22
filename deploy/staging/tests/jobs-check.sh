@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of ops/jobs-check.sh (card JOBS-1), offline with a fake kubectl and curl and a fake clock (the
-# fake sleep moves it on): one run of a due time passes, two, none, a run that no pod or two pods
-# logged fail; one side with the credential alone fails; off says how many apps have jobs that nobody
+# fake sleep moves it on): one run of a due time passes, two, none, a run that two pods sent, a
+# late run of another due time fail; one side with the credential alone fails; off says how many apps have jobs that nobody
 # runs; no host SKIPs with a clear line; the stopped apps of the test space only. And the test
 # app testapps/node22-job itself, with node: who may call the path of its job. Needs jq (and node).
 set -uo pipefail
@@ -57,7 +57,7 @@ case "$a" in
   "-n ruum get deployment ruum-runtime-api -o json") cat "$F/d-rt" ;;
   "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
   "-n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name") cat "$F/rt-pods" ;;
-  "-n ruum logs -l app=ruum-runtime-api "*) cat "$F/rt-log" ;;
+  "-n ruum logs -l app=ruum-runtime-api "*) while read -r t line; do ((t > now)) || echo "$line"; done <"$F/rt-log" ;;
   "-n ruum logs -l app=ruum-server "*) cat "$F/server-log" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
   "-n data exec pg-1 -c postgres -- env PGOPTIONS=-c default_transaction_read_only=on psql "*)
@@ -67,7 +67,6 @@ case "$a" in
       *"a.tenant_id = '$FAKE_T' and (n.trashed_at is not null"*) cat "$F/stopped" ;;
       *"next_due"*"tenant_id = '$FAKE_T' and app_node_id = '$FAKE_A'"*)
         d="$(cat "$F/due")" step="$(cat "$F/step")"; while ((now >= d && step > 0)); do d=$((d + step)); done; [[ -f "$F/no-row" ]] || echo "$d $now" ;;
-      *"started_at is not null"*) cat "$F/open" ;;
       *) echo "fake psql: unexpected $a" >&2; exit 1 ;;
     esac ;;
   *) echo "fake kubectl: unexpected $a" >&2; exit 1 ;;
@@ -76,15 +75,17 @@ FAKE
 chmod +x "$TMP/bin/"*
 
 JOBS=RUUM_RUNTIME_JOBS_TOKEN_FILE=/x
+# sent <when> <app> <due> <run>: a line in the runtime API's log from <when> on.
+sent() { printf '%s {"level":"INFO","fields":{"message":"a job run starts","tenant":"%s","app":"%s","job":"tick","run":"%s","due":%s}}\n' "$1" "$T" "$2" "$4" "$3" >>"$F/rt-log"; }
 reset() {
   rm -rf "${F:?}"/*
-  echo $START >"$F/now"; echo $DUE >"$F/due"; echo 300 >"$F/step"; echo 0 >"$F/unrun"; echo 0 >"$F/open"
+  echo $START >"$F/now"; echo $DUE >"$F/due"; echo 300 >"$F/step"; echo 0 >"$F/unrun";
   deploy_json server RUUM_APPS_DOMAIN=apps.ruum.test $JOBS >"$F/d-server"
   deploy_json runtime-api A=b $JOBS >"$F/d-rt"
   printf 'pod/a\npod/b\n' >"$F/rt-pods"
   printf '403' >"$F/outside"; : >"$F/stopped"; : >"$F/server-log"
   printf '%s %s\n' $((START - 200)) $R0 $((DUE + 3)) $R1 >"$F/runs"
-  printf '{"fields":{"message":"a job run ended","run":"%s"}}\n' $R0 $R1 >"$F/rt-log"
+  : >"$F/rt-log"; sent $((START - 200)) $A $((START - 200)) $R0; sent $((DUE + 3)) $A $DUE $R1
   printf '{"items":[]}' >"$F/pods"
 }
 run() { # run [<host>]
@@ -99,17 +100,24 @@ PASSED='jobs-check: all checks passed'
 
 reset; run
 want 0 "$PASSED" 'started one run' "one run of the due time passes"
-[[ "$out" == *"PASS jobs: one runtime API pod ran it"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
-  ok "it names the pod's log, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
+[[ "$out" == *"PASS jobs: the app got this run once"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
+  ok "it names the app's run, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
 (($(cat "$F/now") >= DUE + 20)) && ok "it looks for a second run after the first" || bad "it stopped at $(cat "$F/now"), too early for a second run"
-reset; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run
-want 1 'jobs-check: FAILED' 'started 2 runs, want 1' "a second run of the due time fails"
-reset; printf '%s %s\n' $((START - 200)) $R0 >"$F/runs"; run
-want 1 'jobs-check: FAILED' 'started 0 runs, want 1' "no run fails"
-reset; printf '{"fields":{"message":"a job run ended","run":"%s"}}\n' $R1 >>"$F/rt-log"; run
-want 1 'jobs-check: FAILED' "2 lines of the runtime API's pods name the run" "a run that two pods logged fails"
+reset; sent $((DUE + 14)) $A $DUE $R2; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run
+want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run of the due time fails"
+reset; sent $((DUE + 14)) $A $DUE $R1; run
+want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "the same run from two pods fails"
+reset; printf '%s %s\n' $((DUE + 9)) $R1 >>"$F/runs"; run
+want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "the same run twice in the app fails"
 reset; : >"$F/rt-log"; run
-want 1 'jobs-check: FAILED' "0 lines of the runtime API's pods name the run" "a run that no pod logged fails"
+want 1 'jobs-check: FAILED' 'started 0 runs' "no run fails"
+# Kimi review 1 of JOBS-1, finding 2: a late run of the due time before is not this one's.
+reset; : >"$F/rt-log"; sent $((DUE + 3)) $A $((DUE - 300)) $R1; run
+want 1 'jobs-check: FAILED' 'started 0 runs' "a late run of an earlier due time does not count for this one"
+reset; sent $((DUE + 1)) $A $((DUE - 300)) $R2; printf '%s %s\n' $((DUE + 1)) $R2 >>"$F/runs"; run
+want 0 "$PASSED" 'started one run' "and it does not count as a second run of this one"
+reset; printf '%s %s\n' $((START - 200)) $R0 >"$F/runs"; run
+want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 0 times" "a run that did not reach the app fails"
 reset; echo pod/a >"$F/rt-pods"; run
 want 1 'jobs-check: FAILED' 'two are needed' "one runtime API pod proves nothing"
 reset; printf 200 >"$F/outside"; run
@@ -120,10 +128,6 @@ reset; touch "$F/no-row"; run
 want 1 'jobs-check: FAILED' 'no next due time' "an app without a row in the queue fails"
 reset; touch "$F/app-down"; run
 want 1 'jobs-check: FAILED' 'does not answer as testapps/node22-job' "an app that does not answer fails"
-# A due time that is too near: the next one is watched, and the run of the near one does not count.
-reset; echo $((START + 6)) >"$F/due"; printf '%s %s\n' $((START - 200)) $R0 $((START + 8)) $R2 $((START + 309)) $R1 >"$F/runs"; run
-want 0 "$PASSED" "the due time $((START + 306))" "a due time that is too near is left out"
-
 # One side alone, and off.
 reset; deploy_json runtime-api A=b >"$F/d-rt"; run
 want 1 'jobs-check: FAILED' 'the runtime API has no scheduler' "ruum-server alone with the credential fails"
@@ -147,7 +151,7 @@ want 1 'jobs-check: FAILED' 'is not <app>.<space>' "an odd host is refused befor
 ! grep -q 'drop table' "$F/calls" && ok "no part of an odd host is in a query" || bad "an odd host reached psql"
 
 # The scheduler is behind.
-reset; echo '{"fields":{"message":"the scheduler has no free place for a run"}}' >>"$F/rt-log"
+reset; echo '1 {"fields":{"message":"the scheduler has no free place for a run"}}' >>"$F/rt-log"
 printf '%s\n' 'x a due time of a job was missed' 'y a due time of a job was missed' >"$F/server-log"; run
 want 0 "$PASSED" 'NOTE jobs: 2 due times of jobs were missed' "missed due times are a note, not a failure"
 [[ "$out" == *"had no free place for a run in 1 rounds"* ]] && ok "so are rounds without a free place" || bad "no note of the full scheduler: $out"
@@ -155,13 +159,13 @@ want 0 "$PASSED" 'NOTE jobs: 2 due times of jobs were missed' "missed due times 
 # The stopped apps of the space.
 stopped() { printf '%s suspended\n%s trashed\n' $S $X >"$F/stopped"; }
 newpod() { printf '{"items":[{"metadata":{"creationTimestamp":"%s"}}]}' "$(jq -rn --argjson t "$1" '$t | todateiso8601')" >"$F/pods"; }
-reset; stopped; newpod $((DUE - 3600)); run
-want 0 "$PASSED" 'PASS jobs: 1 suspended app(s) with a job got no run and no sandbox' "a suspended app without a run passes"
+reset; stopped; newpod $((DUE - 3600)); sent $((DUE - 299)) $S $((DUE - 300)) $R2; run
+want 0 "$PASSED" 'PASS jobs: 1 suspended app(s) with a job got no run and no sandbox' "a suspended app without a run of this due time passes"
 [[ "$out" == *"PASS jobs: 1 trashed app(s) with a job got no run"* ]] && ok "so does a trashed one" || bad "the trashed app: $out"
 reset; stopped; newpod $((DUE + 2)); run
 want 1 'jobs-check: FAILED' "the suspended app $S got a run" "a new sandbox of a suspended app fails"
-reset; stopped; echo 1 >"$F/open"; run
-want 1 'jobs-check: FAILED' "the trashed app $X got a run" "a started run of a trashed app fails"
+reset; stopped; sent $((DUE + 4)) $X $DUE $R2; run
+want 1 'jobs-check: FAILED' "the trashed app $X got a run" "a started run of a trashed app fails, also when it has ended"
 
 # A read that keeps failing is not a check result.
 for r in 'get deployment ruum-server' 'get deployment ruum-runtime-api' 'get cluster pg' 'logs -l app=ruum-runtime-api' 'logs -l app=ruum-server' 'ruum_app_host_lookup' 'get pods -l app=ruum-runtime-api' next_due; do
@@ -172,7 +176,7 @@ ok "a cluster read that keeps failing is an ERROR line, never a FAIL"
 
 # The texts that it counts are the code's own.
 ROOT="$HERE/../../.."
-grep -qF '"the scheduler has no free place for a run"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" && grep -qF '"a job run ended"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" &&
+grep -qF '"the scheduler has no free place for a run"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" && grep -qF '"a job run starts"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" &&
   grep -qF '"a due time of a job was missed"' "$ROOT/crates/ruum-core/src/apps/jobs/mod.rs" && ok "the log lines that it counts are the code's" || bad "a log line that it counts is not in the code"
 
 # The test app itself: only the scheduler's token starts the job.

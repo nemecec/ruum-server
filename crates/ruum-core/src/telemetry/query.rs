@@ -1170,7 +1170,8 @@ impl TelemetryService {
     /// Writes the platform's record of a job's due time, which ended at `at`, into the app's
     /// logs (card R-5, `apps::jobs`). The caller tries again until it is written, so it is metered
     /// after the write: a try that the logs refused costs the app nothing (backlog T-473). When the
-    /// metering fails, the caller tries again too, so no record stays unmetered. The values are the
+    /// metering fails, the caller tries again too, so no record stays unmetered. A record that is
+    /// written twice (the caller stopped before it deleted its row) is metered twice. The values are the
     /// platform's own, and the job's name, which the manifest schema limits to `[a-z0-9_]`.
     pub async fn record_job(
         &self,

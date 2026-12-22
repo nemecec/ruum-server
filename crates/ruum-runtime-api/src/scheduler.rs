@@ -243,6 +243,13 @@ impl Scheduler {
     async fn run_one(&self, run: JobRun) {
         let (end, took) = match self.start(&run.run).await {
             Ok(headers) => {
+                // One line for each run that this replica sends to an app (IDs and the due time).
+                // `deploy/staging/ops/jobs-check.sh` and `tests/jobs_live.rs` read it: keep its text.
+                tracing::info!(
+                    target: "ruum::jobs", tenant = %run.run.tenant_id, app = %run.run.app_id,
+                    job = %run.run.job, run = %run.run.run_id, due = run.due.unwrap_or_default(),
+                    "a job run starts"
+                );
                 let started = Instant::now();
                 let call = self.call(&run, headers);
                 (self.keep_alive(&run.run, call).await, started.elapsed())
@@ -254,13 +261,6 @@ impl Scheduler {
             end,
             duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
         };
-        // One line per run in this process: which replica ran it (IDs only).
-        // `deploy/staging/ops/jobs-check.sh` and `tests/jobs_live.rs` read it: keep its text.
-        tracing::info!(
-            target: "ruum::jobs", tenant = %done.run.tenant_id, app = %done.run.app_id,
-            job = %done.run.job, run = %done.run.run_id,
-            called = !matches!(done.end, RunEnd::NotStarted { .. }), "a job run ended"
-        );
         let mut pause = Duration::from_millis(500);
         for _ in 0..DONE_TRIES {
             match self.core.done(&done).await {

@@ -78,6 +78,7 @@ use crate::telemetry::SourceIdentity;
 use cron::Cron;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{DueJob, JobKey, JobRecord, JobStore, Marked, NewRun, OpenRun, PendingRecord, SyncJob};
@@ -199,6 +200,10 @@ pub mod wire {
         /// The path of the app that the run calls.
         pub path: String,
         pub timeout_seconds: u64,
+        /// The due time (seconds since 1970), for the runtime API's log. `None` from a core of a
+        /// release before card JOBS-1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub due: Option<i64>,
     }
 
     /// The answer of `POST /jobs/start` (a [`RunRef`]).
@@ -294,6 +299,8 @@ pub struct AppJobs {
     records: tokio::sync::Notify,
     /// [`MAX_LEASE`]; tests set it shorter.
     pub longest_wait: Duration,
+    /// See [`AppJobs::missed_count`].
+    missed: AtomicU64,
     /// The started runs whose lease has run out (the run and that lease), and since when this
     /// process knows it.
     lapsed: Mutex<HashMap<(Uuid, i64), tokio::time::Instant>>,
@@ -331,8 +338,24 @@ impl AppJobs {
             published: Cursor::new(),
             records: tokio::sync::Notify::new(),
             longest_wait: MAX_LEASE,
+            missed: AtomicU64::new(0),
             lapsed: Mutex::default(),
         })
+    }
+
+    /// How often this process recorded that due times of a job were missed (backlog T-472).
+    pub fn missed_count(&self) -> u64 {
+        self.missed.load(Ordering::Relaxed)
+    }
+
+    /// The scheduler is behind (backlog T-472): `deploy/staging/ops/jobs-check.sh` counts this
+    /// line, so keep its text.
+    fn missed(&self, key: &JobKey) {
+        self.missed.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            target: "ruum::jobs", tenant = %key.tenant, app = %key.app, job = %key.job,
+            "a due time of a job was missed"
+        );
     }
 
     /// Which of the started runs in `expired` (all that ran out now) are lost: this process has
@@ -660,7 +683,7 @@ impl JobService {
                 }
                 let outcome = if run.started { "lost" } else { "missed" };
                 if !run.started {
-                    warn_missed(&key);
+                    self.jobs()?.missed(&key);
                 }
                 let record = of_run(&key.job, &run, outcome);
                 store.expire(&key, &run, now, Some(&record)).await?;
@@ -710,7 +733,7 @@ impl JobService {
             return Ok(None);
         };
         if now - slot > START_WINDOW {
-            warn_missed(key);
+            self.jobs()?.missed(key);
             let record = no_run(due, slot, "missed", None);
             store.advance(due, next, false, Some(&record)).await?;
             return Ok(None);
@@ -745,8 +768,15 @@ impl JobService {
             },
             path: job.path,
             timeout_seconds: job.timeout.as_secs(),
+            due: Some(slot.unix_timestamp()),
         };
-        Ok(store.claim(&claim).await?.then_some(run))
+        if !store.claim(&claim).await? {
+            return Ok(None);
+        }
+        if claim.record.is_some() {
+            self.jobs()?.missed(key);
+        }
+        Ok(Some(run))
     }
 
     async fn trashed(&self, key: &JobKey) -> Result<bool> {
@@ -892,7 +922,8 @@ impl JobService {
     /// zero while the app works on it, and at least [`ALIVE_LEASE`] for the run from now on (also
     /// when its lease ran out by a jump of the database clock). The run of an app that is in the
     /// trash or suspended now, or whose deployment was replaced, may finish, but it no longer keeps
-    /// a sandbox awake (backlog T-471). Whether the run may go on: not
+    /// a sandbox awake (backlog T-471; the moment between the look and the wake stays, as for each
+    /// request of the app gateway). Whether the run may go on: not
     /// when it is no longer open, and not in a space over its usage cap, whose sandboxes the cap
     /// stopped (the scheduler closes the request then and ends the run).
     pub async fn alive(&self, r: &RunRef) -> Result<bool> {
@@ -1029,15 +1060,6 @@ fn warn_on(what: &str, r: Result<()>) {
     if let Err(e) = r {
         tracing::warn!(target: "ruum::jobs", error = %e, "the scheduler could not handle {what}");
     }
-}
-
-/// The scheduler is behind (backlog T-472): `deploy/staging/ops/jobs-check.sh` counts this line, so
-/// keep its text.
-fn warn_missed(key: &JobKey) {
-    tracing::warn!(
-        target: "ruum::jobs", tenant = %key.tenant, app = %key.app, job = %key.job,
-        "a due time of a job was missed"
-    );
 }
 
 fn warn_job(key: &JobKey, e: &Error, what: &str) {

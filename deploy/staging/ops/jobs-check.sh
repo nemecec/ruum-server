@@ -15,7 +15,8 @@
 # 3. With RUUM_JOBS_HOST, the test app (README "Scheduled jobs on staging"; it has a job every 5
 #    minutes), with at least two running runtime API pods:
 #    - a request from outside to the job's path gets the app's 403 (backlog T-470);
-#    - at the next due time the app gets exactly one run, and exactly one runtime API pod logged it;
+#    - the next due time starts exactly one run: one line "a job run starts" with this due time in the
+#      logs of all runtime API pods together, and the app got that run once;
 #    - the queue has gone on to the next due time.
 #    It waits for the due time, so it takes up to about 7 minutes.
 #    Without the setting: a SKIP line, and the last line says "(job app SKIPPED)".
@@ -140,7 +141,7 @@ running="$(grep -c . <<<"$pods" || true)"
 [[ "$running" -ge 2 ]] && pass "$running runtime API pods run, each with the scheduler" ||
   fail "$running runtime API pods run: two are needed to prove that a due time goes to one of them"
 
-# app_runs: puts the runs the app got into $runs, one ID per line. Exit 1 without the test app's answer.
+# app_runs: puts the runs the app got into $runs, one ID per line for each time. Exit 1 without the test app's answer.
 runs=""
 app_runs() {
   local body
@@ -167,48 +168,51 @@ fi
 next_due() {
   sql "select extract(epoch from next_due)::bigint || ' ' || extract(epoch from now())::bigint from app_jobs where tenant_id = '$T' and app_node_id = '$A' and job = 'tick'"
 }
-# The due time to watch: at least 15 seconds away, and read after the runs before it.
-due="" before="" end=$(($(date +%s) + DUE_WAIT))
+# starts APP FILTER: the IDs of the runs that the runtime API pods sent to APP, one line for each
+# time, whose due time passes the jq FILTER (. is the due time, $due the watched one). From their
+# logs, so runs that have ended count too.
+starts() {
+  local log
+  log="$(kread kubectl -n ruum logs -l app=ruum-runtime-api --since=15m --tail=-1 --prefix=false)" || return 1
+  jq -Rr --arg app "$1" --argjson due "$due" "fromjson? | select(type == \"object\") | .fields // {}
+    | select(.message == \"a job run starts\" and .app == \$app and ((.due // 0) | $2)) | .run" <<<"$log"
+}
+# The due time to watch: the next one.
+due="" end=$(($(date +%s) + DUE_WAIT))
 while [[ -z "$due" && $(date +%s) -lt $end ]]; do
-  app_runs || { sleep "$POLL"; continue; }
-  before="$runs"
   if ! row="$(next_due)"; then unread "could not read the queue of jobs: $(kread_err)"; finish; fi
-  if [[ "$row" =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] >= BASH_REMATCH[2] + 15)); then
+  if [[ "$row" =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > BASH_REMATCH[2])); then
     due="${BASH_REMATCH[1]}" offset=$((BASH_REMATCH[2] - $(date +%s)))
   else
     sleep "$POLL"
   fi
 done
-[[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job, and does it answer?)"; finish; }
-seen=""
-# look: adds the runs that the app got since `before` to `seen`.
-look() {
-  app_runs || return 0
-  seen="$({ echo "$seen"; grep -vxF -f <(printf '%s\n' "${before:-none}") <<<"$runs"; } | grep . | sort -u || true)"
-}
-# The app is asked all the time, so its sandbox stays the same one.
+[[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job?)"; finish; }
+# Until the run starts, then for AGAIN_WAIT more (a second one would come now). The app is asked all
+# the time, so its sandbox stays the same one and keeps its list.
 end=$((due - offset + RUN_WAIT)) again=0
 while :; do
-  look
+  app_runs || true
   at="$(date +%s)"
-  if [[ -n "$seen" && $again == 0 ]]; then again=$((at + AGAIN_WAIT)); fi
+  if [[ $again == 0 ]] && ((at >= due - offset)) && [[ -n "$(starts "$A" '. == $due')" ]]; then again=$((at + AGAIN_WAIT)); fi
   if [[ $again != 0 ]]; then ((at < again)) || break; else ((at < end)) || break; fi
   sleep "$POLL"
 done
-n="$(grep -c . <<<"$seen" || true)"
-if [[ "$n" == 1 ]]; then
-  pass "the due time $due (seconds since 1970) of the job started one run"
-else
-  fail "the due time $due of the job started $n runs, want 1"
+if ! sent="$(starts "$A" '. == $due')"; then
+  unread "could not read the runtime API's log: $(kread_err)"; finish
 fi
-if [[ "$n" == 1 ]]; then
-  if [[ ! "$seen" =~ ^$UUID_RE$ ]]; then
-    fail "the app's run has no run ID of the platform"
-  elif ! log="$(kread kubectl -n ruum logs -l app=ruum-runtime-api --since=15m --tail=-1 --prefix=false)"; then
-    unread "could not read the runtime API's log: $(kread_err)"
+n="$(grep -c . <<<"$sent" || true)"
+if [[ "$n" != 1 ]]; then
+  fail "the due time $due (seconds since 1970) of the job started $n runs in all runtime API pods together, want 1"
+elif [[ ! "$sent" =~ ^$UUID_RE$ ]]; then
+  fail "the run of the due time $due has no run ID"
+else
+  pass "the due time $due (seconds since 1970) of the job started one run, in one runtime API pod"
+  if ! app_runs; then
+    fail "https://$HOST/jobs stopped answering"
   else
-    by="$(grep -F 'a job run ended' <<<"$log" | grep -cF -- "$seen" || true)"
-    [[ "$by" == 1 ]] && pass "one runtime API pod ran it" || fail "$by lines of the runtime API's pods name the run, want 1"
+    got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
+    [[ "$got" == 1 ]] && pass "the app got this run once" || fail "the app got the run of the due time $due $got times, want once"
   fi
 fi
 if ! row="$(next_due)"; then
@@ -220,7 +224,7 @@ else
 fi
 
 # 4. The stopped apps of the space. They have the same schedule (every 5 minutes), so this due time was
-# theirs too. A run wakes the app, and its sandbox would still be there.
+# theirs too: no run of it, also none that has ended, and no new sandbox.
 for kind in suspended trashed; do
   apps="$(awk -v k="$kind" '$2 == k { print $1 }' <<<"$stopped")"
   if [[ -z "$apps" ]]; then
@@ -232,11 +236,12 @@ for kind in suspended trashed; do
     [[ "$id" =~ ^$UUID_RE$ ]] || continue
     count=$((count + 1))
     if ! left="$(kread kubectl -n ruum-apps get pods -l "ruum.managed=ruum-runtime,ruum.tenant=$T,ruum.app=$id,ruum.env=live" -o json)" ||
-      ! open="$(sql "select count(*) from app_jobs where tenant_id = '$T' and app_node_id = '$id' and started_at is not null")"; then
+      ! sent="$(starts "$id" '. >= $due')"; then
       unread "could not look at the $kind app $id: $(kread_err)"; bad=1; continue
     fi
-    started="$(jq -r --argjson due "$((due - 5))" '[.items[] | select((.metadata.creationTimestamp | fromdateiso8601) >= $due)] | length' <<<"$left" 2>/dev/null)"
-    [[ "$started" == 0 && "$open" == 0 ]] || { fail "the $kind app $id got a run: ${started:-unknown} new sandbox pods, $open started runs"; bad=1; }
+    ran="$(grep -c . <<<"$sent" || true)"
+    pods="$(jq -r --argjson due "$due" '[.items[] | select((.metadata.creationTimestamp | fromdateiso8601) >= $due)] | length' <<<"$left" 2>/dev/null)"
+    [[ "$ran" == 0 && "$pods" == 0 ]] || { fail "the $kind app $id got a run: $ran started runs, ${pods:-unknown} new sandbox pods"; bad=1; }
   done <<<"$apps"
   [[ $bad == 1 ]] || pass "$count $kind app(s) with a job got no run and no sandbox"
 done
