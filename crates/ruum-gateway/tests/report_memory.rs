@@ -185,6 +185,7 @@ async fn reports_have_a_time_places_and_a_size_that_bounds_their_memory() {
     let (w, host) = scene(OwnBodyConfig {
         telemetry: wide,
         session: wide,
+        sign_in: wide,
         report: Share {
             per_address: 2,
             time: Duration::from_secs(3),

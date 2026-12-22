@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 const T: Duration = Duration::from_secs(20);
 const TELEMETRY: &str = "/.ruum/v1/telemetry";
 const SESSION: &str = "/.ruum-report/v1/session";
+const CALLBACK: &str = "/.ruum/v1/auth/callback";
 const REPORTS: &str = "/.ruum-report/v1/reports";
 const ONE: &str = "203.0.113.7";
 
@@ -25,6 +26,7 @@ fn config(share: Share) -> OwnBodyConfig {
         telemetry: share,
         session: share,
         report: share,
+        sign_in: share,
     }
 }
 
@@ -164,12 +166,16 @@ async fn one_address_cannot_take_the_connections_of_every_tenant() {
         per_address: 2,
         ..wide()
     };
-    // Two places for each of the two kinds below, and room for one more connection.
-    let w = world(share, 5).await;
+    // Two places for each of the three kinds below, and room for one more connection.
+    let w = world(share, 7).await;
     let host = public_app(&w, "acme").await;
     let other = public_app(&w, "globex").await;
     let mut stuck = Vec::new();
-    for (host, path) in [(host.as_str(), TELEMETRY), (PLATFORM_HOST, SESSION)] {
+    for (host, path) in [
+        (host.as_str(), TELEMETRY),
+        (host.as_str(), CALLBACK),
+        (PLATFORM_HOST, SESSION),
+    ] {
         let before = w.gw.own_bodies.open();
         stuck.push(start(&w, host, path, ONE).await);
         stuck.push(start(&w, host, path, ONE).await);

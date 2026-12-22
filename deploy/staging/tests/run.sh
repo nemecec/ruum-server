@@ -3705,11 +3705,11 @@ gwv() { sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE
 lim="$(sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE 'limits: \{ memory: [0-9]+Mi \}' | tr -dc '0-9')"
 o="$(gwv openGlobal)" w="$(gwv wsGlobal)" h="$(gwv holdGlobal)" c="$(gwv connections)"
 gwb() { grep -oE "^pub const $1: usize = [0-9]+;" "$STG/../../crates/ruum-gateway/src/own_bodies.rs" | grep -oE '[0-9]+;' | tr -dc '0-9'; }
-t="$(gwb TELEMETRY_BODIES)" s="$(gwb SESSION_BODIES)" r="$(gwb REPORT_BODIES)"
-[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && -n "$t" && -n "$s" && -n "$r" &&
-   $(( o * 110 + w * 60 + h * 20 + c * 2 + t * 30 + s * 10 + r * 2000 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h + t + s + r )) ]] &&
-  ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets, $h held requests and $(( t + s + r )) bodies of its own at their worst; $c connections are above them" ||
-  bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets, $h held requests and '$t' '$s' '$r' bodies of its own"
+t="$(gwb TELEMETRY_BODIES)" s="$(gwb SESSION_BODIES)" r="$(gwb REPORT_BODIES)" d="$(gwb SIGN_IN_BODIES)"
+[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && -n "$t" && -n "$s" && -n "$r" && -n "$d" &&
+   $(( o * 110 + w * 60 + h * 20 + c * 2 + t * 30 + s * 10 + r * 2000 + d * 5 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h + t + s + r + d )) ]] &&
+  ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets, $h held requests and $(( t + s + r + d )) bodies of its own at their worst; $c connections are above them" ||
+  bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets, $h held requests and '$t' '$s' '$r' '$d' bodies of its own"
 # The key set script keeps the seed out of files (review of RT-DEPLOY, 4).
 ! grep -qE 'mktemp|>"\$|<<<' "$STG/k8s/ed25519-jwks.sh" && ok "k8s/ed25519-jwks.sh writes no file and uses no here-string" || bad "k8s/ed25519-jwks.sh writes the seed to a file"
 # The check fails when the app runtime runs without the runtime API, and the binding path's

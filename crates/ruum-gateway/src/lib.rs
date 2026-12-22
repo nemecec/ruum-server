@@ -667,6 +667,20 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
             resp
         };
     }
+    if path == session::CALLBACK_PATH && req.method() == Method::POST {
+        let kind = own_bodies::Kind::SignIn;
+        let app = (site.resolved.tenant_id, site.resolved.app_id.0);
+        let Some((req, admitted)) = gw.own_bodies.admit(kind, Some(app), arrived, req) else {
+            own_bodies::log_refused(kind);
+            return pages::busy(site.look());
+        };
+        let resp = session::take_code(&gw, &site, req.into_body()).await;
+        return if admitted.late() {
+            pages::body_late(site.look())
+        } else {
+            resp
+        };
+    }
     if owner == paths::Owner::Gateway {
         return session::gateway_path(&gw, &site, req.method(), req.uri(), req.headers()).await;
     }

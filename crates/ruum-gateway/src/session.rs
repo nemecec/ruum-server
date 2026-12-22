@@ -6,15 +6,18 @@
 //!   seals a state (the host, `return_to`, the hash of a nonce, the tenant, the app and the deployment the
 //!   host resolves to; 10 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
 //!   the platform's `loginStart` with the app audience.
-//! - `GET /.ruum/v1/auth/callback?code&state`: the state must open, name this host and the app
-//!   (and the preview) the host resolves to now, and carry the nonce of the browser's
+//! - `POST /.ruum/v1/auth/callback` with `code` and `state` in the body: the platform's page sends
+//!   the browser here. App code runs on this origin, so the code is never in an address, which a
+//!   window's opener or the page after it could read (card GATEWAY-3); `crate::paths` keeps service
+//!   workers away from this path. The request comes from another site, so it has no
+//!   `SameSite=Lax` cookie: the gateway puts code and state into `__Host-ruum_code` (60 seconds) and
+//!   redirects the browser to the same path.
+//! - `GET /.ruum/v1/auth/callback`: the state must open, name this host and the app
+//!   (and the preview) the host resolves to now, and carry the hash of the nonce of the browser's
 //!   `__Host-ruum_auth`; then the core redeems the code once. The answer sets `__Host-ruum_app`
 //!   (a random session secret, never a token; 12 hours) and redirects to `return_to`. Anything
-//!   else is `400` and sets no session, and **spends the code** (card GATEWAY-3): app code runs on
-//!   this origin and could read the address of a refused callback in a window that it opened, and
-//!   use the code with a nonce of its own. Every answer cuts such a window off
-//!   (`Cross-Origin-Opener-Policy`), and `crate::paths` keeps service workers away from this
-//!   path.
+//!   else is `400`, sets no session and **spends the code**. `code` and `state` may still come in
+//!   the query, from a platform of the release before; no platform of this release sends them so.
 //! - `POST /.ruum/v1/auth/logout`: ends the session in the core (`204`).
 //!
 //! Every cookie of the gateway is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
@@ -30,18 +33,22 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::identity::app_sign_in::wire::RedeemRequest;
+use ruum_core::identity::app_sign_in::{APP_CODE_SECONDS, AppEnv, valid_state};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+/// Where a sign-in ends on the app origin.
+pub const CALLBACK_PATH: &str = "/.ruum/v1/auth/callback";
 /// The app session cookie (a session secret).
 pub const APP_COOKIE: &str = "__Host-ruum_app";
 /// The visit cookie (ends with the browser session).
 pub const VISIT_COOKIE: &str = "__Host-ruum_visit";
 /// The cookie with the nonce of a sign-in in progress.
 pub const AUTH_COOKIE: &str = "__Host-ruum_auth";
+/// The cookie with the code and the state between the two requests to the callback.
+pub const CODE_COOKIE: &str = "__Host-ruum_code";
 /// How long a sign-in may take from start to callback.
 pub const STATE_SECONDS: i64 = 600;
 
@@ -123,7 +130,8 @@ pub async fn gateway_path(
 ) -> Response {
     match (method.as_str(), uri.path()) {
         ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri),
-        ("GET", "/.ruum/v1/auth/callback") => callback(gw, site, uri, headers).await,
+        // The `POST` has a body and is routed before this ([`take_code`]).
+        ("GET", CALLBACK_PATH) => callback(gw, site, uri, headers).await,
         ("POST", "/.ruum/v1/auth/logout") => logout(gw, site, headers).await,
         // The report handoff (G-4) is routed before this (`reports::handoff`); every other path
         // here never reaches the app.
@@ -131,8 +139,8 @@ pub async fn gateway_path(
     }
 }
 
-/// What the state holds of a nonce. The app's pages can read a state, so not the nonce itself: with
-/// it a code could be used in another browser.
+/// What the state holds of a nonce. The app's pages can read a state (it is in the address of the
+/// platform's sign-in), so not the nonce itself: with it a code could be used in another browser.
 fn nonce_hash(nonce: &str) -> String {
     URL_SAFE_NO_PAD.encode(credential_key(&format!("ruum-auth-nonce\0{nonce}")))
 }
@@ -219,21 +227,33 @@ async fn spend_code(gw: &Gateway, site: &Site, code: &str) {
     }
 }
 
-async fn callback(
-    gw: &Gateway,
-    site: &Site,
-    uri: &axum::http::Uri,
-    headers: &HeaderMap,
-) -> Response {
-    let mut r = finish_sign_in(gw, site, uri, headers).await;
-    r.headers_mut().insert(
-        header::HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
+/// The most bytes of the body of [`take_code`]: a code, a state and their names.
+const MAX_CODE_BODY: usize = 4096;
+
+/// `POST` to the callback: takes the code and the state out of the body (see the module docs).
+pub(crate) async fn take_code(gw: &Gateway, site: &Site, body: Body) -> Response {
+    let Ok(body) = axum::body::to_bytes(body, MAX_CODE_BODY).await else {
+        return pages::bad_request(site.look());
+    };
+    let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    let (Some(code), Some(state)) = (form.get("code"), form.get("state")) else {
+        return pages::bad_request(site.look());
+    };
+    if !is_random_value(code) || !valid_state(state) {
+        return pages::bad_request(site.look());
+    }
+    let mut r = redirect(CALLBACK_PATH);
+    *r.status_mut() = StatusCode::SEE_OTHER;
+    let value = format!("{code}.{state}");
+    add_cookie(
+        &mut r,
+        &set_cookie(CODE_COOKIE, &value, Some(APP_CODE_SECONDS)),
     );
+    crate::proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
     r
 }
 
-async fn finish_sign_in(
+async fn callback(
     gw: &Gateway,
     site: &Site,
     uri: &axum::http::Uri,
@@ -242,25 +262,28 @@ async fn finish_sign_in(
     let refuse = || {
         let mut r = pages::bad_request(site.look());
         add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
+        add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
         r
     };
     let q = query(uri);
-    let Some(code) = q.get("code") else {
-        return refuse();
+    let (code, state) = match (q.get("code"), gateway_cookie(headers, CODE_COOKIE)) {
+        (Some(code), _) => (code.clone(), q.get("state").cloned().unwrap_or_default()),
+        (None, Some(both)) => match both.split_once('.') {
+            Some((code, state)) => (code.to_string(), state.to_string()),
+            None => return refuse(),
+        },
+        (None, None) => return refuse(),
     };
-    let checked = q
-        .get("state")
-        .and_then(|state| Some((state, checked_state(gw, site, state, headers)?)));
-    let Some((state, return_to)) = checked else {
-        spend_code(gw, site, code).await;
+    let Some(return_to) = checked_state(gw, site, &state, headers) else {
+        spend_code(gw, site, &code).await;
         return refuse();
     };
     let redeemed = gw
         .core
         .redeem(&RedeemRequest {
             binding: site.binding,
-            code: code.clone(),
-            state: state.clone(),
+            code,
+            state,
         })
         .await;
     let session = match redeemed {
@@ -277,6 +300,7 @@ async fn finish_sign_in(
         &set_cookie(APP_COOKIE, &session.session, Some(session.max_age)),
     );
     add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
+    add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
     crate::proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
     r
 }
@@ -672,7 +696,7 @@ mod tests {
         );
         assert!(!visit_cookie("v").contains("Max-Age"));
         assert!(!c.to_ascii_lowercase().contains("domain"));
-        for n in [APP_COOKIE, VISIT_COOKIE, AUTH_COOKIE] {
+        for n in [APP_COOKIE, VISIT_COOKIE, AUTH_COOKIE, CODE_COOKIE] {
             assert!(n.starts_with("__Host-ruum"));
             assert!(crate::proxy::gateway_cookie_name(n.as_bytes()));
         }

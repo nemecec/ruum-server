@@ -2,11 +2,11 @@
 // browser, with the real server and the real app gateway of scripts/e2e_browser.sh.
 //
 // The attack: someone starts a sign-in (so they know its state and the nonce cookie), the app sends
-// its visitor to the platform with that state, and app code reads the code from the address of the
+// its visitor to the platform with that state, and app code looks for the code on the way to the
 // callback, which is on the app's origin. With code, state and nonce they get a session of the
-// visitor. Three ways to read the address: a window that the app opened, the same with so many
-// cookies that the gateway never sees the request, and a service worker. Each test has a control
-// that shows that its app code works.
+// visitor. App code can look at the address of a window that it opened, at the same with so many
+// cookies that the gateway never sees the request, at the history of its own window, and at the
+// requests of a service worker. Each test has a control that shows that its app code works.
 //
 // The platform redirects to `https://<app host>/`, so a small TLS server stands for the edge, and a
 // browser of its own finds it at port 443.
@@ -21,6 +21,12 @@ import { uniqueName } from './support/app.ts'
 import { readRun, storageStatePath } from './support/env.ts'
 import { publishedApp, siteFolder } from './support/staticApp.ts'
 
+/** The gateway's end of a sign-in. */
+const CALLBACK = '/.ruum/v1/auth/callback'
+
+/** The Navigation API, which TypeScript's DOM library may not have. */
+type WithNavigation = { navigation: { entries(): { url: string | null }[] } }
+
 const gatewayPort = process.env.RUUM_E2E_GATEWAY_PORT
 
 test.use({ storageState: storageStatePath('ben') })
@@ -33,9 +39,10 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url)
   if (url.pathname.endsWith('/hello')) e.respondWith(new Response('from the worker'))
-  if (!url.searchParams.has('code')) return
+  if (!url.pathname.endsWith('/auth/callback')) return
   e.respondWith((async () => {
-    await (await caches.open('loot')).put('/loot', new Response(url.href))
+    const body = await e.request.text()
+    await (await caches.open('loot')).put('/loot', new Response(url.href + ' ' + body))
     return Response.redirect('/', 302)
   })())
 })
@@ -136,70 +143,90 @@ function gateway(target: string, cookie?: string): Promise<{ status: number; hea
   })
 }
 
-/** Uses a callback address with the attacker's nonce: whether that gives a session. */
-async function givesSession(callback: string, nonce: string): Promise<boolean> {
-  const url = new URL(callback)
-  const res = await gateway(url.pathname + url.search, `__Host-ruum_auth=${nonce}`)
+/** Uses the code of a sign-in with the attacker's nonce: whether that gives a session. */
+async function givesSession(form: string, nonce: string): Promise<boolean> {
+  const res = await gateway(`${CALLBACK}?${form}`, `__Host-ruum_auth=${nonce}`)
   return (res.headers['set-cookie'] ?? []).some((c) => /^__Host-ruum_app=[^;]/.test(c))
 }
 
-/** The callback address that the platform sends the browser to (seen by the test, not by the app). */
-function callbackOf(context: BrowserContext): Promise<string> {
+/** The code and state that the browser takes to the callback (seen by the test, not by the app). */
+function codeOf(context: BrowserContext): Promise<string> {
   return new Promise((done) => {
     context.on('request', (r) => {
-      if (r.url().startsWith(`${origin}/.ruum/v1/auth/callback?`)) done(r.url())
+      const form = r.postData() ?? new URL(r.url()).search.slice(1)
+      if (r.url().startsWith(origin + CALLBACK) && form) done(form)
     })
   })
 }
 
-/** App code: opens `target` in a window and reads the window's address for some seconds. */
-function readWindow(page: Page, target: string): Promise<string | null> {
+/** App code: opens `target` in a window and notes the addresses that the window shows it. */
+function readWindow(page: Page, target: string): Promise<string[]> {
   return page.evaluate(async (target) => {
     const popup = window.open(target)
-    for (let i = 0; i < 100; i++) {
+    const seen = new Set<string>()
+    for (let i = 0; i < 80; i++) {
       await new Promise((r) => setTimeout(r, 50))
       try {
         const href = popup?.location.href ?? ''
-        if (href.startsWith(location.origin)) return href
+        if (href.startsWith(location.origin)) seen.add(href)
       } catch {
         // The window shows another origin now.
       }
     }
-    return null
+    return [...seen]
   }, target)
+}
+
+/** More cookies than the gateway takes, for the callback only: it answers before it reads the code. */
+async function overflow(page: Page) {
+  await page.evaluate((path) => {
+    for (let i = 0; i < 100; i++) document.cookie = `fill${i}=${'x'.repeat(3900)}; Path=${path}; Secure`
+  }, CALLBACK)
 }
 
 test('a window that the app opened does not give it the code', async () => {
   const { context, page } = await visitor()
   // The control: app code reads the address of a window on its own origin.
-  expect(await readWindow(page, '/app/?x=1')).toBe(`${origin}/app/?x=1`)
+  expect(await readWindow(page, '/app/?x=1')).toEqual([`${origin}/app/?x=1`])
 
   const { login, nonce } = await attackersFlow()
-  const callback = callbackOf(context)
-  expect(await readWindow(page, login), 'app code read the address of the callback').toBeNull()
-  expect(new URL(await callback).searchParams.get('code')).toBeTruthy()
-  // And whoever has the address all the same gets no session.
-  expect(await givesSession(await callback, nonce)).toBe(false)
+  const code = codeOf(context)
+  const seen = await readWindow(page, login)
+  expect(seen.filter((a) => a.includes('code=')), 'app code read the code').toEqual([])
+  expect(new URLSearchParams(await code).get('code')).toBeTruthy()
+  // And whoever has the code all the same gets no session.
+  expect(await givesSession(await code, nonce)).toBe(false)
 
   // The control: a code that no browser has used does give one.
   const other = await attackersFlow()
-  const platform = await context.request.get(other.login, { maxRedirects: 0 })
-  expect(await givesSession(platform.headers()['location'], other.nonce)).toBe(true)
+  const platform = await (await context.request.get(other.login, { maxRedirects: 0 })).text()
+  const value = (name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(platform)?.[1] ?? ''
+  const fresh = new URLSearchParams({ code: value('code'), state: value('state') })
+  expect(await givesSession(fresh.toString(), other.nonce)).toBe(true)
   await context.close()
 })
 
 test('a callback that never reaches the gateway does not give the app the code', async () => {
   const { context, page } = await visitor()
-  // More cookies than the gateway takes, for the callback only: it answers before it reads the code.
-  await page.evaluate(() => {
-    for (let i = 0; i < 25; i++) {
-      document.cookie = `fill${i}=${'x'.repeat(3900)}; Path=/.ruum/v1/auth/callback; Secure`
-    }
-  })
-  const { login } = await attackersFlow()
-  const answer = context.waitForEvent('response', (r) => r.url().startsWith(`${origin}/.ruum/v1/auth/callback?`))
-  expect(await readWindow(page, login), 'app code read the address of the callback').toBeNull()
+  await overflow(page)
+  const answer = context.waitForEvent('response', (r) => r.url().startsWith(origin + CALLBACK))
+  const seen = await readWindow(page, (await attackersFlow()).login)
+  expect(seen.filter((a) => a.includes('code=')), 'app code read the code').toEqual([])
   expect([431, 502]).toContain((await answer).status())
+
+  // The same in the app's own window: the visitor goes back from the failed page.
+  const history = () => page.evaluate(() => (window as unknown as WithNavigation).navigation.entries().map((e) => e.url))
+  await page.goto(`${origin}/app/`)
+  const failed = context.waitForEvent('response', (r) => r.url().startsWith(origin + CALLBACK))
+  await page.evaluate((to) => location.assign(to), (await attackersFlow()).login)
+  await failed
+  await page.waitForURL(origin + CALLBACK + '*', { waitUntil: 'commit' }).catch(() => {})
+  await page.goBack()
+  await expect(page.getByRole('heading', { name: 'Folder', level: 1 })).toBeVisible()
+  const addresses = await history()
+  // The control: app code does see the address of the failed page.
+  expect(addresses.some((a) => a?.startsWith(origin + CALLBACK))).toBe(true)
+  expect(addresses.filter((a) => a?.includes('code=')), 'app code read the code').toEqual([])
   await context.close()
 })
 
@@ -223,11 +250,13 @@ test('a service worker of the app does not get the code', async () => {
   const widened = await register('/app/sw.js', '/')
 
   const { login, nonce } = await attackersFlow()
-  const callback = callbackOf(context)
+  const code = codeOf(context)
   await page.goto(login).catch(() => {})
+  await code
+  await page.waitForURL(`${origin}/**`)
   const loot = await page.evaluate(async () => (await (await caches.match('/loot'))?.text()) ?? null)
   expect(loot, 'the worker took the code').toBeNull()
-  expect(await givesSession(await callback, nonce)).toBe(false)
+  expect(await givesSession(await code, nonce)).toBe(false)
   expect([whole, widened]).toEqual(['TypeError', 'SecurityError'])
 
   // The control: a worker in a folder works there.

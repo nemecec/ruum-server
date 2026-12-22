@@ -1481,18 +1481,30 @@ impl GatewayWorld for World {
             .send()
             .await
             .map_err(|e| failed("loginStart", e.without_url()))?;
-        if platform.status().as_u16() != 302 {
+        if platform.status().as_u16() != 200 {
             return Err(WorldError::Failed(format!(
                 "loginStart with the app audience answered {}",
                 platform.status()
             )));
         }
-        Ok(platform
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string())
+        // The browser posts the code to the callback (card GATEWAY-3, `tests/app_origin.rs`). The
+        // cases want one address, which the gateway takes too.
+        let page = platform
+            .text()
+            .await
+            .map_err(|e| failed("loginStart", e.without_url()))?;
+        let part = |before: &str| {
+            let (_, rest) = page.split_once(before)?;
+            rest.split_once('"').map(|(value, _)| value)
+        };
+        let (Some(action), Some(code), Some(state)) = (
+            part("action=\""),
+            part("name=\"code\" value=\""),
+            part("name=\"state\" value=\""),
+        ) else {
+            return Err(WorldError::Failed("loginStart gave no code form".into()));
+        };
+        Ok(format!("{action}?code={code}&state={state}"))
     }
 
     async fn sign_out_platform(&self, user: &User) -> WorldResult<()> {

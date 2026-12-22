@@ -332,9 +332,9 @@ impl SiteIndex {
         Ok(image)
     }
 
-    /// The file with this name, else one whose name is the same text composed in another way: an
-    /// archive made on macOS can hold `ö` as `o` and a combining mark, and the page's link has the
-    /// one letter (card GATEWAY-3).
+    /// The file with this name, else with the same text all composed or all decomposed: an archive
+    /// made on macOS can hold `ö` as `o` and a combining mark, and the page's link has the one
+    /// letter (card GATEWAY-3). Three lookups, never a walk through the names: anybody can ask.
     fn find(&self, name: &str) -> Option<(&String, &IndexEntry)> {
         use unicode_normalization::UnicodeNormalization as _;
         if let Some(found) = self.files.get_key_value(name) {
@@ -343,8 +343,9 @@ impl SiteIndex {
         if name.is_ascii() {
             return None;
         }
-        let same = |k: &str| !k.is_ascii() && k.nfc().eq(name.nfc());
-        self.files.iter().find(|(k, _)| same(k))
+        self.files
+            .get_key_value(&name.nfc().collect::<String>())
+            .or_else(|| self.files.get_key_value(&name.nfd().collect::<String>()))
     }
 
     /// The entry for a request path (already checked by [`request_path`], without the leading
@@ -367,7 +368,7 @@ impl SiteIndex {
         }
         if navigation
             && let Some(f) = &self.spa_fallback
-            && let Some((k, e)) = self.files.get_key_value(f)
+            && let Some((k, e)) = self.find(f)
         {
             return Some((k.as_str(), e));
         }
@@ -1878,7 +1879,7 @@ mod tests {
             file(format!("{two}.txt")),
             file("o\u{308}.txt".into()),
         ]);
-        let index = SiteIndex::of(&StaticImage::new(list), None);
+        let index = SiteIndex::of(&StaticImage::new(list), Some("köök/index.html".into()));
         let name = |p: &str| index.resolve(p, false).map(|(k, _)| k.to_string());
         assert_eq!(name("köök/"), Some(format!("{one}/index.html")));
         assert_eq!(name("köök/index.html"), Some(format!("{one}/index.html")));
@@ -1886,6 +1887,8 @@ mod tests {
         assert_eq!(name("\u{f6}.txt").as_deref(), Some("\u{f6}.txt"));
         assert_eq!(name("o\u{308}.txt").as_deref(), Some("o\u{308}.txt"));
         assert_eq!(name("kook/"), None);
+        let fallback = index.resolve("tundmatu", true).map(|(k, _)| k.to_string());
+        assert_eq!(fallback, Some(format!("{one}/index.html")));
     }
 
     #[test]

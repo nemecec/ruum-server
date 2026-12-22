@@ -50,8 +50,7 @@ info:
        tenant and in all until the answer's body ends; over a share: a `503` page with
        `Retry-After`.
     4. Clean the response: remove every `Set-Cookie` whose name starts with `__Host-ruum` or
-       `ruum`, `Service-Worker-Allowed`, `NEL`, and of `Clear-Site-Data` all but `"cache"` and
-       `"storage"`, so an app cannot delete the gateway's cookies with a header. App code runs on
+       `ruum`, `Service-Worker-Allowed`, and of `Clear-Site-Data` all but `"cache"` and `"storage"`, so an app cannot delete the gateway's cookies with a header. App code runs on
        the same origin all the same: a script can push cookies out of the browser and set others
        with these names, so an app can give its own visitors another app session or visit. Nothing
        may rely on a visit being one person's. Then add the response headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
@@ -72,12 +71,13 @@ info:
     a session of one app is refused by every other app, also when a host name is used again.
     Signing out of Ruum ends these sessions within a minute.
 
-    App code must never see a usable sign-in code, though the code comes in an address on the
-    app's origin: a callback that the gateway refuses spends its code; the platform's redirect and
-    the callback have `Cross-Origin-Opener-Policy: same-origin`, so a page that opened the sign-in
-    in a window cannot read the address; and the gateway refuses (`403`) the script of a service
-    worker directly under `/`, which would see every address of the origin. A worker in a folder
-    works, for that folder.
+    App code never sees a usable sign-in code, though it runs on the origin that gets the code. The
+    platform's page posts the code to the callback, so it is in no address (app code could read the
+    address of a window that it opened, and the addresses in its own history, also of a request that
+    failed). The gateway carries it to the check in the cookie `__Host-ruum_code` (HttpOnly, 60
+    seconds). A callback that the gateway refuses spends its code. And the gateway refuses (`403`)
+    the script of a service worker directly under `/`, which would see every request of the origin.
+    A worker in a folder works, for that folder.
 
     ## Visits
     The gateway issues the visit: a random ID in a host-only cookie `__Host-ruum_visit`
@@ -157,20 +157,53 @@ paths:
         '302':
           description: Redirect to the platform sign-in with a signed state.
   /.ruum/v1/auth/callback:
+    post:
+      tags: [auth]
+      operationId: appAuthCode
+      summary: Take the sign-in code from the platform's page
+      description: |
+        The platform's `loginStart` page posts here from another site, so without the gateway's
+        `SameSite=Lax` cookies. The gateway checks nothing but the form, sets `__Host-ruum_code` and
+        sends the browser to `appAuthCallback`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [code, state]
+              properties:
+                code:
+                  type: string
+                state:
+                  type: string
+      responses:
+        '303':
+          description: Sets `__Host-ruum_code` and redirects to this path without a query.
+        '400':
+          description: Not a code and a state.
+        '408':
+          description: The body did not end in time.
+        '503':
+          description: Too many of these requests of this client, this tenant or in all are open (with `Retry-After`).
     get:
       tags: [auth]
       operationId: appAuthCallback
       summary: Finish the sign-in and set the app session cookie
+      description: |
+        Takes the code and the state from the cookie `__Host-ruum_code`. The query parameters are for
+        a platform of the release before; nothing of this release sends them.
       security: []
       parameters:
         - name: code
           in: query
-          required: true
+          deprecated: true
           schema:
             type: string
         - name: state
           in: query
-          required: true
+          deprecated: true
           schema:
             type: string
       responses:

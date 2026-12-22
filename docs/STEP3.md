@@ -269,16 +269,18 @@ sum; in it, the sizes of telemetry batches and session requests are calculated, 
 
 App code runs on the same origin as the gateway's own paths. The rules that follow from it:
 
-- **App code never sees a usable sign-in code.** The code comes in the address of
-  `/.ruum/v1/auth/callback`. An app could start a sign-in itself (so it knows the nonce), send its
-  visitor through it and read the address. So: a callback that the gateway refuses spends its code;
-  the platform's redirect and the callback have `Cross-Origin-Opener-Policy: same-origin`, so a page
-  that opened the sign-in in a window loses that window, also when the request never reaches the
-  gateway; the script of a service worker directly under `/` or under `/.ruum/` gets `403`, and
-  `Service-Worker-Allowed` is dropped, so no worker sees that path; `NEL` is dropped, because its
-  reports name failed addresses; and the state holds only a hash of the nonce. The price: an app
-  cannot work offline at `/`, only in a folder. `web/e2e/appOrigin.e2e.ts` runs the three attacks in
-  Chromium.
+- **App code never sees a usable sign-in code.** An app could start a sign-in itself (so it knows the
+  state and the nonce) and send its visitor through it; with the code it would get a session of the
+  visitor. It could read a code in the address of `/.ruum/v1/auth/callback`: of a window that it
+  opened, or in the history of its own window, also when the request was too large for the gateway.
+  So the code is in no address: the platform's page posts it, and the gateway carries it over to the
+  check in `__Host-ruum_code` (`HttpOnly`; the post comes from another site and has no `Lax`
+  cookie). A refused callback spends its code, and the state holds only a hash of the nonce. The
+  script of a service worker directly under `/` or under `/.ruum/` gets `403`, and
+  `Service-Worker-Allowed` is dropped, because such a worker would see the post. The price: an app
+  cannot work offline at `/`, only in a folder. `web/e2e/appOrigin.e2e.ts` runs the four attacks in
+  Chromium. The callback still takes a code in its query, for a platform of the release before:
+  remove that in the release after.
 - **Cookies are bytes.** One cookie that is not ASCII no longer hides the session. An app's
   `Clear-Site-Data` keeps only `"cache"` and `"storage"`. A script can still push the gateway's
   cookies out of the browser and set its own under these names: nothing may rely on a visit being one
