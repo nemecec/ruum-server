@@ -1215,11 +1215,19 @@ schemas using a separate **non-inheriting** relation (`public_schema_reader`, pe
 on the database or its child branches) and the additive read-only public query endpoint
 (`queryPublicDatabase`, `POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`).
 
+**A publication lets people use an app; it does not show them the node** (card PRIV-1). A person
+without a right of their own (a grant, a team role, a member link) sees neither the node nor its
+grants, role grants or changes. The relation for this is `public_user` (`use` only, not inherited,
+like `public_schema_reader`). It comes in three releases (12.7): this one reads it, still writes
+`viewer@user:*` and takes that wildcard out of `view` in the core; the next one writes it and moves
+the tuples; a later one drops `user:*` from `viewer`.
+
 **Databases are not public by default.** The owner chooses tables or views for a **public schema**
 (explicit allow-list; tables added later stay private until listed); the public sees nothing else
 (non-public tables, system catalogs and Ruum schemas are refused). Both `personal` (including
 unconfirmed) and `secret` columns are fully hidden for every caller on the public query path (the
-hidden-value marker, never plain text and never pseudonyms, and hidden columns cannot be used in
+hidden-value marker, never plain text and never pseudonyms, also in a view column that is computed
+from such a column and confirmed as `normal`, and hidden columns cannot be used in
 filters, joins, grouping, ordering or expressions), because consistent pseudonyms would still let
 outsiders link records. Guests of the tenant gain no `view` or `query_read` rights from a
 publication. Public queries have a short timeout, a row cap, per-visitor and per-database rate

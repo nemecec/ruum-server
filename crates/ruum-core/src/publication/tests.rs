@@ -1398,7 +1398,8 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     };
     let (mut at_g, mut at_m) = (cursor(&start_g), cursor(&start_m));
 
-    // Publish both apps: the guest gains both; it still cannot see the folder or its entry.
+    // Publish both apps: the guest may use both but sees neither (card PRIV-1), so it gets no
+    // `gained`; it still cannot see the folder or its entry.
     w.s.publications
         .update(
             &w.owner_ctx(),
@@ -1409,8 +1410,8 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
         .await
         .unwrap();
     let p = feed_page(&w, &g, Some(at_g)).await;
-    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Gained]);
-    assert_eq!(markers_of(&p, app2), vec![crate::journal::Access::Gained]);
+    assert!(markers_of(&p, w.app).is_empty());
+    assert!(markers_of(&p, app2).is_empty());
     assert!(
         !p.items
             .iter()
@@ -1420,7 +1421,8 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     at_g = cursor(&p);
     at_m = cursor(&feed_page(&w, &m, Some(at_m)).await);
 
-    // Take the first app out: the guest loses it, keeps the second; the member loses nothing.
+    // Take the first app out: the guest loses it, keeps the second; the member loses nothing. (The
+    // previous release showed the app to every guest, so a client may still hold it.)
     w.s.publications
         .update(
             &w.owner_ctx(),
@@ -1442,11 +1444,11 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     at_m = cursor(&pm);
 
     // An audience switch with the same items: `public` writes `anonymous:*`, which no signed-in
-    // guest matches, so the guest loses the item, and gains it back with `signed_in` (Kimi's
-    // re-check, finding 2).
+    // guest matches, so the guest loses the item (Kimi's re-check, finding 2), and `signed_in`
+    // shows it to nobody again (card PRIV-1).
     for (audience, want) in [
-        (Audience::Public, crate::journal::Access::Lost),
-        (Audience::SignedIn, crate::journal::Access::Gained),
+        (Audience::Public, vec![crate::journal::Access::Lost]),
+        (Audience::SignedIn, vec![]),
     ] {
         w.s.publications
             .update(
@@ -1458,7 +1460,7 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
             .await
             .unwrap();
         let p = feed_page(&w, &g, Some(at_g)).await;
-        assert_eq!(markers_of(&p, app2), vec![want], "{audience:?}");
+        assert_eq!(markers_of(&p, app2), want, "{audience:?}");
         at_g = cursor(&p);
     }
 
@@ -1474,7 +1476,7 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
         "the member still sees it"
     );
 
-    // Published again, then moved out: gained, then lost.
+    // Published again, then moved out: nothing, then lost.
     w.approve_public_apps(true).await;
     w.s.publications
         .update(
@@ -1486,7 +1488,7 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
         .await
         .unwrap();
     let p = feed_page(&w, &g, Some(at_g)).await;
-    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Gained]);
+    assert!(markers_of(&p, w.app).is_empty());
     at_g = cursor(&p);
     w.s.nodes
         .move_node(
@@ -3369,4 +3371,100 @@ async fn pubq2_sqlite_ast_escapes_and_slow_query_timeout() {
         ErrorCode::StatementTimeout,
         "expected StatementTimeout, got {err}"
     );
+}
+
+/// A view of `people` for the public (card PRIV-1, finding PV-10): its columns, all confirmed as
+/// `normal`, published alone. Answers what an anonymous visitor gets for each statement.
+async fn ask_published_view(view: &str, columns: &[&str], asks: &[&str]) -> Vec<Result<Value>> {
+    use crate::databases::query::{
+        PublicQueryCache, PublicQueryConfig, PublicQueryRequest, query_public,
+    };
+    let w = world().await;
+    let db = w.make_db(w.project, "People").await;
+    w.wait_db_ready(db).await;
+    for sql in [
+        "create table people (id integer primary key, team text, email text)",
+        "insert into people values (1, 'red', 'mari@example.test'), (2, 'red', null)",
+        view,
+    ] {
+        w.exec_owner_sql(db, sql).await;
+    }
+    let normal = |table: &str, column: &str| crate::databases::classes::ConfirmItem {
+        schema: "main".into(),
+        table: table.into(),
+        column: column.into(),
+        class: ruum_dbengine::DataClass::Normal,
+    };
+    let mut classes = vec![normal("people", "id"), normal("people", "team")];
+    classes.extend(columns.iter().map(|c| normal("contacts", c)));
+    w.s.databases
+        .confirm_columns(
+            &w.owner_ctx(),
+            "https://ruum.test",
+            db,
+            crate::databases::classes::ConfirmRequest { columns: classes },
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![db_item(db, &["main.contacts"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    for sql in asks {
+        let answer = query_public(
+            &w.s,
+            w.team.id,
+            db,
+            None,
+            PublicQueryRequest {
+                sql: (*sql).into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &PublicQueryConfig::default(),
+            &PublicQueryCache::new(),
+        )
+        .await;
+        out.push(answer.map(|a| json!(a.result.rows)));
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_published_view_column_over_a_personal_one_is_hidden_whatever_its_class() {
+    let hidden = json!({ "$ruum": "hidden", "class": "personal" });
+    let got = ask_published_view(
+        "create view contacts as select id, email as ref, upper(email) as loud from people \
+         where email is not null",
+        &["id", "ref", "loud"],
+        &[
+            "select id, ref, loud from contacts",
+            // Every way to link by it, or to change its shape, is refused.
+            "select id from contacts where ref = 'x'",
+            "select a.id, b.id from contacts a join contacts b on a.ref = b.ref",
+            "select count(*) from contacts group by ref",
+            "select substr(ref, 3) from contacts",
+            "select substr(loud, 3) from contacts",
+        ],
+    )
+    .await;
+    let mut got = got.into_iter();
+    assert_eq!(
+        got.next().unwrap().unwrap(),
+        json!([[1, hidden.clone(), hidden]])
+    );
+    for refused in got {
+        assert_eq!(
+            api_error(refused.unwrap_err()).code,
+            ErrorCode::StatementNotAllowed
+        );
+    }
 }

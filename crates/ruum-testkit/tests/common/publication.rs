@@ -579,6 +579,116 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
+            "signed_in_publication_shows_a_guest_no_sharing_lists",
+            [
+                "updateProjectPublication",
+                "getNode",
+                "getApp",
+                "listGrants",
+                "listAppRoleGrants",
+                "listChanges",
+                "addGrant",
+                "addAppRoleGrant"
+            ],
+            "an app published to anyone signed in: a guest without a share may use it, but sees neither the node, its grants, its role grants nor its changes, and no name or address of the people on it; a guest with view sees the lists without the address of a pending invitation (card PRIV-1, finding PV-1)",
+            |cx| {
+                let tid = cx.a().id;
+                let app = cx.a().app;
+                let projects = cx.a().projects;
+                let (on_folder, on_role) =
+                    ("folder-invite@example.test", "role-invite@example.test");
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/nodes/{projects}/grants"))
+                        .tenant(tid)
+                        .json(json!({
+                            "grantee": { "type": "email", "email": on_folder },
+                            "role": "view", "notify": false,
+                        })),
+                    &[201],
+                )
+                .await?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/apps/{app}/role-grants"))
+                        .tenant(tid)
+                        .json(json!({
+                            "grantee": { "type": "email", "email": on_role },
+                            "role": "approver",
+                        })),
+                    &[201],
+                )
+                .await?;
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "signed_in",
+                            "items": [{ "node_id": app, "kind": "app" }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+                let guest = SubjectRef::user(UserId(cx.p(Who::Guest).id));
+                check!(
+                    can_use(&cx, &guest, app).await?,
+                    "the publication must let the guest use the app"
+                );
+                for uri in [
+                    format!("/v1/nodes/{app}"),
+                    format!("/v1/apps/{app}"),
+                    format!("/v1/nodes/{app}/grants"),
+                    format!("/v1/apps/{app}/role-grants"),
+                ] {
+                    cx.refused(
+                        Who::Guest,
+                        RequestSpec::get(uri).tenant(tid),
+                        404,
+                        &["not_found"],
+                    )
+                    .await?;
+                }
+                let feed = RequestSpec::get("/v1/changes?limit=500").tenant(tid);
+                let seen = cx.ok(Who::Guest, feed.clone(), &[200]).await?.to_string();
+                check!(
+                    !seen.contains(&app.to_string())
+                        && !seen.contains(on_folder)
+                        && !seen.contains(on_role),
+                    "the feed of the guest must not name the app or anybody on it: {seen}"
+                );
+                for (who, sees) in [
+                    (Who::Owner, true),
+                    (Who::GuestView, false),
+                    (Who::MemberView, false),
+                ] {
+                    for (uri, address) in [
+                        (format!("/v1/nodes/{app}/grants?limit=100"), on_folder),
+                        (format!("/v1/apps/{app}/role-grants?limit=100"), on_role),
+                        ("/v1/changes?limit=500".to_string(), on_role),
+                    ] {
+                        let page = cx
+                            .ok(who, RequestSpec::get(&uri).tenant(tid), &[200])
+                            .await?;
+                        check!(
+                            page.to_string().contains(r#""type":"email""#),
+                            "{}: {uri} must say that somebody is invited: {page}",
+                            who.name()
+                        );
+                        check!(
+                            page.to_string().contains(address) == sees,
+                            "{}: {uri} must {}show the address",
+                            who.name(),
+                            if sees { "" } else { "not " }
+                        );
+                    }
+                }
+                Ok(())
+            }
+        ),
+        case!(
             "revoked_approval_closes_signed_in_publication",
             ["getProjectPublication", "updateProjectPublication"],
             "withdrawing the tenant's public-apps approval makes a signed_in publication private: the outsider loses use on the app, the user:* tuple is gone, and the publication stays private when the approval comes back (card V-1a, T-199)",

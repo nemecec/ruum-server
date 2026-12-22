@@ -1080,7 +1080,20 @@ the live manifest, or no role (empty `roles`, fail closed; decision 0010, card P
 the app's `default` role. A `signed_in` publication never sets `access: public`, so its signed-in
 outsiders get no app role. Members keep their normal roles. The feed
 gives `gained` and `lost` markers for app publication changes (not databases, which never grant
-`view`). `project.publication_changed` was written in the release that adds it, without the
+`view`; since PRIV-1 `gained` only to callers with a right of their own).
+**A `signed_in` publication gives `use`, never `view` (card PRIV-1, finding PV-1)**: every "may the
+caller see this node" of the core goes through `authz::own_view`, which does not count
+`viewer@user:*`, so a guest without a share gets `404` on the app, its grants and its role grants and
+no entry of it in the feed. This is the expand step for the relation `node#public_user` (in
+`schema.zed` and in `use`, not written yet). Release order: (1) this one reads it; (2) the next one
+writes `public_user` instead of `viewer@user:*`, deletes both on a removal, and a migration puts the
+move of each open `signed_in` publication into `authz_outbox`; (3) a later one moves what release 1
+wrote during the rollout of release 2, then drops `user:*` from `viewer`, and `own_view` becomes
+`view`. Never write the tuple earlier: a server writes its schema at start, and SpiceDB refuses a
+schema without a relation that still has tuples, so a rollback could not start.
+In `listGrants`, `updateGrant`, `listAppRoleGrants` and the feed, the address of a pending email
+grantee shows only to those who see the email of a user grantee (a member who may share the node; for
+role grants, who may change them); others get `{ "type": "email" }`. `project.publication_changed` was written in the release that adds it, without the
 read-only release of design 12.7 (backlog P-190). Migration 0039 (`project_publications` app
 access record). V-1b adds `database` items (live non-branch databases with a non-empty
 `public_schema` of existing tables or views) using the non-inheriting `public_schema_reader`
@@ -1205,7 +1218,10 @@ published. The limit of one large cell and the classes of children and partition
   120 s, checked at build time. The ticket stays 120 s, because a core of the earlier release
   refuses `exp - iat > 120`. The ticket claim in the idempotency store is kept 300 s (ticket plus
   three times the skew), not 24 h. A `HEAD` answer keeps the called app's `Content-Length` (one
-  plain decimal value, else none). The telemetry row of an internal call carries `ruum.call`, the
+  plain decimal value, else none). The row says that the call was for a person, never for whom, and
+  no read answer shows `ruum.call` or an unknown `ruum.*` field (card PRIV-1, finding PV-7: the
+  audit record names the person, so the two would join a name to a pairwise subject); operators
+  find the link in the store. The telemetry row of an internal call carries `ruum.call`, the
   ticket's `jti`, which the audit record has as `data.call`. The exchange's `runtime_peer_refused`
   event has the `deployment`, `environment` and `peer` fields; a mutation guards the exchange's
   binding to the caller's own sandbox. `contracts/apps/README.md` says that a `503` after the

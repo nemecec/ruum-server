@@ -29,6 +29,10 @@
 //! that a project publication adds (`gained`) or takes away (`lost`; `project.publication_changed`,
 //! card V-1a).
 //!
+//! An entry of a grant to an email address (`grant.*`, `app.role_granted`, `app.role_revoked`) goes
+//! out without the address unless the caller may see the emails of the grantees on that node
+//! (card PRIV-1, finding PV-1).
+//!
 //! "Now" is the state at the time of the read, not the state right after the change. This is the
 //! step 1 rule; a client that follows the feed sees each change close to when it happens.
 //!
@@ -127,6 +131,12 @@ pub struct LatestCursor {
 pub trait FeedAccess: Send + Sync {
     /// Whether the caller can see the node now (after the scope).
     async fn can_view(&self, node: NodeId) -> Result<bool>;
+    /// Whether the caller may see the emails of the grantees on the node
+    /// (`sharing::rules::may_see_grantee_emails`). Without it, an entry of a grant to an email
+    /// goes out without the address, also long after the grant is gone (card PRIV-1).
+    async fn may_see_emails(&self, _node: NodeId) -> Result<bool> {
+        Ok(false)
+    }
     /// The ancestors of the node, root first, or `None` when the node no longer exists.
     async fn ancestors(&self, node: NodeId) -> Result<Option<Vec<NodeId>>>;
     /// Whether the caller's user is a member of the tenant (not a guest).
@@ -175,6 +185,22 @@ impl FeedAccess for ServicesAccess<'_> {
             Ok(role) => Ok(role.is_some_and(|r| r >= crate::authz::Role::Edit)),
             Err(e) if is_hidden(&e) => Ok(false),
             Err(e) => Err(e),
+        }
+    }
+
+    async fn may_see_emails(&self, node: NodeId) -> Result<bool> {
+        let s = self.services;
+        match crate::sharing::rules::may_see_grantee_emails(
+            &*s.authz,
+            &*s.nodes,
+            &*s.tenants,
+            self.ctx,
+            node,
+        )
+        .await
+        {
+            Err(e) if is_hidden(&e) => Ok(false),
+            other => other,
         }
     }
 
@@ -251,6 +277,7 @@ struct Memo<'a> {
     journal: &'a dyn Journal,
     ctx: &'a Context,
     view: HashMap<NodeId, bool>,
+    emails: HashMap<NodeId, bool>,
     ancestors: HashMap<NodeId, Option<Vec<NodeId>>>,
     member: Option<bool>,
     member_since: Option<Option<OffsetDateTime>>,
@@ -286,6 +313,29 @@ impl Memo<'_> {
         let v = self.access.can_view(node).await?;
         self.view.insert(node, v);
         Ok(v)
+    }
+
+    /// The entry as the caller gets it: the address of an email grantee only for those who may
+    /// see it ([`FeedAccess::may_see_emails`]).
+    async fn shown(&mut self, mut entry: JournalEntry) -> Result<JournalEntry> {
+        if entry.data["grantee"]["type"].as_str() != Some("email") {
+            return Ok(entry);
+        }
+        let allowed = match entry.node_id {
+            None => false,
+            Some(node) => match self.emails.get(&node) {
+                Some(v) => *v,
+                None => {
+                    let v = self.access.may_see_emails(node).await?;
+                    self.emails.insert(node, v);
+                    v
+                }
+            },
+        };
+        if !allowed {
+            crate::sharing::rules::hide_pending_email(&mut entry.data);
+        }
+        Ok(entry)
     }
 
     async fn can_view_opt(&mut self, node: Option<NodeId>) -> Result<bool> {
@@ -728,7 +778,10 @@ impl Memo<'_> {
 
     /// The items that a `project.publication_changed` entry, and the newest entry of that type
     /// on the same project folder before it, open to every signed-in person in the graph,
-    /// and the seq of the entry before: `(before, now, before_seq)`. Only `signed_in` does (`viewer@user:*`); `public` writes
+    /// and the seq of the entry before: `(before, now, before_seq)`. Such an item is open to use,
+    /// not to see (`authz::own_view`, card PRIV-1), so `gained` reaches only callers with a right
+    /// of their own; `lost` stays, because the previous release showed the item to everyone and
+    /// a client may still hold it. Both go when `user:*` leaves `node#viewer`. Only `signed_in` does (`viewer@user:*`); `public` writes
     /// `viewer@anonymous:*`, which no signed-in caller matches, and `private` publishes nothing.
     /// The entry names only the new items, so the old ones come from the entry before it (Kimi's
     /// independent review of V-1a round 2, finding 2, and its re-check).
@@ -975,6 +1028,7 @@ pub async fn list_changes_filtered(
         journal,
         ctx,
         view: HashMap::new(),
+        emails: HashMap::new(),
         ancestors: HashMap::new(),
         member: None,
         member_since: None,
@@ -1016,7 +1070,7 @@ pub async fn list_changes_filtered(
             }
             let mut markers = Vec::new();
             if memo.classify(&entry, &mut markers).await? {
-                items.push(entry.generic_if_unknown());
+                items.push(memo.shown(entry.generic_if_unknown()).await?);
             }
             resync.extend(markers);
         }
@@ -1028,6 +1082,7 @@ pub async fn list_changes_filtered(
             if journal.wait_for(ctx, position, deadline - now).await? {
                 after = Some(position);
                 memo.view.clear();
+                memo.emails.clear();
                 memo.ancestors.clear();
                 memo.member = None;
                 memo.member_since = None;
