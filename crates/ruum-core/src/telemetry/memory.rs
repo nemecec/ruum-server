@@ -104,6 +104,39 @@ impl TelemetryStore for MemoryTelemetryStore {
             .map(str::to_owned))
     }
 
+    async fn raw_record_source(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<SourceIdentity>> {
+        let tenants = self.tenants.lock().expect("telemetry store lock");
+        let Some(st) = tenants.get(&tenant) else {
+            return Ok(None);
+        };
+        let f = record.filter(app);
+        Ok(if record.trace_id.is_some() {
+            st.spans
+                .iter()
+                .find(|r| {
+                    source_matches(&r.source, tenant, &f)
+                        && r.start == record.time
+                        && span_extra_matches(r, &f)
+                        && fields_match(&f, &[&r.attributes])
+                })
+                .map(|r| r.source)
+        } else {
+            st.logs
+                .iter()
+                .find(|r| {
+                    source_matches(&r.source, tenant, &f)
+                        && r.time == record.time
+                        && fields_match(&f, &[&r.attributes])
+                })
+                .map(|r| r.source)
+        })
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let tenants = self.tenants.lock().expect("telemetry store lock");
         let Some(st) = tenants.get(&tenant) else {

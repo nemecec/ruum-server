@@ -1505,4 +1505,5 @@ async fn reads_are_oldest_first_by_record_time() {
 
 // Card O-1b.
 mod o1b;
+mod priv2;
 mod raw;

@@ -730,6 +730,16 @@ build and deploy events ──────────────────�
   as `personal`. Metric labels may only be `normal` (validation of `telemetry-privacy.yaml`, and
   ingestion drops the label). Free text without a template is `personal` and scrubbed with
   patterns only in step 3 (emails, phones, card numbers, IBANs, tokens; no name recognition).
+  As built by PRIV-2 (run 42; provisional): the scrubber also reads percent-encoded text (two
+  levels, and form encoding), e-mails with letters of any script, Estonian and Lithuanian personal
+  codes (date and check digit) and Estonian mobile numbers without `+372` (in two groups, or after
+  a word such as `tel`). One person has one stand-in: an e-mail in lower case and NFC, a phone
+  number with its country code, an IBAN without spaces, the same in a field, in free text, in
+  `computeAppPseudonym` and in a revealed value. A browser route that nobody classified keeps only
+  segments of a fixed list of common words (`telemetry/browser.rs`); each other segment is a
+  stand-in, until a person confirms `url.path` (`normal`: readable after the patterns). Click
+  labels and the addresses of failed requests are fields (`label`, `url`, `route`), not text; the
+  core makes a field `message` of any other text of a breadcrumb or failed request.
 - **The raw copy** (off by default, `raw_copy_days` up to 30; only a person raises it): each end
   user's raw `personal` values are encrypted under a random key per end user, visit and UTC day
   (`telemetry_end_user_day_keys`, migration 0031, wrapped by the tenant key purpose
@@ -873,6 +883,15 @@ do not federate in the first version of federation (typed nodes are read-only pl
   and the erasure job marks every app of the tenant (T-183). The issue's `links.error_reference`
   carries the ERR-1 reference (additive). Not built: the error-group link (T-235). The report
   and receipt pages and the `/.ruum-report/` route came with U-4b (run 30, below).
+- **What a report holds (PRIV-2, run 42; provisional)**: "Remove" keeps nothing of the field in
+  the report: its locator is dropped, nobody can ask for it later, and a record without a field
+  that can still be revealed holds no raw copy. The app's own logs do not change (they cannot
+  delete one entry), and the report page says so. Free text, exception messages, stacks and
+  addresses with a stand-in count as `personal` fields of a preview; the preview has the stored
+  text only of records that the reporter's own browser sent. The page sends the IDs of the preview's records
+  (`records`); a record with `personal` fields that is not among them is not attached, and a value
+  that the preview did not show is not revealed. The stand-in of a revealed value is made with the
+  key of the source that wrote the record, so a preview's report never shows a live stand-in.
 - **Report pages as built (U-4b, run 30; provisional)**: `/report` and `/report/callback` (one
   route) start the handoff, redeem the code and show three steps (what happened, what Ruum
   attaches, send). `?app_origin=` is the only query parameter read: it must be a bare origin

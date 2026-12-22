@@ -28,9 +28,13 @@ export type ReportPreviewField = {
   field: string
   /** The reporter's own value from the raw copy, or `null` when no raw copy exists. */
   value: string | null
+  /** Untrusted text: what the app's logs keep of free text or an address from this browser. */
+  stored?: string
 }
 
 export type ReportPreviewRecord = {
+  /** The record as this preview shows it; the report sends it back. Absent from an older gateway. */
+  id?: string
   at: string
   level: string
   /** Untrusted text: the message template, or `null`. */
@@ -67,6 +71,8 @@ export type CreateAppReportInput = {
   attachLogs: boolean
   /** Explicit per-field choices for every personal field shown in the preview (never `"*"`). */
   choices?: Record<string, ReportChoice>
+  /** The preview that the reporter saw: no other record with personal fields is attached. */
+  preview?: ReportPreview | null
   context?: ReportContext | null
   email?: string
   errorReference?: string
@@ -384,6 +390,10 @@ export async function createAppReport(csrfToken: string, input: CreateAppReportI
   form.append('attach_logs', input.attachLogs ? 'true' : 'false')
   if (input.attachLogs && input.choices && Object.keys(input.choices).length > 0) {
     form.append('choices', JSON.stringify(input.choices))
+  }
+  if (input.attachLogs && input.preview) {
+    const seen = input.preview.records.map((r) => r.id)
+    if (seen.every((id) => id !== undefined)) form.append('records', JSON.stringify(seen))
   }
   if (input.context && Object.keys(input.context).length > 0) {
     form.append('context', JSON.stringify(input.context))

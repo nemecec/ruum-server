@@ -423,6 +423,20 @@ impl RawCopies {
         Ok(result)
     }
 
+    /// The source that wrote a record of a report ([`TelemetryStore::raw_record_source`]).
+    pub(super) async fn source_of(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &RecordId,
+    ) -> Result<SourceIdentity> {
+        self.store
+            .raw_record_source(tenant, app, record)
+            .await?
+            .filter(|s| s.tenant == tenant && s.app == app)
+            .ok_or_else(gone)
+    }
+
     pub async fn shred_end_user(
         &self,
         tenant: TenantId,

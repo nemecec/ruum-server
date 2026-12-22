@@ -86,12 +86,14 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(screen.queryByRole('button', { name: /draw|blur|screenshot/i })).not.toBeInTheDocument()
 
     // Preview summary and both privacy notices (own visit + backend stand-ins, backlog P-201).
-    expect(await screen.findByText('Ruum found 13 records of your visit. 2 of them hold personal details.')).toBeInTheDocument()
+    expect(await screen.findByText('Ruum found 13 records of your visit. 2 of them may hold personal details.')).toBeInTheDocument()
     expect(
-      screen.getByText("Only records of your own visit are attached. Nobody else's personal values are ever shown or revealed."),
+      screen.getByText(
+        'Only records of your own visit are attached. They can hold details of other people whose data you worked with, and “Share as it is” shows those to the team too.',
+      ),
     ).toBeInTheDocument()
     expect(
-      screen.getByText("Server records from your visit's requests can still carry stand-ins for other people's fields."),
+      screen.getByText("Records from the app's server can hold stand-ins for other people, and text that this page doesn't show."),
     ).toBeInTheDocument()
 
     // Shows the reporter's own values for fields with raw copy and "(not kept)" otherwise.
@@ -202,6 +204,36 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(await screen.findByRole('heading', { name: 'Thanks, your report is in', level: 1 })).toBeInTheDocument()
     expect(mockReportState().filed[0].attachLogs).toBe(false)
     expect(mockReportState().filed[0].choices).toEqual({})
+  })
+
+  it('shows the stored free text and sends the IDs of the records that it showed (review T-5, PV-4)', async () => {
+    db.signedIn = false
+    const st = mockReportState()
+    st.preview = {
+      raw_copy: false,
+      records_without_personal_fields: 1,
+      records: [
+        {
+          id: 'rec-text',
+          at: '2026-12-12T10:15:00Z',
+          level: 'error',
+          template: null,
+          personal_fields: [{ field: 'text', value: null, stored: 'Could not save hours for Mari Tamm' }],
+        },
+      ],
+    }
+    setStateCookie()
+    const { user } = renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    expect(
+      await screen.findByText('Ruum found 2 records of your visit. 1 of them may hold personal details.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/gone for good/)).not.toBeInTheDocument()
+    await user.click(screen.getByText('Show 1 record that may hold personal details'))
+    expect(screen.getByText("In the app's logs: Could not save hours for Mari Tamm")).toBeInTheDocument()
+    await user.type(screen.getByLabelText('What were you doing, and what went wrong?'), 'Hours are lost.')
+    await user.click(screen.getByRole('button', { name: 'Send report' }))
+    expect(await screen.findByRole('heading', { name: 'Thanks, your report is in', level: 1 })).toBeInTheDocument()
+    expect(mockReportState().filed[0].records).toEqual(['rec-text'])
   })
 
   it('never shows a preview field named "*" (the wildcard of the choices)', async () => {

@@ -333,13 +333,13 @@ Calm tone. No Ruum words beyond the name "Ruum".
 | Part 1 | What happened / What were you doing, and what went wrong? / Placeholder: I saved my hours for Monday and the page went blank. |
 | Part 1, expected (C-34) | What did you expect? (optional) |
 | Part 1, empty | Tell the team what happened. |
-| Part 2 | What Ruum attaches / You see everything before it is sent. Remove what you don't want to share. |
+| Part 2 | What Ruum attaches / Check what Ruum attaches before you send. Remove what you don't want to share. |
 | Screenshot | Screenshot / Draw or blur / Remove / Screenshot removed. [Put it back] / Add a screenshot (without C-28: Paste an image, choose a file, or capture this tab.) |
 | Details | Details / Page */hours* · *Firefox 133* · *1280 × 800* · version *7* |
-| Records | Records of this visit / Ruum found *14* records of your visit. *3* of them hold personal details. / Ruum found *14* records of your visit. None of them hold personal details. / Ruum found no records of this visit. |
+| Records | Records of this visit / Ruum found *14* records of your visit. *3* of them may hold personal details. / Ruum found *14* records of your visit. None of them has a field or text that may hold personal details. / Ruum found no records of this visit. |
 | Records, for all | Do this for all: |
 | Choices | Share as it is / Use a stand-in / Remove |
-| Choice help | Share as it is: the team sees your value. / Use a stand-in: the team sees a code instead, the same code each time. / Remove: the value is gone for good. |
+| Choice help | Share as it is: the team sees your value. / Use a stand-in: the team sees a code instead, the same code each time. / Remove: this report keeps nothing of the value, and nobody can ask you for it later. The app's own logs don't change: until they expire, they keep stand-ins for the details that Ruum recognised. |
 | Not kept | (not kept) / *app* doesn't keep original values, so Ruum can only use a stand-in or remove it. |
 | Own visit | Only records of your own visit. Nobody else's details are ever attached. |
 | Drawing layer | Draw or blur / Pen / Box / Arrow / Text / Blur / Undo / Skip drawing / Done |
@@ -369,7 +369,7 @@ Calm tone. No Ruum words beyond the name "Ruum".
 | Shared heading | What you shared |
 | Shared line | *Screenshot, details, 14 records* / *email*: stand-in · *name*: removed / [Change] |
 | Change window | You can change your choices until *12 Dec*. Then Ruum deletes the original values. |
-| Values gone | Ruum deleted the original values of your visit. Stand-ins and removed values stay as they were. |
+| Values gone | Ruum holds no original values for this report, so you can't share more. What you already shared stays with the report. |
 | Link not working | This link doesn't work. The report may have been removed. |
 
 ### Pages on the app's address (A16)

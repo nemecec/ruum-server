@@ -1425,6 +1425,12 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         Some("false") => false,
         Some(_) => return invalid("attach_logs is true or false."),
     };
+    // The records of the preview that the reporter saw (review T-5, PV-4).
+    let records = match text("records").map(|r| r.map(|r| serde_json::from_str(&r))) {
+        Ok(None) => None,
+        Ok(Some(Ok(ids))) => Some(ids),
+        _ => return invalid("The records are a JSON list of strings."),
+    };
     // The session is claimed for this filing first (Kimi review of GW-SHARED, finding 1): no
     // second filing and no preview meanwhile, on any replica, even when the session's end after
     // the filing fails.
@@ -1505,6 +1511,7 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         context,
         choices,
         attach_logs,
+        records,
         email: email.filter(|e| !e.trim().is_empty()),
         error_reference: reference.filter(|r| !r.trim().is_empty()),
     };
