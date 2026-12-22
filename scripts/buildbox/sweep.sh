@@ -104,11 +104,16 @@ fi
 
 # Images of test registries that are gone. The images first, then the ports in use: an image exists
 # only after its registry runs, so a registry that started in between is in the second list.
-if [[ -n "$all" ]] && read_list docker images --digests --filter label=ruum.test --format '{{.Repository}} {{.Tag}} {{.Digest}}'; then
-  images="$(grep -E '^127\.0\.0\.1:[0-9]+/' <<<"$LIST" || true)"
+# One image can have many names (`docker images` shows one of them), so each is inspected.
+if [[ -n "$all" ]] && read_list docker images -aq --no-trunc --filter label=ruum.test; then
+  names=""
+  for id in $(sort -u <<<"$LIST"); do
+    refs="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null)" || continue
+    refs="$(grep -E '^127\.0\.0\.1:[0-9]+/' <<<"$refs")" && names+="$refs"$'\n'
+  done
   ports=" "
   readable=1
-  if [[ -n "$images" ]] && read_list docker ps -aq --no-trunc; then
+  if [[ -n "$names" ]] && read_list docker ps -aq --no-trunc; then
     for id in $LIST; do
       if p="$(docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}' "$id" 2>/dev/null)"; then
         ports+="$p "
@@ -116,17 +121,19 @@ if [[ -n "$all" ]] && read_list docker images --digests --filter label=ruum.test
         readable=0 # the container is there, or the engine does not answer: the ports are not known
       fi
     done
-    n=0
-    [[ $readable == 1 ]] || { say "cannot read the ports in use: the images stay"; failed=1; images=""; }
-    while read -r repo tag digest; do
-      [[ "$repo" =~ ^127\.0\.0\.1:([0-9]+)/ ]] || continue
-      [[ "$ports" != *" ${BASH_REMATCH[1]} "* ]] || continue
-      ref="$repo:$tag"
-      [[ "$tag" != "<none>" ]] || ref="$repo@$digest"
-      if [[ -n "$dry" ]] || docker rmi "$ref" >/dev/null 2>&1; then n=$((n + 1)); fi
-    done <<<"$images"
-    if [[ $n != 0 && -n "$dry" ]]; then say "would remove $n images of test registries that are gone"
-    elif [[ $n != 0 ]]; then say "removed $n images of test registries that are gone"; fi
+    [[ $readable == 1 ]] || { say "cannot read the ports in use: the images stay"; failed=1; names=""; }
+    gone_names=()
+    while read -r ref; do
+      [[ "$ref" =~ ^127\.0\.0\.1:([0-9]+)/ ]] || continue
+      [[ "$ports" == *" ${BASH_REMATCH[1]} "* ]] || gone_names+=("$ref")
+    done <<<"$names"
+    n=${#gone_names[@]}
+    if [[ $n != 0 && -n "$dry" ]]; then say "would remove $n image names of test registries that are gone"
+    elif [[ $n != 0 ]]; then
+      # In lots: one call for each name took 20 minutes for 1500. A name in use fails alone.
+      printf '%s\n' "${gone_names[@]}" | xargs -n 50 docker rmi >/dev/null 2>&1
+      say "removed up to $n image names of test registries that are gone"
+    fi
   fi
 fi
 
