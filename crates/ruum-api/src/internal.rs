@@ -1737,8 +1737,8 @@ mod jobs {
     };
     use ruum_core::apps::runtime_api::wire::PREFIX;
 
-    /// At most this many `claim` requests at a time in a process (each reads every app with
-    /// jobs); more answer `503`, and the scheduler asks again in its next round.
+    /// At most this many `claim` requests at a time in a process (each does the queue's
+    /// upkeep); more answer `503`, and the scheduler asks again in its next round.
     const CLAIMS: usize = 2;
     static CLAIM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CLAIMS);
 
@@ -1793,7 +1793,7 @@ mod jobs {
         let Ok(_slot) = CLAIM_SLOTS.try_acquire() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let runs = s.claim(q.limit, ruum_core::now()).await;
+        let runs = s.claim(q.limit).await;
         answer(
             "the claim of due jobs",
             runs.map(|runs| ClaimAnswer { runs }),

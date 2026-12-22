@@ -268,16 +268,12 @@ pub struct DeploymentRow {
     pub image_digest: Option<String>,
 }
 
-/// The scheduled jobs of a live deployment ([`AppStore::live_job_apps`], card R-5).
-#[derive(Clone, Debug, PartialEq)]
+/// A live deployment with scheduled jobs ([`AppStore::live_job_apps`], card R-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LiveJobs {
     pub tenant_id: TenantId,
     pub app_id: NodeId,
     pub deployment_id: Uuid,
-    /// When the deployment went live.
-    pub live_since: OffsetDateTime,
-    /// `jobs` of its manifest.
-    pub jobs: Value,
 }
 
 /// A new deployment. A `live` one with state `live` is a release: the store writes a version of
@@ -1418,7 +1414,7 @@ pub trait AppStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<NodeId>>;
 
-    /// A page of the live deployments with `jobs` in their manifest, of every tenant, in
+    /// A page of the live deployments with `jobs` (not empty) in their manifest, of every tenant, in
     /// (tenant, app) order after `after` (card R-5). A platform job (the scheduler), not a tenant
     /// call. An app in the trash may be in the page: the caller checks that the app serves.
     async fn live_job_apps(

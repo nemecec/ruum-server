@@ -4189,7 +4189,10 @@ async fn only_live_deployments_have_jobs(h: &dyn Harness) {
         let preview = with_jobs(apps[2], Environment::Preview, DeploymentState::Ready, 3);
         s.insert_deployment(&c, preview).await.unwrap();
         s.insert_deployment(&c, live(apps[3], 1)).await.unwrap();
-        let without = deployment(apps[3], Environment::Live, DeploymentState::Live);
+        let without = NewDeployment {
+            manifest: Some(serde_json::json!({ "runtime": "node22", "jobs": {} })),
+            ..deployment(apps[3], Environment::Live, DeploymentState::Live)
+        };
         s.insert_deployment(&c, without).await.unwrap();
     }
     want.sort();
@@ -4202,8 +4205,6 @@ async fn only_live_deployments_have_jobs(h: &dyn Harness) {
         };
         after = Some((j.tenant_id, j.app_id));
         if tenants.contains(&j.tenant_id) {
-            assert_eq!(j.jobs, serde_json::json!({ "n": 2 }));
-            assert!((crate::now() - j.live_since).abs() < time::Duration::minutes(5));
             got.push((j.tenant_id, j.app_id, j.deployment_id));
         }
     }

@@ -148,7 +148,7 @@ pub const ATTR_JOB: &str = "ruum.job";
 pub const ATTR_RUN: &str = "ruum.run";
 /// The due time of a job's record (RFC 3339, UTC).
 pub const ATTR_DUE: &str = "ruum.due";
-/// How a due time of a job ended (`apps::jobs::JobRecord::outcome`).
+/// How a due time of a job ended (`apps::jobs::store::JobRecord::outcome`).
 pub const ATTR_OUTCOME: &str = "ruum.outcome";
 /// Why a due time of a job was skipped or did not start.
 pub const ATTR_REASON: &str = "ruum.reason";

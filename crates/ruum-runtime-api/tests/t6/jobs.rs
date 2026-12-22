@@ -6,7 +6,7 @@
 use super::cold::{cold_world, image, scaled_to_zero};
 use super::support::*;
 use async_trait::async_trait;
-use ruum_core::apps::jobs::store::{JobKey, JobStore, MemoryJobStore, NewRun};
+use ruum_core::apps::jobs::store::{JobKey, JobStore, Marked, MemoryJobStore, SyncJob};
 use ruum_core::apps::jobs::wire::{
     CLAIM, DONE, DoneAnswer, JobRun, NotStarted, RunDone, RunRef, START, StartAnswer,
 };
@@ -61,7 +61,7 @@ fn core<T>(r: ruum_core::Result<T>) -> CoreResult<T> {
 impl JobCore for Clocked {
     async fn claim(&self, limit: u32) -> CoreResult<Vec<JobRun>> {
         let now = *self.now.lock().unwrap();
-        core(self.svc.claim(limit, now).await)
+        core(self.svc.claim_at(limit, now).await)
     }
     async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer> {
         core(self.svc.start(r).await)
@@ -390,6 +390,8 @@ async fn a_run_that_goes_on_skips_the_next_due_time() {
     assert_eq!(
         slow,
         [
+            // The test's clock passed the first due time before the first round.
+            "slow missed",
             "slow succeeded 200",
             "slow skipped still_running",
             "slow succeeded 200"
@@ -452,7 +454,7 @@ async fn only_the_live_deployment_runs_jobs() {
     assert_eq!(s.round_at(slot).await, 0);
 
     deploy(&w, &seed, jobs("/old"), RecordEnv::Live).await;
-    let old = s.core.svc.claim(10, slot).await.unwrap();
+    let old = s.core.svc.claim_at(10, slot).await.unwrap();
     assert_eq!((old.len(), old[0].path.as_str()), (1, "/old"));
     deploy(&w, &seed, jobs("/new"), RecordEnv::Live).await;
     let gone = StartAnswer::No {
@@ -482,36 +484,109 @@ async fn only_the_live_deployment_runs_jobs() {
     );
 }
 
+fn key_of(r: &RunRef) -> JobKey {
+    JobKey {
+        tenant: r.tenant_id,
+        app: r.app_id,
+        job: r.job.clone(),
+    }
+}
+
+async fn set_state(w: &World, seed: &AppSeed, state: ruum_core::providers::ProviderState) {
+    use ruum_core::providers::{ProviderState, ProviderStatus};
+    let typed = &w.state.services.typed_nodes;
+    let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
+    let status = ProviderStatus {
+        node_id: seed.app,
+        state,
+        generation: row.generation + 1,
+        observed_version_id: None,
+        reason: (state == ProviderState::Suspended).then(|| "over_quota".into()),
+        message: None,
+        detail: None,
+        export: None,
+        at: ruum_core::now(),
+    };
+    typed.report(seed.tenant, &status).await.unwrap();
+    let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
+    assert_eq!(row.state, state);
+}
+
+/// A claimed run does not start when its app is suspended or put in the trash before the start
+/// (Kimi review of R-5, finding 7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claimed_run_of_a_suspended_or_trashed_app_does_not_start() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "j": every_five("/j", 5) });
+    let a = app_with_jobs(&w, "acme", "a", &app, jobs.clone()).await;
+    let b = app_with_jobs(&w, "acme", "b", &app, jobs.clone()).await;
+    let c = app_with_jobs(&w, "acme", "c", &app, jobs).await;
+    let svc = JobService::new(&w.state.services);
+    let runs = svc.claim_at(10, next_slot()).await.unwrap();
+    assert_eq!(runs.len(), 3);
+    set_state(&w, &a, ruum_core::providers::ProviderState::Suspended).await;
+    let ctx = World::ctx(b.tenant, b.owner);
+    let nodes = &w.state.services.nodes;
+    nodes.trash(&ctx, b.app, None).await.unwrap();
+    for r in runs {
+        let answer = svc.start(&r.run).await.unwrap();
+        if r.run.app_id == c.app {
+            assert!(matches!(answer, StartAnswer::Ready { .. }), "{answer:?}");
+        } else {
+            let reason = NotStarted::Gone;
+            assert_eq!(answer, StartAnswer::No { reason });
+        }
+    }
+}
+
+/// A release while the start wakes the old deployment: the run does not start (Kimi review of
+/// R-5, finding 1; the Postgres store also checks it under locks).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_during_the_wake_stops_the_start() {
+    let c = cold_world(Caps::default()).await;
+    let w = &c.w;
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let mut seed = w.seed(&a).unwrap();
+    let jobs = json!({ "j": every_five("/j", 30) });
+    seed.live = deploy(w, &seed, jobs.clone(), RecordEnv::Live).await;
+    c.registry.push(&live_identity(&seed), &image());
+    let svc = JobService::new(&w.state.services);
+    let run = svc.claim_at(1, next_slot()).await.unwrap().remove(0).run;
+    // Shorter than one question to the core waits: the answer would be `ready`.
+    c.driver.set_delay(Duration::from_millis(200));
+    let (answer, ()) = tokio::join!(svc.start(&run), async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        deploy(w, &seed, jobs, RecordEnv::Live).await;
+    });
+    let reason = NotStarted::Gone;
+    assert_eq!(answer.unwrap(), StartAnswer::No { reason });
+}
+
+fn live_identity(seed: &AppSeed) -> WorkloadIdentity {
+    WorkloadIdentity {
+        tenant: seed.tenant,
+        app: seed.app,
+        deployment: seed.live,
+        environment: Environment::Live,
+    }
+}
+
 /// Done when: skipped runs while the app is suspended; a trashed app stops its schedule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn suspended_and_trashed_apps_run_no_jobs() {
-    use ruum_core::providers::{ProviderState, ProviderStatus};
+    use ruum_core::providers::ProviderState;
     let w = world().await;
     let app = App::listen(200, Duration::ZERO).await;
     let jobs = json!({ "j": every_five("/j", 5) });
     let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
     let s = Scene::new(&w);
     let slot = next_slot();
-    let typed = &w.state.services.typed_nodes;
     for (i, (state, ran)) in [(ProviderState::Suspended, 0), (ProviderState::Ready, 1)]
         .into_iter()
         .enumerate()
     {
-        let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
-        let status = ProviderStatus {
-            node_id: seed.app,
-            state,
-            generation: row.generation + 1,
-            observed_version_id: None,
-            reason: (state == ProviderState::Suspended).then(|| "over_quota".into()),
-            message: None,
-            detail: None,
-            export: None,
-            at: ruum_core::now(),
-        };
-        typed.report(seed.tenant, &status).await.unwrap();
-        let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
-        assert_eq!(row.state, state);
+        set_state(&w, &seed, state).await;
         let now = slot + FIVE * i as i32;
         assert_eq!(s.round_at(now).await, ran, "{state:?}");
         assert_eq!(s.round_at(now).await, 0, "{state:?}");
@@ -526,13 +601,16 @@ async fn suspended_and_trashed_apps_run_no_jobs() {
     w.deliver().await.unwrap();
     assert_eq!(s.round_at(slot + FIVE * 3).await, 0);
     assert_eq!(app.hits(), 1);
-    let store = w.state.services.app_jobs.as_ref().unwrap().store.clone();
-    let row = store.states(seed.tenant, seed.app).await.unwrap().remove(0);
-    assert_eq!(
-        row.last_slot,
-        slot + FIVE,
-        "a trashed app skips nothing, it has no schedule"
-    );
+    // Restored: its next due time runs, and nothing tells of the ones in the trash.
+    nodes
+        .restore(&ctx, seed.app, Default::default())
+        .await
+        .unwrap();
+    w.deliver().await.unwrap();
+    assert_eq!(s.round_at(slot + FIVE * 4).await, 1);
+    let all = records(&w, &seed).await;
+    assert_eq!(all[..2], before);
+    assert_eq!(all[2..], ["j succeeded 200"]);
 }
 
 /// A due time that nobody claimed in time is recorded once, not run late and not piled up; a
@@ -553,24 +631,11 @@ async fn missed_and_lost_runs_are_recorded_once() {
 
     // A replica that stops in the middle of a run: its lease runs out.
     let third = at + time::Duration::days(3);
-    let key = JobKey {
-        tenant: seed.tenant,
-        app: seed.app,
-        job: "daily".into(),
-    };
     let store: Arc<dyn JobStore> = w.state.services.app_jobs.as_ref().unwrap().store.clone();
-    let claim = NewRun {
-        key: key.clone(),
-        schedule: daily,
-        slot: third,
-        run: Uuid::now_v7(),
-        deployment: seed.live,
-        lease: Duration::from_secs(5),
-        tenant_runs: 1,
-    };
-    store.claim(&claim).await.unwrap();
+    let run = s.core.svc.claim_at(1, third).await.unwrap().remove(0).run;
     let short = Duration::from_millis(20);
-    assert!(store.mark_started(&key, claim.run, short).await.unwrap());
+    let started = store.mark_started(&key_of(&run), run.run_id, short).await;
+    assert_eq!(started.unwrap(), Marked::Yes);
     tokio::time::sleep(short * 3).await;
     assert_eq!(s.round_at(third).await, 0);
     assert_eq!(s.round_at(third).await, 0);
@@ -616,15 +681,15 @@ async fn the_routes_take_only_the_schedulers_credential() {
     let app = App::listen(200, Duration::ZERO).await;
     let jobs = json!({ "j": every_five("/j", 5) });
     let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
-    // Due now: the job's row says that an earlier due time was the last one.
+    // Due since a while: the row of the job is there before the scheduler makes it.
     let store = w.state.services.app_jobs.as_ref().unwrap().store.clone();
-    let key = JobKey {
-        tenant: seed.tenant,
-        app: seed.app,
+    let job = SyncJob {
         job: "j".into(),
+        schedule: "*/5 * * * *".into(),
+        first_due: next_slot() - FIVE,
     };
-    let long_ago = next_slot() - FIVE * 3;
-    assert!(store.pass(&key, "*/5 * * * *", long_ago).await.unwrap());
+    let (tenant, id) = (seed.tenant, seed.app);
+    store.sync(tenant, id, seed.live, &[job]).await.unwrap();
 
     let workload = w.token_for(&seed, seed.live, Env::Live);
     let run = json!({ "tenant_id": seed.tenant, "app_id": seed.app, "job": "j", "run_id": Uuid::now_v7() });
