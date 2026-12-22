@@ -63,19 +63,18 @@ if [[ -z "$only" ]]; then
 fi
 
 # Containers. A container inherits the labels of its image, and `docker commit` copies a
-# container's labels into an image: a label that the image has too says nothing about the run,
-# but for what the Docker driver made (ruum.managed), which always sets the label itself.
+# container's labels into an image: a label that the image has too says nothing about the run. An
+# app image that a test built has the run's label as well, but its ruum.managed is the builder's,
+# not the driver's: so the two labels count together.
 if read_list docker ps -a --no-trunc --filter "label=$RUN_LABEL" --format '{{.ID}}'; then
   for id in $LIST; do
     info="$(docker inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}} {{.Image}} {{.Name}} agent={{index .Config.Labels \"ruum.buildbox\"}} managed={{index .Config.Labels \"ruum.managed\"}}" "$id" 2>/dev/null)" || { unread "container $id"; continue; }
     read -r run image name agent managed <<<"$info"
     [[ "$agent" != agent=agent ]] || continue
     over "$run" || continue
-    if [[ "$managed" == managed= ]]; then
-      # An image that cannot be read leaves the question open: the container stays.
-      inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || { unread "the image of container ${name#/}"; continue; }
-      [[ "$inherited" != "$run" ]] || continue
-    fi
+    # An image that cannot be read leaves the question open: the container stays.
+    inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}} managed={{index .Config.Labels \"ruum.managed\"}}" "$image" 2>/dev/null)" || { unread "the image of container ${name#/}"; continue; }
+    [[ "$inherited" != "$run $managed" ]] || continue
     gone "container ${name#/} of the ended run $run" docker rm -f -v "$id"
   done
 fi
@@ -109,7 +108,7 @@ fi
 if [[ -n "$all" ]] && read_list docker images -aq --no-trunc --filter label=ruum.test; then
   names=""
   for id in $(sort -u <<<"$LIST"); do
-    refs="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null)" || continue
+    refs="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null)" || { unread "test image $id"; continue; }
     refs="$(grep -E '^127\.0\.0\.1:[0-9]+/' <<<"$refs")" && names+="$refs"$'\n'
   done
   ports=" "
@@ -132,8 +131,8 @@ if [[ -n "$all" ]] && read_list docker images -aq --no-trunc --filter label=ruum
     if [[ $n != 0 && -n "$dry" ]]; then say "would remove $n image names of test registries that are gone"
     elif [[ $n != 0 ]]; then
       # In lots: one call for each name took 20 minutes for 1500. A name in use fails alone.
-      printf '%s\n' "${gone_names[@]}" | xargs -n 50 docker rmi >/dev/null 2>&1
-      say "removed up to $n image names of test registries that are gone"
+      if printf '%s\n' "${gone_names[@]}" | xargs -n 50 docker rmi >/dev/null 2>&1; then say "removed $n image names of test registries that are gone"
+      else say "could not remove all of $n image names of test registries that are gone (a container may use one)"; failed=1; fi
     fi
   fi
 fi

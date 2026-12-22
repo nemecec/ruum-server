@@ -96,7 +96,7 @@ CLAIM=$HOME/w/.$name.claim   # "<token> <time>" of a call that prepares a run
 # client that connects again after the next run began still finds its own.
 RUNS=$HOME/w/.$name.runs
 KEEP_RUNS=10
-SYNCLOCK=$HOME/w/.$name.sync # held while files are copied to the worktree
+SYNCLOCK=$HOME/w/.$name.sync # held while files are copied and while a run is prepared
 SYNC=$D/bin/sync
 SWEEP=$D/bin/sweep.sh
 STARTED=$HOME/w/.$name.token # the token of the call that started the last run
@@ -116,12 +116,18 @@ busy() {
 }
 kill_running() {
   if busy; then
-    local pid
+    local pid run
     pid=$(cat "$PIDFILE" 2>/dev/null) || pid=$(cut -d. -f3 "$RUNFILE")
-    kill -TERM -- "-$pid" 2>/dev/null || true
+    run=$(cat "$RUNFILE" 2>/dev/null || true)
+    signal_run() {
+      kill "-$1" -- "-$pid" 2>/dev/null || true
+      # shellcheck disable=SC2046
+      [[ ! $run =~ $RUN_ID_RE ]] || kill "-$1" $(run_pids "$run") 2>/dev/null || true
+    }
+    signal_run TERM
     # What ignores SIGTERM gets SIGKILL after 10 s.
     for _ in $(seq 1 50); do busy || break; sleep 0.2; done
-    if busy; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
+    if busy; then signal_run KILL; sleep 0.2; fi
   fi
   rm -f "$PIDFILE"
 }
@@ -131,27 +137,29 @@ claimed_by_other() {
   { read -r token at <"$CLAIM"; } 2>/dev/null || return 1
   [[ $token != "$1" && $at =~ ^[0-9]+$ ]] && (( $(date +%s) - at < CLAIM_SECONDS ))
 }
-# copying: whether a copy to the worktree still runs, however old its claim is.
+# copying: whether another call copies files or prepares the run now, however old its claim is.
 copying() { ! flock -n "$SYNCLOCK" true; }
-claim() { # claim TOKEN: takes or renews the claim, or exits 75
+# take_name TOKEN new|own: takes the name for a call, or renews its claim, or exits 75. All of it is
+# under the name's lock. Only `new` makes a claim where there is none: a claim that is gone means
+# that the caller has given up (`release`) or that another call has the name.
+take_name() {
+  local held=""
   exec 9>"$HOME/w/.$name.lock"
   flock 9
   if busy; then echo "$name is busy: its command, or a process that it left, still runs (run.sh $name --attach follows it, --kill ends it)" >&2; exit 75; fi
-  if claimed_by_other "$1" || copying; then echo "$name is busy: another run.sh call prepares it" >&2; exit 75; fi
+  if [[ $2 == own ]]; then
+    { read -r held _ <"$CLAIM"; } 2>/dev/null || true
+    [[ $held == "$1" ]] || { echo "$name: the call that wanted this run is gone; nothing started" >&2; exit 75; }
+  elif claimed_by_other "$1" || copying; then
+    echo "$name is busy: another run.sh call prepares it" >&2; exit 75
+  fi
   echo "$1 $(date +%s)" >"$CLAIM"
-  exec 9>&-
-}
-# still_claimed TOKEN: renews the claim, or exits 75 when it is gone: the caller has given up.
-still_claimed() {
-  local token=""
-  { read -r token _ <"$CLAIM"; } 2>/dev/null || true
-  [[ $token == "$1" ]] || { echo "$name: the call that wanted this run is gone; nothing started" >&2; exit 75; }
-  claim "$1"
 }
 
 case $action in
   claim) # stdin: the sweep script of the calling checkout
-    claim "$1"
+    take_name "$1" new
+    exec 9>&-
     mkdir -p "$D/bin"
     # Replaced, never written in place: a sweep of the last run may still read the old file.
     cat >"$SWEEP.new" && mv "$SWEEP.new" "$SWEEP"
@@ -176,7 +184,9 @@ WRAPPER
   release) # under the lock: either `start` sees that the claim is gone, or `kill` sees its token
     exec 9>"$HOME/w/.$name.lock"
     flock 9
-    if ! claimed_by_other "$1"; then rm -f "$CLAIM"; fi
+    held=""
+    { read -r held _ <"$CLAIM"; } 2>/dev/null || true
+    if [[ $held == "$1" ]]; then rm -f "$CLAIM"; fi # only its own, however old another one is
     ;;
   prune) # <token>, stdin: the NUL-separated list of files that the worktree has
     # A call that slept past its claim (a laptop does) must not touch the files of a newer run.
@@ -194,7 +204,11 @@ WRAPPER
     token=$1 reset=$2
     shift 2
     exec 7>&1 1>&2
-    still_claimed "$token"
+    take_name "$token" own
+    # Held until the command runs: however long this takes, no other call gets the name meanwhile.
+    exec 6>"$SYNCLOCK"
+    flock -n 6 || { echo "$name: a copy still runs; nothing started" >&2; exit 75; }
+    exec 9>&-
     [[ -d $W ]] || { echo "no $W" >&2; exit 2; }
     bash "$SWEEP" || true
     if [[ $reset != keep ]]; then
@@ -362,10 +376,7 @@ WRAPPER
     chmod +x "$D/bin/docker.new" && mv "$D/bin/docker.new" "$D/bin/docker"
     export PATH="$D/bin:$PATH"
     # From here the command starts. See `release` and `kill` for a caller that gives up now.
-    exec 9>"$HOME/w/.$name.lock"
-    flock 9
-    { read -r held _ <"$CLAIM"; } 2>/dev/null || held=""
-    [[ $held == "$token" ]] || { echo "$name: the call that wanted this run is gone; nothing started" >&2; exit 75; }
+    take_name "$token" own
     rm -f "$RUNFILE" "$PIDFILE"
     echo "$token" >"$STARTED"
     exec 9>&-
@@ -395,11 +406,12 @@ WRAPPER
         set -- ${s##*) }
         [[ $3 != "$$" || $1 == Z ]] || left=1
       done
+      [[ -z $(run_pids "$BUILDBOX_RUN") ]] || left=1
       if [[ -z $left ]]; then bash "$sweep" --run "$BUILDBOX_RUN"
       else echo "buildbox: the command left processes running; the name and its containers stay taken until they end (--kill)" >&2; fi
       echo "$status" >"$runs/$BUILDBOX_RUN.new" && mv "$runs/$BUILDBOX_RUN.new" "$runs/$BUILDBOX_RUN.status"
       rm -f "$pidfile"
-    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 7>&- &
+    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 6>&- 7>&- 9>&- &
     for _ in $(seq 1 100); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
     [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$D/start.log" >&2; exit 2; }
     rm -f "$CLAIM"

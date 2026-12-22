@@ -63,6 +63,14 @@ fresh_platform_db() {
     [[ -s "$f" ]] || continue
     kill -0 -- "-$(cat "$f")" 2>/dev/null && busy+=("$(basename "$f" .pid)")
   done
+  # Also what a command left running (run.sh keeps the ID of each name's last run).
+  if [[ -f "$BASE/scripts/buildbox/runid.sh" ]]; then
+    # shellcheck source=runid.sh
+    . "$BASE/scripts/buildbox/runid.sh"
+    for f in "$HOME"/w/.*.run; do
+      [[ -s "$f" ]] && run_live "$(cat "$f")" && busy+=("$(basename "$f" .run)")
+    done
+  fi
   [[ ${#busy[@]} -eq 0 ]] || die "agent commands run (${busy[*]#.}); try again when they end"
   local state="$BASE/deploy/dev/.state" backup
   backup="$HOME/backups/platform-db-$(date -u +%Y%m%dT%H%M%SZ)"
