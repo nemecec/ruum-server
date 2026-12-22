@@ -222,6 +222,9 @@ pub struct DroppedImage {
 /// Until when an answer is kept, the digest it was about, and the answer.
 type KeptAnswer = (tokio::time::Instant, String, HealAnswer);
 
+/// The lock of one deployment's turn ([`Heals::turn`]).
+type Turn = Arc<tokio::sync::Mutex<()>>;
+
 /// The rebuild state of one [`AppService`].
 #[derive(Default)]
 pub(crate) struct Heals {
@@ -237,6 +240,8 @@ pub(crate) struct Heals {
     /// The last answers to releases ([`HealTrigger::Release`]) while an image is lost, with the
     /// digest they were about and their end ([`Heals::recent`]).
     answers: Mutex<HashMap<(TenantId, Uuid), KeptAnswer>>,
+    /// The releases that ask about an image take turns per deployment ([`Heals::turn`]).
+    turns: Mutex<HashMap<(TenantId, Uuid), Turn>>,
     /// A one-shot command's process begins no rebuild in the background: it would end with the
     /// process and hold its claim until the lease runs out ([`AppService::pause_background_heals`]).
     paused: std::sync::atomic::AtomicBool,
@@ -264,6 +269,15 @@ impl Heals {
             (row.tenant_id, row.id),
             (now + keep, digest.clone(), answer.clone()),
         );
+    }
+
+    /// The turn of `key`: one release at a time asks about a deployment's image, and those that
+    /// waited read its answer ([`Heals::recent`]) instead of asking too (Kimi re-check 2 of the
+    /// fixes). Other deployments never wait. Turns that nobody holds or waits for go.
+    fn turn(&self, key: (TenantId, Uuid)) -> Turn {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.retain(|k, turn| *k == key || Arc::strong_count(turn) > 1);
+        turns.entry(key).or_default().clone()
     }
 
     /// This process no longer rebuilds the image of `key`: the next caller asks again.
@@ -431,12 +445,16 @@ impl AppService {
         if dep.image_digest.is_none() || dep.version_id.is_none() {
             return Ok(());
         }
-        let answer = match self.heals.recent(dep) {
-            Some(answer) => answer,
-            None => {
-                let answer = self.request_image_heal(dep, HealTrigger::Release).await;
-                self.heals.note(dep, &answer);
-                answer
+        let turn = self.heals.turn((dep.tenant_id, dep.id));
+        let answer = {
+            let _turn = turn.lock().await;
+            match self.heals.recent(dep) {
+                Some(answer) => answer,
+                None => {
+                    let answer = self.request_image_heal(dep, HealTrigger::Release).await;
+                    self.heals.note(dep, &answer);
+                    answer
+                }
             }
         };
         match answer {
@@ -704,10 +722,11 @@ impl AppService {
             heal = %heal.id, state = state.as_str(), old_digest = %heal.old_digest,
             new_digest = digest.unwrap_or(""),
             reason = reason.unwrap_or(""), "a rebuild of a lost app image ended");
-        // Before the recorded end: until then the store answers that the rebuild runs, and from
-        // then on nobody hears an old answer of this process.
+        let ended = self.end_heal(&heal, state, digest, reason).await;
+        // After the recorded end: an answer that a release got while the end was written ("it
+        // runs") goes too, so the next one hears how it ended.
         drop(running);
-        if self.end_heal(&heal, state, digest, reason).await {
+        if ended {
             let tell = match &outcome {
                 HealOutcome::SourceGone { .. } => true,
                 HealOutcome::Failed { reason } => tells_owner(reason),
