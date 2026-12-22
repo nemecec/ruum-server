@@ -1735,8 +1735,8 @@ export interface paths {
          *     an app version here (`403 permission_denied`, hint `publishAppDeployment`, with the
          *     deployment of that version in `error.details.deployment_id`): its rollback goes through
          *     `publishAppDeployment`, where it waits for a person. A rollback of a `node22` app
-         *     can fail as there: `409 conflict` with `error.details.reason` `image_gone` or
-         *     `registry_unavailable` (see `publishAppDeployment`).
+         *     can fail as there: `409 conflict` with `error.details.reason` `image_rebuilding` (with
+         *     `Retry-After`), `image_gone` or `registry_unavailable` (see `publishAppDeployment`).
          */
         post: operations["restoreVersion"];
         delete?: never;
@@ -3705,6 +3705,12 @@ export interface paths {
          *     answer is `409 conflict` with `error.details.reason` `image_gone` (deploy a new preview
          *     and publish it); when the registry does not answer, `registry_unavailable` (with
          *     `Retry-After`). Nothing changes in either case. Static deployments are not affected.
+         *
+         *     A rollback to a published `node22` version whose image is lost does not need a new
+         *     preview (card APP-HEAL): the platform rebuilds the image from the stored source of the
+         *     version, and the answer meanwhile is `409 conflict` with `error.details.reason`
+         *     `image_rebuilding` and `Retry-After`. Nothing changes; send the same call again then. Such
+         *     an answer does not use up an agent's approval.
          */
         post: operations["publishAppDeployment"];
         delete?: never;
