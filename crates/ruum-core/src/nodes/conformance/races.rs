@@ -388,3 +388,107 @@ async fn the_repair_ends_old_damage(pool: PgPool) {
     let again = repair::run(&pool, &*w.authz, true).await.unwrap();
     assert!(again.differences.is_empty(), "{again:?}");
 }
+
+/// Kimi's TREE1-PURGE-1: a grant that still waits in the outbox when its app is purged never
+/// reaches the tombstone, and the tombstone is `404` also for a person whom the graph lets in.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_waiting_grant_never_reaches_a_purged_app(pool: PgPool) {
+    use crate::authz::outbox;
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    let app = NewTyped {
+        parent_id: w.root,
+        name: "Plants".into(),
+        node_type: "database".into(),
+        provider: "ruum.database".into(),
+        manifest: serde_json::json!({}),
+        on_conflict: OnConflict::Fail,
+    };
+    let app = s.create_typed(&m, app).await.unwrap().value.id;
+    let grant = |r: &str| Relationship {
+        object: ObjectRef::node(app),
+        relation: r.into(),
+        subject: SubjectRef::object(ObjectRef::new("user", w.guest.to_string())),
+    };
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    let updates = [RelationshipUpdate::Touch(grant("manager"))];
+    let row = outbox::enqueue(&mut tx, w.a, &updates).await.unwrap();
+    sqlx::query(
+        "update authz_outbox set attempts = 1, retry_at = now() + interval '10 min' \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(w.a.0)
+    .bind(row)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    s.trash(&m, app, None).await.unwrap();
+    s.purge(&w.user(w.owner), app).await.unwrap();
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    sqlx::query("update authz_outbox set retry_at = null where tenant_id = $1")
+        .bind(w.a.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    outbox::apply_pending(&pool, &*w.authz, 100).await.unwrap();
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+    assert!(tuples_of(&w, app, "manager").await.is_empty());
+    // The tombstone is still there, and closed whatever the graph says.
+    let guest = w.user(w.guest);
+    assert!(s.is_trashed(&guest, app).await.unwrap());
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(grant("manager"))])
+        .await
+        .unwrap();
+    assert_eq!(code(s.get(&guest, app).await), "404");
+}
+
+/// Kimi's TREE1-TREE-1: many changes of one tenant's tree that wait for each other leave the
+/// connections of a small pool to the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn waiting_tree_changes_leave_the_pool_free(
+    options: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = options
+        .max_connections(4)
+        .connect_with(connect)
+        .await
+        .unwrap();
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    let to_folder = make(&s, &m, folder(w.root, "to")).await;
+    let mut nodes = Vec::new();
+    for i in 0..8 {
+        nodes.push(make(&s, &m, folder(w.root, &format!("n{i}"))).await);
+    }
+    // A slow change holds the lock on a connection of its own.
+    let mut slow = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    postgres::lock_tree(&mut slow, w.a).await.unwrap();
+    let moves: Vec<_> = nodes
+        .into_iter()
+        .map(|n| {
+            let (s, m) = (s.clone(), m.clone());
+            tokio::spawn(async move { code(s.move_node(&m, n, to(to_folder, None)).await) })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let owner = w.user(w.owner);
+    let other = s.get(&owner, to_folder);
+    tokio::time::timeout(Duration::from_secs(3), other)
+        .await
+        .expect("a connection is free")
+        .unwrap();
+    slow.rollback().await.unwrap();
+    for done in moves {
+        assert_eq!(done.await.unwrap(), "ok");
+    }
+}

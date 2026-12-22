@@ -45,6 +45,18 @@ pub fn conflict(message: impl Into<String>, hint: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::Conflict, message).with_hint(hint))
 }
 
+/// `409`: other changes of the tenant's tree run for too long (card TREE-1).
+pub fn tree_busy() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "other changes of the folder tree are still running",
+        )
+        .with_hint("try again in a few seconds")
+        .with_retry_after(5),
+    )
+}
+
 /// `409`: another change moved the node after this operation checked its place (card TREE-1,
 /// AUTHZ-2). The checks and the relationships of a move or a restore depend on the old parent,
 /// so the caller reads the node and starts again.

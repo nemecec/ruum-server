@@ -2443,3 +2443,49 @@ mod limit_locks {
         assert_eq!(a.tenants.find(team.id).await.unwrap().plan, Plan::Free);
     }
 }
+
+/// Kimi's TREE1-AUTH-1: a resume reads the agent, then the owner is removed and comes back by an
+/// invitation, and only then the resume gets the limit lock. The agent stays off for good.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resume_after_a_return_stays_refused(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let (tid, mc) = (t.tenant.id, ctx(t.tenant.id, t.member.id));
+    let agent = NewAgent {
+        name: "paused".into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: Role::Edit,
+            expires_at: None,
+            budget: Budget::default(),
+        },
+    };
+    let id = a.agents.register(&mc, agent).await.unwrap().id;
+    a.agents.set_disabled(&mc, id, true).await.unwrap();
+    // The removal and the return in one transaction: the membership is there after both.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    hold::lock_for_count(&mut tx, tid).await.unwrap();
+    let agents = a.agents.clone();
+    let resume = tokio::spawn(async move { agents.set_disabled(&mc, id, false).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!resume.is_finished(), "the resume waits for the lock");
+    sqlx::query(
+        "update agents set disabled_reason = 'owner_left' where tenant_id = $1 and id = $2",
+    )
+    .bind(tid)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(code(resume.await.unwrap()), ErrorCode::PermissionDenied);
+    assert_eq!(
+        code(a.agents.authenticate(tid, id).await),
+        ErrorCode::AgentDisabled
+    );
+}

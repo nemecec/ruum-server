@@ -36,36 +36,43 @@
 //! - Everything in it that the engine takes is applied, in the order of [`super::batch`]. The
 //!   row stays pending with only the updates that are left, and `retry_at` (migration 0051) says
 //!   when to try them again ([`backoff_seconds`]). The refusal is logged at error level.
-//! - The later rows go on. When one of them names a relationship that a row set aside still
-//!   names, that update goes from the row set aside: it is older, and a late try must not bring
-//!   back what a later row took away. When the later row must wait too, a right that it names is
-//!   still its business alone: the touch goes from the older row, so the older row, which can be
-//!   due first, never gives it.
-//! - One case stays closed: when the refused update takes rights away by a touch
-//!   ([`super::batch::NARROWING`], for example `content_viewer`), a later touch could give more
-//!   than anybody meant. Then the later rows apply only what takes rights away; the rest waits
-//!   with a `retry_at` of its own. When the hold ends, all rows that wait are due at once
-//!   ([`apply_rows`]), so they go in their order: a grant never waits less than the later change
-//!   that takes it away again.
+//! - The later rows go on. **The newest row owns what it names** ([`take_over`]): before a row is
+//!   sent, it takes over what older rows still want about the same thing ([`Key`]: the place and
+//!   the share setting of a node, the role of a person in the tenant, or one relationship). So a
+//!   late try never brings back what a later row took away, and never works on half a role or
+//!   half a move.
+//! - A row that was tried before and gets something applied makes all waiting rows of the tenant
+//!   due, the later ones in the same pass. So rows that waited take effect in their order: a move
+//!   into a shared folder is never there for minutes without the later move out of it.
+//! - One case stays closed, the *hold* ([`Hold`]): when the refused update takes rights away by a
+//!   touch ([`super::batch::NARROWING`], for example `content_viewer`), a later touch could give
+//!   more than anybody meant. Then the other rows apply only what cannot do that ([`send`]):
+//!   touches that take rights away, deletes that take rights away, a step from one content role to
+//!   another, and moves. A move goes as one request with its new place, because the content roles
+//!   work at the root of the tenant and a move does not change the root. Behind a refused
+//!   `editors_share_off` a move also sets `editors_share_off` on the moved node until the hold
+//!   ends, so the people who edit it get no `share` from the move. Everything else waits with a
+//!   `retry_at` of its own.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
 //!
 //! # Tenants do not wait for each other (RELIABILITY-4)
 //!
-//! [`apply_pending`] takes the oldest due rows of every tenant, not the oldest rows of all.
+//! [`apply_pending`] takes the oldest due rows of every tenant, not the oldest rows of all, and
+//! starts no further row of a tenant after [`PASS_TIME`].
 //!
 //! Row-level security: [`enqueue`] runs in the caller's transaction, which has set
 //! `ruum.tenant_id`. The functions that take a pool set `ruum.system = 'on'` (worker) or
 //! `ruum.tenant_id` (one tenant) on their own transactions.
 
 use super::batch::{Stage, Unit, units};
-use super::{Authz, ConsistencyToken, Relationship, RelationshipUpdate};
+use super::{Authz, ConsistencyToken, ObjectRef, Relationship, RelationshipUpdate, SubjectRef};
 use crate::error::{Error, Result};
 use crate::ids::TenantId;
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many times [`apply_after_commit`] tries again (after 50 ms, then 200 ms) before it leaves
 /// the rows to the worker.
@@ -82,6 +89,10 @@ const ROWS_PER_TENANT: i64 = 500;
 /// that the engine refuses everything (no schema), so the rest waits for the next try.
 /// Provisional: not measured.
 const MAX_REFUSALS: usize = 20;
+
+/// After this time a pass over the rows of one tenant starts no further row, so the other tenants
+/// get their turn; the rest stays due. One row is always tried. Provisional: not measured.
+const PASS_TIME: Duration = Duration::from_secs(5);
 
 /// The first and the longest wait before a refused row is tried again. Provisional: a refusal
 /// ends only with a repair or a release, so a try every ten minutes is enough and costs little.
@@ -118,6 +129,32 @@ pub async fn enqueue(
     Ok(id)
 }
 
+/// The relationships of `objects` that pending rows of the tenant still want to write. The engine
+/// does not have them yet, so a purge that deletes what the engine has must name them too: the
+/// newest row owns what it names, and nothing comes after the purge.
+pub(crate) async fn pending_touches(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    objects: &HashSet<ObjectRef>,
+) -> Result<Vec<Relationship>> {
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select updates from authz_outbox where tenant_id = $1 and applied_at is null order by id",
+    )
+    .bind(tenant.0)
+    .fetch_all(conn)
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let updates: Vec<RelationshipUpdate> = serde_json::from_value(row)
+            .map_err(|e| Error::Internal(format!("authz outbox: bad updates: {e}")))?;
+        out.extend(updates.into_iter().filter_map(|u| match u {
+            RelationshipUpdate::Touch(r) if objects.contains(&r.object) => Some(r),
+            _ => None,
+        }));
+    }
+    Ok(out)
+}
+
 /// Applies one outbox row to the engine and marks it applied. Returns the ZedToken. Pending rows
 /// of the same tenant with a smaller `id` are applied first. A row that is already applied
 /// returns its stored token.
@@ -131,7 +168,7 @@ pub async fn apply(
     tenant: TenantId,
     id: i64,
 ) -> Result<ConsistencyToken> {
-    let done = apply_rows(conn, authz, tenant, id)
+    let done = apply_rows(conn, authz, tenant, id, PASS_TIME)
         .await
         .map_err(|f| f.error)?;
     done.token
@@ -164,6 +201,8 @@ struct Applied {
     rows: usize,
     /// The rows that the engine refused in this call: row, attempts, updates left, message.
     refused: Vec<(i64, i32, usize, String)>,
+    /// The pass sent a row.
+    tried_one: bool,
 }
 
 /// A pending row that is not applied in this pass: set aside, or behind such a row.
@@ -177,17 +216,103 @@ struct Waiting {
     tried: Option<(i32, String)>,
 }
 
-/// Whether later touches must wait for a row with these updates left: something that takes
-/// rights away is not in the engine yet.
-fn holds_grants_back(left: &[RelationshipUpdate]) -> bool {
-    left.iter().any(|u| Stage::of(u) == Stage::TouchNarrowing)
+/// What a pending row still wants to take away by a touch, so what the other rows must not give
+/// meanwhile (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hold {
+    /// A content role: until it is there, the member manages everything.
+    roles: bool,
+    /// `editors_share_off`: until it is there, the people who edit can share.
+    share: bool,
+}
+
+impl Hold {
+    fn of(updates: &[RelationshipUpdate]) -> Self {
+        let mut hold = Self::default();
+        for u in updates {
+            if Stage::of(u) == Stage::TouchNarrowing {
+                if u.relationship().relation == SHARE_OFF {
+                    hold.share = true;
+                } else {
+                    hold.roles = true;
+                }
+            }
+        }
+        hold
+    }
+
+    fn any(self) -> bool {
+        self.roles || self.share
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            roles: self.roles || other.roles,
+            share: self.share || other.share,
+        }
+    }
+
+    fn of_waiting(waiting: &[Waiting]) -> Self {
+        waiting
+            .iter()
+            .fold(Self::default(), |h, w| h.and(Self::of(&w.left)))
+    }
+}
+
+const SHARE_OFF: &str = "editors_share_off";
+
+/// What an update is about. The newest row that names a key owns it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    /// The place of a node and its share setting: a move and the setting limit each other.
+    Place(ObjectRef),
+    /// The role of a person in the tenant: `member` without its `content_*` gives too much.
+    Role(ObjectRef, SubjectRef),
+    One(Relationship),
+}
+
+impl Key {
+    fn of(u: &RelationshipUpdate) -> Self {
+        let r = u.relationship();
+        match (r.object.object_type.as_str(), r.relation.as_str()) {
+            ("node", "parent" | SHARE_OFF | "editors_share_on") => Key::Place(r.object.clone()),
+            (
+                "tenant",
+                "owner" | "admin" | "member" | "guest" | "content_viewer" | "content_commenter"
+                | "content_editor",
+            ) => Key::Role(r.object.clone(), r.subject.clone()),
+            _ => Key::One(r.clone()),
+        }
+    }
+}
+
+/// What a new row has to do: what the older rows that wait still want about the same things
+/// (it goes from them), then the updates of the row. Of two updates of one relationship the last
+/// one counts.
+fn take_over(waiting: &mut [Waiting], updates: Vec<RelationshipUpdate>) -> Vec<RelationshipUpdate> {
+    if waiting.is_empty() {
+        return updates;
+    }
+    let keys: HashSet<Key> = updates.iter().map(Key::of).collect();
+    let mut all = Vec::new();
+    for w in waiting {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut w.left)
+            .into_iter()
+            .partition(|u| keys.contains(&Key::of(u)));
+        w.changed |= !taken.is_empty();
+        w.left = kept;
+        all.extend(taken);
+    }
+    all.extend(updates);
+    all
 }
 
 /// What [`send`] did with the updates of one row.
 #[derive(Default)]
 struct Sent {
     token: Option<ConsistencyToken>,
-    applied: Vec<RelationshipUpdate>,
+    /// Something of the row is in the engine now.
+    progress: bool,
     left: Vec<RelationshipUpdate>,
     refusal: Option<String>,
 }
@@ -196,17 +321,54 @@ fn flat(units: &[Unit]) -> Vec<RelationshipUpdate> {
     units.iter().flat_map(|u| u.updates.clone()).collect()
 }
 
+/// The content role that an update is about: the tenant and the person.
+fn content_role(u: &RelationshipUpdate) -> Option<(ObjectRef, SubjectRef)> {
+    let r = u.relationship();
+    r.relation
+        .starts_with("content_")
+        .then(|| (r.object.clone(), r.subject.clone()))
+}
+
+/// Whether a `parent` unit takes a node from one place to another (not a new or a purged node).
+fn is_move(unit: &Unit) -> bool {
+    let touches = |u: &RelationshipUpdate| matches!(u, RelationshipUpdate::Touch(_));
+    unit.stage == Stage::Parent
+        && unit.updates.iter().any(touches)
+        && !unit.updates.iter().all(touches)
+}
+
+/// Whether Postgres says that the editors of a node cannot share (its own setting).
+async fn share_is_off(conn: &mut PgConnection, tenant: TenantId, node: &ObjectRef) -> Result<bool> {
+    let Ok(id) = node.object_id.parse::<uuid::Uuid>() else {
+        return Ok(false);
+    };
+    let setting: Option<Option<bool>> =
+        sqlx::query_scalar("select editors_can_share from nodes where tenant_id = $1 and id = $2")
+            .bind(tenant.0)
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(setting.flatten() == Some(false))
+}
+
 /// Sends the updates of one row. When the engine refuses them, sends everything that it takes,
-/// by halves, in the order of [`super::batch`]. With `held`, or from the moment that a touch
-/// that takes rights away is refused, sends only what takes rights away. An error means that the
-/// engine is away: nothing is known about the row, and the whole row is tried again.
-async fn send(authz: &dyn Authz, updates: Vec<RelationshipUpdate>, mut held: bool) -> Result<Sent> {
-    if !held || updates.is_empty() {
+/// stage by stage and by halves, in the order of [`super::batch`]. With a `hold`, or from the
+/// moment that a touch that takes rights away is refused, sends only what cannot give more than
+/// anybody meant (see the module docs). An error means that the engine is away: nothing is known
+/// about the row, and the whole row is tried again.
+async fn send(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    authz: &dyn Authz,
+    updates: Vec<RelationshipUpdate>,
+    mut hold: Hold,
+) -> Result<Sent> {
+    if !hold.any() || updates.is_empty() {
         match authz.write(updates.clone()).await {
             Ok(t) => {
                 return Ok(Sent {
                     token: Some(t),
-                    applied: updates,
+                    progress: true,
                     ..Sent::default()
                 });
             }
@@ -217,37 +379,83 @@ async fn send(authz: &dyn Authz, updates: Vec<RelationshipUpdate>, mut held: boo
     let all = units(updates);
     let mut sent = Sent::default();
     let mut refusals = 0;
-    // A stack: the first half of a refused part goes before the second one.
-    let mut todo: Vec<&[Unit]> = vec![all.as_slice()];
-    while let Some(mut part) = todo.pop() {
-        if held {
-            let (narrowing, rest) = part.split_at(part.partition_point(|u| u.stage.narrows()));
-            sent.left.extend(flat(rest));
-            part = narrowing;
-        }
-        if part.is_empty() {
+    // The people whose new content role is in the engine: their old one can go behind a hold.
+    let mut limited: HashSet<(ObjectRef, SubjectRef)> = HashSet::new();
+    // A stack: one stage after the other, and the first half of a refused part before the second.
+    let mut todo: Vec<Vec<Unit>> = all
+        .chunk_by(|a, b| a.stage == b.stage)
+        .rev()
+        .map(<[Unit]>::to_vec)
+        .collect();
+    while let Some(part) = todo.pop() {
+        let guarded = hold.share && part.len() == 1 && is_move(&part[0]);
+        let part = if hold.any() && !guarded {
+            let (go, wait): (Vec<Unit>, Vec<Unit>) =
+                part.into_iter().partition(|u| match u.stage {
+                    Stage::TouchNarrowing | Stage::DeleteGranting => true,
+                    Stage::Parent => !hold.share || is_move(u),
+                    Stage::TouchGranting => false,
+                    Stage::DeleteNarrowing => u
+                        .updates
+                        .iter()
+                        .all(|u| content_role(u).is_some_and(|p| limited.contains(&p))),
+                });
+            sent.left.extend(flat(&wait));
+            if hold.share && go.len() > 1 && go[0].stage == Stage::Parent {
+                // Each of them needs its own guard.
+                todo.extend(go.into_iter().rev().map(|u| vec![u]));
+                continue;
+            }
+            go
+        } else {
+            part
+        };
+        let Some(first) = part.first() else {
             continue;
-        }
+        };
+        let stage = first.stage;
         if refusals >= MAX_REFUSALS {
-            held |= part.iter().any(|u| u.stage == Stage::TouchNarrowing);
-            sent.left.extend(flat(part));
+            let left = flat(&part);
+            hold = hold.and(Hold::of(&left));
+            sent.left.extend(left);
             continue;
         }
-        match authz.write(flat(part)).await {
+        let mut request = flat(&part);
+        // The guard of a move behind a refused `editors_share_off`. It stays when Postgres has
+        // the setting on the node itself; else it goes with the rest of the row.
+        let mut after = None;
+        if hold.share && stage == Stage::Parent {
+            let node = first.updates[0].relationship().object.clone();
+            let guard = Relationship {
+                object: node.clone(),
+                relation: SHARE_OFF.into(),
+                subject: SubjectRef::object(ObjectRef::new("user", "*")),
+            };
+            if !share_is_off(&mut *conn, tenant, &node).await? {
+                after = Some(RelationshipUpdate::Delete(guard.clone()));
+            }
+            request.push(RelationshipUpdate::Touch(guard));
+        }
+        match authz.write(request).await {
             Ok(t) => {
                 sent.token = Some(t);
-                sent.applied.extend(flat(part));
+                sent.progress = true;
+                sent.left.extend(after);
+                if stage == Stage::TouchNarrowing {
+                    limited.extend(flat(&part).iter().filter_map(content_role));
+                }
             }
             Err(Error::EngineRefused(m)) => {
                 sent.refusal = Some(m);
-                if let [one] = part {
+                if part.len() == 1 {
                     refusals += 1;
-                    held |= one.stage == Stage::TouchNarrowing;
-                    sent.left.extend(one.updates.clone());
+                    let left = flat(&part);
+                    hold = hold.and(Hold::of(&left));
+                    sent.left.extend(left);
                 } else {
                     let (first, second) = part.split_at(part.len() / 2);
-                    todo.push(second);
-                    todo.push(first);
+                    todo.push(second.to_vec());
+                    todo.push(first.to_vec());
                 }
             }
             Err(e) => return Err(e),
@@ -256,38 +464,49 @@ async fn send(authz: &dyn Authz, updates: Vec<RelationshipUpdate>, mut held: boo
     Ok(sent)
 }
 
+/// A pending row as it is stored.
+struct Pending {
+    id: i64,
+    updates: Vec<RelationshipUpdate>,
+    attempts: i32,
+    /// Its next try is later.
+    parked: bool,
+    /// It was tried before. Also true for a row that somebody made due by hand.
+    tried: bool,
+}
+
 /// Applies the pending rows of the tenant up to `id`, in order (see the module docs for a row
-/// that the engine refuses).
+/// that the engine refuses). Starts no further row after `time`, but always tries one.
 async fn apply_rows(
     conn: &mut PgConnection,
     authz: &dyn Authz,
     tenant: TenantId,
     id: i64,
+    time: Duration,
 ) -> std::result::Result<Applied, ApplyFailure> {
+    // The later rows that were tried before count for the hold only.
     let rows = sqlx::query(
         "select id, updates, applied_at is not null as applied, zed_token, attempts, \
-         coalesce(retry_at > now(), false) as parked, retry_at is not null as set_aside \
-         from authz_outbox \
-         where tenant_id = $1 and id <= $2 and (applied_at is null or id = $2) \
+         coalesce(retry_at > now(), false) as parked, \
+         (attempts > 0 or retry_at is not null) as tried \
+         from authz_outbox where tenant_id = $1 and (id = $2 or (applied_at is null \
+         and (id < $2 or attempts > 0 or retry_at is not null))) \
          order by id for update",
     )
     .bind(tenant.0)
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    if rows.last().map(|r| r.get::<i64, _>("id")) != Some(id) {
+    if !rows.iter().any(|r| r.get::<i64, _>("id") == id) {
         return Err(Error::not_found("authz outbox row").into());
     }
     let mut out = Applied {
         token: None,
         rows: 0,
         refused: Vec::new(),
+        tried_one: false,
     };
-    let mut waiting: Vec<Waiting> = Vec::new();
-    // The newest token of this pass, for a row that a later row makes empty.
-    let mut newest: Option<ConsistencyToken> = None;
-    // Whether a row held the later grants back, before this pass or in it.
-    let mut held_back = false;
+    let mut pending: Vec<Pending> = Vec::with_capacity(rows.len());
     for row in rows {
         let row_id: i64 = row.get("id");
         if row.get::<bool, _>("applied") {
@@ -296,58 +515,89 @@ async fn apply_rows(
                 .map(ConsistencyToken);
             continue;
         }
-        let updates: Vec<RelationshipUpdate> = serde_json::from_value(row.get("updates"))
-            .map_err(|e| Error::Internal(format!("authz outbox row {row_id}: bad updates: {e}")))?;
-        if row.get::<bool, _>("set_aside") {
-            held_back |= holds_grants_back(&updates);
+        pending.push(Pending {
+            id: row_id,
+            updates: serde_json::from_value(row.get("updates")).map_err(|e| {
+                Error::Internal(format!("authz outbox row {row_id}: bad updates: {e}"))
+            })?,
+            attempts: row.get("attempts"),
+            parked: row.get("parked"),
+            tried: row.get("tried"),
+        });
+    }
+    // `later[i]`: the hold of the rows after row `i` that were tried before. An older row must
+    // not give what such a row limits, also when the older one is due first.
+    let mut hold = Hold::default();
+    let mut later: Vec<Hold> = Vec::with_capacity(pending.len());
+    for p in pending.iter().rev() {
+        later.push(hold);
+        if p.tried {
+            hold = hold.and(Hold::of(&p.updates));
         }
-        if row.get::<bool, _>("parked") {
+    }
+    later.reverse();
+    let irregular = pending.iter().any(|p| p.tried);
+    let mut waiting: Vec<Waiting> = Vec::new();
+    // The newest token of this pass, for a row that a later row makes empty.
+    let mut newest: Option<ConsistencyToken> = None;
+    // A hold ended, or a row that waited got something applied: every waiting row is due.
+    let mut woke = false;
+    let mut started: Option<Instant> = None;
+    for (p, later) in pending.into_iter().zip(later) {
+        if p.id > id {
+            break;
+        }
+        if p.parked && !woke {
             waiting.push(Waiting {
-                row: row_id,
-                left: updates,
+                row: p.id,
+                left: p.updates,
                 changed: false,
                 tried: None,
             });
             continue;
         }
-        let held = waiting.iter().any(|w| holds_grants_back(&w.left));
-        let sent = send(authz, updates, held)
+        if started.get_or_insert_with(Instant::now).elapsed() >= time && out.tried_one {
+            break;
+        }
+        out.tried_one = true;
+        let updates = take_over(&mut waiting, p.updates);
+        let held = Hold::of_waiting(&waiting).and(later);
+        let sent = send(&mut *conn, tenant, authz, updates, held)
             .await
             .map_err(|error| ApplyFailure {
-                row: Some(row_id),
+                row: Some(p.id),
                 error,
             })?;
-        // What this row did, and what it still has to do, is newer than what the rows set aside
-        // still want.
-        drop_superseded(&mut waiting, &sent.applied);
-        drop_older_grants(&mut waiting, &sent.left);
         newest = sent.token.or(newest);
+        woke |= p.tried && sent.progress;
         if sent.left.is_empty() {
-            mark_applied(&mut *conn, tenant, row_id, newest.as_ref()).await?;
+            mark_applied(&mut *conn, tenant, p.id, newest.as_ref()).await?;
             out.rows += 1;
-            if row_id == id {
+            if p.id == id {
                 out.token = newest.clone();
             }
-            continue;
+        } else {
+            let attempts = p.attempts + 1;
+            let why = match sent.refusal {
+                Some(m) => {
+                    out.refused
+                        .push((p.id, attempts, sent.left.len(), m.clone()));
+                    m
+                }
+                None => "waits for another row that the engine refused".to_string(),
+            };
+            waiting.push(Waiting {
+                row: p.id,
+                left: sent.left,
+                changed: true,
+                tried: Some((attempts, why)),
+            });
         }
-        let attempts = row.get::<i32, _>("attempts") + 1;
-        let why = match sent.refusal {
-            Some(m) => {
-                out.refused
-                    .push((row_id, attempts, sent.left.len(), m.clone()));
-                m
-            }
-            None => "waits for an earlier row that the engine refused".to_string(),
-        };
-        held_back |= holds_grants_back(&sent.left);
-        waiting.push(Waiting {
-            row: row_id,
-            left: sent.left,
-            changed: true,
-            tried: Some((attempts, why)),
-        });
+        let now = Hold::of_waiting(&waiting).and(later);
+        woke |= hold.any() && !now.any();
+        hold = now;
     }
-    let released = held_back && !waiting.iter().any(|w| holds_grants_back(&w.left));
+    let irregular = irregular || !waiting.is_empty();
     for w in waiting {
         if w.left.is_empty() {
             mark_applied(&mut *conn, tenant, w.row, newest.as_ref()).await?;
@@ -378,9 +628,9 @@ async fn apply_rows(
             .await?;
         }
     }
-    if released {
-        // The rows that waited behind the hold have times of their own. By those times an older
-        // grant could be due minutes before the later row that takes it away.
+    if woke {
+        // The waiting rows have times of their own. By those times an older grant could be due
+        // minutes before the later row that takes it away.
         sqlx::query(
             "update authz_outbox set retry_at = null \
              where tenant_id = $1 and applied_at is null and retry_at is not null",
@@ -389,52 +639,41 @@ async fn apply_rows(
         .execute(&mut *conn)
         .await?;
     }
+    if irregular && let Some(token) = &newest {
+        // Other requests read the token of the newest applied row ([`latest_token`]). What this
+        // pass wrote for an older row, or for a row that still waits, must be in that token too.
+        sqlx::query(
+            "update authz_outbox set zed_token = $2 where tenant_id = $1 and id = \
+             (select id from authz_outbox where tenant_id = $1 and applied_at is not null \
+              order by id desc limit 1)",
+        )
+        .bind(tenant.0)
+        .bind(&token.0)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(out)
 }
 
-/// Takes the relationships that a later row has written out of the rows that wait.
-fn drop_superseded(waiting: &mut [Waiting], applied: &[RelationshipUpdate]) {
-    if waiting.is_empty() || applied.is_empty() {
-        return;
-    }
-    let named: HashSet<&Relationship> = applied.iter().map(|u| u.relationship()).collect();
-    for w in waiting {
-        let before = w.left.len();
-        w.left.retain(|u| !named.contains(u.relationship()));
-        w.changed |= w.left.len() != before;
-    }
-}
-
-/// Takes the touches that give a right out of the rows that wait, when a later row that must wait
-/// as well names the relationship: the older row can be due first, and would bring back what the
-/// later row takes away or limits. Only these: a touch that takes rights away must stay in the
-/// older row, because it holds the grants of that row back.
-fn drop_older_grants(waiting: &mut [Waiting], left: &[RelationshipUpdate]) {
-    if waiting.is_empty() || left.is_empty() {
-        return;
-    }
-    let named: HashSet<&Relationship> = left.iter().map(|u| u.relationship()).collect();
-    for w in waiting {
-        let before = w.left.len();
-        w.left
-            .retain(|u| Stage::of(u) != Stage::TouchGranting || !named.contains(u.relationship()));
-        w.changed |= w.left.len() != before;
-    }
-}
-
+/// Marks a row applied. A row that wrote nothing gets the token that counted before it: the
+/// previous release reads the token of the newest applied row, also when it has none.
 async fn mark_applied(
     conn: &mut PgConnection,
     tenant: TenantId,
     id: i64,
     token: Option<&ConsistencyToken>,
 ) -> Result<()> {
+    let token = match token {
+        Some(t) => Some(t.clone()),
+        None => latest_token(&mut *conn, tenant).await?,
+    };
     sqlx::query(
         "update authz_outbox set applied_at = now(), zed_token = $3, attempts = attempts + 1, \
          last_error = null, retry_at = null where tenant_id = $1 and id = $2",
     )
     .bind(tenant.0)
     .bind(id)
-    .bind(token.map(|t| t.0.as_str()))
+    .bind(token.map(|t| t.0))
     .execute(conn)
     .await?;
     Ok(())
@@ -520,7 +759,7 @@ pub async fn apply_after_commit(
         let res = async {
             let mut tx = pool.begin().await?;
             set_tenant(&mut tx, tenant).await?;
-            let done = apply_rows(&mut tx, authz, tenant, last).await?;
+            let done = apply_rows(&mut tx, authz, tenant, last, PASS_TIME).await?;
             tx.commit().await?;
             Ok::<_, ApplyFailure>(done)
         }
@@ -550,8 +789,8 @@ async fn set_tenant(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
 /// The newest applied ZedToken of the tenant, for read-after-write consistency. `conn` must be
 /// in a transaction that has set `ruum.tenant_id` to `tenant` (or `ruum.system`): under
 /// row-level security it sees no row otherwise and answers `None`. Use [`PgFreshness`]. A row
-/// without a token (a later row that waits took all its updates over) does not count: it wrote
-/// nothing, and it must not hide the token of an older row.
+/// without a token does not count: it wrote nothing, and it must not hide the token of an older
+/// row.
 pub async fn latest_token(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -649,6 +888,16 @@ pub async fn pending_count(pool: &PgPool) -> Result<i64> {
 /// rows of one tenant, not of all (RELIABILITY-4). Rows with a `retry_at` in the future are not
 /// due.
 pub async fn apply_pending(pool: &PgPool, authz: &dyn Authz, limit: i64) -> Result<usize> {
+    apply_pending_within(pool, authz, limit, PASS_TIME).await
+}
+
+/// [`apply_pending`] with the time after which a tenant's turn ends.
+async fn apply_pending_within(
+    pool: &PgPool,
+    authz: &dyn Authz,
+    limit: i64,
+    time: Duration,
+) -> Result<usize> {
     let mut tx = pool.begin().await?;
     sqlx::query("set local ruum.system = 'on'")
         .execute(&mut *tx)
@@ -672,7 +921,7 @@ pub async fn apply_pending(pool: &PgPool, authz: &dyn Authz, limit: i64) -> Resu
         let res = async {
             let mut tx = pool.begin().await?;
             set_tenant(&mut tx, tenant).await?;
-            let done = apply_rows(&mut tx, authz, tenant, last).await?;
+            let done = apply_rows(&mut tx, authz, tenant, last, time).await?;
             tx.commit().await?;
             Ok::<_, ApplyFailure>(done)
         }
@@ -1132,43 +1381,369 @@ mod tests {
         assert!(!sees(&authz.inner, "n1", "u").await);
     }
 
-    /// The rows behind a hold go in their order when it ends, also when their own times differ: a
-    /// move into a shared folder never takes effect without the later move out of it.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn the_end_of_a_hold_makes_the_waiting_rows_due(pool: PgPool) {
-        let parent = |of: &str| {
-            RelationshipUpdate::Touch(Relationship {
-                object: ObjectRef::new("node", "n"),
-                relation: "parent".into(),
-                subject: SubjectRef::object(ObjectRef::new("node", of)),
-            })
-        };
-        let t = tenant(&pool).await;
-        let authz = Picky::new("content_viewer", Answer::Refuse);
-        put(&pool, t, &[parent("p0"), viewer("shared", "u")]).await;
-        let hold = put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
-        put(&pool, t, &[off(parent("p0")), parent("shared")]).await;
-        let last = put(&pool, t, &[off(parent("shared")), parent("p2")]).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
-        // The hold and the first move are due; the time of the second move is later.
-        authz.heal();
-        let mut tx = ttx(&pool, t).await;
+    fn parent(node: &str, of: &str) -> RelationshipUpdate {
+        RelationshipUpdate::Touch(Relationship {
+            object: ObjectRef::new("node", node),
+            relation: "parent".into(),
+            subject: SubjectRef::object(ObjectRef::new("node", of)),
+        })
+    }
+
+    fn share_off(node: &str) -> RelationshipUpdate {
+        RelationshipUpdate::Touch(Relationship {
+            object: ObjectRef::new("node", node),
+            relation: SHARE_OFF.into(),
+            subject: SubjectRef::object(ObjectRef::new("user", "*")),
+        })
+    }
+
+    async fn has(authz: &Picky, on: &str, permission: &str, user: &str) -> bool {
+        let (kind, id) = on.split_once(':').unwrap();
+        authz
+            .inner
+            .check(
+                &SubjectRef::object(ObjectRef::new("user", user)),
+                permission,
+                &ObjectRef::new(kind, id),
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn retry_in(pool: &PgPool, t: TenantId, id: i64, seconds: Option<f64>) {
+        let mut tx = ttx(pool, t).await;
         sqlx::query(
-            "update authz_outbox set retry_at = case when id = $2 then now() + interval '10 min' \
-             else now() end where tenant_id = $1 and applied_at is null",
+            "update authz_outbox set retry_at = now() + make_interval(secs => $3) \
+             where tenant_id = $1 and id = $2",
         )
         .bind(t.0)
-        .bind(last)
+        .bind(id)
+        .bind(seconds)
         .execute(&mut *tx)
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        let done = apply_after_commit(&pool, &authz, t, &[hold]).await;
-        assert!(done.is_some());
-        // The next round of the worker takes both moves.
+    }
+
+    /// The end of a hold makes every row that waited due, also one that is later than the row
+    /// that the request asked for.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_end_of_a_hold_makes_the_waiting_rows_due(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer", Answer::Refuse);
+        let hold = put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
+        put(&pool, t, &[viewer("n1", "u")]).await;
+        put(&pool, t, &[viewer("n2", "u")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        authz.heal();
+        // The limit is not needed any more: a new row ends the hold.
+        let end = put(&pool, t, &[off(tenant_rel("content_viewer", "q"))]).await;
+        assert!(end > hold);
+        assert!(apply_after_commit(&pool, &authz, t, &[end]).await.is_some());
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 2);
-        assert!(!sees(&authz.inner, "n", "u").await);
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
+    /// Two moves that the engine refused themselves, without a hold: the older one never takes
+    /// effect without the later one, whatever their times are. Between them a grant on the shared
+    /// folder, so the first move alone would show the node.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn refused_moves_go_in_their_order(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        put(&pool, t, &[parent("n", "p0"), viewer("shared", "u")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("node:n#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("n", "p0")), parent("n", "shared")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        let last = put(&pool, t, &[off(parent("n", "shared")), parent("n", "p2")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        authz.heal();
+        all_due(&pool, t).await;
+        retry_in(&pool, t, last, Some(600.0)).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(
+            !sees(&authz.inner, "n", "u").await,
+            "moved out, but visible"
+        );
+        all_due(&pool, t).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        let places = authz
+            .inner
+            .read(&ObjectRef::new("node", "n"))
+            .await
+            .unwrap();
+        assert_eq!(places.len(), 1, "the old place is gone too: {places:?}");
+        assert_eq!(places[0].subject.object.object_id, "p2");
+    }
+
+    /// A row that waited and is applied takes the later rows with it in the same pass: the grant
+    /// on the shared folder and the later move out of that folder are about different things.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_late_row_takes_the_later_rows_with_it(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        put(&pool, t, &[parent("n", "shared")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("node:".into(), Answer::Refuse));
+        let grant = put(&pool, t, &[viewer("shared", "u")]).await;
+        put(&pool, t, &[off(parent("n", "shared")), parent("n", "p2")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        authz.heal();
+        // Only the grant is due.
+        retry_in(&pool, t, grant, None).await;
+        apply_after_commit(&pool, &authz, t, &[grant]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        assert!(!sees(&authz.inner, "n", "u").await);
+        // The same in one pass.
+        *authz.not.lock().unwrap() = Some(("node:".into(), Answer::Refuse));
+        let grant = put(&pool, t, &[viewer("p2", "v")]).await;
+        put(&pool, t, &[off(parent("n", "p2")), parent("n", "p3")]).await;
+        put(&pool, t, &[viewer("p3", "w")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        authz.heal();
+        retry_in(&pool, t, grant, None).await;
+        // The worker's bound is the last due row, so a new row makes the pass reach all.
+        put(&pool, t, &[viewer("other", "u")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 4);
+        assert!(!sees(&authz.inner, "n", "v").await);
+        assert!(sees(&authz.inner, "n", "w").await);
+    }
+
+    /// An operator makes only the refused row due: the rows behind it follow all the same.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_row_made_due_by_hand_ends_the_hold(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer", Answer::Refuse);
+        let hold = put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
+        put(&pool, t, &[viewer("n", "u")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        authz.heal();
+        retry_in(&pool, t, hold, None).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        assert!(sees(&authz.inner, "n", "u").await);
+    }
+
+    /// Behind a hold, a step down from "can edit" to "can view" takes effect; the step up to
+    /// "manages everything" waits.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_step_down_goes_behind_a_hold(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer@user:q", Answer::Refuse);
+        for m in ["m", "k"] {
+            put(
+                &pool,
+                t,
+                &[tenant_rel("member", m), tenant_rel("content_editor", m)],
+            )
+            .await;
+        }
+        put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 2);
+        put(
+            &pool,
+            t,
+            &[
+                off(tenant_rel("content_editor", "m")),
+                tenant_rel("member", "m"),
+                tenant_rel("content_viewer", "m"),
+            ],
+        )
+        .await;
+        put(
+            &pool,
+            t,
+            &[
+                off(tenant_rel("content_editor", "k")),
+                tenant_rel("member", "k"),
+            ],
+        )
+        .await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(!has(&authz, "tenant:t", "team_editor", "m").await);
+        assert!(has(&authz, "tenant:t", "team_viewer", "m").await);
+        assert!(!has(&authz, "tenant:t", "team_manager", "k").await);
+        assert!(has(&authz, "tenant:t", "team_editor", "k").await);
+    }
+
+    /// Kimi's TREE1-OUTBOX-1: the refused step up to "can edit" is older than the step back to
+    /// "can view". Its late try gives nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_late_step_up_never_beats_the_step_down(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_editor", Answer::Refuse);
+        put(
+            &pool,
+            t,
+            &[tenant_rel("member", "m"), tenant_rel("content_viewer", "m")],
+        )
+        .await;
+        let up = put(
+            &pool,
+            t,
+            &[
+                off(tenant_rel("content_viewer", "m")),
+                tenant_rel("member", "m"),
+                tenant_rel("content_editor", "m"),
+            ],
+        )
+        .await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        put(
+            &pool,
+            t,
+            &[
+                off(tenant_rel("content_editor", "m")),
+                tenant_rel("member", "m"),
+                tenant_rel("content_viewer", "m"),
+            ],
+        )
+        .await;
+        // The newest row owns the role, so it goes, and nothing is left of the older one.
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 2);
+        authz.heal();
+        assert!(apply_after_commit(&pool, &authz, t, &[up]).await.is_some());
+        assert!(!has(&authz, "tenant:t", "team_editor", "m").await);
+        assert!(has(&authz, "tenant:t", "team_viewer", "m").await);
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
+    /// Kimi's TREE1-OUTBOX-2: a content role that is refused for ever does not hold back a move
+    /// out of a shared folder.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_move_out_goes_behind_a_refused_role(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer", Answer::Refuse);
+        put(&pool, t, &[parent("n", "shared"), viewer("shared", "u")]).await;
+        put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        assert!(sees(&authz.inner, "n", "u").await);
+        let out = put(&pool, t, &[off(parent("n", "shared")), parent("n", "p2")]).await;
+        assert!(apply_after_commit(&pool, &authz, t, &[out]).await.is_some());
+        assert!(!sees(&authz.inner, "n", "u").await);
+    }
+
+    /// Behind a refused `editors_share_off` a move goes too, but it gives nobody `share`: neither
+    /// by the setting that it leaves nor by the one that is missing at the new place. The guard
+    /// goes when the hold ends.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_move_behind_a_refused_share_setting_gives_no_share(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("node:p2#editors_share_off", Answer::Refuse);
+        let editor = RelationshipUpdate::Touch("node:n#editor@user:e".parse().unwrap());
+        put(
+            &pool,
+            t,
+            &[
+                share_off("old"),
+                viewer("old", "u"),
+                parent("n", "old"),
+                editor,
+            ],
+        )
+        .await;
+        put(&pool, t, &[share_off("p2")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        put(&pool, t, &[off(parent("n", "old")), parent("n", "p2")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(!sees(&authz.inner, "n", "u").await, "moved out at once");
+        assert!(has(&authz, "node:n", "edit", "e").await);
+        assert!(!has(&authz, "node:n", "share", "e").await, "no new share");
+        // Another move takes the end of the guard over; a third one leaves `p2` for good.
+        put(&pool, t, &[off(parent("n", "p2")), parent("n", "p3")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        authz.heal();
+        all_due(&pool, t).await;
+        for _ in 0..3 {
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let left = authz
+            .inner
+            .read(&ObjectRef::new("node", "n"))
+            .await
+            .unwrap();
+        assert!(left.iter().all(|r| r.relation != SHARE_OFF), "{left:?}");
+        assert!(has(&authz, "node:n", "share", "e").await, "p3 allows it");
+    }
+
+    /// An older row that is due gives nothing that a later refused row limits, whatever they are
+    /// about: the grant to edit waits for the setting that takes `share` from the editors.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_later_refused_limit_holds_an_older_grant(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("node:n#", Answer::Refuse);
+        let editor = RelationshipUpdate::Touch("node:n#editor@user:e".parse().unwrap());
+        let grant = put(&pool, t, &[editor]).await;
+        put(&pool, t, &[share_off("n")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        *authz.not.lock().unwrap() = Some((SHARE_OFF.into(), Answer::Refuse));
+        retry_in(&pool, t, grant, None).await;
+        apply_after_commit(&pool, &authz, t, &[grant]).await;
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        authz.heal();
+        all_due(&pool, t).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(has(&authz, "node:n", "edit", "e").await);
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
+    /// The turn of a tenant ends after its time, also when its rows go well.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_long_turn_ends_for_the_next_tenant(pool: PgPool) {
+        let (long, other) = (tenant(&pool).await, tenant(&pool).await);
+        let authz = MemoryAuthz::default();
+        for i in 0..3 {
+            put(&pool, long, &[viewer(&format!("l{i}"), "u")]).await;
+        }
+        put(&pool, other, &[viewer("fine", "u")]).await;
+        let round = || apply_pending_within(&pool, &authz, 100, Duration::ZERO);
+        assert_eq!(round().await.unwrap(), 2, "one row of each");
+        assert!(sees(&authz, "fine", "u").await);
+        assert_eq!(round().await.unwrap(), 1);
+        assert_eq!(round().await.unwrap(), 1);
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
+    /// Kimi's TREE1-COMPAT-1: the previous release reads the token of the newest applied row
+    /// without a filter. It must find one, and one that covers what a late row wrote.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_newest_applied_row_always_has_the_newest_token(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new("node:late", Answer::Refuse);
+        put(&pool, t, &[viewer("late", "u")]).await;
+        let end = put(&pool, t, &[viewer("n", "u")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        let old = "select zed_token from authz_outbox where tenant_id = $1 \
+                   and applied_at is not null order by id desc limit 1";
+        let read = || async {
+            let mut tx = ttx(&pool, t).await;
+            sqlx::query_scalar::<_, Option<String>>(old)
+                .bind(t.0)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        };
+        let before = read().await.expect("a token");
+        authz.heal();
+        all_due(&pool, t).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        let after = read().await.expect("a token");
+        assert_ne!(before, after, "the late write counts");
+        // A row that wrote nothing.
+        let empty = put(&pool, t, &[]).await;
+        assert!(empty > end);
+        let mut tx = ttx(&pool, t).await;
+        mark_applied(&mut tx, t, empty, None).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(read().await, Some(after));
     }
 
     /// RELIABILITY-4: a tenant whose rows fail and fill the bound does not take the turn of
@@ -1203,23 +1778,40 @@ mod tests {
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
     }
 
-    /// A later row that waits as well keeps an older row from giving a right that it names; a
-    /// touch that takes rights away stays in the older row.
+    /// The newest row takes over what older rows still want about the same person, node or
+    /// relationship, and nothing else.
     #[test]
-    fn a_waiting_row_takes_older_grants_over() {
+    fn a_later_row_takes_over_what_it_names() {
         let limit = tenant_rel("content_viewer", "m");
         let mut waiting = vec![Waiting {
             row: 1,
-            left: vec![viewer("n1", "u"), viewer("n2", "u"), limit.clone()],
+            left: vec![
+                viewer("n1", "u"),
+                viewer("n2", "u"),
+                tenant_rel("member", "m"),
+                limit.clone(),
+                off(parent("n", "p0")),
+                parent("n", "p1"),
+            ],
             changed: false,
             tried: None,
         }];
-        drop_older_grants(&mut waiting, &[off(viewer("n3", "u"))]);
+        let other = vec![off(viewer("n3", "u")), tenant_rel("member", "k")];
+        assert_eq!(take_over(&mut waiting, other.clone()), other);
         assert!(!waiting[0].changed);
-        drop_older_grants(&mut waiting, &[off(viewer("n1", "u")), off(limit.clone())]);
-        assert_eq!(waiting[0].left, [viewer("n2", "u"), limit]);
+        // The step up to "can edit" takes the membership too: without the row's limit it would
+        // mean "manages everything".
+        let up = [off(limit.clone()), tenant_rel("content_editor", "m")];
+        let all = take_over(&mut waiting, up.to_vec());
+        assert_eq!(all[..2], [tenant_rel("member", "m"), limit]);
+        assert_eq!(all[2..], up);
         assert!(waiting[0].changed);
-        assert!(holds_grants_back(&waiting[0].left));
+        assert!(!Hold::of_waiting(&waiting).any());
+        // The next move also leaves the first place.
+        let next = [off(parent("n", "p1")), parent("n", "p2")];
+        let all = take_over(&mut waiting, next.to_vec());
+        assert_eq!(all[0], off(parent("n", "p0")));
+        assert_eq!(waiting[0].left, [viewer("n1", "u"), viewer("n2", "u")]);
     }
 
     /// The same through the store. Row 1 waits only because row 0 held it back. Row 2 then limits
