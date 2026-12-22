@@ -29,11 +29,15 @@ info:
        - remove every incoming `Ruum-*` header (a client can never send its own `Ruum-User`);
        - remove the gateway's cookies (`__Host-ruum_app`, `__Host-ruum_visit`) from `Cookie`;
        - remove `Authorization` when it holds a partner key or an agent token;
+       - refuse (`401`) an `Authorization` with any other Ruum secret (`ruum_agent_...`,
+         `ruum_app_...`, `ruum_rt_...` and every other `ruum_..._` prefix of a secret), under any
+         scheme and inside `Basic`: it never reaches an app, also not a public one;
        - drop an incoming `traceparent` from the internet: start a new trace and keep the
          incoming one only as a span link;
        then add `Ruum-User` (the user token, `contracts/apps/user-token.schema.json`, with the
        preview audience on a preview host), `Ruum-Request-Id` and the new `traceparent`, and
-       forward to the deployment.
+       forward to the deployment. Open requests are counted per app, per tenant and in all until
+       the answer's body ends; over a share: a `503` page with `Retry-After`.
     4. Clean the response: remove every `Set-Cookie` whose name starts with `__Host-ruum` or
        `ruum` (no session fixation by the app). Then add the response headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
        `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy:
