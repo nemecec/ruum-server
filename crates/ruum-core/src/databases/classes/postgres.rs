@@ -1,5 +1,5 @@
-//! The Postgres `database_columns` store (migrations 0004, 0012 and 0063). Every statement filters by
-//! `tenant_id` and runs in a transaction of the tenant (row-level security), except the scan
+//! The Postgres `database_columns` store (migrations 0004, 0012 and 0063). Every statement filters
+//! by `tenant_id` and runs in a transaction of the tenant (row-level security), except the scan
 //! of the scheduled sync, which runs as the system (`ruum.system = on`) and reads only IDs.
 
 use super::{

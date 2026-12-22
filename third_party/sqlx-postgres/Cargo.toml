@@ -279,3 +279,7 @@ cast_possible_truncation = "deny"
 cast_possible_wrap = "deny"
 cast_sign_loss = "deny"
 disallowed_methods = "deny"
+
+# Ruum: a path crate gets no cap on its lints, and 0.9.0 warns without the `json` feature.
+[lints.rust]
+unused_imports = "allow"
