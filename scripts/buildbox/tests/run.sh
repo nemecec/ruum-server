@@ -388,7 +388,19 @@ echo "k.$boot.$live.$(startof "$live")" >"$BOXHOME/w/.k.run"; touch -d '8 hours 
 sweep --all >/dev/null
 there "anon.$a1" "an anonymous volume younger than a live run stays"
 grep -q ':4002/ruum' "$FAKE/imagelist" && ok "an image younger than a live run stays" || bad "an image of a live run's time is gone"
-touch -d '1 hour ago' "$BOXHOME/w/.k.run"
+rm "$BOXHOME/w/.k.run"
+setsid sleep 60 & group=$!
+sleep 0.2
+echo "$group" >"$BOXHOME/w/.old.pid"; touch -d '8 hours ago' "$BOXHOME/w/.old.pid"
+sweep >/dev/null
+there "anon.$a1" "... also when the live run is of an older run.sh, which writes only the PID"
+# A killed run left its files, and another process has its PID now: that is no live run.
+echo "old.$boot.$group.1" >"$BOXHOME/w/.old.run"; touch -d '8 hours ago' "$BOXHOME/w/.old.run"
+sweep >/dev/null
+away "anon.$a1" "the PID file of a killed run does not count as a live run"
+kill "$group"; rm -f "$BOXHOME"/w/.old.*
+printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
+echo "k.$boot.$live.$(startof "$live")" >"$BOXHOME/w/.k.run"; touch -d '1 hour ago' "$BOXHOME/w/.k.run"
 out="$(sweep --all)"
 is "$(cut -d' ' -f3 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/$O@sha256:1 ruum-fixture:test 127.0.0.1:4002/other@sha256:2 " "--all: every name in a registry that is gone goes, and no other name or image"
 echo 'test unreadableimage 127.0.0.1:4009/ruum/x/'"$O"'@sha256:9' >>"$FAKE/imagelist"
