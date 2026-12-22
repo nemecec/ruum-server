@@ -271,7 +271,6 @@ pub async fn latest_cursor(journal: &dyn Journal, ctx: &Context) -> Result<Lates
     })
 }
 
-/// Memoized answers of [`FeedAccess`] for one call.
 /// `entry` without the address of an email grantee, unless the caller may see the emails on its
 /// node. `known` keeps the answers per node.
 async fn shown_entry(
@@ -316,6 +315,7 @@ pub async fn entries_for_caller(
     Ok(out)
 }
 
+/// Memoized answers of [`FeedAccess`] for one call.
 struct Memo<'a> {
     access: &'a dyn FeedAccess,
     journal: &'a dyn Journal,
