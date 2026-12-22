@@ -11,13 +11,15 @@
 # the gateway logs a warning (crates/ruum-gateway/src/reports/address.rs, PROXY_WARNING).
 #
 # 1. One real handoff through the public edge (https://<host>/.ruum/v1/reports/handoff) answers
-#    302 to https://<platform>/report/callback with a code: the gateway gives a code only after
+#    302 to https://<platform>/report/callback with a code and this request's state: the gateway gives a code only after
 #    it counted the request in the address bucket.
 # 2. The log of every ruum-gateway pod (the current container, and the previous one of a
 #    container that restarted) is read after that request, and the warning is not in it. The
 #    warning comes at most once a minute per replica, so the whole log counts, not only the lines
 #    since the request: a warning that this request would have caused can only be missing when an
-#    earlier one is there. The pods must be the same before and after the request.
+#    earlier one is there. Each log must still have the line the gateway writes when it starts: a
+#    log that Kubernetes rotated has lost its first lines, and maybe the warning, so it fails.
+#    The pods and their restarts must be the same before the request and after the last read.
 #
 # So any report request without a usable header since the pods started fails the check.
 # ops/report-replicas-check.sh talks to the pods without the edge and sends the header itself.
@@ -38,6 +40,8 @@ SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
 LOG_WAIT="${RUUM_REPORT_LOG_WAIT:-3}"
 # The first words of PROXY_WARNING; tests/report-edge.sh compares them with the code.
 WARNING='a report request came from a local proxy without a usable X-Forwarded-For'
+# The gateway's first log line (crates/ruum-gateway/src/main.rs), also compared by the test.
+STARTED='the app gateway listens'
 LIMIT=52428800
 secret() { grep -E "^$1=" "$SECRETS" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
 HOST="${RUUM_REPORT_HOST:-$(secret STG_SMOKE_REPORT_HOST)}"
@@ -105,15 +109,18 @@ list "$WORK/before" || finish
 issuer="$(echo | openssl s_client -connect "$HOST:443" -servername "$HOST" 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)"
 K=()
 case "$issuer" in *STAGING* | *"Fake LE"*) K=(-k) ;; esac
-declare +x state
+declare +x state loc
 state="$(openssl rand -hex 24)"
 status="$(printf 'url = "https://%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: document"\n' "$HOST" "$state" |
   curl -s ${K[@]+"${K[@]}"} -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 30 -K -)" || status=000
 [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
-if [[ "$status" == 302 ]] && tr -d '\r' <"$WORK/h" | grep -Eiq "^location: https://${PUBLIC//./\\.}/report/callback\\?code=[A-Za-z0-9_-]+&"; then
+# Exactly one Location, with a code and the state of this request: only the gateway's answer to it.
+loc="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p')"
+if [[ "$status" == 302 && "$loc" =~ ^https://([a-z0-9.-]+)/report/callback\?code=[A-Za-z0-9_-]+\&state=([0-9a-f]+)$ &&
+  "${BASH_REMATCH[1]}" == "$PUBLIC" && "${BASH_REMATCH[2]}" == "$state" ]]; then
   pass "report edge: a handoff through the edge reaches the gateway and is counted (302 with a code)"
 else
-  fail "report edge: a handoff through the edge answered $status (want 302 to https://$PUBLIC/report/callback with a code; 429: too many handoffs of this address in an hour)"
+  fail "report edge: a handoff through the edge answered $status (want 302 to https://$PUBLIC/report/callback with a code and the request's state; 429: too many handoffs of this address in an hour)"
 fi
 
 # 2. The warning in the gateway's logs.
@@ -123,8 +130,8 @@ if ! cmp -s "$WORK/before" "$WORK/after"; then
   fail "report edge: the ruum-gateway pods changed during the check (a rollout or a restart); run it again when they are stable"
 fi
 
-# scan WHAT LOGS-ARGS...: one container log. It must have a JSON line of the gateway (a log of
-# another shape proves nothing) and not the warning.
+# scan WHAT LOGS-ARGS...: one container log. It must have the gateway's start line (else it is
+# rotated or another log, and proves nothing) and not the warning.
 logs=0
 scan() {
   local what="$1" n size
@@ -138,15 +145,16 @@ scan() {
     fail "report edge: the log of $what is over $LIMIT bytes and may be cut"
     return
   fi
-  # "<lines of the gateway> <warnings>". A line that is no JSON but has the text counts too.
-  if ! n="$(jq -R -r -n --arg w "$WARNING" '
+  # "<start lines> <warnings>". A line that is no JSON but has the text counts too.
+  if ! n="$(jq -R -r -n --arg w "$WARNING" --arg s "$STARTED" '
       reduce inputs as $l ([0, 0]; ($l | try fromjson catch null) as $j
-        | if ($j | type) == "object" and ($j.level | type) == "string" then
-            .[0] += 1
-            | if $j.target == "ruum::gateway" and ($j.fields | type) == "object"
-                and ($j.fields.message | type) == "string" and ($j.fields.message | startswith($w))
-              then .[1] += 1 else . end
-          elif ($j | type) != "object" and ($l | contains($w)) then .[1] += 1
+        | if ($j | type) == "object" then
+            (if ($j.fields | type) == "object" and ($j.fields.message | type) == "string"
+              then $j.fields.message else "" end) as $m
+            | if $j.target == "ruum_gateway" and $m == $s then .[0] += 1
+              elif $j.target == "ruum::gateway" and ($m | startswith($w)) then .[1] += 1
+              else . end
+          elif ($l | contains($w)) then .[1] += 1
           else . end)
       | "\(.[0]) \(.[1])"' "$WORK/log" 2>/dev/null)" || ! [[ "$n" =~ ^[0-9]+\ [0-9]+$ ]]; then
     fail "report edge: the log of $what could not be parsed (jq)"
@@ -155,7 +163,7 @@ scan() {
   if [[ "${n#* }" != 0 ]]; then
     fail "report edge: $what logged ${n#* } times that a report request came without a usable X-Forwarded-For: anonymous reporters share one address bucket"
   elif [[ "${n% *}" == 0 ]]; then
-    fail "report edge: the log of $what has no JSON line of the gateway"
+    fail "report edge: the log of $what does not have the gateway's start line (rotated, or not a gateway log), so it cannot prove that no warning was logged"
   else
     logs=$((logs + 1))
   fi
@@ -164,8 +172,14 @@ while read -r pod _ containers; do
   for c in $containers; do
     scan "$pod" "$pod" -c "${c%%:*}"
     [[ "${c##*:}" == 0 ]] || scan "$pod before its restart" "$pod" -c "${c%%:*}" --previous
+    # Kubernetes keeps only one previous log.
+    [[ "${c##*:}" -le 1 ]] || fail "report edge: $pod restarted ${c##*:} times, so its older logs are gone and cannot prove that no warning was logged"
   done
 done <"$WORK/after"
+# A restart or a new pod while the logs were read would hide a log (Kimi review of REPORT-6).
+if list "$WORK/end" && ! cmp -s "$WORK/after" "$WORK/end"; then
+  fail "report edge: the ruum-gateway pods changed while their logs were read; run it again when they are stable"
+fi
 [[ $failed == 0 && $readerr == 0 ]] &&
   pass "report edge: no report request without a usable X-Forwarded-For in $logs gateway logs"
 finish
