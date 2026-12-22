@@ -1018,21 +1018,36 @@ fn mobile_groups(s: &[u8]) -> bool {
 }
 
 /// Whether the number at `i` is the status of an access log: three digits and a space right after
-/// the request line (`"GET /x HTTP/1.1" 599 1234`; the quote can have a `\` in JSON). Any other
-/// quote before a number says nothing (`customer " 5123 4567`).
+/// a quoted request line (`"GET /x HTTP/1.1" 599 1234`; the quotes can have a `\` in JSON). Any
+/// other quote before a number says nothing (`customer " 5123 4567`). The walk stops at the
+/// previous quote, so all walks together stay linear.
 fn access_log_status(b: &[u8], i: usize) -> bool {
     let Some(line) = b[..i].strip_suffix(b"\" ") else {
         return false;
     };
     let line = line.strip_suffix(b"\\").unwrap_or(line);
-    let version = match line {
-        [.., b'H', b'T', b'T', b'P', b'/', major, b'.', minor] => {
-            major.is_ascii_digit() && minor.is_ascii_digit()
-        }
-        [.., b'H', b'T', b'T', b'P', b'/', major] => major.is_ascii_digit(),
-        _ => false,
+    let Some(quote) = line.iter().rposition(|c| *c == b'"') else {
+        return false;
     };
-    version && run_end(b, i, |c| c.is_ascii_digit()) == i + 3 && b.get(i + 3) == Some(&b' ')
+    request_line(&line[quote + 1..])
+        && run_end(b, i, |c| c.is_ascii_digit()) == i + 3
+        && b.get(i + 3) == Some(&b' ')
+}
+
+/// `GET /x HTTP/1.1`: a method, a target and a version.
+fn request_line(s: &[u8]) -> bool {
+    let rest = match s {
+        [rest @ .., major, b'.', minor] if major.is_ascii_digit() && minor.is_ascii_digit() => rest,
+        [rest @ .., major] if major.is_ascii_digit() => rest,
+        _ => return false,
+    };
+    let Some(rest) = rest.strip_suffix(b" HTTP/") else {
+        return false;
+    };
+    let method = run_end(rest, 0, |c| c.is_ascii_uppercase());
+    method > 0
+        && rest.get(method) == Some(&b' ')
+        && rest.get(method + 1).is_some_and(|c| *c != b' ')
 }
 
 /// Whether ` 2026-12-22` follows at `i`.
