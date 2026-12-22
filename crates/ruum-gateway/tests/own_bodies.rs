@@ -205,6 +205,53 @@ async fn one_address_cannot_take_the_connections_of_every_tenant() {
     assert_eq!(session(&w, ONE).await.status, 400);
 }
 
+/// The platform's post with a code that nobody made: the gateway only carries it over (`303`).
+async fn sign_in(w: &World, host: &str, addr: &str) -> u16 {
+    let form = format!("code={}&state=abc", "A".repeat(43));
+    send(w, Req::post(host, CALLBACK).body(form), addr)
+        .await
+        .status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_cannot_stop_the_sign_in_of_many_apps() {
+    // The product's numbers, with a time that does not end during the test.
+    let share = Share {
+        time: T,
+        ..OwnBodyConfig::default().sign_in
+    };
+    let w = world(share, 1000).await;
+    let mut hosts = Vec::new();
+    for tenant in ["acme", "globex"] {
+        let t = w.seed_tenant(tenant).await.unwrap();
+        for app in ["garden", "shop"] {
+            // Not a public app: the callback comes before the access check.
+            let a = w.seed_app(&t, app, Access::Platform).await.unwrap();
+            let files = gateway::files(&[("index.html", b"hi")]);
+            let d = w
+                .seed_deployment(&a, Env::Live, &files, None)
+                .await
+                .unwrap();
+            w.set_live(&a, &d).await.unwrap();
+            hosts.push(format!("{app}.{tenant}.{APPS_DOMAIN}"));
+        }
+    }
+    let mut stuck = Vec::new();
+    for n in 0..share.per_address {
+        stuck.push(start(&w, &hosts[n % hosts.len()], CALLBACK, ONE).await);
+        until_open(&w, n + 1).await;
+    }
+    for host in &hosts {
+        let answer = rest(&mut start(&w, host, CALLBACK, ONE).await).await;
+        assert!(answer.starts_with("HTTP/1.1 503"), "{host}: {answer}");
+        assert_eq!(sign_in(&w, host, "203.0.113.8").await, 303, "{host}");
+    }
+    assert_eq!(w.gw.own_bodies.open(), share.per_address);
+    drop(stuck);
+    until_open(&w, 0).await;
+    assert_eq!(sign_in(&w, &hosts[0], ONE).await, 303);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn telemetry_bodies_are_counted_per_tenant_and_in_all() {
     let share = Share {

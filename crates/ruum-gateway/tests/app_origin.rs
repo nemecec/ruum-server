@@ -238,7 +238,17 @@ async fn a_service_worker_never_gets_the_whole_origin() {
     let script = |path: &str| Req::get(&host, path).header("Service-Worker", "script");
     for path in ["/sw.js", "/a%2Fsw.js", "/.ruum/v1/script.js"] {
         let r = send(&w, script(path)).await;
-        assert_eq!(r.status, 403, "{path}");
+        // The gateway's own script, which takes the place of a worker from before this rule.
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(
+            r.header("content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert!(r.header("service-worker-allowed").is_none());
+        let script = r.text();
+        assert!(script.contains("skipWaiting()") && script.contains("registration.unregister()"));
+        assert!(!script.contains("'fetch'"), "{script}");
     }
     assert!(seen.lock().unwrap().is_empty());
     // In a folder, and the same file for a page.

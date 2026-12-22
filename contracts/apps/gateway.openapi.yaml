@@ -75,9 +75,10 @@ info:
     platform's page posts the code to the callback, so it is in no address (app code could read the
     address of a window that it opened, and the addresses in its own history, also of a request that
     failed). The gateway carries it to the check in the cookie `__Host-ruum_code` (HttpOnly, 60
-    seconds). A callback that the gateway refuses spends its code. And the gateway refuses (`403`)
-    the script of a service worker directly under `/`, which would see every request of the origin.
-    A worker in a folder works, for that folder.
+    seconds). A callback that the gateway refuses spends its code. And the gateway answers
+    a browser's request for the script of a service worker directly under `/`, which would see every
+    request of the origin, with a script of its own that removes the worker. A worker in a folder
+    works, for that folder.
 
     ## Visits
     The gateway issues the visit: a random ID in a host-only cookie `__Host-ruum_visit`

@@ -4,6 +4,9 @@
 //! its dot segments. So the gateway looks at the path **decoded once, with `/` and `\` as
 //! separators**: a path that would become another one in the app is refused, and a path that an app
 //! would read as one of the gateway's own never reaches an app.
+//!
+//! What stays: some Java servers cut a path parameter off a segment and read `/x/..;/.ruum/y` as
+//! `/.ruum/y`. The app gets such a path like any other, without the gateway's cookies.
 
 /// Whose path it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,10 @@ pub fn owner(path: &str) -> Owner {
 /// the body of the callback. A script in a folder controls that folder only, because the gateway
 /// drops an app's `Service-Worker-Allowed` ([`crate::proxy::clean_response`]). The path is the raw
 /// one: browsers do not take `%2F` for a separator here.
+///
+/// The browser then gets [`crate::pages::worker_removal`] and not the app's script. A refusal would
+/// leave a worker in place that an app registered before this rule, because a browser keeps the old
+/// script when an update fails.
 pub fn worker_sees_gateway(path: &str) -> bool {
     owner(path) != Owner::App || !path[1..].contains('/')
 }

@@ -9,8 +9,9 @@
 //! - **a total time** from the request's arrival ([`Share::time`]), not only an idle time, which a byte now and then would
 //!   start again: over it the read fails, the client gets `408` and its connection closes;
 //! - **a place** until the gateway's answer is ready: of one client address
-//!   ([`Share::per_address`]; on an app origin of one app), of a tenant ([`Share::per_tenant`],
-//!   telemetry and sign-ins only: the report origin knows no tenant yet) and in all ([`Share::global`]). Over
+//!   ([`Share::per_address`]; for telemetry of one app, for a sign-in over all apps), of a tenant
+//!   ([`Share::per_tenant`], telemetry and sign-ins only: the report origin knows no tenant yet) and
+//!   in all ([`Share::global`]). Over
 //!   a share: `503` with `Retry-After`, and the body is not read. The shares in all are together
 //!   far below the connection cap;
 //! - for a report **a size** ([`REPORT_BYTES`]), because the memory for a report is a multiple of
@@ -102,12 +103,15 @@ impl Default for OwnBodyConfig {
                 time: Duration::from_secs(20),
                 bytes: REPORT_BYTES,
             },
-            // About 1 KiB that comes with the head of its request.
+            // About 1 KiB that comes with the head of its request, so a short time is enough. Any
+            // host of a serving app takes it, before the access check, and without it nobody signs
+            // in: so one address has few places over all apps, and a tenant half of them all (8
+            // addresses fill it, and the other tenants still have the other half).
             sign_in: Share {
                 per_address: 8,
-                per_tenant: 32,
+                per_tenant: SIGN_IN_BODIES / 2,
                 global: SIGN_IN_BODIES,
-                time: Duration::from_secs(10),
+                time: Duration::from_secs(3),
                 bytes: usize::MAX,
             },
         }
@@ -207,7 +211,13 @@ impl OwnBodies {
             per_tenant: share.per_tenant,
             global: share.global,
         };
-        let place = counter.acquire(tenant, address_key(tenant, app, &req), limits)?;
+        // Not of one app: an address with bodies on many apps would stop the sign-in of all.
+        let key = if kind == Kind::SignIn {
+            address_key(TenantId(Uuid::nil()), Uuid::nil(), &req)
+        } else {
+            address_key(tenant, app, &req)
+        };
+        let place = counter.acquire(tenant, key, limits)?;
         let until = arrived + share.time;
         let req = req.map(|body| bounded(body, until, share.bytes, cut.clone()));
         let admitted = Admitted {
@@ -218,7 +228,7 @@ impl OwnBodies {
     }
 }
 
-/// The key of a request's client address for an app (the nil ID: the report origin).
+/// The key of a request's client address for an app (nil IDs: for no app in particular).
 fn address_key(tenant: TenantId, app: Uuid, req: &Request) -> Uuid {
     let bucket = address::client(reports::peer_of(req), req.headers())
         .and_then(|(ip, _)| address::bucket_key(&[0; 32], tenant, ip, address::Prefix::Host));
