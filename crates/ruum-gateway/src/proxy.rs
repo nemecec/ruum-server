@@ -639,31 +639,43 @@ pub(crate) fn bounded(body: Body, idle: Duration) -> Body {
     Body::from_stream(stream)
 }
 
-/// Whether the browser says that a page of this origin, or the visitor's own navigation, asked:
-/// only then the proof of the trace goes into the answer. Another origin that shows a picture of
-/// the app could read `Server-Timing` when the app allows it (`Timing-Allow-Origin`).
+/// Whether the browser says that a page of this origin asked, or that the visitor opened a page in a
+/// window: only then the proof of the trace goes into the answer. Another origin that shows a
+/// picture or a frame of the app could read `Server-Timing` when the app allows it
+/// (`Timing-Allow-Origin`).
 fn own_origin_asked(headers: &HeaderMap) -> bool {
     let value = |name: &str| headers.get(name).map_or(&b""[..], HeaderValue::as_bytes);
-    matches!(value("sec-fetch-site"), b"same-origin" | b"none")
-        || value("sec-fetch-mode") == b"navigate"
+    value("sec-fetch-site") == b"same-origin"
+        || (value("sec-fetch-mode") == b"navigate" && value("sec-fetch-dest") == b"document")
 }
 
-/// Whether a cache between the browser and the gateway (a CDN in front of an own domain) does not
-/// keep the answer for others: the proof in it is for one browser.
-fn no_shared_cache(answer: &HeaderMap) -> bool {
+/// Makes an answer fit for a proof, which is for one browser: no cache between the browser and the
+/// gateway (a CDN in front of an own domain) may keep it. An answer that the app wants kept for
+/// everybody (`public`, `max-age` without `private`, `Expires`) stays as it is and gets no proof
+/// (`false`). Every other answer without `private` or `no-store` gets `private`, which changes
+/// nothing for the browser's own cache.
+fn kept_from_shared_caches(answer: &mut HeaderMap) -> bool {
     let mut all = String::new();
     for v in answer.get_all(header::CACHE_CONTROL) {
         all.push_str(&String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase());
         all.push(',');
     }
-    let has = |name: &str| {
-        all.split(',')
-            .any(|d| d.trim().split('=').next() == Some(name))
-    };
-    if has("private") || has("no-store") {
+    // `private="set-cookie"` is about that header only, so it does not count.
+    if all
+        .split(',')
+        .any(|d| matches!(d.trim(), "private" | "no-store"))
+    {
         return true;
     }
-    !(has("public") || has("s-maxage") || has("max-age") || answer.contains_key(header::EXPIRES))
+    let shared = all.split(',').any(|d| {
+        let name = d.split('=').next().unwrap_or_default().trim();
+        matches!(name, "public" | "s-maxage" | "max-age")
+    });
+    if shared || answer.contains_key(header::EXPIRES) {
+        return false;
+    }
+    answer.append(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    true
 }
 
 /// Sends a request that passed the check to `upstream` (`http://<host>:<port>`), cleaned both
@@ -845,7 +857,7 @@ pub async fn send(
     // Not a cookie and not kept by the browser: the page reads it from memory (card CONSENT-1).
     if let Some(proof) = proof
         && asked
-        && no_shared_cache(&headers)
+        && kept_from_shared_caches(&mut headers)
         && let Ok(v) = HeaderValue::from_str(&format!(
             "{};desc=\"{proof}\"",
             crate::session::TRACE_TIMING
@@ -1059,41 +1071,76 @@ mod tests {
             }
             out
         };
-        for (site, mode, goes) in [
-            ("same-origin", "cors", true),
-            ("none", "navigate", true),
-            ("cross-site", "navigate", true),
-            ("cross-site", "no-cors", false),
-            ("same-site", "cors", false),
+        for (site, mode, dest, goes) in [
+            ("same-origin", "cors", "empty", true),
+            ("none", "navigate", "document", true),
+            ("cross-site", "navigate", "document", true),
+            ("cross-site", "navigate", "iframe", false),
+            ("none", "no-cors", "image", false),
+            ("cross-site", "no-cors", "image", false),
+            ("same-site", "cors", "empty", false),
         ] {
-            let asked = h(&[("sec-fetch-site", site), ("sec-fetch-mode", mode)]);
-            assert_eq!(own_origin_asked(&asked), goes, "{site} {mode}");
+            let asked = h(&[
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ]);
+            assert_eq!(own_origin_asked(&asked), goes, "{site} {mode} {dest}");
         }
         assert!(!own_origin_asked(&HeaderMap::new()));
-        for (cache, goes) in [
-            ("no-store", true),
-            ("private, max-age=60", true),
-            ("no-cache", true),
-            ("public", false),
-            ("Public, max-age=60", false),
-            ("max-age=60", false),
-            ("no-cache, s-maxage=5", false),
-        ] {
+        // What the app says, and what the browser gets with a proof (`None`: no proof).
+        type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a [&'a str]>);
+        let cases: [Case; 9] = [
+            (&[("cache-control", "no-store")], Some(&["no-store"])),
+            (
+                &[("cache-control", "Private, max-age=60")],
+                Some(&["Private, max-age=60"]),
+            ),
+            (
+                &[("cache-control", "no-cache")],
+                Some(&["no-cache", "private"]),
+            ),
+            (&[], Some(&["private"])),
+            (
+                &[("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT")],
+                Some(&["private"]),
+            ),
+            (
+                &[("cache-control", "private=\"set-cookie\"")],
+                Some(&["private=\"set-cookie\"", "private"]),
+            ),
+            (&[("cache-control", "Public, max-age=60")], None),
+            (
+                &[
+                    ("cache-control", "no-cache"),
+                    ("cache-control", "s-maxage=5"),
+                ],
+                None,
+            ),
+            (&[("expires", "Thu, 01 Jan 2099 00:00:00 GMT")], None),
+        ];
+        for (app, want) in cases {
+            let mut answer = HeaderMap::new();
+            for (n, v) in app {
+                answer.append(
+                    HeaderName::from_bytes(n.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            let before = answer.clone();
             assert_eq!(
-                no_shared_cache(&h(&[("cache-control", cache)])),
-                goes,
-                "{cache}"
+                kept_from_shared_caches(&mut answer),
+                want.is_some(),
+                "{app:?}"
             );
+            match want {
+                Some(want) => {
+                    let got: Vec<_> = answer.get_all("cache-control").iter().collect();
+                    assert_eq!(got, want.to_vec(), "{app:?}");
+                }
+                None => assert_eq!(answer, before),
+            }
         }
-        assert!(no_shared_cache(&HeaderMap::new()));
-        assert!(!no_shared_cache(&h(&[(
-            "expires",
-            "Thu, 01 Jan 2099 00:00:00 GMT"
-        )])));
-        assert!(!no_shared_cache(&h(&[
-            ("cache-control", "no-cache"),
-            ("cache-control", "public")
-        ])));
     }
 
     #[test]

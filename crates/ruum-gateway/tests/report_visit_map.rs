@@ -134,7 +134,7 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
         a,
         Req::get(&host, "/")
             .header("Cookie", &cookies)
-            .header("Sec-Fetch-Site", "none"),
+            .header("Sec-Fetch-Site", "same-origin"),
     )
     .await;
     let proof = trace_proof(&first).expect("a proof of the trace");
@@ -347,4 +347,95 @@ async fn replicas_share_the_visit_map_through_postgres(pool: sqlx::PgPool) {
         report_across(&w, true).await,
         (json!("r5-order-7"), 1, (0, 2))
     );
+}
+
+/// A store whose writes take a while, as a busy database's do.
+struct SlowStore(MemoryVisitStore);
+
+#[async_trait::async_trait]
+impl VisitStore for SlowStore {
+    async fn put(
+        &self,
+        entries: &[ruum_gateway::visit_store::StoredEntry],
+        ttl: Duration,
+        max: usize,
+        tenant_max: usize,
+    ) -> ruum_gateway::reports::StoreResult<u64> {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.0.put(entries, ttl, max, tenant_max).await
+    }
+    async fn get(
+        &self,
+        tenant: ruum_core::TenantId,
+        visit: [u8; 32],
+    ) -> ruum_gateway::reports::StoreResult<Vec<(ruum_gateway::visit_store::EntryKind, String)>>
+    {
+        self.0.get(tenant, visit).await
+    }
+    async fn sweep(&self) -> ruum_gateway::reports::StoreResult<u64> {
+        self.0.sweep().await
+    }
+}
+
+/// Card CONSENT-1 (Kimi review 2): the answer to the press comes when the page's traces are in the
+/// shared map, so a report on another replica never starts without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_answers_when_every_replica_can_read_its_traces() {
+    let (report_store, replica_store) = shared_report_store();
+    let visits: Arc<dyn VisitStore> = Arc::new(SlowStore(MemoryVisitStore::new()));
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(visits.clone()),
+        replica_visit_store: Some(visits),
+        telemetry: reports_switch_on(),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
+    let gw2 = w.gw2.clone().expect("a second replica");
+    // No round of its own for an hour: only the press asks for one. The first tick comes at once.
+    let flusher =
+        ruum_gateway::visit_store::spawn_visit_flusher(gw2.clone(), Duration::from_secs(3600));
+    let (_, app, u, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &app,
+            gateway::Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+    let (cookies, visit, page) = signed_in(&w, &u, &host).await;
+    let first = send_at(
+        a,
+        Req::get(&host, "/")
+            .header("Cookie", &cookies)
+            .header("Sec-Fetch-Site", "same-origin"),
+    )
+    .await;
+    let proof = trace_proof(&first).expect("a proof of the trace");
+    let r = send_at(
+        b,
+        Req::post(&host, "/.ruum/v1/reports/open")
+            .header("Cookie", &cookies)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document")
+            .body(format!("page={page}&traces={proof}")),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Replica A reads at once what the press on B kept.
+    let tenant = World::tenant_id(&app.tenant).unwrap();
+    let (traces, _) = w.gw.shared_visits.fetch(&visit, tenant).await.unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].trace_id, proof[..32]);
+    flusher.abort();
 }

@@ -14,7 +14,10 @@ import { AppErrorNote } from './AppError'
 type Mode = 'privacy' | 'full'
 
 /** The usual choices for the encrypted copy; the server takes 0 to 30. */
-const RAW_DAYS = [0, 1, 7, 14, 30]
+const RAW_DAYS = [0, 1, 3, 7, 14, 28]
+
+/** The longest life of the encrypted copy: the daily clean-up takes a record up to a day early. */
+const copyDays = (logDays: number) => Math.max(1, logDays - 1)
 
 /**
  * The paragraph for these settings. Every sentence is true for them: change it with the code. The
@@ -25,7 +28,7 @@ export function noticeText(mode: Mode, rawDays: number, logDays: number): string
     t('apps.privacy.notice.errors'),
     ...(mode === 'full' ? [t('apps.privacy.notice.full')] : []),
     t('apps.privacy.notice.cookies'),
-    ...(rawDays > 0 ? [t('apps.privacy.notice.raw', { days: Math.min(rawDays, logDays) })] : []),
+    ...(rawDays > 0 ? [t('apps.privacy.notice.raw', { days: Math.min(rawDays, copyDays(logDays)) })] : []),
     t('apps.privacy.notice.deleted', { days: logDays }),
   ].join(' ')
 }
@@ -87,7 +90,7 @@ export function PrivacyCard({ app, onChanged }: { app: App; onChanged: () => voi
   const dirty = mode !== savedMode || rawDays !== savedDays
   const log = useLogDays(tenant.id)
   // No longer than the records that hold the copy.
-  const choices = [...new Set([...RAW_DAYS.filter((d) => d <= (log.days ?? 30)), savedDays])].sort((a, b) => a - b)
+  const choices = [...new Set([...RAW_DAYS.filter((d) => log.days !== undefined && d <= copyDays(log.days)), savedDays])].sort((a, b) => a - b)
 
   async function save(e: FormEvent) {
     e.preventDefault()
@@ -134,7 +137,7 @@ export function PrivacyCard({ app, onChanged }: { app: App; onChanged: () => voi
           </Text>
         </Fieldset>
         <Field label={t('apps.privacy.raw')} hint={t('apps.privacy.raw.help')}>
-          <Select value={String(rawDays)} disabled={!canChange || busy} onChange={(e) => setRawDays(Number(e.target.value))} width="auto">
+          <Select value={String(rawDays)} disabled={!canChange || busy || log.days === undefined} onChange={(e) => setRawDays(Number(e.target.value))} width="auto">
             {choices.map((d) => (
               <option key={d} value={d}>
                 {d === 0 ? t('apps.privacy.raw.off') : t('apps.privacy.raw.days', { days: d })}

@@ -889,8 +889,8 @@ build and deploy events ──────────────────�
   gateway cannot check who agreed (the app's code runs in the same page): `agreed` stops a script
   that did not ask, and whoever runs the app answers for a dialog of their own.
   **Roll-out**: gateway pods of the release before still set the old cookie and record in full
-  without asking, until the last of them is gone. So before the first public app with real
-  visitors is in full mode, every gateway runs this release. The other direction is safe: a new
+  without asking, until the last of them is gone. So before the first public app has real
+  visitors, in either mode, every gateway runs this release. The other direction is safe: a new
   pod drops full-mode events of an old script and removes the old cookie.
 - **Access**: `edit` on the app; every API answer marks log text as untrusted. Every filter of the
   read operations is escaped into the store's query language by the server, which builds the

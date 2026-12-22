@@ -941,11 +941,33 @@ impl IssueService {
         let Some(raw) = report_raw_copy(report.tenant_id, app, report) else {
             return Ok(());
         };
-        let until = if status == super::IssueStatus::Closed {
-            None
-        } else {
-            report.raw_copy_hold_until.filter(|t| *t > now)
-        };
+        // A smaller plan keeps the log records, and the copies in them, for a shorter time: the
+        // hold follows it, and so does the time that the reporter sees.
+        let mut until = None;
+        if status != super::IssueStatus::Closed
+            && let Some(shown) = report.raw_copy_hold_until.filter(|t| *t > now)
+        {
+            let plan = s.tenants.find(report.tenant_id).await?.plan;
+            let kept = report.created_at + holds_for(plan);
+            until = Some(shown.min(kept)).filter(|t| *t > now);
+            if kept < shown {
+                let (id, generation) = (report.issue_node_id, report.raw_hold_gen);
+                let store = self.store();
+                match until {
+                    Some(t) => {
+                        store
+                            .shorten_shown_hold(report.tenant_id, id, generation, t)
+                            .await?;
+                    }
+                    None => {
+                        let delete_email_at = now + REPORTER_EMAIL_RETENTION;
+                        store
+                            .clear_shown_hold(report.tenant_id, id, generation, delete_email_at)
+                            .await?;
+                    }
+                }
+            }
+        }
         let rc = self.raw_copy(s);
         rc.hold(&raw, until).await?;
         // An open issue whose raw copy is gone (its close released the hold and the base

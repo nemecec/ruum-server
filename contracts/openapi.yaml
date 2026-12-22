@@ -10637,7 +10637,7 @@ components:
           default: privacy
         raw_copy_days:
           type: integer
-          description: Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30.
+          description: Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30. The copies are in the log records, so they never live longer than those (`AppPlanLimits.telemetry_days`, less the day of the daily clean-up).
           minimum: 0
           maximum: 30
           default: 0

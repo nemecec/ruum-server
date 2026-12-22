@@ -808,9 +808,12 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
         if crate::telemetry::admits_press(gw, site, session) {
             let proofs = form.get("traces").map_or("", String::as_str);
             let proofs = proofs.split_ascii_whitespace();
+            let proofs_empty = proofs.clone().next().is_none();
             crate::telemetry::keep_proven(gw, site, page, session, proofs);
             // The report page may ask another replica at once.
-            gw.shared_visits.flush_soon();
+            if crate::telemetry::reports_on(gw, site) && !proofs_empty {
+                gw.shared_visits.written().await;
+            }
         }
     }
     let query: String = url::form_urlencoded::Serializer::new(String::new())

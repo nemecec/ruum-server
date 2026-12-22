@@ -95,8 +95,10 @@ info:
     (one hour) and a tag of the gateway that is bound to the app, the deployment and the app
     session. The page sends proofs back (`traces`). The gateway takes a trace only with its proof,
     never one that a client only names (review R1), and the first page that shows a proof keeps the
-    trace. An answer that a shared cache may keep (`public`, `max-age` without `private`), and one
-    that a page of another origin asked for, carries no proof.
+    trace. An answer with a proof has `Cache-Control: private` (the gateway adds it when the app says
+    neither `private` nor `no-store`). An answer that the app wants kept for everybody (`public`,
+    `max-age` without `private`, `Expires`), and one that a page or a frame of another origin asked
+    for, carries no proof.
 
     **For the author of an app**: a visitor without sign-in is `actor: anonymous`, and `sub` is
     `anonymous:<id>` with a **new ID for each request**. An app that must know a visitor again

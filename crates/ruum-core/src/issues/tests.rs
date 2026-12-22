@@ -2119,6 +2119,53 @@ async fn a_reopen_whose_raw_copy_goes_after_the_commit_gets_a_date_again() {
     assert!(date <= crate::now() + reports::REPORTER_EMAIL_RETENTION);
 }
 
+/// Kimi's review 2 of CONSENT-1: the encrypted copies are in the log records, and a smaller plan
+/// keeps those for a shorter time. The sweep shortens the hold and its shown end with it, and
+/// ends a hold whose records are gone.
+#[tokio::test]
+async fn a_hold_follows_a_smaller_plan() {
+    use crate::telemetry::retention::holds_for;
+    use crate::tenants::Plan;
+    let w = world().await;
+    let app = w.app().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let now = crate::now();
+    let mut issues = vec![];
+    for created in [now, now - time::Duration::days(10)] {
+        let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+        let (issue, _, _) = seed_report(
+            &w,
+            app,
+            &token,
+            None,
+            Some(created + holds_for(Plan::Team)),
+            Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+            created,
+        )
+        .await;
+        issues.push(issue.node.id);
+    }
+    let shown = async |id| {
+        let row = w.s.issues.store().report_full(w.team.id, id).await;
+        row.unwrap().unwrap().raw_copy_hold_until
+    };
+    w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(shown(issues[0]).await, Some(now + holds_for(Plan::Team)));
+    let hold = w.s.tenants.hold_limits(w.team.id).await.unwrap();
+    let entry = crate::audit::NewAuditEntry::new("platform.plan_changed");
+    w.s.tenants
+        .set_plan_audited(&w.m(), hold, Plan::Free, None, entry)
+        .await
+        .unwrap();
+    w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    let kept = Some(now + holds_for(Plan::Free));
+    assert_eq!(shown(issues[0]).await, kept);
+    assert_eq!(raw.hold_until(w.team.id, issues[0]), kept);
+    assert_eq!(shown(issues[1]).await, None, "its records are gone");
+    assert_eq!(raw.hold_until(w.team.id, issues[1]), None);
+}
+
 /// Backlog T-200 (Kimi finding 2 on X-2): `Debug` of report rows, revealed values, decisions and
 /// the reveal mail never prints an e-mail address or a revealed value (`tracing`'s `?value`,
 /// assertion messages).

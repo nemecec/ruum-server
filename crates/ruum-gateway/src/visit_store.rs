@@ -11,7 +11,8 @@
 //! - [`Visits`] keeps an outbox of new entries (only when the shared map is on), bounded in all
 //!   and per tenant (`session::OUTBOX_PER_TENANT`: one busy tenant cannot fill it), and
 //!   [`spawn_visit_flusher`] writes it in batches about once a second ([`SharedVisits::flush`]).
-//!   No request waits for the store; a full outbox or a failed write drops entries (counted and
+//!   No request of an app waits for the store (the press of the report button waits for a round of
+//!   the flusher, at most two seconds: [`SharedVisits::written`]); a full outbox or a failed write drops entries (counted and
 //!   logged without values), so a stuck store never slows an app or grows the memory.
 //! - A report reads the shared entries of its visit ([`SharedVisits::fetch`]) and merges them with
 //!   the replica's own map (`reports::visit_wire`), with the same filters: the same tenant, app,
@@ -65,6 +66,8 @@ pub const PUT_BATCH: usize = 512;
 pub const PAYLOAD_MAX: usize = 4096;
 /// How often the flusher writes the outbox.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// How long the press of the report button waits for its traces to be written.
+const WRITTEN_WAIT: Duration = Duration::from_secs(2);
 /// The pause after a round that a press of the report button asked for.
 const SOONEST: Duration = Duration::from_millis(100);
 /// The sweep runs every this many flushes (about a minute).
@@ -557,8 +560,11 @@ pub struct SharedVisits {
     hash_key: [u8; 32],
     max: usize,
     tenant_max: usize,
-    /// Wakes the flusher before its next round.
+    /// Wakes the flusher before its next round ([`SharedVisits::written`]).
     soon: tokio::sync::Notify,
+    /// How many rounds began, and the last one that ended.
+    begun: std::sync::atomic::AtomicU64,
+    ended: tokio::sync::watch::Sender<u64>,
 }
 
 impl SharedVisits {
@@ -570,6 +576,8 @@ impl SharedVisits {
             max: VISIT_ENTRIES_MAX,
             tenant_max: VISIT_ENTRIES_PER_TENANT,
             soon: tokio::sync::Notify::new(),
+            begun: std::sync::atomic::AtomicU64::new(0),
+            ended: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -581,6 +589,8 @@ impl SharedVisits {
             max: VISIT_ENTRIES_MAX,
             tenant_max: VISIT_ENTRIES_PER_TENANT,
             soon: tokio::sync::Notify::new(),
+            begun: std::sync::atomic::AtomicU64::new(0),
+            ended: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -600,10 +610,23 @@ impl SharedVisits {
         *blake3::keyed_hash(&self.hash_key, visit_hash).as_bytes()
     }
 
-    /// Asks the flusher ([`spawn_visit_flusher`]) for a round now. Many calls are one round, and no
-    /// request waits for it.
-    pub(crate) fn flush_soon(&self) {
+    /// Waits until the flusher ([`spawn_visit_flusher`]) has written what is in the outbox now, at
+    /// most [`WRITTEN_WAIT`]. For the press of the report button: the next request of the report
+    /// may reach another replica, which must find the page's traces. The caller takes no
+    /// connection, and all who wait share one round. When the store is too slow or fails, the
+    /// report has fewer records, as with [`SharedVisits::fetch`].
+    pub(crate) async fn written(&self) {
+        if !self.is_on() {
+            return;
+        }
+        // A round that began before now may have taken the outbox already: the next one counts.
+        let round = self.begun.load(std::sync::atomic::Ordering::SeqCst) + 1;
+        let mut ended = self.ended.subscribe();
         self.soon.notify_one();
+        let done = ended.wait_for(|e| *e >= round);
+        if tokio::time::timeout(WRITTEN_WAIT, done).await.is_err() {
+            tracing::warn!(target: "ruum::gateway", "the shared visit map was not written in time for a report");
+        }
     }
 
     /// Writes the waiting entries of `visits` (all of them, in batches). Per visit and kind only
@@ -694,9 +717,14 @@ pub fn spawn_visit_flusher(gw: Arc<Gateway>, every: Duration) -> tokio::task::Jo
             if !gw.shared_visits.is_on() {
                 continue;
             }
-            if let Err(e) = gw.shared_visits.flush(&gw.visits).await {
+            let shared = &gw.shared_visits;
+            let round = 1 + shared
+                .begun
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Err(e) = shared.flush(&gw.visits).await {
                 tracing::warn!(target: "ruum::gateway", error = %e, "the shared visit map write failed");
             }
+            shared.ended.send_replace(round);
             let now = gw.visits.outgoing_dropped();
             if now > dropped {
                 tracing::warn!(target: "ruum::gateway", count = now - dropped, "the shared visit map outbox was full");
