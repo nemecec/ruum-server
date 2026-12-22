@@ -33,6 +33,7 @@
 //! checks it with canaries, hex-encoded too (backlog S-37), and the built image's config and
 //! layer must not hold one.
 
+mod check;
 pub mod job;
 pub mod kube;
 pub mod oci;

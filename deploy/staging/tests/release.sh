@@ -112,7 +112,7 @@ cat >"$TMP/steps/status.sh" <<'EOF'
 printf 'status.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 case "$1" in
   --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null ||
-    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n'
+    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\negress-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n'
     exit 0 ;;
   --netpol) exit "$(cat "$FAKE_STATE/netpol-rc" 2>/dev/null || echo 0)" ;;
 esac
@@ -846,19 +846,41 @@ release ops/x
 code 1 "a failed runtime API probe stops the release (card RT-DEPLOY: fail closed)"
 has "FAIL the copied token from another pod" "shows the failed runtime API probe"
 setup rtapiblocked
-printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the binding path\nruntime-api-check: all checks passed (binding path BLOCKED)\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the binding path\nruntime-api-check: all checks passed (binding path BLOCKED)\negress-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
 release ops/x
 code 0 "a runtime API check with the binding path BLOCKED (before the person's step) lets the release go on"
 has "the runtime API's binding path was not tested" "warns that the binding path was not tested"
+# Card EGRESS-1: the internet of apps stays on only with its check.
+eg_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n'
+setup egressmissing
+printf "$eg_base" >"$S/checks-out"
+release ops/x
+code 1 "an internet check that did not finish (no success line) stops the release (card EGRESS-1)"
+has "no line matching ^egress-check: " "names the missing internet check line"
+setup egressfail
+printf "${eg_base}FAIL egress: the app's address alone opens nothing: got '200 -', want '407 credential'\negress-check: FAILED\n" >"$S/checks-out"
+release ops/x
+code 1 "a failed internet check stops the release"
+has "FAIL egress: the app's address alone" "shows the failed internet probe"
+setup egressblocked
+printf "${eg_base}egress-check: all checks passed (app path BLOCKED)\n" >"$S/checks-out"
+release ops/x
+code 0 "an internet check before the person's step lets the release go on"
+has "no app with an npm dependency and an egress.allow list was tested" "warns that the app path was not tested"
+setup egressoff
+printf "${eg_base}egress-check: the internet of apps and builds is off\n" >"$S/checks-out"
+release ops/x
+code 0 "a release with the internet turned off goes on"
+has "apps and builds have no internet" "warns that the internet is off"
 # Kimi review of REPORT-5: the report replicas check must finish (its success line, or its SKIP
 # without a report host); a crashed check prints neither.
 setup replicasmissing
-printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nPASS 2 ready ruum-gateway pods\n' >"$S/checks-out"
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\negress-check: all checks passed\nPASS 2 ready ruum-gateway pods\n' >"$S/checks-out"
 release ops/x
 code 1 "a report replicas check that did not finish (no success line) stops the release (backlog T-326)"
 has "no line matching ^report replicas: all checks passed" "names the missing report replicas line"
 # Kimi review of REPORT-6: a report check that SKIPs (the host is missing) proves nothing.
-report_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\n'
+report_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\negress-check: all checks passed\n'
 nohost='no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app'
 for k in replicas edge; do
   setup "${k}skip"
@@ -870,7 +892,7 @@ for k in replicas edge; do
   has "SKIP report $k: no RUUM_REPORT_HOST" "shows the skipped check ($k)"
 done
 # Card REPORT-6 (backlog T-348): the report edge check must pass and finish.
-edge_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\n'
+edge_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\negress-check: all checks passed\nreport replicas: all checks passed\n'
 setup edgemissing
 printf "$edge_base" >"$S/checks-out"
 release ops/x

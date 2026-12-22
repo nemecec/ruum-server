@@ -133,6 +133,11 @@ impl Cidr {
         self.net.is_ipv4()
     }
 
+    /// Whether the prefix is one address.
+    pub fn is_single(&self) -> bool {
+        self.len == if self.is_ipv4() { 32 } else { 128 }
+    }
+
     /// Whether `ip` is inside the prefix. No mapping: callers pass [`canonical`] forms.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (ip, self.net) {

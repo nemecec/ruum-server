@@ -50,11 +50,12 @@ use super::{
     Assembly, NODE22_BASE_INDEX, Ready, Slot, Slots, assemble, failed, job, oci, prepare, registry,
     tail_text,
 };
-use crate::egress::{EgressNetwork, EgressRegistry};
+use crate::egress::{EgressCredential, EgressNetwork, EgressRegistry};
 use crate::kube::SharedService;
 use crate::kube::api::{Api, Kind, Write};
 use async_trait::async_trait;
 use bytes::Bytes;
+use ruum_core::ids::TenantId;
 use ruum_core::runtime::builder::MAX_BUILD_LOG_LINES;
 use ruum_core::runtime::{
     BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder, ImageRef, OciDigest,
@@ -65,6 +66,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,13 +137,24 @@ function run(cmd, args) {
     p.on('close', (code, signal) => resolve(code === null ? 128 : code));
   });
 }
-function source() {
+// 503: the server does not know the pod's address yet, or the internet is not open for it yet.
+async function source() {
+  for (let i = 0; !(await take()); i++) {
+    if (i >= 120) throw new Error('the source: the build channel is not ready');
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+function take() {
   return new Promise((resolve, reject) => {
     const req = https.request(opts('GET', '/source'), (res) => {
+      if (res.statusCode === 503) { res.resume(); resolve(false); return; }
       if (res.statusCode !== 200) { res.resume(); reject(new Error('the source: HTTP ' + res.statusCode)); return; }
+      // The proxy address with this build's credential: npm and the scripts inherit it.
+      const proxy = res.headers['ruum-build-proxy'];
+      if (proxy) for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) process.env[k] = proxy;
       const tar = spawn('tar', ['-x', '-f', '-', '-C', '/work/app'], { stdio: ['pipe', 2, 2] });
       res.pipe(tar.stdin);
-      tar.on('close', (code) => code === 0 ? resolve() : reject(new Error('unpacking the source: tar ' + code)));
+      tar.on('close', (code) => code === 0 ? resolve(true) : reject(new Error('unpacking the source: tar ' + code)));
     });
     req.on('error', reject);
     req.end();
@@ -239,6 +252,9 @@ pub struct KubeBuilderConfig {
     /// The egress proxy as the build pod reaches it (an `/etc/hosts` line); `None`: the build
     /// has no route to the internet (only builds without downloads work).
     pub egress_proxy: Option<SharedService>,
+    /// How often a running build is registered at the egress proxy again: well within the lease
+    /// ([`crate::EGRESS_LEASE`]), and soon after a proxy started again.
+    pub egress_renew: Duration,
     /// The build channel as the build pods reach it: an IP address or a name this process
     /// resolves, and the port.
     pub channel_address: String,
@@ -283,6 +299,7 @@ impl KubeBuilderConfig {
             npm_registry: super::NPM_REGISTRY.to_owned(),
             npm_hosts: vec!["registry.npmjs.org".to_owned()],
             egress_proxy: None,
+            egress_renew: Duration::from_secs(20),
             channel_address: channel_address.to_owned(),
             channel_port,
             channel_tls,
@@ -364,6 +381,10 @@ impl ChannelRefusal {
     }
 }
 
+/// The header of the source's answer that carries the proxy address with the build's credential
+/// ([`KubeBuilder::channel_proxy`]; [`BUILD_SCRIPT`] names it too).
+pub const PROXY_HEADER: &str = "ruum-build-proxy";
+
 /// The end of a build's output transfer.
 enum OutputEnd {
     Done(Bytes),
@@ -376,6 +397,11 @@ struct Entry {
     token_sha: [u8; 32],
     source: Mutex<Option<Bytes>>,
     peer: Mutex<Option<IpAddr>>,
+    /// Whether the pod is registered at the egress proxy (or the internet is off). The source
+    /// waits for it, so `npm ci` never starts before the internet is open.
+    online: AtomicBool,
+    /// The build's credential at the egress proxy.
+    egress: EgressCredential,
     output: Mutex<Option<tokio::sync::oneshot::Sender<OutputEnd>>>,
 }
 
@@ -460,6 +486,8 @@ pub fn pod_body(cfg: &KubeBuilderConfig, p: &PodInput<'_>) -> Value {
     }
     let mut hosts: Vec<Value> = Vec::new();
     if let (Some(proxy), Some(ip)) = (&cfg.egress_proxy, p.proxy_ip) {
+        // Without the build's credential, which comes with the source ([`PROXY_HEADER`]): a pod's
+        // variables can be read in the API.
         let url = format!("http://{}:{}", proxy.alias, proxy.port);
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
             env.push(json!({ "name": name, "value": url }));
@@ -660,6 +688,7 @@ async fn cleanup(
     egress: &dyn EgressRegistry,
     builds: &Mutex<HashMap<uuid::Uuid, Arc<Entry>>>,
     build: uuid::Uuid,
+    tenant: TenantId,
     registered: &Mutex<bool>,
 ) {
     builds
@@ -674,7 +703,7 @@ async fn cleanup(
     if was {
         let mut ok = false;
         for attempt in 0..3u64 {
-            match egress.unregister(&pod).await {
+            match egress.unregister(&pod, Some(tenant)).await {
                 Ok(()) => {
                     ok = true;
                     break;
@@ -703,6 +732,7 @@ impl Finish {
             self.egress.as_ref(),
             &self.builds,
             self.build,
+            self.identity.tenant,
             &self.registered,
         )
         .await;
@@ -738,7 +768,15 @@ impl Drop for Finish {
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    cleanup(&api, egress.as_ref(), &builds, build, &registered).await;
+                    cleanup(
+                        &api,
+                        egress.as_ref(),
+                        &builds,
+                        build,
+                        identity.tenant,
+                        &registered,
+                    )
+                    .await;
                     record();
                     drop(slot);
                 });
@@ -906,11 +944,22 @@ impl KubeBuilder {
         peer: IpAddr,
     ) -> Result<Bytes, ChannelRefusal> {
         let e = self.admit(build, bearer, peer).await?;
+        if !e.online.load(Ordering::Acquire) {
+            return Err(ChannelRefusal::Unavailable);
+        }
         e.source
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .ok_or(ChannelRefusal::Conflict)
+    }
+
+    /// The proxy address that goes with the source of a build ([`PROXY_HEADER`]), for the caller
+    /// that [`Self::channel_source`] admitted.
+    pub fn channel_proxy(&self, build: &str) -> Option<String> {
+        let proxy = self.cfg.egress_proxy.as_ref()?;
+        let e = self.entry(build)?;
+        Some(e.egress.proxy_url(&proxy.alias, proxy.port))
     }
 
     /// `PUT /v1/builds/<build>/output` of the build channel: the output tar, once, read under
@@ -1067,9 +1116,21 @@ impl KubeBuilder {
             if created.is_some_and(|c| now - c < age) {
                 continue;
             }
-            // Its egress registration first (a no-op when there is none), then the pod.
-            if self.cfg.egress_proxy.is_some() && self.egress.unregister(name).await.is_err() {
-                continue;
+            // Its egress registration first (a no-op when there is none), then the pod. A pod
+            // without a tenant label is not the builder's work: its key is no tenant's.
+            let tenant = p
+                .pointer("/metadata/labels")
+                .and_then(|l| l.get(crate::LABEL_TENANT))
+                .and_then(Value::as_str)
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_default();
+            if self.cfg.egress_proxy.is_some()
+                && let Err(e) = self.egress.unregister(name, Some(TenantId(tenant))).await
+            {
+                // One failure ends the round: a proxy that does not answer would hold up every
+                // other pod for the time of a call (RUNTIME-5).
+                tracing::warn!(target: "ruum::runtime", code = e.code(), "the sweep of build pods stops: the egress proxy did not answer");
+                break;
             }
             if self.api.delete(Kind::Pod, name, Some(0)).await.is_ok() {
                 deleted += 1;
@@ -1086,8 +1147,37 @@ impl KubeBuilder {
         registered: &Mutex<bool>,
         log: &Mutex<job::LogTail>,
     ) -> Result<Ready, RuntimeError> {
+        let (recipe, output) = self.run_pod(input, build, registered, log).await?;
+        assemble(
+            &Assembly {
+                registry_url: &self.cfg.registry_url,
+                base_repository: &self.cfg.base_repository,
+                base_manifest: &self.base_manifest,
+                credential: self.cfg.credential.clone(),
+                token_realm: self.cfg.token_realm.as_deref(),
+                extra_labels: &self.cfg.extra_labels,
+                output_max: self.cfg.output_max,
+            },
+            input,
+            build,
+            &recipe,
+            output,
+            log,
+        )
+        .await
+    }
+
+    /// The pod of a build up to its end: the recipe and the output tar.
+    async fn run_pod(
+        &self,
+        input: &BuildInput,
+        build: uuid::Uuid,
+        registered: &Mutex<bool>,
+        log: &Mutex<job::LogTail>,
+    ) -> Result<(super::Recipe, Bytes), RuntimeError> {
         let (recipe, source) = prepare(input, self.cfg.output_max).await?;
         let token = hex::encode(rand::random::<[u8; 32]>());
+        let mut renewed: Option<Instant> = None;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let pod = pod_name(build);
         let entry = Arc::new(Entry {
@@ -1095,6 +1185,8 @@ impl KubeBuilder {
             token_sha: Sha256::digest(token.as_bytes()).into(),
             source: Mutex::new(Some(source)),
             peer: Mutex::new(None),
+            egress: EgressCredential::random(),
+            online: AtomicBool::new(self.cfg.egress_proxy.is_none() || !self.egress.connected()),
             output: Mutex::new(Some(tx)),
         });
         self.builds
@@ -1158,28 +1250,42 @@ impl KubeBuilder {
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<IpAddr>().ok())
             {
-                let first = {
-                    let mut known = entry.peer.lock().unwrap_or_else(|p| p.into_inner());
-                    let first = known.is_none();
-                    *known = Some(canonical(ip));
-                    first
-                };
-                if first && self.cfg.egress_proxy.is_some() {
+                *entry.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(canonical(ip));
+                // Again from time to time: the registration has a lease, and a proxy that
+                // started again knows nothing. Not for a pod that ended: it has given its
+                // address back.
+                let phase = p.pointer("/status/phase").and_then(Value::as_str);
+                let ended = matches!(phase, Some("Succeeded" | "Failed"));
+                if self.cfg.egress_proxy.is_some()
+                    && !ended
+                    && renewed.is_none_or(|t| t.elapsed() >= self.cfg.egress_renew)
+                {
                     *registered.lock().unwrap_or_else(|p| p.into_inner()) = true;
                     let subnet = if ip.is_ipv6() {
                         format!("{ip}/128")
                     } else {
                         format!("{ip}/32")
                     };
-                    self.egress
+                    let r = self
+                        .egress
                         .register(&EgressNetwork {
                             network: pod.clone(),
                             subnet,
                             identity: input.identity,
                             // The npm registry only, as the Docker builder (Kimi I6-13, 6).
                             allow: Some(self.cfg.npm_hosts.clone()),
+                            credential: Some(entry.egress.clone()),
                         })
-                        .await?;
+                        .await;
+                    match r {
+                        Ok(()) => entry.online.store(true, Ordering::Release),
+                        // A build that downloads now goes on; the next round tries again.
+                        Err(e) if renewed.is_some() => {
+                            tracing::warn!(target: "ruum::runtime", %build, code = e.code(), "a build's egress registration could not be renewed");
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    renewed = Some(Instant::now());
                 }
             }
             if let Some(reason) = broken_reason(&p) {
@@ -1215,29 +1321,12 @@ impl KubeBuilder {
                         output = Some(b);
                     }
                     if let Some(o) = output.take() {
-                        self.read_log(&pod, log).await;
-                        let ready = assemble(
-                            &Assembly {
-                                registry_url: &self.cfg.registry_url,
-                                base_repository: &self.cfg.base_repository,
-                                base_manifest: &self.base_manifest,
-                                credential: self.cfg.credential.clone(),
-                                token_realm: self.cfg.token_realm.as_deref(),
-                                extra_labels: &self.cfg.extra_labels,
-                                output_max: self.cfg.output_max,
-                            },
-                            input,
-                            build,
-                            &recipe,
-                            o,
-                            log,
-                        )
-                        .await?;
-                        return Ok(ready);
+                        self.read_log(&pod, &entry.egress, log).await;
+                        return Ok((recipe, o));
                     }
                     let at = *ended_at.get_or_insert_with(Instant::now);
                     if at.elapsed() > OUTPUT_GRACE {
-                        self.read_log(&pod, log).await;
+                        self.read_log(&pod, &entry.egress, log).await;
                         return Err(failed(format!(
                             "the build ended without an output: {}",
                             tail_text(log)
@@ -1245,7 +1334,7 @@ impl KubeBuilder {
                     }
                 }
                 Some("Failed") => {
-                    self.read_log(&pod, log).await;
+                    self.read_log(&pod, &entry.egress, log).await;
                     let code = exit_code(&p)
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "unknown".to_owned());
@@ -1267,7 +1356,9 @@ impl KubeBuilder {
     }
 
     /// Reads the end of the build log into `log` (best effort).
-    async fn read_log(&self, pod: &str, log: &Mutex<job::LogTail>) {
+    /// Without the build's credential at the egress proxy: a script can print its environment, and
+    /// the log goes into the deployment's messages.
+    async fn read_log(&self, pod: &str, egress: &EgressCredential, log: &Mutex<job::LogTail>) {
         match self
             .api
             .log_tail(pod, CONTAINER, LOG_BYTES, MAX_BUILD_LOG_LINES as u64)
@@ -1275,7 +1366,7 @@ impl KubeBuilder {
         {
             Ok(Some(b)) => {
                 let mut l = log.lock().unwrap_or_else(|p| p.into_inner());
-                l.push_bytes(&b);
+                l.push_bytes(&egress.redact(&b));
                 l.push_bytes(b"\n");
             }
             Ok(None) => {}
@@ -1283,6 +1374,40 @@ impl KubeBuilder {
                 tracing::warn!(target: "ruum::runtime", code = e.code(), "the build log could not be read")
             }
         }
+    }
+}
+
+impl KubeBuilder {
+    /// Runs the check build of [`super::check`] in a build pod, as any build but for its end: the
+    /// output is looked at and thrown away, and no image is pushed. The lines say what it proved.
+    pub async fn check(&self) -> Result<Vec<String>, RuntimeError> {
+        let input = super::check::input();
+        let build = uuid::Uuid::now_v7();
+        let registered = Arc::new(Mutex::new(false));
+        let mut finish = Finish {
+            api: self.api.clone(),
+            egress: self.egress.clone(),
+            usage: self.usage.clone(),
+            builds: self.builds.clone(),
+            build,
+            identity: input.identity,
+            begun: Instant::now(),
+            registered: registered.clone(),
+            slot: None,
+            done: false,
+        };
+        let log = Mutex::new(job::LogTail::new(
+            MAX_BUILD_LOG_LINES,
+            super::MAX_BUILD_LOG_LINE_BYTES,
+        ));
+        let ran = tokio::time::timeout(
+            input.timeout,
+            self.run_pod(&input, build, &registered, &log),
+        )
+        .await;
+        finish.run().await;
+        let (_, output) = ran.unwrap_or(Err(RuntimeError::BuildTimedOut))?;
+        super::check::proved(&output)
     }
 }
 

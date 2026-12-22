@@ -46,7 +46,8 @@ spec:
   policyTypes: [Ingress]
 ---
 # Build pods reach the egress proxy (the npm registry) and the server's build channel (port
-# 8092), nothing else: no DNS, no other pod, no platform service, no metadata address.
+# 8092; 8098 for the check build of `ruum-server build-check`, card EGRESS-1, which listens only
+# while it runs), nothing else: no DNS, no other pod, no platform service, no metadata address.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -70,6 +71,7 @@ spec:
             matchLabels: { app: ruum-server }
       ports:
         - { protocol: TCP, port: 8092 }
+        - { protocol: TCP, port: 8098 }
 ---
 # The server's build channel: only build pods reach it, on its own port.
 apiVersion: networking.k8s.io/v1
@@ -87,6 +89,7 @@ spec:
             matchLabels: { kubernetes.io/metadata.name: ruum-builds }
       ports:
         - { protocol: TCP, port: 8092 }
+        - { protocol: TCP, port: 8098 }
 ---
 # The egress proxy: build pods reach it too (the npm registry; it identifies a build by its
 # registered address like a sandbox).

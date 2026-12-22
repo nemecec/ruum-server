@@ -2,15 +2,22 @@
 //! may go where it asks. [`MemoryPolicy`] holds the registrations in memory; the binary uses it
 //! too (the registrations come from the control listener and live as long as the process).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 #[cfg(feature = "test-hooks")]
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::addr::{Cidr, DenyList, Host, canonical, is_public};
 use crate::allow::{host_allowed, valid_entry};
-use crate::api::{DenyReason, MAX_ALLOW_ENTRIES, NetworkRegistration, WorkloadIdentity};
-use crate::limits::{LimitConfig, LimitState};
+use crate::api::{
+    DenyReason, MAX_ALLOW_ENTRIES, MAX_LEASE_SECS, NetworkRegistration, WorkloadIdentity,
+};
+use crate::limits::{LimitConfig, LimitState, TenantLimits, TenantState};
 
 /// A connection whose source address is inside a registered network.
 #[derive(Clone, Debug)]
@@ -22,6 +29,15 @@ pub struct Identified {
     pub limits: LimitConfig,
     /// The tunnel and rate counters of the identity.
     pub limit_state: Arc<LimitState>,
+    /// What the tenant holds over all its networks.
+    pub tenant: Arc<TenantState>,
+    /// The SHA-256 of the credential the request must carry. The address alone is not the app
+    /// then: the proxy opens nothing and counts nothing for `identity` before it saw the
+    /// credential.
+    pub credential: Option<[u8; 32]>,
+    /// Closed when the registration ends (removed, replaced by another pod's, or its lease
+    /// ran out). `None` for a network without a credential, whose open tunnels stay.
+    pub gone: Option<watch::Receiver<()>>,
 }
 
 /// The answer of [`EgressPolicy::decide`].
@@ -41,6 +57,9 @@ pub enum RegisterError {
     Overlap(String),
     #[error("the proxy holds the most networks it may ({0})")]
     TooMany(usize),
+    /// The id holds a registration of another tenant (backlog S-102).
+    #[error("the network `{0}` belongs to another tenant")]
+    WrongTenant(String),
 }
 
 pub trait EgressPolicy: Send + Sync {
@@ -58,8 +77,23 @@ pub trait EgressPolicy: Send + Sync {
     /// Adds or replaces the registration `id`.
     fn register(&self, id: &str, reg: &NetworkRegistration) -> Result<(), RegisterError>;
 
-    /// Removes the registration `id` (nothing when it does not exist).
-    fn unregister(&self, id: &str);
+    /// Removes the registration `id` (nothing when it does not exist). With a `tenant`, only a
+    /// registration of that tenant (backlog S-102).
+    fn unregister(&self, id: &str, tenant: Option<Uuid>) -> Result<(), RegisterError>;
+
+    /// The registrations whose lease has not run out.
+    fn registered(&self) -> usize;
+}
+
+/// Names that only the cluster, the platform or the proxy's own host answers. They are refused
+/// before the lookup, as an address: a lookup would tell an app which internal names exist
+/// (RUNTIME-6).
+fn internal_name(name: &str) -> bool {
+    let bare = name.trim_end_matches('.').to_ascii_lowercase();
+    match bare.rsplit_once('.') {
+        None => true,
+        Some((_, last)) => matches!(last, "svc" | "local" | "localhost" | "internal"),
+    }
 }
 
 struct Entry {
@@ -69,6 +103,25 @@ struct Entry {
     allow: Option<Vec<String>>,
     limits: LimitConfig,
     state: Arc<LimitState>,
+    tenant: Arc<TenantState>,
+    credential: Option<[u8; 32]>,
+    expires: Option<Instant>,
+    /// Shared by the renewals of one registration; its receivers see it close with the last.
+    life: Arc<watch::Sender<()>>,
+}
+
+impl Entry {
+    fn live(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|t| now < t)
+    }
+
+    /// The address when the registration is one pod's: a single address with a credential.
+    fn pod_address(&self) -> Option<Cidr> {
+        self.credential
+            .is_some()
+            .then_some(self.subnet)
+            .filter(Cidr::is_single)
+    }
 }
 
 /// The policy with its registrations in memory.
@@ -78,6 +131,9 @@ pub struct MemoryPolicy {
     ports: Vec<u16>,
     limits: LimitConfig,
     max_networks: usize,
+    tenant_limits: TenantLimits,
+    /// The state of every tenant that has a network or an open connection.
+    tenants: Mutex<HashMap<Uuid, Weak<TenantState>>>,
     #[cfg(feature = "test-hooks")]
     test_public: RwLock<Option<SocketAddr>>,
 }
@@ -95,9 +151,50 @@ impl MemoryPolicy {
             ports,
             limits,
             max_networks,
+            tenant_limits: TenantLimits::default(),
+            tenants: Mutex::default(),
             #[cfg(feature = "test-hooks")]
             test_public: RwLock::new(None),
         }
+    }
+
+    pub fn with_tenant_limits(mut self, limits: TenantLimits) -> MemoryPolicy {
+        self.tenant_limits = limits;
+        self
+    }
+
+    fn tenant_state(&self, tenant: Uuid) -> Arc<TenantState> {
+        let mut g = self.tenants.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = g.get(&tenant).and_then(Weak::upgrade) {
+            return s;
+        }
+        let s = TenantState::new(&self.tenant_limits);
+        g.insert(tenant, Arc::downgrade(&s));
+        s
+    }
+
+    /// Drops the registrations whose lease ran out (their tunnels close) and the state of
+    /// tenants that hold nothing. An expired registration identifies nobody also before this.
+    pub fn purge(&self) {
+        let now = Instant::now();
+        let mut gone = Vec::new();
+        self.entries
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|e| {
+                let live = e.live(now);
+                if !live {
+                    gone.push(e.id.clone());
+                }
+                live
+            });
+        for id in gone {
+            tracing::info!(network = %id, "an egress registration ended with its lease");
+        }
+        self.tenants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, s| s.strong_count() > 0);
     }
 
     /// Test builds only: treat this one loopback socket address as public, so the suite has a
@@ -147,7 +244,8 @@ impl MemoryPolicy {
 
     fn current(&self, network: &str) -> Option<Arc<Entry>> {
         let g = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        g.iter().find(|e| &*e.id == network).cloned()
+        let now = Instant::now();
+        g.iter().find(|e| &*e.id == network && e.live(now)).cloned()
     }
 }
 
@@ -155,12 +253,18 @@ impl EgressPolicy for MemoryPolicy {
     fn identify(&self, source: IpAddr) -> Option<Identified> {
         let source = canonical(source);
         let g = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let e = g.iter().find(|e| e.subnet.contains(source))?;
+        let now = Instant::now();
+        let e = g
+            .iter()
+            .find(|e| e.live(now) && e.subnet.contains(source))?;
         Some(Identified {
             network: e.id.clone(),
             identity: e.identity,
             limits: e.limits,
             limit_state: e.state.clone(),
+            tenant: e.tenant.clone(),
+            credential: e.credential,
+            gone: e.credential.map(|_| e.life.subscribe()),
         })
     }
 
@@ -177,11 +281,18 @@ impl EgressPolicy for MemoryPolicy {
             {
                 return Err(DenyReason::Address);
             }
+            if internal_name(name) {
+                return Err(DenyReason::Address);
+            }
         }
         // The registration as it is now: a DELETE or a new allow-list applies at once.
         let Some(entry) = self.current(&who.network) else {
             return Err(DenyReason::UnknownSource);
         };
+        // The same id with another credential is another registration.
+        if entry.credential != who.credential {
+            return Err(DenyReason::Credential);
+        }
         if let Some(list) = &entry.allow {
             let allowed = match host {
                 Host::Name(name) => host_allowed(list, name),
@@ -238,6 +349,23 @@ impl EgressPolicy for MemoryPolicy {
                 Some(out)
             }
         };
+        let credential = match &reg.credential_sha256 {
+            None => None,
+            Some(h) => Some(parse_digest(h).ok_or_else(|| {
+                RegisterError::Invalid("credential_sha256 is not 64 hex characters".into())
+            })?),
+        };
+        let expires = match reg.lease_secs {
+            None => None,
+            Some(s) if (1..=MAX_LEASE_SECS).contains(&s) => {
+                Some(Instant::now() + Duration::from_secs(s))
+            }
+            Some(_) => {
+                return Err(RegisterError::Invalid(format!(
+                    "lease_secs must be from 1 to {MAX_LEASE_SECS}"
+                )));
+            }
+        };
         let limits = self.limits.lowered_by(reg.limits.as_ref());
         if limits.max_tunnels == 0
             || limits.burst == 0
@@ -249,13 +377,26 @@ impl EgressPolicy for MemoryPolicy {
                     .into(),
             ));
         }
+        let tenant = self.tenant_state(reg.identity.tenant);
         let mut g = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(other) = g
-            .iter()
-            .find(|e| &*e.id != id && e.subnet.overlaps(&subnet))
+        let now = Instant::now();
+        g.retain(|e| e.live(now));
+        if g.iter()
+            .any(|e| &*e.id == id && e.identity.tenant != reg.identity.tenant)
         {
+            return Err(RegisterError::WrongTenant(id.to_string()));
+        }
+        // An address holds one pod at a time: the registration of the pod that has it now ends
+        // the one of the pod that had it. (Neither pod has the other's credential.)
+        let of_a_pod = credential.is_some() && subnet.is_single();
+        if let Some(other) = g.iter().find(|e| {
+            &*e.id != id
+                && e.subnet.overlaps(&subnet)
+                && !(of_a_pod && e.pod_address() == Some(subnet))
+        }) {
             return Err(RegisterError::Overlap(other.id.to_string()));
         }
+        g.retain(|e| &*e.id == id || !e.subnet.overlaps(&subnet));
         let replaces = g.iter().position(|e| &*e.id == id);
         if replaces.is_none() && g.len() >= self.max_networks {
             return Err(RegisterError::TooMany(self.max_networks));
@@ -265,6 +406,11 @@ impl EgressPolicy for MemoryPolicy {
             .iter()
             .find(|e| e.identity == reg.identity)
             .map_or_else(|| LimitState::new(&limits), |e| e.state.clone());
+        // A renewal keeps the open tunnels: the same id, address and credential.
+        let life = replaces
+            .map(|i| &g[i])
+            .filter(|e| e.subnet == subnet && e.credential == credential)
+            .map_or_else(|| Arc::new(watch::channel(()).0), |e| e.life.clone());
         let entry = Arc::new(Entry {
             id: Arc::from(id),
             subnet,
@@ -272,6 +418,10 @@ impl EgressPolicy for MemoryPolicy {
             allow,
             limits,
             state,
+            tenant,
+            credential,
+            expires,
+            life,
         });
         match replaces {
             Some(i) => g[i] = entry,
@@ -280,10 +430,34 @@ impl EgressPolicy for MemoryPolicy {
         Ok(())
     }
 
-    fn unregister(&self, id: &str) {
+    fn unregister(&self, id: &str, tenant: Option<Uuid>) -> Result<(), RegisterError> {
         let mut g = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = tenant
+            && g.iter().any(|e| &*e.id == id && e.identity.tenant != t)
+        {
+            return Err(RegisterError::WrongTenant(id.to_string()));
+        }
         g.retain(|e| &*e.id != id);
+        Ok(())
     }
+
+    fn registered(&self) -> usize {
+        let now = Instant::now();
+        let g = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        g.iter().filter(|e| e.live(now)).count()
+    }
+}
+
+/// 64 hex characters as 32 bytes.
+fn parse_digest(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -320,6 +494,8 @@ mod tests {
                     identity: identity(),
                     allow: None,
                     limits: None,
+                    credential_sha256: None,
+                    lease_secs: None,
                 },
             )
             .unwrap();
@@ -331,6 +507,8 @@ mod tests {
                     identity: identity(),
                     allow: None,
                     limits: None,
+                    credential_sha256: None,
+                    lease_secs: None,
                 },
             )
             .unwrap();

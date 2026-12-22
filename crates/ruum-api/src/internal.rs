@@ -2427,6 +2427,7 @@ mod tests {
                         disk_bytes: 1 << 26,
                     },
                     routes: Vec::new(),
+                    egress_allow: None,
                 })
                 .await
                 .unwrap();

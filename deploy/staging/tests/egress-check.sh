@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Tests of ops/egress-check.sh (card EGRESS-1), offline: a fake kubectl and curl. The probes that
+# the check sends into a sandbox run here with the local node against a small fake proxy
+# (tests/fixtures/egress-proxy.js) that answers as crates/ruum-egress does, so the check's own
+# JavaScript is tested too. Needs jq, node and /proc (Linux); without them it says "skipped".
+# Exit 1 on any failure; prints ok/FAIL per check.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="$HERE/../ops/egress-check.sh"
+if [[ ! -r /proc/self/environ ]] || ! command -v node >/dev/null || ! command -v jq >/dev/null; then
+  echo "egress-check: skipped (needs Linux, node and jq)"
+  exit 0
+fi
+TMP="$(mktemp -d)"
+trap '[[ -z "${proxy_pid:-}" ]] || kill "$proxy_pid" 2>/dev/null; [[ -z "${app_pid:-}" ]] || kill "$app_pid" 2>/dev/null; rm -rf "$TMP"' EXIT
+failed=0
+ok() { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; failed=1; }
+
+CRED="ruum:$(printf 'c%.0s' {1..64})"
+node "$HERE/fixtures/egress-proxy.js" "$CRED" >"$TMP/port" &
+proxy_pid=$!
+for _ in $(seq 1 50); do [[ -s "$TMP/port" ]] && break; sleep 0.1; done
+PORT="$(cat "$TMP/port")"
+[[ "$PORT" =~ ^[0-9]+$ ]] || { bad "the fake proxy did not start"; exit 1; }
+# The app's process: the only one with the credential in its environment.
+env HTTPS_PROXY="http://$CRED@ruum-egress:3128" sleep 600 &
+app_pid=$!
+
+mkdir -p "$TMP/bin"
+T=0190f0e2-0000-7000-8000-000000000001 A=0190f0e2-0000-7000-8000-000000000002
+cat >"$TMP/bin/kubectl" <<'FAKE'
+#!/usr/bin/env bash
+F="$FAKE_STATE"
+printf '%s\n' "$*" >>"$F/calls"
+a="$*"
+# probe SOURCE ARGS...: the node command of a pod at the address SOURCE, against the fake proxy.
+probe() {
+  local src="$1" i args
+  shift
+  args=("$@")
+  for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" == 3128 ]] && args[i]="$FAKE_PORT"; [[ "${args[i]}" == 10.96.0.9 ]] && args[i]="$src"; done
+  [[ -z "${FAKE_NO_CRED:-}" ]] || args[2]="${args[2]//HTTPS_PROXY=/NO_SUCH_NAME=}"
+  "${args[@]}"
+}
+case "$a" in
+  "-n ruum get deployment ruum-server -o json") cat "$F/server" ;;
+  "-n ruum get service ruum-egress -o jsonpath={.spec.clusterIP}") echo -n 10.96.0.9 ;;
+  "-n ruum get service ruum-egress-control --ignore-not-found -o name") cat "$F/control" ;;
+  "-n ruum exec deploy/ruum-server -c server -- /app/ruum-server build-check") cat "$F/build"; exit "$(cat "$F/build-rc")" ;;
+  "-n ruum get pods -l app=ruum-server "*) echo -n 10.244.1.7 ;;
+  "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo -n pg-1 ;;
+  "-n data exec pg-1 -c postgres -- psql "*) [[ "$a" == *"ruum_app_host_lookup('team', 'node22')"* ]] && echo "$FAKE_T $FAKE_A"; exit 0 ;;
+  "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant=$FAKE_T,ruum.app=$FAKE_A,ruum.env=live -o json") cat "$F/pods" ;;
+  "-n ruum-apps get pod ruum-i-x-1 -o jsonpath="*) echo -n registry.test/app@sha256:1 ;;
+  "-n ruum-apps get pod egress-standin --ignore-not-found -o name") ;;
+  "-n ruum-apps delete pod egress-standin "*) ;;
+  "-n ruum-apps exec ruum-i-x-1 -c app -- node -e "*)
+    shift 7
+    probe 127.0.0.1 "$@" ;;
+  "-n ruum-apps run egress-standin "*)
+    o="$(printf '%s\n' "$@" | sed -n 's/^--overrides=//p')"
+    mapfile -t cmd < <(jq -r '.spec.containers[0].command[]' <<<"$o")
+    jq -e '.spec.runtimeClassName == "gvisor" and .spec.serviceAccountName == "ruum-sandbox"' <<<"$o" >/dev/null || exit 9
+    probe "${FAKE_STANDIN:-127.0.0.2}" "${cmd[@]}" ;;
+  *) echo "fake kubectl: unexpected $a" >&2; exit 9 ;;
+esac
+FAKE
+cat >"$TMP/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+[[ "$*" == *"/egress"* ]] && cat "$FAKE_STATE/page"
+exit 0
+FAKE
+chmod +x "$TMP/bin/"*
+
+SERVER='{"spec":{"template":{"spec":{"containers":[{"name":"server","env":[{"name":"RUUM_APPS_DOMAIN","value":"apps.test"},{"name":"RUUM_KUBE_EGRESS_CONTROL","value":"ruum-egress-control:3129"}]}]}}}}'
+PODS='{"items":[{"metadata":{"name":"ruum-i-x-1"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true}]}}]}'
+PAGE='{"app":"ruum-node22-egress","dependency":true,"fetch":{"status":200},"declared":{"status":200},"undeclared":{"status":403,"deny":"allow"},"metadata":{"status":403,"deny":"allow"}}'
+setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" >"$S/pods"; echo "$PAGE" >"$S/page"; echo service/ruum-egress-control >"$S/control"; echo 0 >"$S/build-rc"; printf 'PASS a build %s\n' 1 2 3 4 5 >"$S/build"; }
+run() { # run [VAR=VALUE...]
+  RC=0
+  OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" FAKE_PORT="$PORT" FAKE_T="$T" FAKE_A="$A" KUBE_READ_PAUSE=0 KUBE_READ_TRIES=2 \
+    RUUM_EGRESS_WAKE_WAIT=0 RUUM_EGRESS_HOST=node22.team.apps.test RUUM_EGRESS_APP_HOST=egress.team.apps.test "$@" bash "$CHECK" 2>&1)" || RC=$?
+  # Never the credential, whatever happens.
+  [[ "$OUT" != *"${CRED#*:}"* ]] || bad "egress-check: the output holds the credential"
+}
+code() { [[ $RC == "$1" ]] && ok "egress-check: $2" || { bad "egress-check: $2 (exit $RC, want $1)"; sed 's/^/     /' <<<"$OUT"; }; }
+has() { [[ "$OUT" == *"$1"* ]] && ok "egress-check: $2" || { bad "egress-check: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT"; }; }
+
+echo "== egress-check.sh"
+setup good
+run
+code 0 "a proxy that keeps the rules passes"
+grep -qx 'egress-check: all checks passed' <<<"$OUT" && ok "egress-check: prints the line that release.sh wants" || bad "egress-check: no success line"
+[[ "$(grep -c '^PASS ' <<<"$OUT")" == 18 ]] && ok "egress-check: 18 checks" || { bad "egress-check: $(grep -c '^PASS ' <<<"$OUT") PASS lines, want 18"; echo "$OUT"; }
+setup noapp
+run RUUM_EGRESS_APP_HOST=
+code 0 "without the person's app the rest passes"
+has "egress-check: all checks passed (app path BLOCKED)" "says that the app path was not tested"
+setup off
+jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
+: >"$S/control"
+run
+code 0 "the internet turned off in the chart is no failure"
+has "egress-check: the internet of apps and builds is off" "says that it is off"
+setup offbyhand
+cp "$TMP/off/server" "$S/server"
+run
+code 1 "the internet turned off by hand under a chart that has it on fails"
+setup badbuild
+printf 'Error: build-check: the build failed: the build exited with code 1: npm error 407\n' >"$S/build"
+echo 1 >"$S/build-rc"
+run
+code 1 "a build that cannot install its dependency fails, also when every old app works"
+has "npm error 407" "shows why the build failed"
+setup shortbuild
+printf 'PASS a build 1\n' >"$S/build"
+run
+code 1 "a check build with fewer proofs fails"
+setup lostbuild
+printf 'Unable to connect to the server: EOF\n' >"$S/build"
+echo 1 >"$S/build-rc"
+run
+code 2 "a check build that lost the tunnel is no check result"
+setup openaddress
+run FAKE_PORT="$(cat "$TMP/port")" FAKE_STANDIN=127.0.0.1
+code 1 "a copied credential that works from another pod fails"
+has "FAIL egress: another pod gets nothing with the app's credential: got '200 -', want '403 unknown_source'" "names the copied credential"
+setup nocred
+run FAKE_NO_CRED=1
+code 1 "an app without a credential fails (nothing is proven)"
+has "has a proxy credential" "names the missing credential"
+setup nopod
+echo '{"items":[]}' >"$S/pods"
+run
+code 1 "no running sandbox fails"
+setup wide
+jq -c '.undeclared = {status: 200}' <<<"$PAGE" >"$S/page"
+run
+code 1 "an undeclared host that opens fails"
+has "an undeclared host is refused: got '200 null', want '403 allow'" "names the undeclared host"
+setup nodep
+jq -c '.dependency = false' <<<"$PAGE" >"$S/page"
+run
+code 1 "an app without its dependency fails"
+setup noread
+rm "$S/server"
+run
+code 2 "a cluster that cannot be read is no check result"
+has "egress-check: INCOMPLETE" "says incomplete"
+[[ $failed == 0 ]] && echo "egress-check: all passed"
+exit "$failed"

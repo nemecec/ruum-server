@@ -3,26 +3,42 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 
+use crate::limits::LookupPermit;
+
 #[async_trait]
 pub trait Resolver: Send + Sync {
-    /// Every address of a name. The proxy calls it once per request.
-    async fn resolve(&self, name: &str) -> io::Result<Vec<IpAddr>>;
+    /// Every address of a name. The proxy calls it once per request. `permit` is dropped only
+    /// when the lookup has ended, also when nobody waits for it any more.
+    async fn resolve(&self, name: &str, permit: LookupPermit) -> io::Result<Vec<IpAddr>>;
 }
 
-/// The system resolver (`getaddrinfo` through tokio).
+/// The system resolver (`getaddrinfo` on a thread of tokio's blocking pool). A request that no
+/// longer waits leaves its thread behind until `getaddrinfo` returns, so the thread holds the
+/// permit (RUNTIME-6). The name is absolute (a final dot): the pod's search list, which leads to
+/// the cluster's own names, is never tried.
 pub struct SystemResolver;
 
 #[async_trait]
 impl Resolver for SystemResolver {
-    async fn resolve(&self, name: &str) -> io::Result<Vec<IpAddr>> {
-        let addrs = tokio::net::lookup_host((name, 0)).await?;
-        Ok(addrs.map(|a| a.ip()).collect())
+    async fn resolve(&self, name: &str, permit: LookupPermit) -> io::Result<Vec<IpAddr>> {
+        let name = absolute(name);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let addrs = (name.as_str(), 0u16).to_socket_addrs()?;
+            Ok(addrs.map(|a| a.ip()).collect())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
+}
+
+fn absolute(name: &str) -> String {
+    format!("{}.", name.trim_end_matches('.'))
 }
 
 /// A resolver with answers set by a test. Each name has a sequence of answers: a call takes the
@@ -58,7 +74,7 @@ impl FakeResolver {
 
 #[async_trait]
 impl Resolver for FakeResolver {
-    async fn resolve(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+    async fn resolve(&self, name: &str, _permit: LookupPermit) -> io::Result<Vec<IpAddr>> {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         *g.calls.entry(name.to_string()).or_default() += 1;
         let Some(q) = g.answers.get_mut(name) else {
@@ -70,5 +86,16 @@ impl Resolver for FakeResolver {
             q.front().cloned().unwrap_or_default()
         };
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_absolute() {
+        assert_eq!(absolute("registry.npmjs.org"), "registry.npmjs.org.");
+        assert_eq!(absolute("registry.npmjs.org."), "registry.npmjs.org.");
     }
 }

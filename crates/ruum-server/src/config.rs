@@ -242,11 +242,13 @@ impl GallerySettings {
 /// - `RUUM_REGISTRY`: the registry the nodes pull app images from (`host:port`); without it
 ///   every app image is `image_not_found` (fails closed);
 /// - `RUUM_KUBE_EGRESS_PROXY`: the egress proxy's Service as `host:port` (the sandboxes' only
-///   way out). `RUUM_KUBE_EGRESS_CONTROL` and `RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE` (the
-///   control listener, where the driver would register each pod's address, backlog I6-2) are
-///   refused until backlog S-86 is fixed (a registration can outlive its pod without a record,
-///   and after an address is reused the proxy names the wrong app; Kimi run 15, I6-1 finding
-///   3). Without them no pod is registered and the proxy refuses every sandbox (fails closed);
+///   way out). `RUUM_KUBE_EGRESS_CONTROL` (card EGRESS-1): the proxies' control listener as
+///   `host:port`, where the driver and the builder register each pod's address. It speaks only
+///   TLS with a certificate on both sides, so it is set together with
+///   `RUUM_KUBE_EGRESS_CONTROL_CA_FILE` (the authority of the proxies' certificate),
+///   `RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE` (this server's certificate and key, both PEM) and
+///   `RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE`. Without them no pod is registered and the proxy
+///   refuses every sandbox and build (fails closed): that is how to turn the internet off;
 /// - `RUUM_KUBE_INTERNAL_GATEWAY` (card RT-DEPLOY, backlog T-253): the runtime API's Service as
 ///   `host:port` (the internal gateway at `ruum.internal`). The driver writes its address into
 ///   the `/etc/hosts` of a sandbox that calls or serves a bound API, under `ruum.internal` and
@@ -278,6 +280,16 @@ pub enum RuntimeSettings {
     Kubernetes(Box<KubeSettings>),
 }
 
+/// The control listener of the egress proxies ([`RuntimeSettings`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressControl {
+    /// `host:port`.
+    pub address: String,
+    pub token_file: PathBuf,
+    pub ca_file: PathBuf,
+    pub client_file: PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KubeSettings {
     pub api_url: String,
@@ -289,8 +301,8 @@ pub struct KubeSettings {
     pub egress_proxy: Option<(String, u16)>,
     /// `RUUM_KUBE_INTERNAL_GATEWAY` (card RT-DEPLOY): the runtime API's Service.
     pub internal_gateway: Option<(String, u16)>,
-    pub egress_control: Option<String>,
-    pub egress_control_token_file: Option<PathBuf>,
+    /// `RUUM_KUBE_EGRESS_CONTROL` and its files (card EGRESS-1); `None`: no internet.
+    pub egress_control: Option<EgressControl>,
     pub split_log_streams: bool,
     pub record_key_file: PathBuf,
     pub supervisor_image: String,
@@ -537,27 +549,35 @@ impl RuntimeSettings {
         };
         let egress_proxy = service_at("RUUM_KUBE_EGRESS_PROXY")?;
         let internal_gateway = service_at("RUUM_KUBE_INTERNAL_GATEWAY")?;
-        let egress_control = get("RUUM_KUBE_EGRESS_CONTROL");
-        // The control token never crosses a network in clear: a Unix socket only, until the
-        // listener has authenticated TLS (backlog I6-2).
-        if let Some(c) = &egress_control {
-            anyhow::ensure!(
-                c.starts_with("unix:/"),
-                "RUUM_KUBE_EGRESS_CONTROL must be a Unix socket (unix:/path)"
-            );
-        }
-        let egress_control_token_file =
-            get("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE").map(PathBuf::from);
-        anyhow::ensure!(
-            egress_control.is_some() == egress_control_token_file.is_some(),
-            "RUUM_KUBE_EGRESS_CONTROL and RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE are set together"
-        );
-        // Not before S-86 is fixed (Kimi run 15, I6-1 finding 3): a registration that outlives
-        // its pod with no record names the wrong app once the address is reused.
-        anyhow::ensure!(
-            egress_control.is_none(),
-            "RUUM_KUBE_EGRESS_CONTROL is refused until backlog S-86 is fixed (an egress registration can outlive its pod); leave it unset, the proxy then refuses every sandbox"
-        );
+        // `host:port` and nothing else: there is no form without TLS, so the control token never
+        // crosses a network in clear.
+        let egress_control = match (
+            service_at("RUUM_KUBE_EGRESS_CONTROL")?,
+            get("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE"),
+            get("RUUM_KUBE_EGRESS_CONTROL_CA_FILE"),
+            get("RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE"),
+        ) {
+            (None, None, None, None) => None,
+            (Some((host, port)), Some(token), Some(ca), Some(client)) => {
+                anyhow::ensure!(
+                    !host.contains(['/', ':']) || host.parse::<std::net::Ipv6Addr>().is_ok(),
+                    "RUUM_KUBE_EGRESS_CONTROL is host:port, without a scheme (it is always TLS)"
+                );
+                anyhow::ensure!(
+                    egress_proxy.is_some(),
+                    "RUUM_KUBE_EGRESS_CONTROL needs RUUM_KUBE_EGRESS_PROXY"
+                );
+                Some(EgressControl {
+                    address: format!("{host}:{port}"),
+                    token_file: token.into(),
+                    ca_file: ca.into(),
+                    client_file: client.into(),
+                })
+            }
+            _ => anyhow::bail!(
+                "RUUM_KUBE_EGRESS_CONTROL, RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE, RUUM_KUBE_EGRESS_CONTROL_CA_FILE and RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE are set together"
+            ),
+        };
         let split_log_streams = match get("RUUM_KUBE_SPLIT_LOG_STREAMS").as_deref() {
             None | Some("off") => false,
             Some("on") => true,
@@ -644,7 +664,6 @@ impl RuntimeSettings {
             egress_proxy,
             internal_gateway,
             egress_control,
-            egress_control_token_file,
             split_log_streams,
             record_key_file,
             supervisor_image,
@@ -993,22 +1012,62 @@ mod tests {
             &[("RUUM_KUBE_RUNTIME_CLASS_OVERHEAD", "memory")][..],
             // Credentials never in clear (Kimi review of I6-1, finding 9).
             &[("RUUM_KUBE_API_URL", "http://kubernetes.default.svc")][..],
-            &[
-                ("RUUM_KUBE_EGRESS_CONTROL", "http://ruum-egress:3129"),
-                ("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE", "/run/t"),
-            ][..],
-            // Not before S-86 is fixed (Kimi run 15, I6-1 finding 3), even on a Unix socket.
-            &[
-                (
-                    "RUUM_KUBE_EGRESS_CONTROL",
-                    "unix:/run/ruum-egress/control.sock",
-                ),
-                ("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE", "/run/t"),
-            ][..],
         ] {
             let mut all = base.to_vec();
             all.extend_from_slice(bad);
             assert!(runtime(&all).is_err(), "{bad:?}");
         }
+    }
+
+    /// Card EGRESS-1: the internet is off without the control settings, and there is no way to
+    /// set them without TLS on both sides.
+    #[test]
+    fn egress_control_is_off_or_complete() {
+        let base = [
+            ("RUUM_RUNTIME_DRIVER", "kubernetes"),
+            ("RUUM_KUBE_RECORD_KEY_FILE", "/run/k"),
+            (
+                "RUUM_KUBE_SUPERVISOR_IMAGE",
+                "ghcr.io/x/s@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            ),
+            ("RUUM_KUBE_SUPERVISOR_SERVICE", "s.ruum.svc:8091"),
+            ("RUUM_KUBE_SUPERVISOR_LISTEN", "0.0.0.0:8091"),
+            ("RUUM_KUBE_SUPERVISOR_NETWORK", "tls"),
+            ("RUUM_KUBE_EGRESS_PROXY", "p.ruum.svc:3128"),
+        ];
+        let control = |all: &[(&str, &str)]| match runtime(all) {
+            Ok(RuntimeSettings::Kubernetes(k)) => Ok(k.egress_control),
+            Ok(RuntimeSettings::Memory) => panic!("not kubernetes"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(control(&base), Ok(None));
+        let full = [
+            ("RUUM_KUBE_EGRESS_CONTROL", "c.ruum.svc:3129"),
+            ("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE", "/run/t"),
+            ("RUUM_KUBE_EGRESS_CONTROL_CA_FILE", "/run/ca"),
+            ("RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE", "/run/c"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| [&base[..], extra].concat();
+        let got = control(&with(&full)).unwrap().unwrap();
+        assert_eq!(got.address, "c.ruum.svc:3129");
+        for missing in 0..full.len() {
+            let mut some = full.to_vec();
+            some.remove(missing);
+            assert!(
+                control(&with(&some)).is_err(),
+                "without {}",
+                full[missing].0
+            );
+        }
+        for plain in ["http://c.ruum.svc:3129", "unix:/run/c.sock", "c.ruum.svc"] {
+            let mut bad = full;
+            bad[0].1 = plain;
+            assert!(control(&with(&bad)).is_err(), "{plain}");
+        }
+        let no_proxy: Vec<_> = with(&full)
+            .into_iter()
+            .filter(|(n, _)| *n != "RUUM_KUBE_EGRESS_PROXY")
+            .collect();
+        assert!(control(&no_proxy).is_err());
     }
 }

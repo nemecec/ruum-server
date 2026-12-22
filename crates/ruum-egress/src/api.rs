@@ -1,5 +1,6 @@
 //! The control interface of the egress proxy: the request and response types of the control
-//! listener (`PUT /v1/networks/{id}`, `DELETE /v1/networks/{id}`, `GET /v1/usage`), and the deny
+//! listener (`PUT /v1/networks/{id}`, `DELETE /v1/networks/{id}`, `GET /v1/usage`,
+//! `GET /v1/status`), and the deny
 //! answer of the proxy listener. The runtime driver's `EgressRegistry` client (card R-2a) uses
 //! these types. The crate README describes the interface.
 //!
@@ -15,6 +16,15 @@ pub const DENY_HEADER: &str = "X-Ruum-Egress-Deny";
 
 /// The path prefix of the network registrations: `PUT` and `DELETE` on `{NETWORKS_PATH}/{id}`.
 pub const NETWORKS_PATH: &str = "/v1/networks";
+
+/// The path of the proxy's state: `GET` gives a [`ProxyStatus`].
+pub const STATUS_PATH: &str = "/v1/status";
+
+/// The user name of the proxy credential. The proxy checks only the password.
+pub const CREDENTIAL_USER: &str = "ruum";
+
+/// The longest lease of a registration, in seconds.
+pub const MAX_LEASE_SECS: u64 = 3600;
 
 /// The path of the byte counters: `GET` drains them.
 pub const USAGE_PATH: &str = "/v1/usage";
@@ -73,6 +83,28 @@ pub struct NetworkRegistration {
     /// higher value is lowered to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// The SHA-256 (64 hex characters) of the credential that every request of this network must
+    /// carry (`Proxy-Authorization: Basic`, the password). An address goes to another pod as soon
+    /// as its pod ends, so on Kubernetes the address alone does not name the app (backlog I6-17).
+    /// Absent: the network alone identifies the app (a Docker network, which only its own
+    /// containers join). Required on the TLS control listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_sha256: Option<String>,
+    /// The registration ends by itself this many seconds after its last `PUT` (1 to
+    /// [`MAX_LEASE_SECS`]), so one that nobody knows of any more goes away (backlog S-86).
+    /// Absent: it stays until its `DELETE`. Required on the TLS control listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_secs: Option<u64>,
+}
+
+/// The answer of `GET /v1/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    /// New at each start of the proxy: a caller that sees another value registers every network
+    /// again.
+    pub instance: Uuid,
+    /// The registrations it holds.
+    pub networks: usize,
 }
 
 /// Per-identity limits. Every field is optional; an absent field keeps the proxy's default.
@@ -120,7 +152,7 @@ pub struct UsageEntry {
     pub bytes_down: u64,
     /// Tunnels opened in this hour.
     pub tunnels: u64,
-    /// Requests refused in this hour (any deny reason but `unknown_source`).
+    /// Requests refused in this hour (any deny reason but `unknown_source` and `credential`).
     pub denied: u64,
 }
 
@@ -138,7 +170,8 @@ pub struct ApiError {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorBody {
-    /// `unauthorized`, `invalid_request`, `subnet_overlap`, `too_many_networks`, `not_found`.
+    /// `unauthorized`, `invalid_request`, `subnet_overlap`, `too_many_networks`, `wrong_tenant`,
+    /// `not_found`.
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,8 +193,11 @@ pub enum DenyReason {
     Method,
     /// The source address is in no registered network.
     UnknownSource,
-    /// A limit of the identity (tunnels at once or the connection rate).
+    /// A limit of the identity (tunnels at once or the connection rate) or of its tenant (open
+    /// connections, name lookups).
     Limit,
+    /// The network needs a credential, and the request has none or another one (`407`).
+    Credential,
 }
 
 impl DenyReason {
@@ -173,6 +209,7 @@ impl DenyReason {
             DenyReason::Method => "method",
             DenyReason::UnknownSource => "unknown_source",
             DenyReason::Limit => "limit",
+            DenyReason::Credential => "credential",
         }
     }
 
@@ -184,14 +221,17 @@ impl DenyReason {
             "method" => DenyReason::Method,
             "unknown_source" => DenyReason::UnknownSource,
             "limit" => DenyReason::Limit,
+            "credential" => DenyReason::Credential,
             _ => return None,
         })
     }
 
-    /// The status line of the refusal: `405` for a method, `403` for every other reason.
+    /// The status line of the refusal: `405` for a method, `407` for the credential, `403` for
+    /// every other reason.
     pub fn status(self) -> u16 {
         match self {
             DenyReason::Method => 405,
+            DenyReason::Credential => 407,
             _ => 403,
         }
     }

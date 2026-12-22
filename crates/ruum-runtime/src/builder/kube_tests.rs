@@ -827,3 +827,103 @@ fn the_settings_are_checked() {
         "another base pin is refused"
     );
 }
+
+/// The registrations of a build; the first `refuse` of them fail.
+#[derive(Default)]
+struct Registry {
+    seen: Mutex<Vec<EgressNetwork>>,
+    gone: Mutex<Vec<(String, Option<TenantId>)>>,
+    held: tokio::sync::Notify,
+    refuse: AtomicBool,
+}
+
+#[async_trait]
+impl EgressRegistry for Registry {
+    async fn register(&self, n: &EgressNetwork) -> Result<(), RuntimeError> {
+        if self.seen.lock().unwrap().is_empty() {
+            self.held.notified().await;
+        }
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(crate::egress::unavailable("is away", "a test"));
+        }
+        self.seen.lock().unwrap().push(n.clone());
+        Ok(())
+    }
+    async fn unregister(&self, n: &str, t: Option<TenantId>) -> Result<(), RuntimeError> {
+        self.gone.lock().unwrap().push((n.to_owned(), t));
+        Ok(())
+    }
+}
+
+/// Card EGRESS-1: a build reaches the npm registry and nothing else, with a credential of its
+/// own; it gets its source only once it is registered, so `npm ci` is never refused; and the
+/// registration is renewed while the build runs.
+#[tokio::test]
+async fn a_build_starts_once_its_internet_is_open() {
+    let (f, api) = fake().await;
+    let mut c = cfg(&api);
+    c.egress_renew = Duration::from_millis(300);
+    let registry = Arc::new(Registry::default());
+    let b = KubeBuilder::new(c, Arc::new(MemoryUsage::new()), registry.clone()).unwrap();
+    let b = Arc::new(b);
+    let given = input(archive(None));
+    let tenant = given.identity.tenant;
+    let task = {
+        let b = b.clone();
+        tokio::spawn(async move { b.build(given).await })
+    };
+    let (build, token, pod) = wait_pod(&f).await;
+    // The pod runs, the proxy has not answered yet.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let early = b.channel_source(&build, &token, ip()).await;
+    assert_eq!(early.unwrap_err(), ChannelRefusal::Unavailable);
+    registry.held.notify_one();
+    let mut source = b.channel_source(&build, &token, ip()).await;
+    for _ in 0..100 {
+        if source.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        source = b.channel_source(&build, &token, ip()).await;
+    }
+    source.expect("the source once the build is registered");
+    let first = registry.seen.lock().unwrap()[0].clone();
+    assert_eq!(first.allow, Some(vec!["registry.npmjs.org".to_owned()]));
+    assert_eq!(first.subnet, format!("{POD_IP}/32"));
+    let credential = first.credential.clone().unwrap();
+    let url = credential.proxy_url("ruum-egress", 3128);
+    // The credential comes with the source, never in the pod's object (Kimi review of EGRESS-1,
+    // finding 5).
+    assert_eq!(b.channel_proxy(&build), Some(url));
+    let secret = credential.expose().to_owned();
+    assert!(!pod.to_string().contains(&secret), "the pod holds it");
+    let plain = Some("http://ruum-egress:3128".to_owned());
+    assert_eq!(env_of(&pod, "HTTPS_PROXY"), plain);
+    assert!(BUILD_SCRIPT.contains(&format!("res.headers['{PROXY_HEADER}']")));
+    // A renewal that fails ends nothing; the next one goes through.
+    registry.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!task.is_finished(), "a failed renewal ended the build");
+    registry.refuse.store(false, Ordering::SeqCst);
+    let had = registry.seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let seen = registry.seen.lock().unwrap();
+        assert!(seen.len() > had, "no renewal");
+        assert!(seen.iter().all(|n| *n == first), "the same registration");
+    }
+    // A script that prints its environment does not put the credential into the messages.
+    use base64::Engine;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("ruum:{secret}"));
+    *f.log.lock().unwrap() =
+        format!("npm error\nHTTPS_PROXY=http://ruum:{secret}@ruum-egress:3128\nBasic {basic}\n");
+    set_status(&f, json!({ "phase": "Failed", "podIP": POD_IP }));
+    let e = task.await.unwrap().unwrap_err().to_string();
+    assert!(
+        e.contains("npm error") && e.contains("<hidden secret>"),
+        "{e}"
+    );
+    assert!(!e.contains(&secret) && !e.contains(&basic), "{e}");
+    let gone = registry.gone.lock().unwrap().clone();
+    assert_eq!(gone, [(first.network.clone(), Some(tenant))]);
+}

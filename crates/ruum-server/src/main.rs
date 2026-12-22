@@ -15,6 +15,9 @@
 //! `ruum-server storage-check` writes and reads back one blob chunk and one static file with
 //! the server's object storage settings and exits (card S3-EP, see `wiring::storage_check`).
 //!
+//! `ruum-server build-check` runs one build pod with an npm dependency through the egress proxy
+//! and exits (card EGRESS-1, see `wiring::build_check`).
+//!
 //! `ruum-server registry-sweep [<tenant>]` sweeps the app images of one tenant (or of every
 //! tenant) now and exits: the step of an erasure request that cannot wait for the next sweep
 //! (card REG-CAP, see `ruum_core::apps::image_gc`). Only the form with a tenant erases the
@@ -62,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     let mut migrate_only = false;
     let mut telemetry_only = false;
     let mut storage_check = false;
+    let mut build_check = false;
     let mut erasure = None;
     let mut registry_sweep: Option<Option<ruum_core::TenantId>> = None;
     let mut image_heal: Option<(ruum_core::TenantId, ruum_core::NodeId, Option<String>)> = None;
@@ -79,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         }
         [cmd] if cmd == "telemetry" => telemetry_only = true,
         [cmd] if cmd == "storage-check" => storage_check = true,
+        [cmd] if cmd == "build-check" => build_check = true,
         // The sweep of app images now (card REG-CAP; the runbook of an erasure request).
         [cmd] if cmd == "registry-sweep" => registry_sweep = Some(None),
         [cmd, tenant] if cmd == "registry-sweep" => {
@@ -94,12 +99,16 @@ async fn main() -> anyhow::Result<()> {
             image_heal = Some((tenant.parse()?, app.parse()?, Some(host.clone())));
         }
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check <host>]]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | build-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check <host>]]"
         ),
     }
     if storage_check {
         // Object storage only, with the server's settings (card S3-EP, see wiring.rs).
         return wiring::storage_check().await;
+    }
+    if build_check {
+        // One build pod, no database (card EGRESS-1, see wiring.rs).
+        return wiring::build_check().await;
     }
 
     // RUUM_MIGRATE=false without DATABASE_URL refuses to start (Kimi review of O-25, finding 6).

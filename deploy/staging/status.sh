@@ -58,6 +58,12 @@ if [[ "${1:-}" == --checks ]]; then
   bash "$STG_HERE/tool.sh" env RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY:-}" RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
     RUUM_RTAPI_CALLER_HOST="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)" \
     bash "$STG_HERE/ops/runtime-api-check.sh" || true
+  # The internet of apps and builds (card EGRESS-1): an app's own credential opens a public host,
+  # its address alone, another pod, the platform's addresses and an undeclared host are refused.
+  # STG_SMOKE_EGRESS_HOST is the host of testapps/node22-egress (a host name, not a secret).
+  bash "$STG_HERE/tool.sh" env RUUM_EGRESS_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
+    RUUM_EGRESS_APP_HOST="$(rtapi_setting STG_SMOKE_EGRESS_HOST)" \
+    bash "$STG_HERE/ops/egress-check.sh" || true
   # The report handoff across the two gateway replicas (card GW-SHARED, backlog T-326): a code
   # of one pod works once on the other, both orders, and a frame gets none. STG_SMOKE_REPORT_HOST
   # is the host of a public live app (a host name, not a secret); without it the check SKIPs.

@@ -503,7 +503,7 @@ pub fn kube_driver(
     pool: Option<sqlx::PgPool>,
 ) -> anyhow::Result<Option<Arc<ruum_runtime::KubeDriver>>> {
     use ruum_core::runtime::{Route, SecretValue};
-    use ruum_runtime::{EgressRegistry, HttpEgressRegistry, KubeConfig, NoEgress, SharedService};
+    use ruum_runtime::{KubeConfig, SharedService};
     let crate::config::RuntimeSettings::Kubernetes(k) = settings else {
         return Ok(None);
     };
@@ -567,22 +567,7 @@ pub fn kube_driver(
             },
         );
     }
-    let egress: Arc<dyn EgressRegistry> = match (&k.egress_control, &k.egress_control_token_file) {
-        (Some(control), Some(file)) => {
-            let token = std::fs::read_to_string(file)
-                .with_context(|| format!("cannot read {}", file.display()))?;
-            Arc::new(HttpEgressRegistry::new(
-                control,
-                SecretValue::new(token.trim_end_matches(['\r', '\n'])),
-            )?)
-        }
-        _ => {
-            tracing::warn!(
-                "the runtime driver has no egress control listener (RUUM_KUBE_EGRESS_CONTROL, backlog I6-2): no sandbox is registered, so the egress proxy refuses every sandbox (fails closed)"
-            );
-            Arc::new(NoEgress)
-        }
-    };
+    let egress = egress_registry(k)?;
     if k.registry.is_none() {
         tracing::warn!(
             "the runtime driver has no registry (RUUM_REGISTRY): every app image is image_not_found"
@@ -619,51 +604,12 @@ pub fn kube_driver(
     );
     // The node22 builder on Kubernetes (card I6-13), with the build channel of this process.
     if let Some(b) = &k.builder {
-        let key = cfg_record_key(&key)?;
-        let identity = ruum_runtime::kube::tls::SupervisorTls::derive(&key)
-            .map_err(|e| anyhow::anyhow!("the build channel's TLS: {e}"))?;
         let password = push_password
             .clone()
             .context("the builder's push password")?;
-        let mut bc = ruum_runtime::builder::kube::KubeBuilderConfig::new(
-            &k.api_url,
-            k.registry.as_deref().unwrap_or_default(),
-            &b.registry_url,
-            &b.channel_service.0,
-            b.channel_service.1,
-            ruum_runtime::builder::kube::ChannelTls {
-                cert_der: identity.cert_der.clone(),
-                pin: identity.pin.clone(),
-            },
-        );
-        bc.token_file = k.token_file.clone();
-        bc.ca_file = k.ca_file.clone();
-        bc.namespace = b.namespace.clone();
-        bc.runtime_class = k.runtime_class.clone();
-        bc.node_arch = k.node_arch.clone();
-        bc.credential = Some(ruum_runtime::RegistryCredential {
-            username: b.push_user.clone(),
-            password,
-        });
-        if let Some(n) = b.output_max {
-            bc.output_max = n;
-        }
+        let (bc, identity) = builder_config(k, b, &key, password)?;
         let output_max = bc.output_max;
-        if let Some(n) = b.max_parallel {
-            bc.max_parallel = n;
-            bc.per_tenant = bc.per_tenant.min(n);
-        }
-        if let Some(n) = b.tenant_max {
-            bc.per_tenant = n;
-        }
         let max_parallel = u32::try_from(bc.max_parallel).unwrap_or(u32::MAX);
-        if let Some((host, port)) = &k.egress_proxy {
-            bc.egress_proxy = Some(SharedService {
-                address: host.clone(),
-                alias: "ruum-egress".to_owned(),
-                port: *port,
-            });
-        }
         let builder = Arc::new(
             ruum_runtime::builder::kube::KubeBuilder::new(
                 bc,
@@ -891,6 +837,144 @@ pub async fn check_object_storage() -> anyhow::Result<()> {
         tracing::info!(bucket = %st.bucket, url = %st.bucket_url(), "object storage: the static bucket answers");
     }
     Ok(())
+}
+
+/// The registry of apps and builds at the egress proxies' control port (card EGRESS-1), or none:
+/// then nothing is registered and the proxies refuse every pod.
+fn egress_registry(
+    k: &crate::config::KubeSettings,
+) -> anyhow::Result<Arc<dyn ruum_runtime::EgressRegistry>> {
+    use ruum_core::runtime::SecretValue;
+    use ruum_runtime::{NoEgress, TlsEgressRegistry};
+    Ok(match &k.egress_control {
+        Some(c) => {
+            let read = |file: &std::path::Path| {
+                std::fs::read_to_string(file)
+                    .with_context(|| format!("cannot read {}", file.display()))
+            };
+            let token = read(&c.token_file)?;
+            tracing::info!(control = %c.address, "apps and builds reach the internet through the egress proxy (card EGRESS-1)");
+            Arc::new(TlsEgressRegistry::new(
+                &c.address,
+                SecretValue::new(token.trim_end_matches(['\r', '\n'])),
+                read(&c.ca_file)?.as_bytes(),
+                read(&c.client_file)?.as_bytes(),
+            )?)
+        }
+        None => {
+            tracing::warn!(
+                "the runtime driver has no egress control listener (RUUM_KUBE_EGRESS_CONTROL): no sandbox and no build is registered, so the egress proxy refuses them all (fails closed)"
+            );
+            Arc::new(NoEgress)
+        }
+    })
+}
+
+/// The settings of the Kubernetes builder (card I6-13) and the TLS identity of its build channel.
+fn builder_config(
+    k: &crate::config::KubeSettings,
+    b: &crate::config::BuildSettings,
+    key: &str,
+    password: ruum_core::runtime::SecretValue,
+) -> anyhow::Result<(
+    ruum_runtime::builder::kube::KubeBuilderConfig,
+    ruum_runtime::kube::tls::SupervisorTls,
+)> {
+    use ruum_runtime::SharedService;
+    let key = cfg_record_key(key)?;
+    let identity = ruum_runtime::kube::tls::SupervisorTls::derive(&key)
+        .map_err(|e| anyhow::anyhow!("the build channel's TLS: {e}"))?;
+    let mut bc = ruum_runtime::builder::kube::KubeBuilderConfig::new(
+        &k.api_url,
+        k.registry.as_deref().unwrap_or_default(),
+        &b.registry_url,
+        &b.channel_service.0,
+        b.channel_service.1,
+        ruum_runtime::builder::kube::ChannelTls {
+            cert_der: identity.cert_der.clone(),
+            pin: identity.pin.clone(),
+        },
+    );
+    bc.token_file = k.token_file.clone();
+    bc.ca_file = k.ca_file.clone();
+    bc.namespace = b.namespace.clone();
+    bc.runtime_class = k.runtime_class.clone();
+    bc.node_arch = k.node_arch.clone();
+    bc.credential = Some(ruum_runtime::RegistryCredential {
+        username: b.push_user.clone(),
+        password,
+    });
+    if let Some(n) = b.output_max {
+        bc.output_max = n;
+    }
+    if let Some(n) = b.max_parallel {
+        bc.max_parallel = n;
+        bc.per_tenant = bc.per_tenant.min(n);
+    }
+    if let Some(n) = b.tenant_max {
+        bc.per_tenant = n;
+    }
+    if let Some((host, port)) = &k.egress_proxy {
+        bc.egress_proxy = Some(SharedService {
+            address: host.clone(),
+            alias: "ruum-egress".to_owned(),
+            port: *port,
+        });
+    }
+    Ok((bc, identity))
+}
+
+/// The port of the build channel of `ruum-server build-check`, beside the serving process's own.
+const CHECK_CHANNEL_PORT: u16 = 8098;
+
+/// `ruum-server build-check` (card EGRESS-1; `ops/egress-check.sh` runs it in a server pod): one
+/// build pod with a real npm dependency, made as every build pod, registered at the egress proxy,
+/// and with a channel of this process. Prints one PASS line per proof. No image is pushed.
+pub async fn build_check() -> anyhow::Result<()> {
+    let settings = crate::config::RuntimeSettings::from_env()?;
+    let crate::config::RuntimeSettings::Kubernetes(k) = &settings else {
+        anyhow::bail!("build-check needs RUUM_RUNTIME_DRIVER=kubernetes");
+    };
+    let b = k
+        .builder
+        .as_ref()
+        .context("build-check needs the builder (RUUM_BUILDER)")?;
+    let read = |file: &std::path::Path| {
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
+    };
+    let password = read(&b.push_password_file)?;
+    let password = ruum_core::runtime::SecretValue::new(password.trim_end_matches(['\r', '\n']));
+    let (mut bc, identity) = builder_config(k, b, &read(&k.record_key_file)?, password)?;
+    bc.channel_port = CHECK_CHANNEL_PORT;
+    let builder = Arc::new(
+        ruum_runtime::builder::kube::KubeBuilder::new(
+            bc,
+            Arc::new(ruum_core::runtime::MemoryUsage::new()),
+            egress_registry(k)?,
+        )
+        .map_err(|e| anyhow::anyhow!("the Kubernetes builder: {e}"))?,
+    );
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", CHECK_CHANNEL_PORT))
+        .await
+        .context("the channel of build-check (another check runs?)")?;
+    let channel = tokio::spawn(crate::supervisor::serve(
+        listener,
+        crate::build_channel::router(builder.clone()),
+        crate::build_channel::caps(),
+        Some(crate::supervisor::tls_acceptor(&identity)?),
+        std::future::pending(),
+    ));
+    let proved = builder.check().await;
+    channel.abort();
+    match proved {
+        Ok(lines) => {
+            for line in lines {
+                println!("PASS {line}");
+            }
+            Ok(())
+        }
+        Err(e) => anyhow::bail!("build-check: {e}"),
+    }
 }
 
 /// `ruum-server storage-check` (card S3-EP; `ops/status-steps.sh --checks` runs it in the

@@ -238,6 +238,7 @@ pub async fn create_network(
             subnet,
             identity: input.identity,
             allow: Some(cfg.npm_hosts.clone()),
+            credential: None,
         })
         .await?;
     Ok(BuildNetwork {
@@ -263,7 +264,7 @@ pub async fn remove_network(
     if let Some(id) = &registered {
         let mut done = false;
         for attempt in 0..3u32 {
-            match egress.unregister(id).await {
+            match egress.unregister(id, None).await {
                 Ok(()) => {
                     done = true;
                     break;

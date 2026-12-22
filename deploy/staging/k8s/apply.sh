@@ -78,7 +78,7 @@ for n in SCW_BACKUP_ACCESS_KEY SCW_BACKUP_SECRET_KEY HETZNER_S3_ACCESS_KEY HETZN
   STG_SPICEDB_PRESHARED_KEY STG_RUUM_TOKEN_SIGNING_KEY STG_RUUM_CONTENT_SIGNING_KEY \
   STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_NATS_RUUM_PASSWORD STG_ALLOWED_EMAILS \
   SCW_DEFAULT_PROJECT_ID SCW_SMTP_SECRET_KEY \
-  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
+  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_CONTROL_CA STG_EGRESS_CONTROL_PROXY STG_EGRESS_CONTROL_CLIENT STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
   [[ -n "${!n:-}" ]] || die "$n is missing (secrets-push.sh sends it; steps.sh platform computes STG_EGRESS_DENY)"
 done
 # EGRESS_DENY of the egress proxy: comma-separated addresses or CIDR prefixes, nothing else.
@@ -569,6 +569,29 @@ if [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" && -n "${STG_REGISTRY_PUSH_PASSWORD:-
     log "STG_REGISTRY_SWEEP_PASSWORD is missing: node22 deployments stay off (run deploy/staging/secrets-init.sh and secrets-push.sh, card REG-CAP)"
   fi
 fi
+# The certificates of the egress control port (card EGRESS-1; secrets-init.sh made all three from
+# one authority): the proxy pods get the proxy's key, the server pods the server's, both the
+# authority. Each value is the base64 of a PEM file, so it goes into `data` as it is, on stdin.
+for n in STG_EGRESS_CONTROL_CA STG_EGRESS_CONTROL_PROXY STG_EGRESS_CONTROL_CLIENT; do
+  [[ "${!n}" =~ ^[A-Za-z0-9+/]+=*$ ]] && base64 -d <<<"${!n}" 2>/dev/null | grep -q -- '-----BEGIN CERTIFICATE-----' ||
+    die "$n is not the base64 of a PEM certificate (deploy/staging/secrets-init.sh makes it)"
+done
+egress_ca_before="$(k -n ruum get secret ruum-egress-control --ignore-not-found -o 'jsonpath={.data.ca\.pem}')" ||
+  die "cannot read the Secret ruum/ruum-egress-control"
+egress_secret() { printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: ruum\ntype: Opaque\ndata:\n' "$1"; }
+{ egress_secret ruum-egress-control
+  printf '  ca.pem: %s\n  proxy.pem: %s\n' "$STG_EGRESS_CONTROL_CA" "$STG_EGRESS_CONTROL_PROXY"
+} | k apply -f - >/dev/null
+{ egress_secret ruum-egress-client
+  printf '  ca.pem: %s\n  client.pem: %s\n  control-token: %s\n' "$STG_EGRESS_CONTROL_CA" "$STG_EGRESS_CONTROL_CLIENT" \
+    "$(printf '%s' "$STG_EGRESS_CONTROL_TOKEN" | base64 | tr -d '\n')"
+} | k apply -f - >/dev/null
+log "secrets ruum/ruum-egress-control and ruum/ruum-egress-client"
+# Both sides read their files at start.
+if [[ -n "$egress_ca_before" && "$egress_ca_before" != "$STG_EGRESS_CONTROL_CA" ]]; then
+  log "the egress control authority changed: no app and no build starts until both sides have it. Restart them: deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-egress deployment/ruum-server (the deploy of this release does it too)"
+fi
+unset egress_ca_before
 deny_before="$(k -n ruum get configmap ruum-egress-deny -o jsonpath='{.data.deny}' 2>/dev/null || true)"
 k -n ruum create configmap ruum-egress-deny --from-literal="deny=$STG_EGRESS_DENY" --dry-run=client -o yaml |
   k apply -f - >/dev/null

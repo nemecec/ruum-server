@@ -93,7 +93,11 @@ impl EgressRegistry for Recording {
         self.seen.lock().unwrap().push(n.clone());
         Ok(())
     }
-    async fn unregister(&self, network: &str) -> Result<(), RuntimeError> {
+    async fn unregister(
+        &self,
+        network: &str,
+        tenant: Option<TenantId>,
+    ) -> Result<(), RuntimeError> {
         if self
             .fail_unregister
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -103,7 +107,7 @@ impl EgressRegistry for Recording {
                 reason: "the egress proxy does not answer (a fault of the test)".to_owned(),
             });
         }
-        self.inner.unregister(network).await?;
+        self.inner.unregister(network, tenant).await?;
         self.active.lock().unwrap().remove(network);
         Ok(())
     }
@@ -1041,6 +1045,7 @@ async fn image(c: &Ctx, r: &mut Report) -> Option<App> {
             disk_bytes: 16 * 1024 * 1024,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     let live = spec.identity;
     let started = match c.driver.start(spec).await {

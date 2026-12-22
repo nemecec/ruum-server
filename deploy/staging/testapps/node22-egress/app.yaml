@@ -1,0 +1,11 @@
+# The app of the internet check (card EGRESS-1, ops/egress-check.sh; README "Internet for apps and
+# builds"). It has a real npm dependency, so its build must reach the npm registry, and it may
+# reach only registry.npmjs.org. Public, so the check needs no sign-in: GET /egress answers what
+# the app could reach.
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: public
+egress:
+  allow: [registry.npmjs.org]

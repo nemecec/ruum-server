@@ -461,6 +461,7 @@ fn redacted_values_list_secrets_previous_values_and_the_token() {
             disk_bytes: 1,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     assert_eq!(spec.redacted_values(), vec!["aaa", "old", "tok"]);
 }
@@ -602,6 +603,7 @@ async fn the_memory_driver_refuses_an_unknown_step() {
             disk_bytes: 1,
         },
         routes: Vec::new(),
+        egress_allow: None,
     };
     let err = f.driver.start(spec).await.unwrap_err();
     assert_eq!(err.code(), "invalid_spec");

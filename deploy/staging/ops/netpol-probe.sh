@@ -220,6 +220,33 @@ else
   out="$(probe inside ruum app=ruum-server -- "$T_GW" "$T_EG")"
   check ruum-server "$out" "$T_GW" closed
   check ruum-server "$out" "$T_EG" closed
+  # The control port of the egress proxy (card EGRESS-1), when the release has it: only
+  # ruum-server reaches it, by the headless Service (the pod's own address). The sandbox's and the
+  # runtime API's refusals follow below.
+  T_EGC=ruum-egress-control.ruum.svc.cluster.local:3129
+  if ! csvc="$(kread kubectl -n ruum get service ruum-egress-control --ignore-not-found -o name)"; then
+    echo "INFRA the egress control port: cannot read the Service ruum/ruum-egress-control: $(kread_err)"; infra=1
+    csvc=""
+  elif [[ -z "$csvc" ]]; then
+    echo "SKIP the egress control port: no Service ruum/ruum-egress-control (egress.control false)"
+  else
+    out="$(probe inside ruum app=ruum-server -- "$T_EGC")"
+    check ruum-server "$out" "$T_EGC" open
+    out="$(probe pod_probe probe5 - -- "$T_EGC")"
+    check unknown-pod "$out" "$T_EGC" closed
+    out="$(probe inside edge app=ruum-edge -- "$T_EGC")"
+    check edge "$out" "$T_EGC" closed
+    out="$(probe inside ruum app=ruum-gateway -- "$T_EGC")"
+    check gateway "$out" "$T_EGC" closed
+    if S_EGC="$(kread --nonempty kubectl -n ruum get pods -l app=ruum-egress --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}')"; then
+      # The proxy port of the same pod is the positive control: the sandbox reaches that pod.
+      out="$(probe sandbox_probe sandbox-probe-egc -- "$S_EGC:3128" "$S_EGC:3129")"
+      check sandbox "$out" "$S_EGC:3128" open
+      check sandbox "$out" "$S_EGC:3129" closed
+    else
+      echo "INFRA the egress control port: cannot read the address of a ruum-egress pod: $(kread_err)"; infra=1
+    fi
+  fi
   # The gateway has an egress policy: the core's internal listener and Postgres, nothing else here.
   out="$(probe inside ruum app=ruum-gateway -- "${ALL[@]}" "$T_EG")"
   check gateway "$out" "$T_SERVER_INT" open

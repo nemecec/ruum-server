@@ -131,6 +131,7 @@ impl Ctx {
             workload_token: token(),
             limits: limits(),
             routes,
+            egress_allow: None,
         }
     }
 

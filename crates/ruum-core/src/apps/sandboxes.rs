@@ -1821,6 +1821,7 @@ mod tests {
                 disk_bytes: 64 << 20,
             },
             routes: Vec::new(),
+            egress_allow: None,
         }
     }
 

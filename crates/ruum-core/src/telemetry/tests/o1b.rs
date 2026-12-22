@@ -974,6 +974,7 @@ async fn start_job(
                 disk_bytes: 1 << 20,
             },
             routes: Vec::new(),
+            egress_allow: None,
         })
         .await
         .unwrap();

@@ -516,6 +516,14 @@ impl Inner {
                 check_secret_value("env", s.expose())?;
             }
         }
+        // The deployments of an app share a network, and so one registration at the proxy: this
+        // driver cannot keep one of them to a list.
+        if spec.egress_allow.is_some() {
+            return Err(RuntimeError::invalid(
+                "egress_allow",
+                "this driver does not narrow the egress proxy to a list of hosts",
+            ));
+        }
         for s in &spec.previous_secrets {
             check_secret_value("previous_secrets", s.expose())?;
         }
@@ -843,6 +851,7 @@ impl Inner {
                     subnet,
                     identity: spec.identity,
                     allow: None,
+                    credential: None,
                 })
                 .await?;
             return Ok((true, hosts));
@@ -939,7 +948,7 @@ impl Inner {
         if egress {
             let mut done = false;
             for attempt in 0..tries {
-                match self.egress.unregister(net_id).await {
+                match self.egress.unregister(net_id, None).await {
                     Ok(()) => {
                         done = true;
                         break;
@@ -2732,6 +2741,7 @@ mod tests {
                 disk_bytes: 16 * 1024 * 1024,
             },
             routes: Vec::new(),
+            egress_allow: None,
         }
     }
 

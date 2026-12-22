@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::api::Limits;
 
 /// Client connections an identity may hold open beyond its tunnels: connections that are still
@@ -21,6 +23,90 @@ pub const PENDING_ALLOWANCE: u32 = 16;
 
 /// At most one log line per identity in this time for connections refused over the rate.
 pub const RATE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The share of one tenant, over all its apps, builds and previews (backlog S-55, RUNTIME-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantLimits {
+    /// Client connections at once.
+    pub connections: u32,
+    /// Name lookups at once. A lookup counts until its thread is free again, which can be long
+    /// after its request ended.
+    pub lookups: usize,
+}
+
+impl Default for TenantLimits {
+    /// An eighth of the proxy's default connections (4096) and lookups ([`MAX_LOOKUPS`]).
+    fn default() -> Self {
+        TenantLimits {
+            connections: 512,
+            lookups: MAX_LOOKUPS / 8,
+        }
+    }
+}
+
+/// Name lookups at once, all tenants together: half of the threads tokio has for blocking work.
+pub const MAX_LOOKUPS: usize = 256;
+
+/// What the networks of one tenant hold together.
+#[derive(Debug)]
+pub struct TenantState {
+    connections: AtomicU32,
+    max_connections: u32,
+    lookups: Arc<Semaphore>,
+}
+
+impl TenantState {
+    pub fn new(l: &TenantLimits) -> Arc<TenantState> {
+        Arc::new(TenantState {
+            connections: AtomicU32::new(0),
+            max_connections: l.connections,
+            lookups: Arc::new(Semaphore::new(l.lookups)),
+        })
+    }
+
+    /// Takes a connection of the tenant's share, given back when the permit is dropped.
+    pub fn try_open_connection(self: &Arc<Self>) -> Option<TenantPermit> {
+        self.connections
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max_connections).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| TenantPermit(self.clone()))
+    }
+
+    pub fn open_connections(&self) -> u32 {
+        self.connections.load(Ordering::Acquire)
+    }
+
+    /// Takes a lookup of the tenant's share and one of `all`.
+    pub fn try_lookup(self: &Arc<Self>, all: &Arc<Semaphore>) -> Option<LookupPermit> {
+        let mine = self.lookups.clone().try_acquire_owned().ok()?;
+        let all = all.clone().try_acquire_owned().ok()?;
+        Some(LookupPermit {
+            _held: [mine, all],
+            _tenant: self.clone(),
+        })
+    }
+}
+
+/// One open client connection of a tenant.
+#[derive(Debug)]
+pub struct TenantPermit(Arc<TenantState>);
+
+impl Drop for TenantPermit {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One name lookup. The resolver keeps it until the lookup has really ended. It keeps the
+/// tenant's state too: a tenant whose registrations all went and came back still has its stuck
+/// lookups on its share.
+#[derive(Debug)]
+pub struct LookupPermit {
+    _held: [OwnedSemaphorePermit; 2],
+    _tenant: Arc<TenantState>,
+}
 
 /// The limits of one identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

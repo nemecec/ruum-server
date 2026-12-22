@@ -44,8 +44,9 @@
 //! before the answer (`409 runtime_not_ready` with the pointer): `static` (the gateway does not
 //! serve static files next to a server yet), `jobs` (R-5), `events` (R-6), `apis` entries with
 //! `visibility: internal` (B-3b) or `protocol: events` (R-6) — `external` `http` APIs are
-//! accepted by card B-3a — and `egress.allow` (no runtime path narrows the egress proxy's allow
-//! list yet: the app would get more than it asked for; also an empty list) and
+//! accepted by card B-3a — and `egress.allow` (also an empty list) while the runtime driver does
+//! not narrow the egress proxy to it (`RuntimeDriver::narrows_egress`: the app would get more
+//! than it asked for; card EGRESS-1) and
 //! `resources.min_instances` above zero (an always-on instance would outlive a retired deployment
 //! until a stop reaches it).
 
@@ -143,8 +144,9 @@ pub fn is_server(m: &Value) -> bool {
     m.get("runtime").and_then(Value::as_str) == Some(RUNTIME)
 }
 
-/// The parts of a node22 manifest whose cards are not built yet (see the module docs).
-pub(crate) fn refuse_unbuilt(m: &Value) -> Result<()> {
+/// The parts of a node22 manifest whose cards are not built yet (see the module docs), and an
+/// `egress.allow` list on a server whose driver does not keep an app to it.
+pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
     let present = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
@@ -186,9 +188,9 @@ pub(crate) fn refuse_unbuilt(m: &Value) -> Result<()> {
             }
         }
     }
-    // Any allow list, also an empty one (which asks for no egress at all): no runtime path
-    // carries it to the proxy yet, so the app would get more than it asked for (Kimi I6-13, 2).
-    if m.pointer("/egress/allow").is_some() {
+    // Any allow list, also an empty one (which asks for no egress at all): without a runtime
+    // path that carries it to the proxy the app would get more than it asked for (Kimi I6-13, 2).
+    if !narrows_egress && m.pointer("/egress/allow").is_some() {
         return Err(not_ready(
             "egress allow lists",
             "runtime_not_ready",
@@ -277,6 +279,17 @@ pub fn plain_env(m: &Value) -> Vec<EnvVar> {
     env
 }
 
+/// `egress.allow` of a manifest. `Err` for a list the schema does not allow: it must never
+/// become "every host".
+fn egress_allow(m: &Value) -> std::result::Result<Option<Vec<String>>, String> {
+    match m.pointer("/egress/allow") {
+        None => Ok(None),
+        Some(list) => serde_json::from_value(list.clone())
+            .map(Some)
+            .map_err(|_| "egress.allow is not a list of host names".to_owned()),
+    }
+}
+
 /// The spec of a node22 instance (see the module docs). `extra` is the binding environment;
 /// a secret value in it adds the pooler route. `Err` with a reason when the deployment cannot
 /// start (no image, not a node22 manifest, a bad digest).
@@ -330,6 +343,7 @@ pub fn workload_spec(
         workload_token,
         limits: instance_limits(manifest, plan, settings),
         routes,
+        egress_allow: egress_allow(manifest)?,
     })
 }
 

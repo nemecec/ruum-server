@@ -66,6 +66,7 @@ async fn repeated_jobs_keep_the_driver_bounded() {
                 disk_bytes: 16 * 1024 * 1024,
             },
             routes: Vec::new(),
+            egress_allow: None,
         };
         let s = d.start(spec).await.expect("the job starts");
         let deadline = Instant::now() + Duration::from_secs(90);
