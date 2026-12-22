@@ -811,7 +811,8 @@ build and deploy events ──────────────────�
   codes (date and check digit) and Estonian mobile numbers without `+372` (in two groups, or after
   a word such as `tel`). One person has one stand-in: an e-mail in lower case and NFC, a phone
   number with its country code, an IBAN without spaces, the same in a field, in free text, in
-  `computeAppPseudonym` and in a revealed value. A browser route that nobody classified keeps only
+  `computeAppPseudonym` and in a revealed value. That holds for a value of up to 512 bytes after its
+  escapes are decoded; a quote before a number hides nothing, except the status of an access log. A browser route that nobody classified keeps only
   segments of a fixed list of common words (`telemetry/browser.rs`); each other segment is a
   stand-in, until a person confirms `url.path` (`normal`: readable after the patterns). Click
   labels and the addresses of failed requests are fields (`label`, `url`, `route`), not text; the

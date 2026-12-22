@@ -3646,6 +3646,45 @@ mod report_origin {
         assert!(seen.iter().all(|id| *id == seen[0]), "{seen:?}");
     }
 
+    /// Kimi's last review of PRIV-2, finding 2: an address with every byte escaped is longer than
+    /// any address. The record, the revealed value and a lookup still have the one stand-in.
+    #[tokio::test]
+    async fn a_long_encoded_address_has_one_stand_in_in_record_reveal_and_lookup() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let address = format!("{}@{}.ee", "a".repeat(64), "b".repeat(132));
+        let once: String = address.bytes().map(|b| format!("%{b:02X}")).collect();
+        let twice = once.replace('%', "%25");
+        assert!(once.len() > 512 && twice.len() <= 1000);
+        let mut looked_up = Vec::new();
+        for value in [&address, &once, &twice] {
+            let answer =
+                sc.w.s
+                    .telemetry
+                    .pseudonym(&sc.w.s, &sc.w.o(), sc.id.app, "customer", value)
+                    .await
+                    .unwrap();
+            looked_up.push(answer["id"].as_str().unwrap().to_owned());
+        }
+        assert!(
+            looked_up.iter().all(|id| *id == looked_up[0]),
+            "{looked_up:?}"
+        );
+        let id = Uuid::now_v7();
+        let records = sc.log(&me.subject, id, order_and_phone(&twice)).await;
+        let visit = sc.visit("v_priv2", id, records);
+        let filter = t::TelemetryFilter::app(sc.id.app);
+        let store = sc.w.s.telemetry.store();
+        let stored = store.read(sc.id.tenant, &filter).await.unwrap();
+        let stored = serde_json::to_string(&stored.logs[0].fields[0]).unwrap();
+        assert!(stored.contains(&looked_up[0]), "{stored}");
+        let report = after_preview(&sc, &me, visit, &[("order", "include")]).await;
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let shown = reports::project_revealed(&sc.row(&filed).await.revealed, false);
+        assert_eq!(shown[0].values.len(), 1);
+        assert_eq!(shown[0].values[0]["id"], looked_up[0].as_str());
+    }
+
     /// Review T-5, PV-9: the stand-in of a value revealed from a preview report is the one in
     /// the preview's own record, never the live one of the same person.
     #[tokio::test]
