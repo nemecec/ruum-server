@@ -119,8 +119,9 @@ const _: () = assert!(
     call_ticket_outlives_the_call(),
     "a call ticket must outlive the longest internal gateway call"
 );
-/// The call body bytes (requests and answers) the internal gateway holds for one tenant at a
-/// time (review of G-3c finding 4): 64 MiB, three calls at both caps. PROVISIONAL, not measured;
+/// The memory of call bodies (requests and answers; card GW-2: the memory, not the length) the
+/// internal gateway holds for one tenant at a time (review of G-3c finding 4): 64 MiB, three
+/// calls at both caps. PROVISIONAL, not measured;
 /// `Caps::held_bytes_per_tenant`.
 pub const HELD_BYTES_PER_TENANT: usize = 64 * 1024 * 1024;
 /// The call body bytes the internal gateway holds in all at a time: 512 MiB, eight tenants at
@@ -689,16 +690,69 @@ enum Upstream {
     Busy(crate::limits::Refused),
 }
 
-/// Reads the caller's request body (at most [`MAX_CALL_BODY_BYTES`], within `deadline`), each
-/// chunk held in `held` before it is kept.
+/// The largest block of a [`HeldBody`].
+const BODY_BLOCK_MAX: usize = 1024 * 1024;
+
+/// A call body in memory (card GW-2). The budgets of held bytes count its memory, not its length:
+/// each block is held in full before it is allocated, and no block ever grows, so no hidden spare
+/// room and no second copy exist. A new block is as large as all before it together, at least the
+/// rest of the chunk and at most [`BODY_BLOCK_MAX`]; so the memory is at most twice the length,
+/// and the number of blocks stays small also when a body comes byte by byte.
+#[derive(Default)]
+struct HeldBody {
+    blocks: Vec<Vec<u8>>,
+    len: usize,
+    memory: usize,
+}
+
+impl HeldBody {
+    /// Copies `chunk` (never kept itself: it can pin a larger read buffer), its memory held in
+    /// `held` first. `cap` is the largest body.
+    fn push(
+        &mut self,
+        mut chunk: &[u8],
+        cap: usize,
+        held: &mut crate::limits::BytesHeld,
+    ) -> Result<(), crate::limits::Refused> {
+        if let Some(last) = self.blocks.last_mut() {
+            let n = chunk.len().min(last.capacity() - last.len());
+            last.extend_from_slice(&chunk[..n]);
+            self.len += n;
+            chunk = &chunk[n..];
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let size = self
+            .memory
+            .min(BODY_BLOCK_MAX)
+            .min(cap.saturating_sub(self.len))
+            .max(chunk.len());
+        held.grow(size)?;
+        let mut block = Vec::with_capacity(size);
+        block.extend_from_slice(chunk);
+        self.len += chunk.len();
+        self.memory += size;
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    fn into_blocks(self) -> Vec<bytes::Bytes> {
+        // `Bytes` keeps the block as it is, with its spare room (which is held).
+        self.blocks.into_iter().map(bytes::Bytes::from).collect()
+    }
+}
+
+/// Reads the caller's request body (at most [`MAX_CALL_BODY_BYTES`], within `deadline`), the
+/// memory of each chunk held in `held` before it is kept.
 async fn read_call_body(
     body: Body,
     deadline: Duration,
     held: &mut crate::limits::BytesHeld,
     a: &api::Authed,
-) -> Result<bytes::Bytes, ApiError> {
+) -> Result<Vec<bytes::Bytes>, ApiError> {
     let read = async {
-        let mut out = Vec::new();
+        let mut out = HeldBody::default();
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| {
@@ -708,14 +762,13 @@ async fn read_call_body(
                     "the request body broke off",
                 )
             })?;
-            if out.len() + chunk.len() > MAX_CALL_BODY_BYTES {
+            if out.len + chunk.len() > MAX_CALL_BODY_BYTES {
                 return Err(api::too_large(MAX_CALL_BODY_BYTES));
             }
-            held.grow(chunk.len())
+            out.push(&chunk, MAX_CALL_BODY_BYTES, held)
                 .map_err(|which| bodies_busy(a, which))?;
-            out.extend_from_slice(&chunk);
         }
-        Ok(bytes::Bytes::from(out))
+        Ok(out.into_blocks())
     };
     match tokio::time::timeout(deadline, read).await {
         Ok(r) => r,
@@ -803,16 +856,19 @@ async fn forward(
     // A `HEAD` answer has no body: its `Content-Length` is the called app's (card G-3d).
     let is_head = parts.method == axum::http::Method::HEAD;
     let method = parts.method;
+    let req_len: usize = req_bytes.iter().map(bytes::Bytes::len).sum();
     // A new request for each connection try (card INT-COLD): the body is in memory.
     let upstream_req = || {
         let r = rt
             .upstream_http
             .request(method.clone(), target_url.as_str())
             .headers(out_headers.clone());
-        if req_bytes.is_empty() {
+        if req_len == 0 {
             r
         } else {
-            r.body(req_bytes.clone())
+            let blocks = req_bytes.clone().into_iter().map(Ok::<_, std::io::Error>);
+            r.header(header::CONTENT_LENGTH, req_len)
+                .body(reqwest::Body::wrap_stream(futures::stream::iter(blocks)))
         }
     };
 
@@ -861,15 +917,14 @@ async fn forward(
             head_length = head_content_length(up.headers());
         }
         let headers = clean_response_headers(up.headers());
-        let mut body = Vec::new();
+        let mut body = HeldBody::default();
         let mut stream = up.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| Upstream::Broken)?;
-            if body.len() + chunk.len() > cap {
+            if body.len + chunk.len() > cap {
                 return Err(Upstream::TooLarge);
             }
-            held.grow(chunk.len()).map_err(Upstream::Busy)?;
-            body.extend_from_slice(&chunk);
+            body.push(&chunk, cap, held).map_err(Upstream::Busy)?;
         }
         Ok((status, headers, body))
     };
@@ -935,9 +990,12 @@ async fn forward(
 
     // The held bytes are given back when the answer's body is dropped: after it went out, or
     // when the caller went away.
-    let len = resp_body.len();
-    let chunk = bytes::Bytes::from(resp_body);
-    let out = futures::stream::iter([Ok::<_, std::convert::Infallible>(chunk)]).map(move |c| {
+    let len = resp_body.len;
+    let blocks = resp_body
+        .into_blocks()
+        .into_iter()
+        .map(Ok::<_, std::convert::Infallible>);
+    let out = futures::stream::iter(blocks).map(move |c| {
         let _held = &held;
         c
     });
@@ -1169,6 +1227,46 @@ mod tests {
         let longest = MAX_CALL_BODY_TIMEOUT + MAX_CALL_DEADLINE + CALL_TICKET_MARGIN;
         assert_eq!(longest, Duration::from_secs(115));
         assert!(longest.as_secs() < ruum_core::apps::runtime_tokens::CALL_TICKET_SECONDS as u64);
+    }
+
+    /// Card GW-2: the budget of held bytes covers all the memory of a body, however it arrives,
+    /// and a refused block is not allocated.
+    #[test]
+    fn a_held_body_counts_its_memory() {
+        use crate::limits::{Caps, Limiter, Refused};
+        let tenant = ruum_core::TenantId::new();
+        let cap = MAX_CALL_BODY_BYTES;
+        for chunk in [1usize, 700, 16 * 1024, 3 * 1024 * 1024] {
+            let l = Limiter::new(Caps::default());
+            let mut held = l.hold(tenant);
+            let mut body = HeldBody::default();
+            let mut sent = Vec::new();
+            // One byte at a time only for a small body.
+            let total = if chunk == 1 { 100_000 } else { cap };
+            while sent.len() < total {
+                let n = chunk.min(total - sent.len());
+                let part = vec![(sent.len() % 251) as u8; n];
+                body.push(&part, cap, &mut held).unwrap();
+                sent.extend_from_slice(&part);
+                let memory: usize = body.blocks.iter().map(Vec::capacity).sum();
+                assert_eq!(l.held_bytes(), memory, "chunks of {chunk}");
+                assert!(memory <= 2 * sent.len(), "chunks of {chunk}: {memory}");
+            }
+            assert!(l.held_bytes() <= total + BODY_BLOCK_MAX);
+            assert!(body.blocks.len() < 40, "{} blocks", body.blocks.len());
+            assert_eq!(body.len, total);
+            assert_eq!(body.into_blocks().concat(), sent);
+        }
+        let l = Limiter::new(Caps {
+            held_bytes_per_tenant: 100,
+            ..Caps::default()
+        });
+        let mut held = l.hold(tenant);
+        let mut body = HeldBody::default();
+        body.push(&[1; 60], cap, &mut held).unwrap();
+        // One more byte needs a block of 60: over the budget, so nothing is kept.
+        assert_eq!(body.push(&[1], cap, &mut held), Err(Refused::Tenant));
+        assert_eq!((l.held_bytes(), body.len, body.blocks.len()), (60, 60, 1));
     }
 
     #[test]
