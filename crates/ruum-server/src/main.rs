@@ -65,6 +65,8 @@ async fn main() -> anyhow::Result<()> {
     let mut erasure = None;
     let mut registry_sweep: Option<Option<ruum_core::TenantId>> = None;
     let mut image_heal: Option<(ruum_core::TenantId, ruum_core::NodeId, Option<String>)> = None;
+    // `Some(apply)`: compare the tree and the memberships with the engine (card TREE-1).
+    let mut tree_repair: Option<bool> = None;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
@@ -79,6 +81,8 @@ async fn main() -> anyhow::Result<()> {
         }
         [cmd] if cmd == "telemetry" => telemetry_only = true,
         [cmd] if cmd == "storage-check" => storage_check = true,
+        [cmd] if cmd == "tree-repair" => tree_repair = Some(false),
+        [cmd, flag] if cmd == "tree-repair" && flag == "--apply" => tree_repair = Some(true),
         // The sweep of app images now (card REG-CAP; the runbook of an erasure request).
         [cmd] if cmd == "registry-sweep" => registry_sweep = Some(None),
         [cmd, tenant] if cmd == "registry-sweep" => {
@@ -94,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
             image_heal = Some((tenant.parse()?, app.parse()?, Some(host.clone())));
         }
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check <host>]]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | tree-repair [--apply] | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check <host>]]"
         ),
     }
     if storage_check {
@@ -150,6 +154,37 @@ async fn main() -> anyhow::Result<()> {
             .erase_for_manager(&services, &ctx, app, subject)
             .await?;
         println!("{count} raw-copy keys removed");
+        return Ok(());
+    }
+    if let Some(apply) = tree_repair {
+        let pool = sweep_pool
+            .as_ref()
+            .context("tree-repair needs persistent storage")?;
+        anyhow::ensure!(
+            ruum_core::authz::spicedb::SpiceDbConfig::from_env().is_some(),
+            "tree-repair needs SpiceDB (RUUM_SPICEDB_PRESHARED_KEY)"
+        );
+        let r = ruum_core::nodes::repair::run(pool, &*services.authz, apply).await?;
+        for d in &r.differences {
+            println!("tenant {}: {}", d.tenant, d.object);
+            for u in &d.updates {
+                match u {
+                    ruum_core::authz::RelationshipUpdate::Touch(t) => println!("  + {t}"),
+                    ruum_core::authz::RelationshipUpdate::Delete(t) => println!("  - {t}"),
+                }
+            }
+        }
+        println!(
+            "{} tenants and {} nodes compared, {} differences{}",
+            r.tenants,
+            r.nodes,
+            r.differences.len(),
+            if apply {
+                ", written to the engine through the outbox"
+            } else {
+                " (nothing changed; --apply writes them)"
+            }
+        );
         return Ok(());
     }
     if let Some((tenant, app, drop)) = image_heal {

@@ -97,6 +97,7 @@ pub async fn run(authz: &dyn Authz, p: &str) {
     writes_are_idempotent(authz, p).await;
     bulk_matches_single(authz, p).await;
     invalid_writes_fail(authz, p).await;
+    long_writes_and_repeats_are_taken(authz, p).await;
     editors_can_share_follows_the_tuples(authz, p).await;
 }
 
@@ -228,9 +229,48 @@ async fn invalid_writes_fail(authz: &dyn Authz, p: &str) {
                 RelationshipUpdate::Touch(r),
             ])
             .await;
-        assert!(res.is_err(), "{bad} must be refused");
+        // Not "the engine is away": the outbox sets such a row aside.
+        assert!(
+            matches!(res, Err(Error::EngineRefused(_))),
+            "{bad} must be refused: {res:?}"
+        );
     }
     assert!(authz.read(&good.object).await.unwrap().is_empty());
+}
+
+/// A write of any length is taken, and one that names a relationship more than once: the last
+/// update counts (card TREE-1, AUTHZ-1). SpiceDB refuses both kinds in one request.
+async fn long_writes_and_repeats_are_taken(authz: &dyn Authz, p: &str) {
+    let folder = prefix_object(&ObjectRef::new("node", "long_folder"), p);
+    let many: Vec<Relationship> = (0..batch::MAX_UPDATES + 1)
+        .map(|i| prefixed(&format!("node:long_folder#viewer@user:long{i}"), p))
+        .collect();
+    let touches = many
+        .iter()
+        .cloned()
+        .map(RelationshipUpdate::Touch)
+        .collect();
+    authz.write(touches).await.expect("a long write");
+    assert_eq!(authz.read(&folder).await.unwrap().len(), many.len());
+    let deletes = many.into_iter().map(RelationshipUpdate::Delete).collect();
+    authz.write(deletes).await.expect("a long delete");
+    assert!(authz.read(&folder).await.unwrap().is_empty());
+
+    let (a, b) = (
+        prefixed("node:twice#viewer@user:a", p),
+        prefixed("node:twice#viewer@user:b", p),
+    );
+    authz
+        .write(vec![
+            RelationshipUpdate::Touch(a.clone()),
+            RelationshipUpdate::Touch(a.clone()),
+            RelationshipUpdate::Delete(b.clone()),
+            RelationshipUpdate::Touch(b.clone()),
+            RelationshipUpdate::Delete(a.clone()),
+        ])
+        .await
+        .expect("a write that names a relationship twice");
+    assert_eq!(authz.read(&a.object).await.unwrap(), vec![b]);
 }
 
 /// The `editors_can_share` tuples of [`super::tuples::editors_can_share`].

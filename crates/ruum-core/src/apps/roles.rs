@@ -260,13 +260,11 @@ pub fn active_updates(
 /// relationship twice; a touch and a delete of the same tuple never meet ([`active_updates`]
 /// keeps them apart), so only exact repeats go.
 pub fn without_repeats(updates: Vec<RelationshipUpdate>) -> Vec<RelationshipUpdate> {
-    let mut seen = Vec::with_capacity(updates.len());
-    for u in updates {
-        if !seen.contains(&u) {
-            seen.push(u);
-        }
-    }
-    seen
+    let mut seen = std::collections::HashSet::with_capacity(updates.len());
+    updates
+        .into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
 }
 
 /// The active flags of app roles (the plan's seam 2): on every live change (publish, rollback)

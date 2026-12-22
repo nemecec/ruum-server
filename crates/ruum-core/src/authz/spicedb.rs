@@ -208,6 +208,46 @@ impl SpiceDbAuthz {
             .map_err(|e| engine_error(path, e))?;
         Self::json_of(res, path).await
     }
+
+    /// One write request (a part of [`batch::parts`]). `400` is SpiceDB's answer to a write that
+    /// it will never take (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`: an unknown relation, too
+    /// many updates, a relationship named twice): [`Error::EngineRefused`]. Every other failure
+    /// can pass, so it stays an internal error and the write is tried again.
+    async fn write_request(&self, updates: &[RelationshipUpdate]) -> Result<ConsistencyToken> {
+        const PATH: &str = "/v1/relationships/write";
+        let ups: Vec<Value> = updates
+            .iter()
+            .map(|u| match u {
+                RelationshipUpdate::Touch(r) => {
+                    json!({ "operation": "OPERATION_TOUCH", "relationship": relationship_json(r) })
+                }
+                RelationshipUpdate::Delete(r) => {
+                    json!({ "operation": "OPERATION_DELETE", "relationship": relationship_json(r) })
+                }
+            })
+            .collect();
+        let res = self
+            .http
+            .post(format!("{}{PATH}", self.base))
+            .bearer_auth(&self.key)
+            .json(&json!({ "updates": ups }))
+            .send()
+            .await
+            .map_err(|e| engine_error(PATH, e))?;
+        if res.status() == reqwest::StatusCode::BAD_REQUEST {
+            let text = res.text().await.map_err(|e| engine_error(PATH, e))?;
+            return Err(Error::EngineRefused(format!("spicedb {PATH}: {text}")));
+        }
+        let v = Self::json_of(res, PATH).await?;
+        let token = v
+            .get("writtenAt")
+            .and_then(|w| w.get("token"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| engine_error("write", "no token"))?
+            .to_string();
+        self.saw(&token);
+        Ok(ConsistencyToken(token))
+    }
 }
 
 #[async_trait]
@@ -275,28 +315,11 @@ impl Authz for SpiceDbAuthz {
     }
 
     async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
-        let ups: Vec<Value> = updates
-            .iter()
-            .map(|u| match u {
-                RelationshipUpdate::Touch(r) => {
-                    json!({ "operation": "OPERATION_TOUCH", "relationship": relationship_json(r) })
-                }
-                RelationshipUpdate::Delete(r) => {
-                    json!({ "operation": "OPERATION_DELETE", "relationship": relationship_json(r) })
-                }
-            })
-            .collect();
-        let v = self
-            .post("/v1/relationships/write", json!({ "updates": ups }))
-            .await?;
-        let token = v
-            .get("writtenAt")
-            .and_then(|w| w.get("token"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| engine_error("write", "no token"))?
-            .to_string();
-        self.saw(&token);
-        Ok(ConsistencyToken(token))
+        let mut token = None;
+        for part in batch::parts(updates) {
+            token = Some(self.write_request(&part).await?);
+        }
+        token.ok_or_else(|| engine_error("write", "no request"))
     }
 
     async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {

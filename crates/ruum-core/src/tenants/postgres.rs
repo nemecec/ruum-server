@@ -975,13 +975,17 @@ impl TenantStore for PgTenantStore {
         let caller = require_user_actor(ctx)?;
         let t = ctx.tenant;
         let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first, before any role is read, as in `update_member`: a role change, a
+        // second removal and a new agent of this person wait, so the owner count is right and no
+        // tuple of a newer role stays (card TREE-1: AUTHZ-3, AUTH-4).
+        hold::lock_for_count(&mut tx, t).await?;
         let caller_role = role_in(&mut tx, t, caller)
             .await?
             .ok_or_else(|| Error::not_found("tenant"))?;
         if caller != user {
             require_role(Some(caller_role), MemberRole::Admin)?;
         }
-        let (target_role, target_content) = access_in(&mut tx, t, user)
+        let (target_role, _) = access_in(&mut tx, t, user)
             .await?
             .ok_or_else(|| Error::not_found("member"))?;
         check_removal(
@@ -992,7 +996,7 @@ impl TenantStore for PgTenantStore {
             owner_count(&mut tx, t).await?,
         )?;
 
-        let mut tuples = relations::membership(t, user, Some((target_role, target_content)), None);
+        let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
         // before the membership goes: then the user is no longer visible here.
         sqlx::query(

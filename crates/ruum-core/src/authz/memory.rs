@@ -3,7 +3,9 @@
 //! It reads the contract schema (`contracts/authz/schema.zed`) with [`Schema`] and evaluates
 //! checks on it, so it follows the same rules as SpiceDB. It passes every assertion of
 //! `contracts/authz/schema.test.yaml` and the conformance suite of [`Authz`]. Writes are checked
-//! against the schema like SpiceDB does (the relation exists and allows the subject type).
+//! against the schema like SpiceDB does (the relation exists and allows the subject type), and
+//! each request has SpiceDB's limits ([`super::batch`]), so a store that passes with this engine
+//! does not fail on the real one for the size or the repeats of a write.
 
 use super::schema::{AllowedSubject, Expr, Schema};
 use super::*;
@@ -187,7 +189,53 @@ impl MemoryAuthz {
 }
 
 fn invalid(r: &Relationship, why: &str) -> Error {
-    Error::Internal(format!("authz: invalid relationship {r}: {why}"))
+    Error::EngineRefused(format!("authz: invalid relationship {r}: {why}"))
+}
+
+impl MemoryAuthz {
+    /// One request, with the limits of SpiceDB: at most [`batch::MAX_UPDATES`] updates, and no
+    /// relationship twice. A refused request changes nothing.
+    fn write_request(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        if updates.len() > batch::MAX_UPDATES {
+            return Err(Error::EngineRefused(format!(
+                "authz: {} updates in one write; the most is {}",
+                updates.len(),
+                batch::MAX_UPDATES
+            )));
+        }
+        {
+            let mut named = HashSet::with_capacity(updates.len());
+            for u in &updates {
+                let r = u.relationship();
+                self.validate(r)?;
+                if !named.insert(r) {
+                    return Err(invalid(r, "two updates of it in one write"));
+                }
+            }
+        }
+        let mut st = self.state.write().expect("authz lock");
+        for u in updates {
+            match u {
+                RelationshipUpdate::Touch(r) => {
+                    st.tuples
+                        .entry((r.object, r.relation))
+                        .or_default()
+                        .insert(r.subject);
+                }
+                RelationshipUpdate::Delete(r) => {
+                    let key = (r.object, r.relation);
+                    if let Some(set) = st.tuples.get_mut(&key) {
+                        set.remove(&r.subject);
+                        if set.is_empty() {
+                            st.tuples.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        st.revision += 1;
+        Ok(ConsistencyToken(format!("mem:{}", st.revision)))
+    }
 }
 
 #[async_trait]
@@ -215,32 +263,11 @@ impl Authz for MemoryAuthz {
     }
 
     async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
-        for u in &updates {
-            let (RelationshipUpdate::Touch(r) | RelationshipUpdate::Delete(r)) = u;
-            self.validate(r)?;
+        let mut token = None;
+        for part in batch::parts(updates) {
+            token = Some(self.write_request(part)?);
         }
-        let mut st = self.state.write().expect("authz lock");
-        for u in updates {
-            match u {
-                RelationshipUpdate::Touch(r) => {
-                    st.tuples
-                        .entry((r.object, r.relation))
-                        .or_default()
-                        .insert(r.subject);
-                }
-                RelationshipUpdate::Delete(r) => {
-                    let key = (r.object, r.relation);
-                    if let Some(set) = st.tuples.get_mut(&key) {
-                        set.remove(&r.subject);
-                        if set.is_empty() {
-                            st.tuples.remove(&key);
-                        }
-                    }
-                }
-            }
-        }
-        st.revision += 1;
-        Ok(ConsistencyToken(format!("mem:{}", st.revision)))
+        token.ok_or_else(|| Error::Internal("authz: a write without a request".into()))
     }
 
     async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {
@@ -259,5 +286,29 @@ impl Authz for MemoryAuthz {
             .collect();
         v.sort_by_key(|r| r.to_string());
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine is as strict as SpiceDB for one request; [`Authz::write`] splits before it.
+    #[tokio::test]
+    async fn one_request_has_the_limits_of_spicedb() {
+        let authz = MemoryAuthz::default();
+        let touch = |i: usize| {
+            RelationshipUpdate::Touch(format!("node:n{i}#viewer@user:u").parse().unwrap())
+        };
+        let many: Vec<_> = (0..=batch::MAX_UPDATES).map(touch).collect();
+        for refused in [many.clone(), vec![touch(1), touch(1)]] {
+            assert!(matches!(
+                authz.write_request(refused),
+                Err(Error::EngineRefused(_))
+            ));
+        }
+        assert!(authz.all().is_empty());
+        authz.write(many.clone()).await.unwrap();
+        assert_eq!(authz.all().len(), many.len());
     }
 }

@@ -90,6 +90,29 @@ How wave B uses it:
   `MemoryArea::set_root_created` in `Services::in_memory` (the Postgres tenant store already
   inserts the root row, named `root`).
 
+## Permission changes: the outbox and the tree (card TREE-1)
+
+- **Writes of any size.** `Authz::write` takes any list. The engine gets the last update of each
+  relationship, at most 500 in one request (`authz::batch`). A longer list goes in parts, in an
+  order that never gives a right that neither the old nor the new state gives. The in-memory
+  engine has SpiceDB's limits for one request, so tests see a store that breaks them.
+- **A refused row.** When the engine refuses a row (not when it is away), the row is set aside
+  with what is left of it and tried again after 30 seconds, then more slowly, at most every
+  10 minutes (`authz_outbox.retry_at`). The later rows of the tenant go on. A late try never
+  brings back what a later row took away. The one exception: while a refused update would take
+  rights away by a touch (`content_*`, `editors_share_off`), later rows only take rights away.
+- **Alerts.** The log has an error for each refusal ("the engine refused an authz outbox row") and
+  one each minute while the oldest pending row is older than 5 minutes ("permission changes wait
+  in the authz outbox"). After the cause is gone, `update authz_outbox set retry_at = null where
+  applied_at is null` makes the rows due at once.
+- **One change of the tree at a time.** Move, trash, restore, purge and new member links take the
+  tree lock of the tenant (`nodes::postgres`, "The tree lock"). A move whose node another change
+  moved meanwhile answers `409 conflict`: read the node again.
+- **Old damage.** `ruum-server tree-repair` compares the `parent` tuples and the roles of members
+  in the engine with Postgres and prints the differences. `--apply` writes them. It changes
+  relationships only. Run it with the image that serves (each command writes the schema of its
+  release to SpiceDB), first without `--apply`.
+
 ## Wiring of `ruum-server`
 
 `crates/ruum-server/src/wiring.rs` builds `Services`. Without `DATABASE_URL` everything is in
