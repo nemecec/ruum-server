@@ -32,9 +32,9 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
 trap kread_cleanup EXIT
 HOST="${RUUM_JOBS_HOST:-}"
-# The longest wait for a due time (the job's 5 minutes and some room), then for its run to reach the
-# app (longer than WAKE_LIMIT and CONNECT_LIMIT of crates/ruum-core/src/apps/jobs/mod.rs together: 130
-# seconds), and how long a second run is looked for (more than two rounds of the scheduler).
+# The longest wait for a due time (the job's 5 minutes and some room), then how long its runs are
+# watched (longer than WAKE_LIMIT and CONNECT_LIMIT of crates/ruum-core/src/apps/jobs/mod.rs together: 130
+# seconds), and how long after the first run at least (more than two rounds of the scheduler).
 DUE_WAIT="${RUUM_JOBS_DUE_WAIT:-330}"
 RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-180}"
 AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
@@ -189,9 +189,10 @@ while [[ -z "$due" && $(date +%s) -lt $end ]]; do
   fi
 done
 [[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job?)"; finish; }
-# Until the app got the run (the scheduler logs the start before it connects, and an app that boots may
-# take a while), then for AGAIN_WAIT more (a second one would come now). The app is asked all the time,
-# so its sandbox stays the same one and keeps its list.
+# Until RUN_WAIT after the due time, also when the run came at once: a second replica could still be
+# waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
+# before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
+# list.
 end=$((due - offset + RUN_WAIT)) again=0
 while :; do
   app_runs || true
@@ -200,7 +201,7 @@ while :; do
     [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
     again=$(($(date +%s) + AGAIN_WAIT))
   fi
-  if [[ $again != 0 ]]; then ((at < again)) || break; else ((at < end)) || break; fi
+  ((at < end || at < again)) || break
   sleep "$POLL"
 done
 if ! sent="$(starts "$A" '. == $due')"; then

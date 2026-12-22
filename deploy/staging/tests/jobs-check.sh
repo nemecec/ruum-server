@@ -102,9 +102,14 @@ reset; run
 want 0 "$PASSED" 'started one run' "one run of the due time passes"
 [[ "$out" == *"PASS jobs: the app got this run once"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
   ok "it names the app's run, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
-(($(cat "$F/now") >= DUE + 20)) && ok "it looks for a second run after the first" || bad "it stopped at $(cat "$F/now"), too early for a second run"
+(($(cat "$F/now") >= DUE + 180)) && ok "it looks for a second run until no replica can still start one" || bad "it stopped at $(cat "$F/now"), too early for a second run"
+reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
+want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "it watches 20 seconds more after a run that came late"
 reset; sent $((DUE + 14)) $A $DUE $R2; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run of the due time fails"
+# Kimi review 3 of JOBS-1: a second replica may still wake the app when the first run has ended.
+reset; sent $((DUE + 85)) $A $DUE $R2; printf '%s %s\n' $((DUE + 85)) $R2 >>"$F/runs"; run
+want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run long after the first one fails"
 reset; sent $((DUE + 14)) $A $DUE $R1; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "the same run from two pods fails"
 reset; printf '%s %s\n' $((DUE + 9)) $R1 >>"$F/runs"; run
