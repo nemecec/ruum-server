@@ -468,7 +468,14 @@ WRAPPER
       kill_running
     fi
     ;;
-  end) if busy; then kill_running || exit 75; echo "$name: ended what still ran"; else echo "$name: nothing runs"; fi ;;
+  end)
+    if busy; then
+      kill_running || exit 75
+      # The leader's own sweep is below it, so the KILL above can have ended that too.
+      [[ ! -f $SWEEP ]] || bash "$SWEEP" || true
+      echo "$name: ended what still ran"
+    else echo "$name: nothing runs"; fi
+    ;;
   stop)
     # Without its claim a call that prepares a run gives up at its next check; wait until it has,
     # and until a copy has ended, so that nothing starts or is written under the delete.
