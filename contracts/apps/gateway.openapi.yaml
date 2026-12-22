@@ -35,7 +35,7 @@ info:
        was made for.
     3. Clean the request before it is forwarded (review R2):
        - remove every incoming `Ruum-*` header (a client can never send its own `Ruum-User`);
-       - remove the gateway's cookies (`__Host-ruum_app`, `__Host-ruum_visit`) from `Cookie`;
+       - remove the gateway's cookies (`__Host-ruum_app`, `__Host-ruum_page`; every `ruum` name) from `Cookie`;
        - remove `Authorization` when it holds a partner key or an agent token;
        - refuse (`401`) an `Authorization` with any other Ruum secret (`ruum_agent_...`,
          `ruum_app_...`, `ruum_rt_...` and every other `ruum_..._` prefix of a secret), under any
@@ -80,11 +80,35 @@ info:
     request of the origin, with a script of its own that removes the worker. A worker in a folder
     works, for that folder.
 
-    ## Visits
-    The gateway issues the visit: a random ID in a host-only cookie `__Host-ruum_visit`
-    (HttpOnly, Secure, SameSite=Lax, ends with the browser session). It records server side
-    which trace IDs it started for which visit and session. Telemetry and reports attach records
-    only through this map, never through a visit or trace ID that the client sends (review R1).
+    ## Visits, and no cookie for them
+    The gateway sets no cookie for a page, for an app with a server or for telemetry. A visit is
+    **one page**: the browser script makes a random code in the page's memory, sends it with its
+    batches (`TelemetryBatch.page`), and the code ends when the page closes or loads again. Errors
+    of several pages of one person are not linked.
+
+    The press of "Report a problem" is a form (`openAppReport`) with the code in its body. Only
+    then the gateway puts the code into the cookie `__Host-ruum_page` (HttpOnly, Secure,
+    SameSite=Lax, 15 minutes; the handoff removes it), so the report finds the records of the page.
+
+    Which of the app's server records belong to a page: each proxied answer to a person carries
+    `Server-Timing: ruum;desc="<proof>"`, the ID of the trace that the gateway started, an end time
+    (one hour) and a tag of the gateway that is bound to the app, the deployment and the app
+    session. The page sends proofs back (`traces`). The gateway takes a trace only with its proof,
+    never one that a client only names (review R1).
+
+    **For the author of an app**: a visitor without sign-in is `actor: anonymous`, and `sub` is
+    `anonymous:<id>` with a **new ID for each request**. An app that must know a visitor again
+    without sign-in (a basket) sets a cookie of its own; its author decides whether visitors must
+    be asked first.
+
+    ## Full recording asks first
+    With `telemetry_mode: full` the script of a live app asks each visitor (Yes and No, in English
+    or, with `lang="et"`, Estonian) and records clicks, opened pages and failed requests only after
+    a yes. The gateway drops such events from a batch without `agreed: true`. The answer stays in
+    `sessionStorage` (`ruum.recording`) until the tab closes. An app with a consent dialog of its own
+    has `<meta name="ruum-recording" content="app">` in its page and calls `ruum.recording(true)` or
+    `ruum.recording(false)` on each page; then the script asks and stores nothing. Previews, which
+    only invited people who sign in can open, record in full without the question.
 
     ## Paths the gateway keeps for itself
     Every path under `/.ruum/` belongs to the gateway; an app cannot serve it. The browser
@@ -99,7 +123,7 @@ info:
     sends the reporter's choices to the paths under `/.ruum-report/v1/` of the platform origin,
     which Caddy routes to the gateway. Those paths accept only the report session cookie
     `__Host-ruum_report` (host-only on the platform origin, 15 minutes, bound to the app, the
-    deployment, the app session or visit, and one handoff) together with the header
+    deployment, the app session or page, and one handoff) together with the header
     `Ruum-Report-Csrf` (a token that only the report page holds). App code can neither get the
     session nor read the preview.
 
@@ -109,7 +133,7 @@ info:
 
     The handoff: the report page sets a random state in its own cookie and navigates the window
     to `/.ruum/v1/reports/handoff?state=...` on the app origin; the gateway (never the app)
-    checks the app session or visit and redirects back to `/report/callback?code=...&state=...`
+    checks the app session or the page's cookie and redirects back to `/report/callback?code=...&state=...`
     on the platform origin; the page redeems the code (`createReportSession`, once, within 60
     seconds, only with the matching state cookie).
 
@@ -230,10 +254,10 @@ paths:
         Web Vitals, and shows the report widget button, which opens the report page of the
         platform origin in a window of its own (the consent step never runs on the app origin).
         In live apps the privacy-aware mode is the
-        default (design 9.6): errors and Web Vitals only, no cookies of its own, URLs without
+        default (design 9.6): errors and Web Vitals only, no cookie and no storage, URLs without
         query strings, no request bodies or form values, the user only as the pairwise pseudonym
-        of the user token. The full mode adds breadcrumbs and failed request details. Previews
-        always record in full.
+        of the user token. The full mode adds breadcrumbs and failed request details after the
+        visitor agreed ("Full recording asks first"). Previews always record in full.
       security: []
       responses:
         '200':
@@ -250,7 +274,7 @@ paths:
       description: |
         Batches of frontend events from the browser script. The gateway adds the app, the
         deployment, the environment, the tenant, the pairwise user (from the session, never from
-        the body) and the visit (from `__Host-ruum_visit`, never from the body), drops IP
+        the body) and the visit (a hash of the page's code), sets no cookie, drops IP
         addresses, strips query strings, and hands the batch to the ingestion pipeline, which
         applies the telemetry classes (`telemetry-privacy.yaml`) before storage. Resource
         attributes in the body are ignored. An app with `access: platform` refuses a batch
@@ -284,6 +308,48 @@ paths:
           description: Too many batches.
         '503':
           description: Too many batches of this client, this tenant or in all are open (with `Retry-After`), or the pipeline is not available.
+  /.ruum/v1/reports/open:
+    post:
+      tags: [reports]
+      operationId: openAppReport
+      summary: The press of "Report a problem" (a form that opens a window)
+      description: |
+        The browser script's button is a form with this address and `target=_blank`. Only a form of
+        the app's own origin that opens a page passes (`Sec-Fetch-Site: same-origin`,
+        `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`). Keeps the traces that the page
+        proves, puts the page's code into `__Host-ruum_page`, and sends the window on to
+        `<platform origin>/report?app_origin=<this origin>`.
+      security:
+        - appSession: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [page]
+              properties:
+                page:
+                  $ref: '#/components/schemas/PageCode'
+                traces:
+                  type: string
+                  description: Proofs of traces, separated by spaces (the first 64 count).
+      responses:
+        '200':
+          description: A page that sends the window on. Sets `__Host-ruum_page`.
+        '400':
+          description: Not a form of this app's own page, or no page code.
+        '403':
+          description: An agent, a partner key or another app.
+        '404':
+          description: The app takes no reports.
+        '408':
+          description: The body did not end in time.
+        '413':
+          description: The body is larger than 8 KiB.
+        '503':
+          description: Too many of these requests are open (with `Retry-After`).
   /.ruum/v1/reports/handoff:
     get:
       tags: [reports]
@@ -292,7 +358,7 @@ paths:
       description: |
         Served by the gateway on the app origin; an app cannot serve or call it usefully. The
         report page of the platform origin navigates its window here. The gateway checks the app
-        session (or, on a public app, the visit cookie), makes a one-time code bound to the app,
+        session and the cookie of the page (`openAppReport`), makes a one-time code bound to the app,
         the deployment, the session or visit and `state`, and redirects to
         `<platform origin>/report/callback?code=...&state=...`. A request with `Sec-Fetch-Mode`
         other than `navigate` is refused, so a script of the app cannot collect a code; so is a
@@ -511,11 +577,26 @@ components:
       name: __Host-ruum_report
       description: The report session on the platform origin (paths under `/.ruum-report/v1/` only), with the header `Ruum-Report-Csrf`.
   schemas:
+    PageCode:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+      description: 32 random bytes as base64url, made by the script for one page. It links the records of that page and proves nothing. Without it a batch stands alone.
     TelemetryBatch:
       type: object
       required: [events]
-      description: The visit comes from the gateway's visit cookie, never from the body.
+      description: Identity in the body (user, app, tenant, visit) is ignored.
       properties:
+        page:
+          $ref: '#/components/schemas/PageCode'
+        traces:
+          type: array
+          description: Proofs of traces from `Server-Timing` (the first 64 count). A proof that does not hold is ignored.
+          items:
+            type: string
+        agreed:
+          type: boolean
+          default: false
+          description: The visitor said yes to the full recording. Without it a live app's `breadcrumb` and `failed_request` events are dropped.
         events:
           type: array
           maxItems: 50

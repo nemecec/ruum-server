@@ -4,6 +4,6 @@
 # (Sec-Fetch-Dest document only).
 DESCRIPTION="the report handoff answers a navigation of a frame"
 FILE="crates/ruum-gateway/src/reports.rs"
-PERL='s/    if only\("sec-fetch-dest"\) != \["document"\] \{/    if false \&\& only("sec-fetch-dest") != ["document"] {/'
+PERL='s/\|\| header_values\(headers, "sec-fetch-dest"\) != \["document"\]/|| false/'
 TESTS="-p ruum-gateway --test t6_world"
 PLACEHOLDER=0

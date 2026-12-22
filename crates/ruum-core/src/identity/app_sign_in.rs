@@ -497,7 +497,7 @@ pub mod wire {
         pub stack: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub web_vital: Option<WebVitalWire>,
-        /// Verified by the gateway against its server-side visit-to-trace map; `None` otherwise.
+        /// A trace that the page proved to the gateway (card CONSENT-1); `None` otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub trace_id: Option<String>,
     }
@@ -518,11 +518,12 @@ pub mod wire {
         /// `Edge`); the full User-Agent never leaves the gateway. Older gateways omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub browser: Option<String>,
-        /// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body).
+        /// The ID of the page (a hash of the page's code, made by the gateway).
         pub visit: String,
-        /// The gateway-verified pairwise user subject (from the session or anonymous visit).
+        /// The gateway-verified pairwise user subject (from the session), or
+        /// `anonymous:<the ID of `visit`>`.
         pub user: String,
-        /// The visit as a UUID (from `__Host-ruum_visit`, never from the body), sent with a
+        /// The visit as a UUID (another hash of the page's code), sent with a
         /// signed-in visitor's batch: the core keeps the raw copy of its `personal` values under
         /// this visit and `user`, the subject the core's own session check gave the gateway
         /// (card G-4, backlog T-168). Older gateways omit it: no raw copy.
@@ -563,7 +564,7 @@ pub mod wire {
         pub visit: String,
         /// The visit as a UUID: the raw copies of the visit are kept under it.
         pub visit_id: Uuid,
-        /// The traces the gateway started for this visit on this app (at most 64).
+        /// The traces the page proved to the gateway on this app (at most 64).
         #[serde(default)]
         pub traces: Vec<String>,
         /// The raw-copy locators of the visit's records from the gateway's visit map.

@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "83719b9f8a158771d4d4b9eee25076a37ed30af4067f2846cdeddf7aff852f5f",
+ "openapi_sha256": "9d610fe3fc86b67bef5c660015e04577dcc2a5218533315bf10593a7ea1b21e1",
  "tools_sha256": "4e716527014b12d7bc05fdbdfedc8fd33554d6e10ca4cd69f2191085d5936865",
  "tools": [
   {
@@ -4051,7 +4051,7 @@
          },
          "telemetry_mode": {
           "type": "string",
-          "description": "The browser script's mode in live deployments (design 9.6). `privacy` (the default):\nerrors and Web Vitals only, end users as pairwise pseudonyms, no IP addresses, URLs\nwithout query strings, no bodies, cookies or form values. `full`: also breadcrumbs,\nfailed request details and performance traces. Previews always record in full.\n",
+          "description": "The browser script's mode in live deployments (design 9.6). `privacy` (the default):\nerrors and Web Vitals only, end users as pairwise pseudonyms, no IP addresses, URLs\nwithout query strings, no bodies, cookies or form values, no cookie and no storage in\nthe browser. `full`: also breadcrumbs and failed request details, after the visitor\nagreed (`gateway.openapi.yaml`, \"Full recording asks first\"). Previews always record\nin full.\n",
           "enum": [
            "privacy",
            "full"

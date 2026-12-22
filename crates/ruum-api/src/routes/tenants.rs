@@ -11,6 +11,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post};
+use ruum_core::apps::plan::AppPlanLimits;
 use ruum_core::audit::NewAuditEntry;
 use ruum_core::audit::events::actions;
 use ruum_core::authz::Role;
@@ -380,7 +381,8 @@ pub async fn get_limits(
     // C-21: the databases of the tenant, from the databases area.
     usage.databases = Some(state.services.databases.usage(ctx.tenant).await?);
     let tenant = state.services.tenants.get(&ctx).await?;
-    let limits = tenant_limits(tenant.plan, usage.members);
+    let mut limits = json!(tenant_limits(tenant.plan, usage.members));
+    limits["apps"] = json!(AppPlanLimits::of(tenant.plan));
     Ok(Json(json!({
         "plan": tenant.plan,
         "limits": limits,

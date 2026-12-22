@@ -8,12 +8,16 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { expect, test } from '@playwright/test'
+import AxeBuilder from '@axe-core/playwright'
+import { expect, test, type Page } from '@playwright/test'
 
 interface CapturedBeacon {
   contentType: string
   raw: string
   bodyBytes: number
+  page?: string
+  traces?: string[]
+  agreed?: boolean
   events: Array<{
     kind: string
     at: string
@@ -22,6 +26,7 @@ interface CapturedBeacon {
     stack?: string
     fields?: Record<string, unknown>
     web_vital?: { name: string; value: number }
+    trace_id?: string
   }>
 }
 
@@ -29,8 +34,15 @@ interface FixtureOptions {
   mode: 'privacy' | 'full'
   widget: boolean
   widgetPosition?: string
-  reportUrl?: string
+  /** The full mode asks the visitor first, as in a live app. */
+  ask?: boolean
+  /** The `lang` of the page. */
+  lang?: string
+  /** More of the page's head. */
+  head?: string
 }
+
+const TRACE = `${'ab'.repeat(16)}.6a5b4c3d.AAAAAAAAAAAAAAAAAAAAAA`
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const builtScriptPath = path.resolve(
@@ -45,23 +57,26 @@ const srcScriptPath = path.resolve(
 function startFixture(opts: FixtureOptions): Promise<{
   url: string
   beacons: CapturedBeacon[]
+  presses: URLSearchParams[]
   close: () => Promise<void>
 }> {
   const built = fs.readFileSync(builtScriptPath, 'utf8')
   const beacons: CapturedBeacon[] = []
+  const presses: URLSearchParams[] = []
   const cfg = JSON.stringify({
     mode: opts.mode,
     widget: opts.widget,
     widgetPosition: opts.widgetPosition ?? 'bottom_right',
-    reportUrl: opts.reportUrl ?? 'https://ruum.localhost/report',
+    ask: opts.ask ?? false,
   })
   const wrapped = `(function(){var __RUUM_CFG__=${cfg};\n${built}})();\n`
 
   const html = `<!doctype html>
-<html>
+<html lang="${opts.lang ?? 'en'}">
 <head>
   <meta charset="utf-8">
   <title>Fixture app</title>
+  ${opts.head ?? ''}
   <script src="/.ruum/v1/script.js"></script>
 </head>
 <body>
@@ -112,15 +127,28 @@ function startFixture(opts: FixtureOptions): Promise<{
       req.on('end', () => {
         const buf = Buffer.concat(chunks)
         const raw = buf.toString('utf8')
-        const parsed = JSON.parse(raw) as { events: CapturedBeacon['events'] }
+        const parsed = JSON.parse(raw) as CapturedBeacon
         beacons.push({
           contentType: String(req.headers['content-type'] ?? ''),
           raw,
           bodyBytes: buf.length,
+          page: parsed.page,
+          traces: parsed.traces,
+          agreed: parsed.agreed,
           events: parsed.events ?? [],
         })
         res.writeHead(202)
         res.end()
+      })
+      return
+    }
+    if (pathname === '/.ruum/v1/reports/open' && req.method === 'POST') {
+      let body = ''
+      req.on('data', (c: Buffer) => (body += c.toString()))
+      req.on('end', () => {
+        presses.push(new URLSearchParams(body))
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end('<h1>The report page</h1>')
       })
       return
     }
@@ -129,7 +157,8 @@ function startFixture(opts: FixtureOptions): Promise<{
       res.end(JSON.stringify({ detail: 'secret-response-body-never-collected' }))
       return
     }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    // The gateway puts the proof of the request's trace here.
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Server-Timing': `app;dur=3, ruum;desc="${TRACE}"` })
     res.end(html)
   })
 
@@ -144,6 +173,7 @@ function startFixture(opts: FixtureOptions): Promise<{
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
         beacons,
+        presses,
         close: () => new Promise<void>((done) => server.close(() => done())),
       })
     })
@@ -156,6 +186,202 @@ test('built browser script matches browser/src/script.js', () => {
   const banner =
     '// Built from crates/ruum-gateway/browser/src/script.js by build.mjs. Do not edit by hand.\n'
   expect(built).toBe(banner + src)
+})
+
+const NOTHING = { cookies: [], local: 0, session: 0, databases: 0, caches: 0, workers: 0 }
+
+/** Everything that the page's origin keeps in the browser. */
+async function stored(page: Page) {
+  const cookies = await page.context().cookies()
+  const rest = await page.evaluate(async () => ({
+    local: localStorage.length,
+    session: sessionStorage.length,
+    databases: (await indexedDB.databases()).length,
+    // `caches` and workers exist on secure origins only (127.0.0.1 is one).
+    caches: (await caches.keys()).length,
+    workers: (await navigator.serviceWorker.getRegistrations()).length,
+  }))
+  return { cookies: cookies.map((c) => c.name), ...rest }
+}
+
+test('a page has a code of its own in its memory, which ends with the page', async ({ page }) => {
+  const fixture = await startFixture({ mode: 'privacy', widget: true })
+  try {
+    for (let i = 0; i < 2; i++) {
+      await page.goto(`${fixture.url}/page`)
+      for (const id of ['#boom', '#logerr']) {
+        const before = fixture.beacons.length
+        await page.click(id)
+        await expect.poll(() => fixture.beacons.length, { timeout: 10_000 }).toBeGreaterThan(before)
+      }
+    }
+    const codes = fixture.beacons.map((b) => b.page ?? '')
+    for (const c of codes) expect(c).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    // One code for each load, the same for all batches of it.
+    expect(new Set(codes).size).toBe(2)
+    expect(fixture.beacons.at(-1)?.traces).toEqual([TRACE])
+    const logged = fixture.beacons.flatMap((b) => b.events).filter((e) => e.kind === 'console_error')
+    expect(logged.map((e) => e.trace_id)).toEqual(['ab'.repeat(16), 'ab'.repeat(16)])
+    expect(await stored(page)).toEqual(NOTHING)
+    // The app's code does not find it in the page.
+    const code = codes.at(-1) ?? ''
+    expect(await page.content()).not.toContain(code)
+
+    // The press opens a window and gives the code in the body, not in the address.
+    const opened = page.waitForEvent('popup')
+    await page.getByRole('button', { name: 'Report a problem' }).click()
+    const popup = await opened
+    await expect(popup.getByRole('heading', { name: 'The report page' })).toBeVisible()
+    expect(new URL(popup.url()).pathname + new URL(popup.url()).search).toBe('/.ruum/v1/reports/open')
+    expect(await popup.evaluate(() => window.opener)).toBeNull()
+    expect(fixture.presses.map((p) => p.get('page'))).toEqual([code])
+    expect(fixture.presses[0].get('traces')?.split(' ')).toContain(TRACE)
+  } finally {
+    await fixture.close()
+  }
+})
+
+const QUESTION = {
+  en: { title: 'May this app record how you use it?', yes: 'Yes', no: 'No', on: 'Recording is on. Change' },
+  et: { title: 'Kas see rakendus võib salvestada, kuidas sa seda kasutad?', yes: 'Jah', no: 'Ei', on: 'Salvestamine on sees. Muuda' },
+}
+
+const clicks = (b: CapturedBeacon[]) => b.flatMap((x) => x.events).filter((e) => e.kind === 'breadcrumb' || e.kind === 'failed_request')
+
+for (const lang of ['en', 'et'] as const) {
+  test(`the question of the full mode is accessible and its answers are equal (${lang})`, async ({ page }) => {
+    const fixture = await startFixture({ mode: 'full', ask: true, widget: true, lang })
+    const text = QUESTION[lang]
+    try {
+      for (const viewport of [
+        { width: 1280, height: 800 },
+        { width: 320, height: 480 },
+      ]) {
+        await page.setViewportSize(viewport)
+        await page.goto(fixture.url)
+        const box = page.getByRole('region', { name: text.title })
+        await expect(box).toBeVisible()
+        await expect(page.locator('[data-ruum-recording]')).toHaveAttribute('lang', lang)
+        await expect(page.getByRole('status')).toHaveText(text.title)
+        const axe = await new AxeBuilder({ page })
+          .include('[data-ruum-recording]')
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+          .analyze()
+        expect(axe.violations.map((v) => v.id)).toEqual([])
+        // Yes and No look the same and have the same size.
+        const looks = await box.getByRole('button').evaluateAll((all) =>
+          all.map((b) => {
+            const { width, height } = b.getBoundingClientRect()
+            const s = getComputedStyle(b)
+            return [Math.round(width), Math.round(height), s.color, s.backgroundColor, s.border, s.font].join('|')
+          }),
+        )
+        expect(looks).toHaveLength(2)
+        expect(looks[0]).toBe(looks[1])
+        // The whole question fits, or scrolls inside itself.
+        const at = await box.boundingBox()
+        expect(at!.y).toBeGreaterThanOrEqual(0)
+        expect(at!.x + at!.width).toBeLessThanOrEqual(viewport.width)
+      }
+      // It takes no focus, and the keyboard comes to it first.
+      expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+      await page.keyboard.press('Tab')
+      await expect(page.getByRole('button', { name: text.yes, exact: true })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(page.getByRole('button', { name: text.no, exact: true })).toBeFocused()
+      await page.keyboard.press('Shift+Tab')
+      await page.keyboard.press('Enter')
+      await expect(page.getByRole('button', { name: text.on })).toBeFocused()
+    } finally {
+      await fixture.close()
+    }
+  })
+}
+
+test('nothing more is recorded before a yes, and a yes can be taken back', async ({ page }) => {
+  const fixture = await startFixture({ mode: 'full', ask: true, widget: false })
+  const text = QUESTION.en
+  const press = () => Promise.all([page.waitForResponse('**/api/broken?**'), page.click('#badfetch')])
+  const error = async () => {
+    const errors = () => fixture.beacons.flatMap((b) => b.events).filter((e) => e.kind === 'error').length
+    const before = errors()
+    await page.click('#boom')
+    await expect.poll(errors, { timeout: 10_000 }).toBeGreaterThan(before)
+  }
+  try {
+    await page.goto(fixture.url)
+    await expect(page.getByRole('region', { name: text.title })).toBeVisible()
+    await press()
+    await error()
+    expect(clicks(fixture.beacons)).toEqual([])
+    expect(await stored(page), 'before an answer').toEqual(NOTHING)
+
+    // No: nothing more, and the next page does not ask again.
+    await page.getByRole('button', { name: text.no, exact: true }).click()
+    await expect(page.getByRole('region', { name: text.title })).toHaveCount(0)
+    await page.goto(`${fixture.url}/next`)
+    await press()
+    await error()
+    await expect(page.locator('[data-ruum-recording]')).toHaveCount(0)
+    expect(clicks(fixture.beacons)).toEqual([])
+    expect(fixture.beacons.some((b) => b.agreed)).toBe(false)
+    // Only the answer stays, until the tab closes.
+    expect(await page.evaluate(() => ({ ...sessionStorage }))).toEqual({ 'ruum.recording': 'no' })
+    expect(await stored(page)).toEqual({ ...NOTHING, session: 1 })
+
+    // Yes: recorded from now on, also on the next page.
+    await page.evaluate(() => sessionStorage.clear())
+    await page.reload()
+    await page.getByRole('button', { name: text.yes, exact: true }).click()
+    await page.goto(`${fixture.url}/more`)
+    await expect(page.getByRole('button', { name: text.on })).toBeVisible()
+    await press()
+    await error()
+    expect(clicks(fixture.beacons).map((e) => e.kind)).toEqual(expect.arrayContaining(['breadcrumb', 'failed_request']))
+    expect(fixture.beacons.at(-1)?.agreed).toBe(true)
+    expect(await page.evaluate(() => ({ ...sessionStorage }))).toEqual({ 'ruum.recording': 'yes' })
+
+    // Taken back: one press opens the question again.
+    await page.getByRole('button', { name: text.on }).click()
+    await page.getByRole('button', { name: text.no, exact: true }).click()
+    const before = clicks(fixture.beacons).length
+    await press()
+    await error()
+    expect(clicks(fixture.beacons).length).toBe(before)
+    expect(fixture.beacons.at(-1)?.agreed).toBeUndefined()
+  } finally {
+    await fixture.close()
+  }
+})
+
+test("an app with a dialog of its own passes its answer, and Ruum asks and stores nothing", async ({ page }) => {
+  const fixture = await startFixture({
+    mode: 'full',
+    ask: true,
+    widget: false,
+    head: '<meta name="ruum-recording" content="app">',
+  })
+  try {
+    await page.goto(fixture.url)
+    await page.waitForLoadState('networkidle')
+    await expect(page.locator('[data-ruum-recording]')).toHaveCount(0)
+    const call = (yes: boolean) =>
+      page.evaluate((yes) => (window as unknown as { ruum: { recording(yes: boolean): void } }).ruum.recording(yes), yes)
+    const save = async (sent: number) => {
+      await page.click('#save')
+      await page.waitForTimeout(2_500)
+      expect(clicks(fixture.beacons)).toHaveLength(sent)
+    }
+    await save(0)
+    await call(true)
+    await save(1)
+    await call(false)
+    await save(1)
+    await expect(page.locator('[data-ruum-recording]')).toHaveCount(0)
+    expect(await stored(page)).toEqual(NOTHING)
+  } finally {
+    await fixture.close()
+  }
 })
 
 test('privacy mode strips query strings, fragments, IPs, form values, bodies and sets no cookies', async ({
@@ -187,8 +413,9 @@ test('privacy mode strips query strings, fragments, IPs, form values, bodies and
       })
       .toBeGreaterThanOrEqual(3)
 
-    // Script sets no cookies of its own.
-    expect(await page.context().cookies()).toHaveLength(0)
+    // Script sets no cookies of its own and keeps nothing in the browser.
+    await page.goto(fixture.url)
+    expect(await stored(page)).toEqual(NOTHING)
 
     const allEvents = fixture.beacons.flatMap((b) => b.events)
     const kinds = new Set(allEvents.map((e) => e.kind))
@@ -237,7 +464,6 @@ test('full mode adds breadcrumbs and failed request details without bodies, quer
     mode: 'full',
     widget: true,
     widgetPosition: 'bottom_left',
-    reportUrl: 'https://ruum.localhost/report',
   })
   try {
     await page.goto(`${fixture.url}/orders?secret_q=full123#frag`)

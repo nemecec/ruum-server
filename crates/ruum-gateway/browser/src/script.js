@@ -16,9 +16,16 @@
   var widgetEnabled = cfg.widget === true;
   var widgetPosition =
     typeof cfg.widgetPosition === "string" ? cfg.widgetPosition : "bottom_right";
-  var reportUrl = typeof cfg.reportUrl === "string" ? cfg.reportUrl : "";
+
+  // Full recording. A preview records in full at once; a live app asks the visitor first, so
+  // without a yes this stays false, and the gateway drops what only the full mode has.
+  var mayRecord = mode === "full";
+  var mustAsk = mayRecord && cfg.ask !== false;
+  var recording = mayRecord && !mustAsk;
+  var FULL_ONLY = { breadcrumb: true, failed_request: true };
 
   var ENDPOINT = "/.ruum/v1/telemetry";
+  var REPORT = "/.ruum/v1/reports/open";
   var MAX_EVENTS = 50;
   var MAX_BYTES = 65536;
   var FLUSH_MS = 2000;
@@ -117,24 +124,55 @@
     return truncate(out, maxLen);
   }
 
+  // ------------------------------------------------------------------ the page's own code
+  // The code links the records of this page and nothing else. It lives in this variable only: no
+  // cookie, no storage. It ends when the page closes or loads again.
+  var page = (function () {
+    try {
+      var bytes = window.crypto.getRandomValues(new Uint8Array(32));
+      var raw = String.fromCharCode.apply(null, bytes);
+      return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    } catch (_) {
+      return undefined;
+    }
+  })();
+
+  // The gateway puts a proof of the request's trace into `Server-Timing`. With it the page shows
+  // which of the app's server records are its own.
+  var MAX_PROOFS = 64;
+  var proofs = [];
+
+  function proofOf(entry) {
+    var list = (entry && entry.serverTiming) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === "ruum" && /^[0-9a-f]{32}\.[\w.-]{1,60}$/.test(list[i].description)) {
+        return list[i].description;
+      }
+    }
+    return undefined;
+  }
+
+  function pageProof() {
+    try {
+      return proofOf(performance.getEntriesByType("navigation")[0]);
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  // The trace of the request that made this page: the app's own `traceparent` tag, or the proof.
   function readTraceId() {
     try {
-      if (typeof document === "undefined") {
-        return undefined;
-      }
       var el = document.querySelector('meta[name="traceparent"]');
-      var content = el && el.getAttribute("content");
-      if (!content) {
-        return undefined;
-      }
-      var m = content
+      var m = ((el && el.getAttribute("content")) || "")
         .trim()
         .match(/^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/);
-      if (m && m[1] !== "00000000000000000000000000000000") {
+      if (m && !/^0+$/.test(m[1])) {
         return m[1];
       }
     } catch (_) {}
-    return undefined;
+    var proof = pageProof();
+    return proof && proof.slice(0, 32);
   }
 
   function isReservedPath(urlStr) {
@@ -175,6 +213,15 @@
     }
   }
 
+  function batch(events) {
+    var body = { events: events };
+    if (page) body.page = page;
+    var proof = pageProof();
+    if (proof) body.traces = [proof];
+    if (recording && mustAsk) body.agreed = true;
+    return JSON.stringify(body);
+  }
+
   function flush() {
     if (timer !== null) {
       clearTimeout(timer);
@@ -189,26 +236,29 @@
     for (var i = 0; i < pending.length; i++) {
       var ev = pending[i];
       chunk.push(ev);
-      var serialized = JSON.stringify({ events: chunk });
+      var serialized = batch(chunk);
       if (chunk.length > MAX_EVENTS || utf8Length(serialized) > MAX_BYTES) {
         chunk.pop();
         if (chunk.length > 0) {
-          sendPayload(JSON.stringify({ events: chunk }));
+          sendPayload(batch(chunk));
           chunk = [];
         }
-        var single = JSON.stringify({ events: [ev] });
+        var single = batch([ev]);
         if (utf8Length(single) <= MAX_BYTES) {
           chunk.push(ev);
         }
       }
     }
     if (chunk.length > 0) {
-      sendPayload(JSON.stringify({ events: chunk }));
+      sendPayload(batch(chunk));
     }
   }
 
   function enqueue(ev) {
     if (!ev || typeof ev.kind !== "string") {
+      return;
+    }
+    if (FULL_ONLY[ev.kind] && !recording) {
       return;
     }
     ev.at = new Date().toISOString();
@@ -403,6 +453,17 @@
     } catch (_) {}
 
     try {
+      new PerformanceObserver(function (list) {
+        list.getEntries().forEach(function (entry) {
+          var proof = proofOf(entry);
+          if (proof) proofs.push(proof);
+        });
+        // One place stays for the page's own.
+        proofs = proofs.slice(1 - MAX_PROOFS);
+      }).observe({ type: "resource", buffered: true });
+    } catch (_) {}
+
+    try {
       var navObs = new PerformanceObserver(function (list) {
         var entries = list.getEntries();
         if (entries.length > 0) {
@@ -419,7 +480,15 @@
   }
 
   // ------------------------------------------------------------------ full mode only
-  if (mode === "full") {
+  var watching = false;
+
+  // Puts the watchers of the full mode in place, once. `enqueue` drops what they see while
+  // `recording` is false.
+  function watch() {
+    if (watching) {
+      return;
+    }
+    watching = true;
     var FORM_TAGS = { INPUT: true, TEXTAREA: true, SELECT: true, OPTION: true };
 
     if (typeof document !== "undefined") {
@@ -600,54 +669,263 @@
     flush();
   });
 
+  // ------------------------------------------------------------------ parts on the page
+  function hostFor(name) {
+    var host = document.createElement("div");
+    host.setAttribute(name, "1");
+    return host;
+  }
+
+  function rootOf(host, css) {
+    var root = typeof host.attachShadow === "function" ? host.attachShadow({ mode: "open" }) : host;
+    try {
+      // An app's `style-src` policy blocks a <style> element, not this.
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      root.adoptedStyleSheets = [sheet];
+    } catch (_) {
+      var style = document.createElement("style");
+      style.textContent = css;
+      root.appendChild(style);
+    }
+    return root;
+  }
+
+  function element(tag, text) {
+    var el = document.createElement(tag);
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  function whenReady(fn) {
+    if (typeof document === "undefined") {
+      return;
+    }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", fn, { once: true });
+    } else {
+      fn();
+    }
+  }
+
+  // ------------------------------------------------------------------ the visitor's answer
+  // The question of the full mode. The answer, `yes` or `no` and nothing else, stays in
+  // sessionStorage until the tab closes, so the next page does not ask again. An app with a
+  // dialog of its own shows `<meta name="ruum-recording" content="app">` and calls
+  // `ruum.recording(true)` or `ruum.recording(false)`; then this script asks and stores nothing.
+  var ANSWER = "ruum.recording";
+  var TEXTS = {
+    en: {
+      title: "May this app record how you use it?",
+      text:
+        "If you say yes, Ruum also records the buttons you press, the pages you open and the " +
+        "requests that fail, so the app's team can find problems. It doesn't record what you " +
+        "type into forms. The app works the same if you say no.",
+      yes: "Yes",
+      no: "No",
+      on: "Recording is on. Change",
+    },
+    et: {
+      title: "Kas see rakendus võib salvestada, kuidas sa seda kasutad?",
+      text:
+        "Kui vastad jah, salvestab Ruum ka nupud, mida vajutad, lehed, mida avad, ja päringud, " +
+        "mis ebaõnnestuvad. Nii leiab rakenduse meeskond vead üles. Seda, mida sa vormidesse " +
+        "kirjutad, ei salvestata. Kui vastad ei, töötab rakendus samamoodi.",
+      yes: "Jah",
+      no: "Ei",
+      on: "Salvestamine on sees. Muuda",
+    },
+  };
+  var ASK_CSS =
+    ":host{all:initial}" +
+    "section,.on{position:fixed;z-index:2147483647;box-sizing:border-box;color-scheme:light;" +
+    "font:400 15px/1.45 system-ui,-apple-system,sans-serif;background:#fff;color:#18181b;" +
+    "border:1px solid #71717a;box-shadow:0 4px 16px rgba(0,0,0,.2)}" +
+    "section{left:16px;right:16px;bottom:72px;max-width:480px;max-height:calc(100vh - 88px);" +
+    "overflow:auto;margin:0 auto;padding:16px;border-radius:12px}" +
+    "h2{font-size:17px;line-height:1.3;margin:0 0 8px}p{margin:0 0 16px}" +
+    ".answers{display:flex;flex-wrap:wrap;gap:12px}" +
+    "button{font:600 15px/1.2 system-ui,-apple-system,sans-serif;cursor:pointer;min-height:44px;" +
+    "color:#18181b;background:#fff;border:2px solid #18181b;border-radius:8px;padding:8px 12px}" +
+    ".answers button{flex:1 1 120px}" +
+    "button:hover{background:#e4e4e7}" +
+    "button:focus-visible{outline:3px solid #1d4ed8;outline-offset:2px}" +
+    ".on{bottom:16px;border-radius:999px;font-size:13px;min-height:32px}" +
+    ".said{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}";
+  var askHost = null;
+
+  function words() {
+    var lang = "";
+    try {
+      lang = document.documentElement.lang || navigator.language || "";
+    } catch (_) {}
+    return /^et\b/i.test(lang) ? "et" : "en";
+  }
+
+  function closeAsk() {
+    if (askHost) {
+      askHost.remove();
+      askHost = null;
+    }
+  }
+
+  function showAsk(css) {
+    closeAsk();
+    askHost = hostFor("data-ruum-recording");
+    askHost.lang = words();
+    var root = rootOf(askHost, ASK_CSS + (css || ""));
+    // First in the page, so the keyboard comes to it first.
+    document.body.insertBefore(askHost, document.body.firstChild);
+    return root;
+  }
+
+  // Not a modal: the page works before an answer, and no answer is a no.
+  function ask() {
+    var t = TEXTS[words()];
+    var root = showAsk();
+    var box = element("section");
+    box.setAttribute("aria-labelledby", "title");
+    var title = element("h2", t.title);
+    title.id = "title";
+    var answers = element("div");
+    answers.className = "answers";
+    var button = function (label, yes) {
+      var b = element("button", label);
+      b.type = "button";
+      b.addEventListener("click", function () {
+        answer(yes);
+      });
+      answers.appendChild(b);
+      return b;
+    };
+    var first = button(t.yes, true);
+    button(t.no, false);
+    box.appendChild(title);
+    box.appendChild(element("p", t.text));
+    box.appendChild(answers);
+    root.appendChild(box);
+    // Says to a screen reader that there is a question, without moving the focus.
+    var said = element("div");
+    said.className = "said";
+    said.setAttribute("role", "status");
+    root.appendChild(said);
+    setTimeout(function () {
+      said.textContent = t.title;
+    }, 300);
+    return first;
+  }
+
+  // To take a yes back is as easy as to give it.
+  function showOn() {
+    var side = widgetEnabled && widgetPosition === "bottom_left" ? "right" : "left";
+    var on = element("button", TEXTS[words()].on);
+    on.type = "button";
+    on.className = "on";
+    on.addEventListener("click", function () {
+      ask().focus();
+    });
+    showAsk(".on{" + side + ":16px}").appendChild(on);
+    return on;
+  }
+
+  function setRecording(yes) {
+    recording = yes === true && mayRecord;
+    if (recording) {
+      watch();
+    } else {
+      queue = queue.filter(function (ev) {
+        return !FULL_ONLY[ev.kind];
+      });
+    }
+  }
+
+  function answer(yes) {
+    try {
+      window.sessionStorage.setItem(ANSWER, yes ? "yes" : "no");
+    } catch (_) {}
+    setRecording(yes);
+    if (yes) {
+      showOn().focus();
+    } else {
+      closeAsk();
+    }
+  }
+
+  // Set once the app gave the answer of its own dialog.
+  var appAnswered = false;
+  try {
+    var api = window.ruum && typeof window.ruum === "object" ? window.ruum : (window.ruum = {});
+    api.recording = function (yes) {
+      appAnswered = true;
+      if (mustAsk) {
+        closeAsk();
+        setRecording(yes);
+      }
+    };
+  } catch (_) {}
+
+  if (recording) {
+    watch();
+  } else if (mustAsk) {
+    whenReady(function () {
+      try {
+        if (appAnswered || document.querySelector('meta[name="ruum-recording"][content="app"]')) {
+          return;
+        }
+        var said = null;
+        try {
+          said = window.sessionStorage.getItem(ANSWER);
+        } catch (_) {}
+        if (said === "yes") {
+          setRecording(true);
+          showOn();
+        } else if (said !== "no") {
+          ask();
+        }
+      } catch (_) {}
+    });
+  }
+
   // ------------------------------------------------------------------ report widget button
   function mountWidget() {
-    if (!widgetEnabled || !/^https?:\/\//.test(reportUrl)) {
+    if (!document.documentElement || document.querySelector('[data-ruum-report-widget="1"]')) {
       return;
     }
-    if (typeof document === "undefined" || !document.documentElement) {
-      return;
-    }
-    if (document.querySelector('[data-ruum-report-widget="1"]')) {
-      return;
-    }
-    var host = document.createElement("div");
-    host.setAttribute("data-ruum-report-widget", "1");
     var posCss = "bottom:16px;right:16px;";
     if (widgetPosition === "bottom_left") posCss = "bottom:16px;left:16px;";
     else if (widgetPosition === "top_right") posCss = "top:16px;right:16px;";
     else if (widgetPosition === "top_left") posCss = "top:16px;left:16px;";
 
-    var root = typeof host.attachShadow === "function" ? host.attachShadow({ mode: "open" }) : host;
-    var style = document.createElement("style");
-    style.textContent =
+    var host = hostFor("data-ruum-report-widget");
+    var root = rootOf(
+      host,
       "button{position:fixed;" +
-      posCss +
-      "z-index:2147483647;font:500 13px/1.2 system-ui,-apple-system,sans-serif;" +
-      "padding:8px 12px;border-radius:999px;border:1px solid rgba(0,0,0,.15);" +
-      "background:#18181b;color:#fff;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.18)}" +
-      "button:hover{background:#27272a}";
-    var btn = document.createElement("button");
-    btn.type = "button";
-    btn.setAttribute("aria-label", "Report a problem");
-    btn.textContent = "Report a problem";
-    btn.addEventListener("click", function () {
-      var target =
-        reportUrl.replace(/\/+$/, "") +
-        "?app_origin=" +
-        encodeURIComponent(window.location.origin);
-      window.open(target, "_blank", "noopener");
+        posCss +
+        "z-index:2147483647;font:500 13px/1.2 system-ui,-apple-system,sans-serif;" +
+        "padding:8px 12px;border-radius:999px;border:1px solid rgba(0,0,0,.15);" +
+        "background:#18181b;color:#fff;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.18)}" +
+        "button:hover{background:#27272a}"
+    );
+    // A form that opens a window: the press gives the gateway the page's code in a body, never in
+    // an address, and only then the gateway sets a cookie (15 minutes) for the report.
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action = REPORT;
+    form.target = "_blank";
+    form.rel = "noopener";
+    form.addEventListener("submit", flush);
+    form.addEventListener("formdata", function (ev) {
+      ev.formData.set("page", page || "");
+      ev.formData.set("traces", [pageProof()].concat(proofs).filter(Boolean).join(" "));
     });
-    root.appendChild(style);
-    root.appendChild(btn);
+    var btn = element("button", "Report a problem");
+    btn.type = "submit";
+    form.appendChild(btn);
+    root.appendChild(form);
     (document.body || document.documentElement).appendChild(host);
   }
 
   if (widgetEnabled) {
-    if (typeof document !== "undefined" && document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", mountWidget, { once: true });
-    } else {
-      mountWidget();
-    }
+    whenReady(mountWidget);
   }
 })(typeof __RUUM_CFG__ !== "undefined" ? __RUUM_CFG__ : {});

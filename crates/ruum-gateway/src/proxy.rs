@@ -565,7 +565,6 @@ pub enum Sent {
 /// Who sends: the visitor that passed the check.
 pub struct Sender<'a> {
     pub visitor: &'a Visitor,
-    pub visit: &'a str,
     pub strip_authorization: bool,
     /// [`visitor_key`] of the request.
     pub key: Uuid,
@@ -676,7 +675,7 @@ pub async fn send(
         };
         Arc::new(slot)
     };
-    let subject = crate::subject_of(from.visitor, from.visit);
+    let subject = crate::subject_of(from.visitor);
     let claims = gw.tokens.claims(
         site.audience(),
         site.info.environment.as_str(),
@@ -691,15 +690,20 @@ pub async fn send(
         Visitor::User { session, .. } => Some(session.as_str()),
         _ => None,
     };
-    if !from.visit.is_empty() {
-        gw.visits.record(
-            from.visit,
-            session,
+    // People only: a program has no page that reports.
+    let proof = matches!(
+        from.visitor,
+        Visitor::User { .. } | Visitor::Anonymous { .. }
+    )
+    .then(|| {
+        crate::session::trace_proof(
+            gw.tokens.trace_proof_key(),
             crate::session::VisitSite::of(site),
-            trace_id,
-            crate::telemetry::reports_on(gw, site),
-        );
-    }
+            session,
+            &trace_id,
+            ruum_core::now().unix_timestamp(),
+        )
+    });
     let mut headers = clean_request(&out.headers, from.strip_authorization);
     // One framing only: the validated length, or chunked; no length without a body.
     if out.chunked || out.body.is_none() {
@@ -809,6 +813,15 @@ pub async fn send(
         *r.status_mut() = status;
         *r.headers_mut() = headers;
         return Sent::Answer(r);
+    }
+    // Not a cookie and not kept by the browser: the page reads it from memory (card CONSENT-1).
+    if let Some(proof) = proof
+        && let Ok(v) = HeaderValue::from_str(&format!(
+            "{};desc=\"{proof}\"",
+            crate::session::TRACE_TIMING
+        ))
+    {
+        headers.append(HeaderName::from_static("server-timing"), v);
     }
     gw.metrics.record_upstream(site, from.visitor, status);
     let answer = bounded(Body::new(up.into_body()), cfg.read_idle);

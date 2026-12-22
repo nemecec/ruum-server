@@ -21,9 +21,15 @@
 //! - `POST /.ruum/v1/auth/logout`: ends the session in the core (`204`).
 //!
 //! Every cookie of the gateway is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
-//! without `Domain` (backlog S-41). The visit cookie `__Host-ruum_visit` ends with the browser
-//! session; [`Visits`] maps each visit to the trace IDs the gateway started (bounded), for the
-//! browser telemetry (G-2) and the report origin (G-4).
+//! without `Domain` (backlog S-41).
+//!
+//! **No cookie for a visit** (card CONSENT-1, the person's decisions of 2026-12-22): a page, an
+//! app with a server and the browser telemetry set none. The browser script makes a random code in
+//! the memory of its page; it ends when the page closes or loads again. What the page sends
+//! carries the code, and [`Visits`] maps the code to the traces and the raw copies of that page.
+//! A page proves a trace with the sealed value that the gateway put into the answer
+//! ([`trace_proof`]). Only the press of "Report a problem" puts the code into a cookie
+//! ([`PAGE_COOKIE`], 15 minutes), so the report finds the records of the page.
 
 use crate::core_api::credential_key;
 use crate::proxy::gateway_cookie;
@@ -43,8 +49,13 @@ use std::sync::Mutex;
 pub const CALLBACK_PATH: &str = "/.ruum/v1/auth/callback";
 /// The app session cookie (a session secret).
 pub const APP_COOKIE: &str = "__Host-ruum_app";
-/// The visit cookie (ends with the browser session).
-pub const VISIT_COOKIE: &str = "__Host-ruum_visit";
+/// The code of the page whose visitor pressed "Report a problem" (see the module docs).
+pub const PAGE_COOKIE: &str = "__Host-ruum_page";
+/// How long the browser keeps [`PAGE_COOKIE`]: as long as a report session.
+pub const PAGE_COOKIE_SECONDS: i64 = 900;
+/// The visit cookie of the releases before card CONSENT-1. Nothing sets or reads it; the gateway
+/// removes it from a browser that still has it. Drop this one release later.
+pub const OLD_VISIT_COOKIE: &str = "__Host-ruum_visit";
 /// The cookie with the nonce of a sign-in in progress.
 pub const AUTH_COOKIE: &str = "__Host-ruum_auth";
 /// The cookie with the code and the state between the two requests to the callback.
@@ -319,38 +330,51 @@ async fn logout(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Response {
     r
 }
 
-/// The visit of a request: the value of `__Host-ruum_visit`, or a new one (then the answer must
-/// set the cookie: the second value is true).
-pub fn visit_of(headers: &HeaderMap) -> (String, bool) {
-    match gateway_cookie(headers, VISIT_COOKIE).filter(|v| is_random_value(v)) {
-        Some(v) => (v, false),
-        None => (random_value(), true),
-    }
+/// The page code in a request's [`PAGE_COOKIE`].
+pub fn page_of(headers: &HeaderMap) -> Option<String> {
+    gateway_cookie(headers, PAGE_COOKIE).filter(|v| is_page_code(v))
 }
 
-/// The `Set-Cookie` of a new visit.
-pub fn visit_cookie(visit: &str) -> String {
-    set_cookie(VISIT_COOKIE, visit, None)
+/// Whether `v` has the form of a page code: 32 random bytes as base64url.
+pub fn is_page_code(v: &str) -> bool {
+    is_random_value(v)
 }
 
-/// The anonymous subject of a visit (`anonymous:<id>`): a hash of the visit, so the app never
-/// learns the cookie's value.
-pub fn anonymous_subject(visit: &str) -> String {
-    let h = blake3::hash(format!("ruum-visit-subject\0{visit}").as_bytes());
-    format!("anonymous:{}", URL_SAFE_NO_PAD.encode(&h.as_bytes()[..16]))
+/// The `Set-Cookie` of the press of "Report a problem".
+pub fn page_cookie(page: &str) -> String {
+    set_cookie(PAGE_COOKIE, page, Some(PAGE_COOKIE_SECONDS))
 }
 
-/// The non-secret visit identifier derived from `__Host-ruum_visit` (`v_<22 chars>`), used for
-/// telemetry records and the report handoff so the raw cookie secret never leaves the gateway
-/// (card G-2).
+/// The `Set-Cookie` that removes [`OLD_VISIT_COOKIE`], for a browser that sent it.
+pub fn remove_old_visit(headers: &HeaderMap) -> Option<HeaderValue> {
+    gateway_cookie(headers, OLD_VISIT_COOKIE)?;
+    HeaderValue::from_str(&set_cookie(OLD_VISIT_COOKIE, "", Some(0))).ok()
+}
+
+/// The subject of an anonymous request in the user token: `anonymous:<id>` with a **new** ID for
+/// each request. The gateway keeps nothing in the browser to know a visitor again. A new ID, and
+/// not one fixed value: an app that keeps something per `sub` then never shows one visitor what
+/// another one left.
+pub fn anonymous_request() -> String {
+    format!("anonymous:{}", &random_value()[..22])
+}
+
+/// The subject of an anonymous page in the telemetry (`anonymous:<id>`), with the ID of
+/// [`visit_id`]: one identifier, not two (backlog T-182).
+pub fn anonymous_subject(page: &str) -> String {
+    format!("anonymous:{}", &visit_id(page)["v_".len()..])
+}
+
+/// The non-secret identifier of a page (`v_<22 chars>`), a hash of its code, used for telemetry
+/// records and the report handoff, so the code itself never leaves the gateway (card G-2).
 pub fn visit_id(visit: &str) -> String {
     let h = blake3::hash(format!("ruum-visit-id\0{visit}").as_bytes());
     format!("v_{}", URL_SAFE_NO_PAD.encode(&h.as_bytes()[..16]))
 }
 
 /// The visit as a UUID (card G-4): the core keeps a signed-in visitor's raw copies under it
-/// and a report names it (`issue_reports.visit_id`). A one-way hash of the cookie in its own
-/// domain, so it shows neither the cookie nor [`visit_id`].
+/// and a report names it (`issue_reports.visit_id`). A one-way hash of the page's code in its own
+/// domain, so it shows neither the code nor [`visit_id`].
 pub fn visit_uuid(visit: &str) -> uuid::Uuid {
     let h = blake3::hash(format!("ruum-visit-raw-copy\0{visit}").as_bytes());
     let mut b = [0u8; 16];
@@ -358,12 +382,77 @@ pub fn visit_uuid(visit: &str) -> uuid::Uuid {
     uuid::Builder::from_random_bytes(b).into_uuid()
 }
 
+/// The name of the entry of `Server-Timing` with the [`trace_proof`] of an answer.
+pub const TRACE_TIMING: &str = "ruum";
+/// How long a page may show the proof of a trace: as long as the shared visit map keeps an entry
+/// (`crate::visit_store::VISIT_TTL`). Provisional.
+pub const TRACE_PROOF_SECONDS: i64 = 3600;
+
+/// The tag of a trace: bound to the site, the app session (or none) and the end time.
+fn trace_tag(
+    key: &[u8; 32],
+    site: VisitSite,
+    session: Option<[u8; 32]>,
+    trace: &str,
+    end: &str,
+) -> String {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(site.tenant.0.as_bytes());
+    h.update(site.app.0.as_bytes());
+    h.update(site.deployment.as_bytes());
+    // The key hash of a session is never 32 zero bytes in practice, and the first byte says which.
+    h.update(&[u8::from(session.is_some())]);
+    h.update(&session.unwrap_or_default());
+    h.update(trace.as_bytes());
+    h.update(b".");
+    h.update(end.as_bytes());
+    URL_SAFE_NO_PAD.encode(&h.finalize().as_bytes()[..16])
+}
+
+/// The proof that the gateway started `trace` for the browser that gets the answer (card
+/// CONSENT-1): `<trace>.<end>.<tag>`. The page reads it from `Server-Timing` and sends it back, so
+/// the gateway needs no cookie to know which traces belong to a page. A page cannot make one, and
+/// it holds only for the same app, deployment and app session. `now` in Unix seconds.
+pub fn trace_proof(
+    key: &[u8; 32],
+    site: VisitSite,
+    session: Option<&str>,
+    trace: &str,
+    now: i64,
+) -> String {
+    let end = format!("{:x}", now + TRACE_PROOF_SECONDS);
+    let tag = trace_tag(key, site, session.map(credential_key), trace, &end);
+    format!("{trace}.{end}.{tag}")
+}
+
+/// The trace of a [`trace_proof`] that holds for `site` and `session` at `now`.
+pub fn proven_trace(
+    key: &[u8; 32],
+    site: VisitSite,
+    session: Option<&str>,
+    proof: &str,
+    now: i64,
+) -> Option<String> {
+    let mut parts = proof.split('.');
+    let (Some(trace), Some(end), Some(tag), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if !ruum_core::telemetry::is_trace_id(trace) || i64::from_str_radix(end, 16).ok()? < now {
+        return None;
+    }
+    let want = trace_tag(key, site, session.map(credential_key), trace, end);
+    ruum_core::identity::secret::constant_time_eq(want.as_bytes(), tag.as_bytes())
+        .then(|| trace.to_owned())
+}
+
 /// The most visits [`Visits`] keeps.
 pub const VISITS_MAX: usize = 100_000;
 /// The most trace IDs it keeps per visit.
 pub const TRACES_PER_VISIT: usize = 64;
 
-/// The site a trace was started on: a visit cookie (a client may send the same value to
+/// The site a trace was started on: a page code (a client may send the same value to
 /// every app) proves nothing for another app or deployment (Kimi re-check 2 of G-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisitSite {
@@ -442,7 +531,7 @@ pub const OUTBOX_MAX: usize = 8192;
 pub const OUTBOX_PER_TENANT: usize = OUTBOX_MAX / 8;
 
 /// One entry of a visit for the shared visit map (card REPORT-5, backlog T-325): the hash of the
-/// visit cookie ([`credential_key`]), never the cookie, and a trace or a raw-copy locator.
+/// page's code ([`credential_key`]), never the code, and a trace or a raw-copy locator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub visit: [u8; 32],
@@ -507,9 +596,10 @@ impl Outbox {
     }
 }
 
-/// The server-side map of the trace IDs that the gateway started per visit (and session).
-/// Telemetry and reports attach records only through it, never through a visit or trace ID that
-/// the client sends (review R1). Bounded: the oldest visits and traces go first.
+/// The server-side map from a page to its traces (and sessions) and raw copies. A "visit" is one
+/// page: its key is the page's code. Telemetry and reports attach records only through this map,
+/// never through a trace ID that the page only names (review R1): a trace gets in with its
+/// [`trace_proof`]. Bounded: the oldest visits and traces go first.
 ///
 /// With the shared visit map on ([`Visits::share`], card REPORT-5), every new trace and locator
 /// also waits in a bounded outbox until `crate::visit_store` writes it to the store that every
@@ -543,6 +633,10 @@ impl Visits {
             let mut m = self.inner.lock().expect("visits lock");
             m.admit(key);
             let list = m.traces.entry(key).or_default();
+            // A page shows the proof of its document with each batch.
+            if list.contains(&trace) {
+                return;
+            }
             if list.len() >= TRACES_PER_VISIT {
                 list.pop_front();
             }
@@ -694,32 +788,126 @@ mod tests {
             c,
             "__Host-ruum_app=v; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=43200"
         );
-        assert!(!visit_cookie("v").contains("Max-Age"));
+        assert!(page_cookie("v").ends_with("; Max-Age=900"));
         assert!(!c.to_ascii_lowercase().contains("domain"));
-        for n in [APP_COOKIE, VISIT_COOKIE, AUTH_COOKIE, CODE_COOKIE] {
+        for n in [
+            APP_COOKIE,
+            PAGE_COOKIE,
+            OLD_VISIT_COOKIE,
+            AUTH_COOKIE,
+            CODE_COOKIE,
+        ] {
             assert!(n.starts_with("__Host-ruum"));
             assert!(crate::proxy::gateway_cookie_name(n.as_bytes()));
         }
     }
 
     #[test]
-    fn visits_are_random_and_their_subjects_hide_them() {
-        let (v, new) = visit_of(&HeaderMap::new());
-        assert!(new && is_random_value(&v));
+    fn a_page_code_comes_only_from_its_cookie_and_its_ids_hide_it() {
         let mut h = HeaderMap::new();
+        assert_eq!(page_of(&h), None);
+        assert!(remove_old_visit(&h).is_none());
+        let page = random_value();
+        let cookies = format!("{PAGE_COOKIE}={page}; {OLD_VISIT_COOKIE}=x");
+        h.insert(header::COOKIE, HeaderValue::from_str(&cookies).unwrap());
+        assert_eq!(page_of(&h), Some(page.clone()));
+        let gone = remove_old_visit(&h).expect("the old cookie goes");
+        assert!(gone.to_str().unwrap().ends_with("Max-Age=0"));
         h.insert(
             header::COOKIE,
-            HeaderValue::from_str(&format!("{VISIT_COOKIE}={v}")).unwrap(),
+            HeaderValue::from_static("__Host-ruum_page=short"),
         );
-        assert_eq!(visit_of(&h), (v.clone(), false));
-        h.insert(
-            header::COOKIE,
-            HeaderValue::from_static("__Host-ruum_visit=short"),
-        );
-        assert!(visit_of(&h).1);
-        let s = anonymous_subject(&v);
-        assert!(s.starts_with("anonymous:") && !s.contains(&v));
-        assert_eq!(s.len(), "anonymous:".len() + 22);
+        assert_eq!(page_of(&h), None);
+        let (id, s) = (visit_id(&page), anonymous_subject(&page));
+        assert!(!id.contains(&page) && !s.contains(&page));
+        // One identifier for an anonymous page (T-182).
+        assert_eq!(id.strip_prefix("v_"), s.strip_prefix("anonymous:"));
+    }
+
+    #[test]
+    fn an_anonymous_request_has_an_id_of_its_own() {
+        let (a, b) = (anonymous_request(), anonymous_request());
+        assert_eq!(a.len(), "anonymous:".len() + 22);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_trace_proof_holds_for_its_site_session_and_time_only() {
+        let (key, now) = ([7; 32], 1_800_000_000);
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        let trace = format!("{:032x}", 9);
+        let proof = trace_proof(&key, site, Some("s1"), &trace, now);
+        let check = |key, site, session, proof: &str, now| {
+            proven_trace(&key, site, session, proof, now).is_some()
+        };
+        assert!(check(key, site, Some("s1"), &proof, now));
+        assert!(check(
+            key,
+            site,
+            Some("s1"),
+            &proof,
+            now + TRACE_PROOF_SECONDS
+        ));
+        assert!(!check(
+            key,
+            site,
+            Some("s1"),
+            &proof,
+            now + TRACE_PROOF_SECONDS + 1
+        ));
+        assert!(!check([8; 32], site, Some("s1"), &proof, now));
+        assert!(!check(key, site, Some("s2"), &proof, now));
+        assert!(!check(key, site, None, &proof, now));
+        for other in [
+            VisitSite {
+                tenant: ruum_core::TenantId::new(),
+                ..site
+            },
+            VisitSite {
+                app: ruum_core::NodeId::new(),
+                ..site
+            },
+            VisitSite {
+                deployment: uuid::Uuid::now_v7(),
+                ..site
+            },
+        ] {
+            assert!(!check(key, other, Some("s1"), &proof, now));
+        }
+        let parts: Vec<&str> = proof.split('.').collect();
+        for bad in [
+            trace.clone(),
+            format!("{:032x}.{}.{}", 8, parts[1], parts[2]),
+            format!("{}.ffffffff.{}", parts[0], parts[2]),
+            format!("{proof}.x"),
+            String::new(),
+        ] {
+            assert!(!check(key, site, Some("s1"), &bad, now), "{bad}");
+        }
+        let anonymous = trace_proof(&key, site, None, &trace, now);
+        assert!(check(key, site, None, &anonymous, now));
+        assert!(!check(key, site, Some("s1"), &anonymous, now));
+    }
+
+    #[test]
+    fn a_proof_shown_again_is_one_trace() {
+        let m = Visits::default();
+        m.share();
+        let v = random_value();
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        for _ in 0..3 {
+            m.record(&v, None, site, format!("{:032x}", 1), true);
+        }
+        assert_eq!(m.traces(&v).len(), 1);
+        assert_eq!(m.take_outgoing(10).len(), 1);
     }
 
     #[test]
@@ -768,7 +956,7 @@ mod tests {
             other => panic!("a trace, not {other:?}"),
         }
         // One tenant holds at most its share; another tenant still gets in.
-        for i in 0..(OUTBOX_PER_TENANT + 3) {
+        for i in 10..(OUTBOX_PER_TENANT + 13) {
             m.record(&v, None, site, format!("{i:032x}"), true);
         }
         assert_eq!(m.outgoing_dropped(), 3);

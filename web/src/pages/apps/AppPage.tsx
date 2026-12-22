@@ -46,6 +46,7 @@ import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote, appErrorText } from './AppError'
 import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
+import { PublicPrivacy } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
@@ -604,6 +605,7 @@ export function PublishDialog(props: {
         {(opensPublic || isPublicAfter) && (
           <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
+        {(opensPublic || isPublicAfter) && <PublicPrivacy app={app} />}
         {staysShared && (
           <Note tone="warning">
             <Stack gap={2}>

@@ -104,6 +104,14 @@ impl TelemetryStore for MemoryTelemetryStore {
             .map(str::to_owned))
     }
 
+    async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()> {
+        let mut tenants = self.tenants.lock().expect("telemetry store lock");
+        if let Some(st) = tenants.get_mut(&tenant) {
+            st.logs.retain(|r| r.time >= before);
+        }
+        Ok(())
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let tenants = self.tenants.lock().expect("telemetry store lock");
         let Some(st) = tenants.get(&tenant) else {

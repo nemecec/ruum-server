@@ -43,7 +43,7 @@
     "sub": {
       "type": "string",
       "pattern": "^[a-z][a-z_]{0,31}:[A-Za-z0-9_-]{1,64}$",
-      "description": "`pairwise:<id>`: a person or an agent, stable for this app and different for every other app, so two apps cannot join their user lists. `app:<id>`: a calling app of the same tenant. `partner:<key-id>`: a partner API key. `anonymous:<visit>`: a visitor of a public app without sign-in (the visit that the gateway issued). Later steps may add prefixes (federation: `remote:`); apps treat an unknown prefix as an opaque ID."
+      "description": "`pairwise:<id>`: a person or an agent, stable for this app and different for every other app, so two apps cannot join their user lists. `app:<id>`: a calling app of the same tenant. `partner:<key-id>`: a partner API key. `anonymous:<id>`: a visitor of a public app without sign-in; the ID is new for each request, so never keep anything under it. Later steps may add prefixes (federation: `remote:`); apps treat an unknown prefix as an opaque ID."
     },
     "tenant": {
       "type": "string",

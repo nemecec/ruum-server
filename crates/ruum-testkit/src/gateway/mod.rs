@@ -1202,6 +1202,7 @@ pub fn scrub(msg: &str, known: &[String]) -> String {
         "bearer ",
         "ruum_app=",
         "ruum_visit=",
+        "ruum_page=",
         "ruum_report=",
         "ruum_appkey_",
     ] {

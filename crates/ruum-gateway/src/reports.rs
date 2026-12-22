@@ -6,12 +6,17 @@
 //! platform origin (`https://ruum.space/report`; the web UI, card U-4b) with the paths under
 //! `/.ruum-report/v1/` that Caddy routes to this gateway.
 //!
+//! - `POST /.ruum/v1/reports/open` on the **app origin** (card CONSENT-1): the press of the
+//!   widget's button, a form that opens a window. Its body has the code of the page and the proofs
+//!   of its traces. The answer puts the code into [`session::PAGE_COOKIE`], the only cookie of a
+//!   report on an app origin, and sends the window to the report page.
 //! - `GET /.ruum/v1/reports/handoff?state=` on the **app origin**: only a top-level navigation
 //!   of a window (`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, so neither a
 //!   script of the app nor a frame can collect a code; backlog T-235). The gateway
 //!   checks the visitor as for any request of the app (an app session, or a visitor of a public
-//!   app), makes a one-time code bound to the app, the deployment, the session or visit and
-//!   `state`, and redirects to `<platform origin>/report/callback?code=...&state=...`.
+//!   app), makes a one-time code bound to the app, the deployment, the session, the page and
+//!   `state`, and redirects to `<platform origin>/report/callback?code=...&state=...`. It removes
+//!   the page's cookie: the code stands for it now. Without the cookie the report has no records.
 //! - `POST /.ruum-report/v1/session` on the **platform origin**: redeems the code once, within
 //!   [`CODE_TTL`], only with the state cookie [`STATE_COOKIE`] that the report page set before
 //!   the handoff. The code is spent on any try. Sets [`REPORT_COOKIE`] (host-only, `HttpOnly`,
@@ -27,10 +32,10 @@
 //! Limits (decision 0006-19, design 9.7 "Public apps limit reports per visitor and per app"):
 //! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
 //! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
-//! request that a bucket refuses counts nowhere. A new anonymous visit (no visit cookie yet)
+//! request that a bucket refuses counts nowhere. An anonymous visit without a page cookie
 //! gets no entry of its own, so a client without cookies cannot make an entry per request. An
 //! anonymous visitor also counts by its client address (an IPv4 address or an IPv6 `/64`, and
-//! its IPv6 `/48`; [`address`]), so a client that sends a fresh visit cookie (or none) on each
+//! its IPv6 `/48`; [`address`]), so a client that sends a fresh page cookie (or none) on each
 //! request gets no fresh allowance (card REPORT-LIM, backlog T-233). The store keeps only a
 //! keyed hash of the address, never the address. The
 //! codes and the sessions of one tenant may take only [`ReportLimits::pending_per_tenant`] of
@@ -90,6 +95,11 @@ pub use store::{
 
 /// The handoff path on the app origin.
 pub const HANDOFF_PATH: &str = "/.ruum/v1/reports/handoff";
+/// The press of the report button on the app origin.
+pub const OPEN_PATH: &str = "/.ruum/v1/reports/open";
+/// The largest body of [`OPEN_PATH`]: a page code and [`session::TRACES_PER_VISIT`] proofs of
+/// about 65 bytes, with room.
+const MAX_OPEN_BODY: usize = 8 * 1024;
 /// The prefix of the report origin's paths.
 pub const REPORT_PREFIX: &str = "/.ruum-report/";
 /// The report session cookie on the platform origin.
@@ -259,7 +269,7 @@ pub struct ReportLimits {
     /// Reports per tenant from anonymous visitors of its public apps.
     pub reports_per_tenant: u32,
     /// Handoffs per client address (an IPv4 address or an IPv6 `/64`) of anonymous visitors of
-    /// an app's tenant: a fresh visit cookie gives no fresh allowance (backlog T-233).
+    /// an app's tenant: a fresh page cookie gives no fresh allowance (backlog T-233).
     pub handoffs_per_address: u32,
     /// Handoffs per IPv6 `/48` of anonymous visitors of a tenant.
     pub handoffs_per_network: u32,
@@ -366,7 +376,7 @@ struct Visit {
     environment: AppEnv,
     /// The app session secret of a signed-in visitor.
     session: Option<String>,
-    /// The visit cookie's value.
+    /// The code of the page the report is about (random when the window came without one).
     visit: String,
     /// The app is open to everyone (the gateway's `public_open`): its reports count in the
     /// tenant's and the app's buckets, signed in or not.
@@ -749,6 +759,71 @@ fn no_store(r: &mut Response) {
     );
 }
 
+// ---------------------------------------------------------------------------- the press
+
+/// The values of a request header, in order.
+fn header_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+    let all = headers.get_all(name).iter();
+    all.map(|v| v.to_str().unwrap_or("")).collect()
+}
+
+/// `POST /.ruum/v1/reports/open`: the press of "Report a problem" (see the module docs). Only a
+/// form of the app's own pages that opens a page of its own: another site cannot choose which
+/// page a report is about.
+pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
+    let Some(config) = &gw.reports.config else {
+        return pages::not_found(site.look());
+    };
+    if req.method() != Method::POST || !site.info.report_widget_enabled {
+        return pages::not_found(site.look());
+    }
+    let (parts, body) = req.into_parts();
+    for (name, want) in [
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ] {
+        if header_values(&parts.headers, name) != [want] {
+            return pages::bad_request(site.look());
+        }
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_OPEN_BODY).await else {
+        return pages::too_large(site.look());
+    };
+    let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    let Some(page) = form.get("page").filter(|p| session::is_page_code(p)) else {
+        return pages::bad_request(site.look());
+    };
+    // Whoever may not use the app proves no trace; the handoff says so to the visitor.
+    if let check::Outcome::Pass { visitor, .. } = check::check(gw, site, &parts.headers).await {
+        let session = match &visitor {
+            Visitor::User { session, .. } => Some(session.as_str()),
+            Visitor::Anonymous { .. } => None,
+            Visitor::Agent { .. } | Visitor::Partner { .. } | Visitor::App { .. } => {
+                return pages::forbidden(site.look());
+            }
+        };
+        let proofs = form.get("traces").map_or("", String::as_str);
+        crate::telemetry::keep_proven(gw, site, page, session, proofs.split_ascii_whitespace());
+        // Now, not with the next round: the report page may ask another replica at once.
+        if let Err(e) = gw.shared_visits.flush(&gw.visits).await {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the shared visit map write failed");
+        }
+    }
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("app_origin", &format!("https://{}", site.name))
+        .finish();
+    let to = format!(
+        "{}/report?{query}",
+        config.platform_origin.trim_end_matches('/')
+    );
+    let mut r = pages::go_to(site.look(), &to);
+    if let Ok(v) = HeaderValue::from_str(&session::page_cookie(page)) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+    r
+}
+
 // ---------------------------------------------------------------------------- the handoff
 
 /// `GET /.ruum/v1/reports/handoff?state=` on the app origin (see the module docs). Every answer
@@ -791,17 +866,9 @@ async fn hand_off(
     }
     // A top-level navigation only: a script of the app cannot collect a code (a fetch is not
     // `navigate`), and a frame cannot either (its destination is `iframe`, not `document`).
-    let only = |name: &str| {
-        headers
-            .get_all(name)
-            .iter()
-            .map(|v| v.to_str().unwrap_or(""))
-            .collect::<Vec<_>>()
-    };
-    if only("sec-fetch-mode") != ["navigate"] {
-        return pages::bad_request(site.look());
-    }
-    if only("sec-fetch-dest") != ["document"] {
+    if header_values(headers, "sec-fetch-mode") != ["navigate"]
+        || header_values(headers, "sec-fetch-dest") != ["document"]
+    {
         return pages::bad_request(site.look());
     }
     let state = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
@@ -838,7 +905,8 @@ async fn hand_off(
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
-    let (visit_cookie, new_visit) = session::visit_of(headers);
+    let page = session::page_of(headers);
+    let has_page = page.is_some();
     let (session, subject) = match visitor {
         Visitor::User { session, info } => (Some(session), Some(info.sub)),
         Visitor::Anonymous { .. } => (None, None),
@@ -853,7 +921,7 @@ async fn hand_off(
         deployment: site.resolved.deployment_id,
         environment: site.info.environment,
         session,
-        visit: visit_cookie.clone(),
+        visit: page.unwrap_or_else(session::random_value),
         public: site.info.environment == AppEnv::Live
             && site.info.access == "public"
             && site.info.public_approved,
@@ -862,7 +930,7 @@ async fn hand_off(
     };
     let limits = config.limits;
     // The tenant's and the app's buckets first (anonymous visitors of a public app); a refused
-    // request counts nowhere. A new anonymous visit has counted nothing yet and gets no entry,
+    // request counts nowhere. An anonymous visit without a page has counted nothing yet and gets no entry,
     // so a client that sends no cookie cannot make an entry per request.
     let scopes = public_buckets(
         &visit,
@@ -871,7 +939,7 @@ async fn hand_off(
         HANDOFF_APP,
         limits.handoffs_per_app,
     );
-    let mut visitors: Vec<Bucket> = (visit.session.is_some() || !new_visit)
+    let mut visitors: Vec<Bucket> = (visit.session.is_some() || has_page)
         .then(|| {
             (
                 HANDOFF_VISITOR,
@@ -949,7 +1017,10 @@ async fn hand_off(
     }
     no_store(&mut r);
     proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
-    if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit_cookie)) {
+    if has_page
+        && let Ok(v) =
+            HeaderValue::from_str(&session::set_cookie(session::PAGE_COOKIE, "", Some(0)))
+    {
         r.headers_mut().append(header::SET_COOKIE, v);
     }
     r
@@ -1172,7 +1243,7 @@ async fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visi
     Ok((key, stored.visit))
 }
 
-/// What the core gets about the visit: the gateway's cookies and visit map only. The visit map
+/// What the core gets about the visit (one page): the gateway's cookies and visit map only. The visit map
 /// is this replica's (the traces and raw-copy locators of the requests and batches that reached
 /// it) and, with the shared visit map on (card REPORT-5, backlog T-325), the entries that every
 /// other replica wrote. When the shared map fails, the report has this replica's entries only

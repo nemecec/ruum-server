@@ -31,6 +31,10 @@ pub const MAX_RAW_COPY_HOLD: Duration = Duration::days(30);
 /// 0006-19, review R13).
 pub const REPORTER_EMAIL_RETENTION: Duration = Duration::days(30);
 
+/// How long the values that a reporter shared stay after the issue closes (the person's decision 6
+/// of 2026-12-22). A reopen starts the time again.
+pub const SHARED_VALUES_RETENTION: Duration = Duration::days(30);
+
 /// Default lifetime of a receipt token when no explicit expiry is given.
 pub const DEFAULT_RECEIPT_LIFETIME: Duration = Duration::days(90);
 
@@ -518,6 +522,7 @@ impl std::fmt::Debug for FiledReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReportSweep {
     pub emails_deleted: u64,
+    pub values_deleted: u64,
     pub holds_expired: u64,
     /// Reports of the last 30 days whose O-3b hold the sweep set to their issue's status.
     pub holds_synced: u64,
@@ -976,7 +981,8 @@ impl IssueService {
         }
     }
 
-    /// Deletes due `reporter_email` values (30 days after close), clears the shown hold time of
+    /// Deletes due `reporter_email` values and the values that the reporter shared (30 days after
+    /// close; the person's decision 6 of 2026-12-22), clears the shown hold time of
     /// holds that reached their end (O-3b ends a hold at its `until` by itself), and makes the
     /// O-3b hold of every report of the last 30 days follow its issue's status. A sync after a
     /// status change that failed, crashed or raced with another one is therefore corrected by
@@ -1027,6 +1033,7 @@ impl IssueService {
         }
         Ok(ReportSweep {
             emails_deleted: res.emails_deleted,
+            values_deleted: res.values_deleted,
             holds_expired: res.expired_holds.len() as u64,
             holds_synced,
             unfinished_removed,

@@ -653,14 +653,18 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if path == telemetry::SCRIPT_PATH {
         return telemetry::serve_script(&gw, &site, req.method());
     }
-    if path == telemetry::TELEMETRY_PATH {
+    if path == telemetry::TELEMETRY_PATH || path == reports::OPEN_PATH {
         let kind = own_bodies::Kind::Telemetry;
         let app = (site.resolved.tenant_id, site.resolved.app_id.0);
         let Some((req, admitted)) = gw.own_bodies.admit(kind, Some(app), arrived, req) else {
             own_bodies::log_refused(kind);
             return pages::busy(site.look());
         };
-        let resp = telemetry::ingest(&gw, &site, req).await;
+        let resp = if path == reports::OPEN_PATH {
+            reports::open(&gw, &site, req).await
+        } else {
+            telemetry::ingest(&gw, &site, req).await
+        };
         return if admitted.late() {
             pages::body_late(site.look())
         } else {
@@ -716,17 +720,9 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
-    let (visit, new_visit) = if matches!(
-        visitor,
-        check::Visitor::Partner { .. } | check::Visitor::App { .. }
-    ) {
-        (String::new(), false)
-    } else {
-        session::visit_of(req.headers())
-    };
+    let old_visit = session::remove_old_visit(req.headers());
     let from = proxy::Sender {
         visitor: &visitor,
-        visit: &visit,
         strip_authorization,
         key: proxy::visitor_key(
             &site,
@@ -752,17 +748,17 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
             resp.map(|body| proxy::holding(body, Arc::new(slot)))
         }
     };
-    if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit)) {
+    if let Some(v) = old_visit {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
 }
 
 /// The subject of the user token of a visitor.
-pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject {
+pub(crate) fn subject_of(visitor: &check::Visitor) -> TokenSubject {
     match visitor {
         check::Visitor::Anonymous { roles } => TokenSubject {
-            sub: session::anonymous_subject(visit),
+            sub: session::anonymous_request(),
             actor: "anonymous",
             name: None,
             on_behalf_of: None,

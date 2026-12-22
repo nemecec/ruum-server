@@ -217,7 +217,8 @@ impl Job {
 ///    tenants that an earlier call left unfinished, each by up to
 ///    [`TARGETS_PER_STEP`] target tenants.
 /// 2. It walks the next 32 tenants of the directory. For each it runs the
-///    tenant's jobs and the retention sweep.
+///    tenant's jobs, the retention sweep of the raw copies' keys, and once a day the
+///    retention of the log records ([`super::retention`]).
 ///
 /// Bound for an account deletion with N tenants: the walk finds the job within
 /// one walk cycle (ceil(N / 32) ticks, about 13 minutes at 5,000 tenants).
@@ -231,6 +232,7 @@ pub async fn run(
     pool: Option<PgPool>,
     tenants: Arc<dyn crate::tenants::TenantStore>,
     copies: Arc<RawCopies>,
+    logs: super::retention::LogRetention,
 ) {
     let mut after = None;
     let mut pending: std::collections::VecDeque<TenantId> = Default::default();
@@ -284,6 +286,13 @@ pub async fn run(
             }
             if copies.sweep(tenant).await.is_err() {
                 tracing::warn!(%tenant, "Telemetry key sweep will retry");
+            }
+            let swept = match tenants.find(tenant).await {
+                Ok(t) => logs.sweep(tenant, t.plan, crate::now()).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = swept {
+                tracing::warn!(%tenant, error = %e, "App log retention will retry");
             }
         }
     }

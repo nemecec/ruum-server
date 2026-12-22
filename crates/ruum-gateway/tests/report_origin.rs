@@ -23,7 +23,8 @@ async fn send(w: &World, req: Req) -> gateway::Resp {
         .expect("gateway response")
 }
 
-/// Signs `u` in on `host`: the cookie header (session and visit) and the visit's value.
+/// Signs `u` in on `host`: the cookie header (the session, and the page as after the press
+/// of the report button) and the page's code.
 async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
@@ -32,14 +33,10 @@ async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String)
         .unwrap();
     assert_eq!(cb.status, 302);
     let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
-    let first = w
-        .gateway_get(host, "/", Some(&format!("__Host-ruum_app={session}")))
-        .await
-        .unwrap();
-    let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
+    let page = ruum_gateway::session::random_value();
     (
-        format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}"),
-        visit,
+        format!("__Host-ruum_app={session}; __Host-ruum_page={page}"),
+        page,
     )
 }
 
@@ -48,8 +45,8 @@ fn state() -> String {
 }
 
 /// The handoff (a top-level navigation) and `createReportSession`: the report cookie header
-/// and the CSRF token, and the cookies the handoff set on the app origin.
-async fn report_session(w: &World, host: &str, cookies: &str) -> (String, String, String) {
+/// and the CSRF token.
+async fn report_session(w: &World, host: &str, cookies: &str) -> (String, String) {
     let st = state();
     let mut req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
         .header("Sec-Fetch-Mode", "navigate")
@@ -68,9 +65,14 @@ async fn report_session(w: &World, host: &str, cookies: &str) -> (String, String
         .unwrap()
         .1
         .into_owned();
-    let visit = cookie_value(&h, "__Host-ruum_visit")
-        .map(|v| format!("__Host-ruum_visit={v}"))
-        .unwrap_or_default();
+    // The handoff sets no cookie; it removes the page's.
+    let had_page = cookies.contains("__Host-ruum_page=");
+    let set = h.set_cookies();
+    assert_eq!(set.len(), usize::from(had_page), "{set:?}");
+    assert!(
+        set.iter()
+            .all(|c| c.starts_with("__Host-ruum_page=;") && c.ends_with("Max-Age=0"))
+    );
     let r = send(
         w,
         Req::post(PLATFORM, "/.ruum-report/v1/session")
@@ -84,7 +86,7 @@ async fn report_session(w: &World, host: &str, cookies: &str) -> (String, String
         .as_str()
         .unwrap()
         .to_string();
-    (format!("__Host-ruum_report={cookie}"), csrf, visit)
+    (format!("__Host-ruum_report={cookie}"), csrf)
 }
 
 fn form(parts: &[(&str, &str)]) -> (String, String) {
@@ -138,7 +140,7 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(
-                &json!({ "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                &json!({ "page": visit, "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
                 "template": "Cannot save {order}", "fields": { "order": "g4-order-42" } }] }),
             ),
     )
@@ -147,7 +149,7 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
     // T-168: the signed-in batch kept a raw copy, and its locator is in the visit map.
     assert_eq!(w.gw.visits.records(&visit).len(), 1);
 
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies).await;
     // The preview needs the CSRF header, and no other origin may use it.
     let get = |c: Option<&str>| {
         let mut req = Req::get(PLATFORM, "/.ruum-report/v1/preview").header("Cookie", &report);
@@ -250,7 +252,8 @@ async fn public_apps_limit_reports_per_visitor_and_per_app() {
     w.set_live(&a, &d).await.unwrap();
     let host = format!("board.plaza.{APPS_DOMAIN}");
     // One visitor: the second report of the visit is refused.
-    let (report, csrf, visit) = report_session(&w, &host, "").await;
+    let visit = fresh_visit();
+    let (report, csrf) = report_session(&w, &host, &visit).await;
     let r = file(&w, &report, &csrf, &[("description", "first")]).await;
     assert_eq!(r.status, 201, "{}", r.text());
     let token = r.json().unwrap()["receipt_token"]
@@ -258,19 +261,19 @@ async fn public_apps_limit_reports_per_visitor_and_per_app() {
         .unwrap()
         .to_string();
     assert!(token.starts_with("ruum_rcpt_"));
-    let (report, csrf, _) = report_session(&w, &host, &visit).await;
+    let (report, csrf) = report_session(&w, &host, &visit).await;
     let r = file(&w, &report, &csrf, &[("description", "second")]).await;
     assert_eq!(r.status, 429);
     assert!(r.header("retry-after").is_some());
     // Another visitor files one more; the app's bucket is then full for every new visitor.
-    let (report, csrf, _) = report_session(&w, &host, "").await;
+    let (report, csrf) = report_session(&w, &host, "").await;
     assert_eq!(
         file(&w, &report, &csrf, &[("description", "third")])
             .await
             .status,
         201
     );
-    let (report, csrf, _) = report_session(&w, &host, "").await;
+    let (report, csrf) = report_session(&w, &host, "").await;
     assert_eq!(
         file(&w, &report, &csrf, &[("description", "fourth")])
             .await
@@ -297,7 +300,7 @@ async fn bad_reports_are_refused_without_filing() {
         .unwrap();
     w.set_live(&a, &d).await.unwrap();
     let host = format!("board.plaza.{APPS_DOMAIN}");
-    let (report, csrf, _) = report_session(&w, &host, "").await;
+    let (report, csrf) = report_session(&w, &host, "").await;
     for parts in [
         vec![("choices", "{}")],
         vec![("description", "x"), ("choices", "[1]")],
@@ -430,7 +433,7 @@ async fn one_tenants_visitors_never_stop_another_tenants_reports() {
     assert!(sizes.codes <= 4, "{sizes:?}");
     // A visitor of another tenant still gets a code, a session and files a report.
     assert_eq!(bare_handoff(&w, &other).await, 302);
-    let (report, csrf, _) = report_session(&w, &other, "").await;
+    let (report, csrf) = report_session(&w, &other, "").await;
     let r = file(&w, &report, &csrf, &[("description", "still works")]).await;
     assert_eq!(r.status, 201, "{}", r.text());
     assert_eq!(w.app_reports(&b).await.unwrap().len(), 1);
@@ -471,7 +474,7 @@ async fn a_signed_in_outsider_reports_on_a_public_app() {
     let elsewhere = w.seed_tenant("globex").await.unwrap();
     let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
     let (cookies, visit) = signed_in(&w, &outsider, &host).await;
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies).await;
     let p = send(
         &w,
         Req::get(PLATFORM, "/.ruum-report/v1/preview")
@@ -518,17 +521,17 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
     let elsewhere = w.seed_tenant("globex").await.unwrap();
     let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
     let (cookies, _) = signed_in(&w, &outsider, &host).await;
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "first")]).await;
     assert_eq!(r.status, 201, "{}", r.text());
     // A new app session of the same person: the person's allowance is spent.
     let (cookies, _) = signed_in(&w, &outsider, &host).await;
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "second")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
     // An anonymous visitor files the app's second report; then the app's bucket is full for a
     // signed-in person too.
-    let (report, csrf, _) = report_session(&w, &host, "").await;
+    let (report, csrf) = report_session(&w, &host, "").await;
     assert_eq!(
         file(&w, &report, &csrf, &[("description", "third")])
             .await
@@ -537,7 +540,7 @@ async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
     );
     let other = w.seed_user(&elsewhere, "olev").await.unwrap();
     let (cookies, _) = signed_in(&w, &other, &host).await;
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies).await;
     let r = file(&w, &report, &csrf, &[("description", "fourth")]).await;
     assert_eq!(r.status, 429, "{}", r.text());
     assert_eq!(w.app_reports(&a).await.unwrap().len(), 2);
@@ -560,15 +563,12 @@ async fn handoff_from(w: &World, host: &str, from: &str, cookies: &str) -> gatew
     send(w, req).await
 }
 
-/// A fresh, well-formed visit cookie header (what a client that mints its own sends).
+/// A fresh, well-formed page cookie header (what a client that mints its own sends).
 fn fresh_visit() -> String {
-    format!(
-        "__Host-ruum_visit={}",
-        ruum_gateway::session::random_value()
-    )
+    format!("__Host-ruum_page={}", ruum_gateway::session::random_value())
 }
 
-/// A report session from the client address `from` with a fresh visit cookie, and the filing
+/// A report session from the client address `from` with a fresh page cookie, and the filing
 /// from `files_from`: the filing's status.
 async fn report_from(w: &World, host: &str, from: &str, files_from: &str) -> u16 {
     let h = handoff_from(w, host, from, &fresh_visit()).await;
@@ -614,7 +614,7 @@ async fn report_from(w: &World, host: &str, from: &str, files_from: &str) -> u16
     .status
 }
 
-/// Backlog T-233 (card REPORT-LIM): an anonymous client that sends a fresh visit cookie (or
+/// Backlog T-233 (card REPORT-LIM): an anonymous client that sends a fresh page cookie (or
 /// none) on each request gets no fresh allowance: its client address has a bucket of its own,
 /// for handoffs and for reports. Another address still has its own allowance, and the app's
 /// budget is not used up by the one client.
@@ -774,7 +774,7 @@ async fn without_a_client_address_anonymous_reports_fail_closed() {
     assert_eq!(r.status(), 503, "a handoff without a client address");
     assert_eq!(w.gw.reports.sizes(), before, "the refused handoff counted");
     // A session made with an address; its filing without one is refused and releases it.
-    let (cookie, csrf, _) = report_session(&w, &host, "").await;
+    let (cookie, csrf) = report_session(&w, &host, "").await;
     // No report window exists yet: a refused filing that counted would make some (Kimi round 2).
     let before = w.gw.reports.sizes();
     let (ct, body) = form(&[("description", "no address")]);
@@ -849,8 +849,8 @@ async fn send_at(addr: std::net::SocketAddr, req: Req) -> gateway::Resp {
         .expect("gateway response")
 }
 
-/// The handoff on the replica `first`: the code, the state and the visit cookie header.
-async fn handoff_at(first: std::net::SocketAddr, host: &str) -> (String, String, String) {
+/// The handoff on the replica `first`: the code and the state.
+async fn handoff_at(first: std::net::SocketAddr, host: &str) -> (String, String) {
     let st = state();
     let h = send_at(
         first,
@@ -867,10 +867,7 @@ async fn handoff_at(first: std::net::SocketAddr, host: &str) -> (String, String,
         .unwrap()
         .1
         .into_owned();
-    let visit = cookie_value(&h, "__Host-ruum_visit")
-        .map(|v| format!("__Host-ruum_visit={v}"))
-        .unwrap_or_default();
-    (code, st, visit)
+    (code, st)
 }
 
 /// `createReportSession` on the replica `at`.
@@ -891,7 +888,7 @@ async fn session_across(
     second: std::net::SocketAddr,
     host: &str,
 ) -> (String, String) {
-    let (code, st, _) = handoff_at(first, host).await;
+    let (code, st) = handoff_at(first, host).await;
     let r = redeem_at(second, &code, &st).await;
     assert_eq!(r.status, 201, "{}", r.text());
     let cookie = cookie_value(&r, "__Host-ruum_report").unwrap();
@@ -938,7 +935,7 @@ async fn replicas_share_reports(w: &World) {
     let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
     let (app, host) = public_app(w, "plaza", "board").await;
     // The code of A, redeemed on B; a second try on A finds it spent.
-    let (code, st, _) = handoff_at(a, &host).await;
+    let (code, st) = handoff_at(a, &host).await;
     let r = redeem_at(b, &code, &st).await;
     assert_eq!(r.status, 201, "{}", r.text());
     assert_eq!(redeem_at(a, &code, &st).await.status, 400, "a spent code");
@@ -998,7 +995,7 @@ async fn replicas_without_a_shared_store_lose_the_handoff() {
     .unwrap();
     let (a, b) = (w.gateway, w.gateway2.unwrap());
     let (_, host) = public_app(&w, "plaza", "board").await;
-    let (code, st, _) = handoff_at(a, &host).await;
+    let (code, st) = handoff_at(a, &host).await;
     assert_eq!(redeem_at(b, &code, &st).await.status, 400);
 }
 
@@ -1017,7 +1014,7 @@ async fn codes_and_sessions_expire_on_every_replica() {
     .unwrap();
     let (a, b) = (w.gateway, w.gateway2.unwrap());
     let (_, host) = public_app(&w, "plaza", "board").await;
-    let (code, st, _) = handoff_at(a, &host).await;
+    let (code, st) = handoff_at(a, &host).await;
     let (cookie, csrf) = session_across(a, b, &host).await;
     assert_eq!(preview_at(b, &cookie, &csrf).await.status, 200);
     // The world's codes live 2 s, its sessions 2 s here.

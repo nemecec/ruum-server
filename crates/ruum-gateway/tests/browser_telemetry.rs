@@ -22,6 +22,7 @@ use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Relation, Req};
 use serde_json::json;
 use std::time::Duration;
 
+/// Signs `u` in: the cookie header, the session secret and the code of a page.
 async fn sign_in_cookies(w: &World, u: &gateway::User, host: &str) -> (String, String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
@@ -30,14 +31,8 @@ async fn sign_in_cookies(w: &World, u: &gateway::User, host: &str) -> (String, S
         .unwrap();
     assert_eq!(cb.status, 302);
     let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
-    let first = w
-        .gateway_get(host, "/", Some(&format!("__Host-ruum_app={session}")))
-        .await
-        .unwrap();
-    assert_eq!(first.status, 200);
-    let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
-    let header = format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}");
-    (header, session, visit)
+    let page = ruum_gateway::session::random_value();
+    (format!("__Host-ruum_app={session}"), session, page)
 }
 
 /// The visit site of the live deployment of `a` (where the proxy would record its traces).
@@ -70,7 +65,7 @@ async fn send_req(w: &World, req: Req) -> gateway::Resp {
 async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_end() {
     let w = World::new().await.unwrap();
     let (t, a, u, host) = app_scene(&w).await;
-    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let (cookies, session_secret, page) = sign_in_cookies(&w, &u, &host).await;
 
     // Script in privacy mode: served from the gateway, matches BUILT_SCRIPT, sets no cookies.
     let script = send_req(
@@ -97,6 +92,7 @@ async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_e
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let payload = json!({
+        "page": page,
         "visit": "forged-visit-g2",
         "app_id": uuid::Uuid::now_v7().to_string(),
         "tenant_id": uuid::Uuid::now_v7().to_string(),
@@ -171,7 +167,7 @@ async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_e
         "198.51.100.5",
         "2001:db8::9",
         session_secret.as_str(),
-        visit_secret.as_str(),
+        page.as_str(),
         "secret-request-body-xyz",
         "secret-response-body-xyz",
         "secret-form-value-xyz",
@@ -283,15 +279,37 @@ async fn full_mode_records_breadcrumbs_and_failed_requests_without_queries_or_bo
     .await;
     assert_eq!(script.status, 200);
     assert!(script.text().contains("\"mode\":\"full\""));
+    assert!(script.text().contains("\"ask\":true"), "a live app asks");
 
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
+    // Without the visitor's yes the gateway drops what only the full mode has (card CONSENT-1).
+    for no in [json!({}), json!({ "agreed": false })] {
+        let mut batch = json!({ "events": [
+            { "kind": "breadcrumb", "at": now, "message": "click button Before" },
+            { "kind": "failed_request", "at": now, "message": "GET /before -> 500" }
+        ] });
+        batch
+            .as_object_mut()
+            .unwrap()
+            .extend(no.as_object().unwrap().clone());
+        let resp = send_req(
+            &w,
+            Req::post(&host, "/.ruum/v1/telemetry")
+                .header("Cookie", &cookies)
+                .json(&batch),
+        )
+        .await;
+        assert_eq!(resp.status, 202);
+        assert!(w.telemetry_logs(&a).await.unwrap().is_empty());
+    }
     let resp = send_req(
         &w,
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(&json!({
+                "agreed": true,
                 "events": [
                     {
                         "kind": "breadcrumb",
@@ -350,6 +368,10 @@ async fn preview_host_is_stored_as_preview_and_always_full() {
     .await;
     assert_eq!(script.status, 200);
     assert!(script.text().contains("\"mode\":\"full\""));
+    assert!(
+        script.text().contains("\"ask\":false"),
+        "a preview does not"
+    );
 
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
@@ -480,7 +502,7 @@ async fn platform_refuses_without_session_and_public_accepts_anonymous() {
     .await;
     assert_eq!(two.status, 403);
 
-    // Same-origin anonymous request on approved public app succeeds (202) and sets visit cookie.
+    // Same-origin anonymous request on approved public app succeeds (202) and sets no cookie.
     let ok = send_req(
         &w,
         Req::post(&pub_host, "/.ruum/v1/telemetry")
@@ -489,7 +511,7 @@ async fn platform_refuses_without_session_and_public_accepts_anonymous() {
     )
     .await;
     assert_eq!(ok.status, 202);
-    assert!(cookie_value(&ok, "__Host-ruum_visit").is_some());
+    assert!(ok.set_cookies().is_empty());
 
     let logs = w.telemetry_logs(&pub_app).await.unwrap();
     assert_eq!(logs.len(), 1);
@@ -624,29 +646,29 @@ async fn rate_limits_return_429_and_count_dropped_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trace_id_is_linked_only_when_in_the_visit_map() {
+async fn trace_id_is_linked_only_when_the_page_proved_it() {
     let w = World::new().await.unwrap();
     let (t, a, u, host) = app_scene(&w).await;
-    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let (cookies, session_secret, page) = sign_in_cookies(&w, &u, &host).await;
 
     let known_trace = "0af7651916cd43dd8448eb211c80319c";
     let forged_trace = "11111111111111111111111111111111";
     let other_app_trace = "33333333333333333333333333333333";
     let here = live_site(&w, &t, &a).await;
     w.gw.visits.record(
-        &visit_secret,
+        &page,
         Some(&session_secret),
         here,
         known_trace.to_owned(),
         true,
     );
-    // The same visit cookie traced on another app proves nothing here.
+    // The same page code traced on another app proves nothing here.
     let elsewhere = VisitSite {
         app: ruum_core::NodeId::new(),
         ..here
     };
     w.gw.visits.record(
-        &visit_secret,
+        &page,
         Some(&session_secret),
         elsewhere,
         other_app_trace.to_owned(),
@@ -661,6 +683,7 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(&json!({
+                "page": page,
                 "events": [
                     { "kind": "error", "at": now, "message": "known", "trace_id": known_trace },
                     { "kind": "error", "at": now, "message": "forged", "trace_id": forged_trace },
@@ -807,7 +830,7 @@ async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
 async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
     let w = World::new().await.unwrap();
     let (t, a, u, host) = app_scene(&w).await;
-    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let (cookies, session_secret, page) = sign_in_cookies(&w, &u, &host).await;
     let tid = World::tenant_id(&t).unwrap();
     let aid = World::node_id(&a.id).unwrap();
 
@@ -833,7 +856,7 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
     let forged_trace = "22222222222222222222222222222222";
     let here = live_site(&w, &t, &a).await;
     w.gw.visits.record(
-        &visit_secret,
+        &page,
         Some(&session_secret),
         here,
         known_trace.to_owned(),
@@ -847,6 +870,7 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(&json!({
+                "page": page,
                 "events": [{
                     "kind": "error",
                     "at": now,
@@ -879,7 +903,7 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
         "::1",
         "198.51.100.66",
         session_secret.as_str(),
-        visit_secret.as_str(),
+        page.as_str(),
         entered_value,
         forged_trace,
     ] {
@@ -897,11 +921,11 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
     assert_eq!(log_trace_id(&stored.logs[0]), Some(known_trace));
 }
 
-/// Kimi re-check of G-2, finding 2: an anonymous client that mints a new well-formed visit
-/// cookie for every batch gets no bucket of its own: all anonymous batches share one bucket of
+/// Kimi re-check of G-2, finding 2: an anonymous client that makes a new well-formed page
+/// code for every batch gets no bucket of its own: all anonymous batches share one bucket of
 /// the app, so they cannot use up the whole app bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn minted_visit_cookies_share_one_app_bucket() {
+async fn minted_page_codes_share_one_app_bucket() {
     let w = World::with(Opts {
         telemetry: TelemetryConfig {
             limits: TelemetryRateLimits {
@@ -933,7 +957,7 @@ async fn minted_visit_cookies_share_one_app_bucket() {
         .unwrap();
     let mut statuses = Vec::new();
     for i in 0..5u8 {
-        // 43 base64url characters: the shape of a gateway visit cookie.
+        // 43 base64url characters: the shape of a page code.
         let minted = format!("{:A<42}{}", "minted", (b'a' + i) as char);
         // Traced on another app (an attacker's own sandbox): no proof for this app.
         let elsewhere = VisitSite {
@@ -950,8 +974,7 @@ async fn minted_visit_cookies_share_one_app_bucket() {
         let r = send_req(
             &w,
             Req::post(&host, "/.ruum/v1/telemetry")
-                .header("Cookie", &format!("__Host-ruum_visit={minted}"))
-                .json(&json!({ "events": [{ "kind": "error", "at": now, "message": "x" }] })),
+                .json(&json!({ "page": minted, "events": [{ "kind": "error", "at": now, "message": "x" }] })),
         )
         .await;
         statuses.push(r.status);
@@ -963,9 +986,9 @@ async fn minted_visit_cookies_share_one_app_bucket() {
     );
 }
 
-/// Independent review of G-2, finding 5: one GET through the proxy puts any chosen cookie in
-/// the visit map. A visit traced on this very app still proves nothing: anonymous batches share
-/// one bucket whatever their cookie, and signed-in visitors keep the rest of the app's bucket.
+/// Independent review of G-2, finding 5: one GET through the proxy gives a page a proof for
+/// the visit map. A page traced on this very app still proves nothing: anonymous batches share
+/// one bucket whatever their code, and signed-in visitors keep the rest of the app's bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_visit_primed_on_the_same_app_still_shares_the_anonymous_bucket() {
     let w = World::with(Opts {
@@ -1001,7 +1024,7 @@ async fn a_visit_primed_on_the_same_app_still_shares_the_anonymous_bucket() {
     let mut statuses = Vec::new();
     for i in 0..5u8 {
         let minted = format!("{:A<42}{}", "primed", (b'a' + i) as char);
-        // As the proxy records it after a GET of this app with the chosen cookie.
+        // As the gateway keeps it for a page that proved a trace of this app.
         w.gw.visits.record(
             &minted,
             None,
@@ -1012,8 +1035,7 @@ async fn a_visit_primed_on_the_same_app_still_shares_the_anonymous_bucket() {
         let r = send_req(
             &w,
             Req::post(&host, "/.ruum/v1/telemetry")
-                .header("Cookie", &format!("__Host-ruum_visit={minted}"))
-                .json(&json!({ "events": [{ "kind": "error", "at": now, "message": "x" }] })),
+                .json(&json!({ "page": minted, "events": [{ "kind": "error", "at": now, "message": "x" }] })),
         )
         .await;
         statuses.push(r.status);
@@ -1087,7 +1109,7 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
     );
     let w = World::new().await.unwrap();
     let (t, a, u, host) = app_scene(&w).await;
-    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let (cookies, session_secret, page) = sign_in_cookies(&w, &u, &host).await;
     let tid = World::tenant_id(&t).unwrap();
     let aid = World::node_id(&a.id).unwrap();
     // Longer than the message limit (2000), within the secret limit (8192); no secret pattern.
@@ -1143,6 +1165,7 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(&json!({
+                "page": page,
                 "events": [
                     { "kind": "error", "at": now, "message": format!("echo {long_secret}") },
                     {
@@ -1164,7 +1187,7 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
                         "at": now,
                         "message": format!(
                             "q ?token=bare111 rel foo?token=rel222 frag #frag333 \
-                             peer x2001:db8::99 raw {visit_secret} and {session_secret}"
+                             peer x2001:db8::99 raw {page} and {session_secret}"
                         ),
                         "stack": "Error\nCookie: session=cookie444",
                         "fields": { "detail": "Set-Cookie: sid=cookie555; Path=/" }
@@ -1191,7 +1214,7 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
         "cookie444",
         "cookie555",
         session_secret.as_str(),
-        visit_secret.as_str(),
+        page.as_str(),
     ] {
         assert!(
             !dump.contains(forbidden),

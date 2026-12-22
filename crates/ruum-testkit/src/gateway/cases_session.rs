@@ -200,7 +200,7 @@ pub fn cases() -> Vec<GatewayCase> {
         ),
         case!(
             "gateway_cookies_follow_browser_rules",
-            "Every cookie the gateway sets (__Host-ruum_app, __Host-ruum_visit) is __Host-, \
+            "Every cookie the gateway sets (__Host-ruum_app and those of a sign-in or a report) is __Host-, \
              Secure, HttpOnly, SameSite=Lax, Path=/ and has no Domain; a jar with browser rules \
              sends it back only to the same host",
             "backlog S-41; gateway.openapi.yaml \"Sign-in on an app origin\" and \"Visits\"; \

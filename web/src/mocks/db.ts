@@ -483,12 +483,12 @@ function seed() {
   const limits: Record<string, Schemas['LimitsAndUsage']> = {
     [ids.personal]: {
       plan: 'free',
-      limits: { storage_bytes: 5 * 2 ** 30, max_file_bytes: 2 ** 30, version_days: 30, version_count: 100, trash_days: 30, admin_restore_days: 0, agents: 3, members: 1 },
+      limits: { storage_bytes: 5 * 2 ** 30, max_file_bytes: 2 ** 30, version_days: 30, version_count: 100, trash_days: 30, admin_restore_days: 0, agents: 3, members: 1, apps: { apps: 3, preview_days: 7, max_archive_bytes: 50 * 2 ** 20, memory_mb: 256, max_instances: 1, telemetry_days: 7 } },
       usage: { storage_bytes: 1_234_567_890, nodes: 8, agents: 2, members: 1 },
     },
     [ids.team]: {
       plan: 'team',
-      limits: { storage_bytes: 1024 * 2 ** 30, max_file_bytes: 10 * 2 ** 30, version_days: 365, version_count: null, trash_days: 30, admin_restore_days: 90, agents: 50, members: null },
+      limits: { storage_bytes: 1024 * 2 ** 30, max_file_bytes: 10 * 2 ** 30, version_days: 365, version_count: null, trash_days: 30, admin_restore_days: 90, agents: 50, members: null, apps: { apps: 50, preview_days: 7, max_archive_bytes: 200 * 2 ** 20, memory_mb: 1024, max_instances: 5, telemetry_days: 30 } },
       usage: { storage_bytes: 98_765_432_100, nodes: 1520, agents: 7, members: 3 },
     },
   }

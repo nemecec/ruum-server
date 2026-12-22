@@ -52,6 +52,7 @@ pub mod otlp;
 pub mod processor;
 pub mod query;
 pub mod raw_copy;
+pub mod retention;
 pub mod scrub;
 pub mod secrets;
 pub mod source;
@@ -116,9 +117,11 @@ pub const ATTR_SOURCE: &str = "ruum.source";
 /// Whether a record may count toward automatic rollback (`false` for browser events; decision
 /// 0006-17, card W-3c).
 pub const ATTR_ROLLBACK_SIGNAL: &str = "ruum.rollback_signal";
-/// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body; card G-2).
+/// The ID of the page that sent a browser record (the gateway's hash of the page's code; cards
+/// G-2 and CONSENT-1). No cookie carries it, and it ends with the page.
 pub const ATTR_VISIT: &str = "ruum.visit";
-/// The gateway-verified pairwise user subject (from the session or anonymous visit; card G-2).
+/// The gateway-verified pairwise user subject (from the session, or `anonymous:` with the
+/// ID of [`ATTR_VISIT`]; card G-2).
 pub const ATTR_USER: &str = "ruum.user";
 /// The browser event kind (`error`, `unhandled_rejection`, `console_error`, `failed_request`,
 /// `breadcrumb`; card G-2).
@@ -950,6 +953,11 @@ pub trait TelemetryStore: Send + Sync {
     /// Reads records of the storage tenant `tenant` that match `filter`, oldest first. Never a
     /// record of another tenant, whatever the filter says.
     async fn read(&self, tenant: TenantId, filter: &TelemetryFilter) -> Result<ClassifiedBatch>;
+
+    /// Deletes the log records of the storage tenant `tenant` from before `before` (backlog
+    /// T-323, [`retention`]). A store may finish the deletion later, but no read shows such a
+    /// record again.
+    async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()>;
 }
 
 // ---------------------------------------------------------------------------- keys
@@ -1195,7 +1203,7 @@ pub struct BrowserMeta {
     /// `Firefox`, `Safari`, `Edge`), from the request envelope, never from the body. Other
     /// values are ignored. Older gateways omit it.
     pub browser: Option<String>,
-    /// Derived from `__Host-ruum_visit` (never the raw cookie value, never from the body).
+    /// The gateway's hash of the page's code (never the code itself).
     pub visit: String,
     /// The pairwise subject of the visitor (`pairwise:...` or `anonymous:...`), from the session.
     pub user: String,

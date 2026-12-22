@@ -285,14 +285,16 @@ the action noun in -mine.
 | Secret toasts | Saved *STRIPE_KEY*. The app gets it at its next start. / Rotated *SESSION_KEY*. The old value works for *24 hours* more. |
 | Rotate confirm | Title: Rotate *SESSION_KEY* now? Body: Ruum makes a new value. The old one keeps working for *24 hours*, then stops. Button: Rotate now |
 | Secrets, agent note | Agents see which secrets are missing, never their values. |
-| Privacy mode | Browser errors: Privacy mode (recommended) / Full mode |
-| Privacy mode help | Privacy mode records errors and speed only: no IP addresses, no form values, people as stand-ins. |
-| Full mode help | Full mode also records what people clicked and the requests that failed, for *7* days. Tell your users in your privacy notice. |
-| Raw copy | Keep original personal values, encrypted, for *7* days / Off: Ruum stores only stand-ins. On: a reporter can choose to share their own values with you. Each person's values have their own key, so deleting a person deletes their values. |
+| What the live app records | Errors only (recommended) / Errors, clicks and failed requests, if the visitor agrees |
+| Errors only, help | Errors and page speed. No cookie, no IP address, nothing that people type into forms. |
+| If the visitor agrees, help | Ruum asks each visitor a short question with Yes and No, and records more only after a yes. If your app has its own cookie dialog, it can pass the answer on. |
+| Encrypted copy | Encrypted copy of original details / No copy / *7* days. Help: Ruum replaces personal details in records with codes. With a copy, a signed-in person who reports a problem can choose to show you the original. |
 | Raw copy, people only | Only people can turn this on or make it longer. |
 | Log fields | Log fields: *2* not confirmed. They count as Personal. [Review log fields] |
-| Privacy notice | Copy the privacy notice paragraph / Copied. Paste it into your app's privacy notice. |
-| Privacy notice paragraph (privacy mode) | This app runs on Ruum. When something goes wrong, Ruum records the error, the page and the browser, without your IP address. You appear only under a code that Ruum can't turn back into your name. Records are deleted after *7* days. |
+| Privacy notice | Paragraph for your privacy notice / Copy. The text is in the catalogue (`apps.privacy.notice.*`), one message for each part; each part must stay true: change it with the code. |
+| Own cookies | Cookies and other storage that your app's own code sets are your responsibility. Unless the app can't work without them, the app must ask visitors first. |
+| Before an app becomes public | A public app needs a privacy notice. Add this paragraph to yours: it says what Ruum records. |
+| The question in the app (full mode) | Title: May this app record how you use it? Text: If you say yes, Ruum also records the buttons you press, the pages you open and the requests that fail, so the app's team can find problems. It doesn't record what you type into forms. The app works the same if you say no. Buttons, equal: Yes / No. After a yes: Recording is on. Change |
 | Widget | Show it in the live app / Place: Bottom right / Bottom left / Top right / Top left |
 | Widget off, public | Off for apps on the internet until you turn it on. |
 | Auto rollback | Go back to the previous version when errors go up after a publish / When errors are at least *3* times higher than before, and above 1%. |

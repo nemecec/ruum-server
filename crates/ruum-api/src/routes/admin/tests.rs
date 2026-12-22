@@ -887,6 +887,8 @@ async fn the_admin_sets_a_plan_and_only_that_tenant_sees_the_entry() {
     assert_eq!(limits.status, StatusCode::OK, "{:?}", limits.body);
     assert_eq!(limits.body["plan"], "personal");
     assert_eq!(limits.body["limits"]["agents"], 10);
+    // The days that the privacy notice of an app names (card CONSENT-1).
+    assert_eq!(limits.body["limits"]["apps"]["telemetry_days"], 14);
     assert_eq!(plan_of(&w, jaan_home).await, "free", "another space stays");
 
     // Mari's activity log has the entry; Jaan's has none.

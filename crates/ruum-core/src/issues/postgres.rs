@@ -1021,6 +1021,17 @@ impl IssueStore for PgIssueStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // Both sides are checked under the row's lock, so a reopen in between keeps the values.
+        let values_deleted = sqlx::query(
+            "update issue_reports r set revealed = '{}'::jsonb \
+             from issues i \
+             where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             and i.status = 'closed' and i.closed_at <= $1 and r.revealed <> '{}'::jsonb",
+        )
+        .bind(now - crate::issues::reports::SHARED_VALUES_RETENTION)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         let rows = sqlx::query(
             "update issue_reports r set raw_copy_hold_until = null \
              from issues i \
@@ -1043,6 +1054,7 @@ impl IssueStore for PgIssueStore {
         }
         Ok(SweepResult {
             emails_deleted,
+            values_deleted,
             expired_holds,
         })
     }
@@ -1689,6 +1701,38 @@ mod tests {
             .unwrap();
         assert_eq!(swept.emails_deleted, 1);
         assert_eq!(swept.expired_holds.len(), 1);
+        assert_eq!(swept.values_deleted, 0, "an open issue keeps the values");
+        // 30 days after the issue closed, the shared values go; not before.
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        sqlx::query(
+            "update issues set status = 'closed', closed_at = $3 \
+             where tenant_id = $1 and node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for (days, deleted) in [(29, 0), (30, 1), (31, 0)] {
+            let at = now + time::Duration::days(days);
+            let swept = store.sweep_reports(at).await.unwrap();
+            assert_eq!(swept.values_deleted, deleted, "day {days}");
+            let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+            assert_eq!(row.revealed == json!({}), days >= 30, "day {days}");
+        }
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        sqlx::query(
+            "update issues set status = 'open', closed_at = null \
+             where tenant_id = $1 and node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
 
         // The report sweep's page of recent reports (all tenants, keyset after a key).
         let recent = store

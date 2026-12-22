@@ -328,6 +328,8 @@ pub struct ExpiredHold {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SweepResult {
     pub emails_deleted: u64,
+    /// Reports whose shared values were deleted: their issue closed at least 30 days ago.
+    pub values_deleted: u64,
     pub expired_holds: Vec<ExpiredHold>,
 }
 

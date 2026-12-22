@@ -6790,8 +6790,10 @@ export interface components {
             /**
              * @description The browser script's mode in live deployments (design 9.6). `privacy` (the default):
              *     errors and Web Vitals only, end users as pairwise pseudonyms, no IP addresses, URLs
-             *     without query strings, no bodies, cookies or form values. `full`: also breadcrumbs,
-             *     failed request details and performance traces. Previews always record in full.
+             *     without query strings, no bodies, cookies or form values, no cookie and no storage in
+             *     the browser. `full`: also breadcrumbs and failed request details, after the visitor
+             *     agreed (`gateway.openapi.yaml`, "Full recording asks first"). Previews always record
+             *     in full.
              * @default privacy
              * @enum {string}
              */
