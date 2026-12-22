@@ -4134,11 +4134,12 @@ mod cases {
             c.migrate_ok(
                 &f.db,
                 "create view contacts as select id, nick, email as ref, 'm:' || email as loud, \
-                 md5(people::text) as mark from people where email is not null",
+                 md5(people::text) as mark, people as whole from people \
+                 where email is not null",
             )
             .await?;
-            let normal =
-                ["id", "nick", "ref", "loud", "mark"].map(|col| ("contacts", col, "normal"));
+            let normal = ["id", "nick", "ref", "loud", "mark", "whole"]
+                .map(|col| ("contacts", col, "normal"));
             c.confirm(&f.db, &normal).await?;
             publish_fixture_relation(c, &f.db, "contacts").await?;
             let anon = c.w.a.principal(Who::Anonymous).clone();
@@ -4165,6 +4166,7 @@ mod cases {
                     "select id from contacts order by loud",
                     "select substr(ref, 3) from contacts",
                     "select count(*) from contacts group by mark",
+                    "select md5(whole::text) from contacts",
                 ] {
                     let res = send_public_query(c, who, &f.db.id, bad).await?;
                     want(&res, 422, Some("statement_not_allowed"), bad)?;

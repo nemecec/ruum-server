@@ -36,7 +36,7 @@ use super::{
 use crate::authz::{ObjectRef, SubjectRef};
 use crate::databases::DatabaseStatus;
 use crate::error::{ApiError, Error, ErrorCode, Result};
-use crate::ids::{NodeId, TenantId, UserId};
+use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::providers::ProviderState;
 use ruum_dbengine::{
     EngineError, EngineKind, RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest,
@@ -152,9 +152,8 @@ pub struct PublicQueryCache {
     views: Mutex<HashMap<ViewsKey, KeptViews>>,
 }
 
-/// The view definitions of one database, for the classes that the database has now: a changed
-/// view loses the confirmation of its columns, which changes the fingerprint.
-type ViewsKey = (TenantId, NodeId, [u8; 32]);
+/// The view definitions of one database, for its manifest version and the classes that it has now.
+type ViewsKey = (TenantId, NodeId, VersionId, [u8; 32]);
 /// The definitions, and until when they may be used.
 type KeptViews = (Instant, Arc<Vec<ViewDefinition>>);
 
@@ -562,9 +561,11 @@ async fn query_public_authorized_here(
     // A view column that is computed from a restricted column is restricted for the public,
     // whatever a person confirmed: the lens fills it from pseudonyms (card PRIV-1, PV-10).
     // The definitions are kept only on Postgres, where a changed view loses the confirmation of its
-    // columns, so the key changes with it. SQLite has no column identity (Kimi review, finding 3);
-    // there the read is a query on an open file.
-    let views_key = (tenant, id, classes.fingerprint_all());
+    // columns. The key has the manifest version too: each confirmation writes a new one, so a view
+    // that was changed and confirmed again never finds the older definitions (Kimi's re-check).
+    // SQLite has no column identity (Kimi review, finding 3); there the read is a query on an open
+    // file.
+    let views_key = (tenant, id, typed.desired_version, classes.fingerprint_all());
     let kept = match engine {
         EngineKind::Postgres => cache.views(&views_key, Instant::now()),
         EngineKind::Sqlite => None,
@@ -862,14 +863,20 @@ mod tests {
         let ttl = Duration::from_secs(5);
         let (tenant, db) = (TenantId::new(), NodeId::new());
         let full = Arc::new(vec![view(PUBLIC_VIEWS_MAX_BYTES_PER_DATABASE)]);
-        cache.insert_views((tenant, db, [1; 32]), full.clone(), ttl, now);
-        assert!(cache.views(&(tenant, db, [1; 32]), now).is_some());
-        assert!(cache.views(&(tenant, db, [1; 32]), now + ttl).is_none());
+        let v1 = VersionId::new();
+        let key = (tenant, db, v1, [1; 32]);
+        cache.insert_views(key, full.clone(), ttl, now);
+        assert!(cache.views(&key, now).is_some());
+        assert!(cache.views(&key, now + ttl).is_none());
+        // The same classes after another confirmation (a changed view, confirmed again): not found.
+        let again = (tenant, db, VersionId::new(), [1; 32]);
+        assert!(cache.views(&again, now).is_none());
         // Other classes: the older set of the database goes.
-        cache.insert_views((tenant, db, [2; 32]), full.clone(), ttl, now);
-        assert!(cache.views(&(tenant, db, [1; 32]), now).is_none());
+        cache.insert_views((tenant, db, v1, [2; 32]), full.clone(), ttl, now);
+        assert!(cache.views(&key, now).is_none());
         for _ in 0..40 {
-            cache.insert_views((tenant, NodeId::new(), [0; 32]), full.clone(), ttl, now);
+            let other = (tenant, NodeId::new(), v1, [0; 32]);
+            cache.insert_views(other, full.clone(), ttl, now);
         }
         let map = cache.views.lock().unwrap();
         let held: usize = map.values().map(|(_, v)| views_bytes(v)).sum();
