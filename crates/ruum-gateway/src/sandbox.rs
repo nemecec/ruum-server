@@ -1000,8 +1000,7 @@ mod tests {
         let client = crate::proxy::client(&crate::proxy::ProxyConfig::default());
         let t = Instant::now();
         let e = client
-            .get(format!("http://{addr}/"))
-            .send()
+            .get(format!("http://{addr}/").parse().unwrap())
             .await
             .expect_err("a silent address answered");
         assert!(e.is_connect(), "{e:?}");
