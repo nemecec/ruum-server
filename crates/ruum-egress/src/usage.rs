@@ -10,7 +10,8 @@ use time::OffsetDateTime;
 use crate::api::{ByteCounts, UsageBatch, UsageEntry, UsageReport, WorkloadIdentity};
 use uuid::Uuid;
 
-/// The most counters between two drains. New identity-hours beyond it count into `overflow`.
+/// The counters between two drains, before the reserves: when they are used, a tenant gets only
+/// its first [`RESERVED_ENTRIES`], on top of this number. The rest counts into `overflow`.
 pub const MAX_ENTRIES: usize = 65_536;
 /// The most counters of one tenant between two drains, so one tenant never takes the counters
 /// of the others (card I-8).
