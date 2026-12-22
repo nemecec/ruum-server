@@ -73,6 +73,8 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     )
 
     expect(await screen.findByRole('heading', { name: 'Report a problem with Garden planner', level: 1 })).toBeInTheDocument()
+    // The app's address, so a name such as "Ruum" fools nobody (backlog T-243).
+    expect(screen.getByText("The app's address is garden.acme.ruumapps.net. Ruum didn't make this app.")).toBeInTheDocument()
     // The one-time handoff code and state must be removed from the URL immediately (backlog P-201).
     expect(router.state.location.pathname).toBe('/report')
     expect(router.state.location.search).toBe('')

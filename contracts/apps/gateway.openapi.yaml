@@ -12,6 +12,14 @@ info:
     It is the model of Google IAP and Cloudflare Access: **it checks who may use the app before a
     request reaches the app.**
 
+    ## The path of a request
+    The gateway reads the path decoded once, with `/` and `\` as separators. It refuses (`400`) a
+    path with a `.` or `..` segment and `OPTIONS *`, so no path becomes another one in the app; it
+    sends every other path to the app unchanged. A path whose first segment is then `.ruum` or
+    `.ruum-report` (in any case, also after empty segments) is the gateway's and never reaches an
+    app. For a static site it looks up the decoded path (`k%C3%B6%C3%B6k.jpg` is `köök.jpg`) and
+    refuses (`400`) a bad encoding, an encoded `/`, `\`, `%` or control byte.
+
     ## The check of every request
     1. Find the app and the deployment by host name (a narrow system lookup that returns only
        the tenant, the app and the deployment; `docs/STEP3.md` "System lookups"). Unknown host:
@@ -36,11 +44,17 @@ info:
          incoming one only as a span link;
        then add `Ruum-User` (the user token, `contracts/apps/user-token.schema.json`, with the
        preview audience on a preview host), `Ruum-Request-Id` and the new `traceparent`, and
-       forward to the deployment. Open requests are counted per visitor of an app, per app, per
+       forward to the deployment. The app has 60 seconds from the end of the request's body to the
+       head of its answer (`504`); until the answer begins the body itself may pause for 30
+       seconds and take 10 minutes (`408`). Open requests are counted per visitor of an app, per app, per
        tenant and in all until the answer's body ends; over a share: a `503` page with
        `Retry-After`.
     4. Clean the response: remove every `Set-Cookie` whose name starts with `__Host-ruum` or
-       `ruum` (no session fixation by the app). Then add the response headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
+       `ruum`, `Service-Worker-Allowed`, `NEL`, and of `Clear-Site-Data` all but `"cache"` and
+       `"storage"`, so an app cannot delete the gateway's cookies with a header. App code runs on
+       the same origin all the same: a script can push cookies out of the browser and set others
+       with these names, so an app can give its own visitors another app session or visit. Nothing
+       may rely on a visit being one person's. Then add the response headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
        `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy:
        frame-ancestors` that allows only the Ruum UI origin for previews and `'none'` for live
        apps unless the app sets its own value.
@@ -57,6 +71,13 @@ info:
     app node ID and the environment (and to the deployment for a preview), not only to the host:
     a session of one app is refused by every other app, also when a host name is used again.
     Signing out of Ruum ends these sessions within a minute.
+
+    App code must never see a usable sign-in code, though the code comes in an address on the
+    app's origin: a callback that the gateway refuses spends its code; the platform's redirect and
+    the callback have `Cross-Origin-Opener-Policy: same-origin`, so a page that opened the sign-in
+    in a window cannot read the address; and the gateway refuses (`403`) the script of a service
+    worker directly under `/`, which would see every address of the origin. A worker in a folder
+    works, for that folder.
 
     ## Visits
     The gateway issues the visit: a random ID in a host-only cookie `__Host-ruum_visit`
@@ -80,6 +101,10 @@ info:
     deployment, the app session or visit, and one handoff) together with the header
     `Ruum-Report-Csrf` (a token that only the report page holds). App code can neither get the
     session nor read the preview.
+
+    An app takes reports only while its setting `report_widget.enabled` is on (previews too): with
+    it off the handoff answers `404`, and a report session from before files nothing. The server's
+    own switch hides the button only.
 
     The handoff: the report page sets a random state in its own cookie and navigates the window
     to `/.ruum/v1/reports/handoff?state=...` on the app origin; the gateway (never the app)
@@ -152,7 +177,7 @@ paths:
         '302':
           description: Sets `__Host-ruum_app` and redirects to `return_to`.
         '400':
-          description: A bad or expired state.
+          description: A bad or expired state, or not the browser that started. The code is spent.
   /.ruum/v1/auth/logout:
     post:
       tags: [auth]
@@ -257,6 +282,8 @@ paths:
               $ref: '#/components/headers/RuumReportAddress'
         '400':
           description: Not a top-level navigation, or a bad state.
+        '404':
+          description: The app takes no reports (`report_widget.enabled`).
         '429':
           description: Too many reports from this visitor.
           headers:
@@ -299,6 +326,11 @@ paths:
                   app_name:
                     type: string
                     description: The app's name, for the page title (untrusted text).
+                  app_host:
+                    type: string
+                    description: |
+                      The host name the reporter used the app at. The page shows it with the name,
+                      because anyone can call an app "Ruum".
                   expires_at:
                     type: string
                     format: date-time

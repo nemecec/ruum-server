@@ -10,6 +10,8 @@
 //!    [`pages::moved`]): the gateway answers it itself, without any sandbox.
 //! 2. What the deployment is ([`core_api::CoreCache::deployment`]): the environment, `access`,
 //!    the tenant's public approval, whether it serves.
+//!    A path that an app would read as another one ([`paths`]) and the script of a service worker
+//!    for the whole origin are refused.
 //! 3. Paths under `/.ruum/` belong to the gateway ([`session::gateway_path`]): the sign-in on
 //!    the app origin, logout; the rest answers `404` and never reaches the app.
 //! 4. The access check ([`check::check`]): `use` on live hosts, `open_preview` on previews, agent
@@ -32,7 +34,7 @@
 //! 0008-4).
 //!
 //! The module tree of `docs/STEP3.md` "Shared files": `host`, `session`, `check`, `token`,
-//! `static_files`, `proxy`, `sandbox` (G-1b), `connections` and `own_bodies` (GW-2), `telemetry` (G-2), `reports` (G-4: the report
+//! `static_files`, `proxy`, `sandbox` (G-1b), `connections` and `own_bodies` (GW-2), `paths` and `uploads` (GATEWAY-3), `telemetry` (G-2), `reports` (G-4: the report
 //! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
 pub mod check;
@@ -44,6 +46,7 @@ pub mod metrics;
 pub mod own_bodies;
 pub mod pages;
 pub mod partner;
+pub mod paths;
 pub mod proxy;
 pub mod reports;
 pub mod sandbox;
@@ -51,6 +54,7 @@ pub mod session;
 pub mod static_files;
 pub mod telemetry;
 pub mod token;
+mod uploads;
 pub mod visit_store;
 
 use axum::Router;
@@ -625,17 +629,25 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         reports::address::mark(&mut cut, client);
         return cut;
     }
+    let path = req.uri().path().to_string();
+    let owner = paths::owner(&path);
+    if owner == paths::Owner::Nobody {
+        return pages::bad_request(no_site(&gw));
+    }
     let site = match site_of(&gw, &raw_host, req.method()).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let path = req.uri().path().to_string();
+    // Browsers send this header with the script of a service worker, and no page can set it.
+    if req.headers().contains_key("service-worker") && paths::worker_sees_gateway(&path) {
+        return pages::worker_refused(site.look());
+    }
     if path == reports::HANDOFF_PATH {
         let peer = reports::peer_of(&req);
         return reports::handoff(&gw, &site, req.method(), req.uri(), req.headers(), peer).await;
     }
     // The report origin's paths never reach an app (card G-4).
-    if path == "/.ruum-report" || path.starts_with(reports::REPORT_PREFIX) {
+    if owner == paths::Owner::Report {
         return reports::app_origin_refusal(&site);
     }
     if path == telemetry::SCRIPT_PATH {
@@ -655,7 +667,7 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
             resp
         };
     }
-    if path == "/.ruum" || path.starts_with("/.ruum/") {
+    if owner == paths::Owner::Gateway {
         return session::gateway_path(&gw, &site, req.method(), req.uri(), req.headers()).await;
     }
     let (visitor, strip_authorization) = match check::check(&gw, &site, req.headers()).await {

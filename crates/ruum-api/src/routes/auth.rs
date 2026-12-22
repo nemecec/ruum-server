@@ -11,7 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header::{LOCATION, SET_COOKIE, USER_AGENT};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use ruum_core::audit::events;
@@ -344,6 +344,13 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
     res.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
+    );
+    // The next address is on the app's origin and has the code in it. An app page that opened this
+    // sign-in in a window could read that address, so the browser cuts the window off from it here
+    // (card GATEWAY-3); the gateway also spends the code of every callback it refuses.
+    res.headers_mut().insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
     );
     Ok(res)
 }

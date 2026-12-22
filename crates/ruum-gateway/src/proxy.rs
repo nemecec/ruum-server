@@ -7,14 +7,19 @@
 //! listed in `Connection` (before the gateway adds its own), `X-Forwarded-*` (a prefix rule),
 //! `Forwarded`, `X-Real-IP`, `tracestate`, `baggage` and `traceparent` (the gateway starts a new
 //! trace), `Authorization` when the gateway authenticated the request with it, and the gateway's
-//! cookies from `Cookie` (several `Cookie` headers merged into one; a name is the gateway's when it
+//! cookies from `Cookie` (several `Cookie` headers merged into one, their other bytes unchanged,
+//! also those that are not ASCII; a name is the gateway's when it
 //! starts with `ruum` after an optional `__Host-` or `__Secure-` prefix, any case). The visitor's
 //! IP address is never passed. Then [`add_gateway_headers`] adds `Ruum-User`, `Ruum-Request-Id`
 //! and the new `traceparent`.
 //!
 //! Response ([`clean_response`]): drop an app's `Set-Cookie` whose name starts with `ruum` or
 //! `__Host-ruum` / `__Secure-ruum` (any case), whose name is empty (`=ruum_app=x`: a browser sends
-//! it back as `ruum_app=x`) or that has no `=`; drop hop-by-hop headers; add HSTS, `nosniff`,
+//! it back as `ruum_app=x`) or that has no `=`; drop hop-by-hop headers and the headers that would
+//! let app code reach into the gateway's own part of the origin (card GATEWAY-3):
+//! `Service-Worker-Allowed` (see [`crate::paths::worker_sees_gateway`]), `NEL` (its reports name the
+//! address of a failed request, so also a sign-in code), and of `Clear-Site-Data` everything but
+//! `"cache"` and `"storage"` (it would delete the gateway's cookies); add HSTS, `nosniff`,
 //! `Referrer-Policy` and `frame-ancestors` ([`security_headers`]).
 //!
 //! # The proxy ([`send`], card G-1b)
@@ -29,9 +34,11 @@
 //!   `Host` itself to the app's own host name; nothing of the request (its target, `Host`,
 //!   `X-Forwarded-*` or `Ruum-*` headers) chooses where it goes. The client follows no redirect
 //!   and uses no proxy from the environment: an app's redirect goes to the visitor as it is.
-//! - **Limits.** Connecting has [`ProxyConfig::connect_timeout`] and the answer's head
-//!   [`ProxyConfig::first_byte`] (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`; then the `504` page); a body
-//!   that stalls longer than [`ProxyConfig::read_idle`] ends. An address that takes no
+//! - **Limits.** Connecting has [`ProxyConfig::connect_timeout`]. The app has
+//!   [`ProxyConfig::first_byte`] (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`; then the `504` page) until the
+//!   head of its answer, counted from the end of the request's body; the body has its own limits
+//!   ([`crate::uploads`]; then the `408` page). An answer's body that stalls longer than
+//!   [`ProxyConfig::read_idle`] ends. An address that takes no
 //!   connection is [`Sent::NoConnection`]: the caller forgets the cached address and, for a
 //!   request without a body, asks the core once more (the instance may have scaled to zero).
 //! - **Shares** (card GW-2). Each request takes an open slot of [`crate::sandbox::SandboxHold`]
@@ -78,6 +85,7 @@ use crate::check::Visitor;
 use crate::connections::{Client, Warning};
 use crate::reports::address;
 use crate::sandbox::Places;
+use crate::uploads::{self, Upload};
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
 use axum::extract::Request;
@@ -88,7 +96,7 @@ use http::{Method, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,56 +135,64 @@ fn dropped_request_header(name: &str) -> bool {
 }
 
 /// The name of a cookie without a `__Host-` or `__Secure-` prefix (any case), lower case.
-fn bare_cookie_name(name: &str) -> String {
-    let lower = name.trim().to_ascii_lowercase();
-    for p in ["__host-", "__secure-"] {
+///
+/// The cookie functions work on bytes: `document.cookie = "nimi=Jüri"` puts bytes into the header
+/// that `HeaderValue::to_str` refuses, and one such cookie must not hide the others (card GATEWAY-3).
+fn bare_cookie_name(name: &[u8]) -> Vec<u8> {
+    let lower = name.trim_ascii().to_ascii_lowercase();
+    for p in [b"__host-".as_slice(), b"__secure-"] {
         if let Some(rest) = lower.strip_prefix(p) {
-            return rest.to_string();
+            return rest.to_vec();
         }
     }
     lower
 }
 
+/// The name and the value of a cookie pair; `None` without a `=`.
+fn split_cookie(pair: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = pair.iter().position(|b| *b == b'=')?;
+    Some((&pair[..at], &pair[at + 1..]))
+}
+
+/// The cookie pairs of every `Cookie` header, without empty ones.
+fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+}
+
 /// Whether a cookie name belongs to the gateway (it never reaches the app, and an app may not set
 /// it): `ruum...` after an optional `__Host-` or `__Secure-` prefix, any case.
-pub fn gateway_cookie_name(name: &str) -> bool {
-    bare_cookie_name(name).starts_with("ruum")
+pub fn gateway_cookie_name(name: &[u8]) -> bool {
+    bare_cookie_name(name).starts_with(b"ruum")
 }
 
 /// The `Cookie` header for the app: every `Cookie` header of the request merged, without the
 /// gateway's cookies and empty pairs. `None` when nothing is left.
-pub fn app_cookie_header(headers: &HeaderMap) -> Option<String> {
-    let mut kept: Vec<&str> = Vec::new();
-    for v in headers.get_all(http::header::COOKIE) {
-        let Ok(v) = v.to_str() else { continue };
-        for pair in v.split(';') {
-            let pair = pair.trim();
-            if pair.is_empty() {
-                continue;
-            }
-            let name = pair.split_once('=').map(|(n, _)| n).unwrap_or("");
-            // A pair without `=` is a nameless cookie: its value may look like `ruum_app=...`
-            // only with a `=`, so it is kept as the app's.
-            if !name.is_empty() && gateway_cookie_name(name) {
-                continue;
-            }
-            kept.push(pair);
-        }
+pub fn app_cookie_header(headers: &HeaderMap) -> Option<HeaderValue> {
+    let kept: Vec<&[u8]> = cookie_pairs(headers)
+        // A pair without `=` is a nameless cookie: its value may look like `ruum_app=...` only
+        // with a `=`, so it is kept as the app's.
+        .filter(|pair| !split_cookie(pair).is_some_and(|(name, _)| gateway_cookie_name(name)))
+        .collect();
+    if kept.is_empty() {
+        return None;
     }
-    (!kept.is_empty()).then(|| kept.join("; "))
+    HeaderValue::from_bytes(&kept.join(b"; ".as_slice())).ok()
 }
 
 /// The value of the gateway's cookie `name` (exact name, as the gateway sets it) in the request.
 pub fn gateway_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(http::header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|p| p.trim().split_once('='))
-        .find(|(n, _)| *n == name)
-        .map(|(_, v)| v.trim().to_string())
+    cookie_pairs(headers)
+        .filter_map(split_cookie)
+        .find(|(n, _)| *n == name.as_bytes())
+        // The gateway's own values are ASCII.
+        .and_then(|(_, v)| std::str::from_utf8(v.trim_ascii()).ok())
         .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 /// The headers of a request for the app (see the module docs). `strip_authorization` is true when
@@ -202,9 +218,7 @@ pub fn clean_request(headers: &HeaderMap, strip_authorization: bool) -> HeaderMa
         }
         out.append(name.clone(), value.clone());
     }
-    if let Some(c) = app_cookie_header(headers)
-        && let Ok(v) = HeaderValue::from_str(&c)
-    {
+    if let Some(v) = app_cookie_header(headers) {
         out.insert(http::header::COOKIE, v);
     }
     out
@@ -245,14 +259,38 @@ pub fn add_gateway_headers(
 }
 
 /// Whether an app's `Set-Cookie` value may reach the browser (see the module docs).
-pub fn app_set_cookie_allowed(raw: &str) -> bool {
-    let first = raw.split(';').next().unwrap_or("");
-    let Some((name, _)) = first.split_once('=') else {
+pub fn app_set_cookie_allowed(raw: &[u8]) -> bool {
+    let first = raw.split(|b| *b == b';').next().unwrap_or_default();
+    let Some((name, _)) = split_cookie(first) else {
         return false;
     };
-    let name = name.trim();
-    !name.is_empty() && !gateway_cookie_name(name)
+    !name.trim_ascii().is_empty() && !gateway_cookie_name(name)
 }
+
+/// What an app's `Clear-Site-Data` may clear: not the cookies (`"cookies"`, `"*"`), because the
+/// gateway's are among them. `None` when nothing is left.
+fn app_clear_site_data(headers: &HeaderMap) -> Option<HeaderValue> {
+    let kept: Vec<&str> = headers
+        .get_all("clear-site-data")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|d| matches!(*d, "\"cache\"" | "\"storage\""))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&kept.join(", ")).ok()
+}
+
+/// The headers of an app's answer that never reach the browser as they are (see the module docs).
+const DROPPED_RESPONSE: &[&str] = &[
+    "content-length",
+    "clear-site-data",
+    "nel",
+    "service-worker-allowed",
+];
 
 /// The environment of an app origin, for `frame-ancestors`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,13 +382,17 @@ pub fn clean_response(headers: &HeaderMap, frame: Frame, ui_origin: &str) -> Hea
     let mut out = HeaderMap::new();
     for (name, value) in headers {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || listed.iter().any(|l| l == n) || n == "content-length" {
+        if HOP_BY_HOP.contains(&n) || DROPPED_RESPONSE.contains(&n) || listed.iter().any(|l| l == n)
+        {
             continue;
         }
-        if n == "set-cookie" && !value.to_str().map(app_set_cookie_allowed).unwrap_or(false) {
+        if n == "set-cookie" && !app_set_cookie_allowed(value.as_bytes()) {
             continue;
         }
         out.append(name.clone(), value.clone());
+    }
+    if let Some(v) = app_clear_site_data(headers) {
+        out.insert(HeaderName::from_static("clear-site-data"), v);
     }
     security_headers(&mut out, frame, ui_origin);
     out
@@ -388,9 +430,16 @@ pub const MAX_FORWARD_BODY: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
     pub connect_timeout: Duration,
-    /// Until the head of the answer (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`, default 60 s).
+    /// From the end of the request's body to the head of the answer
+    /// (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`, default 60 s); also the longest time in which the app takes
+    /// nothing of a body that waits for it.
     pub first_byte: Duration,
-    /// The longest pause inside an answer's body, and inside a request's body.
+    /// The longest pause of the visitor inside a request's body, before the answer begins.
+    pub upload_idle: Duration,
+    /// The longest time of a request's body, before the answer begins.
+    pub upload_total: Duration,
+    /// The longest pause inside an answer's body, and inside a request's body after the answer
+    /// began.
     pub read_idle: Duration,
     /// A WebSocket without traffic closes after this long (`RUUM_GATEWAY_WS_IDLE`, default
     /// 10 min).
@@ -406,6 +455,9 @@ impl Default for ProxyConfig {
         Self {
             connect_timeout: Duration::from_secs(5),
             first_byte: Duration::from_secs(60),
+            upload_idle: Duration::from_secs(30),
+            // Provisional: 16 MiB over 0.25 Mbit/s take 9 minutes.
+            upload_total: Duration::from_secs(600),
             read_idle: Duration::from_secs(300),
             ws_idle: Duration::from_secs(600),
             ws_recheck: Duration::from_secs(1),
@@ -578,26 +630,15 @@ pub(crate) fn holding(body: Body, slot: Arc<Places>) -> Body {
     }))
 }
 
-/// A body stream that fails when no byte comes for `idle` or after `max` bytes (and notes that in
-/// `over`).
-pub(crate) fn bounded(body: Body, max: u64, idle: Duration, over: Arc<AtomicBool>) -> Body {
-    let stream =
-        futures::stream::try_unfold((body.into_data_stream(), 0u64), move |(mut data, seen)| {
-            let over = over.clone();
-            async move {
-                let chunk = match tokio::time::timeout(idle, data.next()).await {
-                    Err(_) => return Err(std::io::Error::other("the body stalled")),
-                    Ok(None) => return Ok(None),
-                    Ok(Some(chunk)) => chunk.map_err(std::io::Error::other)?,
-                };
-                let seen = seen + chunk.len() as u64;
-                if seen > max {
-                    over.store(true, Ordering::SeqCst);
-                    return Err(std::io::Error::other("the body is over the limit"));
-                }
-                Ok(Some((chunk, (data, seen))))
-            }
-        });
+/// A body stream that fails when no byte comes for `idle`.
+pub(crate) fn bounded(body: Body, idle: Duration) -> Body {
+    let stream = futures::stream::try_unfold(body.into_data_stream(), move |mut data| async move {
+        match tokio::time::timeout(idle, data.next()).await {
+            Err(_) => Err(std::io::Error::other("the body stalled")),
+            Ok(None) => Ok(None),
+            Ok(Some(chunk)) => Ok(Some((chunk.map_err(std::io::Error::other)?, data))),
+        }
+    });
     Body::from_stream(stream)
 }
 
@@ -680,23 +721,28 @@ pub async fn send(
         headers.insert(header::HOST, h);
     }
     add_gateway_headers(&mut headers, &user_token, Uuid::now_v7(), &traceparent);
-    let over = Arc::new(AtomicBool::new(false));
     let body = out.body.take();
     let had_body = body.is_some();
-    // Dot segments are resolved, as every client library does.
-    let uri = url::Url::parse(&format!("{upstream}{}", out.target))
-        .ok()
-        .and_then(|u| u.as_str().parse::<http::Uri>().ok());
-    let Some(uri) = uri else {
+    // The path goes to the app as the visitor sent it, and as `crate::paths` checked it. It starts
+    // with `/`, so it cannot change the host.
+    let uri = format!("{upstream}{}", out.target).parse::<http::Uri>();
+    let (Ok(uri), true) = (uri, out.target.starts_with('/')) else {
         return Sent::Answer(pages::bad_request(site.look()));
     };
-    // Both bodies hold the slot: an app can answer before the visitor sent it all.
-    let body = body.map_or_else(Body::empty, |b| {
-        holding(
-            bounded(b, cfg.max_body, cfg.read_idle, over.clone()),
-            slot.clone(),
-        )
-    });
+    let (body, mut upload) = match body {
+        None => (Body::empty(), Upload::none()),
+        Some(b) => {
+            let limits = uploads::Limits {
+                bytes: cfg.max_body,
+                idle: cfg.upload_idle,
+                total: cfg.upload_total,
+                idle_after_answer: cfg.read_idle,
+            };
+            let (b, upload) = Upload::of(b, limits);
+            // Both bodies hold the slot: an app can answer before the visitor sent it all.
+            (holding(b, slot.clone()), upload)
+        }
+    };
     let mut request = Request::new(body);
     *request.method_mut() = out.method.clone();
     *request.uri_mut() = uri;
@@ -708,19 +754,27 @@ pub async fn send(
             gw.metrics.record_gateway_5xx(site, from.visitor);
         }
     };
-    let up = match tokio::time::timeout(cfg.first_byte, gw.upstream_http.request(request)).await {
-        Err(_) => {
+    let answer = tokio::select! {
+        biased;
+        answer = gw.upstream_http.request(request) => Some(answer),
+        () = upload.app_is_late(cfg.first_byte) => None,
+    };
+    let up = match answer {
+        None => {
             failed();
             return Sent::Answer(pages::timeout(site.look()));
         }
-        Ok(Err(_)) if over.load(Ordering::SeqCst) => {
+        Some(Err(_)) if upload.over() => {
             return Sent::Answer(pages::too_large(site.look()));
         }
-        Ok(Err(e)) if e.is_connect() => {
+        Some(Err(_)) if upload.late() => {
+            return Sent::Answer(pages::body_late(site.look()));
+        }
+        Some(Err(e)) if e.is_connect() => {
             tracing::warn!(target: "ruum::gateway", "the upstream took no connection");
             return Sent::NoConnection((!had_body).then_some(out));
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the upstream did not answer");
             failed();
             return Sent::Answer(pages::page(
@@ -730,8 +784,9 @@ pub async fn send(
                 &gw.config.ui_origin,
             ));
         }
-        Ok(Ok(r)) => r,
+        Some(Ok(r)) => r,
     };
+    upload.answered();
     let status = up.status();
     let mut headers = clean_response(up.headers(), site.frame(), &gw.config.ui_origin);
     if status == StatusCode::SWITCHING_PROTOCOLS {
@@ -758,12 +813,7 @@ pub async fn send(
         return Sent::Answer(r);
     }
     gw.metrics.record_upstream(site, from.visitor, status);
-    let answer = bounded(
-        Body::new(up.into_body()),
-        u64::MAX,
-        cfg.read_idle,
-        Arc::default(),
-    );
+    let answer = bounded(Body::new(up.into_body()), cfg.read_idle);
     let mut r = Response::new(holding(answer, slot));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
@@ -1117,10 +1167,10 @@ mod tests {
             "__SECURE-ruumish",
             "__host-RUUM",
         ] {
-            assert!(gateway_cookie_name(n), "{n}");
+            assert!(gateway_cookie_name(n.as_bytes()), "{n}");
         }
         for n in ["theme", "__Host-app", "xruum", "__Host-"] {
-            assert!(!gateway_cookie_name(n), "{n}");
+            assert!(!gateway_cookie_name(n.as_bytes()), "{n}");
         }
         assert_eq!(app_cookie_header(&map(&[("Cookie", "ruum_app=1")])), None);
     }
@@ -1139,15 +1189,114 @@ mod tests {
             "t6bad8",
             " =x",
         ] {
-            assert!(!app_set_cookie_allowed(bad), "{bad}");
+            assert!(!app_set_cookie_allowed(bad.as_bytes()), "{bad}");
         }
         for ok in [
             "theme=1; Path=/",
             "cart=2; HttpOnly",
             "__Host-app=1; Secure; Path=/",
         ] {
-            assert!(app_set_cookie_allowed(ok), "{ok}");
+            assert!(app_set_cookie_allowed(ok.as_bytes()), "{ok}");
         }
+    }
+
+    /// A header of raw bytes.
+    fn bytes(name: &'static str, values: &[&[u8]]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(name, HeaderValue::from_bytes(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn a_cookie_that_is_not_ascii_hides_no_other_cookie() {
+        let name: &[u8] = "nimi=Jüri".as_bytes();
+        for h in [
+            bytes(
+                "cookie",
+                &[&[name, b"; __Host-ruum_app=s; a=\xff"].concat()],
+            ),
+            bytes("cookie", &[name, b"__Host-ruum_app=s", b"a=\xff"]),
+        ] {
+            assert_eq!(gateway_cookie(&h, "__Host-ruum_app").as_deref(), Some("s"));
+            let out = clean_request(&h, false);
+            let all: Vec<_> = out.get_all("cookie").iter().collect();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].as_bytes(), [name, b"; a=\xff"].concat());
+        }
+        // The app may set such a cookie too, but never one with the gateway's name.
+        let h = bytes(
+            "set-cookie",
+            &[
+                name,
+                b"n\xc3\xa4=1",
+                b"__Host-ruum_app=\xc3\xa4",
+                b" ruum_x=\xff",
+            ],
+        );
+        let out = clean_response(&h, Frame::Live, "https://ruum.localhost");
+        let kept: Vec<_> = out.get_all("set-cookie").iter().collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].as_bytes(), name);
+    }
+
+    #[test]
+    fn no_bytes_around_a_gateway_cookie_let_it_pass() {
+        // Every byte that a header value may have, before and after the cookie's pair.
+        for b in (0u8..=255).filter(|b| HeaderValue::from_bytes(&[*b]).is_ok()) {
+            // A `;` ends the pair; the rest would be another cookie, without a name.
+            let in_name = if b == b';' { b'x' } else { b };
+            let around: &[&[u8]] = &[
+                &[b"a=", &[b][..], b"; __Host-ruum_app=secret; b=", &[b]].concat(),
+                &[&[b][..], b";__Secure-ruum_app=secret;", &[b]].concat(),
+                &[b"RUUM_app=secret", &[b][..]].concat(),
+                &[b"x=1; \t ruum_", &[in_name][..], b"=secret"].concat(),
+            ];
+            for v in around {
+                let kept = app_cookie_header(&bytes("cookie", &[v]));
+                let kept = kept.as_ref().map(HeaderValue::as_bytes).unwrap_or_default();
+                assert!(
+                    !kept.windows(6).any(|w| w == b"secret"),
+                    "{}",
+                    v.escape_ascii()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_cannot_clear_the_gateways_cookies_or_widen_a_worker() {
+        let clean = |values: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in values {
+                h.append("clear-site-data", v.parse().unwrap());
+            }
+            clean_response(&h, Frame::Live, "https://ruum.localhost")
+                .get("clear-site-data")
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        for gone in [
+            &["\"cookies\""][..],
+            &["\"*\""],
+            &["\"Cookies\", *"],
+            &["\"cookies\"", "\"*\""],
+            &["\"executionContexts\""],
+        ] {
+            assert_eq!(clean(gone), None, "{gone:?}");
+        }
+        assert_eq!(
+            clean(&["\"cache\",\"cookies\"", " \"storage\" "]).as_deref(),
+            Some("\"cache\", \"storage\"")
+        );
+        let h = map(&[
+            ("Service-Worker-Allowed", "/"),
+            ("NEL", "{\"report_to\":\"x\",\"max_age\":9}"),
+            ("X-Keep", "1"),
+        ]);
+        let out = clean_response(&h, Frame::Live, "https://ruum.localhost");
+        assert!(out.get("service-worker-allowed").is_none() && out.get("nel").is_none());
+        assert_eq!(out.get("x-keep").unwrap(), "1");
     }
 
     #[test]

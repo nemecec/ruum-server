@@ -169,6 +169,17 @@ pub fn timeout(look: Look) -> Response {
     )
 }
 
+/// The script of a service worker that would control the gateway's own paths: `403` (card
+/// GATEWAY-3, [`crate::paths::worker_sees_gateway`]). The text is for the app's author.
+pub fn worker_refused(look: Look) -> Response {
+    page(
+        StatusCode::FORBIDDEN,
+        "A service worker cannot control a whole app. Put its script in a folder.",
+        look.0,
+        look.1,
+    )
+}
+
 /// The request body did not end in time: `408` (card GW-2).
 pub fn body_late(look: Look) -> Response {
     page(

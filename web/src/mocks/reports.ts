@@ -16,6 +16,7 @@ import { newId, now } from './handlers'
 import { addMockIssue, issueIds } from './issues'
 
 export const DEMO_REPORT_CODE = 'demo-report-handoff-code-0123456789'
+export const DEMO_APP_HOST = 'garden.acme.ruumapps.net'
 export const DEMO_REPORT_STATE = 'demo_report_state_0123456789abcdef01'
 
 export type FiledMockReport = {
@@ -140,7 +141,7 @@ export const reportHandlers: HttpHandler[] = [
     st.sessions.set(csrf, { appName: grant.appName, canSeeIssue: grant.canSeeIssue })
     const expires = new Date(Date.now() + 15 * 60_000).toISOString()
     return HttpResponse.json(
-      { csrf_token: csrf, app_name: grant.appName, expires_at: expires },
+      { csrf_token: csrf, app_name: grant.appName, app_host: DEMO_APP_HOST, expires_at: expires },
       { status: 201, headers: { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } },
     )
   }),

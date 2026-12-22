@@ -2,8 +2,9 @@
 //! S-38; decision 0008-4).
 //!
 //! The gateway holds **no object store key** (decision 0008-4). For each request it refuses a
-//! bad path first (`request_path`: an empty segment, `.`, `..`, a `%`, a `\`, a control byte:
-//! `400`), then asks the core's internal listener for the file of that path
+//! bad path first (`400`): it decodes the percent encoding once (`decode_path`: a bad form, an
+//! encoded `/` and bytes that are not UTF-8 are refused) and checks the result (`request_path`: an
+//! empty segment, `.`, `..`, a `%`, a `\`, a control byte). Then it asks the core's internal listener for the file of that path
 //! ([`SiteFiles::link`], `POST /internal/gateway/v1/static/file`). The core checks that the
 //! deployment serves and is static, looks the path up in the deployment's site index (an exact
 //! match, then `<path>/index.html`, then `spa_fallback` for a navigation) and answers with the
@@ -22,11 +23,10 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use ruum_core::apps::static_site::request_path;
+use ruum_core::apps::static_site::{decode_path, request_path};
 use ruum_core::identity::app_sign_in::wire::{
     PREFIX, STATIC_MISSING_HEADER, StaticFileLink, StaticFileQuery,
 };
-use std::sync::Arc;
 use std::time::Duration;
 
 /// The largest static file the gateway serves (the plan's file size limit is smaller).
@@ -142,13 +142,8 @@ impl SiteFiles for HttpSiteFiles {
                 "a static object does not have the size of its index entry".into(),
             ));
         }
-        let bytes = crate::proxy::bounded(
-            Body::new(r.into_body()),
-            u64::MAX,
-            OBJECT_FIRST_BYTE,
-            Arc::default(),
-        )
-        .into_data_stream();
+        let bytes =
+            crate::proxy::bounded(Body::new(r.into_body()), OBJECT_FIRST_BYTE).into_data_stream();
         // Exactly `link.size` bytes: a longer stream stops with an error at once, and a shorter
         // one (a chunked answer that ends early) ends with an error, never a clean end (Kimi
         // k14i6-recheck, 3).
@@ -232,7 +227,9 @@ pub async fn serve(
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return r;
     }
-    let Some(path) = request_path(path) else {
+    // Decoded once here; the core gets the decoded path and refuses any `%` in it.
+    let decoded = decode_path(path);
+    let Some(path) = decoded.as_deref().and_then(request_path) else {
         return pages::bad_request(site.look());
     };
     let q = StaticFileQuery {

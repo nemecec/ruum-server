@@ -5,7 +5,8 @@
 #   deploy/staging/tool.sh env RUUM_REPORT_HOST=<host of a public, approved, live app> \
 #     bash deploy/staging/ops/report-replicas-check.sh
 #
-# (or STG_SMOKE_REPORT_HOST in secrets.env). The check talks to two gateway pods directly
+# (or STG_SMOKE_REPORT_HOST in secrets.env; the app's setting report_widget.enabled must be on, else
+# the handoff answers 404: card GATEWAY-3). The check talks to two gateway pods directly
 # (kubectl port-forward to each), so it knows which replica answers each step:
 #
 # 1. At least two Running and Ready pods of ruum-gateway (the chart refuses fewer than 2).
@@ -124,7 +125,7 @@ round() {
   status="$(handoff "$first" "$state")"
   loc="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Ll]ocation: //p' | head -1)"
   if [[ "$status" != 302 || "$loc" != "https://$PUBLIC/report/callback?"* ]]; then
-    fail "$name: the handoff answered $status (want 302 to https://$PUBLIC/report/callback)"
+    fail "$name: the handoff answered $status (want 302 to https://$PUBLIC/report/callback; 404: is report_widget.enabled of the app on?)"
     return
   fi
   code="$(sed -n 's/.*[?&]code=\([A-Za-z0-9_-]*\).*/\1/p' <<<"$loc")"

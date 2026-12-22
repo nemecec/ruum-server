@@ -57,6 +57,7 @@ const cases: [string, Stage, MessageKey][] = [
     'apps.stepError.bindingsConflict',
   ],
   ['static_root_empty', failed('image', 'validation_failed', '/static/root', { pointer: '/static/root' }), 'apps.stepError.staticRootEmpty'],
+  ['static_name_percent', failed('image', 'validation_failed', 'static_name_percent', { file: '100%.html' }), 'apps.stepError.staticNamePercent'],
   ['quota_exceeded', failed('image', 'quota_exceeded'), 'apps.error.tooLarge'],
   ['image_failed', failed('image', 'internal'), 'apps.stepError.ourSide'],
   ['crashed', failed('start', 'internal', null, { exit_code: 1 }), 'apps.stepError.crashed'],

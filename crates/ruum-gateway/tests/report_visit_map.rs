@@ -91,7 +91,8 @@ async fn report_session(at: SocketAddr, host: &str, cookies: &str) -> (String, S
 type Across = (serde_json::Value, i64, (u64, u64));
 
 /// A signed-in visit with one proxied request on replica A, a batch that reached replica B,
-/// and a report previewed and filed on A. `app_widget`: the app's `report_widget.enabled`.
+/// and a report previewed and filed on A. `app_widget`: the app's `report_widget.enabled`; with
+/// it off there is no report.
 async fn report_across(w: &World, app_widget: bool) -> Across {
     let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
     let gw2 = w.gw2.clone().expect("a second replica");
@@ -156,6 +157,22 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
         gw2.shared_visits.flush(&gw2.visits).await.unwrap(),
     );
 
+    if !app_widget {
+        // Reports are off for the app: there is no handoff either (card GATEWAY-3).
+        let h = send_at(
+            a,
+            Req::get(
+                &host,
+                &format!("/.ruum/v1/reports/handoff?state={}", "s".repeat(40)),
+            )
+            .header("Cookie", &cookies)
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document"),
+        )
+        .await;
+        assert_eq!(h.status, 404, "{}", h.text());
+        return (serde_json::Value::Null, 0, stored);
+    }
     let (report, csrf) = report_session(a, &host, &cookies).await;
     let p = send_at(
         a,

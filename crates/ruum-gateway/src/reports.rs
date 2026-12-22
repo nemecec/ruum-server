@@ -373,6 +373,9 @@ struct Visit {
     public: bool,
     /// The pairwise subject of a signed-in visitor (stable over the person's app sessions).
     subject: Option<String>,
+    /// The host name the reporter used the app at (empty in a row of an older gateway).
+    #[serde(default)]
+    host: String,
 }
 
 impl Visit {
@@ -780,6 +783,12 @@ async fn hand_off(
     if method != Method::GET {
         return pages::not_found(site.look());
     }
+    // The app's own setting (card GATEWAY-3): off means that nobody reports, not only that the
+    // button is hidden. The core checks it again. The server's switch
+    // ([`crate::telemetry::reports_on`]) is for the button only.
+    if !site.info.report_widget_enabled {
+        return pages::not_found(site.look());
+    }
     // A top-level navigation only: a script of the app cannot collect a code (a fetch is not
     // `navigate`), and a frame cannot either (its destination is `iframe`, not `document`).
     let only = |name: &str| {
@@ -849,6 +858,7 @@ async fn hand_off(
             && site.info.access == "public"
             && site.info.public_approved,
         subject,
+        host: site.name.clone(),
     };
     let limits = config.limits;
     // The tenant's and the app's buckets first (anonymous visitors of a public app); a refused
@@ -1084,6 +1094,7 @@ async fn create_session(gw: &Gateway, req: Request) -> Response {
     let csrf = session::random_value();
     let limits = gw.reports.limits();
     let tenant = grant.visit.tenant;
+    let host = grant.visit.host.clone();
     let Some(payload) = (Stored {
         visit: grant.visit,
         check: credential_key(&csrf),
@@ -1118,16 +1129,18 @@ async fn create_session(gw: &Gateway, req: Request) -> Response {
     }
     let expires = time::OffsetDateTime::now_utc()
         + time::Duration::milliseconds(i64::try_from(session_ttl.as_millis()).unwrap_or(0));
-    let mut r = json_answer(
-        StatusCode::CREATED,
-        &json!({
-            "csrf_token": csrf,
-            "app_name": app.app_name,
-            "expires_at": expires
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-        }),
-    );
+    let mut body = json!({
+        "csrf_token": csrf,
+        "app_name": app.app_name,
+        "expires_at": expires
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+    });
+    // The name is the app maker's choice ("Ruum"); the address is not (backlog T-243).
+    if !host.is_empty() {
+        body["app_host"] = json!(host);
+    }
+    let mut r = json_answer(StatusCode::CREATED, &body);
     set_cookie(&mut r, REPORT_COOKIE, &id, session_ttl.as_secs().max(1));
     set_cookie(&mut r, STATE_COOKIE, "", 0);
     r
@@ -1898,6 +1911,7 @@ mod tests {
             visit: cookie.clone(),
             public: false,
             subject: None,
+            host: String::new(),
         };
         let fields = |w: &ReportVisitWire| {
             w.records
@@ -1990,6 +2004,7 @@ mod tests {
             visit: cookie.clone(),
             public: false,
             subject: None,
+            host: String::new(),
         };
         let w = visit_wire_of(&visits, &v, shared);
         assert_eq!(w.traces, vec![trace(1), trace(2), trace(9)]);

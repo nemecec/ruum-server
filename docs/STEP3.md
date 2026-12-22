@@ -265,6 +265,40 @@ sum; in it, the sizes of telemetry batches and session requests are calculated, 
 **Held call bodies.** The internal gateway's budget of held bytes counts the memory of the bodies
 (blocks that never grow), not their length.
 
+### App code on the gateway's origin (card GATEWAY-3; deep review GATEWAY-2 to GATEWAY-8, T-243)
+
+App code runs on the same origin as the gateway's own paths. The rules that follow from it:
+
+- **App code never sees a usable sign-in code.** The code comes in the address of
+  `/.ruum/v1/auth/callback`. An app could start a sign-in itself (so it knows the nonce), send its
+  visitor through it and read the address. So: a callback that the gateway refuses spends its code;
+  the platform's redirect and the callback have `Cross-Origin-Opener-Policy: same-origin`, so a page
+  that opened the sign-in in a window loses that window, also when the request never reaches the
+  gateway; the script of a service worker directly under `/` or under `/.ruum/` gets `403`, and
+  `Service-Worker-Allowed` is dropped, so no worker sees that path; `NEL` is dropped, because its
+  reports name failed addresses; and the state holds only a hash of the nonce. The price: an app
+  cannot work offline at `/`, only in a folder. `web/e2e/appOrigin.e2e.ts` runs the three attacks in
+  Chromium.
+- **Cookies are bytes.** One cookie that is not ASCII no longer hides the session. An app's
+  `Clear-Site-Data` keeps only `"cache"` and `"storage"`. A script can still push the gateway's
+  cookies out of the browser and set its own under these names: nothing may rely on a visit being one
+  person's.
+- **The path that the app gets is the path that the gateway checked**: unchanged, never with a dot
+  segment (`400`), and never one that decodes to `/.ruum/` or `/.ruum-report/` (`404`).
+- **The app's `report_widget.enabled` switches reports off**, not only the button: the handoff answers
+  `404`, and the core refuses sessions from before. The server's switch is for the button only.
+- **The report page shows the app's address** next to its name, as the gateway knows it.
+
+**The time of an upload.** The app has 60 s from the end of the request's body to the head of its answer
+(and may leave a waiting body untouched for as long): then `504`. Until the answer begins, the visitor
+may pause for 30 s and take 10 minutes in all: then `408`. The last two numbers are provisional (16 MiB,
+the largest body, over 0.25 Mbit/s take 9 minutes); an upload keeps its place of the open requests
+meanwhile.
+
+**Static files with encoded names.** The gateway decodes the path once and strictly, and the core looks up
+the result, also when the letters of the name are composed in another way (macOS). A name with a `%`
+cannot be reached, so the deployment fails with a message.
+
 ### The sandbox supervisor (backlog I6-20, S-89, S-91; decision 0006 I, provisional)
 
 **Why.** Two gaps of the Kubernetes driver (I6-1) have one cause: the values of a run travel

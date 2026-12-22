@@ -54,3 +54,5 @@ ruum-api.workspace = true
 ruum-testkit.workspace = true
 # `#[sqlx::test]` (one database per test) needs the `macros` feature. No `query!` macros are used.
 sqlx = { workspace = true, features = ["macros"] }
+# The paused clock of the unit tests of `uploads`.
+tokio = { workspace = true, features = ["test-util"] }

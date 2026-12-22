@@ -28,6 +28,7 @@
 // |          | branch: createDatabaseBranch   | plan_limit_reached                                | branchLimit      |
 // |          | refusals pass through)         | conflict, another hint (a branch of a branch)     | bindingsConflict |
 // | image    | static_root_empty              | validation_failed, hint /static/root              | staticRootEmpty  |
+// | image    | static_name_percent            | validation_failed, hint static_name_percent       | staticNamePercent|
 // | image    | quota_exceeded                 | quota_exceeded                                    | tooLarge         |
 // | image    | image_failed                   | internal                                          | ourSide          |
 // | start    | crashed                        | internal, details.exit_code                       | crashed          |
@@ -109,6 +110,7 @@ export function stepProblemKey(s: Stage): MessageKey | null {
       if (code === 'internal') return 'apps.stepError.ourSide'
       return null
     case 'image':
+      if (hint === 'static_name_percent') return 'apps.stepError.staticNamePercent'
       if (code === 'validation_failed') return 'apps.stepError.staticRootEmpty'
       if (code === 'internal') return 'apps.stepError.ourSide'
       return null
