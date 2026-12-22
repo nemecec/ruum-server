@@ -61,24 +61,7 @@ pub async fn services_with(
     if let Some(pool) = &pool {
         match SpiceDbConfig::from_env() {
             Some(cfg) => {
-                let engine = SpiceDbAuthz::new(cfg).context("set up the SpiceDB client")?;
-                // Never over the schema of a newer release (card OPS-9, RELIABILITY-5).
-                let wrote = schema_version::write_unless_newer(
-                    pool,
-                    &engine,
-                    schema_version::CONTRACT_SCHEMA_VERSION,
-                    CONTRACT_SCHEMA,
-                )
-                .await
-                .context("connect to SpiceDB and write the schema")?;
-                if let schema_version::SchemaWrite::KeptNewer(newer) = wrote {
-                    tracing::warn!(
-                        newer,
-                        own = schema_version::CONTRACT_SCHEMA_VERSION,
-                        "SpiceDB holds the permission schema of a newer release; it stays"
-                    );
-                }
-                services.authz = Arc::new(engine);
+                services.authz = Arc::new(spicedb_engine(pool, cfg).await?);
                 tracing::info!("authz engine: SpiceDB");
             }
             None => tracing::warn!(
@@ -151,6 +134,28 @@ pub async fn services_with(
             services.clone(),
         )));
     Ok(services)
+}
+
+/// The SpiceDB engine of a server start. It writes the contract schema, but never over the schema
+/// of a newer release (card OPS-9, RELIABILITY-5).
+async fn spicedb_engine(pool: &sqlx::PgPool, cfg: SpiceDbConfig) -> anyhow::Result<SpiceDbAuthz> {
+    let engine = SpiceDbAuthz::new(cfg).context("set up the SpiceDB client")?;
+    let wrote = schema_version::write_unless_newer(
+        pool,
+        &engine,
+        schema_version::CONTRACT_SCHEMA_VERSION,
+        CONTRACT_SCHEMA,
+    )
+    .await
+    .context("connect to SpiceDB and write the schema")?;
+    if let schema_version::SchemaWrite::KeptNewer(newer) = wrote {
+        tracing::warn!(
+            newer,
+            own = schema_version::CONTRACT_SCHEMA_VERSION,
+            "SpiceDB holds the permission schema of a newer release; it stays"
+        );
+    }
+    Ok(engine)
 }
 
 /// The scheduled jobs of apps (card R-5): on when `RUUM_RUNTIME_JOBS_TOKEN_FILE` names the
@@ -1326,6 +1331,65 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// A server start writes its permission schema through the guard of card OPS-9 (RELIABILITY-5):
+    /// not over the schema of a newer release, else once, with its number recorded. A small HTTP
+    /// server stands in for SpiceDB, so this runs without a preshared key.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_start_keeps_the_permission_schema_of_a_newer_release(pool: sqlx::PgPool) {
+        use axum::{Json, Router, routing::post};
+        use ruum_core::authz::schema::CONTRACT_SCHEMA;
+        use ruum_core::authz::schema_version::CONTRACT_SCHEMA_VERSION;
+        let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = written.clone();
+        let spicedb = Router::new()
+            .route(
+                "/v1/schema/read",
+                post(|| async { Json(json!({ "schemaText": "definition newer {}" })) }),
+            )
+            .route(
+                "/v1/schema/write",
+                post(move |Json(body): Json<Value>| async move {
+                    let schema = body["schema"].as_str().unwrap_or_default().to_owned();
+                    log.lock().unwrap().push(schema);
+                    Json(json!({ "writtenAt": { "token": "t" } }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ruum_core::authz::spicedb::SpiceDbConfig {
+            http_url: format!("http://{}", listener.local_addr().unwrap()),
+            preshared_key: "test".into(),
+        };
+        let http = tokio::spawn(async move { axum::serve(listener, spicedb).await });
+
+        // No record yet: one write of the contract schema, and its number.
+        super::spicedb_engine(&pool, cfg.clone()).await.unwrap();
+        assert_eq!(*written.lock().unwrap(), [CONTRACT_SCHEMA]);
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', false)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let recorded: i64 = sqlx::query_scalar("select version from authz_schema_version")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(recorded, CONTRACT_SCHEMA_VERSION);
+
+        // A newer release was here: no write at all.
+        sqlx::query("update authz_schema_version set version = $1")
+            .bind(CONTRACT_SCHEMA_VERSION + 1)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        written.lock().unwrap().clear();
+        super::spicedb_engine(&pool, cfg).await.unwrap();
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "a start of the older release replaced the newer schema"
+        );
+        http.abort();
     }
 
     /// Decision 0002-4: a grant and a revocation applied by one server (B) hold at once on

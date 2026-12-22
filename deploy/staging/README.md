@@ -248,6 +248,12 @@ versions that its pods started with (the annotation `ruum.space/read-secrets`; v
 `status.sh --checks` prints FAIL when a Secret is newer than the pods that read it, and a NOTE for a
 Deployment that is newer than the last platform step (it has no record yet).
 
+The restarts run before the charts. So the step stops at a Deployment that does not become ready, and
+a chart change in the same step cannot repair it. Before the first platform step with this script, and
+when the step stops there, look at the Deployment (`tool.sh kubectl -n NAMESPACE get pods`) and repair
+it first: put the right value into `secrets.env`, or undo its last change (`tool.sh kubectl -n NAMESPACE
+rollout undo deployment/NAME`). Then run the step again.
+
 | Secret | What to know |
 |---|---|
 | Database passwords (`STG_PG_*`) | CNPG changes the role at once; new connections of the old pods fail until their restart, a few minutes |
@@ -279,7 +285,9 @@ that Zitadel made with the first token is not used and ends by itself.
 
 Run it monthly and before the first real user. It writes one marker row into the live database (the
 schema `ruum_ops`), and deletes its temporary cluster `data/pg-restore` at the end. Every difference and
-every check that could not run is a failure. It does not restore files: no script copies
+every check that could not run is a failure. It needs at least five chunks older than two days in
+the live system. When garbage collection removes a sampled chunk during the run, the test fails too:
+run it again. It does not restore files: no script copies
 `ruum-staging-blobs-copy` back into a bucket yet.
 
 ## Email
@@ -1541,7 +1549,7 @@ backup bucket; they cost cents and go with `destroy.sh --purge-backups`.
 | B-7 | `autoLinking` unspecified for every provider; Microsoft `emailVerified: false`; `zitadel-bootstrap.sh check` reports drift. |
 | B-8 | Machine-only first instance, PAT 90 days; no password login, no registration; console and admin APIs 403 to every public address; smoke and drift checks. |
 | B-9 | Zones are data sources; `check-plan.sh` refuses any `hcloud_zone` resource and any DNS name outside staging. |
-| F-4 (code review) | `check-plan.sh` also refuses firewall rules other than inbound tcp 50000, tcp 6443 and ICMP from the build server's /32, a firewall or server delete or replace (only `--allow-delete` for the destroy plan, `--allow-replace` on purpose), firewall attachments, LB targets and server networks outside the plan or on the build server, label selectors other than `env=staging,role=node`, and any object lock other than COMPLIANCE for `BACKUP_LOCK_DAYS`; servers in child modules count. |
+| F-4 (code review) | `check-plan.sh` also refuses firewall rules other than inbound tcp 50000, tcp 6443 and ICMP from the build server's /32, a delete or replace of any resource except DNS records, load balancer services and targets, and the machine config apply (deletes only with `--allow-delete` for the destroy plan, a replace only with `--allow-replace` on purpose, and never a replace of a bucket, the cluster secrets, the bootstrap or the generation; card OPS-9), firewall attachments, LB targets and server networks outside the plan or on the build server, label selectors other than `env=staging,role=node`, and any object lock other than COMPLIANCE for `BACKUP_LOCK_DAYS`; servers in child modules count. |
 | G-1 (code review 2) | `check-plan.sh` also refuses a known server firewall ID that is not the staging firewall of the plan, `apply_to` on a firewall with or without rules (also unknown; only an existing firewall may keep an unchanged `apply_to` that lists the plan's own servers, which Hetzner reports there), firewall rules unknown at plan time, and a primary IP assigned to a server outside the plan or to the build server. |
 | G-2 (code review 2) | No longer applies: `install-ops-user.sh` and its `allowed_signers` check are gone with the build-server mode. |
 | Mac only (2026-11-11) | `lib.sh`, `steps.sh`, `tools-image.sh`, `tool.sh`: every step on the Mac in the tools container; no ruum-ops, no credential on the build server; `STG_ADMIN_CIDRS` exactly one IPv4 /32 (`check-plan.sh`, the `admin_cidrs` validation in `tofu/cluster`). |

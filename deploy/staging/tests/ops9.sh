@@ -246,7 +246,7 @@ case "$all" in
       *failed_count*) echo 0 ;;
       *_sqlx_migrations*) answer "$side-migrations" '1:true,2:true' ;;
       *"md5("*) answer "$side-digest" '50:0123456789abcdef0123456789abcdef' ;;
-      *"from chunks where"*) answer chunks "$(printf '%s\n' "11111111-1111-7111-8111-111111111111/ab/ab$(printf '%062d' 0)" "11111111-1111-7111-8111-111111111111/cd/cd$(printf '%062d' 0)")" ;;
+      *"from chunks where"*) answer chunks "$(for i in 1 2 3 4 5; do echo "11111111-1111-7111-8111-111111111111/ab/ab$(printf '%062d' "$i")"; done)" ;;
       "select count(*) from "*) [[ ! -e "$RT/no-${sql##* }-$side" ]] || { echo "does not exist" >&2; exit 1; }
         answer "$side-count-${sql##* }" 1000 ;;
       *) echo "fake psql: $sql" >&2; exit 1 ;;
@@ -262,7 +262,7 @@ case "$all" in
   *"get cronjob blob-copy"*) echo '{"spec":{"jobTemplate":{"spec":{"backoffLimit":2,"template":{"spec":{"containers":[{"name":"rclone","args":["exec rclone copy hetzner:ruum-staging-blobs-x secure: --checksum"],"env":[{"name":"HOME","value":"/tmp"}]}]}}}}}}' ;;
   *"-n ops create -f -"*) cat >"$RT/job.json" ;;
   *"-n ops get job"*) printf '{"status":{"conditions":[{"type":"%s","status":"True"}]}}' "$(answer job-state Complete)" ;;
-  *"-n ops logs"*) answer job-log 'chunks compared: 2' ;;
+  *"-n ops logs"*) answer job-log 'chunks compared: 5' ;;
   *"create configmap restore-test"*) echo recorded >"$RT/recorded"; echo '{}' ;;
   *"apply -f -"*) cat >/dev/null ;;
   *" delete "*) echo "$all" >>"$RT/deleted" ;;
@@ -296,6 +296,7 @@ rtest "a missing SpiceDB database fails" "cannot count spicedb:relation_tuple in
 rtest "other journal content fails" "the content of the journal differs" restored-digest '50:ffffffffffffffffffffffffffffffff'
 rtest "an empty live journal is not a pass" "no row to compare" live-digest '0:' restored-digest '0:'
 rtest "no chunk to read is not a pass" "the blob copy is not tested" chunks ''
+rtest "fewer than five chunks to read is not a pass, also when the Job compared them all" "chunks older than two days: 1, needed: 5" chunks "11111111-1111-7111-8111-111111111111/ab/ab$(printf '%062d' 1)" job-log 'chunks compared: 1'
 rtest "a chunk with other bytes fails" "a copied chunk has other bytes" job-state Failed job-log 'a copied chunk has other bytes'
 rtest "fewer chunks than asked fail" "the blob copy" job-log 'chunks compared: 1'
 rtest "a restore that is not Ready fails" "did not become Ready" not-ready x

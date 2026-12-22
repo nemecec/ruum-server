@@ -20,8 +20,8 @@
 #   - has more than 4 servers (child modules included), or a server type other than the pinned one;
 #   - deletes or replaces any resource, except the few types that hold nothing (may_go: DNS records,
 #     load balancer services and targets, the machine config apply). --allow-delete lets the destroy
-#     plan delete; --allow-replace lets a replace through on purpose, but never of a bucket, the
-#     cluster secrets, the bootstrap or the generation (never_replaced);
+#     plan delete; --allow-replace lets a replace through on purpose. No option lets a replace of a
+#     bucket, the cluster secrets, the bootstrap or the generation through (never_replaced);
 #   - has a firewall rule that is not inbound tcp 50000, tcp 6443 or ICMP from the build server
 #     (STG_ADMIN_CIDRS: a JSON list of exactly one IPv4 /32, the build server's fixed address; the
 #     Mac reaches the APIs through an SSH tunnel over it; without it every firewall rule is
@@ -145,7 +145,7 @@ violations="$(jq -r \
   # force_destroy, and new talos_machine_secrets are a new cluster CA under running nodes.
   def may_go: ["hcloud_zone_rrset","hcloud_load_balancer_service","hcloud_load_balancer_target",
     "talos_machine_configuration_apply"];
-  # A replace of these loses data or keys: also --allow-replace does not let it through.
+  # A replace of these loses data or keys: no option lets it through (a destroy plan only deletes).
   def never_replaced: ["minio_s3_bucket","scaleway_object_bucket","scaleway_object_bucket_lock_configuration",
     "talos_machine_secrets","talos_machine_bootstrap","terraform_data"];
   def replaces: deletes and ((.change.actions | index("create")) != null);
@@ -224,9 +224,9 @@ violations="$(jq -r \
     # server loses the node data, a firewall delete opens the nodes, a deleted blob bucket loses
     # every file of every tenant. destroy-steps.sh passes
     # --allow-delete for the destroy plan; an intended replace needs --allow-replace.
-    + [ $rc[] | select(replaces) | select(.type | IN(may_go[]) | not) | select($allow_delete == 0)
+    + [ $rc[] | select(replaces) | select(.type | IN(may_go[]) | not)
         | if (.type | IN(never_replaced[])) then "\(.address) would be replaced (\(acts)): it holds data or keys, no option lets this through"
-          elif $allow_replace == 0 then "\(.address) would be replaced (\(acts)): pass --allow-replace only on purpose"
+          elif $allow_delete == 0 and $allow_replace == 0 then "\(.address) would be replaced (\(acts)): pass --allow-replace only on purpose"
           else empty end ]
     + [ $rc[] | select(.type | IN(may_go[]) | not) | select(deletes and (replaces | not))
         | select($allow_delete == 0)

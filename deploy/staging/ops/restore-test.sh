@@ -127,6 +127,7 @@ while read -r p; do
   [[ "$p" =~ ^[0-9a-f-]{36}/[0-9a-f]{2}/[0-9a-f]{64}$ ]] || die "a chunk has an unexpected name"
 done <<<"$paths"
 n="$(wc -l <<<"$paths" | tr -d ' ')"
+[[ "$n" == "$SAMPLES" ]] || die "chunks older than two days: $n, needed: $SAMPLES"
 # The Job has the image, the settings and the keys of the nightly copy (charts/platform blob-copy.yaml);
 # only its command differs, and that one only reads.
 # shellcheck disable=SC2016 # the script runs in the pod
