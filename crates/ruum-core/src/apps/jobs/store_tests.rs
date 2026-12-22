@@ -408,10 +408,15 @@ async fn postgres_takes_the_longest_schedule(pool: sqlx::PgPool) {
 fn small(plan: &str, index: &str) {
     assert!(plan.contains(index), "{plan}");
     assert!(!plan.contains("Seq Scan"), "{plan}");
-    for rows in plan.split("actual ").skip(1) {
-        let rows = rows.split("rows=").nth(1).unwrap();
-        let end = rows.find([' ', '.', ')']).unwrap();
-        assert!(rows[..end].parse::<u64>().unwrap() < 50, "{plan}");
+    // `rows` is the average of one loop, so the work of a step is rows times loops.
+    let number = |step: &str, key: &str| {
+        let v = step.split(key).nth(1).unwrap();
+        let end = v.find([' ', ')']).unwrap();
+        v[..end].parse::<f64>().unwrap()
+    };
+    for step in plan.split("(actual ").skip(1) {
+        let work = number(step, "rows=") * number(step, "loops=");
+        assert!(work < 50.0, "{plan}");
     }
 }
 
@@ -549,4 +554,60 @@ async fn postgres_a_purge_and_the_end_of_a_run_do_not_deadlock(pool: sqlx::PgPoo
         purge.commit().await.unwrap();
         assert!(!task.await.unwrap().unwrap(), "{change}: the job is gone");
     }
+}
+
+/// Kimi review 3 of R-5, finding 2: the walks of the queue and of the records over more tenants
+/// than one read visits reach every tenant once, also when the limit cuts them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_walks_reach_every_tenant(pool: sqlx::PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "set local ruum.system = 'on'",
+        // Rows of many tenants without their apps.
+        "alter table app_jobs drop constraint app_jobs_tenant_id_fkey, \
+             drop constraint app_jobs_tenant_id_app_node_id_fkey",
+        "alter table app_job_records drop constraint app_job_records_tenant_id_fkey, \
+             drop constraint app_job_records_tenant_id_app_node_id_fkey",
+        // Every third tenant has nothing due and no record to write yet.
+        "insert into app_jobs (tenant_id, app_node_id, job, deployment_id, schedule, next_due) \
+         select gen_random_uuid(), gen_random_uuid(), 'j' || i, gen_random_uuid(), '0 3 * * *', \
+                case when i % 3 = 0 then '2040-01-01'::timestamptz else '2026-01-01' end \
+         from generate_series(1, 1201) i",
+        "insert into app_job_records (tenant_id, id, app_node_id, deployment_id, job, due, \
+                outcome, next_try) \
+         select tenant_id, gen_random_uuid(), app_node_id, deployment_id, job, next_due, 'missed', \
+                next_due from app_jobs",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let s = PgJobStore::new(pool);
+    let want = 1201 - 400;
+    for (limit, rounds) in [(10_000, 3), (64, 14)] {
+        let (mut seen, mut after, mut n) = (Vec::new(), None, 0);
+        loop {
+            let (due, next) = s.due(T0, 5, limit, after).await.unwrap();
+            assert!(due.len() <= limit as usize);
+            seen.extend(due.into_iter().map(|d| d.key.tenant));
+            (after, n) = (next, n + 1);
+            if after.is_none() {
+                break;
+            }
+        }
+        assert!(n <= rounds, "{n} rounds with the limit {limit}");
+        assert_eq!(seen.len(), want);
+        assert_eq!(seen.into_iter().collect::<HashSet<_>>().len(), want);
+    }
+    let (mut seen, mut after) = (HashSet::new(), None);
+    loop {
+        let (records, next) = s.take_records(4, 64, after).await.unwrap();
+        for r in records {
+            assert!(seen.insert(r.tenant), "a record came twice");
+        }
+        after = next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), want);
 }

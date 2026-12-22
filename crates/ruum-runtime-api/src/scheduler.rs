@@ -52,9 +52,6 @@ pub const RUNS: usize = 256;
 pub const ALIVE_EVERY: Duration = Duration::from_secs(60);
 /// The most bytes of an app's answer that are read; the run ends there.
 pub const MAX_ANSWER_BYTES: usize = 10 * 1024 * 1024;
-/// How long the claim of due runs may take. When it takes longer, the core's claims run out and
-/// another round gets them.
-const CLAIM_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often `done` is sent before the scheduler gives up.
 const DONE_TRIES: u32 = 4;
 
@@ -117,7 +114,7 @@ impl HttpJobCore {
 impl JobCore for HttpJobCore {
     async fn claim(&self, limit: u32) -> CoreResult<Vec<JobRun>> {
         let q = ClaimQuery { limit };
-        let a: ClaimAnswer = self.post(CLAIM, CLAIM_TIMEOUT, &q).await?;
+        let a: ClaimAnswer = self.post(CLAIM, jobs::CLAIM_TIMEOUT, &q).await?;
         Ok(a.runs)
     }
     async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer> {

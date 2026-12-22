@@ -758,7 +758,10 @@ async fn a_due_job_wakes_a_sleeping_app() {
     c.ports.listen_after(Duration::from_millis(400));
     let wakes = c.driver.wakes();
     assert_eq!(s.round_at(slot + FIVE).await, 1);
-    assert_eq!((c.ports.hits(), c.driver.wakes() - wakes), (2, 1));
+    let woken = c.driver.wakes() - wakes;
+    let all = records(w, &seed).await;
+    assert_eq!(c.ports.hits(), 2, "{woken} wakes, {all:?}");
+    assert_eq!(woken, 1, "{all:?}");
     assert_eq!(
         records(w, &seed).await,
         ["j succeeded 200", "j succeeded 200"]

@@ -346,6 +346,8 @@ pub struct MemoryJobStore {
     rows: Mutex<MemRows>,
     /// How long a record waits for its next try (tests set it shorter).
     pub record_retry: Duration,
+    /// How long the clock and the queue take to answer (tests).
+    pub slow: Duration,
 }
 
 impl Default for MemoryJobStore {
@@ -353,6 +355,7 @@ impl Default for MemoryJobStore {
         Self {
             rows: Mutex::default(),
             record_retry: Duration::from_secs_f64(RECORD_RETRY_SECS),
+            slow: Duration::ZERO,
         }
     }
 }
@@ -366,6 +369,7 @@ impl MemoryJobStore {
 #[async_trait]
 impl JobStore for MemoryJobStore {
     async fn now(&self) -> Result<OffsetDateTime> {
+        tokio::time::sleep(self.slow).await;
         Ok(crate::now())
     }
 
@@ -422,6 +426,7 @@ impl JobStore for MemoryJobStore {
         limit: u32,
         after: Option<TenantId>,
     ) -> Result<(Vec<DueJob>, Option<TenantId>)> {
+        tokio::time::sleep(self.slow).await;
         let rows = self.lock();
         let mut taken: BTreeMap<TenantId, usize> = BTreeMap::new();
         let mut ranked = Vec::new();
@@ -771,9 +776,12 @@ impl PgJobStore {
 #[async_trait]
 impl JobStore for PgJobStore {
     async fn now(&self) -> Result<OffsetDateTime> {
-        Ok(sqlx::query_scalar("select clock_timestamp()")
-            .fetch_one(&self.pool)
-            .await?)
+        let mut tx = self.system().await?;
+        let now = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(now)
     }
 
     async fn synced(&self, live: &[(TenantId, NodeId, Uuid)]) -> Result<HashSet<Uuid>> {

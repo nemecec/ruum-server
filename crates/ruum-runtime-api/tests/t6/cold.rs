@@ -176,22 +176,18 @@ impl RuntimeDriver for SlowDriver {
     }
 }
 
-/// A free port on 127.0.0.1 (nothing listens on it when this returns).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A port on 127.0.0.1 that nothing listens on: it refuses connections until its socket listens.
+/// The socket stays bound meanwhile, so no server of another test gets the port (card R-5).
+fn held_port() -> (u16, tokio::net::TcpSocket) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    (socket.local_addr().unwrap().port(), socket)
 }
 
-/// After `delay`, listens on `port` and answers each request `200 ok`, counting them in `hits`.
-async fn serve_after(port: u16, delay: Duration, hits: Arc<AtomicUsize>) {
+/// After `delay`, listens on `socket` and answers each request `200 ok`, counting them in `hits`.
+async fn serve_after(socket: tokio::net::TcpSocket, delay: Duration, hits: Arc<AtomicUsize>) {
     tokio::time::sleep(delay).await;
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-        Ok(l) => l,
-        Err(_) => return,
-    };
+    let listener = socket.listen(1024).unwrap();
     while let Ok((mut s, _)) = listener.accept().await {
         let hits = hits.clone();
         tokio::spawn(async move {
@@ -208,13 +204,16 @@ async fn serve_after(port: u16, delay: Duration, hits: Arc<AtomicUsize>) {
 /// makes it listen.
 struct Later {
     port: u16,
+    socket: Mutex<Option<tokio::net::TcpSocket>>,
     hits: Arc<AtomicUsize>,
 }
 
 impl Later {
     fn new() -> Self {
+        let (port, socket) = held_port();
         Self {
-            port: free_port(),
+            port,
+            socket: Mutex::new(Some(socket)),
             hits: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -225,7 +224,8 @@ impl Later {
 
     /// The app listens after `delay` from now.
     fn listen_after(&self, delay: Duration) {
-        tokio::spawn(serve_after(self.port, delay, self.hits.clone()));
+        let socket = self.socket.lock().unwrap().take().expect("it listens once");
+        tokio::spawn(serve_after(socket, delay, self.hits.clone()));
     }
 
     fn hits(&self) -> usize {
@@ -259,9 +259,9 @@ impl Ports {
                 port: *port,
             });
         }
-        let port = free_port();
+        let (port, socket) = held_port();
         let delay = *self.listen_delay.lock().unwrap();
-        let task = tokio::spawn(serve_after(port, delay, self.hits.clone()));
+        let task = tokio::spawn(serve_after(socket, delay, self.hits.clone()));
         *run = Some((port, task));
         Some(Upstream {
             host: "127.0.0.1".into(),
