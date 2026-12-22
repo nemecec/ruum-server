@@ -358,6 +358,35 @@ mod tests {
         super::super::conformance::run(&authz, &prefix).await;
     }
 
+    /// Card PRIV-1: why this release reads `public_user` and does not write it yet. A server writes
+    /// its schema at start. SpiceDB refuses the schema of a release that does not know a
+    /// relation which still has tuples, so after a rollback the previous release would not start.
+    #[tokio::test]
+    async fn a_schema_without_a_relation_that_has_tuples_is_refused() {
+        let Some(config) = SpiceDbConfig::from_env() else {
+            eprintln!("skipped: SPICEDB_PRESHARED_KEY is not set");
+            return;
+        };
+        let authz = SpiceDbAuthz::connect(config).await.unwrap();
+        let app = uuid::Uuid::now_v7();
+        let open: Relationship = format!("node:{app}#public_user@user:*").parse().unwrap();
+        authz
+            .write(vec![RelationshipUpdate::Touch(open.clone())])
+            .await
+            .unwrap();
+        let previous = CONTRACT_SCHEMA
+            .replace("    relation public_user: user:*\n", "")
+            .replace(" + active_role + public_user\n", " + active_role\n");
+        assert_ne!(previous, CONTRACT_SCHEMA);
+        let refused = authz.write_schema(&previous).await;
+        authz
+            .write(vec![RelationshipUpdate::Delete(open)])
+            .await
+            .unwrap();
+        let text = refused.unwrap_err().to_string();
+        assert!(text.contains("public_user"), "{text}");
+    }
+
     #[test]
     fn relationships_map_to_json_and_back() {
         let r: Relationship = "node:r#manager@tenant:t#administer".parse().unwrap();

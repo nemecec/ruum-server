@@ -344,15 +344,109 @@ pub async fn in_scope_subtree(nodes: &dyn NodeStore, ctx: &Context, node: NodeId
     Ok(nodes.ancestors(ctx, node).await?.contains(&root))
 }
 
+/// A user who is never a real person: only a wildcard (`user:*`) gives this user a permission.
+/// User IDs are UUIDv7, never nil.
+pub fn nobody() -> SubjectRef {
+    SubjectRef::user(UserId(uuid::Uuid::nil()))
+}
+
+/// Whether `subject` may see `node` by a right of its own (card PRIV-1, finding PV-1).
+///
+/// A project published for "anyone signed in" writes `node:<app>#viewer@user:*`, so the graph's
+/// `view` holds for every user there. That wildcard lets people OPEN the app (`use`); it must not
+/// show them the node: its grants, its role grants, its journal entries, its names. So every
+/// answer of the core to "may the caller see this node" comes from here or from
+/// [`own_view_bulk`], never from a plain `view` check of a user.
+///
+/// Without a wildcard, `view` is the answer. With one ([`nobody`] has `view` too), the subject
+/// needs a right that does not come from it: `comment` or more on the node, the team's content
+/// role, a grant to the subject or to a subject set that holds it, or its own `view` of the parent
+/// or of a folder with a member link to the node. Such a folder never holds a wildcard (a
+/// publication writes them on items without children only); one that does counts for nobody
+/// (fail closed). Share links and apps are not users, so no wildcard reaches them.
+pub async fn own_view(authz: &dyn Authz, subject: &SubjectRef, node: NodeId) -> Result<bool> {
+    let object = ObjectRef::node(node);
+    if !authz.check(subject, "view", &object, None).await? {
+        return Ok(false);
+    }
+    if subject.object.object_type != "user"
+        || !authz.check(&nobody(), "view", &object, None).await?
+    {
+        return Ok(true);
+    }
+    view_without_wildcard(authz, subject, &object).await
+}
+
+/// [`own_view`] of many nodes, for lists and search results: one bulk check more than a plain
+/// `view`, and the closer look only at nodes that a wildcard opens.
+pub async fn own_view_bulk(
+    authz: &dyn Authz,
+    subject: &SubjectRef,
+    nodes: &[ObjectRef],
+) -> Result<Vec<bool>> {
+    let mut sees = authz.check_bulk(subject, "view", nodes).await?;
+    if subject.object.object_type != "user" {
+        return Ok(sees);
+    }
+    let at: Vec<usize> = (0..nodes.len()).filter(|i| sees[*i]).collect();
+    if at.is_empty() {
+        return Ok(sees);
+    }
+    let seen: Vec<ObjectRef> = at.iter().map(|i| nodes[*i].clone()).collect();
+    let open = authz.check_bulk(&nobody(), "view", &seen).await?;
+    for ((i, object), open) in at.into_iter().zip(&seen).zip(open) {
+        if open {
+            sees[i] = view_without_wildcard(authz, subject, object).await?;
+        }
+    }
+    Ok(sees)
+}
+
+/// The part of [`own_view`] for a node whose `view` a wildcard gives to every user.
+async fn view_without_wildcard(
+    authz: &dyn Authz,
+    subject: &SubjectRef,
+    node: &ObjectRef,
+) -> Result<bool> {
+    if authz.check(subject, "comment", node, None).await? {
+        return Ok(true);
+    }
+    for r in authz.read(node).await? {
+        let from = &r.subject.object;
+        let own = match r.relation.as_str() {
+            // The grant itself, or a subject set (`group#member`, `tenant#member`) that holds the
+            // subject. A wildcard has no relation and never equals a real subject.
+            "viewer" => {
+                r.subject == *subject
+                    || match r.subject.relation.as_deref() {
+                        Some(rel) => authz.check(subject, rel, from, None).await?,
+                        None => false,
+                    }
+            }
+            "team" => authz.check(subject, "team_viewer", from, None).await?,
+            "parent" | "collection" => {
+                authz.check(subject, "view", from, None).await?
+                    && !authz.check(&nobody(), "view", from, None).await?
+            }
+            _ => false,
+        };
+        if own {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The highest role that `subject` has on `node` in the graph, without any scope. Asks from the
-/// top (`manage`) down, so it stops at the first role it finds.
+/// top (`manage`) down, so it stops at the first role it finds. `view` is the subject's own
+/// ([`own_view`]).
 pub async fn graph_role(
     authz: &dyn Authz,
     subject: &SubjectRef,
     node: NodeId,
 ) -> Result<Option<Role>> {
     let object = ObjectRef::node(node);
-    for role in [Role::Manage, Role::Edit, Role::Comment, Role::View] {
+    for role in [Role::Manage, Role::Edit, Role::Comment] {
         if authz
             .check(subject, role.permission(), &object, None)
             .await?
@@ -360,7 +454,7 @@ pub async fn graph_role(
             return Ok(Some(role));
         }
     }
-    Ok(None)
+    Ok(own_view(authz, subject, node).await?.then_some(Role::View))
 }
 
 /// The effective role of the actor in `ctx` on `node` (the `my_role` of a node response): the
@@ -396,10 +490,9 @@ pub async fn role_on(
 /// ancestor with a value sets false. Read from the graph (`editors_cannot_share`).
 pub async fn editors_can_share_effective(authz: &dyn Authz, node: NodeId) -> Result<bool> {
     // `editors_cannot_share` is built only from `user:*` relations, so any user answers it.
-    let anyone = SubjectRef::user(UserId(uuid::Uuid::nil()));
     Ok(!authz
         .check(
-            &anyone,
+            &nobody(),
             "editors_cannot_share",
             &ObjectRef::node(node),
             None,
@@ -453,12 +546,12 @@ pub async fn require(
     }
     let subject = subject_of(ctx);
     let object = ObjectRef::node(node);
-    if !authz
-        .check(&subject, permission.name(), &object, None)
-        .await?
-    {
-        let sees =
-            permission != Permission::View && authz.check(&subject, "view", &object, None).await?;
+    let has = match permission {
+        Permission::View => own_view(authz, &subject, node).await?,
+        other => authz.check(&subject, other.name(), &object, None).await?,
+    };
+    if !has {
+        let sees = permission != Permission::View && own_view(authz, &subject, node).await?;
         return Err(if sees {
             Error::permission_denied()
         } else {

@@ -12,6 +12,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use ruum_core::apps::roles::AddRoleGrant;
+use ruum_core::sharing::rules::hide_pending_email;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,7 +71,18 @@ pub async fn list_app_role_grants(
         .apps
         .list_app_role_grants(&ctx, id, q.role.as_deref(), page)
         .await?;
-    Ok(Json(to_json(&p)?))
+    let mut answer = to_json(&p)?;
+    if !state
+        .services
+        .apps
+        .may_see_role_grantee_emails(&ctx, id)
+        .await?
+    {
+        for grant in answer["items"].as_array_mut().into_iter().flatten() {
+            hide_pending_email(grant);
+        }
+    }
+    Ok(Json(answer))
 }
 
 /// Give an app role. `POST /v1/apps/{node_id}/role-grants` (operationId `addAppRoleGrant`).

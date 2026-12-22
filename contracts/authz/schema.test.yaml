@@ -114,6 +114,8 @@ relationships: |-
   node:public_item#viewer@anonymous:*
   node:signed_in_item#parent@node:projects
   node:signed_in_item#viewer@user:*
+  node:open_app#public_user@user:*
+  node:open_app_child#parent@node:open_app
   node:private_sibling#parent@node:projects
   node:public_db#parent@node:projects
   node:public_db#public_schema_reader@anonymous:*
@@ -222,6 +224,8 @@ assertions:
     # Public project databases (card V-1b): non-inheriting public_schema_reader.
     - node:public_db#read_public_schema@anonymous:any
     - node:signed_in_db#read_public_schema@user:stranger
+    # An app that anyone signed in may use (card PRIV-1): public_user gives use only.
+    - node:open_app#use@user:stranger
   assertFalse:
     - node:projects#view@user:jaan
     - node:plan#manage@user:jaan
@@ -319,6 +323,12 @@ assertions:
     - node:signed_in_item#view@anonymous:any
     - node:private_sibling#view@anonymous:any
     - node:private_sibling#view@user:stranger
+    # public_user (card PRIV-1) never grants view, and never flows to another node.
+    - node:open_app#view@user:stranger
+    - node:open_app#edit@user:stranger
+    - node:open_app#open_preview@user:stranger
+    - node:open_app_child#use@user:stranger
+    - node:open_app#use@anonymous:any
     # Public database reads (card V-1b): public_schema_reader never grants view or query_read on
     # the database, never reaches branches through parent, and never reaches the project folder.
     - node:public_db#view@anonymous:any

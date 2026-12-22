@@ -71,7 +71,8 @@ function granteeName(g: Schemas['Grantee'], names: Names, spaceName: string, gra
       return g.display_name ?? person?.name ?? g.email ?? (grantId ? grantEmails()[grantId] : undefined) ?? t('share.outsider')
     }
     case 'email':
-      return g.email
+      // The server leaves the address out for a caller who may not see it.
+      return g.email ?? (grantId ? grantEmails()[grantId] : undefined) ?? t('share.outsider')
     case 'tenant_members':
       return t('share.everyone', { space: spaceName })
   }
