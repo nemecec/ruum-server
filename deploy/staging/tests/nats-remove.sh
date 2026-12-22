@@ -42,10 +42,13 @@ case "$1 ${2:-}" in
     [[ -z "${FAKE_POD_AT_CLOSE:-}" || "$(jq -r .spec.hard.pods "$S/quota.json")" != 0 ]] || echo late >"$S/pods" ;;
   "get pod")
     [[ -e "$S/check.json" ]] || exit 0
-    case "$*" in *status.phase*) echo "${FAKE_PHASE:-Succeeded}" ;; *) echo pod/nats-volume-check ;; esac ;;
+    case "$*" in *status.phase*)
+      # FAKE_CHECK_ENDS: the check pod runs at the proof and is over when the namespace closes.
+      if [[ -n "${FAKE_CHECK_ENDS:-}" && "$(jq -r .spec.hard.pods "$S/quota.json" 2>/dev/null)" == 0 ]]; then echo Succeeded; else echo "${FAKE_PHASE:-Running}"; fi ;; *) echo pod/nats-volume-check ;; esac ;;
   "create -f") cat >"$S/check.json"; cp "$S/check.json" "$S/check-made.json" ;;
   "logs nats-volume-check")
     cmd="$(jq -r '.spec.containers[0].command[2]' "$S/check.json")"
+    cmd="${cmd% && sleep 900}"
     sh -c "${cmd//\/store/$S/store}" 2>&1 | sed "s#$S/store#/store#" | head -n "${FAKE_LOG_LINES:-1000}"
     [[ -z "${FAKE_POD_COMES:-}" ]] || echo other >"$S/pods"
     [[ -z "${FAKE_NEW_CLAIM:-}" ]] || sed -i.bak 's/uid-1/uid-2/' "$S/pvc.json" ;;
@@ -125,8 +128,8 @@ want 0 "deleted the namespace nats" "--delete deletes the proven claim and the n
 [[ "$(grep -nE 'delete pvc nats-js-nats-0' "$S/calls" | head -1 | cut -d: -f1)" -lt "$(grep -nE 'delete namespace nats' "$S/calls" | head -1 | cut -d: -f1)" ]] && ok "the claim goes before the namespace" || bad "order: $(cat "$S/calls")"
 q="$(jq -c '[.spec.hard.pods, (.spec.hard | del(.pods) | map(. == "0") | all), (.spec.hard | has("count/statefulsets.apps"))]' "$S/quota.json")"
 [[ "$q" == '["0",true,true]' ]] && ok "the namespace was closed for every pod and controller" || bad "quota: $q"
-order="$(grep -nE 'apply -f|create -f|delete pvc' "$S/calls" | sed 's/^[0-9]*:kubectl //; s/ -f.*//; s/.*delete pvc.*/delete/' | tr '\n' ' ')"
-[[ "$order" == *"apply create apply delete"* || "$order" == *"apply"*"create"*"apply"*"delete"* ]] && ok "closed before the proof, and fully closed before the delete" || bad "order: $order"
+order="$(grep -oE 'apply -f|create -f|delete pod|delete pvc' "$S/calls" | tr '\n' ' ')"
+[[ "$order" == *"apply -f delete pod create -f apply -f delete pod delete pvc "* ]] && ok "closed, proven, fully closed, and only then the check pod and the claim go" || bad "order: $order"
 run -- volume --delete
 want 0 "nothing left to remove" "a second run has nothing to do"
 cluster stream removed
@@ -154,6 +157,15 @@ cluster failedpod removed
 run FAKE_PHASE=Failed -- volume --delete
 want 1 "is not complete (phase Failed)" "a check pod that failed proves nothing"
 kept "a failed check pod"
+cluster checkends removed
+run FAKE_CHECK_ENDS=1 -- volume --delete
+want 1 "ended before the namespace was closed" "a check pod that gave up its place early proves nothing: another pod could have come and gone"
+kept "a check pod that ended"
+cluster twoclaims removed
+echo '{"items":[{"metadata":{"name":"a","uid":"1"}},{"metadata":{"name":"b","uid":"2"}}]}' >"$S/pvc.json"
+run -- volume --delete
+want 1 "more than one volume claim" "more claims than NATS had are left to a person"
+kept "two claims"
 cluster running installed
 run -- volume --delete
 want 1 "a helm release is still in nats" "the volume of a running NATS is refused"

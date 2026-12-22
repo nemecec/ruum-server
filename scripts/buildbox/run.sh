@@ -2,7 +2,7 @@
 # Run a command for one agent on the Ruum build server (scripts/buildbox/README.md).
 #
 #   scripts/buildbox/run.sh <name> <worktree> [--detach] [--reset-db] -- <command...>
-#   scripts/buildbox/run.sh <name> --attach | --status | --stop
+#   scripts/buildbox/run.sh <name> --attach | --status | --kill | --stop
 #   scripts/buildbox/run.sh <name> --fetch <path in the worktree>  (to stdout)
 #
 # Call it bare, with the calling tool's own timeout: macOS has no GNU `timeout`, and `timeout
@@ -53,7 +53,9 @@
 # places when both go to one file.
 #
 # One run at a time per name: a call for a name whose command still runs, or that another call
-# prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work.
+# prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work. A
+# process that a command left in the background keeps the name too, because it runs on the same
+# files. --kill ends what runs and keeps the databases and the build.
 # --reset-db starts with a new Postgres, SpiceDB and data cluster: for a tree that lacks migrations
 # or schema relations that an earlier tree of this name had (backlog B-26).
 # Not copied to the server: files named target, target.* and target-* (backlog B-30).
@@ -104,18 +106,18 @@ mkdir -p "$HOME/w"
 source "$HOME/.cargo/env"
 export PATH="$HOME/.local/bin:$PATH"
 
-# busy: whether a command of this name still runs. An older run.sh writes no run ID: then the
-# process group decides.
+# busy: whether anything of the last run of this name still runs: its command, or a process that
+# the command left in its group. An older run.sh writes no run ID: then the PID file decides.
 busy() {
-  local pid run
-  [[ -s $PIDFILE ]] || return 1
-  pid=$(cat "$PIDFILE") run=$(cat "$RUNFILE" 2>/dev/null || true)
-  if [[ $run == *."$pid".* ]]; then run_live "$run"; else kill -0 -- "-$pid" 2>/dev/null; fi
+  local pid="" run=""
+  run=$(cat "$RUNFILE" 2>/dev/null || true) pid=$(cat "$PIDFILE" 2>/dev/null || true)
+  if [[ $run =~ $RUN_ID_RE && ( -z $pid || $run == *."$pid".* ) ]]; then run_live "$run"
+  else [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; fi
 }
 kill_running() {
   if busy; then
     local pid
-    pid=$(cat "$PIDFILE")
+    pid=$(cat "$PIDFILE" 2>/dev/null) || pid=$(cut -d. -f3 "$RUNFILE")
     kill -TERM -- "-$pid" 2>/dev/null || true
     # What ignores SIGTERM gets SIGKILL after 10 s.
     for _ in $(seq 1 50); do busy || break; sleep 0.2; done
@@ -134,7 +136,7 @@ copying() { ! flock -n "$SYNCLOCK" true; }
 claim() { # claim TOKEN: takes or renews the claim, or exits 75
   exec 9>"$HOME/w/.$name.lock"
   flock 9
-  if busy; then echo "$name is busy: its command still runs (run.sh $name --attach follows it, --stop ends it)" >&2; exit 75; fi
+  if busy; then echo "$name is busy: its command, or a process that it left, still runs (run.sh $name --attach follows it, --kill ends it)" >&2; exit 75; fi
   if claimed_by_other "$1" || copying; then echo "$name is busy: another run.sh call prepares it" >&2; exit 75; fi
   echo "$1 $(date +%s)" >"$CLAIM"
   exec 9>&-
@@ -195,7 +197,14 @@ WRAPPER
     still_claimed "$token"
     [[ -d $W ]] || { echo "no $W" >&2; exit 2; }
     bash "$SWEEP" || true
-    [[ $reset == keep ]] || docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
+    if [[ $reset != keep ]]; then
+      docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
+      # Read back: an old database that stays would be used again without a word.
+      for c in "$C" "$P" "$PD"; do
+        old=$(docker ps -aq --filter "name=^/$c\$")
+        [[ -z $old ]] || { echo "--reset-db could not remove $c; nothing started" >&2; exit 2; }
+      done
+    fi
     eval "$("$BASE/scripts/dev.sh" env)"
     image=$(awk '/image: authzed\/spicedb:/ {print $2; exit}' "$W/deploy/dev/docker-compose.yml" 2>/dev/null || true)
     [[ -n $image ]] || image=$(awk '/image: authzed\/spicedb:/ {print $2; exit}' "$BASE/deploy/dev/docker-compose.yml")
@@ -387,7 +396,7 @@ WRAPPER
         [[ $3 != "$$" || $1 == Z ]] || left=1
       done
       if [[ -z $left ]]; then bash "$sweep" --run "$BUILDBOX_RUN"
-      else echo "buildbox: the command left processes running; its containers stay until they end" >&2; fi
+      else echo "buildbox: the command left processes running; the name and its containers stay taken until they end (--kill)" >&2; fi
       echo "$status" >"$runs/$BUILDBOX_RUN.new" && mv "$runs/$BUILDBOX_RUN.new" "$runs/$BUILDBOX_RUN.status"
       rm -f "$pidfile"
     ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 7>&- &
@@ -406,6 +415,8 @@ WRAPPER
     tail -c "+$(($3 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$RUNS/$1.err" >&2 &
     two=$! failed=0
     # A tail that failed did not show everything: the caller asks again from where it stands.
+    # The other one is ended then: it could go on for hours.
+    wait -n "$one" "$two" || { failed=1; kill "$one" "$two" 2>/dev/null || true; }
     wait "$one" || failed=1
     wait "$two" || failed=1
     exit "$failed"
@@ -430,6 +441,7 @@ WRAPPER
       kill_running
     fi
     ;;
+  end) if busy; then kill_running; echo "$name: ended what still ran"; else echo "$name: nothing runs"; fi ;;
   stop)
     kill_running
     docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
@@ -553,6 +565,7 @@ last_run() {
 SSH_EXTRA=(-n)
 case "$1" in
   --stop) remote stop "$NAME"; exit 0 ;;
+  --kill) remote end "$NAME"; exit 0 ;;
   --attach) last_run; follow ;;
   --status) last_run; echo "$NAME: $(remote result "$NAME" "$RUN") ($RUN)"; exit 0 ;;
   --fetch) [[ $# == 2 ]] || usage; remote fetch "$NAME" "$2"; exit 0 ;;

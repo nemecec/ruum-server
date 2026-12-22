@@ -40,6 +40,7 @@ hours="${SWEEP_VOLUME_HOURS:-6}"
 [[ "$hours" =~ ^[0-9]{1,4}$ ]] || { echo "sweep: SWEEP_VOLUME_HOURS must be a number" >&2; exit 64; }
 failed=0
 say() { printf 'sweep: %s\n' "$*" >&2; }
+unread() { say "cannot read $1: it stays"; failed=1; }
 gone() { # gone WHAT COMMAND...
   local what="$1"
   shift
@@ -66,13 +67,13 @@ fi
 # but for what the Docker driver made (ruum.managed), which always sets the label itself.
 if read_list docker ps -a --no-trunc --filter "label=$RUN_LABEL" --format '{{.ID}}'; then
   for id in $LIST; do
-    info="$(docker inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}} {{.Image}} {{.Name}} agent={{index .Config.Labels \"ruum.buildbox\"}} managed={{index .Config.Labels \"ruum.managed\"}}" "$id" 2>/dev/null)" || continue
+    info="$(docker inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}} {{.Image}} {{.Name}} agent={{index .Config.Labels \"ruum.buildbox\"}} managed={{index .Config.Labels \"ruum.managed\"}}" "$id" 2>/dev/null)" || { unread "container $id"; continue; }
     read -r run image name agent managed <<<"$info"
     [[ "$agent" != agent=agent ]] || continue
     over "$run" || continue
     if [[ "$managed" == managed= ]]; then
       # An image that cannot be read leaves the question open: the container stays.
-      inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || continue
+      inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || { unread "the image of container ${name#/}"; continue; }
       [[ "$inherited" != "$run" ]] || continue
     fi
     gone "container ${name#/} of the ended run $run" docker rm -f -v "$id"
@@ -95,8 +96,8 @@ now="$(date +%s)"
 if read_list docker volume ls -q --filter dangling=true --filter label=com.docker.volume.anonymous; then
   for v in $LIST; do
     [[ "$v" =~ ^[0-9a-f]{64}$ ]] || continue
-    made="$(docker volume inspect -f '{{.CreatedAt}}' "$v" 2>/dev/null)" || continue
-    made="$(date -d "$made" +%s 2>/dev/null)" || continue
+    made="$(docker volume inspect -f '{{.CreatedAt}}' "$v" 2>/dev/null)" || { unread "volume $v"; continue; }
+    made="$(date -d "$made" +%s 2>/dev/null)" || { unread "the age of volume $v"; continue; }
     ((now - made >= hours * 3600)) || continue
     gone "anonymous volume ${v:0:12} without a container" docker volume rm "$v"
   done
