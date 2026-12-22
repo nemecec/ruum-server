@@ -2640,7 +2640,10 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             .engine_key(a.tenant, row.key_node_id)
             .await
             .unwrap();
-        // No column of it is confirmed, so its lens masks what is normal in the source.
+        // The first sync builds the lens from the rows of the store: no column is confirmed, so it
+        // masks what is normal in the source. The restore did it before it was ready.
+        let first = s.sync_columns(a.tenant, node).await.unwrap();
+        assert_eq!(first.classes_changed(), node == copy, "{what}: {first:?}");
         let masked = engine
             .execute(
                 &RoleRef::new(row.database_ref(), RoleKind::MaskedRead).unwrap(),
@@ -2657,8 +2660,6 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             .await
             .unwrap();
         assert_eq!(masked.rows[0][0], ruum_dbengine::Value::Int(0), "{what}");
-        let first = s.sync_columns(a.tenant, node).await.unwrap();
-        assert!(!first.classes_changed(), "{what}: {first:?}");
         pg.confirm_at(
             node,
             &[
@@ -2698,6 +2699,81 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
         assert!(!all.contains("carol"), "{what}: {all}");
         engine.drop_database(&row.database_ref()).await.unwrap();
     }
+    pg.drop().await;
+}
+
+/// Writes a manifest version with other `data_classes`, as `updateDatabaseManifest` does, not
+/// through the column store.
+async fn drift(pg: &Pg, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let d = pg.w.s.databases.deps();
+    let typed = d.typed.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
+    let current = d
+        .store
+        .manifest(pg.w.team.id, typed.desired_version)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut manifest = current.clone();
+    change(manifest["data_classes"].as_object_mut().unwrap());
+    let manifest = crate::databases::manifest::check(&manifest, Some(&current), false).unwrap();
+    d.store
+        .put_manifest(
+            &pg.alice(),
+            pg.db,
+            &manifest,
+            Some("drift"),
+            typed.desired_version,
+            None,
+        )
+        .await
+        .unwrap();
+    let round = crate::providers::reconciler::Reconciler::new(
+        pg.w.s.typed_nodes.clone(),
+        pg.w.s.providers.clone(),
+    )
+    .settled(Duration::ZERO)
+    .run_once()
+    .await
+    .unwrap();
+    assert_eq!(round.applied, 1, "{round:?}");
+}
+
+/// Kimi re-check of SQL-SAFE, 1: a person took back the class of a child in the manifest only. After
+/// a retype of the parent, a new confirmation of the parent does not show the child's values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_class_taken_back_in_the_manifest_survives_a_retype_of_the_parent() {
+    let Some(pg) = setup().await else { return };
+    migrate(
+        &pg,
+        "create table contacts (id integer, email text); \
+         create table staff () inherits (contacts); \
+         insert into staff values (1, 'carol@home.test')",
+    )
+    .await;
+    pg.confirm(&[
+        ("contacts", "id", DataClass::Normal),
+        ("contacts", "email", DataClass::Normal),
+        ("staff", "email", DataClass::Normal),
+    ])
+    .await;
+    let agent = pg.agent();
+    let text = "select email from contacts";
+    let r = pg.ok(&agent, sql(text)).await;
+    assert_eq!(r.rows, [[json!("carol@home.test")]], "control");
+    drift(&pg, |classes| {
+        classes.remove("public.staff.email").unwrap();
+    })
+    .await;
+    migrate(
+        &pg,
+        "alter table contacts alter column email type varchar(200)",
+    )
+    .await;
+    pg.confirm(&[("contacts", "email", DataClass::Normal)])
+        .await;
+    let r = pg.ok(&agent, sql(text)).await;
+    assert_eq!(r.columns[0].data_class, DataClass::Personal);
+    assert!(!r.rows[0][0].to_string().contains("carol"), "{:?}", r.rows);
     pg.drop().await;
 }
 
@@ -2843,40 +2919,14 @@ async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest(
     ])
     .await;
     // The drift: a manifest version with weaker classes, not written through the store.
+    drift(&pg, |classes| {
+        for key in ["public.staff.code", "public.people.nick"] {
+            assert_eq!(classes[key], "secret");
+            classes.insert(key.into(), json!("normal"));
+        }
+    })
+    .await;
     let d = pg.w.s.databases.deps();
-    let typed = d.typed.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
-    let current = d
-        .store
-        .manifest(pg.w.team.id, typed.desired_version)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut manifest = current.clone();
-    for key in ["public.staff.code", "public.people.nick"] {
-        assert_eq!(manifest["data_classes"][key], "secret");
-        manifest["data_classes"][key] = json!("normal");
-    }
-    let manifest = crate::databases::manifest::check(&manifest, Some(&current), false).unwrap();
-    d.store
-        .put_manifest(
-            &pg.alice(),
-            pg.db,
-            &manifest,
-            Some("drift"),
-            typed.desired_version,
-            None,
-        )
-        .await
-        .unwrap();
-    let round = crate::providers::reconciler::Reconciler::new(
-        pg.w.s.typed_nodes.clone(),
-        pg.w.s.providers.clone(),
-    )
-    .settled(Duration::ZERO)
-    .run_once()
-    .await
-    .unwrap();
-    assert_eq!(round.applied, 1, "{round:?}");
 
     let branch =
         pg.w.s
@@ -2965,6 +3015,26 @@ async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest(
                 "the {what} shows a secret: {text}"
             );
         }
+        // `secret`, not only `personal`: a personal value would show as a pseudonym.
+        for text in [
+            "select count(*) from people where nick like 'p\\_%'",
+            "select count(*) from staff where code like 'p\\_%'",
+        ] {
+            assert_eq!(
+                count(RoleKind::MaskedRead, text).await,
+                ruum_dbengine::Value::Int(0),
+                "the {what} has a pseudonym of a secret: {text}"
+            );
+        }
+        // Control: an address is personal.
+        assert_eq!(
+            count(
+                RoleKind::MaskedRead,
+                "select count(*) from people where email like 'p\\_%'"
+            )
+            .await,
+            ruum_dbengine::Value::Int(PEOPLE as i64),
+        );
         engine.drop_database(&row.database_ref()).await.unwrap();
     }
     pg.drop().await;
