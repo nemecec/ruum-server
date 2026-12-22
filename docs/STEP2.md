@@ -260,9 +260,10 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    the statement uses, which is the same text that the catalog rule hides (hint
    `catalog_text_needs_manage`). `pg_stat_statements` is not installed. `pg_stat_activity` shows
    other sessions' queries to their own role, and one role serves many callers, so the statement
-   rules refuse it, and the functions that end a session, to callers without `manage`. Timing differences of a query over masked values are accepted.
-   PostgreSQL leaves row values out of the `DETAIL` of a constraint error for a role without
-   `SELECT` on the base table (spike S-1); the sanitizing of errors stays as a second line.
+   rules refuse it, and the functions that end a session, to callers without `manage`. Timing
+   differences of a query over masked values are accepted. PostgreSQL leaves row values out of the
+   `DETAIL` of a constraint error for a role without `SELECT` on the base table (spike S-1); the
+   sanitizing of errors stays as a second line.
    **Children and partitions** (card SQL-SAFE, migration 0070). A read of a table returns the rows
    of its inheritance children and partitions. A column of a parent therefore has the strictest
    class of its own and of the same column in every descendant, also while that one is
@@ -271,13 +272,14 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    the class of the parent until a person confirms it, so a new partition hides nothing. A table
    that existed before and is attached later keeps its own classes.
    **Limits of one statement** (card SQL-SAFE; provisional numbers). While an untrusted statement
-   runs, the driver refuses a server message longer than the byte cap of the request plus 1 MiB
-   (64 MiB for a statement of `up`) by its header, before it is in memory
+   runs, the driver refuses a server message longer than the byte cap of the request plus 1 MiB (64
+   MiB for a statement of `up`) by its header, before it is in memory
    (`third_party/sqlx-postgres`): a read ends as `truncated`, a write or an error text fails with
-   `54000`. The limit also holds at `COMMIT`, where deferred triggers run. Every platform role has a `temp_file_limit` per session: 256 MB for the query kinds,
-   8 GB for `owner`; over it the statement fails with `53400`. The cluster set-up must grant `SET`
-   on `temp_file_limit` to `ruum_dbhost` (since card B-1d), or no role can log in. The memory of
-   one backend of the data cluster has no limit yet.
+   `54000`. The limit also holds at `COMMIT`, where deferred triggers run. Every platform role has
+   a `temp_file_limit` per session: 256 MB for the query kinds, 8 GB for `owner`; over it the
+   statement fails with `53400`. The cluster set-up must grant `SET` on `temp_file_limit` to
+   `ruum_dbhost` (since card B-1d), or no role can log in. The memory of one backend of the data
+   cluster has no limit yet.
 10. **Migrations and the lens views** (decision 0004-34 f). A lens view depends on the columns it
    reads: `ALTER COLUMN ... TYPE` and `DROP COLUMN` fail while it exists, and `DROP TABLE ...
    CASCADE` drops it. So before a migration `ruum_dbhost` drops the lens views of the database;
