@@ -414,7 +414,9 @@ fake gh, docker and staging steps.
     no copy of the pod, so the new release refuses them: about 15 minutes later an app with
     bindings gets `401` from `ruum.internal`. It heals when the app sleeps and wakes, or with a new
     deployment of the app. After that release, stop the sandbox pods that started before it by hand
-    (next point), or tell the owners of the busy apps.
+    (next point), or tell the owners of the busy apps. While that first release rolls out, a
+    sandbox that starts can also fail, as in every release before it: an old replica refuses a pod
+    with the new supervisor image. The next request starts it again.
   - **After a security fix of the sandbox supervisor, stop the old pods by hand.** A release alone
     does not replace them. List the pods with their start time and supervisor image, then delete
     each one that has the old image. The app starts again at the next request, with the new

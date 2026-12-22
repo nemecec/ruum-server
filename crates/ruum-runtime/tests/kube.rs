@@ -3800,6 +3800,65 @@ async fn a_launch_whose_caller_went_away_gives_its_claim_back() {
     );
 }
 
+/// A ledger whose claims never answer (a database that hangs).
+#[derive(Default)]
+struct HangingClaims {
+    marks: ruum_runtime::kube::ledger::MemoryLedger,
+    released: AtomicBool,
+}
+
+#[async_trait]
+impl ruum_runtime::kube::ledger::SealLedger for HangingClaims {
+    async fn observe(
+        &self,
+        r: &ruum_runtime::kube::ledger::RecordRef,
+        generation: u64,
+    ) -> Result<bool, RuntimeError> {
+        self.marks.observe(r, generation).await
+    }
+    async fn claim_launch(
+        &self,
+        _: &ruum_runtime::kube::ledger::RecordRef,
+        _: &str,
+    ) -> Result<bool, RuntimeError> {
+        std::future::pending().await
+    }
+    async fn release(
+        &self,
+        _: &ruum_runtime::kube::ledger::RecordRef,
+        _: &str,
+    ) -> Result<(), RuntimeError> {
+        self.released.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn forget(&self, r: &ruum_runtime::kube::ledger::RecordRef) -> Result<(), RuntimeError> {
+        self.marks.forget(r).await
+    }
+}
+
+/// RUNTIME-3 (Kimi review of SANDBOX-2, finding 3): a ledger that hangs does not hold a launch
+/// for ever, and a claim whose answer is not known is not released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ledger_that_hangs_does_not_hold_a_launch() {
+    let w = world(false).await;
+    let ledger = Arc::new(HangingClaims::default());
+    let d = w.driver_with(w.cfg.clone(), ledger.clone());
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(identity(), None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    let within = ruum_runtime::kube::LAUNCH_CLAIM_WITHIN + Duration::from_secs(5);
+    let answer = tokio::time::timeout(within, d.supervisor_launch(&tok, ip))
+        .await
+        .expect("the launch hangs with its ledger");
+    assert_eq!(answer.unwrap_err(), LaunchRefusal::NotReady);
+    assert!(
+        !ledger.released.load(Ordering::SeqCst),
+        "a claim that is not known was released: it can be another request's"
+    );
+}
+
 /// RUNTIME-2: a pod that ended before it took its launch data never ran the app: the platform
 /// ended the run (`killed`), whatever the exit code. The same code of a launched pod is the
 /// app's own.
@@ -3807,7 +3866,7 @@ async fn a_launch_whose_caller_went_away_gives_its_claim_back() {
 async fn an_exit_before_the_launch_is_not_the_apps() {
     let w = world(false).await;
     let d = w.quiet_driver();
-    for launched in [false, true] {
+    for (launched, oom) in [(false, false), (true, false), (false, true), (true, true)] {
         w.fake.skip_launch_once.store(!launched, Ordering::SeqCst);
         let id = identity();
         let s = d.start(w.service(id, None)).await.unwrap();
@@ -3819,9 +3878,13 @@ async fn an_exit_before_the_launch_is_not_the_apps() {
         w.fake.edit_pod_status(NS, &pod_n, |st| {
             st["phase"] = serde_json::json!("Failed");
             st["containerStatuses"] = serde_json::json!([{ "name": "app", "ready": false,
-                "state": { "terminated": { "exitCode": 125, "reason": "Error" } } }]);
+                "state": { "terminated": { "exitCode": if oom { 137 } else { 125 },
+                    "reason": if oom { "OOMKilled" } else { "Error" } } } }]);
         });
         match d.status(id.tenant, s.id).await.unwrap().state {
+            InstanceState::Exited(e) if launched && oom => {
+                assert_eq!(e.reason, ExitReason::OutOfMemory);
+            }
             InstanceState::Exited(e) if launched => {
                 assert_eq!((e.reason, e.code), (ExitReason::Completed, Some(125)));
             }
