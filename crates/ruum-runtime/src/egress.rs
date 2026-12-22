@@ -5,10 +5,9 @@
 //! get at once, so a registration there has a credential and a lease (backlog I6-17, S-86).
 
 use async_trait::async_trait;
-use ruum_core::ids::TenantId;
+use ruum_core::ids::{NodeId, TenantId};
 use ruum_core::runtime::{Environment, RuntimeError, SecretValue, WorkloadIdentity};
 use ruum_core::usage::runtime::{EgressBatch, EgressHour, EgressUsage};
-use ruum_core::{NodeId, TenantId};
 use ruum_egress::api;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -251,51 +250,59 @@ impl EgressRegistry for HttpEgressRegistry {
     }
 }
 
-/// The byte counters of the proxy (`POST /v1/usage/batches`, card I-8). The proxy knows the
-/// workload from its network registration, never from anything the app sends. Both directions
-/// count.
+/// The next batch of byte counters of a proxy (`POST /v1/usage/batches`, card I-8): `post` is the
+/// request without its body. The proxy knows the workload from its network registration, never
+/// from anything the app sends. Both directions count.
+pub(crate) async fn next_batch(
+    post: reqwest::RequestBuilder,
+    stored: Option<Uuid>,
+) -> ruum_core::Result<EgressBatch> {
+    let failed = |e: reqwest::Error| {
+        ruum_core::Error::Internal(format!("egress usage: {}", e.without_url()))
+    };
+    let batch: api::UsageBatch = post
+        .json(&api::UsageBatchRequest { stored })
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(failed)?
+        .json()
+        .await
+        .map_err(failed)?;
+    let lost = batch.report.overflow;
+    let lost = lost.bytes_up.saturating_add(lost.bytes_down);
+    if lost > 0 {
+        tracing::warn!(target: "ruum::usage", bytes = lost,
+            "the egress proxy had no counter for some bytes; no space is charged for them");
+    }
+    let hours = batch.report.entries.into_iter().map(|e| EgressHour {
+        identity: WorkloadIdentity {
+            tenant: TenantId(e.identity.tenant),
+            app: NodeId(e.identity.app),
+            deployment: e.identity.deployment,
+            environment: match e.identity.environment {
+                api::Environment::Live => Environment::Live,
+                api::Environment::Preview => Environment::Preview,
+            },
+        },
+        hour: e.hour,
+        bytes: i64::try_from(e.bytes_up.saturating_add(e.bytes_down)).unwrap_or(i64::MAX),
+    });
+    Ok(EgressBatch {
+        id: batch.id,
+        made_at: batch.made_at,
+        hours: hours.collect(),
+    })
+}
+
 #[async_trait]
 impl EgressUsage for HttpEgressRegistry {
     async fn next(&self, stored: Option<Uuid>) -> ruum_core::Result<EgressBatch> {
-        let failed = |e: reqwest::Error| {
-            ruum_core::Error::Internal(format!("egress usage: {}", e.without_url()))
-        };
-        let batch: api::UsageBatch = self
+        let post = self
             .client
             .post(format!("{}{}", self.base, api::USAGE_BATCHES_PATH))
-            .bearer_auth(self.token.expose())
-            .json(&api::UsageBatchRequest { stored })
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(failed)?
-            .json()
-            .await
-            .map_err(failed)?;
-        let lost = batch.report.overflow;
-        let lost = lost.bytes_up.saturating_add(lost.bytes_down);
-        if lost > 0 {
-            tracing::warn!(target: "ruum::usage", bytes = lost,
-                "the egress proxy had no counter for some bytes; no space is charged for them");
-        }
-        let hours = batch.report.entries.into_iter().map(|e| EgressHour {
-            identity: WorkloadIdentity {
-                tenant: TenantId(e.identity.tenant),
-                app: NodeId(e.identity.app),
-                deployment: e.identity.deployment,
-                environment: match e.identity.environment {
-                    api::Environment::Live => Environment::Live,
-                    api::Environment::Preview => Environment::Preview,
-                },
-            },
-            hour: e.hour,
-            bytes: i64::try_from(e.bytes_up.saturating_add(e.bytes_down)).unwrap_or(i64::MAX),
-        });
-        Ok(EgressBatch {
-            id: batch.id,
-            made_at: batch.made_at,
-            hours: hours.collect(),
-        })
+            .bearer_auth(self.token.expose());
+        next_batch(post, stored).await
     }
 }
 

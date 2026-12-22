@@ -438,8 +438,15 @@ pub fn install_apps(
     if let Some(k) = &kube {
         parts.runtime = k.clone();
     }
+    let metering = parts.metering.clone();
     ruum_core::apps::install(services, parts).context("set up the apps area")?;
-    // The stored usage (card I-8), and a flush every few minutes.
+    // The stored usage (card I-8): the egress counters too, and a flush every few minutes.
+    if let Some(egress) = egress_usage(&runtime_settings)? {
+        services.usage = Arc::new(
+            ruum_core::usage::UsageService::new(metering, services.apps.clone())
+                .with_egress(egress),
+        );
+    }
     tokio::spawn(
         services
             .usage
@@ -879,33 +886,52 @@ pub async fn check_object_storage() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The client of the egress proxies' control port (card EGRESS-1), when the settings name one.
+fn egress_control(
+    k: &crate::config::KubeSettings,
+) -> anyhow::Result<Option<ruum_runtime::TlsEgressRegistry>> {
+    let Some(c) = &k.egress_control else {
+        return Ok(None);
+    };
+    let read = |file: &std::path::Path| {
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
+    };
+    let token = read(&c.token_file)?;
+    Ok(Some(ruum_runtime::TlsEgressRegistry::new(
+        &c.address,
+        ruum_core::runtime::SecretValue::new(token.trim_end_matches(['\r', '\n'])),
+        read(&c.ca_file)?.as_bytes(),
+        read(&c.client_file)?.as_bytes(),
+    )?))
+}
+
+/// The byte counters of the egress proxies (card I-8).
+fn egress_usage(
+    settings: &crate::config::RuntimeSettings,
+) -> anyhow::Result<Option<Arc<dyn ruum_core::usage::runtime::EgressProxies>>> {
+    let crate::config::RuntimeSettings::Kubernetes(k) = settings else {
+        return Ok(None);
+    };
+    Ok(egress_control(k)?.map(|e| Arc::new(e) as _))
+}
+
 /// The registry of apps and builds at the egress proxies' control port (card EGRESS-1), or none:
 /// then nothing is registered and the proxies refuse every pod.
 fn egress_registry(
     k: &crate::config::KubeSettings,
 ) -> anyhow::Result<Arc<dyn ruum_runtime::EgressRegistry>> {
-    use ruum_core::runtime::SecretValue;
-    use ruum_runtime::{NoEgress, TlsEgressRegistry};
-    Ok(match &k.egress_control {
-        Some(c) => {
-            let read = |file: &std::path::Path| {
-                std::fs::read_to_string(file)
-                    .with_context(|| format!("cannot read {}", file.display()))
-            };
-            let token = read(&c.token_file)?;
-            tracing::info!(control = %c.address, "apps and builds reach the internet through the egress proxy (card EGRESS-1)");
-            Arc::new(TlsEgressRegistry::new(
-                &c.address,
-                SecretValue::new(token.trim_end_matches(['\r', '\n'])),
-                read(&c.ca_file)?.as_bytes(),
-                read(&c.client_file)?.as_bytes(),
-            )?)
+    Ok(match egress_control(k)? {
+        Some(control) => {
+            tracing::info!(
+                "apps and builds reach the internet through the egress proxy (card EGRESS-1)"
+            );
+            Arc::new(control)
         }
         None => {
             tracing::warn!(
                 "the runtime driver has no egress control listener (RUUM_KUBE_EGRESS_CONTROL): no sandbox and no build is registered, so the egress proxy refuses them all (fails closed)"
             );
-            Arc::new(NoEgress)
+            Arc::new(ruum_runtime::NoEgress)
         }
     })
 }

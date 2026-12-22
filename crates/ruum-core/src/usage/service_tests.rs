@@ -4,7 +4,7 @@
 use super::caps::{CapLevel, MeterCaps, UsageCaps};
 use super::memory::MemoryUsageStore;
 use super::postgres::PgUsageStore;
-use super::runtime::{EgressBatch, EgressHour, EgressUsage};
+use super::runtime::{EgressBatch, EgressHour, EgressProxies, EgressUsage};
 use super::service::OVER_LIMIT;
 use super::store::{Counter, Payer, Suspension, UsageStore};
 use super::store_tests::Faulty;
@@ -259,6 +259,29 @@ impl EgressUsage for FakeEgress {
     }
 }
 
+/// An egress proxy that ends in a rollout.
+struct DeadEgress;
+
+#[async_trait]
+impl EgressUsage for DeadEgress {
+    async fn next(&self, _: Option<Uuid>) -> Result<EgressBatch> {
+        Err(crate::Error::Internal("no answer".into()))
+    }
+}
+
+struct Proxies(Vec<Arc<dyn EgressUsage>>);
+
+#[async_trait]
+impl EgressProxies for Proxies {
+    async fn proxies(&self) -> Result<Vec<Arc<dyn EgressUsage>>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn one(proxy: &Arc<FakeEgress>) -> Arc<Proxies> {
+    Arc::new(Proxies(vec![proxy.clone()]))
+}
+
 /// A live workload is charged to the app, a preview and a build to the deployer: an agent with
 /// its user.
 async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
@@ -317,11 +340,11 @@ async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
     let proxy = Arc::new(FakeEgress(std::sync::Mutex::new(Some(batch.clone()))));
     // A replica stores the batch, but the answer of the store is lost: nothing is confirmed.
     let lossy = UsageParts::new(Faulty::new(w.parts.store.clone(), 1));
-    let crashed = UsageService::new(lossy, w.s.apps.clone()).with_egress(proxy.clone());
+    let crashed = UsageService::new(lossy, w.s.apps.clone()).with_egress(one(&proxy));
     crashed.flush().await;
     assert_eq!(*proxy.0.lock().unwrap(), Some(batch), "not confirmed");
     // Another replica gets the same batch, and it counts once.
-    let service = UsageService::new(w.parts.clone(), w.s.apps.clone()).with_egress(proxy.clone());
+    let service = UsageService::new(w.parts.clone(), w.s.apps.clone()).with_egress(one(&proxy));
     service.flush().await;
     service.flush().await;
     assert_eq!(*proxy.0.lock().unwrap(), None);
@@ -469,7 +492,7 @@ async fn egress_is_charged_by_the_records(store: Arc<dyn UsageStore>) {
         ],
     };
     let proxy = Arc::new(FakeEgress(std::sync::Mutex::new(Some(batch))));
-    let service = w.replica().with_egress(proxy.clone());
+    let service = w.replica().with_egress(one(&proxy));
     service.flush().await;
     assert_eq!(*proxy.0.lock().unwrap(), None, "the batch is confirmed");
     let store = &w.parts.store;
@@ -491,6 +514,39 @@ async fn egress_is_charged_by_the_records(store: Arc<dyn UsageStore>) {
     assert!(rows.iter().all(|(c, _)| c.hour <= hour_of(crate::now())));
     let all = store.all_totals(from, to).await.unwrap();
     assert_eq!(all.keys().collect::<Vec<_>>(), [&space.tenant]);
+}
+
+/// Each proxy of a rollout has its own batch, confirmed there only, and one that does not answer
+/// holds up no other (cards I-8 and EGRESS-1).
+async fn every_egress_proxy_is_counted(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let space = w.space("rollout").await;
+    let app = w.app(&space, "garden").await;
+    let live = w
+        .deploy(&space.ctx(), app, Environment::Live, "node22")
+        .await;
+    let now = crate::now();
+    let with = |bytes| {
+        Arc::new(FakeEgress(std::sync::Mutex::new(Some(EgressBatch {
+            id: Uuid::now_v7(),
+            made_at: now,
+            hours: vec![EgressHour {
+                identity: identity(&live),
+                hour: hour_of(now),
+                bytes,
+            }],
+        }))))
+    };
+    let (old, new) = (with(3), with(40));
+    let proxies = Proxies(vec![Arc::new(DeadEgress), old.clone(), new.clone()]);
+    let service = w.replica().with_egress(Arc::new(proxies));
+    service.flush().await;
+    service.flush().await;
+    assert_eq!(*old.0.lock().unwrap(), None, "confirmed");
+    assert_eq!(*new.0.lock().unwrap(), None, "confirmed");
+    let (from, to) = (now - time::Duration::days(1), now + time::Duration::days(1));
+    let rows = w.parts.store.counters(space.tenant, from, to).await;
+    assert_eq!(rows.unwrap().iter().map(|r| r.1).sum::<i64>(), 43);
 }
 
 /// The month ends with the current hour (I8-04): a row of a later hour is not in the answer, and
@@ -837,6 +893,7 @@ both!(
     workloads_are_charged,
     a_rebuild_is_charged_to_the_app,
     egress_is_charged_by_the_records,
+    every_egress_proxy_is_counted,
     a_later_hour_is_not_in_the_month,
     storage_is_a_daily_snapshot,
     a_dead_claim_is_taken_over,

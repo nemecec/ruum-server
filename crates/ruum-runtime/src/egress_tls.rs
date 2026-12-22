@@ -1,14 +1,17 @@
 //! [`TlsEgressRegistry`]: the control listener of the egress proxies on the cluster network
 //! (card EGRESS-1, backlog I6-2), TLS with a certificate on both sides and the control token.
 
-use crate::egress::{EgressNetwork, EgressRegistry, registration, removal_query, unavailable};
+use crate::egress::{
+    EgressNetwork, EgressRegistry, next_batch, registration, removal_query, unavailable,
+};
 use async_trait::async_trait;
 use ruum_core::ids::TenantId;
 use ruum_core::runtime::{RuntimeError, SecretValue};
+use ruum_core::usage::runtime::{EgressBatch, EgressProxies, EgressUsage};
 use ruum_egress::api;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -17,6 +20,8 @@ const PROXY_NAME: &str = "ruum-egress-control";
 /// One control call. The proxy answers from memory; a longer wait only holds up a start.
 const CALL: Duration = Duration::from_secs(5);
 const CONNECT: Duration = Duration::from_secs(2);
+/// One batch of byte counters: up to 65,536 of them. Nobody waits for it.
+const USAGE_CALL: Duration = Duration::from_secs(10);
 
 /// Registers pods at **every** proxy behind a headless Service: each holds its registrations in
 /// its own memory, and in a rollout two of them run.
@@ -211,5 +216,41 @@ impl EgressRegistry for TlsEgressRegistry {
             }
         }
         new
+    }
+}
+
+/// The byte counters of one proxy (card I-8).
+struct ProxyUsage {
+    client: reqwest::Client,
+    url: String,
+    token: SecretValue,
+}
+
+#[async_trait]
+impl EgressUsage for ProxyUsage {
+    async fn next(&self, stored: Option<Uuid>) -> ruum_core::Result<EgressBatch> {
+        let post = self
+            .client
+            .post(&self.url)
+            .timeout(USAGE_CALL)
+            .bearer_auth(self.token.expose());
+        next_batch(post, stored).await
+    }
+}
+
+#[async_trait]
+impl EgressProxies for TlsEgressRegistry {
+    async fn proxies(&self) -> ruum_core::Result<Vec<Arc<dyn EgressUsage>>> {
+        let found = TlsEgressRegistry::proxies(self)
+            .await
+            .map_err(|e| ruum_core::Error::Internal(format!("egress usage: {e}")))?;
+        let usage = found.into_iter().map(|(addr, p)| {
+            Arc::new(ProxyUsage {
+                client: p.client,
+                url: Self::url(addr, api::USAGE_BATCHES_PATH),
+                token: self.token.clone(),
+            }) as Arc<dyn EgressUsage>
+        });
+        Ok(usage.collect())
     }
 }

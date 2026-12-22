@@ -122,6 +122,14 @@ pub trait EgressUsage: Send + Sync {
     async fn next(&self, stored: Option<Uuid>) -> Result<EgressBatch>;
 }
 
+/// The egress proxies that run now. Each one has its own counters and its own batches, so a
+/// batch is confirmed only at the proxy that gave it (cards I-8 and EGRESS-1: in a rollout two
+/// proxies run).
+#[async_trait]
+pub trait EgressProxies: Send + Sync {
+    async fn proxies(&self) -> Result<Vec<Arc<dyn EgressUsage>>>;
+}
+
 /// The [`RuntimeUsageSink`] of a server process.
 #[derive(Default)]
 pub struct RuntimeMeter {

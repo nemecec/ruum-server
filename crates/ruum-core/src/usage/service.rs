@@ -21,7 +21,7 @@
 use super::buffer::BufferedSink;
 use super::caps::{CapLevel, UsageCaps};
 use super::requests::{RequestCounts, SlotCounts};
-use super::runtime::{BuildRun, EgressUsage, RunKey, RunUse, RuntimeMeter};
+use super::runtime::{BuildRun, EgressProxies, EgressUsage, RunKey, RunUse, RuntimeMeter};
 use super::store::{
     Batch, Counter, Payer, RUN_LIFE, SLOT_LIFE, StorageClaim, Suspension, UsageStore,
 };
@@ -103,7 +103,7 @@ pub struct UsageService {
     parts: UsageParts,
     apps: Arc<AppService>,
     caps: CapsOf,
-    egress: Option<Arc<dyn EgressUsage>>,
+    egress: Option<Arc<dyn EgressProxies>>,
     /// The spaces over a cap, as the last pass found them.
     levels: RwLock<HashMap<TenantId, CapLevel>>,
     requests: RequestCounts,
@@ -130,8 +130,8 @@ impl UsageService {
         self
     }
 
-    /// Meters the egress proxy's counters.
-    pub fn with_egress(mut self, egress: Arc<dyn EgressUsage>) -> Self {
+    /// Meters the counters of the egress proxies.
+    pub fn with_egress(mut self, egress: Arc<dyn EgressProxies>) -> Self {
         self.egress = Some(egress);
         self
     }
@@ -503,17 +503,30 @@ impl UsageService {
         Ok(out)
     }
 
-    /// Stores the batches of the egress proxy, and confirms each one after every space's part
+    /// Counts the batches of every egress proxy. One that does not answer holds up no other.
+    async fn count_egress(&self, now: OffsetDateTime) -> Result<()> {
+        let Some(egress) = &self.egress else {
+            return Ok(());
+        };
+        let proxies = egress.proxies().await?;
+        let counted = proxies.iter().map(|p| self.count_proxy(p.as_ref(), now));
+        for failed in futures::future::join_all(counted).await {
+            if let Err(e) = failed {
+                tracing::warn!(target: "ruum::usage", error = %e,
+                    "could not count the egress of a proxy; it keeps it for the next flush");
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores the batches of one egress proxy, and confirms each one after every space's part
     /// is stored. The proxy's batch ID is the ID of the stored batches, so a batch that comes
     /// again counts once.
     ///
     /// The proxy's word is not enough to charge a space: the core looks up every deployment
     /// ([`Self::egress_payer`]). An hour that has not begun (the proxy's clock is ahead) counts
     /// as the current one.
-    async fn count_egress(&self, now: OffsetDateTime) -> Result<()> {
-        let Some(egress) = &self.egress else {
-            return Ok(());
-        };
+    async fn count_proxy(&self, egress: &dyn EgressUsage, now: OffsetDateTime) -> Result<()> {
         let mut stored = None;
         for _ in 0..EGRESS_BATCHES {
             let batch = egress.next(stored).await?;
@@ -734,7 +747,7 @@ impl UsageService {
         self.count_requests(now).await;
         if let Err(e) = self.count_egress(now).await {
             tracing::warn!(target: "ruum::usage", error = %e,
-                "could not count the egress; the proxy keeps it for the next flush");
+                "could not count the egress; the proxies keep it for the next flush");
         }
         self.parts.sink.flush().await;
     }

@@ -4,6 +4,7 @@
 
 use ruum_core::ids::{NodeId, TenantId};
 use ruum_core::runtime::{Environment, SecretValue, WorkloadIdentity};
+use ruum_core::usage::runtime::EgressProxies;
 use ruum_egress::config::{Config, ControlAddr};
 use ruum_egress::policy::EgressPolicy;
 use ruum_egress::proxy::TracingLog;
@@ -147,6 +148,41 @@ async fn every_proxy_has_every_registration() {
 
     again.abort();
     a.abort();
+}
+
+/// Each proxy gives its own batches of byte counters, and a batch is confirmed only there
+/// (cards I-8 and EGRESS-1).
+#[tokio::test]
+async fn every_proxy_gives_its_own_counters() {
+    let dir = Dir::new();
+    let any = || "127.0.0.1:0".parse().unwrap();
+    let (a, b) = (
+        proxy(&dir.0, any()).await.unwrap(),
+        proxy(&dir.0, any()).await.unwrap(),
+    );
+    let r = registry(&dir, format!("{},{}", control(&a), control(&b)));
+    let id = network("pod-1", "10.9.0.1").identity;
+    let at_proxy = ruum_egress::api::WorkloadIdentity {
+        tenant: id.tenant.0,
+        app: id.app.0,
+        deployment: id.deployment,
+        environment: ruum_egress::api::Environment::Live,
+    };
+    a.usage.add_bytes(&at_proxy, 1, 2);
+    b.usage.add_bytes(&at_proxy, 30, 10);
+    let mut sums = Vec::new();
+    for p in r.proxies().await.unwrap() {
+        let batch = p.next(None).await.unwrap();
+        assert_eq!(p.next(None).await.unwrap(), batch, "until it is confirmed");
+        assert!(batch.hours.iter().all(|h| h.identity == id));
+        sums.push(batch.hours.iter().map(|h| h.bytes).sum::<i64>());
+        let after = p.next(Some(batch.id)).await.unwrap();
+        assert!(after.hours.is_empty());
+    }
+    sums.sort_unstable();
+    assert_eq!(sums, [3, 40]);
+    a.abort();
+    b.abort();
 }
 
 /// A proxy that is away: the call says so when nobody took it, and in time.
