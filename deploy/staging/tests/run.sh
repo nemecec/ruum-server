@@ -203,6 +203,8 @@ done
 for t in minio_s3_bucket talos_machine_secrets terraform_data; do
   expect 3 "refuses replacing $t also with --allow-replace" bash "$cp" "$TMP/rep-$t.json" --allow-replace
   grep -qF 'no option lets this through' "$TMP/out" || bad "replacing $t with --allow-replace: refused for another reason"
+  expect 3 "refuses replacing $t also with --allow-delete" bash "$cp" "$TMP/rep-$t.json" --allow-delete
+  grep -qF 'no option lets this through' "$TMP/out" || bad "replacing $t with --allow-delete: refused for another reason"
 done
 expect 0 "accepts replacing the load balancer service (it holds nothing)" bash "$cp" "$(mutate rep-lbs "$(swapped hcloud_load_balancer_service)")"
 ATT='{"address":"hcloud_firewall_attachment.x","mode":"managed","type":"hcloud_firewall_attachment","change":{"actions":["create"],"before":null,"after":ATTAFTER,"after_unknown":{"id":true,"firewall_id":true}}}'
