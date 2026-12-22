@@ -72,6 +72,7 @@ spec:
             - { name: RUUM_GATEWAY_HOLD_PER_TENANT, value: {{ int .Values.gateway.holdPerTenant | quote }} }
             - { name: RUUM_GATEWAY_WS_GLOBAL, value: {{ int .Values.gateway.wsGlobal | quote }} }
             - { name: RUUM_GATEWAY_WS_PER_TENANT, value: {{ int .Values.gateway.wsPerTenant | quote }} }
+            - { name: RUUM_GATEWAY_WS_PER_VISITOR, value: {{ int .Values.gateway.wsPerVisitor | quote }} }
             - { name: RUUM_GATEWAY_OPEN_GLOBAL, value: {{ int .Values.gateway.openGlobal | quote }} }
             - { name: RUUM_GATEWAY_OPEN_PER_TENANT, value: {{ int .Values.gateway.openPerTenant | quote }} }
             - { name: RUUM_GATEWAY_OPEN_PER_APP, value: {{ int .Values.gateway.openPerApp | quote }} }
