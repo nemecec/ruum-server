@@ -73,6 +73,22 @@ fn encoded_and_national_values_are_found() {
         // A quote before the number is not an access log.
         ("customer \" 5123 4567", "+37251234567", "customer \" *"),
         ("customer \" 512 3456", "+3725123456", "customer \" *"),
+        // The version alone is no request line.
+        (
+            "customer \"HTTP/1.1\" 599 1234",
+            "+3725991234",
+            "customer \"HTTP/1.1\" *",
+        ),
+        (
+            "customer \"GET HTTP/1.1\" 599 1234",
+            "+3725991234",
+            "customer \"GET HTTP/1.1\" *",
+        ),
+        (
+            "customer HTTP/1.1\" 599 1234",
+            "+3725991234",
+            "customer HTTP/1.1\" *",
+        ),
         (
             "\"GET /x HTTP/1.1\" 5123 4567",
             "+37251234567",
@@ -357,6 +373,7 @@ fn numbers_that_are_no_person_stay() {
         "\"GET /x HTTP/2\" 599 1234 12ms",
         r#"{"log":"\"GET /x HTTP/1.1\" 599 1234"}"#,
         "%22GET%20/x%20HTTP/1.1%22%20599%201234",
+        "\"GET /a%20b?q=c+d HTTP/1.1\" 599 1234",
         "status 522 1234",
         "ports 5000-5999",
         "bytes 5000-5999/9999",
