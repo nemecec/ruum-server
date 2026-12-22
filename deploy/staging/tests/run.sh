@@ -3396,7 +3396,8 @@ kubectl() {
       jq -nc --arg w "$n" --arg u "$d" '{data: {"workload.json": $w, "user.json": $u}}' ;;
     *"apply -f -") cat >"$C/cm"; echo "$WHO publish $(kids)" >>"$C/events" ;;
     *"get deployment ruum-runtime-api"*) echo deployment.apps/ruum-runtime-api ;;
-    *"get deployment "*) d="$5"; jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" --arg s "$(cat "$C/since-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v, "ruum.space/signing-since": $s} end)}, spec: {template: {spec: {volumes: [{name: "workload-key"}]}}}}' ;;
+    *"get deployment "*) d="$5"; [[ "$d" != ruum-server || ! -e "$C/bad-server" ]] || { cat "$C/bad-server"; return 0; }
+      jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" --arg s "$(cat "$C/since-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v, "ruum.space/signing-since": $s} end)}, spec: {template: {spec: {volumes: [{name: "workload-key"}]}}}}' ;;
     *"get pods -l app=ruum-server"*) echo '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}}]}' ;;
     *"get pod srv-1"*) printf True ;;
     *"logs srv-1"*) [[ -e "$C/old-core" ]] || echo "the key sets are loaded $(kids)" ;;
@@ -3461,6 +3462,25 @@ p2="$(kids_of() { jq -r '.data["workload.json"] | fromjson | [.keys[].kid] | joi
   echo $(( $(date -u +%s) - 1300 )) | tee "$C/since-ruum-server" >"$C/since-ruum-gateway"; rot_run four "$seed_c"; kids_of)"
 [[ "$r1" == 0 && "$p2" == "$kid_c,$kid_b,$kid_a"$'\n'"$kid_c,$kid_b,$kid_a"$'\n'"$kid_c,$kid_b" ]] &&
   ok "key rotation: two quick rotations keep the first key until its tokens are over (20 minutes)" || bad "key rotation: a key is dropped too early or never ($r1): $p2"
+# Four keys whose tokens may still be valid: a fifth is refused before any change; the same
+# rotation passes once the signers ran 20 minutes with their key (Kimi review 4 of RT-SEC).
+four_keys() { rot_reset "$seed_b" "$seed_b" "$kid_b"
+  jq -nc --arg w "$(jq -c --argjson b "$kb" --argjson o "$k4" '{keys: ($b.keys + .keys + $o.keys[0:2])}' <<<"$ka")" --arg u "$ku" '{data: {"workload.json": $w, "user.json": $u}}' >"$C/cm"; cp "$C/cm" "$C/cm-before"; }
+four_keys; date -u +%s | tee "$C/since-ruum-server" >"$C/since-ruum-gateway"
+rot_run one "$seed_c" && r1=0 || r1=1
+[[ "$r1" == 1 && ! -s "$C/events" && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_b" ]] && cmp -s "$C/cm" "$C/cm-before" && free && f1=unchanged || f1=changed
+echo 1000 | tee "$C/since-ruum-server" >"$C/since-ruum-gateway"
+rot_run two "$seed_c" && r2=0 || r2=1
+[[ "$r1$r2$f1" == 10unchanged && "$(runs)" == "$seed_c" && "$(sed -n 1p "$C/events")" == "two publish $kid_c,$kid_b,$kid_u" ]] &&
+  ok "key rotation: a fifth key is refused while four may be in use, and passes after 20 minutes" || bad "key rotation: the limit of four keys is wrong ($r1$r2$f1): $(tr '\n' ';' <"$C/events") $(tail -3 "$C/out-two")"
+# A Deployment ruum-server that cannot be read never counts as a core without the workload key.
+f1=""
+for bad_doc in 'not json' '{}' '[]'; do
+  rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/bad-server"
+  rot_run one "$seed_b" && f1+=passed
+  [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] && ! grep -qE 'secret|publish|restart' "$C/events" || f1+=changed
+done
+[[ -z "$f1" ]] && ok "key rotation: an unreadable Deployment ruum-server stops it before any key changes" || bad "key rotation: goes on with an unreadable Deployment ruum-server ($f1)"
 # A core that did not load the new key stops the rotation before the signing Secrets.
 rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/old-core"
 rot_run one "$seed_b" && r1=0 || r1=1

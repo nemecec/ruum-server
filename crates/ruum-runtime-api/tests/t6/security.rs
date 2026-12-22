@@ -2570,8 +2570,12 @@ async fn a_core_that_signs_with_another_key_accepts_the_published_keys() {
             .unwrap();
         let wt = w.workload_token(&app, Env::Live).await.unwrap();
         let r = content(&w, &node(&app, "doc"), wt.expose()).await;
-        let want = if published { 200 } else { 401 };
-        assert_eq!(r.status, want, "published {published}: {}", r.text());
+        if published {
+            assert_eq!(r.status, 200, "published: {}", r.text());
+        } else {
+            // The core refuses the token at `/peer`; the runtime API then answers `503`.
+            refused_with(&r, 503, "unavailable", "the own key only");
+        }
     }
 }
 

@@ -330,7 +330,14 @@ runtime_api_lacks() {
   [[ ${#workload[@]} -gt 0 ]] || return 0
   dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
-  [[ -n "$dep" ]] && printf '%s' "$dep" | jq -e 'any(.spec.template.spec.volumes[]?; .name == "workload-key")' >/dev/null || return 0
+  [[ -n "$dep" ]] || return 0
+  dep="$(printf '%s' "$dep" | jq -r 'if (.spec.template.spec | type) == "object" then any(.spec.template.spec.volumes[]?; .name == "workload-key") else error("no pod template") end')" ||
+    die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
+  case "$dep" in
+    true) ;;
+    false) return 0 ;;
+    *) die "the Deployment ruum/ruum-server is not readable; the old keys keep signing" ;;
+  esac
   pods_lack ruum-server "${workload[@]}"
 }
 # signers_settled: whether every signer has run with its key for longer than a token lives (15
@@ -400,7 +407,8 @@ make_sets() {
   user_rot="$(bash "$HERE/jwks-rotate.sh" "$new_user_jwks" "$live_user_jwks" "$signing_user_jwks" "${1:-}")" ||
     die "cannot make the gateway's user key set (k8s/jwks-rotate.sh)"
 }
-make_sets keep
+# Now only for what rotates; the sets to publish are made after the restarts below.
+make_sets
 rotated_kids=()
 [[ "$(jq -r '.rotating' <<<"$workload_rot")" == true ]] && rotated_kids+=("w:$(jq -r '.kid' <<<"$workload_rot")")
 [[ "$(jq -r '.rotating' <<<"$user_rot")" == true ]] && rotated_kids+=("u:$(jq -r '.kid' <<<"$user_rot")")
@@ -423,8 +431,9 @@ if [[ -n "$signing_workload_jwks" && -n "$signing_user_jwks" ]]; then
   fi
   unset signing_user_kid signing_workload_kid lacks
 fi
-# After the restarts above, which count as new: with settled signers the older keys go.
-if signers_settled; then make_sets; fi
+# The sets to publish, after the restarts above, which count as new: with settled signers the older
+# keys go, else every key stays (and a rotation that needs more than 4 stops here, before any change).
+if signers_settled; then make_sets; else make_sets keep; fi
 hold_rotation_lock
 # Step 1.
 k -n ruum create configmap ruum-runtime-api-jwks \
