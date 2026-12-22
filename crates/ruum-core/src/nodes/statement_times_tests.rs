@@ -157,6 +157,24 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
         .execute(&mut *tx)
         .await
         .unwrap();
+        // The uploads that made each file: one of the new file, one of its latest version. A
+        // completed upload keeps its row.
+        for target in ["null, parent_id, name", "id, null, null"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "insert into uploads (id, tenant_id, node_id, parent_id, name, size_bytes, \
+                 content_hash, manifest, chunking, status, result_version, actor_kind, actor, \
+                 expires_at, completed_at) select gen_random_uuid(), $1, {target}, 10000, \
+                 decode(repeat('09', 32), 'hex'), $2, 'fastcdc-v1', 'completed', head_version, \
+                 'user', $3, now() + interval '1 day', now() from nodes where tenant_id = $1 \
+                 and kind = 'file'"
+            )))
+            .bind(t)
+            .bind(&manifest)
+            .bind(u)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
         sqlx::query(
             "insert into chunks (tenant_id, hash, size_bytes, created_at) select $1, \
              sha256(i::text::bytea), 1000, now() - interval '1 hour' \
@@ -193,7 +211,14 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
         .unwrap();
         tx.commit().await.unwrap();
         let mut conn = pool.acquire().await.unwrap();
-        for table in ["nodes", "versions", "chunks", "idempotency_keys", "sessions"] {
+        for table in [
+            "nodes",
+            "versions",
+            "uploads",
+            "chunks",
+            "idempotency_keys",
+            "sessions",
+        ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("analyze {table}")))
                 .execute(&mut *conn)
                 .await
