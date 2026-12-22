@@ -76,7 +76,7 @@ const VALUES_PER_SWEEP: i64 = 1000;
 /// status is read again under the lock.
 async fn delete_shared_values(tx: &mut sqlx::PgConnection, now: OffsetDateTime) -> Result<u64> {
     let closed_before = now - super::reports::SHARED_VALUES_RETENTION;
-    let (mut tenants, mut nodes): (Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(
+    let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select r.tenant_id, r.issue_node_id from issue_reports r \
          join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
          where r.revealed <> '{}'::jsonb and i.status = 'closed' and i.closed_at <= $1 \
@@ -85,13 +85,12 @@ async fn delete_shared_values(tx: &mut sqlx::PgConnection, now: OffsetDateTime) 
     .bind(closed_before)
     .bind(VALUES_PER_SWEEP)
     .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .unzip();
-    if nodes.is_empty() {
+    .await?;
+    if candidates.is_empty() {
         return Ok(0);
     }
-    (tenants, nodes) = sqlx::query_as(
+    let (tenants, nodes): (Vec<Uuid>, Vec<Uuid>) = candidates.into_iter().unzip();
+    let closed: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select i.tenant_id, i.node_id from issues i \
          join unnest($1::uuid[], $2::uuid[]) k(tenant, node) \
          on i.tenant_id = k.tenant and i.node_id = k.node \
@@ -101,9 +100,8 @@ async fn delete_shared_values(tx: &mut sqlx::PgConnection, now: OffsetDateTime) 
     .bind(&nodes)
     .bind(closed_before)
     .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .unzip();
+    .await?;
+    let (tenants, nodes): (Vec<Uuid>, Vec<Uuid>) = closed.into_iter().unzip();
     let done = sqlx::query(
         "update issue_reports r set revealed = '{}'::jsonb \
          from unnest($1::uuid[], $2::uuid[]) k(tenant, node) \
