@@ -51,8 +51,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long a ready answer of the core is reused.
-pub const READY_TTL: Duration = Duration::from_secs(2);
+/// How long a ready answer of the core is reused. As short as [`PROBE_ONE_ADDRESS`], for the same
+/// reason: an address is the app's only while its sandbox runs (card SBX-2, finding S-6).
+pub const READY_TTL: Duration = Duration::from_secs(1);
 /// The most ready answers cached at a time; over it, a new answer is used but not cached.
 pub const READY_MAX: usize = 4096;
 /// The first wait between two connection checks of a new address (it doubles up to
@@ -857,13 +858,19 @@ mod tests {
         });
         let hold = SandboxHold::new(core.clone(), HoldConfig::default());
         let t = Instant::now();
-        assert_eq!(hold.route(&q()).await, Route::Ready(new));
+        let query = q();
+        assert_eq!(hold.route(&query).await, Route::Ready(new.clone()));
         assert!(
             t.elapsed() < Duration::from_millis(2400),
             "{:?}",
             t.elapsed()
         );
         assert_eq!(core.asks.load(Ordering::SeqCst), 2);
+        // A cached address is not used for longer than that either.
+        assert!(READY_TTL <= PROBE_ONE_ADDRESS);
+        tokio::time::sleep(READY_TTL + Duration::from_millis(50)).await;
+        assert_eq!(hold.route(&query).await, Route::Ready(new));
+        assert_eq!(core.asks.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

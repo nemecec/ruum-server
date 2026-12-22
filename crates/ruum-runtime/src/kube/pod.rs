@@ -796,6 +796,15 @@ pub(crate) fn verify(cfg: &KubeConfig, sent: &Value, pod: &Value) -> Result<(), 
     let spec = pod.get("spec").ok_or("no spec")?;
     let want = sent.get("spec").ok_or("no spec sent")?;
     compare(cfg, "/spec", want, spec)?;
+    // `compare` lets the pod's `ephemeral-storage` differ from what this process would send (a
+    // rolling update). No release sends only the request or only the limit.
+    let eph = |part: &str| {
+        spec.pointer(&format!("/containers/0/resources/{part}/ephemeral-storage"))
+            .is_some()
+    };
+    if eph("limits") != eph("requests") {
+        return Err("ephemeral-storage".into());
+    }
     if pod.pointer("/metadata/labels") != sent.pointer("/metadata/labels") {
         return Err("labels".into());
     }
@@ -1016,6 +1025,15 @@ mod tests {
             stored["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"] =
                 json!("10Gi");
             assert!(verify(cfg, sent, &stored).is_err());
+            // Only the request, or only the limit, is no release's pod.
+            for part in ["limits", "requests"] {
+                let mut stored = with.clone();
+                stored["spec"]["containers"][0]["resources"][part]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ephemeral-storage");
+                assert!(verify(cfg, sent, &stored).is_err(), "without {part}");
+            }
             let mut stored = with.clone();
             stored["spec"]["initContainers"][0]["resources"]["limits"]["ephemeral-storage"] =
                 json!("268435456");
