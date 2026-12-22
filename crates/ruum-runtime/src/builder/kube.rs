@@ -41,11 +41,14 @@
 //!
 //! **No code of the app runs before the network policies hold** (card SBX-2, N-1). The policy
 //! agent of a node learns a new pod's address a moment after the pod starts, and lets its packets
-//! pass until then. So the program first connects to the Kubernetes API (the address the kubelet
-//! gives every pod), which the policies of the namespace refuse by silence: it goes on after a try
-//! that got no answer for [`NET_TRY_MS`], and ends the build when the path is still open after
-//! [`NET_WAIT_MS`]. Without the kubelet's variables (the end-to-end test on Docker) it does not
-//! wait.
+//! pass until then. The agent tells nobody when it knows a pod, so the program finds out by the
+//! paths that the policies refuse by silence: the Kubernetes API (the address the kubelet gives
+//! every pod) and the pod's own node (its default route), there the kubelet's port and a port
+//! without a listener, which the node's kernel answers at once when no policy holds. It goes on
+//! after three tries in a row in which all of them were silent for [`NET_TRY_MS`] and the build
+//! channel, which the policies allow, connected; so a busy API server or a lost packet does not
+//! count as a policy. After [`NET_WAIT_MS`] it ends the build. Without the kubelet's variables
+//! (the end-to-end test on Docker) it does not wait.
 //!
 //! **No secret reaches a build**: the pod's environment is a fixed list ([`pod_body`]): the
 //! npm settings, the proxy, the build channel's address, pin, certificate (public) and the
@@ -98,8 +101,7 @@ pub const KUBE_OUTPUT_MAX: u64 = 64 * 1024 * 1024;
 /// build may keep comes near it; the rest is for caches and unpacked tools.
 pub const KUBE_BUILD_FILE_MAX: u64 = 512 * 1024 * 1024;
 /// How long one try of the program's wait for the network policies may go without an answer
-/// before the path counts as closed. Longer than the kernel's first repeat of a SYN (1 s), so one
-/// lost packet does not look like a policy. The text of [`BUILD_SCRIPT`] has the same number.
+/// before the path counts as silent. Longer than the kernel's first repeat of a SYN (1 s). The text of [`BUILD_SCRIPT`] has the same number.
 pub const NET_TRY_MS: u64 = 1500;
 /// How long the program waits for the network policies, then the build fails. The text of
 /// [`BUILD_SCRIPT`] has the same number.
@@ -187,23 +189,39 @@ function output() {
   });
 }
 // The policy agent learns a new pod after a moment and lets its packets pass until then. The
-// policies refuse the Kubernetes API by silence, so an answer (a connection or an error) means
-// that they do not hold yet.
+// policies refuse by silence, so an answer of a refused path (a connection or an error) means that
+// they do not hold yet. Silence alone can be a busy listener or a lost packet, so it counts only
+// when every refused path is silent, the channel (which the policies allow) connects at the same
+// time, and that three times in a row. The refused paths: the Kubernetes API, and this pod's node
+// (its default route): the kubelet, and a port without a listener, which the node's kernel
+// answers at once without a policy.
+const NODE_PORTS = [10250, 1];
 async function policies() {
-  const host = process.env.KUBERNETES_SERVICE_HOST;
-  const port = Number(process.env.KUBERNETES_SERVICE_PORT);
-  if (!host) return;
-  const end = Date.now() + 30000;
-  const silent = () => new Promise((resolve) => {
-    const s = require('net').connect({ host, port });
+  const api = process.env.KUBERNETES_SERVICE_HOST;
+  if (!api) return;
+  const route = require('fs').readFileSync('/proc/net/route', 'utf8').split('\n').slice(1)
+    .map((l) => l.trim().split(/\s+/)).find((f) => f[1] === '00000000' && f[2] !== '00000000');
+  if (!route) throw new Error('the pod has no default route; no code was run');
+  const node = route[2].match(/../g).reverse().map((h) => parseInt(h, 16)).join('.');
+  const channel = new URL(base);
+  // 'open', 'error' or 'silent'.
+  const attempt = (host, port) => new Promise((resolve) => {
+    const s = require('net').connect({ host, port: Number(port) });
     const done = (v) => { clearTimeout(t); s.destroy(); resolve(v); };
-    const t = setTimeout(() => done(true), 1500);
-    s.on('connect', () => done(false));
-    s.on('error', () => done(false));
+    const t = setTimeout(() => done('silent'), 1500);
+    s.on('connect', () => done('open'));
+    s.on('error', () => done('error'));
   });
-  while (!(await silent())) {
+  const end = Date.now() + 30000;
+  let held = 0;
+  while (held < 3) {
     if (Date.now() >= end) throw new Error('the network policies do not hold for this pod; no code was run');
-    await new Promise((r) => setTimeout(r, 100));
+    const [control, ...refused] = await Promise.all([
+      attempt(channel.hostname, channel.port), attempt(api, process.env.KUBERNETES_SERVICE_PORT),
+      ...NODE_PORTS.map((p) => attempt(node, p)),
+    ]);
+    held = control === 'open' && refused.every((r) => r === 'silent') ? held + 1 : 0;
+    if (!held) await new Promise((r) => setTimeout(r, 100));
   }
   log('the network policies hold');
 }

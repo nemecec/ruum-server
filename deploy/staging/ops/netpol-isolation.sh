@@ -206,8 +206,8 @@ isolation() {
     for t in "${closed[@]}"; do check build-pod "$out" "$t" closed; done
     # Known and open (card SBX-2, N-1): the policy agent learns a new pod's address up to 100 ms
     # after the pod starts, and lets its packets pass until then. This probe pod does not wait; the
-    # real build program does: it fetches and runs nothing until the Kubernetes API, one of these
-    # paths, no longer answers (BUILD_SCRIPT, crates/ruum-runtime/src/builder/kube.rs), and fails
+    # real build program does: it fetches and runs nothing until the Kubernetes API and its node are
+    # silent while the build channel answers, three times in a row (BUILD_SCRIPT, crates/ruum-runtime/src/builder/kube.rs), and fails
     # the build when that takes over 30 s. So this does not fail the release.
     n="$(iso_start "$out" "${closed[@]}" | grep -c .)"
     [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; a build runs no code until they are closed; not in this probe's result)"
