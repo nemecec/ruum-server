@@ -3710,7 +3710,7 @@ export interface paths {
          *     preview (card APP-HEAL): the platform rebuilds the image from the stored source of the
          *     version, and the answer meanwhile is `409 conflict` with `error.details.reason`
          *     `image_rebuilding` and `Retry-After`. Nothing changes; send the same call again then. Such
-         *     an answer does not use up an agent's approval.
+         *     an answer does not use up an agent's approval, whose 15 minutes still run.
          */
         post: operations["publishAppDeployment"];
         delete?: never;
