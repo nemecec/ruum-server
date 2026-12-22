@@ -42,9 +42,7 @@ use ledger::{MemoryLedger, RecordRef, SealLedger};
 use places::{LaunchPlaces, Place};
 use pod::{HostAlias, KindRec, PodView, Record};
 use ruum_core::ids::TenantId;
-use ruum_core::runtime::redact::{
-    MAX_KEPT_TOKENS, MAX_SECRET_VALUES, check_secret_set, check_secret_value,
-};
+use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value};
 use ruum_core::runtime::run_tokens::{RENEW_AFTER, RunTokens, is_fresh, renewal_due};
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
@@ -4957,17 +4955,8 @@ fn add_proxy_env(
     for name in pod::PROXY_ENV {
         env.push(((*name).to_owned(), url.clone()));
     }
-    // The largest spec with every kept token leaves room for one more value, the whole address: a
-    // launch with more values than the supervisor takes would not start. (`+ 1`: the workload
-    // token.)
-    let values: std::collections::HashSet<&str> = env
-        .iter()
-        .map(|(_, v)| v.as_str())
-        .chain(redact.iter().map(String::as_str))
-        .collect();
-    if values.len() + 1 < MAX_SECRET_VALUES + MAX_KEPT_TOKENS {
-        redact.push(credential.expose().to_owned());
-    }
+    // The supervisor takes these two beside the largest spec (`EXTRA_VALUES`).
+    redact.push(credential.expose().to_owned());
 }
 
 /// The values a launch answer redacts besides the secret values and the current token: the
@@ -5340,7 +5329,7 @@ mod tests {
     }
 
     /// Card EGRESS-1: the proxy address of a launch and its credential are redacted, and the largest
-    /// spec with every kept token still starts (its last free place goes to the address).
+    /// spec with every kept token still starts.
     #[test]
     fn the_proxy_address_fits_the_largest_spec() {
         let proxy = SharedService {
@@ -5357,8 +5346,7 @@ mod tests {
             assert_eq!(l.check(), Ok(()), "{kept} earlier tokens");
             let values = l.values();
             assert!(values.contains(&credential.proxy_url("ruum-egress", 3128)));
-            let alone = values.contains(&credential.expose().to_owned());
-            assert_eq!(alone, kept < MAX_KEPT_TOKENS - 1, "{kept} earlier tokens");
+            assert!(values.contains(&credential.expose().to_owned()));
         }
     }
 

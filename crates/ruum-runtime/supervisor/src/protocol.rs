@@ -47,6 +47,11 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024;
 /// earlier tokens, which stay valid until they expire, so a lower cap would leave one out (Kimi
 /// re-check of I6-20 in run 16, defect 3).
 pub const MAX_REDACT: usize = MAX_SECRET_VALUES + MAX_KEPT_TOKENS;
+/// One more value of a launch than the secret limit and the kept tokens. A launch adds two values to
+/// a spec's own: the egress proxy's address with the run's credential (the same in every proxy
+/// variable) and that credential alone (card EGRESS-1). The largest spec with every earlier token
+/// leaves one place free (its current token is among its values), so this is the other one.
+pub const EXTRA_VALUES: usize = 1;
 /// The largest launch answer the supervisor reads (values, tokens and the command, as JSON).
 pub const MAX_LAUNCH_BYTES: usize = 2 * 1024 * 1024;
 /// The least [`Launch::file_size_limit`]: the supervisor's own writes (the token file, at most
@@ -180,7 +185,8 @@ impl Launch {
 
     /// The checks before anything starts: the version, a command, environment names, and the
     /// redactor's limits (`ruum-core` `runtime::redact`: at most 256 values, 16 KiB each and
-    /// 256 KiB in all, plus at most 16 tokens; [`MAX_REDACT`] entries to redact). `Err` names
+    /// 256 KiB in all, plus at most 16 tokens and [`EXTRA_VALUES`]; [`MAX_REDACT`] entries to
+    /// redact). `Err` names
     /// the rule, never a value.
     pub fn check(&self) -> Result<(), String> {
         if self.v != LAUNCH_VERSION {
@@ -217,7 +223,7 @@ impl Launch {
             return Err("too many values to redact".to_owned());
         }
         let values = self.values();
-        if values.len() > MAX_SECRET_VALUES + MAX_KEPT_TOKENS {
+        if values.len() > MAX_SECRET_VALUES + MAX_KEPT_TOKENS + EXTRA_VALUES {
             return Err(format!(
                 "at most {MAX_SECRET_VALUES} values and {MAX_KEPT_TOKENS} tokens"
             ));
