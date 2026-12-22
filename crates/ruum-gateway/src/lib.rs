@@ -640,7 +640,7 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     };
     // Browsers send this header with the script of a service worker, and no page can set it.
     if req.headers().contains_key("service-worker") && paths::worker_sees_gateway(&path) {
-        return pages::worker_refused(site.look());
+        return pages::worker_removal(site.look());
     }
     if path == reports::HANDOFF_PATH {
         let peer = reports::peer_of(&req);

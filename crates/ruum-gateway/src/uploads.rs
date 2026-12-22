@@ -10,12 +10,13 @@
 //!   has arrived. [`Upload::app_is_late`] ends after that time (`504`).
 //!
 //! Once the answer began, the two may talk for as long as they like (an app that streams both
-//! ways): only a pause of [`Limits::idle_after_answer`] ends the body.
+//! ways): only a pause of [`Limits::idle_after_answer`] ends the body. A pause that the answer began in
+//! counts from the answer.
 
 use axum::body::Body;
 use futures::StreamExt as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -43,7 +44,8 @@ enum Turn {
 struct State {
     over: AtomicBool,
     late: AtomicBool,
-    answered: AtomicBool,
+    /// When the answer began.
+    answered: OnceLock<Instant>,
 }
 
 /// The body of a request that is being sent to an app.
@@ -114,7 +116,7 @@ impl Upload {
 
     /// The app's answer began.
     pub(crate) fn answered(&self) {
-        self.state.answered.store(true, Ordering::SeqCst);
+        let _ = self.state.answered.set(Instant::now());
     }
 
     /// Whether the body was cut because it is over [`Limits::bytes`].
@@ -136,16 +138,15 @@ async fn next_chunk(
 ) -> std::io::Result<Option<bytes::Bytes>> {
     let since = Instant::now();
     loop {
-        let answered = state.answered.load(Ordering::SeqCst);
-        let until = if answered {
-            since + limits.idle_after_answer
-        } else {
-            (since + limits.idle).min(started + limits.total)
+        let answered = state.answered.get().copied();
+        let until = match answered {
+            Some(answered) => since.max(answered) + limits.idle_after_answer,
+            None => (since + limits.idle).min(started + limits.total),
         };
         match tokio::time::timeout_at(until, data.next()).await {
             Ok(next) => return next.transpose().map_err(std::io::Error::other),
             // The answer began during this pause: the longer limit counts.
-            Err(_) if !answered && state.answered.load(Ordering::SeqCst) => {}
+            Err(_) if answered.is_none() && state.answered.get().is_some() => {}
             Err(_) => {
                 state.late.store(true, Ordering::SeqCst);
                 return Err(std::io::Error::other("the body took too long"));
@@ -230,6 +231,14 @@ mod tests {
         tokio::time::sleep(S).await;
         upload.answered();
         assert_eq!(reader.await.unwrap().unwrap(), 9);
+        // The pause that the answer began in counts from the answer.
+        for (pause, whole) in [(319, true), (321, false)] {
+            let (body, upload) = Upload::of(drip(1, pause * S), LIMITS);
+            let reader = tokio::spawn(read(body));
+            tokio::time::sleep(20 * S).await;
+            upload.answered();
+            assert_eq!(reader.await.unwrap().is_ok(), whole, "{pause}");
+        }
         let (body, upload) = Upload::of(drip(9, 301 * S), LIMITS);
         upload.answered();
         assert!(read(body).await.is_err() && upload.late());

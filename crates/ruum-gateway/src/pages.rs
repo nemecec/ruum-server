@@ -169,15 +169,25 @@ pub fn timeout(look: Look) -> Response {
     )
 }
 
-/// The script of a service worker that would control the gateway's own paths: `403` (card
-/// GATEWAY-3, [`crate::paths::worker_sees_gateway`]). The text is for the app's author.
-pub fn worker_refused(look: Look) -> Response {
-    page(
-        StatusCode::FORBIDDEN,
-        "A service worker cannot control a whole app. Put its script in a folder.",
-        look.0,
-        look.1,
-    )
+/// The gateway's answer to a browser that asks for the script of a service worker that would control
+/// the gateway's own paths (card GATEWAY-3, [`crate::paths::worker_sees_gateway`]): a worker that
+/// handles no request and removes itself, also in place of an older one. The text is for the
+/// app's author.
+pub fn worker_removal(look: Look) -> Response {
+    const SCRIPT: &str = "\
+console.error('Ruum: a service worker cannot control a whole app. Put its script in a folder.')
+self.addEventListener('install', () => self.skipWaiting())
+self.addEventListener('activate', (e) => e.waitUntil(self.registration.unregister()))
+";
+    let mut r = Response::new(Body::from(SCRIPT));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    security_headers(h, look.0, look.1);
+    r
 }
 
 /// The request body did not end in time: `408` (card GW-2).

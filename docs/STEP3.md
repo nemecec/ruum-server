@@ -240,7 +240,9 @@ body could take every connection, of every tenant. The body has a total time of 
 request's head: over it `408`, and the connection closes. Until the gateway's answer is ready
 it keeps a place: telemetry 8 per client address and app, 32 per tenant, 128 in all; requests for a
 report session 8 per address, 64 in all; reports 2 per address, 8 in all; sign-in codes 8 per address
-and app, 32 per tenant, 128 in all, with a time of 10 s and at most 4 KiB. Over a share: `503` with
+over all apps, 64 per tenant, 128 in all, with a time of 3 s and at most 4 KiB (provisional). They count over all
+apps because any serving app's host takes the post before the access check: one address must not
+stop the sign-in of other apps. Over a share: `503` with
 `Retry-After`. These are far below the connection cap. A report has at most 128 KiB (`413`), because
 JSON made for it takes about 130 times its size once parsed. The report page sends no screenshot today;
 the card that stores them first bounds the text parts, then raises this limit.
@@ -278,11 +280,22 @@ App code runs on the same origin as the gateway's own paths. The rules that foll
   So the code is in no address: the platform's page posts it, and the gateway carries it over to the
   check in `__Host-ruum_code` (`HttpOnly`; the post comes from another site and has no `Lax`
   cookie). A refused callback spends its code, and the state holds only a hash of the nonce. The
-  script of a service worker directly under `/` or under `/.ruum/` gets `403`, and
-  `Service-Worker-Allowed` is dropped, because such a worker would see the post. The price: an app
-  cannot work offline at `/`, only in a folder. `web/e2e/appOrigin.e2e.ts` runs the four attacks in
-  Chromium. The callback still takes a code in its query, for a platform of the release before:
-  remove that in the release after.
+  script of a service worker directly under `/` or under `/.ruum/` is replaced by one of the gateway
+  that removes the worker, and `Service-Worker-Allowed` is dropped, because such a worker would see
+  the post. The price: an app cannot work offline at `/`, only in a folder.
+  `web/e2e/appOrigin.e2e.ts` runs the attacks in Chromium. The callback still takes a code in its
+  query, for a platform of the release before: remove that in the release after.
+- **Rollout of this change.** The rule above holds from the moment that no platform pod of the
+  release before runs: until then such a pod still puts codes into addresses. An old gateway
+  answers the new post with `404`, and a sign-in that began on an old gateway gets `400` on a new
+  one, because its state shows the nonce. So while the pods change, a sign-in can fail and the
+  person starts it again. To avoid that, roll out the gateway before the platform (a new gateway works with an
+  old platform).
+- **Workers from before.** A browser that has a worker at `/` from before this rule replaces it at its
+  next visit to the app (it looks for a new script after a page load); that visit itself still goes
+  through the old worker. A worker in a folder that an app widened to `/` with
+  `Service-Worker-Allowed` stays: the browser does not tell the gateway its scope. Only browsers that used staging before this release can have either; there, delete the
+  site data. No origin of a real user was ever served without this rule.
 - **Cookies are bytes.** One cookie that is not ASCII no longer hides the session. An app's
   `Clear-Site-Data` keeps only `"cache"` and `"storage"`. A script can still push the gateway's
   cookies out of the browser and set its own under these names: nothing may rely on a visit being one

@@ -51,9 +51,12 @@ self.addEventListener('fetch', (e) => {
 let edge: https.Server
 let browser: Browser
 let origin: string
+/** Whether the edge hides from the gateway that a browser asks for a service worker, as if the gateway were an old one. */
+let oldGateway = false
 
 /** Passes a request on to the gateway, as the edge does. */
 function forward(req: http.IncomingMessage, res: http.ServerResponse) {
+  if (oldGateway) delete req.headers['service-worker']
   const to = http.request(
     { host: '127.0.0.1', port: Number(gatewayPort), method: req.method, path: req.url, headers: req.headers },
     (answer) => {
@@ -230,40 +233,82 @@ test('a callback that never reaches the gateway does not give the app the code',
   await context.close()
 })
 
+/** App code: registers a service worker and waits for it; its scope, or the name of the error. */
+function register(page: Page, script: string, scope?: string): Promise<string> {
+  return page.evaluate(
+    async ({ script, scope }) => {
+      try {
+        const r = await navigator.serviceWorker.register(script, scope ? { scope } : undefined)
+        const worker = r.installing ?? r.waiting ?? r.active
+        while (worker && !['activated', 'redundant'].includes(worker.state)) {
+          await new Promise((d) => setTimeout(d, 50))
+        }
+        return r.scope
+      } catch (e) {
+        return (e as Error).name
+      }
+    },
+    { script, scope },
+  )
+}
+
+/** The scopes of the app's service workers. */
+function workers(page: Page): Promise<string[]> {
+  return page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map((r) => r.scope))
+}
+
+/** What the worker took. */
+function lootOf(page: Page): Promise<string | null> {
+  return page.evaluate(async () => (await (await caches.match('/loot'))?.text()) ?? null)
+}
+
 test('a service worker of the app does not get the code', async () => {
   const { context, page } = await visitor()
-  const register = (script: string, scope?: string) =>
-    page.evaluate(
-      async ({ script, scope }) => {
-        try {
-          const r = await navigator.serviceWorker.register(script, scope ? { scope } : undefined)
-          const worker = r.installing ?? r.waiting ?? r.active
-          while (worker && worker.state !== 'activated') await new Promise((d) => setTimeout(d, 50))
-          return r.scope
-        } catch (e) {
-          return (e as Error).name
-        }
-      },
-      { script, scope },
-    )
-  const whole = await register('/sw.js')
-  const widened = await register('/app/sw.js', '/')
+  // The gateway's own script answers at the root, and it goes away by itself.
+  expect(await register(page, '/sw.js')).toBe(`${origin}/`)
+  await expect.poll(() => workers(page)).toEqual([])
+  const widened = await register(page, '/app/sw.js', '/')
 
   const { login, nonce } = await attackersFlow()
   const code = codeOf(context)
   await page.goto(login).catch(() => {})
   await code
   await page.waitForURL(`${origin}/**`)
-  const loot = await page.evaluate(async () => (await (await caches.match('/loot'))?.text()) ?? null)
-  expect(loot, 'the worker took the code').toBeNull()
+  expect(await lootOf(page), 'the worker took the code').toBeNull()
   expect(await givesSession(await code, nonce)).toBe(false)
-  expect([whole, widened]).toEqual(['TypeError', 'SecurityError'])
+  expect(widened).toBe('SecurityError')
 
   // The control: a worker in a folder works there.
   await page.goto(`${origin}/app/`)
-  expect(await register('/app/sw.js')).toBe(`${origin}/app/`)
+  expect(await register(page, '/app/sw.js')).toBe(`${origin}/app/`)
   await page.goto(`${origin}/app/hello`)
   await expect(page.getByText('from the worker')).toBeVisible()
+  await context.close()
+})
+
+test('a service worker from before the rule goes away with the next visit', async () => {
+  const { context, page } = await visitor()
+  oldGateway = true
+  try {
+    expect(await register(page, '/sw.js')).toBe(`${origin}/`)
+    // The control: this worker takes the code.
+    await page.goto((await attackersFlow()).login).catch(() => {})
+    await page.waitForURL(`${origin}/`)
+    await expect.poll(() => lootOf(page)).toContain('code=')
+  } finally {
+    oldGateway = false
+  }
+  // A visit makes the browser look for a new script.
+  await page.goto(`${origin}/`)
+  await expect.poll(() => workers(page), { timeout: 30_000 }).toEqual([])
+  await page.evaluate(() => caches.delete('loot'))
+  const { login, nonce } = await attackersFlow()
+  const code = codeOf(context)
+  await page.goto(login).catch(() => {})
+  await code
+  await page.waitForURL(`${origin}/**`)
+  expect(await lootOf(page), 'the worker took the code').toBeNull()
+  expect(await givesSession(await code, nonce)).toBe(false)
   await context.close()
 })
 
