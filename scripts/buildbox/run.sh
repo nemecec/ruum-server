@@ -204,9 +204,9 @@ WRAPPER
     if [[ $held == "$1" ]]; then rm -f "$CLAIM"; fi # only its own, however old another one is
     ;;
   prune) # <token>, stdin: the NUL-separated list of files that the worktree has
+    umask "$LOGIN_UMASK" # before the exec, which reads it again
     # A call that slept past its claim (a laptop does) must not touch the files of a newer run.
     [[ ${BUILDBOX_SYNC:-} == "$1" ]] || BUILDBOX_SYNC=$1 exec "$SYNC" "$name" "$1" bash -c "$BASH_EXECUTION_STRING" buildbox "$action" "$name" "$1"
-    umask "$LOGIN_UMASK"
     mkdir -p "$W"
     cd "$W"
     declare -A keep=()

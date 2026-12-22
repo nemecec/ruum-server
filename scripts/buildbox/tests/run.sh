@@ -152,6 +152,9 @@ rm "$TMP/tree"/{relative,absolute,folder,inside}
 chmod 755 "$BOXHOME/w/.$K.runs"; touch "$BOXHOME/w/.$K.dev/start.log"; chmod 644 "$BOXHOME/w/.$K.dev/start.log"
 is "$(umask 022; box "$K" "$TMP/tree" -- bash -c 'umask' 2>/dev/null)" 0022 "the command runs with the umask of the login"
 is "$(stat -c %a "$BOXHOME/w/.$K.runs" "$BOXHOME/w/.$K.dev/start.log" "$(ls -t "$BOXHOME/w/.$K.runs"/*.out | head -1)" "$(ls -t "$BOXHOME/w/.$K.runs"/*.err | head -1)" | tr '\n' ' ')" "700 600 600 600 " "the logs of a run are private"
+(umask 022; box "${K}u" "$TMP/tree" -- true >/dev/null 2>&1)
+is "$(stat -c %a "$BOXHOME/w/${K}u" "$BOXHOME/targets/${K}u" | tr '\n' ' ')" "755 755 " "the worktree and the cargo target have the modes of the login (containers read them)"
+box "${K}u" --stop >/dev/null 2>&1
 rc=0; box "$K" "$TMP/tree" -- no-such-command >/dev/null 2>"$TMP/e" || rc=$?
 is "$rc" 127 "a command that is not there exits 127"
 rc=0; box "$K" "$TMP/tree" -- bash -c 'kill -9 $$' >/dev/null 2>&1 || rc=$?
@@ -488,6 +491,9 @@ sweep >/dev/null
 there "anon.$a1" "a live run of an older run.sh counts, also with the PID of a killed run"
 rc=0; box old "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 75 "... and keeps its name"
+echo "old.$boot.999999999.1" >"$BOXHOME/w/.old.run"
+sweep >/dev/null
+there "anon.$a1" "... also when a newer run file names another PID"
 rm -f "$FAKE/anon.$a1"
 kill "$group"; rm -f "$BOXHOME"/w/.old.*
 printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
