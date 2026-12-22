@@ -1154,6 +1154,40 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
 - Calls between tenants only through external APIs.
 
+### Scheduled jobs as built (R-5, run 41)
+
+A `node22` app with `jobs` in `app.yaml` gets one `POST <path>` in its live sandbox at each due
+time (cron, UTC). The rules are in the module docs of `crates/ruum-core/src/apps/jobs/`; the
+numbers are provisional and not measured (backlog P-250). **Off until the credential is
+deployed** (`RUUM_RUNTIME_JOBS_TOKEN_FILE` in `ruum-server` and `ruum-runtime-api`; no chart sets
+it yet, backlog O-83): until then a manifest with `jobs` answers `409 runtime_not_ready`, as
+before.
+
+- **Who does what.** The runtime API has no database and no signing key. So the core holds the
+  queue of due times, the lease and the token (migrations 0052 `app_jobs`, `app_job_records` and
+  0053, an index built `CONCURRENTLY`), and each runtime API replica asks it every 5 s
+  (`/internal/runtime/v1/jobs/claim`, `start`, `address`, `alive`, `done`, behind a credential of
+  their own). One due time goes to one replica.
+- **The call.** No body, the headers of an internal gateway call, and a `Ruum-User` with `actor:
+  app` and `sub: app:<the app itself>`, without `api` or `scopes`. A sleeping app is woken. The
+  scheduler asks for the app's address before every connection, so the token never goes to a
+  sandbox that got the address of an ended one.
+- **One run at a time per job**, across deployments and replicas. A due time while a run goes on
+  is `skipped`, and so is one of a suspended app. A due time starts up to 10 minutes late, then
+  it is `missed`. No retry; a started run whose replica stops is `lost`, and its job is free
+  again after about twice its lease (5 minutes with the default timeout, 33 with 900 s).
+- **Only the live deployment** has a schedule; previews, a trashed app and a replaced deployment
+  run none. A space over its usage cap (I-8) starts no job, and no job wakes or keeps its
+  sandboxes.
+- **Bounds**: 10 jobs per app, at least 5 minutes between due times, a timeout of 60 s unless the
+  job names one (at most 900 s), 5 runs at a time per space, 256 per replica.
+- **What the author sees**: one record per due time in the app's logs (`ruum.job`, `ruum.run`,
+  `ruum.outcome`, `ruum.status`), not in the audit log. It is metered as the app's telemetry.
+- **Limits to know**: the job path can also be called from outside by whoever may use the app,
+  so the app must check `Ruum-User` (T-470). Code that works on after the timeout is not stopped
+  and may overlap with the next run. A release or a restart of the runtime API can end a run
+  (T-469; design 9.11 asks for a grace period).
+
 ### The caller network gate (RT-GATE, run 33)
 
 The runtime API (`ruum-runtime-api`: the six operations, `issueBindingToken` and the internal
@@ -2245,6 +2279,8 @@ May change:  crates/ruum-runtime-api/src/scheduler.rs.
 Done when:   T-6 cases: one run at a time, the timeout, skipped runs while a run goes on or the
              app is suspended, previews run no jobs.
 After:       R-3
+As built:    run 41, "Scheduled jobs as built". The lease, the due times and the token are in the
+             core (crates/ruum-core/src/apps/jobs/): the runtime API has no database and no key.
 ```
 
 ```markdown
@@ -3023,6 +3059,30 @@ release and T-343 is measured. Left before the widget switch (P-204, the person'
 first passing edge check at run 40's release (T-348), the error-group link (the rest of T-235),
 and the questions P-202, P-203 and P-237. M2 on staging: a lost app image comes back without its
 owner.
+
+Choices of run 41 (I-8, R-5; provisional, `docs/digests/2026-12-26-run41.md`):
+
+- **Decisions 0011 and 0012** (the person, 2026-12-22): keeping times, the live and the last 10
+  app versions, no rollback from one visitor's crash, events in Postgres without NATS; sign-in for
+  outside services. Decided, not built.
+- **Migrations 0051** (I-8, `0051_app_usage.sql`, seven tables), **0052** (R-5, `0052_app_jobs.sql`)
+  and **0053** (an index built `CONCURRENTLY`), expand only (the cards had them as 0047 and 0048).
+  No contract change, no new `et` message.
+- **I-8**: the use of apps is stored per hour and `Usage.apps` is filled; the hard caps are built
+  and off for every plan (P-249). The request counts of the gateways need the gateway's
+  credential now. See "Costs and metering".
+- **R-5**: the job scheduler, off until its credential is deployed (O-83; P-250). See "Scheduled
+  jobs as built".
+- **The integration** (Kimi's re-check of the integrated tip): no step of a job wakes or keeps a
+  sandbox of a space over its usage cap, and the rebuild of a lost image is charged to the app.
+- **Not in this run**: CORE-3 (its last change is in run 42). **Not accepted**: none.
+
+Milestones after run 41: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 "reports and more"**: the report parts stay 8 of 8 built; of the
+other cards, R-5 is built now (off), R-6 and R-4 are not. The edge check (T-348) passed at run 40's
+release. The widget still waits for the rest of T-235, P-202 to P-204 and P-237, and since T-5 also
+for the fixes of T-451 and T-452 (built in run 42). I-8 completes the metering of the step without
+prices and caps.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

@@ -166,6 +166,15 @@ The report widget button in `/.ruum/v1/script.js` stays **off by default**
    `<script src="/.ruum/v1/script.js"></script>` and click **Report a problem**.
 5. Set `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off` again after the test.
 
+### Request counts, the automatic rollback and jobs (laptop)
+
+- The core takes the gateway's request counts only with the gateway credential
+  (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`, the same file on both sides). Without it there is no
+  `Usage.apps.requests` and no automatic rollback.
+- The job scheduler runs only when `ruum-server` and `ruum-runtime-api` both have
+  `RUUM_RUNTIME_JOBS_TOKEN_FILE` (one file, at least 32 bytes). Set it on both: with only the core's
+  side, apps with `jobs` deploy and no job runs.
+
 ## SQLite storage
 
 SQLite databases are files on the db host's disk (`docs/STEP2.md` "Infrastructure work" 4,

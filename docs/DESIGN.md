@@ -1364,6 +1364,10 @@ workers:
   an agent-facing details page.
 - Logs, errors, issues and the after-run checks of 9.6 apply; every run is attributed for cost (21).
 
+**Built in step 3** (card R-5; provisional): scheduled jobs only, as `POST` calls to a path of the app
+instead of a command (`jobs.<name>: { schedule, path, timeout_seconds }`), in UTC, without a retry policy and
+without the grace period at a release. Triggers and workers are not built.
+
 ### 9.12 Resource access instead of secrets
 
 1. **A credential lives inside the node it gives access to.** Databases already work so (no password in the
