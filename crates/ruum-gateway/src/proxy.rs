@@ -35,7 +35,7 @@
 //!   connection is [`Sent::NoConnection`]: the caller forgets the cached address and, for a
 //!   request without a body, asks the core once more (the instance may have scaled to zero).
 //! - **Shares** (card GW-2). Each request takes an open slot of [`crate::sandbox::SandboxHold`]
-//!   (per app, per tenant and in all; `503` with `Retry-After` over a share, before the app is
+//!   (per app, per visitor, per tenant and in all; `503` with `Retry-After` over a share, before the app is
 //!   asked). The slot belongs to the request's body and the answer's body and is free when both
 //!   are gone. An answer has no total time limit, so apps may stream for hours; the shares bound
 //!   how many such answers are open. An upgrade that the app answers with an ordinary answer
@@ -76,7 +76,8 @@
 
 use crate::check::Visitor;
 use crate::connections::Client;
-use crate::sandbox::Slot;
+use crate::reports::address;
+use crate::sandbox::Places;
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
 use axum::extract::Request;
@@ -86,6 +87,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -515,6 +517,42 @@ pub struct Sender<'a> {
     pub visitor: &'a Visitor,
     pub visit: &'a str,
     pub strip_authorization: bool,
+    /// [`visitor_key`] of the request.
+    pub key: Uuid,
+}
+
+/// Who a request counts for among the visitors of `site`'s app (card GW-2): the person, partner key,
+/// calling app or agent; for an anonymous visitor its address (IPv6 by the `/64`), which it cannot
+/// choose as freely as a cookie. The key is a hash that lives only as long as the request.
+pub(crate) fn visitor_key(site: &Site, visitor: &Visitor, client: Option<IpAddr>) -> Uuid {
+    let (kind, who) = match visitor {
+        Visitor::User { info, .. } => ("user", info.sub.clone().into_bytes()),
+        Visitor::Agent { sub, on_behalf_of } => {
+            ("agent", format!("{on_behalf_of}\0{sub}").into_bytes())
+        }
+        Visitor::Partner { key_id, .. } => ("partner", key_id.as_bytes().to_vec()),
+        Visitor::App {
+            caller_principal, ..
+        } => ("app", caller_principal.as_bytes().to_vec()),
+        Visitor::Anonymous { .. } => {
+            let tenant = site.resolved.tenant_id;
+            let bucket = client
+                .and_then(|c| address::bucket_key(&[0; 32], tenant, c, address::Prefix::Host));
+            ("anonymous", bucket.unwrap_or_default().to_vec())
+        }
+    };
+    let mut h = blake3::Hasher::new();
+    for part in [
+        site.resolved.app_id.0.as_bytes(),
+        kind.as_bytes(),
+        &[0],
+        &who,
+    ] {
+        h.update(part);
+    }
+    let mut key = [0; 16];
+    key.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    Uuid::from_bytes(key)
 }
 
 /// Logs a request over a share of open requests.
@@ -529,7 +567,7 @@ pub(crate) fn log_busy(site: &Site) {
 
 /// `body` with an open slot (card GW-2): the slot is free once the body is read to its end or
 /// dropped.
-pub(crate) fn holding(body: Body, slot: Arc<Slot>) -> Body {
+pub(crate) fn holding(body: Body, slot: Arc<Places>) -> Body {
     Body::from_stream(body.into_data_stream().map(move |chunk| {
         let _open = &slot;
         chunk
@@ -586,7 +624,7 @@ pub async fn send(
         Arc::new(slot)
     } else {
         // Not counted for the automatic rollback: visitors open these requests, not the app.
-        let Some(slot) = gw.sandboxes.open_request(tenant, app) else {
+        let Some(slot) = gw.sandboxes.open_request(tenant, app, from.key) else {
             log_busy(site);
             return Sent::Answer(pages::busy(site.look()));
         };
@@ -808,7 +846,7 @@ async fn splice(
     visitor: Visitor,
     visitor_side: hyper::upgrade::OnUpgrade,
     app_side: hyper::upgrade::OnUpgrade,
-    _slot: Arc<Slot>,
+    _slot: Arc<Places>,
 ) {
     let cfg = gw.proxy.clone();
     let (app, visitor_io) = match tokio::join!(app_side, visitor_side) {

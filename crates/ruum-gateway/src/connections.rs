@@ -44,6 +44,13 @@ pub const SOCKET_BUFFER: usize = 64 * 1024;
 /// (`431` over it) and of an app's answer (`502`); Node's own limit for a head is 16 KiB.
 pub const HTTP_BUFFER: usize = 64 * 1024;
 
+/// The most unused connections that a [`Client`] keeps to one address, for
+/// [`KEEP_UNUSED`]. An address is a running sandbox (or the object store), and the runtime bounds
+/// those per tenant; the connections of one that ended close with it.
+pub const UNUSED_PER_ADDRESS: usize = 8;
+/// How long a [`Client`] keeps an unused connection.
+pub const KEEP_UNUSED: Duration = Duration::from_secs(30);
+
 /// An HTTP/1.1 client with bounded buffers: hyper's own, not `reqwest`, which cannot bound them. It
 /// follows no redirect and uses no proxy of the environment.
 pub type Client = legacy::Client<HttpsConnector<HttpConnector>, Body>;
@@ -64,7 +71,8 @@ pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> C
     legacy::Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
         .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(KEEP_UNUSED)
+        .pool_max_idle_per_host(UNUSED_PER_ADDRESS)
         .http1_max_buf_size(HTTP_BUFFER)
         .build(connector)
 }
