@@ -18,6 +18,9 @@ use ruum_core::apps::runtime_api::wire::{
     HoldersQuery, PREFIX, PeerAnswer, PeerQuery, PeerTenantAnswer, PeerTenantQuery,
     PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
 };
+use ruum_core::identity::app_sign_in::wire::{
+    PREFIX as GATEWAY_PREFIX, UpstreamAnswer, UpstreamQuery,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -78,6 +81,14 @@ pub trait CoreApi: Send + Sync {
         Err(CoreError(
             "this core client has no peer tenant route".into(),
         ))
+    }
+    /// Where the instance of a called app runs now (card SBX-2, finding S-6): the question the
+    /// app gateway asks too, with no audit record, no ticket and no count against a rate. The
+    /// query comes from the core's own `allowed` answer. A core client without the route gives
+    /// no address.
+    async fn upstream(&self, q: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+        let _ = q;
+        Err(CoreError("this core client has no upstream route".into()))
     }
 }
 
@@ -276,6 +287,23 @@ impl CoreApi for HttpCore {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn upstream(&self, q: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+        let path = "/upstream";
+        let r = self
+            .client
+            .post(format!("{}{GATEWAY_PREFIX}{path}", self.base))
+            .json(q)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))?;
+        if !r.status().is_success() {
+            return Err(CoreError(format!("{path}: status {}", r.status())));
+        }
+        r.json::<UpstreamAnswer>()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))
     }
 }
 
