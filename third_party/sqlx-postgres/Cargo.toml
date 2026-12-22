@@ -6,7 +6,9 @@
 # so one query could end the server's process. `PgConnection::set_max_message_len` makes the driver
 # fail with `PgMessageTooLarge` when the header of a message names a larger length, before it reads
 # the body. The change is marked with "Ruum:" in src/connection/stream.rs, src/connection/mod.rs,
-# src/error.rs and src/lib.rs; every other file is as released (`src/` only: no tests).
+# src/error.rs and src/lib.rs. In src/options/mod.rs one example of a doc comment is left out (the
+# secret scan takes its placeholder for a key). Every other file is as released (`src/` only: no
+# tests).
 #
 # At an update of sqlx: copy the new release, make the four changes again, run the tests
 # `postgres::tests::limits` of ruum-dbengine. Remove this copy when sqlx has such a limit.
