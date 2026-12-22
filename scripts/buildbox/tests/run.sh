@@ -241,7 +241,8 @@ echo 999999999 >"$BOXHOME/w/.$K.pid"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID file without a process does not block the name" || bad "a stale PID file blocks the name"
 setsid sleep 60 & other=$! # the leader of a process group of its own, as a run's is
 sleep 0.2
-echo "$K.$(cut -c1-8 /proc/sys/kernel/random/boot_id).$other.1" >"$BOXHOME/w/.$K.run"; echo "$other" >"$BOXHOME/w/.$K.pid"
+# The PID file first, as supervise.py does: a newer one is of an older run.sh.
+echo "$other" >"$BOXHOME/w/.$K.pid"; echo "$K.$(cut -c1-8 /proc/sys/kernel/random/boot_id).$other.1" >"$BOXHOME/w/.$K.run"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID that another process has now does not block the name" || bad "a reused PID blocks the name"
 kill -0 "$other" 2>/dev/null && ok "... and that process is not stopped" || bad "a foreign process was stopped"
 kill "$other" 2>/dev/null
@@ -384,6 +385,14 @@ is "$rc:$(cat "$BOXHOME/w/$K/file")" 75:over "--stop deletes nothing under it"
 kill -0 "$(cat "$BOXHOME/hidden")" 2>/dev/null && [[ -e "$FAKE/container.hidden" ]] && ok "control: the process and its container are still there" || bad "control: the process has ended"
 rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 75 "... and the name stays taken"
+# The list of processes cannot be read (a fork that fails): that is not an empty list.
+printf '#!/bin/sh\nexit 1\n' >"$TMP/bin/ps"; chmod +x "$TMP/bin/ps"
+rc=0; unkillable "$K" --kill >/dev/null || rc=$?
+is "$rc" 75 "--kill fails when it cannot list the processes"
+rc=0; unkillable "$K" --stop >/dev/null || rc=$?
+rm "$TMP/bin/ps"
+is "$rc:$(cat "$BOXHOME/w/$K/file")" 75:over "... and --stop deletes nothing"
+kill -0 "$(cat "$BOXHOME/hidden")" "$(cut -d. -f3 "$BOXHOME/w/.$K.run")" 2>/dev/null && ok "control: the process and the leader are still there" || bad "control: the process or the leader has ended"
 box "$K" --kill >/dev/null 2>&1
 rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 0 "... until the process can end"

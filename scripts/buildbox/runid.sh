@@ -53,7 +53,9 @@ leader_live() {
 # PID does not prove it: an older run.sh writes only the PID file, and can get the PID of a killed
 # run. Its PID file is newer then; a run writes the run file last.
 pid_file_of_run() {
-  [[ "$(cat "$2" 2>/dev/null)" == *."$(cat "$1" 2>/dev/null)".* && ! "$1" -nt "$2" ]]
+  local pid run
+  { read -r pid <"$1" && read -r run <"$2"; } 2>/dev/null || return 1
+  [[ "$run" == *."$pid".* && ! "$1" -nt "$2" ]]
 }
 
 # run_live ID: whether the run may still run. An ID of another boot is over. When the leader's PID
