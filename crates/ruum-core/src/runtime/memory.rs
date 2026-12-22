@@ -434,7 +434,9 @@ impl Inst {
             kind: self.spec.kind.name(),
             state: self.state,
             health: self.health,
-            health_check: matches!(&self.spec.kind, WorkloadKind::Service(s) if s.health.is_some()),
+            warming: self.state == InstanceState::Running
+                && self.health == Health::Unknown
+                && matches!(&self.spec.kind, WorkloadKind::Service(s) if s.health.is_some()),
             applied: self.applied.clone(),
             started_at: self.started_at,
         }

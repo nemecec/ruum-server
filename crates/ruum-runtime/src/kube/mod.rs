@@ -1603,7 +1603,7 @@ impl Inner {
             kind: rec.kind.name(),
             state: rec.state,
             health,
-            health_check: matches!(&rec.kind, KindRec::Service { health, .. } if health.is_some()),
+            warming: false,
             applied: Applied {
                 routes: rec.routes.clone(),
                 network: Some(self.network(&rec.identity)),
@@ -2333,7 +2333,13 @@ impl Inner {
                         }
                         self.record_running(&rec);
                         let health = self.health(&rec, ready, started);
-                        return Ok(self.status_of(&rec, health));
+                        // Unknown with a health check: `health` gives it only for the time in
+                        // which the check must have a result (backlog P-91).
+                        let checked = matches!(&rec.kind, KindRec::Service { health, .. } if health.is_some());
+                        return Ok(InstanceStatus {
+                            warming: checked && health == Health::Unknown,
+                            ..self.status_of(&rec, health)
+                        });
                     }
                 }
             };
@@ -5198,7 +5204,7 @@ fn static_status(id: InstanceId, s: &StaticInst) -> InstanceStatus {
         kind: s.kind,
         state: s.state,
         health: Health::Healthy,
-        health_check: false,
+        warming: false,
         applied: Applied {
             routes: Vec::new(),
             network: None,

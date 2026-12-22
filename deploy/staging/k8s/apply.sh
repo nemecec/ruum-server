@@ -372,7 +372,10 @@ runtime_api_lacks() {
 }
 # wait_sandbox_keys <kid>...: after every server has a new user-token key, the time in which every
 # running sandbox gets it (card APP-KEYS): the supervisor asks every 30 s and tries for 30 s
-# (crates/ruum-runtime/supervisor), and the SDK reads the file every 5 s. Nothing to wait for
+# (crates/ruum-runtime/supervisor), and the SDK reads the file every 5 s. A bounded wait, not an
+# acknowledgment of each sandbox: an app can fill or change its own key folder, so one tenant's app
+# could stop every key rotation of the platform. A sandbox that missed it gets the key at a later
+# poll; the old key stays in the set, so only its own visitors' new tokens wait. Nothing to wait for
 # without a new user-token key, or with a core that gives the sandboxes no keys.
 wait_sandbox_keys() {
   local dep

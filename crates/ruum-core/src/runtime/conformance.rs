@@ -468,6 +468,7 @@ pub const DRIVER_CASES: &[&str] = &[
     "secret_split_across_writes_redacted",
     "rotated_token_redacted",
     "health_failing_marks_unhealthy",
+    "warming_until_the_first_health_result",
     "limits_recorded",
     "memory_limit_enforced",
     "disk_limit_enforced",
@@ -494,6 +495,7 @@ const DRIVER_CASE_FNS: &[(&str, DriverCase)] = cases![
     secret_split_across_writes_redacted,
     rotated_token_redacted,
     health_failing_marks_unhealthy,
+    warming_until_the_first_health_result,
     limits_recorded,
     memory_limit_enforced,
     disk_limit_enforced,
@@ -1442,6 +1444,59 @@ async fn health_failing_marks_unhealthy(c: &Ctx<'_>) -> CaseResult {
         x.health == Health::Unhealthy
     })
     .await?;
+    Ok(())
+}
+
+/// A running service whose health check has no result yet says so (backlog P-91): the sandbox
+/// directory holds a request for it. With the first result it does not, healthy or not, and a
+/// service without a health check never does.
+async fn warming_until_the_first_health_result(c: &Ctx<'_>) -> CaseResult {
+    let pause = Duration::from_millis(1000).max(c.timing.health_interval * 3);
+    let slow = [Step::Sleep(pause), Step::Serve];
+    let s = c
+        .start(c.service(new_identity(Environment::Live), &slow).await?)
+        .await?;
+    let warm = c
+        .wait_for(&s, "warming", Duration::ZERO, |x| x.warming)
+        .await?;
+    check!(
+        warm.state == InstanceState::Running && warm.health == Health::Unknown,
+        "warming while {} and {:?}",
+        warm.state.name(),
+        warm.health
+    );
+    let ready = c
+        .wait_for(&s, "healthy", pause, |x| x.health == Health::Healthy)
+        .await?;
+    check!(!ready.warming, "a healthy service is still warming");
+    let s = c
+        .start(
+            c.service(new_identity(Environment::Live), &[Step::Unhealthy])
+                .await?,
+        )
+        .await?;
+    let bad = c
+        .wait_for(&s, "unhealthy", c.timing.health_interval * 4, |x| {
+            x.health == Health::Unhealthy
+        })
+        .await?;
+    check!(!bad.warming, "an unhealthy service is still warming");
+    let mut plain = c
+        .service(new_identity(Environment::Live), &[Step::Serve])
+        .await?;
+    if let WorkloadKind::Service(s) = &mut plain.kind {
+        s.health = None;
+    }
+    let s = c.start(plain).await?;
+    let s = c
+        .wait_for(&s, "running", Duration::ZERO, |x| {
+            x.state == InstanceState::Running
+        })
+        .await?;
+    check!(
+        !s.warming,
+        "a service without a health check is said to be warming"
+    );
     Ok(())
 }
 

@@ -82,7 +82,16 @@ impl std::fmt::Debug for KeySet {
 
 impl KeySet {
     /// The keys of a JWKS value. Keys without a `kid` or that are not Ed25519 are left out.
+    /// A set with a private member (`d`) is refused whole: it is a wrong file, and nobody must
+    /// go on with it unnoticed (Kimi review of APP-KEYS, finding 3).
     pub fn from_jwks(v: &Value) -> Result<Self, String> {
+        let private = |k: &Value| k.get("d").is_some();
+        if v.get("keys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(private))
+        {
+            return Err("a key of the set has a private member".into());
+        }
         let set: JwkSet =
             serde_json::from_value(v.clone()).map_err(|_| "not a JSON Web Key Set".to_string())?;
         let (mut keys, mut public) = (Vec::new(), Vec::new());

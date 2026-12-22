@@ -280,6 +280,7 @@ key_ids() {
   jq -r 'if (.keys | type) == "array" and (.keys | length) > 0 and all(.keys[]; .kty == "OKP" and .crv == "Ed25519" and (.kid | type) == "string" and (.x | type) == "string")
     then .keys[] | "\(.kid) \(.x)" else empty end' 2>/dev/null | sort
 }
+has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
 kids_of() { awk '{ printf "%s%s", (NR > 1 ? "," : ""), $1 }' <<<"$1"; }
 deadline=$(( $(date +%s) + KEYS_WAIT ))
 while :; do
@@ -287,10 +288,11 @@ while :; do
   if ! want="$(kread --nonempty kubectl -n ruum get configmap ruum-runtime-api-jwks -o jsonpath='{.data.user\.json}')"; then
     keys_state=unread; break
   fi
+  if has_private <<<"$want"; then keys_state=published-private; break; fi
   want="$(key_ids <<<"$want")"
   file="$(in_sandbox cat /var/run/ruum/app-jwks.json)"
   if net_error "$file"; then keys_state=net; break; fi
-  if jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1 <<<"$file"; then keys_state=private; break; fi
+  if has_private <<<"$file"; then keys_state=private; break; fi
   have="$(key_ids <<<"$file")"
   [[ -n "$want" && "$have" == "$want" ]] && { keys_state=same; break; }
   # No file: only a new start brings one, so there is nothing to wait for.
@@ -302,6 +304,7 @@ case "$keys_state" in
   same) pass "the sandbox $pod has the published app-token keys ($(kids_of "$want")), public members only" ;;
   unread) unread "could not read the published user-token keys (ConfigMap ruum/ruum-runtime-api-jwks): $(kread_err)" ;;
   net) unread "could not read the app-token keys through kubectl exec in $pod: $file" ;;
+  published-private) fail "the published user-token keys (ConfigMap ruum/ruum-runtime-api-jwks) have a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
   private) fail "the app-token key file of the sandbox $pod has a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
   other) fail "the sandbox $pod has the app-token keys $(kids_of "$have"), want the published $(kids_of "$want"), also after $KEYS_WAIT s: its app refuses visitors after a key rotation" ;;
   none)
