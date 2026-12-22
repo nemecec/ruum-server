@@ -96,7 +96,9 @@ workload() {
 
 # The check pod: the shape of Pod Security "restricted", the user and group of the NATS server
 # (its files are its own), the claim mounted read-only. It prints one line per entry between two
-# markers, so a cut log is never taken for an empty volume.
+# markers, so a cut log is never taken for an empty volume. Then it waits: while it runs, it takes
+# the only place for a pod that the closed namespace has (close_namespace), so that no other pod can
+# come and go between the proof and the delete.
 check_pod() { # <claim>
   jq -cn --arg ns "$NS" --arg name "$POD" --arg img "$IMG" --arg claim "$1" '{
     apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns},
@@ -106,7 +108,7 @@ check_pod() { # <claim>
       volumes: [{name: "store", persistentVolumeClaim: {claimName: $claim, readOnly: true}}],
       containers: [{
         name: "check", image: $img,
-        command: ["sh", "-c", "echo NATS-CHECK-BEGIN; find /store -mindepth 1 -type d -exec echo dir {} \\; && find /store -mindepth 1 ! -type d -exec echo other {} \\; && echo NATS-CHECK-END"],
+        command: ["sh", "-c", "echo NATS-CHECK-BEGIN; find /store -mindepth 1 -type d -exec echo dir {} \\; && find /store -mindepth 1 ! -type d -exec echo other {} \\; && echo NATS-CHECK-END && sleep 900"],
         resources: {requests: {cpu: "10m", memory: "16Mi"}, limits: {memory: "32Mi"}},
         securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}},
         volumeMounts: [{name: "store", mountPath: "/store", readOnly: true}]
@@ -114,16 +116,23 @@ check_pod() { # <claim>
     }}'
 }
 
-# prove_empty <claim>: lists the volume and stops unless it holds folders only and no stream.
+# prove_empty <claim>: lists the volume and stops unless it holds folders only and no stream. The
+# check pod still runs after it.
 prove_empty() {
-  local claim="$1" phase out list
+  local claim="$1" phase="" out="" list i
   pod_gone "$NS" "$POD" || die "could not remove a leftover pod $NS/$POD: $(kread_err)"
   check_pod "$claim" | kubectl create -f - >/dev/null || die "cannot make the pod $NS/$POD"
-  phase="$(pod_end "$NS" "$POD" 60)" || die "the pod $NS/$POD did not end (phase '${phase:-unknown}'): $(kread_err)"
-  out="$(read_or_die "the log of $NS/$POD" kubectl -n "$NS" logs "$POD")" || exit 1
-  pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
-  [[ "$phase" == Succeeded && "$(head -n 1 <<<"$out")" == NATS-CHECK-BEGIN && "$(tail -n 1 <<<"$out")" == NATS-CHECK-END ]] ||
-    die "the listing of $claim is not complete (phase $phase), so nothing is proven: $(tail -n 1 <<<"$out")"
+  # Until the last line is there, or the pod has ended without it.
+  for ((i = 1; i <= 90; i++)); do
+    phase="$(read_or_die "the phase of $NS/$POD" kubectl -n "$NS" get pod "$POD" -o jsonpath='{.status.phase}')" || exit 1
+    if [[ "$phase" == Running || "$phase" == Failed || "$phase" == Succeeded ]]; then
+      out="$(read_or_die "the log of $NS/$POD" kubectl -n "$NS" logs "$POD")" || exit 1
+      [[ "$phase" == Running && "$(tail -n 1 <<<"$out")" != NATS-CHECK-END ]] || break
+    fi
+    sleep "$KUBE_POLL"
+  done
+  [[ "$phase" == Running && "$(head -n 1 <<<"$out")" == NATS-CHECK-BEGIN && "$(tail -n 1 <<<"$out")" == NATS-CHECK-END ]] ||
+    die "the listing of $claim is not complete (phase ${phase:-unknown}), so nothing is proven: $(tail -n 1 <<<"$out")"
   list="$(sed '1d;$d' <<<"$out")"
   log "the claim $claim holds:"
   sed 's/^/  /' <<<"${list:-(nothing)}"
@@ -153,7 +162,7 @@ close_namespace() {
 }
 
 volume() {
-  local delete="$1" ns found now claim
+  local delete="$1" ns found now claim uid
   ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)" || exit 1
   [[ -n "${ns//[[:space:]]/}" ]] || { log "no namespace $NS: nothing left to remove"; return 0; }
   no_workload
@@ -163,24 +172,30 @@ volume() {
     no_workload
   fi
   found="$(claims)" || exit 1
-  while read -r claim _; do
-    [[ -z "$claim" ]] || prove_empty "$claim"
-  done <<<"$found"
-  [[ -n "$found" ]] || log "no volume claim in $NS"
+  # NATS had one server and one claim. More than one is not what this script knows.
+  [[ "$found" != *$'\n'* ]] || die "more than one volume claim in $NS ($(echo $found)); look at them by hand"
+  read -r claim uid <<<"$found"
+  if [[ -n "$claim" ]]; then prove_empty "$claim"; else log "no volume claim in $NS"; fi
   if [[ "$delete" != yes ]]; then
+    pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
     log "nothing deleted (pass --delete to delete the claims above and the namespace $NS)"
     return 0
   fi
-  # From here no pod can start at all; then the same claims as proven, and nothing that uses them.
+  # From here no pod can start at all, and only now the check pod gives up its place. Then the same
+  # claim as proven, and nothing that uses it.
   close_namespace 0
+  if [[ -n "$claim" ]]; then
+    now="$(read_or_die "the phase of $NS/$POD" kubectl -n "$NS" get pod "$POD" -o jsonpath='{.status.phase}')" || exit 1
+    [[ "$now" == Running ]] || die "the check pod ended before the namespace was closed (phase $now), so nothing is proven any more"
+  fi
+  pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
   no_workload
   now="$(claims)" || exit 1
   [[ "$now" == "$found" ]] || die "the volume claims changed during the check; nothing deleted"
-  while read -r claim _; do
-    [[ -n "$claim" ]] || continue
+  if [[ -n "$claim" ]]; then
     kubectl -n "$NS" delete pvc "$claim" --wait=true --timeout=5m >/dev/null || die "cannot delete the claim $claim"
-    log "deleted the volume claim $NS/$claim"
-  done <<<"$found"
+    log "deleted the volume claim $NS/$claim ($uid)"
+  fi
   kubectl delete namespace "$NS" --wait=true --timeout=5m >/dev/null || die "cannot delete the namespace $NS"
   log "deleted the namespace $NS"
 }

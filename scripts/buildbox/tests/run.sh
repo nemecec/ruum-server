@@ -52,6 +52,7 @@ case "$1 ${2:-}" in
     case "$*" in
       *label=ruum.buildbox.run*) for c in $(objects container); do [[ -z "$(get "container.$c" run)" ]] || echo "$c"; done ;;
       *label=ruum.test*) for c in $(objects container); do [[ -z "$(get "container.$c" test)" ]] || echo "$c $(get "container.$c" run)"; done ;;
+      *name=^/*) n="${!#}"; n="${n#name=^/}"; for c in $(objects container); do [[ "$c$" != "$n" ]] || echo "$c"; done; exit 0 ;;
       *) objects container ;;
     esac ;;
   "network ls") for n in $(objects network); do [[ -z "$(get "network.$n" run)" ]] || echo "$n $(get "network.$n" run) $n"; done ;;
@@ -69,6 +70,7 @@ case "$1 ${2:-}" in
   "rmi "*) shift; for r in "$@"; do grep -v " $r\$" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist"; done ;;
   "rm -f")
     shift 2; [[ "$1" != -v ]] || shift
+    [[ ! -e "$FAKE/sticky" ]] || exit 1
     for c in "$@"; do rm -f "$FAKE/container.$c"; done ;;
   "builder prune") echo "Total: 0B" ;;
   "inspect "*)
@@ -169,6 +171,17 @@ is "$rc" 0 "control: the next run ran meanwhile"
 rm -f "$FAKE/hold"; wait "$first"
 is "$(cat "$TMP/o")" $'first\nlast\nexit 6' "a client that comes back after the next run still gets its own output and status"
 
+# One of the two tails fails at once while the command goes on: the client asks again, soon.
+printf '#!/usr/bin/env bash\nif [[ "$*" == *.out && -e "$FAKE/tailfail" ]]; then rm "$FAKE/tailfail"; exit 1; fi\nexec %s "$@"\n' "$(type -P tail)" >"$TMP/bin/tail"
+chmod +x "$TMP/bin/tail"; touch "$FAKE/tailfail"; rm -f "$BOXHOME/go-on"
+(rc=0; box "$K" "$TMP/tree" -- bash -c 'echo seen; until [[ -e "$HOME/go-on" ]]; do sleep 0.1; done; echo end; exit 5' 2>/dev/null || rc=$?; echo "exit $rc") >"$TMP/o" &
+first=$!
+for _ in $(seq 1 100); do grep -q seen "$TMP/o" && break; sleep 0.1; done
+grep -q seen "$TMP/o" && ok "a reader that fails is started again while the command runs" || bad "the output waits for the end of the command"
+touch "$BOXHOME/go-on"; wait "$first"
+is "$(cat "$TMP/o")" $'seen\nend\nexit 5' "... and nothing is lost"
+rm -f "$TMP/bin/tail"
+
 echo "== run.sh: one run per name (backlog B-64)"
 box "$K" "$TMP/tree" --detach -- bash -c 'cat file; until [[ -e "$HOME/go" ]]; do sleep 0.1; done; cat file' >/dev/null 2>&1
 is "$?" 0 "--detach returns while the command runs"
@@ -176,7 +189,7 @@ has "$(box "$K" --status 2>&1)" running "--status says that it runs"
 echo changed >"$TMP/tree/file"
 rc=0; out="$(box "$K" "$TMP/tree" -- true 2>&1)" || rc=$?
 is "$rc" 75 "a second call on a live name is refused"
-has "$out" "its command still runs" "... and says why"
+has "$out" "still runs (run.sh" "... and says why"
 is "$(cat "$BOXHOME/w/$K/file")" one "the refused call copied nothing under the running command"
 touch "$BOXHOME/go"
 is "$(box "$K" --attach 2>/dev/null)" $'one\none' "--attach follows a detached command to its end"
@@ -262,9 +275,16 @@ has "$(cat "$TMP/e")" "removed container leak of the ended run" "the run says wh
 [[ -e "$FAKE/container.pg-other" ]] && ok "another key's Postgres stays" || bad "another key's Postgres is gone"
 box "$K" "$TMP/tree" -- bash -c 'docker run -d --name kept image; (sleep 2; echo late words) & sleep 30 >/dev/null 2>&1 &' >/dev/null 2>"$TMP/e"
 [[ -e "$FAKE/container.kept" ]] && ok "a process that the command left running keeps its container" || bad "the container of a live process is gone"
-is "$(box "$K" "$TMP/tree" -- bash -c 'echo mine; sleep 3; echo end' 2>/dev/null)" $'mine\nend' "what it still writes does not reach the output of the next run"
+is "$(box "$K" --status 2>&1 | cut -d' ' -f2,3)" "ended 0" "... though the command itself has ended"
+echo under >"$TMP/tree/file"
+rc=0; out="$(box "$K" "$TMP/tree" -- true 2>&1)" || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" "75:late" "a process that a command left keeps the name: nothing is copied under it"
 leader="$(cut -d. -f3 "$BOXHOME/w/.$K.run" 2>/dev/null)"
-[[ -z "$leader" ]] || kill -KILL -- "-$leader" 2>/dev/null
+has "$(box "$K" --kill 2>&1)" "ended what still ran" "--kill ends it"
+kill -0 -- "-${leader:-999999999}" 2>/dev/null && bad "--kill left a process" || ok "... every process of its group"
+is "$(box "$K" "$TMP/tree" -- cat file 2>/dev/null)" under "... and the name is free again, with its worktree and databases"
+has "$(box "$K" --kill 2>&1)" "nothing runs" "--kill without a run does nothing"
+[[ ! -e "$FAKE/container.kept" ]] && ok "the container of the ended process goes with the next run" || bad "the container of the ended process stays"
 sleep 0.3
 
 echo "== sweep.sh"
@@ -303,7 +323,9 @@ before="$(ls "$FAKE"; cat "$FAKE/imagelist")"
 out="$(sweep --dry-run --all)"
 is "$(ls "$FAKE"; cat "$FAKE/imagelist")" "$before" "--dry-run removes nothing"
 has "$out" "would remove container ended" "--dry-run names what it would remove"
-out="$(sweep)"
+rc=0; out="$(sweep)" || rc=$?
+is "$rc" 1 "something that cannot be read makes the sweep fail"
+has "$out" "cannot read the image of container noimage: it stays" "... and is named"
 there container.live "a live run's container stays, whatever its age"
 there container.group "a run whose leader ended but whose group lives keeps its container"
 away container.reused "a PID that another process has now does not keep a leftover"
@@ -344,6 +366,12 @@ is "$(LC_ALL=C ls "$BOXHOME/targets" | tr '\n' ' ')" "$K-mutual ${K}b " "--stop 
 [[ -z "$(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*" ! -name '*.lock' ! -name '*.sync')" && ! -e "/tmp/ruum-bb-$K" && ! -e "$BOXHOME/w/$K" ]] && ok "--stop removes the key's folders, logs and TMPDIR" || bad "--stop leaves $(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*")"
 box "$K" "$TMP/tree" --reset-db -- true >/dev/null 2>&1
 grep -q "rm -f -v spicedb-$K pg-$K pgdata-$K" "$FAKE/calls" && ok "--reset-db starts with new databases (B-26)" || bad "--reset-db kept the databases"
+
+printf 'name=pg-%s\n' "$K" >"$FAKE/container.pg-$K"; touch "$FAKE/sticky"
+rc=0; out="$(box "$K" "$TMP/tree" --reset-db -- true 2>&1)" || rc=$?
+is "$rc" 2 "--reset-db stops when an old database stays"
+has "$out" "--reset-db could not remove" "... and says so"
+rm -f "$FAKE/sticky" "$FAKE/container.pg-$K"
 
 echo "== check.sh: places for full checks (backlog B-6)"
 sed -n '/^full_check_place() {$/,/^}$/p' "$HERE/check.sh" >"$TMP/place.sh"

@@ -72,6 +72,7 @@ cluster (`postgres-data`) and the agent data clusters (`pgdata-<name>`) do not c
 scripts/buildbox/run.sh <name> <worktree> [--detach] [--reset-db] -- <command...>
 scripts/buildbox/run.sh <name> --attach          # the whole output of the last run, and its status
 scripts/buildbox/run.sh <name> --status          # running, ended <status>, or lost
+scripts/buildbox/run.sh <name> --kill            # ends what runs, keeps the databases and the build
 scripts/buildbox/run.sh <name> --fetch <path>    # a file of ~/w/<name>, to stdout
 scripts/buildbox/run.sh <name> --stop
 ```
@@ -111,7 +112,8 @@ scripts/buildbox/run.sh <name> --stop
   (`~/w/.<name>.runs/`). For a long check that must also survive the end of your
   tool's call, use `--detach`, then `--status` and `--attach`.
 - **One run at a time per name** (B-64). A second call for a name whose command still runs copies
-  nothing and exits 75. Use a second name for side work, and stop it.
+  nothing and exits 75. Use a second name for side work, and stop it. A process that a command left in
+  the background keeps the name too: `--kill` ends it, and keeps the databases and the build.
 - A tree that lacks migrations or schema relations of an earlier tree of the same name needs
   `--reset-db` (B-26).
 - Files named `target`, `target.*` and `target-*` are not copied (B-30).
