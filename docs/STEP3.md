@@ -1047,7 +1047,9 @@ hidden column, the engine runs a public statement with the index-ordered scans o
 (`DatabaseEngine::execute_without_index_order`; `enable_indexscan` and `enable_indexonlyscan` off
 for the transaction), so rows come in the order of the table or of the statement's own `order by`,
 and a condition still uses its index through a bitmap scan. The cost: a top-N query sorts its
-rows, inside the 2 s limit. **Not covered**: an order that the owner stored in the data. A table
+rows, inside the 2 s limit. The key of the short answer cache has the classes of every table of the
+database, so a cached answer ends at once when any column becomes hidden, also a column of an
+unlisted table behind a listed view. **Not covered**: an order that the owner stored in the data. A table
 rewritten in the order of a hidden column (`CLUSTER`), a materialized view with `order by` a
 hidden column, and partitions by a hidden column still show that order.
 
@@ -1592,22 +1594,30 @@ and the app's live switch is free again. The client gets
 `503 unavailable` with `Retry-After`; the log line is an ERROR with the SQLSTATE (`57014`,
 `55P03`). The values rest on a measurement on the build server (the constants name it;
 `nodes::statement_times_tests` repeats it; an unoptimised build, not staging): in a space with
-200,000 files, 600,000 versions and 400,000 completed uploads the longest statements that end are two
-steps of the purge of a folder with all the files (70 s and 45 s), then its trash (12 s); 120 s is what a request has
-anyway. The lock limit rests on an estimate: a copy of 2,000 nodes held the tenant's journal
+200,000 files, 600,000 versions, 400,000 completed uploads and a grant and a revoked share link on
+each file the longest statements that end are two steps of the purge of a folder with all the files
+(77 s and 46 s), then its trash (11 s); 120 s is what a request has anyway. The lock limit rests on an estimate: a copy of 2,000 nodes held the tenant's journal
 counter for 17.7 s, so the largest copy (10,000 nodes) would hold it for about 90 s; that copy was
 not measured. **What exceeds the limits**: a search inside a folder of 200,000 files is cut at 120
-s (over 3 minutes without the limit; 1.8 s with 20,000 files), and the whole purge of such a folder
-takes 275 s, so its request ends first and the content stays in the trash (12 s with 20,000 files).
+s (over 3 minutes without the limit; 1.9 s with 20,000 files), and the whole purge of such a folder
+takes 278 s, so its request ends first and the content stays in the trash (13 s with 20,000 files).
 Neither fitted in a request before. The purge was far worse without the indexes of migrations 0055
-to 0059: Postgres scanned a table of the tenant for each deleted row, for five foreign keys
-(`versions.restored_from`, `nodes.head_version`, `nodes.parent_id`, `uploads.node_id` and
-`uploads.parent_id`; a completed upload keeps its row). Without 0055 to 0057 the delete of the
+to 0069: Postgres scanned a table for each deleted row, for 15 foreign keys. 0055 to 0059 are for
+`versions.restored_from`, `nodes.head_version`, `nodes.parent_id`, `uploads.node_id` and
+`uploads.parent_id` (a completed upload keeps its row). 0060 to 0063 are for `grants.node_id`,
+`share_links.node_id` (a revoked link keeps its row), `share_index.node_id` and
+`share_index.grant_id`: the purge deletes these rows first, but the checks still read the dead
+ones. 0064 to 0069 are for keys whose rows do not come from the files of the folder, but whose
+number a tenant decides (agents, template setups, typed nodes, confirmed columns, deployments).
+**A new table with a foreign key to a table that the purge deletes from needs an index for the
+key**; `nodes::purge_index_tests` reads the keys from the catalog and fails without it. Without 0055 to 0057 the delete of the
 versions alone took 273 s with 20,000 files; without 0058 and 0059 the delete of the nodes was cut
-at 120 s with 20,000 files that have two uploads each. The check of `nodes.head_version` runs inside the `COMMIT`,
+at 120 s with 20,000 files that have two uploads each; without 0060 to 0069 the purge of 20,000
+shared files took 86 s. In plain SQL, with 10,000 files and 10,000 rows in each other table, the
+deletes of the grants, versions and nodes took 101 s without 0060 to 0069 and 3.3 s with them. The check of `nodes.head_version` runs inside the `COMMIT`,
 which no limit ends. The price: a save of a file writes one more index entry and is no longer a
 heap-only update of `nodes` (about 0.1 ms per save); an upload also writes its row into one of the
-two upload indexes (not measured). Exceptions: the migration step has no limit;
+two upload indexes, and a grant, a share link and a deployment into theirs (not measured). Exceptions: the migration step has no limit;
 maintenance (identity sweep, content maintenance) may run statements of 10 minutes; a transaction
 that is idle because it guards work outside the database (the live switch, site, migration and
 error-group locks, a provider delivery, a mail, the database role lock, a purge) has no idle

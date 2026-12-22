@@ -544,7 +544,9 @@ async fn query_public_authorized_here(
         ));
     }
 
-    // 9. Short response cache lookup (keyed by allowed tables + column class fingerprint).
+    // 9. Short response cache lookup (keyed by allowed tables + column class fingerprint). The
+    //    fingerprint has the classes of all tables of the database, because step 10 reads them
+    //    all to choose how the statement runs.
     let params_bytes = serde_json::to_vec(&req.params)
         .map_err(|e| Error::Internal(format!("public query params: {e}")))?;
     let cache_key = CacheKey {
