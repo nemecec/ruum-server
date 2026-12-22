@@ -10,11 +10,13 @@
 #   - containers (with their anonymous volumes), networks and volumes with the label
 #     ruum.buildbox.run of a run that is not alive (runid.sh). run.sh gives that label to all
 #     that a run's command makes. A run that is alive is never touched, whatever its age;
-#   - anonymous volumes that no container has, older than SWEEP_VOLUME_HOURS (default 6,
-#     provisional): Docker made them for a container that is gone, and nothing can name them;
+#   - anonymous volumes that no container has, made before every run that is alive now began, so
+#     they are of none of them; and older than SWEEP_VOLUME_HOURS (default 6, provisional), for
+#     what people do by hand;
 #   - with --all: images that a test suite made (label ruum.test) and pushed to its own registry on
-#     127.0.0.1:<port>, when no container publishes that port any more. `docker rmi` without
-#     force: an image in use stays;
+#     127.0.0.1:<port>, when no container publishes that port any more and the image is older
+#     than every run that is alive: its repository holds a UUIDv7, which has the time in it.
+#     `docker rmi` without force: an image in use stays;
 #   - with --all: build cache that nobody used for a week (it is only a cache).
 # It never removes the Postgres, SpiceDB and data cluster of a key (label ruum.buildbox=agent):
 # `run.sh <key> --stop` does that. Test containers without a run label (made by hand, or before
@@ -55,6 +57,23 @@ read_list() { # read_list COMMAND...: $LIST; a failed read is an error, never an
   LIST="$("$@" 2>/dev/null)" || { say "cannot read: ${*:1:3}"; failed=1; LIST=""; return 1; }
 }
 
+# oldest_live: when the oldest run that is alive began (seconds; now, when there is none). run.sh
+# writes the files at the start of a run; one of an older run.sh writes only the PID.
+oldest_live() {
+  local f at oldest
+  oldest="$(date +%s)"
+  for f in "$HOME"/w/.*.run "$HOME"/w/.*.pid; do
+    [[ -s "$f" ]] || continue
+    case "$f" in
+      *.run) run_live "$(cat "$f")" || continue ;;
+      *) kill -0 -- "-$(cat "$f")" 2>/dev/null || continue ;;
+    esac
+    at="$(stat -c %Y "$f" 2>/dev/null)" || at=0 # not readable: older than everything
+    ((at >= oldest)) || oldest="$at"
+  done
+  printf '%s\n' "$oldest"
+}
+
 # One sweep at a time; a second one has nothing to add.
 if [[ -z "$only" ]]; then
   mkdir -p "$HOME/w"
@@ -92,12 +111,15 @@ fi
 
 # Anonymous volumes without a container.
 now="$(date +%s)"
+live_since="$(oldest_live)"
 if read_list docker volume ls -q --filter dangling=true --filter label=com.docker.volume.anonymous; then
   for v in $LIST; do
     [[ "$v" =~ ^[0-9a-f]{64}$ ]] || continue
-    made="$(docker volume inspect -f '{{.CreatedAt}}' "$v" 2>/dev/null)" || { unread "volume $v"; continue; }
+    made="$(docker volume inspect -f "{{.CreatedAt}} {{index .Labels \"$RUN_LABEL\"}}" "$v" 2>/dev/null)" || { unread "volume $v"; continue; }
+    read -r made run <<<"$made"
+    [[ -z "$run" ]] || continue # a run made it by name: above
     made="$(date -d "$made" +%s 2>/dev/null)" || { unread "the age of volume $v"; continue; }
-    ((now - made >= hours * 3600)) || continue
+    ((now - made >= hours * 3600 && made < live_since)) || continue
     gone "anonymous volume ${v:0:12} without a container" docker volume rm "$v"
   done
 fi
@@ -124,8 +146,10 @@ if [[ -n "$all" ]] && read_list docker images -aq --no-trunc --filter label=ruum
     [[ $readable == 1 ]] || { say "cannot read the ports in use: the images stay"; failed=1; names=""; }
     gone_names=()
     while read -r ref; do
-      [[ "$ref" =~ ^127\.0\.0\.1:([0-9]+)/ ]] || continue
-      [[ "$ports" == *" ${BASH_REMATCH[1]} "* ]] || gone_names+=("$ref")
+      [[ "$ref" =~ ^127\.0\.0\.1:([0-9]+)/[^@]*/([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}(:|@) ]] || continue
+      [[ "$ports" != *" ${BASH_REMATCH[1]} "* ]] || continue
+      ((16#${BASH_REMATCH[2]}${BASH_REMATCH[3]} / 1000 < live_since)) || continue
+      gone_names+=("$ref")
     done <<<"$names"
     n=${#gone_names[@]}
     if [[ $n != 0 && -n "$dry" ]]; then say "would remove $n image names of test registries that are gone"
