@@ -24,6 +24,11 @@
 # tests/report-replicas.sh tests it offline with a fake kubectl and curl. Step 2 needs the
 # gateway's credential for the core's report routes (Secret ruum/ruum-gateway-telemetry, card
 # REPORT-5): without it the session answers 503 ("no gateway credential for reports").
+# No edge is in front of a port-forward, so the check does the edge's part: every request has an
+# X-Forwarded-For with the test address 192.0.2.1 (TEST-NET-1, RFC 5737: nobody's address). So the
+# handoffs count in the bucket of that address, and the gateway does not log its warning of a
+# proxy without a usable X-Forwarded-For; on staging that warning then means real traffic
+# (ops/report-edge-check.sh fails on it; card REPORT-6, backlog T-348).
 # The state, the code, the report cookie and the CSRF token go to curl on stdin (-K -), never in
 # a process's arguments, and live in variables that no child process inherits (`local +x`;
 # Kimi review of REPORT-5).
@@ -32,6 +37,7 @@ PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
 secret() { grep -E "^$1=" "$SECRETS" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
 HOST="${RUUM_REPORT_HOST:-$(secret STG_SMOKE_REPORT_HOST)}"
+CLIENT=192.0.2.1
 failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
@@ -91,22 +97,22 @@ plain() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
 # handoff PORT STATE [DEST]: the status and Location header of a handoff (headers in $WORK/h).
 # printf is a builtin: the URL with the state reaches curl on stdin only.
 handoff() {
-  printf 'url = "http://127.0.0.1:%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Host: %s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: %s"\n' \
-    "$1" "$2" "$HOST" "${3:-document}" |
+  printf 'url = "http://127.0.0.1:%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Host: %s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: %s"\nheader = "X-Forwarded-For: %s"\n' \
+    "$1" "$2" "$HOST" "${3:-document}" "$CLIENT" |
     curl -s -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 20 -K -
 }
 
 # session PORT STATE CODE BODY HEADERS: createReportSession with the state cookie; the status.
 session() {
-  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/session"\nheader = "Host: %s"\nheader = "Origin: https://%s"\nheader = "Content-Type: application/json"\nheader = "Cookie: __Host-ruum_report_state=%s"\ndata = "{\\"code\\":\\"%s\\",\\"state\\":\\"%s\\"}"\n' \
-    "$1" "$PUBLIC" "$PUBLIC" "$2" "$3" "$2" |
+  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/session"\nheader = "Host: %s"\nheader = "X-Forwarded-For: %s"\nheader = "Origin: https://%s"\nheader = "Content-Type: application/json"\nheader = "Cookie: __Host-ruum_report_state=%s"\ndata = "{\\"code\\":\\"%s\\",\\"state\\":\\"%s\\"}"\n' \
+    "$1" "$PUBLIC" "$CLIENT" "$PUBLIC" "$2" "$3" "$2" |
     curl -s -o "$4" -D "$5" -w '%{http_code}' --max-time 20 -K -
 }
 
 # preview PORT COOKIE CSRF: the preview with a report session; the status.
 preview() {
-  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/preview"\nheader = "Host: %s"\nheader = "Origin: https://%s"\nheader = "Ruum-Report-Csrf: %s"\nheader = "Cookie: __Host-ruum_report=%s"\n' \
-    "$1" "$PUBLIC" "$PUBLIC" "$3" "$2" |
+  printf 'url = "http://127.0.0.1:%s/.ruum-report/v1/preview"\nheader = "Host: %s"\nheader = "X-Forwarded-For: %s"\nheader = "Origin: https://%s"\nheader = "Ruum-Report-Csrf: %s"\nheader = "Cookie: __Host-ruum_report=%s"\n' \
+    "$1" "$PUBLIC" "$CLIENT" "$PUBLIC" "$3" "$2" |
     curl -s -o /dev/null -w '%{http_code}' --max-time 30 -K -
 }
 

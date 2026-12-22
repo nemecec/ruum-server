@@ -5,7 +5,8 @@
 # gateway's credential fails (staging 2026-12-20, card REPORT-5); a frame that gets a code fails;
 # fewer than two ready pods fail; no code, cookie or token is printed; no state, code, cookie or
 # token is in a curl's arguments or (with the names exported by the caller) in its environment
-# (Kimi review of REPORT-5); no host SKIPs.
+# (Kimi review of REPORT-5); every request has the X-Forwarded-For of the test address (card
+# REPORT-6); no host SKIPs.
 # Exit 1 on any failure; prints ok/FAIL per check.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,6 +64,7 @@ while [[ \$# -gt 0 ]]; do
   esac
 done
 mode="\$(cat "$TMP/mode")"
+[[ "\$headers" == *"X-Forwarded-For: 192.0.2.1"\$'\n'* ]] && echo with >>"$TMP/xff" || echo "without: \${url%%\?*}" >>"$TMP/xff"
 port="\${url#http://127.0.0.1:}"; port="\${port%%/*}"
 scope=shared; [[ "\$mode" == perpod ]] && scope="\$port"
 mkdir -p "$TMP/codes/\$scope"
@@ -96,7 +98,7 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl"
 
 run() {
   rc=0
-  rm -rf "$TMP/codes" "$TMP/argv" "$TMP/env"
+  rm -rf "$TMP/codes" "$TMP/argv" "$TMP/env" "$TMP/xff"
   out="$(PATH="$TMP/bin:$PATH" RUUM_REPORT_HOST=board.plaza.apps.staging.ruumapps.net \
     RUUM_SECRETS_FILE=/nonexistent bash "$CHECK" 2>&1)" || rc=$?
 }
@@ -109,6 +111,10 @@ run
 has "PASS gw-a -> gw-b: handoff, session and preview across the two pods" "the order A then B is checked"
 has "PASS gw-b -> gw-a: handoff, session and preview across the two pods" "the order B then A is checked"
 has "PASS a handoff from a frame answers 400" "the frame is checked"
+# Card REPORT-6 (backlog T-348): 4 requests of each order and the frame, each with the test address.
+[[ "$(grep -c '^with$' "$TMP/xff")" == 9 ]] && ! grep -q '^without' "$TMP/xff" &&
+  ok "report-replicas: every request has the X-Forwarded-For of the test address" ||
+  bad "report-replicas: requests without the test address: $(sort "$TMP/xff" | uniq -c)"
 [[ "$out" != *code[0-9]* && "$out" != *sessvalue42* && "$out" != *csrfvalue42* ]] &&
   ok "report-replicas: no code, cookie or token in the output" || bad "report-replicas: a value is printed: $out"
 # The values: the state (48 hex digits), a code, the session cookie, the CSRF token.

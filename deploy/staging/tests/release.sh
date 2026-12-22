@@ -112,7 +112,7 @@ cat >"$TMP/steps/status.sh" <<'EOF'
 printf 'status.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 case "$1" in
   --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null ||
-    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\n'
+    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n'
     exit 0 ;;
   --netpol) exit "$(cat "$FAKE_STATE/netpol-rc" 2>/dev/null || echo 0)" ;;
 esac
@@ -846,7 +846,7 @@ release ops/x
 code 1 "a failed runtime API probe stops the release (card RT-DEPLOY: fail closed)"
 has "FAIL the copied token from another pod" "shows the failed runtime API probe"
 setup rtapiblocked
-printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the binding path\nruntime-api-check: all checks passed (binding path BLOCKED)\nreport replicas: all checks passed\n' >"$S/checks-out"
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the binding path\nruntime-api-check: all checks passed (binding path BLOCKED)\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
 release ops/x
 code 0 "a runtime API check with the binding path BLOCKED (before the person's step) lets the release go on"
 has "the runtime API's binding path was not tested" "warns that the binding path was not tested"
@@ -858,10 +858,28 @@ release ops/x
 code 1 "a report replicas check that did not finish (no success line) stops the release (backlog T-326)"
 has "no line matching ^(report replicas: all checks passed" "names the missing report replicas line"
 setup replicasskip
-printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nSKIP report replicas: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app\n' >"$S/checks-out"
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nSKIP report replicas: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app\nSKIP report edge: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app\n' >"$S/checks-out"
 release ops/x
 code 0 "a report replicas check that SKIPs without a report host lets the release go on"
 has "the report handoff across the gateway pods was not tested" "warns that the report handoff was not tested"
+has "the X-Forwarded-For of a report request through the edge was not tested" "warns that the edge's X-Forwarded-For was not tested"
+# Card REPORT-6 (backlog T-348): the report edge check must pass and finish.
+edge_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\nreport replicas: all checks passed\n'
+setup edgemissing
+printf "$edge_base" >"$S/checks-out"
+release ops/x
+code 1 "a report edge check that did not finish (no success line) stops the release (backlog T-348)"
+has "no line matching ^(report edge: all checks passed" "names the missing report edge line"
+setup edgewarning
+printf "${edge_base}FAIL report edge: gw-a logged 1 times that a report request came without a usable X-Forwarded-For\nreport edge: FAILED\n" >"$S/checks-out"
+release ops/x
+code 1 "the gateway's warning of a report request without a usable X-Forwarded-For stops the release"
+has "FAIL report edge: gw-a logged 1 times" "shows the report edge failure"
+setup edgeunread
+printf "${edge_base}ERROR report edge: could not read the log of gw-a: i/o timeout (a cluster read, not a check result)\nreport edge: INCOMPLETE\n" >"$S/checks-out"
+release ops/x
+code 1 "a report edge check that could not read a log stops the release"
+has "could not read the cluster" "says that it is a cluster read, not a check result"
 setup rtapiskip
 printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed (binding BLOCKED)\n' >"$S/checks-out"
 release ops/x

@@ -15,7 +15,9 @@
 #                                       headers of the edge (ops/report-headers-check.sh, backlog
 #                                       T-242: /report, /r, /.ruum-report/*, the site-wide header),
 #                                       and the report handoff across the two gateway pods
-#                                       (ops/report-replicas-check.sh, backlog T-326)
+#                                       (ops/report-replicas-check.sh, backlog T-326), and a
+#                                       report request through the edge that the gateway counts by
+#                                       its client address (ops/report-edge-check.sh, backlog T-348)
 #   deploy/staging/status.sh --netpol   only the network policy probe (ops/netpol-probe.sh; not
 #                                       read-only: a temporary namespace and ephemeral containers)
 set -euo pipefail
@@ -61,4 +63,8 @@ if [[ "${1:-}" == --checks ]]; then
   # is the host of a public live app (a host name, not a secret); without it the check SKIPs.
   bash "$STG_HERE/tool.sh" env RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)" \
     bash "$STG_HERE/ops/report-replicas-check.sh" || true
+  # A report request through the edge has a usable X-Forwarded-For (card REPORT-6, backlog T-348):
+  # last, so a warning that any check above caused in the gateway's log fails it too.
+  bash "$STG_HERE/tool.sh" env RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)" \
+    bash "$STG_HERE/ops/report-edge-check.sh" || true
 fi
