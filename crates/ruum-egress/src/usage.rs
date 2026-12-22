@@ -26,9 +26,27 @@ struct Counts {
     denied: u64,
 }
 
-#[derive(Default)]
+/// The room for counters: in all, per tenant, and what a tenant gets in any case.
+#[derive(Clone, Copy)]
+struct Room {
+    all: usize,
+    tenant: usize,
+    reserved: usize,
+}
+
 pub struct Usage {
     inner: Mutex<Inner>,
+    room: Room,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Usage::with_room(Room {
+            all: MAX_ENTRIES,
+            tenant: MAX_TENANT_ENTRIES,
+            reserved: RESERVED_ENTRIES,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +71,13 @@ impl Usage {
         Usage::default()
     }
 
+    fn with_room(room: Room) -> Usage {
+        Usage {
+            inner: Mutex::default(),
+            room,
+        }
+    }
+
     fn with(&self, id: &WorkloadIdentity, f: impl FnOnce(Option<&mut Counts>, &mut ByteCounts)) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Inner {
@@ -64,8 +89,8 @@ impl Usage {
         let key = (*id, hour_now());
         if !map.contains_key(&key) {
             let mine = held.entry(id.tenant).or_default();
-            if *mine >= MAX_TENANT_ENTRIES
-                || (map.len() >= MAX_ENTRIES && *mine >= RESERVED_ENTRIES)
+            if *mine >= self.room.tenant
+                || (map.len() >= self.room.all && *mine >= self.room.reserved)
             {
                 f(None, overflow);
                 return;
@@ -195,18 +220,36 @@ mod tests {
         assert_eq!(up(&u.next_batch(Some(second.id))), 0);
     }
 
-    /// One tenant with many workloads leaves room for the others.
+    /// One tenant with many workloads leaves room for the others, also when the counters are
+    /// full; what it is over goes to the overflow, never to another tenant.
     #[test]
     fn a_tenant_has_a_share_of_the_counters() {
-        let u = Usage::new();
+        let u = Usage::with_room(Room {
+            all: 3,
+            tenant: 3,
+            reserved: 2,
+        });
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        for _ in 0..MAX_TENANT_ENTRIES + 1 {
+        for _ in 0..4 {
             u.add_bytes(&identity(a), 1, 0);
         }
-        u.add_bytes(&identity(b), 3, 0);
-        let report = u.drain();
-        assert_eq!(report.entries.len(), MAX_TENANT_ENTRIES + 1);
-        assert_eq!(report.overflow.bytes_up, 1);
-        assert!(report.entries.iter().any(|e| e.identity.tenant == b));
+        for _ in 0..3 {
+            u.add_bytes(&identity(b), 10, 0);
+        }
+        let batch = u.next_batch(None);
+        let of = |t| {
+            let mine = batch
+                .report
+                .entries
+                .iter()
+                .filter(|e| e.identity.tenant == t);
+            mine.map(|e| e.bytes_up).sum::<u64>()
+        };
+        assert_eq!((of(a), of(b)), (3, 20));
+        assert_eq!(batch.report.overflow.bytes_up, 11);
+        assert_eq!(u.next_batch(None), batch);
+        // The next batch has room again.
+        u.add_bytes(&identity(a), 1, 0);
+        assert_eq!(up(&u.next_batch(Some(batch.id))), 1);
     }
 }

@@ -1,10 +1,11 @@
 //! The Postgres [`UsageStore`] (migration 0051).
 
 use super::Meter;
-use super::requests::SlotCounts;
+use super::requests::{SlotCounts, SlotHour, merge};
+use super::runtime::RunUse;
 use super::store::{
-    BATCH_MEMORY, Batch, Counter, EventRow, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, SpaceLock,
-    Suspension, Totals, UsageStore,
+    BATCH_MEMORY, Batch, Counter, EventRow, Payer, RUN_MEMORY, SLOT_MEMORY, SNAPSHOT_LEASE,
+    SpaceLock, Suspension, Totals, UsageStore,
 };
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};
@@ -22,6 +23,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const STATEMENT_LIMIT: Duration = Duration::from_secs(30);
 /// The class of the advisory locks of [`UsageStore::lock_space`] (the second key is the space).
 const SPACE_LOCK: i32 = 7_262_408;
+/// The class of the locks of the cumulative counts (slots and runs) of a space: what is new is
+/// read and then written.
+const COUNTS_LOCK: i32 = 7_262_409;
 
 pub struct PgUsageStore {
     pool: PgPool,
@@ -35,6 +39,21 @@ impl PgUsageStore {
     async fn tenant_tx(&self, tenant: TenantId) -> Result<Transaction<'static, Postgres>> {
         crate::db_pool::begin_tenant_with_timeout(&self.pool, tenant, STATEMENT_LIMIT, LOCK_WAIT)
             .await
+    }
+
+    /// A transaction that holds the lock `class` of the space until it ends.
+    async fn locked_tx(
+        &self,
+        tenant: TenantId,
+        class: i32,
+    ) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.tenant_tx(tenant).await?;
+        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(class)
+            .bind(tenant.0.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
     }
 
     /// A transaction of a platform job (row-level security lets it see every tenant).
@@ -120,6 +139,31 @@ async fn add_counters(
             .bind(&quantities)
             .execute(&mut **tx)
             .await?;
+    }
+    Ok(())
+}
+
+/// Lowers request counters of `tenant` by the (negative) changes: requests that belong to an
+/// earlier hour.
+async fn take_requests(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: TenantId,
+    changes: &BTreeMap<Counter, i64>,
+) -> Result<()> {
+    for (c, n) in changes {
+        sqlx::query(
+            "update app_usage_hours set quantity = greatest(quantity + $5, 0), \
+               updated_at = now() \
+             where tenant_id = $1 and hour = $2 and app_node_id = $3 and meter = $4 \
+               and charged = 'app'",
+        )
+        .bind(tenant)
+        .bind(c.hour)
+        .bind(c.app.0)
+        .bind(c.meter.as_str())
+        .bind(*n)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }
@@ -277,54 +321,88 @@ impl UsageStore for PgUsageStore {
     }
 
     async fn add_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<()> {
-        let mut tx = self.tenant_tx(tenant).await?;
-        let mut added: BTreeMap<Counter, i64> = BTreeMap::new();
-        for (k, requests) in slots {
-            sqlx::query(
-                "insert into app_usage_slots (tenant_id, deployment_id, gateway_id, slot_at) \
-                 values ($1, $2, $3, $4) on conflict do nothing",
-            )
-            .bind(tenant)
-            .bind(k.deployment)
-            .bind(k.gateway)
-            .bind(k.slot_at)
-            .execute(&mut *tx)
-            .await?;
-            // The row lock holds until the counters are written: another replica with the same
-            // slot sees what this one counted.
-            let seen: i64 = sqlx::query_scalar(
-                "select requests from app_usage_slots where tenant_id = $1 \
-                 and deployment_id = $2 and gateway_id = $3 and slot_at = $4 for update",
-            )
-            .bind(tenant)
-            .bind(k.deployment)
-            .bind(k.gateway)
-            .bind(k.slot_at)
-            .fetch_one(&mut *tx)
-            .await?;
-            let new = requests.saturating_sub(seen);
-            if new <= 0 {
+        let mut tx = self.locked_tx(tenant, COUNTS_LOCK).await?;
+        let mut change: BTreeMap<Counter, i64> = BTreeMap::new();
+        let all: Vec<(&SlotHour, &i64)> = slots.iter().collect();
+        // The map is sorted by slot first, so the hours of a slot stand together.
+        for hours in all.chunk_by(|a, b| a.0.same_slot(b.0)) {
+            let Some((k, _)) = hours.first() else {
                 continue;
-            }
-            sqlx::query(
-                "update app_usage_slots set requests = $5 where tenant_id = $1 \
+            };
+            let rows: Vec<(OffsetDateTime, i64)> = sqlx::query_as(
+                "select hour, requests from app_usage_slots where tenant_id = $1 \
                  and deployment_id = $2 and gateway_id = $3 and slot_at = $4",
             )
             .bind(tenant)
             .bind(k.deployment)
             .bind(k.gateway)
             .bind(k.slot_at)
-            .bind(*requests)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut known: BTreeMap<OffsetDateTime, i64> = rows.into_iter().collect();
+            for (hour, n) in merge(&mut known, hours.iter().map(|(k, n)| (k.hour, **n))) {
+                let c = Counter {
+                    hour,
+                    app: k.app,
+                    meter: Meter::Requests,
+                    payer: Payer::App,
+                };
+                let v = change.entry(c).or_insert(0);
+                *v = v.saturating_add(n);
+            }
+            let (at, counts): (Vec<OffsetDateTime>, Vec<i64>) = known.into_iter().unzip();
+            sqlx::query(
+                "insert into app_usage_slots \
+                   (tenant_id, deployment_id, gateway_id, slot_at, hour, requests) \
+                 select $1, $2, $3, $4, v.hour, v.requests \
+                 from unnest($5::timestamptz[], $6::bigint[]) as v (hour, requests) \
+                 on conflict (tenant_id, deployment_id, gateway_id, slot_at, hour) \
+                 do update set requests = excluded.requests",
+            )
+            .bind(tenant)
+            .bind(k.deployment)
+            .bind(k.gateway)
+            .bind(k.slot_at)
+            .bind(&at)
+            .bind(&counts)
             .execute(&mut *tx)
             .await?;
-            let c = Counter {
-                hour: k.hour,
-                app: k.app,
-                meter: Meter::Requests,
-                payer: Payer::App,
-            };
-            let v = added.entry(c).or_insert(0);
-            *v = v.saturating_add(new);
+        }
+        let (more, less) = change.into_iter().partition(|(_, n)| *n > 0);
+        add_counters(&mut tx, tenant, &more).await?;
+        take_requests(&mut tx, tenant, &less).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn add_runs(&self, tenant: TenantId, runs: &[RunUse]) -> Result<()> {
+        let mut tx = self.locked_tx(tenant, COUNTS_LOCK).await?;
+        let mut added: BTreeMap<Counter, i64> = BTreeMap::new();
+        for r in runs {
+            let counted: Option<i64> = sqlx::query_scalar(
+                "select seconds from app_usage_runs \
+                 where tenant_id = $1 and instance_id = $2 and run_started = $3",
+            )
+            .bind(tenant)
+            .bind(r.instance.0)
+            .bind(r.started)
+            .fetch_optional(&mut *tx)
+            .await?;
+            r.count_after(counted.unwrap_or(0), &mut added);
+            sqlx::query(
+                "insert into app_usage_runs as u \
+                   (tenant_id, instance_id, run_started, seconds, last_at) \
+                 values ($1, $2, $3, $4, $5) on conflict (tenant_id, instance_id, run_started) \
+                 do update set seconds = greatest(u.seconds, excluded.seconds), \
+                   last_at = greatest(u.last_at, excluded.last_at)",
+            )
+            .bind(tenant)
+            .bind(r.instance.0)
+            .bind(r.started)
+            .bind(r.so_far.seconds)
+            .bind(r.so_far.until)
+            .execute(&mut *tx)
+            .await?;
         }
         add_counters(&mut tx, tenant, &added).await?;
         tx.commit().await?;
@@ -336,45 +414,48 @@ impl UsageStore for PgUsageStore {
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<Uuid>> {
+        let claim = Uuid::now_v7();
         let mut tx = self.tenant_tx(tenant).await?;
         let n = sqlx::query(
-            "insert into app_storage_days as d (tenant_id, day, claimed_at) values ($1, $2, $3) \
-             on conflict (tenant_id, day) do update set claimed_at = excluded.claimed_at \
-               where d.measured_at is null and d.claimed_at <= $4",
+            "insert into app_storage_days as d (tenant_id, day, claim, claimed_at) \
+             values ($1, $2, $3, $4) on conflict (tenant_id, day) \
+             do update set claim = excluded.claim, claimed_at = excluded.claimed_at \
+               where d.measured_at is null and d.claimed_at <= $5",
         )
         .bind(tenant)
         .bind(day)
+        .bind(claim)
         .bind(now)
         .bind(now - SNAPSHOT_LEASE)
         .execute(&mut *tx)
         .await?
         .rows_affected();
         tx.commit().await?;
-        Ok(n == 1)
+        Ok((n == 1).then_some(claim))
     }
 
     async fn put_storage_day(
         &self,
         tenant: TenantId,
         day: Date,
+        claim: Uuid,
         bytes: i64,
-        now: OffsetDateTime,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut tx = self.tenant_tx(tenant).await?;
-        sqlx::query(
-            "insert into app_storage_days (tenant_id, day, claimed_at, measured_at, bytes) \
-             values ($1, $2, $3, $3, $4) on conflict (tenant_id, day) \
-             do update set measured_at = excluded.measured_at, bytes = excluded.bytes",
+        let n = sqlx::query(
+            "update app_storage_days set measured_at = now(), bytes = $4 \
+             where tenant_id = $1 and day = $2 and claim = $3 and measured_at is null",
         )
         .bind(tenant)
         .bind(day)
-        .bind(now)
+        .bind(claim)
         .bind(bytes.max(0))
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(())
+        Ok(n == 1)
     }
 
     async fn storage_bytes(&self, tenant: TenantId) -> Result<Option<i64>> {
@@ -391,14 +472,8 @@ impl UsageStore for PgUsageStore {
     }
 
     async fn lock_space(&self, tenant: TenantId) -> Result<SpaceLock> {
-        let mut tx = self.tenant_tx(tenant).await?;
-        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
-            .bind(SPACE_LOCK)
-            .bind(tenant.0.to_string())
-            .execute(&mut *tx)
-            .await?;
         // Dropping the transaction ends it, and the lock with it.
-        Ok(Box::new(tx))
+        Ok(Box::new(self.locked_tx(tenant, SPACE_LOCK).await?))
     }
 
     async fn suspensions(&self) -> Result<Vec<Suspension>> {
@@ -455,7 +530,12 @@ impl UsageStore for PgUsageStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        let runs = sqlx::query("delete from app_usage_runs where last_at < $1")
+            .bind(now - RUN_MEMORY)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         tx.commit().await?;
-        Ok(batches + slots)
+        Ok(batches + slots + runs)
     }
 }

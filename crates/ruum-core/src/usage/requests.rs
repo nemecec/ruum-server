@@ -1,9 +1,10 @@
 //! Requests through the gateway (card I-8). The gateways report, about every 5 seconds, how many
 //! requests each live deployment got in a counting slot **so far** (`GatewayMetricSlot`, card
 //! W-3c). [`RequestCounts`] keeps the highest report per slot and hour in memory, and the store
-//! remembers per slot what it has counted ([`super::store::UsageStore::add_slots`]). It adds only
-//! the difference, to the hour in which the core got the report. So a report that comes again,
-//! to any replica, adds nothing; and the next report of a slot makes up for a lost one.
+//! remembers per slot and hour what it has counted ([`super::store::UsageStore::add_slots`]). It
+//! adds only the difference, to the hour in which the core got the report. So a report that
+//! comes again, or late, to any replica counts once and in its own hour; and the next report of
+//! a slot makes up for a lost one.
 //!
 //! The automatic rollback reads the same reports with rules of its own (only the current live
 //! deployment, frozen watch windows). The meter does not: the requests of a deployment that was
@@ -30,6 +31,44 @@ pub struct SlotHour {
 
 /// The highest count of each slot and hour.
 pub type SlotCounts = BTreeMap<SlotHour, i64>;
+
+impl SlotHour {
+    /// The same slot, whatever the hour.
+    pub(super) fn same_slot(&self, o: &SlotHour) -> bool {
+        (self.deployment, self.gateway, self.slot_at) == (o.deployment, o.gateway, o.slot_at)
+    }
+}
+
+/// How the counters of a slot's hours change when the reports `new` (hour, count) come to the
+/// highest counts `known` per hour, which become the new highest ones. An hour has the requests
+/// above the highest count of the hours before it. So a report of an earlier hour that comes
+/// late takes its part from the later hour (a negative change), and the sum never changes with
+/// the order (Kimi review 2 of I-8, finding 2).
+pub(super) fn merge(
+    known: &mut BTreeMap<OffsetDateTime, i64>,
+    new: impl IntoIterator<Item = (OffsetDateTime, i64)>,
+) -> BTreeMap<OffsetDateTime, i64> {
+    fn parts(counts: &BTreeMap<OffsetDateTime, i64>) -> BTreeMap<OffsetDateTime, i64> {
+        let mut top = 0;
+        let mut out = BTreeMap::new();
+        for (hour, n) in counts {
+            out.insert(*hour, (n - top).max(0));
+            top = top.max(*n);
+        }
+        out
+    }
+    let before = parts(known);
+    for (hour, n) in new {
+        let v = known.entry(hour).or_insert(0);
+        *v = (*v).max(n);
+    }
+    let mut change = parts(known);
+    for (hour, n) in &mut change {
+        *n -= before.get(hour).copied().unwrap_or(0);
+    }
+    change.retain(|_, n| *n != 0);
+    change
+}
 
 #[derive(Default)]
 struct Waiting {

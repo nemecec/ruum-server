@@ -221,8 +221,11 @@ impl World {
 
     /// Another server replica: its own memory, the same stores.
     fn replica(&self) -> UsageService {
-        let parts = UsageParts::new(self.parts.store.clone());
-        UsageService::new(parts, self.s.apps.clone())
+        self.replica_on(self.parts.store.clone())
+    }
+
+    fn replica_on(&self, store: Arc<dyn UsageStore>) -> UsageService {
+        UsageService::new(UsageParts::new(store), self.s.apps.clone())
     }
 }
 
@@ -280,6 +283,7 @@ async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
     let run = |d: &DeploymentRow, secs| RuntimeUsage::Instance {
         identity: identity(d),
         instance: InstanceId::new(),
+        run_started: crate::now() - Duration::from_secs(secs),
         ran: Duration::from_secs(secs),
         memory_bytes: 64 << 20,
     };
@@ -471,14 +475,24 @@ async fn caps_stop_previews_first(store: Arc<dyn UsageStore>) {
             .no_sums
             .store(on, std::sync::atomic::Ordering::SeqCst)
     };
-    let parts = UsageParts::new(faulty.clone());
-    let again = UsageService::new(parts, w.s.apps.clone()).with_caps(caps);
+    let again = w.replica_on(faulty.clone()).with_caps(caps);
     no_sums(true);
     again.first_check().await.unwrap();
     assert!(again.stops(tenant, Environment::Live));
     assert!(!again.stops(other.tenant, Environment::Live));
     assert_eq!(w.status(&space, app).await, suspended);
     assert_eq!(w.parts.store.suspensions().await.unwrap().len(), 2);
+    // The same when its first read of the suspensions fails too. When they cannot be read at
+    // all, it does not start.
+    for (faults, starts) in [(1, true), (2, false)] {
+        let once = w.replica_on(faulty.clone()).with_caps(caps);
+        faulty
+            .no_marks
+            .store(faults, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(once.first_check().await.is_ok(), starts);
+        assert_eq!(once.stops(tenant, Environment::Live), starts);
+    }
+    assert_eq!(w.status(&space, app).await, suspended);
     // Then it finds the same and changes nothing.
     no_sums(false);
     again.enforce(now).await.unwrap();
@@ -544,6 +558,52 @@ async fn opposite_changes_leave_no_app_behind(store: Arc<dyn UsageStore>) {
     assert_eq!(w.status(&space, app).await.0, ProviderState::Ready);
 }
 
+/// A run counts while it goes on, so a cap stops an app that never scales to zero. Its end adds
+/// only the rest, also when an answer of the store was lost.
+async fn a_run_counts_before_it_ends(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let space = w.space("long").await;
+    let app = w.app(&space, "garden").await;
+    let live = w
+        .deploy(&space.ctx(), app, Environment::Live, "node22")
+        .await;
+    let i = w.start(&live).await;
+    let lossy = UsageParts {
+        store: Faulty::new(w.parts.store.clone(), 1),
+        ..w.parts.clone()
+    };
+    let service = UsageService::new(lossy, w.s.apps.clone()).with_caps(|_| UsageCaps {
+        space: MeterCaps {
+            instance_seconds: Some(2),
+            ..MeterCaps::OFF
+        },
+        ..UsageCaps::OFF
+    });
+    let used = async || {
+        let now = crate::now();
+        let store = &w.parts.store;
+        let (from, to) = (
+            now - time::Duration::days(1),
+            now + time::Duration::hours(1),
+        );
+        let t = store.totals(space.tenant, from, to).await.unwrap();
+        t.get(Meter::InstanceSeconds)
+    };
+    // The sweep of the driver looks at the running instance.
+    assert!(!w.stopped(space.tenant, i).await);
+    service.flush().await;
+    service.flush().await;
+    assert_eq!(used().await, 1, "it runs, and counts once");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!w.stopped(space.tenant, i).await);
+    service.pass(crate::now()).await;
+    assert!(w.stopped(space.tenant, i).await, "the cap stops it");
+    let before = used().await;
+    assert!(before >= 2);
+    service.flush().await;
+    assert!(used().await <= before + 1, "the end adds only the rest");
+}
+
 /// The gateways' reports count for the live deployments of the app that they name, also for a
 /// replaced one; a preview, or an app of another space, charges nobody. A report that comes
 /// again, also to another replica, adds nothing.
@@ -603,6 +663,7 @@ async fn requests_of_live_deployments_count(store: Arc<dyn UsageStore>) {
 }
 
 both!(
+    a_run_counts_before_it_ends,
     opposite_changes_leave_no_app_behind,
     requests_of_live_deployments_count,
     workloads_are_charged,

@@ -1569,12 +1569,13 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
 (an undercount).
 
 - **Sources**: the runtime driver and the builder (`RuntimeMeter`: live to the app, previews and
-  builds to the deployer of the deployment), the egress proxy (`POST /v1/usage/batches`, both
+  builds to the deployer of the deployment; a run counts while it goes on, and `app_usage_runs`
+  keeps what is counted of it), the egress proxy (`POST /v1/usage/batches`, both
   directions: the proxy repeats a batch until the core confirms it, and its ID makes it count
   once), the telemetry pipeline, migrations and certificates. Requests come from the counts that
   the gateways report to the core already (card W-3c; live deployments only, also replaced
-  ones): `app_usage_slots` keeps the highest count of each gateway slot, and only the difference
-  is added, to the hour of the report. Storage is one
+  ones): `app_usage_slots` keeps the highest count of each gateway slot and hour, and only the
+  difference is added, to the hour of the report. Storage is one
   measurement a day per space (`app_storage_days`: static objects, images, kept archives), because
   the static objects are shared by content between the apps of a space.
 - **`Usage.apps`** of `getLimits` is the current month (UTC), a few minutes behind.

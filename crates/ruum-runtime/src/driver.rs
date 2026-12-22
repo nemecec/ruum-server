@@ -2139,6 +2139,8 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
     inner.usage.record(RuntimeUsage::Instance {
         identity: inst.identity,
         instance: inst.id,
+        // This driver sends one record per run, so the time only has to name the run.
+        run_started: OffsetDateTime::now_utc() - ran,
         ran,
         memory_bytes: inst.limits.memory_bytes,
     });

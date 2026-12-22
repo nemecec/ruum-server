@@ -1508,13 +1508,30 @@ impl Inner {
     }
 
     fn record_usage(&self, rec: &Record) {
-        let ran = (pod::now_ms() - rec.run_started_ms).max(1) as u64;
         self.usage.record(RuntimeUsage::Instance {
             identity: rec.identity,
             instance: rec.instance,
-            ran: Duration::from_millis(ran),
+            run_started: pod::from_ms(rec.run_started_ms),
+            ran: Self::ran(rec),
             memory_bytes: rec.limits.memory_bytes,
         });
+    }
+
+    /// The time of a run so far (card I-8): the sweep of every process sees each running
+    /// sandbox, and the meter counts each second once.
+    fn record_running(&self, rec: &Record) {
+        self.usage.record(RuntimeUsage::Running {
+            identity: rec.identity,
+            instance: rec.instance,
+            run_started: pod::from_ms(rec.run_started_ms),
+            ran: Self::ran(rec),
+            memory_bytes: rec.limits.memory_bytes,
+        });
+    }
+
+    fn ran(rec: &Record) -> Duration {
+        let ms = pod::now_ms().saturating_sub(rec.run_started_ms).max(1);
+        Duration::from_millis(ms as u64)
     }
 
     /// Ends the current run: the record moves to `to` (only if nobody changed it), and the
@@ -2037,6 +2054,7 @@ impl Inner {
                                 .expect("addrs lock")
                                 .insert(id, (rec.run, ip.clone(), port));
                         }
+                        self.record_running(&rec);
                         let health = self.health(&rec, ready, started);
                         return Ok(self.status_of(&rec, health));
                     }
