@@ -61,7 +61,8 @@ pub const MAX_ANSWER_BYTES: usize = 10 * 1024 * 1024;
 /// How often `done` is sent before the scheduler gives up.
 const DONE_TRIES: u32 = 4;
 /// The longest wait for one connection. Shorter than TCP waits before it sends its first packet
-/// again, so a try never reaches a sandbox that got the address after the core's answer.
+/// again, so a late packet of a try does not reach a sandbox that got the address later. The moment
+/// between the core's answer and the connection stays (see the module docs).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
 /// How long the core may take to answer `start`, `address` and `alive`.
 const ASK_TIMEOUT: Duration = CORE_TIMEOUT.saturating_mul(2);
@@ -205,7 +206,9 @@ impl Scheduler {
     /// Asks for due runs until the process ends.
     pub async fn run(self: Arc<Self>) {
         loop {
-            if let Err(e) = self.round().await {
+            let me = self.clone();
+            let round = jobs::in_a_task("the scheduler", async move { me.round().await });
+            if let Some(Err(e)) = round.await {
                 tracing::warn!(target: "ruum::jobs", error = %e, "no due jobs from the core");
             }
             tokio::time::sleep(self.settings.poll).await;
@@ -216,6 +219,7 @@ impl Scheduler {
     pub async fn round(self: &Arc<Self>) -> CoreResult<Vec<tokio::task::JoinHandle<()>>> {
         let free = u32::try_from(self.free.available_permits()).unwrap_or(MAX_CLAIM);
         if free == 0 {
+            // `deploy/staging/ops/jobs-check.sh` counts this line (backlog T-472): keep its text.
             tracing::warn!(target: "ruum::jobs", "the scheduler has no free place for a run");
         }
         // Also without a free place: the round does the upkeep of the queue at the core.
@@ -250,6 +254,13 @@ impl Scheduler {
             end,
             duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
         };
+        // One line per run in this process: which replica ran it (IDs only).
+        // `deploy/staging/ops/jobs-check.sh` and `tests/jobs_live.rs` read it: keep its text.
+        tracing::info!(
+            target: "ruum::jobs", tenant = %done.run.tenant_id, app = %done.run.app_id,
+            job = %done.run.job, run = %done.run.run_id,
+            called = !matches!(done.end, RunEnd::NotStarted { .. }), "a job run ended"
+        );
         let mut pause = Duration::from_millis(500);
         for _ in 0..DONE_TRIES {
             match self.core.done(&done).await {
@@ -315,6 +326,12 @@ impl Scheduler {
                         let reason = NotStarted::NotRunning;
                         return RunEnd::NotStarted { reason };
                     };
+                    // An answer that is there is taken also when this process stood still until
+                    // after the limit: the address and the token are old then (backlog T-471).
+                    if Instant::now() >= connect_end {
+                        let reason = NotStarted::Error;
+                        return RunEnd::NotStarted { reason };
+                    }
                     match self.send(run, &base, headers.clone()).await {
                         Some(end) => return end,
                         // The app runs but does not listen yet: nothing was sent.

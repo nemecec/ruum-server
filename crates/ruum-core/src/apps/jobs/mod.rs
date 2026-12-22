@@ -659,6 +659,9 @@ impl JobService {
                     return Ok(());
                 }
                 let outcome = if run.started { "lost" } else { "missed" };
+                if !run.started {
+                    warn_missed(&key);
+                }
                 let record = of_run(&key.job, &run, outcome);
                 store.expire(&key, &run, now, Some(&record)).await?;
                 Ok::<_, Error>(())
@@ -707,6 +710,7 @@ impl JobService {
             return Ok(None);
         };
         if now - slot > START_WINDOW {
+            warn_missed(key);
             let record = no_run(due, slot, "missed", None);
             store.advance(due, next, false, Some(&record)).await?;
             return Ok(None);
@@ -886,7 +890,9 @@ impl JobService {
 
     /// `POST /jobs/alive`: a request for the sandbox of a started run, so that it does not scale to
     /// zero while the app works on it, and at least [`ALIVE_LEASE`] for the run from now on (also
-    /// when its lease ran out by a jump of the database clock). Whether the run may go on: not
+    /// when its lease ran out by a jump of the database clock). The run of an app that is in the
+    /// trash or suspended now, or whose deployment was replaced, may finish, but it no longer keeps
+    /// a sandbox awake (backlog T-471). Whether the run may go on: not
     /// when it is no longer open, and not in a space over its usage cap, whose sandboxes the cap
     /// stopped (the scheduler closes the request then and ends the run).
     pub async fn alive(&self, r: &RunRef) -> Result<bool> {
@@ -900,7 +906,10 @@ impl JobService {
         if !store.renew(&key, r.run_id, ALIVE_LEASE).await? {
             return Ok(false);
         }
-        if let Some(dir) = &self.s.sandboxes {
+        let caller = live_caller(r.tenant_id, r.app_id, open.deployment);
+        if let Some(dir) = &self.s.sandboxes
+            && self.runtime.serving(&caller).await?.is_some()
+        {
             dir.upstream(&Self::upstream_query(r, open.deployment))
                 .await?;
         }
@@ -935,12 +944,15 @@ impl JobService {
     /// one per process), so slow logs never hold up a claim or the end of a run.
     pub async fn publish_forever(self) {
         loop {
-            let more = match self.publish().await {
-                Ok(n) => n >= RECORDS as usize,
-                Err(e) => {
+            let me = self.clone();
+            let round = in_a_task("the records of jobs", async move { me.publish().await });
+            let more = match round.await {
+                Some(Ok(n)) => n >= RECORDS as usize,
+                Some(Err(e)) => {
                     warn_on("the records of jobs", Err(e));
                     false
                 }
+                None => false,
             };
             let Ok(jobs) = self.jobs() else { return };
             if !more {
@@ -988,6 +1000,25 @@ impl JobService {
     }
 }
 
+/// Runs one round of a loop in a task of its own, so that a panic ends the round and not the loop
+/// (backlog T-473; like the typed nodes). `None`: it panicked. When the loop is dropped, so is the
+/// round.
+pub async fn in_a_task<T: Send + 'static>(
+    what: &'static str,
+    round: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(round);
+    match task.join_next().await? {
+        Ok(done) => Some(done),
+        Err(e) => {
+            // The panic's own message is in the panic hook's output; this names the loop.
+            tracing::error!(target: "ruum::jobs", panicked = e.is_panic(), "a round of {what} ended early");
+            None
+        }
+    }
+}
+
 /// A read of a round within [`READ_LIMIT`].
 async fn in_time<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
     let late = |_| Error::Internal("the database took too long".into());
@@ -998,6 +1029,15 @@ fn warn_on(what: &str, r: Result<()>) {
     if let Err(e) = r {
         tracing::warn!(target: "ruum::jobs", error = %e, "the scheduler could not handle {what}");
     }
+}
+
+/// The scheduler is behind (backlog T-472): `deploy/staging/ops/jobs-check.sh` counts this line, so
+/// keep its text.
+fn warn_missed(key: &JobKey) {
+    tracing::warn!(
+        target: "ruum::jobs", tenant = %key.tenant, app = %key.app, job = %key.job,
+        "a due time of a job was missed"
+    );
 }
 
 fn warn_job(key: &JobKey, e: &Error, what: &str) {

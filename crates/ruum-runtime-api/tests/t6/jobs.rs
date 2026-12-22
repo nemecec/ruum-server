@@ -1061,3 +1061,134 @@ async fn a_job_never_wakes_a_space_over_its_usage_cap() {
     assert!(!over.alive(&started.run).await.unwrap());
     assert_eq!(running().await, 0, "and nothing starts it again");
 }
+
+/// Backlog T-471: an app that was suspended or put in the trash after the start of a run gets no
+/// sandbox again from the run's sign of life, and a replaced deployment neither. The run itself
+/// may finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_keeps_no_sandbox_of_a_stopped_app() {
+    use ruum_core::providers::ProviderState;
+    use ruum_core::runtime::{InstanceState, RuntimeDriver};
+    #[derive(Debug, PartialEq)]
+    enum After {
+        Nothing,
+        Suspended,
+        Trashed,
+    }
+    for after in [After::Nothing, After::Suspended, After::Trashed] {
+        let c = cold_world(Caps::default()).await;
+        let w = &c.w;
+        let app = App::listen(200, Duration::ZERO).await;
+        let jobs = json!({ "j": every_five("/j", 30) });
+        let seed = app_with_jobs(w, "acme", "garden", &app, jobs).await;
+        let identity = live_identity(&seed);
+        c.registry.push(&identity, &image());
+        let svc = JobService::new(&w.state.services);
+        let run = svc.claim_at(1, next_slot()).await.unwrap().remove(0).run;
+        let mut answer = svc.start(&run).await.unwrap();
+        for _ in 0..100 {
+            if !matches!(answer, StartAnswer::Wait { .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer = svc.start(&run).await.unwrap();
+        }
+        assert!(matches!(answer, StartAnswer::Ready { .. }), "{answer:?}");
+        match after {
+            After::Nothing => {}
+            After::Suspended => set_state(w, &seed, ProviderState::Suspended).await,
+            After::Trashed => {
+                let ctx = World::ctx(seed.tenant, seed.owner);
+                let nodes = &w.state.services.nodes;
+                nodes.trash(&ctx, seed.app, None).await.unwrap();
+            }
+        }
+        for id in c.driver.instances_of(&identity).await.unwrap() {
+            c.driver.stop(seed.tenant, id).await.unwrap();
+        }
+        assert!(
+            svc.alive(&run).await.unwrap(),
+            "{after:?}: the run may finish"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut running = 0;
+        for id in c.driver.instances_of(&identity).await.unwrap() {
+            let state = c.driver.status(seed.tenant, id).await.unwrap().state;
+            running += usize::from(state == InstanceState::Running);
+        }
+        // The control: the sign of life of an app that serves starts its sandbox again.
+        assert_eq!(running, usize::from(after == After::Nothing), "{after:?}");
+    }
+}
+
+/// Backlog T-471: a replica that stood still between the core's answer and the connection, for
+/// longer than the connect limit, does not use the address any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_from_before_a_standstill_is_not_called() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "j": every_five("/j", 5) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let limit = Duration::from_millis(500);
+    let short = Settings {
+        connect_limit: limit,
+        ..settings()
+    };
+    let slot = next_slot();
+    for (i, (stands, hits)) in [(Duration::ZERO, 1), (limit * 2, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let s = Scene::with(&w, short);
+        *s.core.addresses.lock().unwrap() = Some(Box::new(move |_, answer| {
+            // Blocks the task itself, so the answer is there and the limit has passed.
+            std::thread::sleep(stands);
+            answer
+        }));
+        assert_eq!(s.round_at(slot + FIVE * i as i32).await, 1);
+        assert_eq!(app.hits(), hits, "after {stands:?}");
+    }
+    assert_eq!(
+        records(&w, &seed).await,
+        ["j succeeded 200", "j not_started error"]
+    );
+}
+
+/// Backlog T-473: a panic in a round of the scheduler ends that round, not the scheduler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_does_not_end_the_scheduler() {
+    struct PanicsOnce(AtomicUsize);
+    #[async_trait]
+    impl JobCore for PanicsOnce {
+        async fn claim(&self, _: u32) -> CoreResult<Vec<JobRun>> {
+            assert!(self.0.fetch_add(1, Ordering::SeqCst) > 0, "a test panic");
+            Ok(Vec::new())
+        }
+        async fn start(&self, _: &RunRef) -> CoreResult<StartAnswer> {
+            Err(CoreError("no runs".into()))
+        }
+        async fn address(&self, _: &RunRef) -> CoreResult<AddressAnswer> {
+            Err(CoreError("no runs".into()))
+        }
+        async fn alive(&self, _: &RunRef) -> CoreResult<bool> {
+            Err(CoreError("no runs".into()))
+        }
+        async fn done(&self, _: &RunDone) -> CoreResult<DoneAnswer> {
+            Err(CoreError("no runs".into()))
+        }
+    }
+    let w = world().await;
+    let core = Arc::new(PanicsOnce(AtomicUsize::new(0)));
+    let task = tokio::spawn(Scheduler::new(w.rt.clone(), core.clone(), settings()).run());
+    for _ in 0..100 {
+        if core.0.load(Ordering::SeqCst) > 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        core.0.load(Ordering::SeqCst) > 2,
+        "the panic ended the scheduler"
+    );
+    task.abort();
+}
