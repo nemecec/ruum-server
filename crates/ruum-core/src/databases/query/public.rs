@@ -23,6 +23,8 @@
 //!    byte cap) and shapes results through [`postgres_mask::Lens::Public`], which ALWAYS renders
 //!    `personal` and `secret` columns as the hidden-value marker (never plain text and never
 //!    pseudonyms, so outsiders cannot link records). Errors are always sanitized (`manage = false`).
+//!    A view column that is computed from a restricted column counts as `personal` here, also when
+//!    a person confirmed it as `normal` ([`postgres_mask::ClassMap::restrict_views`], card PRIV-1).
 //! 7. Short bounded response cache (`PublicQueryCache`), keyed by `(tenant, database, allowed
 //!    tables, class-map fingerprint, sql hash, params hash, max_rows, timeout_ms)`, so unpublishing,
 //!    removing a table from `public_schema` or tightening a column class invalidates immediately.
@@ -36,10 +38,13 @@ use crate::databases::DatabaseStatus;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::providers::ProviderState;
-use ruum_dbengine::{EngineKind, RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest};
+use ruum_dbengine::{
+    EngineError, EngineKind, RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest,
+    ViewDefinition,
+};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -139,7 +144,12 @@ struct CacheEntry {
 #[derive(Default)]
 pub struct PublicQueryCache {
     entries: Mutex<HashMap<CacheKey, CacheEntry>>,
+    views: Mutex<HashMap<ViewsKey, (Instant, Arc<Vec<ViewDefinition>>)>>,
 }
+
+/// The view definitions of one database, for the classes that the database has now: a changed
+/// view loses the confirmation of its columns, which changes the fingerprint.
+type ViewsKey = (TenantId, NodeId, [u8; 32]);
 
 impl PublicQueryCache {
     pub fn new() -> Self {
@@ -199,6 +209,32 @@ impl PublicQueryCache {
                 expires_at: now + ttl,
             },
         );
+    }
+
+    fn views(&self, key: &ViewsKey, now: Instant) -> Option<Arc<Vec<ViewDefinition>>> {
+        let map = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key)
+            .filter(|(until, _)| now < *until)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Keeps the definitions as long as an answer, at most one set per database.
+    fn insert_views(
+        &self,
+        key: ViewsKey,
+        views: Arc<Vec<ViewDefinition>>,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        let bytes: usize = views.iter().map(|v| v.sql.len()).sum();
+        if ttl.is_zero() || bytes > PUBLIC_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let mut map = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|k, (until, _)| now < *until && (k.0, k.1) != (key.0, key.1));
+        if map.len() < PUBLIC_CACHE_MAX_ENTRIES {
+            map.insert(key, (now + ttl, views));
+        }
     }
 
     /// Number of entries currently stored (for unit tests).
@@ -486,9 +522,37 @@ async fn query_public_authorized_here(
     public_verdict.map_err(refusal_error)?;
 
     // 8. Column classes and scoped AST hidden-column / oracle check (card PUBQ-2, T-249).
-    let classes = class_map_of(&services.databases, tenant, id, engine, &manifest)
+    let mut classes = class_map_of(&services.databases, tenant, id, engine, &manifest)
         .await
         .map_err(crate::db_pool::map_public_timeout)?;
+    let engine_impl = d
+        .engines
+        .get(engine)
+        .ok_or_else(|| Error::Internal("the engine of the database is gone".into()))?;
+    // A view column that is computed from a restricted column is restricted for the public,
+    // whatever a person confirmed: the lens fills it from pseudonyms (card PRIV-1, PV-10).
+    let views_key = (tenant, id, classes.fingerprint_all());
+    let views = match cache.views(&views_key, Instant::now()) {
+        Some(v) => v,
+        None => {
+            let db = row.database_ref();
+            let read = engine_impl.view_definitions(&db);
+            let v = tokio::time::timeout(Duration::from_millis(PUBLIC_MAX_TIMEOUT_MS), read)
+                .await
+                .map_err(|_| engine_problem(EngineError::Timeout, false))?
+                .map_err(|e| engine_problem(e, false))?;
+            let v = Arc::new(v);
+            cache.insert_views(views_key, v.clone(), config.cache_ttl, Instant::now());
+            v
+        }
+    };
+    let allowed_for_views = allowed_tables.clone();
+    let classes = tokio::task::spawn_blocking(move || {
+        classes.restrict_views(engine, &views, &allowed_for_views);
+        classes
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the view check stopped: {e}")))?;
     let sql_for_fp = req.sql.clone();
     let map_for_fp = classes.clone();
     let allowed_for_ast = allowed_tables.clone();
@@ -575,10 +639,6 @@ async fn query_public_authorized_here(
     if d.store.restoring(tenant, id).await? {
         return Err(not_ready_error().into());
     }
-    let engine_impl = d
-        .engines
-        .get(engine)
-        .ok_or_else(|| Error::Internal("the engine of the database is gone".into()))?;
     let key = d.queries.keys.engine_key(tenant, row.key_node_id).await?;
     let role = RoleRef::new(row.database_ref(), RoleKind::MaskedRead)
         .map_err(|e| Error::Internal(format!("role: {e}")))?;

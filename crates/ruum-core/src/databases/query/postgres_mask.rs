@@ -74,7 +74,7 @@
 //! of an agent never run at once (contract: `202` with an approval, card A-2).
 
 use super::own_schema;
-use ruum_dbengine::{DataClass, EngineKind};
+use ruum_dbengine::{DataClass, EngineKind, ViewDefinition};
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -270,6 +270,110 @@ impl ClassMap {
         map
     }
 
+    /// Makes the classes of the `views` that a public query can reach through `tables` at least
+    /// `personal` where a view column is computed from a restricted column (card PRIV-1, finding
+    /// PV-10).
+    ///
+    /// The lens runs a view over masked relations, so such a column holds a pseudonym, or something
+    /// computed from pseudonyms, also when a person confirmed the view column as `normal`: `select
+    /// email as ref from people`. A visitor could then link records by it, in the answer, in a
+    /// filter, a join or a group, or in an expression that changes its shape. With the stricter
+    /// class the public lens hides it and the query check refuses every other use.
+    ///
+    /// Read from the text of the definition, fail closed: in a view that names a restricted column,
+    /// a column whose item cannot be read is restricted, and every column is when the view has a
+    /// subquery, a `WITH` or a set operation. A view that only filters by a restricted column keeps
+    /// its plain columns. More views, or more text, than one check may read: every column of the
+    /// views in `tables` is restricted. Only the public path uses this; a materialized view holds
+    /// stored values, and the class that a person gave its columns stands.
+    pub fn restrict_views(
+        &mut self,
+        engine: EngineKind,
+        views: &[ViewDefinition],
+        tables: &HashSet<String>,
+    ) {
+        let same = |a: &str, b: &str| match engine {
+            EngineKind::Postgres => a == b,
+            EngineKind::Sqlite => a.eq_ignore_ascii_case(b),
+        };
+        let index = |name: &str| views.iter().position(|v| same(&v.name, name));
+        // The views to read, inner ones first (a view cannot read itself in either engine).
+        let mut order: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut bytes = 0usize;
+        let mut stack: Vec<(usize, bool)> = tables
+            .iter()
+            .filter_map(|t| index(t))
+            .map(|i| (i, false))
+            .collect();
+        while let Some((i, done)) = stack.pop() {
+            if done {
+                order.push(i);
+                continue;
+            }
+            if !seen.insert(i) {
+                continue;
+            }
+            bytes = bytes.saturating_add(views[i].sql.len());
+            if seen.len() > MAX_VIEWS_READ || bytes > MAX_VIEW_BYTES_READ {
+                for v in views
+                    .iter()
+                    .filter(|v| tables.iter().any(|t| same(t, &v.name)))
+                {
+                    self.restrict_columns(v, |_| DataClass::Personal);
+                }
+                return;
+            }
+            stack.push((i, true));
+            for t in tokens(engine, &views[i].sql).unwrap_or_default() {
+                if let T::Word(_, name) | T::Quoted(name) = &t
+                    && let Some(inner) = index(name)
+                {
+                    stack.push((inner, false));
+                }
+            }
+        }
+        for i in order {
+            let view = &views[i];
+            let f = Footprint::of_view(engine, &view.sql, self);
+            if !f.reads_restricted(self) {
+                continue;
+            }
+            let classes = if f.derived {
+                vec![DataClass::Personal; view.columns.len()]
+            } else if f.star {
+                // Each column has the name of the column it shows (SQLite keeps the `*`).
+                let named = |c: &String| {
+                    let name = Name {
+                        text: c.clone(),
+                        quoted: true,
+                        fold: f.fold,
+                    };
+                    f.class_of(&Ref::Column(None, name), self)
+                };
+                view.columns.iter().map(named).collect()
+            } else {
+                f.column_classes(view.columns.len(), self)
+            };
+            self.restrict_columns(view, |c| classes[c]);
+        }
+    }
+
+    fn restrict_columns(&mut self, view: &ViewDefinition, class: impl Fn(usize) -> DataClass) {
+        for (i, column) in view.columns.iter().enumerate() {
+            // `normal` never loosens a class (`add` keeps the stricter one), but it would make a
+            // column that the store does not have yet `normal`.
+            if class(i) != DataClass::Normal {
+                self.add(&view.name, column, class(i));
+            }
+        }
+    }
+
+    /// [`ClassMap::fingerprint`] of every table.
+    pub fn fingerprint_all(&self) -> [u8; 32] {
+        self.fingerprint(&self.tables.keys().cloned().collect())
+    }
+
     /// A deterministic fingerprint of the column classes of every table in the map, and of
     /// `tables` also when the map does not have them (used in the public query cache key so any
     /// class tightening or newly discovered column invalidates cached results immediately; card
@@ -452,6 +556,11 @@ pub struct Footprint {
     explain: bool,
     destructive: bool,
     writes: bool,
+    /// A view definition ([`Footprint::of_view`]) whose columns may come from another select list
+    /// than the first: a subquery, a `WITH` or a set operation.
+    derived: bool,
+    /// A view definition that is `select * from ...` and gives its columns no names of its own.
+    star: bool,
 }
 
 /// Words that are never a column or an alias in the statements of the query API.
@@ -784,7 +893,107 @@ fn skip_group(ts: &[T], i: usize) -> usize {
     ts.len()
 }
 
+/// The most views, and the most text of definitions, that [`ClassMap::restrict_views`] reads for
+/// one public query.
+const MAX_VIEWS_READ: usize = 64;
+const MAX_VIEW_BYTES_READ: usize = 256 * 1024;
+
+/// Words that a stored view definition writes without a quote and that are no column: the later
+/// words of a type name (`character varying`, `timestamp without time zone`) and the fields of
+/// `EXTRACT`. Not in [`RESERVED`]: a statement of a caller may have columns of these names.
+const DEFINITION_WORDS: &[&str] = &[
+    "CENTURY",
+    "DAY",
+    "DECADE",
+    "DOW",
+    "DOY",
+    "EPOCH",
+    "HOUR",
+    "ISODOW",
+    "ISOYEAR",
+    "MICROSECONDS",
+    "MILLENNIUM",
+    "MILLISECONDS",
+    "MINUTE",
+    "MONTH",
+    "QUARTER",
+    "SECOND",
+    "TIME",
+    "VARYING",
+    "WEEK",
+    "WITHOUT",
+    "YEAR",
+    "ZONE",
+];
+
 impl Footprint {
+    /// The footprint of the query of a view, from the definition as the engine keeps it
+    /// ([`ViewDefinition::sql`]: the query, or the whole `CREATE VIEW ... AS` statement).
+    fn of_view(engine: EngineKind, sql: &str, tables: &ClassMap) -> Footprint {
+        let fold = engine == EngineKind::Sqlite;
+        let mut ts = tokens(engine, sql).unwrap_or_default();
+        let mut renames = false;
+        if ts.first().is_some_and(|t| t.is_kw("CREATE")) {
+            let depth = depths(&ts);
+            let body = (0..ts.len())
+                .find(|&i| depth[i] == 0 && ts[i].is_kw("AS"))
+                .map_or(ts.len(), |i| i + 1);
+            // `CREATE VIEW v (a, b) AS`: the columns have names of their own.
+            renames = ts.drain(..body).any(|t| t == T::LParen);
+        }
+        if ts.is_empty() {
+            // Not readable: every column counts as restricted.
+            return Footprint {
+                fold,
+                derived: true,
+                all: Refs {
+                    refs: vec![Ref::Whole(None)],
+                },
+                ..Footprint::default()
+            };
+        }
+        let mut f = Footprint {
+            fold,
+            derived: ts.iter().filter(|t| t.is_kw("SELECT")).count() != 1,
+            ..Footprint::default()
+        };
+        f.read_names(&ts, tables);
+        f.all = f.refs_in(&ts, tables);
+        f.items = f.select_list(&ts, tables);
+        let no_column = |r: &Ref| {
+            matches!(r, Ref::Column(None, c) if !c.quoted
+                && DEFINITION_WORDS.contains(&c.text.to_ascii_uppercase().as_str())
+                && !tables.has_column(c))
+        };
+        f.star = !renames && f.items.as_deref() == Some(&[Item::Wildcard]);
+        f.all.refs.retain(|r| !no_column(r));
+        for item in f.items.iter_mut().flatten() {
+            if let Item::Expr(refs) = item {
+                refs.refs.retain(|r| !no_column(r));
+            }
+        }
+        f
+    }
+
+    /// Whether the statement names a restricted column (or one that the server does not know)
+    /// anywhere. The columns of a subquery or a `WITH` query do not count by themselves: what they
+    /// are computed from is in the statement too.
+    fn reads_restricted(&self, tables: &ClassMap) -> bool {
+        let only_derived = |q: &Name| {
+            tables.table_name(q).is_none()
+                && self.aliases.iter().any(|(a, _)| q.matches(&a.text))
+                && self
+                    .aliases
+                    .iter()
+                    .filter(|(a, _)| a.text.eq_ignore_ascii_case(&q.text))
+                    .all(|(_, table)| table.is_none())
+        };
+        self.all.refs.iter().any(|r| match r {
+            Ref::Column(Some(q), _) if only_derived(q) => false,
+            other => self.class_of(other, tables) != DataClass::Normal,
+        })
+    }
+
     /// Reads the footprint of one statement in the dialect of `engine`. A statement that does
     /// not tokenize gives an empty footprint with every class unknown (the statement rules
     /// refuse it before).
@@ -1530,6 +1739,21 @@ pub fn is_pseudonym(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether a value holds the text of a pseudonym anywhere: alone, inside a longer text, or in an
+/// array or a JSON value.
+fn holds_pseudonym(v: &serde_json::Value) -> bool {
+    const LEN: usize = 2 + crate::privacy::PSEUDONYM_HEX_LEN;
+    match v {
+        serde_json::Value::String(s) => s
+            .as_bytes()
+            .windows(LEN)
+            .any(|w| std::str::from_utf8(w).is_ok_and(is_pseudonym)),
+        serde_json::Value::Array(a) => a.iter().any(holds_pseudonym),
+        serde_json::Value::Object(o) => o.values().any(holds_pseudonym),
+        _ => false,
+    }
+}
+
 /// One result column for [`mark_result`]: its class and whether the engine named a source
 /// column in the database's own schema (a column that the lens covers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1576,6 +1800,19 @@ pub fn mark_result(
             };
         }
         let masking = match (lens, class) {
+            // The public never gets a pseudonym, whatever the class says (card PRIV-1, finding
+            // PV-10): `ClassMap::restrict_views` finds the columns; this is the second lock.
+            (Lens::Public, DataClass::Normal) => {
+                let m = hidden(DataClass::Personal);
+                let mut any = false;
+                for cell in rows.iter_mut().filter_map(|r| r.get_mut(i)) {
+                    if holds_pseudonym(cell) {
+                        *cell = m.clone();
+                        any = true;
+                    }
+                }
+                any.then_some(true)
+            }
             (Lens::Base, _) | (_, DataClass::Normal) => None,
             (Lens::NoSecret, DataClass::Personal) => None,
             (_, DataClass::Secret) => {
@@ -2367,3 +2604,7 @@ mod tests {
 #[cfg(test)]
 #[path = "postgres_mask_tests.rs"]
 mod engine_tests;
+
+#[cfg(test)]
+#[path = "postgres_mask_view_tests.rs"]
+mod view_tests;

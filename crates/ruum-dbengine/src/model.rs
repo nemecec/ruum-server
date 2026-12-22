@@ -258,6 +258,17 @@ pub struct ForeignKey {
     pub references_columns: Vec<String>,
 }
 
+/// What a view of the database computes ([`crate::DatabaseEngine::view_definitions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDefinition {
+    pub name: String,
+    /// The columns of the view, in order.
+    pub columns: Vec<String>,
+    /// The definition as the engine keeps it: the query (Postgres, every `*` written out), or the
+    /// whole `CREATE VIEW` statement (SQLite).
+    pub sql: String,
+}
+
 /// A column of a table (`ColumnRef` of the contract).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColumnRef {
