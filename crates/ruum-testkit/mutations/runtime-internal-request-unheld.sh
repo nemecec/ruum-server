@@ -3,6 +3,6 @@
 # while they arrive.
 DESCRIPTION="internal gateway reads request bodies outside the held-bytes budget"
 FILE="crates/ruum-runtime-api/src/internal.rs"
-PERL='s/held\.grow\(chunk\.len\(\)\)\s*\.map_err\(\|which\| bodies_busy\(a, which\)\)\?;//'
+PERL='s/out\.push\(&chunk, MAX_CALL_BODY_BYTES, held\)/out.push(\&chunk, MAX_CALL_BODY_BYTES, \&mut crate::limits::Limiter::new(crate::limits::Caps::default()).hold(a.caller.tenant_id))/'
 TESTS="-p ruum-runtime-api --test t6_world calls::call_bodies_over_the_held_budget_are_refused_and_given_back -- --exact"
 PLACEHOLDER=0
