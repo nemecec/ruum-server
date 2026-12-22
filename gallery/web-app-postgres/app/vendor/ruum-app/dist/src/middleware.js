@@ -42,7 +42,11 @@ async function check(verifier, allowAnonymous, req, res) {
     return user;
 }
 function verifierOf(options) {
-    return options.verifier ?? new UserTokenVerifier(options.config ?? configFromEnv());
+    if (options.verifier)
+        return options.verifier;
+    const config = options.config ?? configFromEnv();
+    const { allowUnknownActors = config.allowUnknownActors ?? false } = options;
+    return new UserTokenVerifier({ ...config, allowUnknownActors });
 }
 /**
  * Express (or Connect) middleware. Puts the user on `req.ruumUser`, or answers `401`.

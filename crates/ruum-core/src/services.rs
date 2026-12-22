@@ -87,6 +87,9 @@ pub struct Services {
     /// refuses every internal gateway call with an internal error (`500`; the runtime API maps it
     /// to `503 core_failed`), so no call passes (fail closed).
     pub app_user_tokens: Option<Arc<crate::apps::workload_tokens::Ed25519Key>>,
+    /// The public keys that check a `Ruum-User`, which the runtime driver puts into each sandbox
+    /// (card APP-KEYS, `crate::runtime::app_keys`). `None`: the sandboxes get no key file.
+    pub app_keys: Option<Arc<crate::runtime::AppKeys>>,
     /// The runtime driver's record of which sandbox has which address (card RT-GATE,
     /// `crate::runtime::peers`): the runtime API's caller network check asks it through the
     /// internal route `peer`. `None` (the memory driver, a server without sandboxes): that
@@ -333,6 +336,7 @@ impl Services {
             sandboxes: None,
             workload_tokens: None,
             app_user_tokens: None,
+            app_keys: None,
             runtime_peers: None,
             app_calls: Arc::default(),
             telemetry,

@@ -192,6 +192,12 @@ pub struct WorkloadTokenSettings {
     /// key set and the runtime API holds no private key. Optional: without it every internal
     /// gateway call answers `503`.
     pub app_user_key_file: Option<PathBuf>,
+    /// `RUUM_APP_USER_PUBLISHED_JWKS_FILE` (card APP-KEYS, backlog P-97): the published user-token
+    /// key set, the file the runtime API reads (public keys only). The runtime driver puts these
+    /// keys, and the own key, into every sandbox, so an app checks its visitor; the server reads
+    /// the file again every 10 s. Optional; without it, or while it is missing or bad at the
+    /// start, the sandboxes get the own key alone.
+    pub published_app_user_jwks_file: Option<PathBuf>,
 }
 
 impl WorkloadTokenSettings {
@@ -201,6 +207,8 @@ impl WorkloadTokenSettings {
             jwks_file: var("RUUM_WORKLOAD_JWKS_FILE").map(PathBuf::from),
             published_jwks_file: var("RUUM_WORKLOAD_PUBLISHED_JWKS_FILE").map(PathBuf::from),
             app_user_key_file: var("RUUM_APP_USER_TOKEN_KEY_FILE").map(PathBuf::from),
+            published_app_user_jwks_file: var("RUUM_APP_USER_PUBLISHED_JWKS_FILE")
+                .map(PathBuf::from),
         }
     }
 }

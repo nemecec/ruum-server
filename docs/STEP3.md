@@ -1272,6 +1272,18 @@ only from `main`, so the first release after run 34 is the first run.
   accepts its own key and the published workload keys (`RUUM_WORKLOAD_PUBLISHED_JWKS_FILE`), so
   replicas with different keys accept each other's tokens. A published key stays until the
   signers have run with a newer one for 20 minutes.
+- **The keys that check a visitor** (card APP-KEYS, backlog P-97 way (a), S-74, P-91). A sandbox
+  has no route to the platform, so the runtime driver puts the gateway's public app-token key set
+  into it: `/var/run/ruum/app-jwks.json`, named by `RUUM_APP_JWKS_FILE`. `ruum-server` reads
+  the published set (`RUUM_APP_USER_PUBLISHED_JWKS_FILE`, again every 10 s) and adds its own key.
+  Kubernetes: the launch answer and each token answer (every 30 s) carry the set, and the
+  supervisor writes the file (the variable only when the file is there). Docker: a read-only bind,
+  rewritten in place. A rotation of the user-token key waits for every server, then 90 s more for
+  the running sandboxes, before the new key signs. The SDK reads the file again when its last read
+  is 5 s old, and refuses an actor it does not know unless the app sets `allowUnknownActors`
+  (provisional). A sandbox made by an earlier release gets the file at its next start.
+  A start waits for the first result of the app's health check, as a wake does
+  (`InstanceStatus::warming`): until then a visitor is held, then gets `starting`.
 - **DNS in sandboxes.** The new optional setting `RUUM_KUBE_INTERNAL_GATEWAY=host:port` makes the
   Kubernetes driver write `hostAliases` for `ruum.internal` and `<binding>.<api>.ruum.internal`
   at the runtime API Service's address; both drivers put `ruum.internal` and `.ruum.internal` in

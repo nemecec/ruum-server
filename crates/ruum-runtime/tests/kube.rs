@@ -3831,6 +3831,53 @@ async fn a_sandbox_of_another_release_is_held_to_the_pod_it_was_made_as() {
     }
 }
 
+/// Card APP-KEYS (backlog P-97): the launch answer and every token answer carry the public
+/// app-token key set of now, so a rotated key reaches a run that lives, at every replica; a
+/// driver without the keys names none; and the pod itself does not promise the file (the
+/// supervisor sets the variable once the file is there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_gets_the_app_token_keys_and_their_rotation() {
+    use ruum_core::apps::workload_tokens::Ed25519Key;
+    use ruum_core::runtime::AppKeys;
+    use ruum_supervisor::protocol::{Launch, TokenAnswer};
+    let w = world(false).await;
+    let shared: Arc<dyn ruum_runtime::kube::ledger::SealLedger> =
+        Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
+    let d = w.driver_with(w.cfg.clone(), shared.clone());
+    let (old, new) = (Ed25519Key::generate(), Ed25519Key::generate());
+    let keys = Arc::new(AppKeys::new(&[old.jwks()]).unwrap());
+    assert!(d.set_app_keys(keys.clone()));
+    assert!(!d.set_app_keys(keys.clone()), "once per driver");
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(identity(), None)).await.unwrap();
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod).await;
+    let (tok, ip) = w.pod_token(&pod);
+    let raw = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+    let launch: Launch = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(launch.app_jwks.as_deref(), Some(&*keys.text()));
+    assert!(launch.app_jwks.as_ref().unwrap().contains(&old.kid));
+    assert!(
+        !launch.values().contains(&keys.text().to_string()),
+        "a public set is no value to redact"
+    );
+    let key = launch.token_key.clone();
+    keys.set(&[new.jwks(), old.jwks()]).unwrap();
+    let ask = async |d: &KubeDriver| {
+        let raw = d.supervisor_token(&tok, ip, key.as_deref()).await.unwrap();
+        serde_json::from_slice::<TokenAnswer>(&raw)
+            .unwrap()
+            .app_jwks
+    };
+    let now = ask(&d).await.expect("the keys of now");
+    assert_eq!(now, *keys.text());
+    assert!(now.contains(&new.kid));
+    let bare = w.driver_with(w.cfg.clone(), shared.clone());
+    assert_eq!(ask(&bare).await, None);
+    let sample = ruum_runtime::kube::sample_pod(&w.cfg).to_string();
+    assert!(!sample.contains("APP_JWKS"));
+}
+
 /// RUNTIME-3: the caller of a launch goes away while the record write waits, and the write then
 /// surely fails. The launch still ends its work and gives its claim back, so the supervisor's
 /// next ask gets the launch.

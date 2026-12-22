@@ -1249,7 +1249,12 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   and restarts `ruum-server` (and `ruum-gateway` for the user-token key). The core checks each
   workload token a second time: it accepts its own key and the published workload keys
   (`RUUM_WORKLOAD_PUBLISHED_JWKS_FILE`, the same ConfigMap, public keys only). So the new key is
-  accepted before it signs, replicas with different keys accept each other's tokens during the
+  accepted before it signs. For the user-token key the step also waits until every `ruum-server`
+  pod logged "the app key set is loaded" with the new `kid`
+  (`RUUM_APP_USER_PUBLISHED_JWKS_FILE`, `user.json` of the same ConfigMap), and then 90 s more
+  (`SANDBOX_KEY_WAIT_SECONDS`): the server puts these public keys into every sandbox
+  (`/var/run/ruum/app-jwks.json`), and a running sandbox asks for them every 30 s (card APP-KEYS). So
+  replicas with different keys accept each other's tokens during the
   restart, and tokens of the old key pass until they expire. A published key is dropped by a
   later step only when the signers have run with their key for 20 minutes (annotation
   `ruum.space/signing-since`): quick rotations keep every key, at most 4, and a fifth is refused.

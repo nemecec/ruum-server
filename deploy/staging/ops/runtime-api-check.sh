@@ -22,6 +22,13 @@
 #    or more than one: FAIL, never another pod. Inside that pod (kubectl exec) a request with the
 #    pod's own workload token to the runtime API's Service (Host ruum.internal, GET /v1/self)
 #    must answer 200.
+#    Then the public app-token keys (card APP-KEYS, backlog P-97): the file
+#    /var/run/ruum/app-jwks.json in that sandbox must hold exactly the published user-token keys
+#    (user.json of the ConfigMap ruum/ruum-runtime-api-jwks: kid and x of each key) and no private
+#    member, within KEYS_WAIT seconds (a rotation reaches a running sandbox in about 2 minutes).
+#    Only public values are read; a message names kids, never a key. A sandbox that an earlier
+#    release started may have no file: its supervisor image is not the live server's, and the line
+#    is BLOCKED, not a FAIL (the next start of the app gets the file).
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
 #    stored), sent from another pod of the sandbox shape in ruum-apps (a stand-in that the
 #    driver never started, from the app's own image) must answer 401, and the runtime API must
@@ -68,6 +75,7 @@ DATA_NS=data
 HOST="${RUUM_RTAPI_HOST:-}"
 CALLER="${RUUM_RTAPI_CALLER_HOST:-}"
 WAKE_WAIT="${RUUM_RTAPI_WAKE_WAIT:-240}"
+KEYS_WAIT="${RUUM_RTAPI_KEYS_WAIT:-180}"
 failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
@@ -265,6 +273,47 @@ else
   fi
   fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)$why$([[ "$got" == "status 401" ]] && printf '%s' "$aged")"
 fi
+
+# The public app-token keys of the sandbox (card APP-KEYS). key_ids: "kid x" of each key, sorted,
+# one per line; nothing for a text that is not a list of Ed25519 public keys.
+key_ids() {
+  jq -r 'if (.keys | type) == "array" and (.keys | length) > 0 and all(.keys[]; .kty == "OKP" and .crv == "Ed25519" and (.kid | type) == "string" and (.x | type) == "string")
+    then .keys[] | "\(.kid) \(.x)" else empty end' 2>/dev/null | sort
+}
+kids_of() { awk '{ printf "%s%s", (NR > 1 ? "," : ""), $1 }' <<<"$1"; }
+deadline=$(( $(date +%s) + KEYS_WAIT ))
+while :; do
+  keys_state="" have=""
+  if ! want="$(kread --nonempty kubectl -n ruum get configmap ruum-runtime-api-jwks -o jsonpath='{.data.user\.json}')"; then
+    keys_state=unread; break
+  fi
+  want="$(key_ids <<<"$want")"
+  file="$(in_sandbox cat /var/run/ruum/app-jwks.json)"
+  if net_error "$file"; then keys_state=net; break; fi
+  if jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1 <<<"$file"; then keys_state=private; break; fi
+  have="$(key_ids <<<"$file")"
+  [[ -n "$want" && "$have" == "$want" ]] && { keys_state=same; break; }
+  # No file: only a new start brings one, so there is nothing to wait for.
+  [[ -n "$have" ]] || { keys_state=none; break; }
+  (( $(date +%s) < deadline )) || { keys_state=other; break; }
+  sleep 10
+done
+case "$keys_state" in
+  same) pass "the sandbox $pod has the published app-token keys ($(kids_of "$want")), public members only" ;;
+  unread) unread "could not read the published user-token keys (ConfigMap ruum/ruum-runtime-api-jwks): $(kread_err)" ;;
+  net) unread "could not read the app-token keys through kubectl exec in $pod: $file" ;;
+  private) fail "the app-token key file of the sandbox $pod has a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
+  other) fail "the sandbox $pod has the app-token keys $(kids_of "$have"), want the published $(kids_of "$want"), also after $KEYS_WAIT s: its app refuses visitors after a key rotation" ;;
+  none)
+    live_sup="$(envof ruum-server server RUUM_KUBE_SUPERVISOR_IMAGE)"
+    if ! pod_sup="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.initContainers[?(@.name=="ruum-supervisor")].image}')"; then
+      unread "could not read the supervisor image of the sandbox $pod: $(kread_err)"
+    elif [[ -n "$live_sup" && "$pod_sup" != "$live_sup" ]]; then
+      blocked "the app-token keys: an earlier release started the sandbox $pod (another supervisor image), so it has no key file; the next start of the app gets it"
+    else
+      fail "the sandbox $pod has no readable app-token key file (/var/run/ruum/app-jwks.json): its app cannot check a visitor"
+    fi ;;
+esac
 
 # 3./4. The copied token from a stand-in of the sandbox shape (the admission rules of ruum-apps:
 # gVisor, ruum-sandbox, the supervisor init container that mounts only ruum-bin, the one

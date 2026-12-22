@@ -6,6 +6,7 @@
 #   line for the stand-in's address fails (Kimi review of RT-DEPLOY, 1); the token is never printed;
 # - the binding check: a request with a Host the caller has no binding for must be refused
 #   (review of RT-DEPLOY, 2); the caller's pod is found by its identity too;
+# - the sandbox has exactly the published app-token keys, no private member (card APP-KEYS);
 # - a live release without a runtime API image (from before RT-DEPLOY) says so (review 1).
 # Needs jq.
 set -uo pipefail
@@ -33,7 +34,7 @@ deploy_json() { # container env...
   for kv in "$@"; do env+="{\"name\":\"${kv%%=*}\",\"value\":\"${kv#*=}\"},"; done
   printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[%s]}]}}}}' "$c" "${env%,}"
 }
-deploy_json server RUUM_PUBLIC_URL=https://staging.ruum.test/ RUUM_KUBE_INTERNAL_GATEWAY=ruum-runtime-api.ruum.svc.cluster.local:80 RUUM_APPS_DOMAIN=apps.ruum.test >"$F/d-server"
+deploy_json server RUUM_PUBLIC_URL=https://staging.ruum.test/ RUUM_KUBE_INTERNAL_GATEWAY=ruum-runtime-api.ruum.svc.cluster.local:80 RUUM_APPS_DOMAIN=apps.ruum.test RUUM_KUBE_SUPERVISOR_IMAGE=sup@sha256:new >"$F/d-server"
 deploy_json gateway RUUM_GATEWAY_ISSUER=https://staging.ruum.test >"$F/d-gateway"
 # (A check line: tests/runtime-network.sh allows the setting's name with its marker, backlog T-284.)
 deploy_json runtime-api RUUM_RUNTIME_ISSUER=https://staging.ruum.test "RUUM_RUNTIME_CALLER_NETWORK=core" >"$F/d-rt" # runtime-network: check
@@ -63,6 +64,7 @@ case "$a" in
     [[ -f "$F/ip-fail" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
     echo 10.1.0.5 ;;
   "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo "${FAKE_START:-2026-12-16T10:00:00Z}" ;;
+  "-n ruum-apps get pod "*"initContainers"*) cat "$F/pod-sup" ;;
   "-n ruum-apps get pod "*" -o jsonpath="*image*)
     [[ -f "$F/img-fail" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
     # img-empty: how many of the next image reads answer nothing (card OPS-8, review).
@@ -76,6 +78,12 @@ case "$a" in
     fi
     if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
   "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
+  "-n ruum get configmap ruum-runtime-api-jwks -o jsonpath={.data.user\\.json}") cat "$F/keys-published" ;;
+  "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/app-jwks.json")
+    [[ -f "$F/keys-sandbox" ]] || { echo "cat: can't open '/var/run/ruum/app-jwks.json': No such file or directory" >&2; echo "command terminated with exit code 1" >&2; exit 1; }
+    cat "$F/keys-sandbox"
+    # keys-next: the file of the sandbox after its next poll.
+    [[ ! -f "$F/keys-next" ]] || mv "$F/keys-next" "$F/keys-sandbox" ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
     echo "$a" >>"$F/token-read"
     [[ -f "$F/token-fail" ]] && exit 1
@@ -109,10 +117,15 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl" "$TMP/bin/sleep"
 
 GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.internal","bound":{"status":200,"body":"{\"app\":\"ruum-rtdeploy-api\",\"ruum_user\":true}"},"unbound":{"error":"ENOTFOUND"},"forged_binding":{"status":403},"forged_api":{"status":403}}'
 ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
+jwks() { # kid...: a public key set (each x from its kid)
+  jq -nc '{keys: [$ARGS.positional[] | {alg: "EdDSA", crv: "Ed25519", kid: ("kid-" + .), kty: "OKP", use: "sig", x: ("x-" + .)}]}' --args "$@"
+}
 reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
     "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200"
   echo "$IMG" >"$F/release-rtapi"
+  rm -f "$F/keys-next"; echo sup@sha256:new >"$F/pod-sup"
+  jwks new old >"$F/keys-published"; jwks old new >"$F/keys-sandbox"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
   printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
   echo "2026-12-16T10:00:01Z WARN ruum::security: a runtime API token came from an address that is not its sandbox event=\"runtime_peer_refused\" reason=\"peer\" peer=10.1.0.77" >"$F/rt-log"
@@ -122,7 +135,7 @@ reset() {
 run() { # [caller host]
   rc=0
   out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
-    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
+    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_RTAPI_KEYS_WAIT="${KEYS_WAIT:-0}" RUUM_STAGING_SMOKE_NODE22_READY=1 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
   [[ "$out" != *"$TOKEN"* ]] || bad "rtapi-check: the token is in the output"
 }
 
@@ -166,6 +179,24 @@ reset; : >"$F/rt-log"; run
 [[ $rc == 1 && "$out" == *"no runtime_peer_refused line"* ]] && ok "rtapi-check: a 401 without the peer-refused log line fails" || bad "rtapi-check no log: $rc $out"
 reset; sed -i.bak 's/peer=10.1.0.77/peer=10.1.0.771/' "$F/rt-log"; run
 [[ $rc == 1 && "$out" == *"no runtime_peer_refused line"* ]] && ok "rtapi-check: a log line of another address does not count" || bad "rtapi-check other address: $rc $out"
+
+# Card APP-KEYS: the sandbox's app-token keys are the published ones, in any order.
+reset; run
+[[ $rc == 0 && "$out" == *"PASS the sandbox ruum-i-smoke-1 has the published app-token keys (kid-new,kid-old)"* ]] && ok "rtapi-check: the sandbox has the published app-token keys" || bad "rtapi-check keys: $rc $out"
+reset; jwks old >"$F/keys-sandbox"; run
+[[ $rc == 1 && "$out" == *"has the app-token keys kid-old, want the published kid-new,kid-old"* && "$out" != *"x-old"* ]] && ok "rtapi-check: a sandbox without the newest key fails, and no key is printed" || bad "rtapi-check stale keys: $rc $out"
+reset; jwks old >"$F/keys-sandbox"; jwks new old >"$F/keys-next"; KEYS_WAIT=60 run
+[[ $rc == 0 && "$out" == *"has the published app-token keys"* ]] && ok "rtapi-check: a rotation that reaches the sandbox in time passes" || bad "rtapi-check late keys: $rc $out"
+reset; jwks new old | sed 's/x-old/x-foreign/' >"$F/keys-sandbox"; run
+[[ $rc == 1 ]] && ok "rtapi-check: another key under a published kid fails" || bad "rtapi-check foreign key: $rc $out"
+reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-sandbox"; run
+[[ $rc == 1 && "$out" == *"has a private member"* && "$out" != *"fake-private-part"* ]] && ok "rtapi-check: a private member in the sandbox's key file fails and is not printed" || bad "rtapi-check private: $rc $out"
+reset; rm "$F/keys-sandbox"; run
+[[ $rc == 1 && "$out" == *"has no readable app-token key file"* ]] && ok "rtapi-check: a sandbox of this release without the key file fails" || bad "rtapi-check no keys: $rc $out"
+reset; rm "$F/keys-sandbox"; echo sup@sha256:old >"$F/pod-sup"; run
+[[ $rc == 0 && "$out" == *"BLOCKED the app-token keys: an earlier release started the sandbox"* ]] && ok "rtapi-check: a sandbox of an earlier release without the key file is BLOCKED, not failed" || bad "rtapi-check old sandbox: $rc $out"
+reset; echo '{"keys":[]}' >"$F/keys-published"; run
+[[ $rc == 1 ]] && ok "rtapi-check: an empty published set never passes" || bad "rtapi-check empty published: $rc $out"
 
 reset; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* && "$out" != *"BLOCKED)"* && "$out" == *"forged_api: 403"* ]] &&

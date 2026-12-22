@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
-import { KeySet, keysFromJwks, MAX_KEYS } from "../src/keys.js";
+import { FILE_REFRESH_MS, KeySet, keysFromJwks, MAX_KEYS } from "../src/keys.js";
 import { httpsGet } from "../src/proxy.js";
 import { devJwksOf, jwksOf, publicJwk } from "../src/dev.js";
 import { claims, key, otherKey, token, verifier, ISSUER, LIVE_A, NOW } from "./helpers.js";
@@ -48,6 +48,40 @@ test("a rotated key in RUUM_APP_JWKS_FILE is picked up on an unknown kid", async
     await assert.rejects(v.verify(token(claims(), otherKey)), (e) => (e as RuumTokenError).reason === "unknown_kid");
     writeFileSync(file, JSON.stringify({ keys: [...jwksOf(key).keys, ...jwksOf(otherKey).keys] }));
     assert.ok(await v.verify(token(claims(), otherKey)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the key set file is read again after its interval: a new key works and a removed key stops, without a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ruum-appkeys-"));
+  try {
+    const file = join(dir, "app-jwks.json");
+    const both = { keys: [...jwksOf(otherKey).keys, ...jwksOf(key).keys] };
+    const [oldKid, newKid] = [publicJwk(key)["kid"] as string, publicJwk(otherKey)["kid"] as string];
+    let clock = 1_000_000;
+    writeFileSync(file, JSON.stringify(jwksOf(key)));
+    const ks = new KeySet({ file, nowMs: () => clock });
+    writeFileSync(file, JSON.stringify(both));
+    assert.equal(await ks.get(newKid), undefined, "not read again inside the interval");
+    clock += FILE_REFRESH_MS;
+    assert.ok(await ks.get(newKid));
+    assert.ok(await ks.get(oldKid));
+    // The old key leaves the set: refused after the interval, without any unknown kid.
+    writeFileSync(file, JSON.stringify(jwksOf(otherKey)));
+    clock += FILE_REFRESH_MS;
+    assert.equal(await ks.get(oldKid), undefined);
+    // A file that is broken, empty or gone keeps the last good set.
+    for (const bad of ["", "{", '{"keys":[]}', null]) {
+      if (bad === null) rmSync(file);
+      else writeFileSync(file, bad);
+      clock += FILE_REFRESH_MS;
+      assert.ok(await ks.get(newKid), `kept after ${bad}`);
+    }
+    // The runtime fills a shorter set with spaces up to the old length.
+    writeFileSync(file, JSON.stringify(jwksOf(key)).padEnd(4096));
+    clock += FILE_REFRESH_MS;
+    assert.ok(await ks.get(oldKid));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

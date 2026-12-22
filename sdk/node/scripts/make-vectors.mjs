@@ -53,7 +53,7 @@ const vectors = [
       const { iat, exp, jti, ...head } = c;
       return { ...head, on_behalf_of: "pairwise:aa11", iat, exp, jti };
     })(),
-    live: "accept",
+    live: "unknown_actor",
     preview: "wrong_audience",
   },
   {

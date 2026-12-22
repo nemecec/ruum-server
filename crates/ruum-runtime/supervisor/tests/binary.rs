@@ -32,6 +32,7 @@ fn launch_argv(argv: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
         pids_limit: None,
         token_poll_secs: None,
         token_key: None,
+        app_jwks: None,
     };
     serde_json::to_vec(&l).unwrap()
 }

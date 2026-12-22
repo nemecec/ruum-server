@@ -4,7 +4,8 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { ruumUser, withRuumUser, type RequestWithUser } from "../src/middleware.js";
 import { RuumConfigError } from "../src/verify.js";
-import { claims, token, verifier } from "./helpers.js";
+import { jwksOf } from "../src/dev.js";
+import { claims, ISSUER, key, LIVE_A, NOW, token, verifier } from "./helpers.js";
 
 async function serve(handler: http.RequestListener): Promise<{ url: string; close: () => void }> {
   const server = http.createServer(handler);
@@ -105,6 +106,23 @@ test("Express-style middleware puts the user on the request", async () => {
     assert.equal(r.body, "acme");
   } finally {
     s.close();
+  }
+});
+
+test("the middleware refuses an unknown actor unless the app lets it in", async () => {
+  const later = token(claims({ actor: "robot" }));
+  const config = { issuer: ISSUER, audience: LIVE_A, env: "live", jwks: jwksOf(key), now: () => NOW };
+  for (const [allowUnknownActors, status] of [[undefined, 401], [false, 401], [true, 200]] as const) {
+    const s = await serve(
+      withRuumUser((_req, res) => res.end("in"), { config, ...(allowUnknownActors === undefined ? {} : { allowUnknownActors }) }),
+    );
+    try {
+      const r = await get(s.url, [["ruum-user", later]]);
+      assert.equal(r.status, status);
+      if (status === 401) assert.match(r.body, /unknown_actor/);
+    } finally {
+      s.close();
+    }
   }
 });
 

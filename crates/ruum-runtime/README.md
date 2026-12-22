@@ -159,6 +159,11 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   app's processes one by one: below about 64 the sandbox does not start.
 - The token file is rewritten in place (the same inode, which the bind mount pins); a read at the
   same moment can see a partial token. Apps read it again on an authentication failure.
+- The app-token key set (card APP-KEYS, `DockerDriver::set_app_keys`) is a second read-only bind,
+  `/var/run/ruum/app-jwks.json`, named by `RUUM_APP_JWKS_FILE`: written before each run and in
+  place when the set changes (a shorter set is filled with spaces, so a read never finds the end
+  of the old one). On Kubernetes the supervisor writes the file from the launch and token answers
+  (`KubeDriver::set_app_keys`).
 - With a token source (`DockerDriver::set_run_tokens`, card RT-TOKEN), the first start and each
   wake write a token made then before the container starts, and a running service gets a new
   token once its token is `token_renew_after` old (5 minutes). A run that scaled to zero, ended

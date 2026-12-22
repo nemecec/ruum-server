@@ -262,7 +262,10 @@ k -n data exec -i "$primary" -c postgres -- psql -q -d ruum -f - <"$HERE/sql/ruu
 #   1. the ConfigMap gets the new key next to the key that signs now (the live Secret's);
 #   2. this step waits until every runtime API process and every ruum-server process (the core
 #      checks workload tokens a second time) logged the new kid ("the key sets are loaded", at each
-#      change and every 5 minutes): the new key is accepted before anything signs with it;
+#      change and every 5 minutes): the new key is accepted before anything signs with it. For a
+#      user-token key it waits for the line "the app key set is loaded" of every ruum-server
+#      process, and then SANDBOX_KEY_WAIT_SECONDS more: each running sandbox asks for the key set
+#      every 30 s, and its app checks its visitors with it (card APP-KEYS);
 #   3. the Secrets get the new seed (below), and ruum-server (and ruum-gateway, for the user-token
 #      key) restart, so they sign with it; tokens of the old key still pass until they
 #      expire. A later rotation drops that key, but only once the signers have run with the newer
@@ -296,14 +299,14 @@ hold_rotation_lock() {
   rotation_lock ruum_lock_renew "$rotation_holder" ||
     die "lost the key rotation lock (Lease ruum/ruum-key-rotation); run the platform step again when no other one runs"
 }
-# pods_lack <app> <kid>...: prints what is missing until each pod of the app accepts each kid.
+# pods_lack <app> <line> <kid>...: prints what is missing until each pod of the app accepts each kid.
 # Every pod that is not finished (Pending ones too: one may have mounted the ConfigMap before step
-# 1) must be Ready, and its newest line "the key sets are loaded" must name each kid (its current
+# 1) must be Ready, and its newest log line with the text <line> must name each kid (its current
 # sets hold the keys; an older line does not count). A read error or a pod without a proper name
 # or phase stops the step.
 pods_lack() {
-  local app="$1" pods p ready loaded kid
-  shift
+  local app="$1" line="$2" pods p ready loaded kid
+  shift 2
   pods="$(k -n ruum get pods -l "app=$app" -o json)" ||
     die "cannot list the pods of $app; the old keys keep signing"
   pods="$(printf '%s' "$pods" | jq -r '
@@ -316,39 +319,57 @@ pods_lack() {
   for p in $pods; do
     ready="$(k -n ruum get pod "$p" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" || ready=""
     [[ "$ready" == True ]] || { printf ' %s:not-ready' "$p"; continue; }
-    loaded="$(k -n ruum logs "$p" --since=15m 2>/dev/null | grep -F -- 'the key sets are loaded' | tail -n 1)" || loaded=""
+    loaded="$(k -n ruum logs "$p" --since=15m 2>/dev/null | grep -F -- "$line" | tail -n 1)" || loaded=""
     for kid in "$@"; do grep -qF -- "$kid" <<<"$loaded" || printf ' %s:%s' "$p" "$kid"; done
   done
 }
 # runtime_api_lacks <w:kid or u:kid>...: prints what is missing until the runtime API accepts each
-# kid (w: the workload key, u: the user-token key) and the core each workload kid; nothing when
-# they do. No Deployment ruum-runtime-api lacks nothing (nothing checks these tokens), and neither
-# does a core without the workload key.
+# kid (w: the workload key, u: the user-token key) and the core each kid it uses; nothing when
+# they do. The core uses a user-token key for the sandboxes only when its Deployment has the volume
+# app-user-published (a release before card APP-KEYS has not). No Deployment ruum-runtime-api lacks
+# nothing (nothing checks these tokens), and neither does a core without the workload key.
 runtime_api_lacks() {
-  local dep kid all=() workload=()
+  local dep kid all=() workload=() user=()
   for kid in "$@"; do
     all+=("${kid#[wu]:}")
     [[ "$kid" != w:* ]] || workload+=("${kid#w:}")
+    [[ "$kid" != u:* ]] || user+=("${kid#u:}")
   done
   dep="$(k -n ruum get deployment ruum-runtime-api --ignore-not-found -o name)" ||
     die "cannot read the Deployment ruum/ruum-runtime-api; the old keys keep signing"
   [[ -n "$dep" ]] || return 0
-  pods_lack ruum-runtime-api "${all[@]}"
-  [[ ${#workload[@]} -gt 0 ]] || return 0
+  pods_lack ruum-runtime-api 'the key sets are loaded' "${all[@]}"
+  [[ ${#workload[@]} -gt 0 || ${#user[@]} -gt 0 ]] || return 0
   dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
   [[ -n "$dep" ]] || return 0
   dep="$(printf '%s' "$dep" | jq -r '
     .spec.template.spec
     | if type != "object" then error("no pod template") elif has("volumes") then .volumes else [] end
-    | if type == "array" and all(.[]; type == "object" and (.name | type) == "string" and .name != "") then any(.[]; .name == "workload-key") else error("odd volumes") end')" ||
+    | if type == "array" and all(.[]; type == "object" and (.name | type) == "string" and .name != "") then "\(any(.[]; .name == "workload-key")) \(any(.[]; .name == "app-user-published"))" else error("odd volumes") end')" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
   case "$dep" in
-    true) ;;
-    false) return 0 ;;
+    'true true' | 'true false' | 'false true' | 'false false') ;;
     *) die "the Deployment ruum/ruum-server is not readable; the old keys keep signing" ;;
   esac
-  pods_lack ruum-server "${workload[@]}"
+  [[ "$dep" != 'true '* || ${#workload[@]} -eq 0 ]] || pods_lack ruum-server 'the key sets are loaded' "${workload[@]}"
+  [[ "$dep" != *' true' || ${#user[@]} -eq 0 ]] || pods_lack ruum-server 'the app key set is loaded' "${user[@]}"
+}
+# wait_sandbox_keys <kid>...: after every server has a new user-token key, the time in which every
+# running sandbox gets it (card APP-KEYS): the supervisor asks every 30 s and tries for 30 s
+# (crates/ruum-runtime/supervisor), and the SDK reads the file every 5 s. Nothing to wait for
+# without a new user-token key, or with a core that gives the sandboxes no keys.
+wait_sandbox_keys() {
+  local dep
+  [[ " $*" == *" u:"* ]] || return 0
+  dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
+    die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
+  [[ -n "$dep" ]] || return 0
+  dep="$(printf '%s' "$dep" | jq -r '.spec.template.spec.volumes // [] | any(.[]; .name == "app-user-published")')" ||
+    die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
+  [[ "$dep" == true ]] || return 0
+  log "  waiting ${SANDBOX_KEY_WAIT_SECONDS:-90} s until every running sandbox has the new user-token key"
+  sleep "${SANDBOX_KEY_WAIT_SECONDS:-90}"
 }
 # signers_settled: whether every signer has run with its key for longer than a token lives (15
 # minutes, WORKLOAD_TOKEN_LIFETIME, and 5 for the drain and the clocks; annotation
@@ -460,6 +481,7 @@ log "configmap ruum/ruum-runtime-api-jwks (public keys only)"
 if [[ ${#rotated_kids[@]} -gt 0 ]]; then
   log "key rotation: waiting until the runtime API and the core accept the new key(s) before they sign"
   wait_runtime_api_kids "${rotated_kids[@]}"
+  wait_sandbox_keys "${rotated_kids[@]}"
   log "the runtime API and the core accept the new key(s)"
 fi
 unset new_workload_jwks new_user_jwks live_jwks live_workload_jwks live_user_jwks signing_workload_jwks signing_user_jwks

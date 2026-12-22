@@ -274,8 +274,20 @@ test("exp in the past, exp - iat over 60, missing or string iat/exp and iat in t
 
 // ----------------------------------------------------------------- the open contract
 
-test("an extra claim and an unknown actor and sub prefix are accepted and do not change the roles", async () => {
-  const v = verifier();
+test("an unknown actor is refused by default; the app can let it in", async () => {
+  const later = token(claims({ actor: "robot" }));
+  await refused(verifier(), later, "unknown_actor");
+  await refused(verifier({ allowUnknownActors: false }), later, "unknown_actor");
+  for (const actor of ["user", "agent", "app", "partner", "anonymous"]) {
+    await accepted(verifier(), token(claims({ actor })));
+  }
+  // The other checks come first: a bad token never tells more than its first error.
+  await refused(verifier(), token(claims({ actor: "robot", aud: "app:other" })), "wrong_audience");
+  assert.equal((await verifier({ allowUnknownActors: true }).verify(later)).actorKnown, false);
+});
+
+test("an extra claim, an allowed unknown actor and an unknown sub prefix do not change the roles", async () => {
+  const v = verifier({ allowUnknownActors: true });
   const base = await v.verify(token(claims()));
   const extra = await v.verify(token(claims({ x_later: { a: 1 }, admin_roles: ["owner"], scope: "all" })));
   assert.deepEqual(extra.roles, base.roles);

@@ -53,7 +53,7 @@ The Ruum runtime sets these variables in the app's sandbox:
 | `RUUM_AUDIENCE` | `app:<app-id>`, or for a preview `app:<app-id>/preview/<deployment-id>`. The token's `aud` must equal it exactly. |
 | `RUUM_ENV` | `live` or `preview`. The token's `env` must equal it. |
 | `RUUM_TOKEN_FILE` | The workload token file (default `/var/run/ruum/token`). |
-| `RUUM_APP_JWKS_FILE` | **Proposal, not in the contract yet.** A file with the gateway's key set. Without it the SDK fetches `<RUUM_ISSUER>/.well-known/app-jwks.json` over HTTPS. |
+| `RUUM_APP_JWKS_FILE` | The file with the gateway's public key set (`/var/run/ruum/app-jwks.json`). The runtime writes it again when the keys rotate. Without the variable the SDK fetches `<RUUM_ISSUER>/.well-known/app-jwks.json` over HTTPS. |
 | `HTTPS_PROXY` | The egress proxy. The key set fetch goes through it. |
 
 A missing `RUUM_ISSUER`, `RUUM_AUDIENCE` or `RUUM_ENV` is a start-up error (`RuumConfigError`).
@@ -128,7 +128,7 @@ never holds the token, a key or a claim value.
 | Header: strict JSON, no duplicate key | `bad_header` | |
 | `alg` is exactly `EdDSA` | `alg_not_allowed` | `none`, `HS256` (the public key used as an HMAC secret), `RS256` and a missing `alg` are refused. |
 | No `jku`, `jwk`, `x5u`, `x5c`, `crit` in the header; `typ`, if present, is `JWT`; a `kid` | `bad_header` | A token never chooses its own key. These members are never followed. |
-| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s, so a flood of made-up `kid`s cannot make the app fetch in a loop. |
+| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s), so a flood of made-up `kid`s cannot make the app fetch in a loop. |
 | The Ed25519 signature | `bad_signature` | Also refuses claims swapped from another token. |
 | Claims: strict JSON, no duplicate key | `duplicate_claim` | `"aud"` twice could mean one thing to `JSON.parse` (the last) and another to a different reader. The SDK refuses; it never picks one. |
 | `iss` = `RUUM_ISSUER` | `wrong_issuer` | |
@@ -141,17 +141,26 @@ never holds the token, a key or a claim value.
 | `iat` at most 5 s in the future | `issued_in_future` | The clock skew between the gateway and the app (`CLOCK_SKEW_SECONDS` = 5, as the test kit's reference verifier). |
 | The known claims match `user-token.schema.json`: `sub`, `tenant`, `actor`, `roles` (each `^[a-z][a-z0-9_]{0,31}$`), `node_roles` (`view`, `comment`, `edit` or `manage`), `jti`, and when present `name`, `email`, `locale`, `on_behalf_of` (`pairwise:<id>`), `chain` (at most 3 `app:<id>`), `scopes` (strings) | `bad_claims` | The same rules as the test kit's reference verifier. |
 
-Unknown claims, unknown `actor` values and unknown `sub` prefixes are accepted (the contract is
-open for later steps). `user.actorKnown` is `false` for an unknown actor: treat it like
-`anonymous` for your own decisions.
+Unknown claims and unknown `sub` prefixes are accepted (the contract is open for later steps). An
+unknown `actor` is refused by default (`unknown_actor`, the last check), so a new kind of visitor
+never gets into an app that was not made for it. To accept such tokens, set
+`allowUnknownActors: true` in the configuration or in the options of `ruumUser` and
+`withRuumUser`. `user.actorKnown` is then `false` for them: treat them like `anonymous` for your
+own decisions.
 
 ### The key set
 
 The SDK takes the gateway's key set from, in this order: a key set given in code (tests), the file
-`RUUM_APP_JWKS_FILE` (read at start and again for an unknown `kid`), or an HTTPS GET of
+`RUUM_APP_JWKS_FILE` (the way in a sandbox, which has no route to the platform), or an HTTPS GET of
 `<RUUM_ISSUER>/.well-known/app-jwks.json`. Only Ed25519 public keys with a `kid` are kept (at most
-16; a key set is at most 64 KiB). For an unknown `kid` the SDK refreshes the set at most once per
-30 s. If the first fetch fails, every token is refused (`unknown_kid`) until a later refresh works:
+16; a key set is at most 64 KiB).
+
+The SDK reads the file at start and again when it checks a token and the last read is 5 s old or
+more. So a new key works, and a key that left the file stops, without a restart of the app. A file
+that is broken or has no usable key changes nothing: the last good set stays. A file that is
+missing or not JSON at start is a start-up error.
+
+The SDK fetches the URL again only for an unknown `kid`, at most once per 30 s. If the first fetch fails, every token is refused (`unknown_kid`) until a later refresh works:
 the SDK fails closed.
 
 The proxy support is made for the Ruum egress proxy: the SDK does not read `NO_PROXY` and sends no

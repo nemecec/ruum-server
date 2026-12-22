@@ -57,6 +57,13 @@
 //! A driver with a [`RunTokens`] source gives each run a token made at its start and renews it
 //! while the run lives ([`run_tokens`], card RT-TOKEN).
 //!
+//! # The app-token keys
+//!
+//! A driver with [`AppKeys`] puts the gateway's public app-token key set into each sandbox as the
+//! file [`APP_JWKS_FILE`], sets [`APP_JWKS_FILE_ENV`] and writes the file again when the set
+//! changes ([`app_keys`], card APP-KEYS), so an app checks its visitor without a network path to
+//! the platform.
+//!
 //! # Logs and privacy
 //!
 //! The text of a log line comes from the app, so it is `personal` data until the log processor
@@ -71,6 +78,7 @@
 //! through a [`RuntimeUsageSink`] given at construction. The deploy pipeline (card W-2) forwards
 //! the records to the platform's usage meters.
 
+pub mod app_keys;
 pub mod builder;
 pub mod conformance;
 pub mod images;
@@ -83,6 +91,7 @@ pub mod run_tokens;
 #[cfg(test)]
 mod tests;
 
+pub use app_keys::{APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys};
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
 pub use images::{ImageRegistry, ImageRepo, StoredImage};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
@@ -578,10 +587,10 @@ impl WorkloadSpec {
                     format!("{} is set twice", var.name),
                 ));
             }
-            if var.name == TOKEN_FILE_ENV {
+            if var.name == TOKEN_FILE_ENV || var.name == APP_JWKS_FILE_ENV {
                 return Err(RuntimeError::invalid(
                     "env",
-                    format!("{TOKEN_FILE_ENV} is set by the platform"),
+                    format!("{} is set by the platform", var.name),
                 ));
             }
             let value = match &var.value {
@@ -812,8 +821,19 @@ pub struct InstanceStatus {
     pub kind: &'static str,
     pub state: InstanceState,
     pub health: Health,
+    /// Whether the instance has a health check, so [`Health::Unknown`] means "no result yet"
+    /// (backlog P-91). `false`: the health stays unknown.
+    pub health_check: bool,
     pub applied: Applied,
     pub started_at: OffsetDateTime,
+}
+
+impl InstanceStatus {
+    /// Whether the instance runs but its health check has no result yet (backlog P-91): the app
+    /// may not be able to answer, so a request waits.
+    pub fn warming(&self) -> bool {
+        self.state == InstanceState::Running && self.health_check && self.health == Health::Unknown
+    }
 }
 
 /// The output stream a log line came from.

@@ -258,6 +258,9 @@ spec:
             # each replica accepts the other's key (card RT-SEC, backlog T-276).
             - { name: RUUM_WORKLOAD_PUBLISHED_JWKS_FILE, value: /var/run/ruum-workload-published/workload.json }
             - { name: RUUM_APP_USER_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-app-user/token-key }
+            # The published user-token keys (public; the same ConfigMap): the runtime driver puts
+            # them into every sandbox, so an app checks its visitor (card APP-KEYS, backlog P-97).
+            - { name: RUUM_APP_USER_PUBLISHED_JWKS_FILE, value: /var/run/ruum-app-user-published/user.json }
             - { name: RUUM_KUBE_INTERNAL_GATEWAY, value: "ruum-runtime-api.ruum.svc.cluster.local:80" }
             {{- end }}
             {{- if $builder }}
@@ -340,6 +343,7 @@ spec:
             {{- if $rtapi }}
             - { name: workload-key, mountPath: /var/run/secrets/ruum-workload, readOnly: true }
             - { name: workload-published, mountPath: /var/run/ruum-workload-published, readOnly: true }
+            - { name: app-user-published, mountPath: /var/run/ruum-app-user-published, readOnly: true }
             - { name: app-user-key, mountPath: /var/run/secrets/ruum-app-user, readOnly: true }
             {{- end }}
             {{- if $builder }}
@@ -391,6 +395,10 @@ spec:
         # mount, no subPath, so Kubernetes updates the file in a running pod.
         - name: workload-published
           configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }], optional: true }
+        # Public keys only, for the sandboxes (card APP-KEYS); as above. k8s/apply.sh knows by this
+        # volume's name that the server passes a new user-token key on to the sandboxes.
+        - name: app-user-published
+          configMap: { name: ruum-runtime-api-jwks, items: [{ key: user.json, path: user.json }], optional: true }
         - name: app-user-key
           secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
         {{- end }}

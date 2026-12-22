@@ -1689,6 +1689,11 @@ YAML
     grep -qF '{ name: workload-published, mountPath: /var/run/ruum-workload-published, readOnly: true }' "$TMP/rt-srv.yaml" &&
     grep -qF 'configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }], optional: true }' "$TMP/rt-srv.yaml" &&
     ok "ruum-server reads the published workload keys from the runtime API's ConfigMap (public, optional, updated in place)" || bad "ruum-server misses the published workload key set"
+  # The user-token keys for the sandboxes (card APP-KEYS): the same ConfigMap, public keys only.
+  grep -qF '{ name: RUUM_APP_USER_PUBLISHED_JWKS_FILE, value: /var/run/ruum-app-user-published/user.json }' "$TMP/rt-srv.yaml" &&
+    grep -qF '{ name: app-user-published, mountPath: /var/run/ruum-app-user-published, readOnly: true }' "$TMP/rt-srv.yaml" &&
+    grep -qF 'configMap: { name: ruum-runtime-api-jwks, items: [{ key: user.json, path: user.json }], optional: true }' "$TMP/rt-srv.yaml" &&
+    ok "ruum-server reads the published user-token keys for the sandboxes (public, optional, updated in place)" || bad "ruum-server misses the published user-token key set"
   doc_of "$P" NetworkPolicy ruum-server-peer-tenant-from-runtime-api >"$TMP/np-peer.yaml"
   grep -qF 'policyTypes: [Ingress]' "$TMP/np-peer.yaml" && grep -qF 'matchLabels: { app: ruum-server }' "$TMP/np-peer.yaml" &&
     grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-peer.yaml" && [[ "$(grep -c 'podSelector:' "$TMP/np-peer.yaml")" == 2 ]] &&
@@ -3326,9 +3331,10 @@ expect 2 "k8s/jwks-rotate.sh refuses an unknown fourth argument" bash "$STG/k8s/
 # Secrets with the signing keys and the restart of the signers (step 3).
 ln_of() { grep -nF -- "$1" "$STG/k8s/apply.sh" | head -1 | cut -d: -f1; }
 o1="$(ln_of 'k -n ruum create configmap ruum-runtime-api-jwks')" o2="$(ln_of 'wait_runtime_api_kids "${rotated_kids[@]}"')"
+ow="$(ln_of 'wait_sandbox_keys "${rotated_kids[@]}"')"
 o3="$(ln_of '"$STG_PG_RUUM_GATEWAY_PASSWORD" "$STG_GATEWAY_TOKEN_KEY" | secret ruum ruum-gateway')" o4="$(ln_of '| secret ruum ruum-workload-token-key')"
 o5="$(ln_of 'restart_signers "w:$(jq')" o0="$(ln_of 'restart_signers "w:$signing_workload_kid')" oa="$(ln_of 'rotation_lock ruum_lock_acquire')"
-[[ -n "$oa" && -n "$o0" && -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && (( oa < o0 && o0 < o1 && o1 < o2 && o2 < o3 && o3 < o4 && o4 < o5 )) &&
+[[ -n "$oa" && -n "$o0" && -n "$o1" && -n "$o2" && -n "$o3" && -n "$o4" && -n "$o5" ]] && [[ -n "$ow" ]] && (( oa < o0 && o0 < o1 && o1 < o2 && o2 < ow && ow < o3 && o3 < o4 && o4 < o5 )) &&
   ok "k8s/apply.sh rotates in order: publish the new key, wait until the runtime API loaded it, then the signing Secrets and the restart" ||
   bad "k8s/apply.sh: the key rotation is out of order ($o0 $o1 $o2 $o3 $o4 $o5)"
 awk '/^signing_jwks\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }' "$STG/k8s/apply.sh" >"$TMP/signing-jwks.sh"
@@ -3337,7 +3343,7 @@ grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$'
 # The wait of step 2 with a fake kubectl (Kimi review of RT-SEC, finding 3): only the newest
 # "loaded" line of a Ready pod counts; a pod that is not Ready (Pending), a Deployment without a
 # pod and an older line do not pass; no runtime API at all passes.
-awk '/^(pods_lack|runtime_api_lacks|wait_runtime_api_kids)\(\) \{/ { on = 1 } on { print } on && /^\}/ { on = 0 }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
+awk '/^(pods_lack|runtime_api_lacks|wait_runtime_api_kids|wait_sandbox_keys)\(\) \{/ { on = 1 } on { print } on && /^\}/ { on = 0 }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
 wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <kid> [<core's log> [<core's volume>]]: exit status of the wait
   ( FAKE_DEP="$1" FAKE_PODS="$2" FAKE_READY="$3" FAKE_LOG="$4" FAKE_CORE="${6-}" FAKE_VOL="${7-other}"
     k() { case "$*" in
@@ -3374,6 +3380,26 @@ wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "
 [[ "$c1$c2$c3$c4$c5" == 11000 ]] &&
   ok "k8s/apply.sh waits for every ruum-server pod too before a new workload key signs (not for a user-token key, nor a core without the key)" ||
   bad "k8s/apply.sh: the wait for the core is wrong (results $c1$c2$c3$c4$c5, want 11000)"
+# A user-token key: the core of card APP-KEYS (volume app-user-published) too, by its own line;
+# the workload line does not count for it.
+app_line() { printf '{"fields":{"message":"the app key set is loaded","user_kids":"%s"}}' "$1"; }
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" u:NEW "$(app_line OLD)" app-user-published && u1=0 || u1=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" u:NEW "$(line NEW)" app-user-published && u2=0 || u2=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" u:NEW "$(app_line "NEW,OLD")"$'\n'"$(line W)" app-user-published && u3=0 || u3=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "$(app_line OLD)" app-user-published && u4=0 || u4=1
+[[ "$u1$u2$u3$u4" == 1100 ]] &&
+  ok "k8s/apply.sh waits for every ruum-server pod to have a new user-token key for the sandboxes" ||
+  bad "k8s/apply.sh: the wait for the sandboxes' keys at the core is wrong (results $u1$u2$u3$u4, want 1100)"
+# Then the time of the sandboxes' next poll, only for a user-token key and such a core.
+sandbox_wait() { # sandbox_wait <core's volume> <kid>...: the seconds it sleeps, or none
+  ( vol="$1"; shift
+    k() { case "$*" in *"get deployment ruum-server"*) printf '{"spec":{"template":{"spec":{"volumes":[{"name":"%s"}]}}}}' "$vol" ;; *) return 1 ;; esac; }
+    die() { exit 1; }; log() { :; }; sleep() { printf 'slept %s' "$1"; }
+    . "$TMP/wait-kids.sh"
+    wait_sandbox_keys "$@" )
+}
+[[ "$(sandbox_wait app-user-published w:A u:B)" == "slept 90" && -z "$(sandbox_wait app-user-published w:A)" && -z "$(sandbox_wait workload-key u:B)" ]] &&
+  ok "k8s/apply.sh waits 90 s for the running sandboxes before a new user-token key signs" || bad "k8s/apply.sh: the wait for the running sandboxes is wrong"
 [[ "$r1$r2$r3$r4$r5$r6" == 011100 ]] &&
   ok "k8s/apply.sh waits for every runtime API pod (Ready, its newest loaded line); a pending pod, no pod, an older line do not pass" ||
   bad "k8s/apply.sh: the wait for the runtime API is wrong (results $r1$r2$r3$r4$r5$r6, want 011100)"

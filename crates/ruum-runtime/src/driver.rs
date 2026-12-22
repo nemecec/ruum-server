@@ -21,12 +21,12 @@ use ruum_core::runtime::peers::{MemoryPeerBook, PeerBook, PeerLookup};
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value, redact};
 use ruum_core::runtime::run_tokens::{FRESH_FOR, RunTokens};
 use ruum_core::runtime::{
-    Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
-    InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route, RuntimeDriver,
-    RuntimeError, RuntimeUsage, RuntimeUsageSink, SecretValue, TOKEN_FILE, TOKEN_FILE_ENV,
-    WorkloadIdentity, WorkloadKind, WorkloadSpec,
+    APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys, Applied, EnvValue, ExitReason, ExitStatus, Health,
+    ImageRef, InstanceId, InstanceState, InstanceStatus, Limits, LogLine, LogStream, NetworkId,
+    OciDigest, Route, RuntimeDriver, RuntimeError, RuntimeUsage, RuntimeUsageSink, SecretValue,
+    TOKEN_FILE, TOKEN_FILE_ENV, WorkloadIdentity, WorkloadKind, WorkloadSpec,
 };
-use ruum_supervisor::protocol::{LAUNCH_VERSION, Launch, SUPERVISOR_PATH};
+use ruum_supervisor::protocol::{APP_JWKS_NAME, LAUNCH_VERSION, Launch, SUPERVISOR_PATH};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -123,6 +123,8 @@ struct St {
     /// When the driver wrote the current token (a run's, a renewal's or a rotation's); `None`
     /// for the spec's token, made elsewhere.
     token_made: Option<Instant>,
+    /// The app-token key set in the sandbox's file (card APP-KEYS); `None` without the file.
+    app_jwks: Option<Arc<str>>,
     redactors: Option<Arc<Mutex<Redactors>>>,
     supervisor: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -135,6 +137,14 @@ struct St {
     /// When the instance scaled to zero (backlog I620-11): its logs left the live budget and
     /// count to the ended byte cap, as in the Kubernetes driver. `None` while it runs.
     parked: Option<Instant>,
+}
+
+/// The files of a sandbox on the engine's host that its binds name.
+#[derive(Clone, Copy)]
+struct Files<'a> {
+    token: &'a std::path::Path,
+    /// Whether the app-token key set ([`APP_JWKS_NAME`]) is next to the token file.
+    keys: bool,
 }
 
 struct Instance {
@@ -264,6 +274,8 @@ struct Inner {
     peers: MemoryPeerBook,
     /// Where runs get their workload tokens (card RT-TOKEN, [`DockerDriver::set_run_tokens`]).
     run_tokens: std::sync::OnceLock<Arc<dyn RunTokens>>,
+    /// The gateway's public app-token keys (card APP-KEYS, [`DockerDriver::set_app_keys`]).
+    app_keys: std::sync::OnceLock<Arc<AppKeys>>,
 }
 
 struct StaleNet {
@@ -319,6 +331,14 @@ impl DockerDriver {
     /// [`DockerConfig::token_renew_after`] old. Once per driver: `false` when it was set before.
     pub fn set_run_tokens(&self, tokens: Arc<dyn RunTokens>) -> bool {
         self.inner.run_tokens.set(tokens).is_ok()
+    }
+
+    /// Sets the public app-token keys that every sandbox gets as a file (card APP-KEYS;
+    /// `ruum_core::runtime::app_keys`): written before the sandbox starts, at each wake, and into
+    /// a running sandbox when the set changed. Sandboxes made before the call have no key file.
+    /// Once per driver: `false` when it was set before.
+    pub fn set_app_keys(&self, keys: Arc<AppKeys>) -> bool {
+        self.inner.app_keys.set(keys).is_ok()
     }
 
     /// Connects to the engine of `cfg.docker_host`, checks the configuration, and (for runsc)
@@ -413,6 +433,7 @@ impl DockerDriver {
                 stale: Mutex::new(Vec::new()),
                 peers: MemoryPeerBook::new(),
                 run_tokens: std::sync::OnceLock::new(),
+                app_keys: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -1023,9 +1044,46 @@ impl Inner {
         f.sync_all()
     }
 
-    /// The binds of a sandbox: the token file, and with a supervisor its binary (both read-only).
-    fn binds(&self, token_file: &std::path::Path) -> Vec<String> {
-        let mut b = vec![format!("{}:{TOKEN_FILE}:ro", token_file.display())];
+    /// Writes the key set file `path` in place (the engine bind-mounted it). A text shorter than
+    /// the file is filled with spaces, which JSON allows: one write replaces the whole content,
+    /// so a reader never finds the end of the old set after the new one.
+    fn write_app_jwks(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        let old = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+        let text = format!("{text:<old$}");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .open(path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    }
+
+    /// Writes the key set of now into the instance's file when it changed (card APP-KEYS): at the
+    /// start of each run and from its supervision task. An instance without the file gets none.
+    fn refresh_app_jwks(&self, inst: &Instance) -> std::io::Result<()> {
+        let (Some(keys), Some(dir)) = (self.app_keys.get(), &inst.token_dir) else {
+            return Ok(());
+        };
+        let now = keys.text();
+        let mut st = inst.lock();
+        if st.torn_down || st.app_jwks.as_ref().is_none_or(|old| *old == now) {
+            return Ok(());
+        }
+        Self::write_app_jwks(&dir.join(APP_JWKS_NAME), &now)?;
+        st.app_jwks = Some(now);
+        Ok(())
+    }
+
+    /// The binds of a sandbox: the token file, the app-token key set when the sandbox has one
+    /// ([`Files::keys`]), and with a supervisor its binary (all read-only).
+    fn binds(&self, files: Files<'_>) -> Vec<String> {
+        let mut b = vec![format!("{}:{TOKEN_FILE}:ro", files.token.display())];
+        if files.keys {
+            let file = files.token.with_file_name(APP_JWKS_NAME);
+            b.push(format!("{}:{APP_JWKS_FILE}:ro", file.display()));
+        }
         if let Some(sup) = &self.cfg.supervisor {
             b.push(format!("{}:{SUPERVISOR_PATH}:ro", sup.display()));
         }
@@ -1052,7 +1110,7 @@ impl Inner {
         image: &str,
         network: &str,
         hosts: &[String],
-        token_file: &std::path::Path,
+        files: Files<'_>,
         id: InstanceId,
     ) -> ContainerCreateBody {
         let supervised = self.cfg.supervisor.is_some();
@@ -1067,6 +1125,9 @@ impl Inner {
             })
             .collect();
         env.push(format!("{TOKEN_FILE_ENV}={TOKEN_FILE}"));
+        if files.keys {
+            env.push(format!("{APP_JWKS_FILE_ENV}={APP_JWKS_FILE}"));
+        }
         if spec.routes.contains(&Route::EgressProxy) {
             let p = &self.cfg.routes[&Route::EgressProxy];
             let proxy = format!("http://{}:{}", p.alias, p.port);
@@ -1126,7 +1187,7 @@ impl Inner {
                 "/tmp".to_owned(),
                 format!("rw,noexec,nosuid,nodev,size={}", spec.limits.disk_bytes),
             )])),
-            binds: Some(self.binds(token_file)),
+            binds: Some(self.binds(files)),
             network_mode: Some(network.to_owned()),
             extra_hosts: if hosts.is_empty() {
                 None
@@ -1180,7 +1241,7 @@ impl Inner {
         spec: &WorkloadSpec,
         network: &str,
         hosts: &[String],
-        token_file: &std::path::Path,
+        files: Files<'_>,
     ) -> Result<Limits, String> {
         let h = c.host_config.as_ref().ok_or("no host config")?;
         let cfg = c.config.as_ref().ok_or("no config")?;
@@ -1243,14 +1304,17 @@ impl Inner {
         );
         want(h.mounts.as_ref().is_none_or(|m| m.is_empty()), "no mounts");
         want(
-            h.binds.as_deref() == Some(&self.binds(token_file)[..]),
-            "only the token file (and the supervisor) bound",
+            h.binds.as_deref() == Some(&self.binds(files)[..]),
+            "only the token file (the key set and the supervisor) bound",
         );
-        // The mounts the engine made: the token bind (and the supervisor's) only. An anonymous
+        // The mounts the engine made: the token bind (the key set's and the supervisor's) only. An anonymous
         // volume (an image `VOLUME`) shows only here, not in `HostConfig.Mounts` or `Binds`;
         // tmpfs is not here.
         let supervised = self.cfg.supervisor.is_some();
         let mut dests = vec![TOKEN_FILE];
+        if files.keys {
+            dests.push(APP_JWKS_FILE);
+        }
         if supervised {
             dests.push(SUPERVISOR_PATH);
         }
@@ -1263,7 +1327,7 @@ impl Inner {
             });
         want(
             mounts_ok,
-            "only the token file (and the supervisor) mounted (no volume)",
+            "only the token file (the key set and the supervisor) mounted (no volume)",
         );
         if supervised {
             want(
@@ -1547,6 +1611,11 @@ impl Inner {
             .clone()
             .ok_or_else(|| RuntimeError::Internal {
                 reason: "no container".to_owned(),
+            })?;
+        // The app-token keys of now (card APP-KEYS): a wake can come long after a rotation.
+        self.refresh_app_jwks(inst)
+            .map_err(|e| RuntimeError::Internal {
+                reason: format!("the app key set file: {e}"),
             })?;
         let secrets = inst.secrets();
         let opts = AttachContainerOptionsBuilder::new()
@@ -1878,6 +1947,7 @@ impl Inner {
             kind: inst.kind.name(),
             state,
             health,
+            health_check: inst.container.is_some() && inst.health_check(),
             applied: Applied {
                 routes: inst.routes.clone(),
                 network: inst.network.clone().map(NetworkId),
@@ -2009,6 +2079,7 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
     let mut ready = !inst.health_check();
     let mut last_kill: Option<Instant> = None;
     let mut forced = false;
+    let mut keys_failed = false;
     loop {
         tokio::select! {
             item = wait.next() => {
@@ -2056,6 +2127,16 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
                         }
                     }
                 };
+                // A changed app-token key set (card APP-KEYS). A write that fails is tried again
+                // at the next tick; the app keeps the set it has.
+                match inner.refresh_app_jwks(&inst) {
+                    Ok(()) => keys_failed = false,
+                    Err(e) if !keys_failed => {
+                        keys_failed = true;
+                        tracing::warn!(target: "ruum::runtime", instance = %inst.id, error = %e, "the app key set of a sandbox was not written; trying again");
+                    }
+                    Err(_) => {}
+                }
                 // The run's token before it ends (card RT-TOKEN): only while this run serves.
                 if action.is_none() && inner.run_tokens.get().is_some() {
                     let due = {
@@ -2237,6 +2318,12 @@ impl RuntimeDriver for DockerDriver {
             .collect();
         let token = spec.workload_token.expose().to_owned();
         let base: Vec<String> = secrets.iter().filter(|v| **v != token).cloned().collect();
+        // The key set of the sandbox's file (card APP-KEYS): one reading for the file, its bind and
+        // the variable. A static image runs no code and gets none.
+        let app_jwks = match &spec.image {
+            ImageRef::Static(_) => None,
+            _ => inner.app_keys.get().map(|k| k.text()),
+        };
         let new_st = |state| St {
             state,
             intent: Intent::None,
@@ -2250,6 +2337,7 @@ impl RuntimeDriver for DockerDriver {
             renew_at: Instant::now() + inner.cfg.token_renew_after,
             renewing: None,
             token_made: None,
+            app_jwks: app_jwks.clone(),
             redactors: None,
             supervisor: None,
             torn_down: false,
@@ -2330,6 +2418,7 @@ impl RuntimeDriver for DockerDriver {
                     pids_limit: None,
                     token_poll_secs: None,
                     token_key: None,
+                    app_jwks: None,
                 };
                 launch
                     .check()
@@ -2352,6 +2441,18 @@ impl RuntimeDriver for DockerDriver {
                 reason: format!("the token file: {e}"),
             });
         }
+        if let Some(set) = &app_jwks
+            && let Err(e) = Inner::write_app_jwks(&token_dir.join(APP_JWKS_NAME), set)
+        {
+            let _ = std::fs::remove_dir_all(&token_dir);
+            return Err(RuntimeError::Internal {
+                reason: format!("the app key set file: {e}"),
+            });
+        }
+        let files = Files {
+            token: &token_file,
+            keys: app_jwks.is_some(),
+        };
         let (network, hosts) = match inner.acquire_network(id, &spec).await {
             Ok(n) => n,
             Err(e) => {
@@ -2375,7 +2476,7 @@ impl RuntimeDriver for DockerDriver {
             op: tokio::sync::Mutex::new(()),
             st: Mutex::new(new_st(InstanceState::Starting)),
         });
-        let body = inner.container_body(&spec, &reference, &network, &hosts, &token_file, id);
+        let body = inner.container_body(&spec, &reference, &network, &hosts, files, id);
         let opts = CreateContainerOptionsBuilder::new().name(&name).build();
         let created = inner.docker.create_container(Some(opts), body).await;
         if let Err(e) = created {
@@ -2397,7 +2498,7 @@ impl RuntimeDriver for DockerDriver {
             .await
         {
             Ok(c) => inner
-                .verify(&c, &spec, &network, &hosts, &token_file)
+                .verify(&c, &spec, &network, &hosts, files)
                 .map_err(|what| RuntimeError::Internal {
                     reason: format!("the engine did not apply the sandbox: {what}"),
                 }),
@@ -2701,6 +2802,7 @@ mod tests {
                 stale: Mutex::new(Vec::new()),
                 peers: MemoryPeerBook::new(),
                 run_tokens: std::sync::OnceLock::new(),
+                app_keys: std::sync::OnceLock::new(),
             }),
         }
     }

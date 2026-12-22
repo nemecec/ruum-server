@@ -90,8 +90,9 @@ const isString = (v) => typeof v === "string";
 function hasOwn(o, k) {
     return Object.prototype.hasOwnProperty.call(o, k);
 }
-/** `roles` items, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
+/** `roles` items, `api`, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
 const ROLE = /^[a-z][a-z0-9_]{0,31}$/;
+const API_NAME = /^[a-z][a-z0-9_]{0,31}$/;
 const ON_BEHALF_OF = /^pairwise:[A-Za-z0-9_-]{1,64}$/;
 const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
@@ -108,6 +109,7 @@ export class UserTokenVerifier {
     issuer;
     audience;
     env;
+    allowUnknownActors;
     /**
      * @param config what the app expects; usually {@link configFromEnv}. The verifier copies the
      *   values it needs; a change to `config` after this call has no effect (make a new verifier).
@@ -156,6 +158,7 @@ export class UserTokenVerifier {
         this.issuer = issuer;
         this.audience = config.audience;
         this.env = config.env;
+        this.allowUnknownActors = config.allowUnknownActors === true;
     }
     /**
      * Verifies a `Ruum-User` token and returns the user, or throws {@link RuumTokenError}.
@@ -165,7 +168,8 @@ export class UserTokenVerifier {
      * `iat` and `exp`, `exp` after now, `exp - iat` from 1 to 60 s, `iat` at most 5 s in the future,
      * and the known claims against `user-token.schema.json` (`sub`, `tenant`, `actor`, `roles`,
      * `node_roles`, `jti`, and `name`, `email`, `locale`, `on_behalf_of`, `chain`, `scopes` when
-     * present). Unknown claims, actors and `sub` prefixes are accepted.
+     * present), then the actor: one that this SDK does not know is refused unless
+     * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
      */
     async verify(token) {
         if (token === undefined || token === null || token === "")
@@ -272,11 +276,18 @@ export class UserTokenVerifier {
                 throw new RuumTokenError("bad_claims");
             }
         }
+        if (hasOwn(c, "api")) {
+            const api = c["api"];
+            if (!isString(api) || !API_NAME.test(api))
+                throw new RuumTokenError("bad_claims");
+        }
         if (hasOwn(c, "scopes")) {
             const scopes = c["scopes"];
             if (!Array.isArray(scopes) || !scopes.every(isString))
                 throw new RuumTokenError("bad_claims");
         }
+        if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor))
+            throw new RuumTokenError("unknown_actor");
         const user = {
             sub,
             tenant,
@@ -295,6 +306,10 @@ export class UserTokenVerifier {
             user.locale = c["locale"];
         if (isString(c["on_behalf_of"]))
             user.on_behalf_of = c["on_behalf_of"];
+        if (isString(c["api"]))
+            user.api = c["api"];
+        if (Array.isArray(c["scopes"]))
+            user.scopes = [...c["scopes"]];
         return user;
     }
 }
