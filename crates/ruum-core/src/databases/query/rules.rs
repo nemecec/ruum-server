@@ -1155,27 +1155,68 @@ fn reads_whole_pg_class(sig: &[&Token]) -> bool {
     })
 }
 
+/// The text of a string or body token as the SQL it can hold: without its quotes, and `''` of a
+/// quoted text as one quote. `None` for any other token.
+fn text_of(t: &Token) -> Option<String> {
+    match t {
+        Token::Word(_) => None,
+        Token::DollarQuotedString(d) => Some(d.value.clone()),
+        other => {
+            let shown = other.to_string();
+            let (_, body) = shown.split_once('\'')?;
+            Some(body.strip_suffix('\'').unwrap_or(body).replace("''", "'"))
+        }
+    }
+}
+
+/// How deep the checks of a migration follow strings in strings.
+const TEXT_LEVELS: u8 = 4;
+
+/// Whether a statement of a migration, or the SQL in one of its strings and bodies, has two string
+/// constants after each other. Postgres joins them when a line break is between them, so the
+/// checks of words would see `'... pg_'` and `'proc ...'` and never the name (Kimi review of
+/// SQL-SAFE, round 2). Without a line break it is a syntax error.
+fn splits_a_string(engine: EngineKind, sig: &[&Token], depth: u8) -> bool {
+    let quoted = |t: &Token| !matches!(t, Token::DollarQuotedString(_)) && text_of(t).is_some();
+    if sig.windows(2).any(|w| quoted(w[0]) && quoted(w[1])) {
+        return true;
+    }
+    sig.iter().filter_map(|t| text_of(t)).any(|text| {
+        // Text that is no SQL (`it's`) or lies too deep: a quote, a line break and a quote.
+        let looks_split = || {
+            let parts: Vec<&str> = text.split('\'').collect();
+            parts[1..parts.len() - 1].iter().any(|between| {
+                between.contains('\n')
+                    && between
+                        .lines()
+                        .all(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
+            })
+        };
+        if !text.contains('\'') {
+            return false;
+        }
+        if depth == 0 {
+            return looks_split();
+        }
+        match Tokenizer::new(&*dialect(engine), &text)
+            .with_unescape(false)
+            .tokenize()
+        {
+            Ok(tokens) => splits_a_string(engine, &significant(&tokens), depth - 1),
+            Err(_) => looks_split(),
+        }
+    })
+}
+
 /// [`reads_whole_pg_class`] for a statement of a migration, also inside its strings and bodies
 /// (`DO $$ ... $$`, `language sql as '...'`), whose text is SQL that the platform does not run
 /// itself. A string that only names the table (`'pg_class'::regclass`) reads nothing. A body that
-/// the tokenizer does not read, or with strings in strings over four levels, counts as a read.
+/// the tokenizer does not read, or that lies deeper than [`TEXT_LEVELS`], counts as a read.
 fn migration_reads_whole_pg_class(engine: EngineKind, sig: &[&Token], depth: u8) -> bool {
     if reads_whole_pg_class(sig) {
         return true;
     }
-    sig.iter().any(|t| {
-        let text = match t {
-            Token::DollarQuotedString(d) => d.value.clone(),
-            Token::Word(_) => return false,
-            // `''` in a quoted body is one quote of its SQL.
-            other => {
-                let shown = other.to_string();
-                let Some((_, body)) = shown.split_once('\'') else {
-                    return false;
-                };
-                body.strip_suffix('\'').unwrap_or(body).replace("''", "'")
-            }
-        };
+    sig.iter().filter_map(|t| text_of(t)).any(|text| {
         let lower = text.to_ascii_lowercase();
         if !lower.contains("pg_class") || matches!(lower.trim(), "pg_class" | "pg_catalog.pg_class")
         {
@@ -1347,8 +1388,18 @@ pub fn migration_catalog_text_refusal(engine: EngineKind, up: &str) -> Option<(u
                 return Some((n, refusal(what.into())));
             }
         }
+        if splits_a_string(engine, &sig, TEXT_LEVELS) {
+            return Some((
+                n,
+                refusal(
+                    "a string in parts (two string constants after each other, which Postgres \
+                     joins; write one constant or a dollar-quoted one)"
+                        .into(),
+                ),
+            ));
+        }
         // The bounds of a partition in a whole row of `pg_class` (SQL-8), as in a query.
-        if migration_reads_whole_pg_class(engine, &sig, 4) {
+        if migration_reads_whole_pg_class(engine, &sig, TEXT_LEVELS) {
             return Some((n, refusal("a whole row of pg_class".into())));
         }
         // The words of the statement, in order; a word of a string or body is marked.
@@ -1797,6 +1848,14 @@ mod migration_tests {
              where relname <> ''x'''",
             "do $a$ begin create function f() returns setof text language sql as \
              $b$ select c::text from pg_class c $b$; end $a$",
+            // Postgres joins the parts of a string (Kimi review, round 2).
+            "do 'begin insert into sink select c::text from pg_'\n'class c; end'",
+            "do 'begin insert into sink select prosrc from pg_' -- a comment\n  'proc; end'",
+            "create function f() returns setof text language sql as 'select prosrc from pg_'\n\n'proc'",
+            "do $$ begin create function f() returns setof text language sql as \
+             'select prosrc from pg_'\n'proc'; end $$",
+            "do 'begin create function f() returns setof text language sql as \
+             ''select prosrc from pg_''\n''proc''; end'",
         ] {
             refused(up);
         }
@@ -1833,6 +1892,9 @@ mod migration_tests {
             "do $$ begin if not exists (select 1 from pg_class c where c.relname = 'beds') then \
              insert into log values (1); end if; end $$",
             "insert into beds select 1, 'x' where 'pg_class'::regclass is not null",
+            "insert into beds values (5, 'it''s'), (6, '\n'), (7, 'a line\nand it''s next\n')",
+            "insert into beds values\n  (8, 'a'),\n  (9,\n'b',\n'c'), (10, '''quoted''')",
+            "do $$ begin update beds set name = replace(name, '\n', ' ') || '\n' where name <> ''; end $$",
             "insert into beds select 1, table_name from information_schema.tables limit 1",
             "-- pg_proc in a comment\ncreate table c (id int)",
             "insert into beds values (1, E'no escape here'), (2, 'menu & \"more\"'), (3, 'e')",
