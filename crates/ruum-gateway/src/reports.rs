@@ -748,7 +748,8 @@ fn no_store(r: &mut Response) {
 
 // ---------------------------------------------------------------------------- the handoff
 
-/// `GET /.ruum/v1/reports/handoff?state=` on the app origin (see the module docs).
+/// `GET /.ruum/v1/reports/handoff?state=` on the app origin (see the module docs). Every answer
+/// that needed the client address says where it came from ([`address::mark`]).
 pub async fn handoff(
     gw: &Gateway,
     site: &Site,
@@ -756,6 +757,22 @@ pub async fn handoff(
     uri: &axum::http::Uri,
     headers: &HeaderMap,
     peer: Option<IpAddr>,
+) -> Response {
+    let mut client = None;
+    let mut r = hand_off(gw, site, method, uri, headers, peer, &mut client).await;
+    address::mark(&mut r, client);
+    r
+}
+
+/// The work of [`handoff`]; `client` gets the client address when the request needs it.
+async fn hand_off(
+    gw: &Gateway,
+    site: &Site,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    client: &mut Option<(IpAddr, address::Source)>,
 ) -> Response {
     let Some(config) = &gw.reports.config else {
         return pages::not_found(site.look());
@@ -856,10 +873,11 @@ pub async fn handoff(
         .collect();
     // An anonymous visitor also counts by its client address, so a fresh cookie (or none) on
     // each request gives no fresh allowance (backlog T-233).
+    *client = address::client_or_warn(peer, headers);
     let Some(by_address) = address_buckets(
         gw,
         &visit,
-        address::client_addr(peer, headers),
+        client.map(|(addr, _)| addr),
         (HANDOFF_ADDRESS, limits.handoffs_per_address),
         (HANDOFF_NETWORK, limits.handoffs_per_network),
     ) else {
@@ -1337,9 +1355,18 @@ fn invalid(message: &str) -> Response {
     )
 }
 
+/// `createAppReport`. Every answer, also a refusal, says where the client address came from
+/// ([`address::mark`]).
 async fn create_report(gw: &Gateway, req: Request) -> Response {
+    let client = address::client_or_warn(peer_of(&req), req.headers());
+    let mut r = file_report(gw, req, client.map(|(addr, _)| addr)).await;
+    address::mark(&mut r, client);
+    r
+}
+
+/// The work of [`create_report`] for the client address `client`.
+async fn file_report(gw: &Gateway, req: Request, client: Option<IpAddr>) -> Response {
     let headers = req.headers().clone();
-    let client = address::client_addr(peer_of(&req), &headers);
     let (key, visit) = match session_of(gw, &headers).await {
         Ok(s) => s,
         Err(r) => return *r,

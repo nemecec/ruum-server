@@ -21,7 +21,8 @@
 //! tenant (so two tenants' buckets of one address cannot be linked) and to the prefix length. A
 //! bucket lives one window (an hour) and the sweep deletes it.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use ruum_core::TenantId;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,32 @@ pub enum Source {
     ProxyItself,
 }
 
+/// The answer header of [`mark`].
+pub const SOURCE_HEADER: &str = "ruum-report-address";
+
+impl Source {
+    /// The value of [`SOURCE_HEADER`].
+    fn name(self) -> &'static str {
+        match self {
+            Source::Peer => "peer",
+            Source::Forwarded => "forwarded",
+            Source::ProxyItself => "proxy",
+        }
+    }
+}
+
+/// Says in the answer to a report request where the client address of that same request came
+/// from ([`SOURCE_HEADER`], never the address), whatever the answer is: also a `429`. So the
+/// staging check (`deploy/staging/ops/report-edge-check.sh`) proves the edge's
+/// `X-Forwarded-For` without a free place in a limit and without a complete log (Kimi review of
+/// REPORT-6). Nothing when the gateway does not know the peer.
+pub fn mark(r: &mut Response, client: Option<(IpAddr, Source)>) {
+    if let Some((_, source)) = client {
+        r.headers_mut()
+            .insert(SOURCE_HEADER, HeaderValue::from_static(source.name()));
+    }
+}
+
 /// The client address of a request whose connection peer is `peer` and where it came from
 /// (`None` when the gateway does not know the peer: a router without connection info).
 pub fn client(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Source)> {
@@ -70,7 +97,7 @@ pub fn client(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Sour
 /// The seconds since the Unix epoch of the last warning of [`Source::ProxyItself`].
 static LAST_PROXY_WARNING: AtomicU64 = AtomicU64::new(0);
 
-/// How often [`client_addr`] warns of [`Source::ProxyItself`] at most.
+/// How often [`client_or_warn`] warns of [`Source::ProxyItself`] at most.
 pub const PROXY_WARNING_EVERY: u64 = 60;
 
 /// Whether a warning is due at `now` (seconds) when the last one was at `*last`: at most one
@@ -88,9 +115,9 @@ fn warning_due(last: &AtomicU64, now: u64) -> bool {
 pub const PROXY_WARNING: &str = "a report request came from a local proxy without a usable \
     X-Forwarded-For: anonymous clients share the proxy's address buckets";
 
-/// [`client`] without the source. It logs [`PROXY_WARNING`] (at most once a minute, no
-/// address) when a local proxy sent no usable `X-Forwarded-For`.
-pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+/// [`client`] that logs [`PROXY_WARNING`] (at most once a minute, no address) when a local
+/// proxy sent no usable `X-Forwarded-For`.
+pub fn client_or_warn(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Source)> {
     let (addr, source) = client(peer, headers)?;
     if source == Source::ProxyItself {
         let now = std::time::SystemTime::now()
@@ -101,7 +128,7 @@ pub fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> 
             tracing::warn!(target: "ruum::gateway", "{PROXY_WARNING}");
         }
     }
-    Some(addr)
+    Some((addr, source))
 }
 
 /// A prefix of an address that a bucket counts.
@@ -154,7 +181,10 @@ pub fn bucket_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+
+    fn client_addr(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+        client_or_warn(peer, headers).map(|(addr, _)| addr)
+    }
 
     fn xff(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -244,6 +274,25 @@ mod tests {
             Some((ip("::1"), Source::ProxyItself))
         );
         assert_eq!(client(None, &HeaderMap::new()), None);
+    }
+
+    /// Card REPORT-6: the answer names the source of the address, never the address.
+    #[test]
+    fn an_answer_names_the_source_of_the_address() {
+        for (peer, headers, want) in [
+            ("203.0.113.9", xff("198.51.100.1"), "peer"),
+            ("10.0.0.1", xff("203.0.113.7"), "forwarded"),
+            ("10.0.0.1", HeaderMap::new(), "proxy"),
+            ("10.0.0.1", xff("not-an-address"), "proxy"),
+        ] {
+            let mut r = Response::new(axum::body::Body::empty());
+            mark(&mut r, client(Some(ip(peer)), &headers));
+            assert_eq!(r.headers().len(), 1);
+            assert_eq!(r.headers()[SOURCE_HEADER], want);
+        }
+        let mut r = Response::new(axum::body::Body::empty());
+        mark(&mut r, None);
+        assert!(r.headers().is_empty());
     }
 
     #[test]
