@@ -29,7 +29,9 @@
 //!   `Host` itself to the app's own host name; nothing of the request (its target, `Host`,
 //!   `X-Forwarded-*` or `Ruum-*` headers) chooses where it goes. The client follows no redirect
 //!   and uses no proxy from the environment: an app's redirect goes to the visitor as it is.
-//! - **Limits.** Connecting has [`ProxyConfig::connect_timeout`] and the answer's head
+//! - **Limits.** Connecting has [`ProxyConfig::connect_timeout`] (1 s, as the check of a new
+//!   address: the address of an ended sandbox is silent and may go to another tenant's sandbox
+//!   while a longer try waits; card SBX-2, finding S-6) and the answer's head
 //!   [`ProxyConfig::first_byte`] (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`; then the `504` page); a body
 //!   that stalls longer than [`ProxyConfig::read_idle`] ends. An address that takes no
 //!   connection is [`Sent::NoConnection`]: the caller forgets the cached address and, for a
@@ -394,7 +396,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_secs(5),
+            connect_timeout: crate::sandbox::PROBE_CONNECT,
             first_byte: Duration::from_secs(60),
             read_idle: Duration::from_secs(300),
             ws_idle: Duration::from_secs(600),

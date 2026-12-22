@@ -21,7 +21,8 @@
 //!    condition says `Unschedulable`) for [`KubeBuilderConfig::schedule_wait`] (2 minutes) fails
 //!    the build as unavailable, "not enough capacity to build", long before its deadline;
 //! 4. the pod's fixed program ([`BUILD_SCRIPT`], `node -e` under a file size limit,
-//!    [`KUBE_BUILD_FILE_MAX`]) fetches the source tar from the
+//!    [`KUBE_BUILD_FILE_MAX`]) waits until the network policies hold for the pod (below), fetches
+//!    the source tar from the
 //!    build channel (`GET /v1/builds/<build>/source`), runs `npm ci` with the install scripts
 //!    and the manifest's `build` command (from `RUUM_BUILD_COMMAND`, never part of a script
 //!    text), and streams the output tar back (`PUT /v1/builds/<build>/output`). The channel is
@@ -37,6 +38,14 @@
 //! 6. the pod is deleted (its log read first, a bounded tail), its egress registration removed
 //!    and the channel entry dropped after every outcome, also when the caller drops the build (a
 //!    drop guard spawns the cleanup); the build time goes to the usage sink.
+//!
+//! **No code of the app runs before the network policies hold** (card SBX-2, N-1). The policy
+//! agent of a node learns a new pod's address a moment after the pod starts, and lets its packets
+//! pass until then. So the program first connects to the Kubernetes API (the address the kubelet
+//! gives every pod), which the policies of the namespace refuse by silence: it goes on after a try
+//! that got no answer for [`NET_TRY_MS`], and ends the build when the path is still open after
+//! [`NET_WAIT_MS`]. Without the kubelet's variables (the end-to-end test on Docker) it does not
+//! wait.
 //!
 //! **No secret reaches a build**: the pod's environment is a fixed list ([`pod_body`]): the
 //! npm settings, the proxy, the build channel's address, pin, certificate (public) and the
@@ -88,6 +97,13 @@ pub const KUBE_OUTPUT_MAX: u64 = 64 * 1024 * 1024;
 /// does not count as the pod's storage. An output is at most [`KUBE_OUTPUT_MAX`], so no file a
 /// build may keep comes near it; the rest is for caches and unpacked tools.
 pub const KUBE_BUILD_FILE_MAX: u64 = 512 * 1024 * 1024;
+/// How long one try of the program's wait for the network policies may go without an answer
+/// before the path counts as closed. Longer than the kernel's first repeat of a SYN (1 s), so one
+/// lost packet does not look like a policy. The text of [`BUILD_SCRIPT`] has the same number.
+pub const NET_TRY_MS: u64 = 1500;
+/// How long the program waits for the network policies, then the build fails. The text of
+/// [`BUILD_SCRIPT`] has the same number.
+pub const NET_WAIT_MS: u64 = 30_000;
 /// The room for a build pod's log files in its `ephemeral-storage` limit, next to its two
 /// disk-backed `emptyDir` folders.
 const LOG_ROOM: u64 = 256 * 1024 * 1024;
@@ -170,7 +186,29 @@ function output() {
     tar.stdout.pipe(req);
   });
 }
+// The policy agent learns a new pod after a moment and lets its packets pass until then. The
+// policies refuse the Kubernetes API by silence, so an answer (a connection or an error) means
+// that they do not hold yet.
+async function policies() {
+  const host = process.env.KUBERNETES_SERVICE_HOST;
+  const port = Number(process.env.KUBERNETES_SERVICE_PORT);
+  if (!host) return;
+  const end = Date.now() + 30000;
+  const silent = () => new Promise((resolve) => {
+    const s = require('net').connect({ host, port });
+    const done = (v) => { clearTimeout(t); s.destroy(); resolve(v); };
+    const t = setTimeout(() => done(true), 1500);
+    s.on('connect', () => done(false));
+    s.on('error', () => done(false));
+  });
+  while (!(await silent())) {
+    if (Date.now() >= end) throw new Error('the network policies do not hold for this pod; no code was run');
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  log('the network policies hold');
+}
 (async () => {
+  await policies();
   require('fs').mkdirSync('/work/app');
   await source();
   process.chdir('/work/app');

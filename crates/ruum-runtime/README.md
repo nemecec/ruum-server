@@ -700,7 +700,9 @@ staging side.
   `emptyDir` `/work` and `/tmp` of the build's disk limit, no DNS (`/etc/hosts` line for the
   egress proxy), `restartPolicy: Never`, `activeDeadlineSeconds` of the build's timeout, the base
   image `<node registry>/ruum-base/node22@<platform manifest>`. Its fixed program
-  (`BUILD_SCRIPT`, `node -e`) fetches the source and sends the output over the build channel.
+  (`BUILD_SCRIPT`, `node -e`) waits until the network policies hold for the pod (card SBX-2, N-1:
+  the Kubernetes API no longer answers; after 30 s the build fails), fetches the source and sends
+  the output over the build channel.
 - **The build channel** (served by ruum-server on its own port, `crates/ruum-server/src/build_channel.rs`):
   `GET /v1/builds/<build>/source` and `PUT /v1/builds/<build>/output`, TLS 1.3 with the
   supervisor listener's certificate (pinned by the program with `RUUM_BUILD_PIN`), the build's

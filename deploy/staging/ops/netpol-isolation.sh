@@ -145,12 +145,22 @@ isolation() {
   fi
   api="${a[api]}" eg="${a[eg]}"
 
-  if ! t="$(kread --nonempty kubectl -n kube-system get daemonset kube-network-policies -o jsonpath='{.spec.template.spec.containers[0].args}')"; then
-    echo "FAIL the policy agent: cannot read the DaemonSet kube-system/kube-network-policies: $(kread_err)"; fail=1
-  elif [[ "$t" == *'"--fail-open=false"'* ]]; then
-    echo "PASS the policy agent drops what it cannot check (--fail-open=false)"
+  # The running agent of every node, not the DaemonSet's template: a rollout that hangs leaves old
+  # agents. An agent that ends or is not ready does not count.
+  if ! t="$(kread --nonempty kubectl -n kube-system get pods -l app=kube-network-policies -o json)" ||
+    ! t="$(jq -r '.items[] | select(.metadata.deletionTimestamp == null)
+      | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+      | "\(.spec.nodeName) \(if (.spec.containers[0].args // []) | index("--fail-open=false") then "closed" else "open" end)"' <<<"$t" 2>"$KREAD_ERR")"; then
+    echo "FAIL the policy agent: cannot read its pods (kube-system, app=kube-network-policies): $(kread_err)"; fail=1
   else
-    echo "FAIL the policy agent lets packets pass when its queue is full (no --fail-open=false: k8s/manifests/kube-network-policies.yaml, applied by k8s/apply.sh)"; fail=1
+    for n in "${nodes[@]}"; do
+      v="$(awk -v n="$n" '$1 == n { print $2 }' <<<"$t" | sort -u | tr '\n' ' ')"
+      case "$v" in
+        "closed ") echo "PASS the policy agent of $n drops what it cannot check (--fail-open=false)" ;;
+        "") echo "FAIL the policy agent of $n: no ready agent runs there"; fail=1 ;;
+        *) echo "FAIL the policy agent of $n lets packets pass when its queue is full (no --fail-open=false: k8s/manifests/kube-network-policies.yaml, applied by k8s/apply.sh)"; fail=1 ;;
+      esac
+    done
   fi
 
   # The control of the node ports: they listen, and a pod without an egress policy reaches them.
@@ -195,11 +205,12 @@ isolation() {
     check build-pod "$out" "$srv:8092" open
     for t in "${closed[@]}"; do check build-pod "$out" "$t" closed; done
     # Known and open (card SBX-2, N-1): the policy agent learns a new pod's address up to 100 ms
-    # after the pod starts, and lets its packets pass until then. Only the platform's fixed program
-    # runs in a build pod that early (npm and the app's code come after the source arrived), so it
-    # does not fail the release; it is no proof that these paths are closed at that moment.
+    # after the pod starts, and lets its packets pass until then. This probe pod does not wait; the
+    # real build program does: it fetches and runs nothing until the Kubernetes API, one of these
+    # paths, no longer answers (BUILD_SCRIPT, crates/ruum-runtime/src/builder/kube.rs), and fails
+    # the build when that takes over 30 s. So this does not fail the release.
     n="$(iso_start "$out" "${closed[@]}" | grep -c .)"
-    [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; not in this probe's result)"
+    [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; a build runs no code until they are closed; not in this probe's result)"
   fi
   kread kubectl -n ruum-apps delete pod sandbox-peer --ignore-not-found --wait=false >/dev/null || true
 }
