@@ -1592,19 +1592,22 @@ and the app's live switch is free again. The client gets
 `503 unavailable` with `Retry-After`; the log line is an ERROR with the SQLSTATE (`57014`,
 `55P03`). The values rest on a measurement on the build server (the constants name it;
 `nodes::statement_times_tests` repeats it; an unoptimised build, not staging): in a space with
-200,000 files and 600,000 versions the longest statements that end are two steps of the purge of a
-folder with all the files (50 s and 45 s), then its trash (9 s); 120 s is what a request has
+200,000 files, 600,000 versions and 400,000 completed uploads the longest statements that end are two
+steps of the purge of a folder with all the files (70 s and 45 s), then its trash (12 s); 120 s is what a request has
 anyway. The lock limit rests on an estimate: a copy of 2,000 nodes held the tenant's journal
 counter for 17.7 s, so the largest copy (10,000 nodes) would hold it for about 90 s; that copy was
 not measured. **What exceeds the limits**: a search inside a folder of 200,000 files is cut at 120
 s (over 3 minutes without the limit; 1.8 s with 20,000 files), and the whole purge of such a folder
-takes 270 s, so its request ends first and the content stays in the trash (11 s with 20,000 files).
+takes 275 s, so its request ends first and the content stays in the trash (12 s with 20,000 files).
 Neither fitted in a request before. The purge was far worse without the indexes of migrations 0055
-to 0057: Postgres scanned a table of the tenant for each deleted row, three times (for
-`versions.restored_from`, `nodes.head_version` and `nodes.parent_id`), so the delete of the versions
-alone took 273 s with 20,000 files. The check of `nodes.head_version` runs inside the `COMMIT`,
+to 0059: Postgres scanned a table of the tenant for each deleted row, for five foreign keys
+(`versions.restored_from`, `nodes.head_version`, `nodes.parent_id`, `uploads.node_id` and
+`uploads.parent_id`; a completed upload keeps its row). Without 0055 to 0057 the delete of the
+versions alone took 273 s with 20,000 files; without 0058 and 0059 the delete of the nodes was cut
+at 120 s with 20,000 files that have two uploads each. The check of `nodes.head_version` runs inside the `COMMIT`,
 which no limit ends. The price: a save of a file writes one more index entry and is no longer a
-heap-only update of `nodes` (about 0.1 ms per save). Exceptions: the migration step has no limit;
+heap-only update of `nodes` (about 0.1 ms per save); an upload also writes its row into one of the
+two upload indexes (not measured). Exceptions: the migration step has no limit;
 maintenance (identity sweep, content maintenance) may run statements of 10 minutes; a transaction
 that is idle because it guards work outside the database (the live switch, site, migration and
 error-group locks, a provider delivery, a mail, the database role lock, a purge) has no idle
