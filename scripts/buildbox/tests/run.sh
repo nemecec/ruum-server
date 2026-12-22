@@ -61,7 +61,7 @@ case "$1 ${2:-}" in
       *dangling*) for v in $(objects anon); do echo "$v"; done ;;
       *) for v in $(objects volume); do [[ -z "$(get "volume.$v" run)" ]] || echo "$v $(get "volume.$v" run)"; done ;;
     esac ;;
-  "volume inspect") get "anon.${!#}" made ;;
+  "volume inspect") echo "$(get "anon.${!#}" made) $(get "anon.${!#}" run)" ;;
   "volume rm") rm "$FAKE/anon.$3" 2>/dev/null || rm "$FAKE/volume.$3" ;;
   "network rm") rm "$FAKE/network.$3" ;;
   "image inspect") [[ "$*" != *unreadableimage* ]] || exit 1; [[ "$*" != *RepoDigests* ]] || { cut -d' ' -f2- "$FAKE/imagelist" | grep "^${!#} " | cut -d' ' -f2; exit 0; }
@@ -345,11 +345,15 @@ con copied "k.$boot.999999999.5" img2 "" ruum-runtime; printf 'run=k.%s.99999999
 con unowned "" plain "" "" r2b-1
 printf 'run=k.%s.%s.%s\n' "$boot" "$live" "$(startof "$live")" >"$FAKE/network.livenet"
 printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/network.endednet"
-a1="$(printf 'a%.0s' $(seq 64))" a2="$(printf 'b%.0s' $(seq 64))"
+a3="$(printf 'c%.0s' $(seq 64))" a1="$(printf 'a%.0s' $(seq 64))" a2="$(printf 'b%.0s' $(seq 64))"
 printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
 printf 'made=%s\n' "$(date -d '1 hour ago' +%FT%TZ -u)" >"$FAKE/anon.$a2"
+printf 'made=%s\nrun=k.%s.%s.%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" "$boot" "$live" "$(startof "$live")" >"$FAKE/anon.$a3"
+# id7 SECONDS-AGO: a UUIDv7 of that time.
+id7() { local h; h="$(printf '%012x' $((($(date +%s) - $1) * 1000)))"; echo "${h:0:8}-${h:8}-7abc-8abc-0123456789ab"; }
+O="$(id7 7200)" # two hours ago
 # <label> <image> <name>: a test image with names in three registries, and an image of no test.
-printf '%s\n' 'test i1 127.0.0.1:4001/ruum/a/b@sha256:1' 'test i1 127.0.0.1:4002/ruum/a/b@sha256:1' 'test i1 127.0.0.1:4003/ruum/c/d@sha256:1' \
+printf '%s\n' 'test i1 127.0.0.1:4001/ruum/a/'"$O"'@sha256:1' 'test i1 127.0.0.1:4002/ruum/a/'"$O"'@sha256:1' 'test i1 127.0.0.1:4003/ruum/c/'"$O"'@sha256:1' \
   'test i1 ruum-fixture:test' 'none i2 127.0.0.1:4002/other@sha256:2' >"$FAKE/imagelist"
 con registry "" plain "" "" "" 4001
 before="$(ls "$FAKE"; cat "$FAKE/imagelist")"
@@ -375,18 +379,29 @@ there network.livenet "a live run's network stays"
 away network.endednet "an ended run's network goes"
 away "anon.$a1" "an old anonymous volume without a container goes"
 there "anon.$a2" "a young one stays"
+there "anon.$a3" "an anonymous volume with the label of a live run stays"
 grep -q ':4002/' "$FAKE/imagelist" && ok "without --all no image is touched" || bad "an image went without --all"
+# A run that began eight hours ago and is alive could have made the volume, and one of three hours
+# ago the image.
+printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
+echo "k.$boot.$live.$(startof "$live")" >"$BOXHOME/w/.k.run"; touch -d '8 hours ago' "$BOXHOME/w/.k.run"
+sweep --all >/dev/null
+there "anon.$a1" "an anonymous volume younger than a live run stays"
+grep -q ':4002/ruum' "$FAKE/imagelist" && ok "an image younger than a live run stays" || bad "an image of a live run's time is gone"
+touch -d '1 hour ago' "$BOXHOME/w/.k.run"
 out="$(sweep --all)"
-is "$(cut -d' ' -f3 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/b@sha256:1 ruum-fixture:test 127.0.0.1:4002/other@sha256:2 " "--all: every name in a registry that is gone goes, and no other name or image"
-echo 'test unreadableimage 127.0.0.1:4009/ruum/x/y@sha256:9' >>"$FAKE/imagelist"
+is "$(cut -d' ' -f3 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/$O@sha256:1 ruum-fixture:test 127.0.0.1:4002/other@sha256:2 " "--all: every name in a registry that is gone goes, and no other name or image"
+echo 'test unreadableimage 127.0.0.1:4009/ruum/x/'"$O"'@sha256:9' >>"$FAKE/imagelist"
 has "$(sweep --all)" "cannot read test image unreadableimage" "an image that cannot be read is named"
 rm -f "$FAKE/container.noimage"; sed -i '/unreadableimage/d' "$FAKE/imagelist"
-echo 'test i5 127.0.0.1:4010/ruum/x/y@sha256:9' >>"$FAKE/imagelist"; touch "$FAKE/rmifail"
+echo "test i5 127.0.0.1:4010/ruum/x/$O@sha256:9" >>"$FAKE/imagelist"; touch "$FAKE/rmifail"
 rc=0; out2="$(sweep --all)" || rc=$?
-has "$out2" "could not remove 1 of 1 image names of test registries that are gone (a container may use them): 127.0.0.1:4010/ruum/x/y@sha256:9" "... and names it"
+has "$out2" "could not remove 1 of 1 image names of test registries that are gone (a container may use them): 127.0.0.1:4010/ruum/x/$O@sha256:9" "... and names it"
 is "$rc" 1 "an image that cannot be removed makes the sweep fail"
 rm -f "$FAKE/rmifail"
 has "$out" "unowned" "--all lists the test containers without a run label"
+away "anon.$a1" "... and the volume that is older than every live run goes"
+rm -f "$BOXHOME/w/.k.run"
 con ended "k.$boot.999999999.5"
 echo "ps -a" >"$FAKE/fail"
 rc=0; sweep >/dev/null || rc=$?
