@@ -70,8 +70,11 @@ if read_list docker ps -a --no-trunc --filter "label=$RUN_LABEL" --format '{{.ID
     read -r run image name agent managed <<<"$info"
     [[ "$agent" != agent=agent ]] || continue
     over "$run" || continue
-    inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || inherited=""
-    [[ "$inherited" != "$run" || "$managed" != managed= ]] || continue
+    if [[ "$managed" == managed= ]]; then
+      # An image that cannot be read leaves the question open: the container stays.
+      inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || continue
+      [[ "$inherited" != "$run" ]] || continue
+    fi
     gone "container ${name#/} of the ended run $run" docker rm -f -v "$id"
   done
 fi

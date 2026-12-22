@@ -90,8 +90,12 @@ TD=/tmp/ruum-bb-$name
 PIDFILE=$HOME/w/.$name.pid   # the process group of the running command
 RUNFILE=$HOME/w/.$name.run   # the run ID of the last run (runid.sh), kept after its end
 CLAIM=$HOME/w/.$name.claim   # "<token> <time>" of a call that prepares a run
-STATUS=$HOME/w/.$name.status # "<run ID> <exit status>" of the last run that ended
-OUT=$HOME/w/.$name.out ERR=$HOME/w/.$name.err
+# The output and the exit status of the last KEEP_RUNS runs, in files named after the run ID: a
+# client that connects again after the next run began still finds its own.
+RUNS=$HOME/w/.$name.runs
+KEEP_RUNS=10
+SYNCLOCK=$HOME/w/.$name.sync # held while files are copied to the worktree
+SYNC=$D/bin/sync
 SWEEP=$D/bin/sweep.sh
 STARTED=$HOME/w/.$name.token # the token of the call that started the last run
 CLAIM_SECONDS=900
@@ -125,11 +129,13 @@ claimed_by_other() {
   { read -r token at <"$CLAIM"; } 2>/dev/null || return 1
   [[ $token != "$1" && $at =~ ^[0-9]+$ ]] && (( $(date +%s) - at < CLAIM_SECONDS ))
 }
+# copying: whether a copy to the worktree still runs, however old its claim is.
+copying() { ! flock -n "$SYNCLOCK" true; }
 claim() { # claim TOKEN: takes or renews the claim, or exits 75
   exec 9>"$HOME/w/.$name.lock"
   flock 9
   if busy; then echo "$name is busy: its command still runs (run.sh $name --attach follows it, --stop ends it)" >&2; exit 75; fi
-  if claimed_by_other "$1"; then echo "$name is busy: another run.sh call prepares it" >&2; exit 75; fi
+  if claimed_by_other "$1" || copying; then echo "$name is busy: another run.sh call prepares it" >&2; exit 75; fi
   echo "$1 $(date +%s)" >"$CLAIM"
   exec 9>&-
 }
@@ -145,10 +151,30 @@ case $action in
   claim) # stdin: the sweep script of the calling checkout
     claim "$1"
     mkdir -p "$D/bin"
-    cat >"$SWEEP"
+    # Replaced, never written in place: a sweep of the last run may still read the old file.
+    cat >"$SWEEP.new" && mv "$SWEEP.new" "$SWEEP"
+    # What changes the worktree goes through this: only for the call that holds the claim, and
+    # with the sync lock until it ends. The claim is read under the lock that claim() takes, so
+    # no other call can take the name in between.
+    cat >"$SYNC.new" <<'WRAPPER'
+#!/usr/bin/env bash
+# sync <name> <token> <command...>: see scripts/buildbox/run.sh
+name=$1 token=$2 held=""
+shift 2
+exec 9>"$HOME/w/.$name.lock" 6>"$HOME/w/.$name.sync"
+flock 9
+{ read -r held _ <"$HOME/w/.$name.claim"; } 2>/dev/null
+[[ $held == "$token" ]] || { echo "$name: another call has the name; nothing copied" >&2; exit 75; }
+flock -n 6 || { echo "$name: another copy runs; nothing copied" >&2; exit 75; }
+exec 9>&-
+exec "$@"
+WRAPPER
+    chmod +x "$SYNC.new" && mv "$SYNC.new" "$SYNC"
     ;;
   release) if ! claimed_by_other "$1"; then rm -f "$CLAIM"; fi ;;
-  prune) # stdin: the NUL-separated list of files that the worktree has
+  prune) # <token>, stdin: the NUL-separated list of files that the worktree has
+    # A call that slept past its claim (a laptop does) must not touch the files of a newer run.
+    [[ ${BUILDBOX_SYNC:-} == "$1" ]] || BUILDBOX_SYNC=$1 exec "$SYNC" "$name" "$1" bash -c "$BASH_EXECUTION_STRING" buildbox "$action" "$name" "$1"
     mkdir -p "$W"
     cd "$W"
     declare -A keep=()
@@ -307,7 +333,7 @@ print(*[x.getsockname()[1] for x in s])')
     [[ -O $TD && ! -L $TD ]] || { echo "$TD is not ours" >&2; exit 2; }
     export TMPDIR=$TD
     # The docker of the command: it labels what the command makes with the run's ID.
-    cat >"$D/bin/docker" <<'WRAPPER'
+    cat >"$D/bin/docker.new" <<'WRAPPER'
 #!/usr/bin/env bash
 # docker, but what a run of scripts/buildbox/run.sh makes carries the run's ID (sweep.sh).
 if [[ -n ${BUILDBOX_RUN:-} ]]; then
@@ -320,12 +346,13 @@ if [[ -n ${BUILDBOX_RUN:-} ]]; then
 fi
 exec /usr/bin/docker "$@"
 WRAPPER
-    chmod +x "$D/bin/docker"
+    chmod +x "$D/bin/docker.new" && mv "$D/bin/docker.new" "$D/bin/docker"
     export PATH="$D/bin:$PATH"
     still_claimed "$token"
     echo "$token" >"$STARTED"
-    rm -f "$RUNFILE" "$STATUS" "$PIDFILE"
-    : >"$OUT"; : >"$ERR"
+    rm -f "$RUNFILE" "$PIDFILE"
+    mkdir -p "$RUNS"
+    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status}; done || true
     # A session of its own that no connection holds: a signal reaches the whole process group, and
     # a dropped connection reaches nothing. The leader stays as the parent of the command, to
     # write its status.
@@ -333,10 +360,11 @@ WRAPPER
     setsid bash -c '
       eval "$BUILDBOX_RUNID_LIB"
       unset BUILDBOX_RUNID_LIB
-      runfile=$1 pidfile=$2 statusfile=$3 sweep=$4 name=$5
+      runfile=$1 pidfile=$2 runs=$3 sweep=$4 name=$5
       shift 5
       read -r _ _ started <<<"$(proc_stat $$)"
       export BUILDBOX_RUN="$name.$(boot_id).$$.$started"
+      exec >"$runs/$BUILDBOX_RUN.out" 2>"$runs/$BUILDBOX_RUN.err"
       trap : TERM INT
       echo $$ >"$pidfile"
       echo "$BUILDBOX_RUN" >"$runfile.new" && mv "$runfile.new" "$runfile"
@@ -351,26 +379,32 @@ WRAPPER
       done
       if [[ -z $left ]]; then bash "$sweep" --run "$BUILDBOX_RUN"
       else echo "buildbox: the command left processes running; its containers stay until they end" >&2; fi
-      echo "$BUILDBOX_RUN $status" >"$statusfile.new" && mv "$statusfile.new" "$statusfile"
+      echo "$status" >"$runs/$BUILDBOX_RUN.new" && mv "$runs/$BUILDBOX_RUN.new" "$runs/$BUILDBOX_RUN.status"
       rm -f "$pidfile"
-    ' buildbox-run "$RUNFILE" "$PIDFILE" "$STATUS" "$SWEEP" "$name" "$@" >"$OUT" 2>"$ERR" </dev/null 7>&- &
+    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 7>&- &
     for _ in $(seq 1 100); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
-    [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$ERR" >&2; exit 2; }
+    [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$D/start.log" >&2; exit 2; }
     rm -f "$CLAIM"
     cat "$RUNFILE" >&7
     ;;
   follow) # <run ID> <bytes of stdout> <bytes of stderr>: the rest of the output until the run ends
-    [[ $(cat "$RUNFILE" 2>/dev/null) == "$1" ]] || exit 76
+    [[ $1 =~ $RUN_ID_RE && -f $RUNS/$1.out && -f $RUNS/$1.err ]] || exit 76
     IFS=. read -r _ _ pid _ <<<"$1"
     run_live "$1" || pid=
     # The leader writes the status before it ends, and tail reads once more after that.
-    tail -c "+$(($2 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$OUT" &
-    tail -c "+$(($3 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$ERR" >&2 &
-    wait
+    tail -c "+$(($2 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$RUNS/$1.out" &
+    one=$!
+    tail -c "+$(($3 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$RUNS/$1.err" >&2 &
+    two=$! failed=0
+    # A tail that failed did not show everything: the caller asks again from where it stands.
+    wait "$one" || failed=1
+    wait "$two" || failed=1
+    exit "$failed"
     ;;
   result) # <run ID>: "running", "ended <status>", or "lost" (killed, or the server restarted)
-    if { read -r run status <"$STATUS"; } 2>/dev/null && [[ $run == "$1" ]]; then echo "ended $status"
-    elif [[ $(cat "$RUNFILE" 2>/dev/null) == "$1" ]] && busy; then echo running
+    [[ $1 =~ $RUN_ID_RE ]] || exit 2
+    if [[ -s $RUNS/$1.status ]]; then echo "ended $(cat "$RUNS/$1.status")"
+    elif run_live "$1"; then echo running
     else echo lost; fi
     ;;
   last) cat "$RUNFILE" 2>/dev/null || true ;;
@@ -389,14 +423,14 @@ WRAPPER
     # The copies of mutation checks (B-7), but not the target of another name, such as <name>-mut.
     for t in "$T"-mut* "$T.work"; do
       n=${t##*/}
-      [[ ! -e $t || -e $HOME/w/$n || -e $HOME/w/${n%.work} && $n != "$name.work" ]] || rm -rf "$t"
+      [[ ! -e $t || (-e $HOME/w/${n%.work} && $n != "$name.work") ]] || rm -rf "$t"
     done
     # A container that ran as root can have left files that only root removes.
     if [[ -d $TD && ! -L $TD ]] && ! rm -rf "$TD" 2>/dev/null; then
       docker run --rm --network none -v "$TD:/t" --entrypoint find ruum-dev/postgres:17-postgis-pgvector /t -mindepth 1 -delete >/dev/null 2>&1 || true
       rm -rf "$TD" || true
     fi
-    rm -rf "$T" "$W" "$D" "$RUNFILE" "$STATUS" "$STARTED" "$CLAIM" "$OUT" "$ERR"
+    rm -rf "$T" "$W" "$D" "$RUNS" "$RUNFILE" "$STARTED" "$CLAIM"
     echo "removed $C, $P, $PD (and image $PDIMAGE), $T, $W, $D and $TD"
     ;;
   *) echo "unknown action $action" >&2; exit 2 ;;
@@ -469,7 +503,7 @@ follow() {
       exit 141
     fi
     rc="$(cat "$LOCAL/rc" 2>/dev/null || echo 255)"
-    [[ $rc != 76 ]] || die "$NAME: the server knows this run no more (a newer run, or --stop)"
+    [[ $rc != 76 ]] || die "$NAME: the server has no output of this run any more (--stop, or many runs since)"
     SSH_EXTRA=(-n -E "$LOCAL/ssh")
     if [[ $rc == 0 ]] && result="$(remote result "$NAME" "$RUN")"; then
       case "$result" in
@@ -544,10 +578,11 @@ git -C "$SRC" ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; d
   [[ -e "$SRC/$f" || -L "$SRC/$f" ]] && printf '%s\0' "$f"
 done >"$LIST"
 
-remote prune "$NAME" <"$LIST"
+remote prune "$NAME" "$TOKEN" <"$LIST" || { rc=$?; die "$NAME: the server did not take the file list (exit $rc)"; }
 # -a without -t (times) and without recursion (only the listed paths; a listed directory, such
 # as an untracked nested repository, is not copied), with --checksum: see the header (B-62).
-rsync -lpgoD --checksum -0 --files-from="$LIST" -e "${SSH[*]}" "$SRC/" "$DEST:w/$NAME/" ||
+rsync -lpgoD --timeout=300 --checksum -0 --files-from="$LIST" -e "${SSH[*]}" \
+  --rsync-path="w/.$NAME.dev/bin/sync $NAME $TOKEN rsync" "$SRC/" "$DEST:w/$NAME/" ||
   die "rsync failed"
 say "$NAME: synced $(tr -cd '\0' <"$LIST" | wc -c | tr -d ' ') files from $SRC in $((SECONDS - start))s"
 

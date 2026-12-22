@@ -175,28 +175,35 @@ pub struct Egress {
     pub dir: PathBuf,
 }
 
-/// Removes the images that the engine pulled from the test registry `registry` (`127.0.0.1:<port>`):
-/// the port is gone with the run, so nothing uses them again. Each run left some 20 behind.
-fn remove_pulled_images(registry: &str) {
+/// The images that the engine pulled from the test registry `registry` (`127.0.0.1:<port>`). Their
+/// repositories hold the tenant and app IDs of this run, so the exact names are this run's alone,
+/// also when another registry gets the same port later.
+fn pulled_images(registry: &str) -> Vec<String> {
     let filter = format!("reference={registry}/*/*/*");
-    if let Ok(refs) = docker(&[
+    docker(&[
         "images",
         "--digests",
         "--filter",
         &filter,
         "--format",
         "{{.Repository}}@{{.Digest}}",
-    ]) {
-        for r in refs.lines().filter(|l| l.contains("@sha256:")) {
-            let _ = docker(&["rmi", r]);
-        }
-    }
+    ])
+    .unwrap_or_default()
+    .lines()
+    .filter(|l| l.contains("@sha256:"))
+    .map(str::to_owned)
+    .collect()
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        // Listed while this run's registry still holds the port, removed after its containers.
+        // Nothing uses them again; each run left some 20 behind (card OPS-10).
+        let images = pulled_images(&self.registry);
         cleanup();
-        remove_pulled_images(&self.registry);
+        for i in &images {
+            let _ = docker(&["rmi", i]);
+        }
         let _ = std::fs::remove_dir_all(&self.state_dir);
         if let Some(e) = &self.egress {
             let _ = std::fs::remove_dir_all(&e.dir);
