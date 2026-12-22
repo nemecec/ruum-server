@@ -39,6 +39,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The real signer of `Ruum-User` for the test of an app in a sandbox (card APP-KEYS).
+ruum-gateway = { path = "../ruum-gateway" }
 # The fake Kubernetes API server of the Kubernetes driver's tests (I6-1).
 axum.workspace = true
 # The recording stand-in registry of the builder's push tests (R-2b).

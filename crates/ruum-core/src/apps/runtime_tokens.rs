@@ -69,6 +69,8 @@ fn now() -> i64 {
 #[derive(Clone)]
 pub struct KeySet {
     keys: Vec<(String, DecodingKey)>,
+    /// The keys as JSON Web Keys, public members only.
+    public: Vec<Value>,
 }
 
 impl std::fmt::Debug for KeySet {
@@ -83,19 +85,26 @@ impl KeySet {
     pub fn from_jwks(v: &Value) -> Result<Self, String> {
         let set: JwkSet =
             serde_json::from_value(v.clone()).map_err(|_| "not a JSON Web Key Set".to_string())?;
-        let mut keys = Vec::new();
+        let (mut keys, mut public) = (Vec::new(), Vec::new());
         for k in &set.keys {
             let Some(kid) = k.common.key_id.clone() else {
                 continue;
             };
             if let Ok(d) = DecodingKey::from_jwk(k) {
                 keys.push((kid, d));
+                public.extend(serde_json::to_value(k));
             }
         }
         if keys.is_empty() {
             return Err("the key set has no usable key".into());
         }
-        Ok(Self { keys })
+        Ok(Self { keys, public })
+    }
+
+    /// The set as a JSON Web Key Set (public members only: the type of a parsed key has no
+    /// private one).
+    pub fn jwks(&self) -> Value {
+        serde_json::json!({ "keys": self.public })
     }
 
     /// The keys of a JWKS file.

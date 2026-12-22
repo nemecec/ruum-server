@@ -118,6 +118,7 @@ RUUM_WORKLOAD_PUBLISHED_JWKS_FILE optional
 # no jobs, and a manifest with `jobs` is refused.
 RUUM_RUNTIME_JOBS_TOKEN_FILE optional
 RUUM_APP_USER_TOKEN_KEY_FILE optional
+RUUM_APP_USER_PUBLISHED_JWKS_FILE optional
 
 # The runtime driver of the sandboxes (backlog I6-1; config.rs RuntimeSettings, wiring.rs).
 # memory unless RUUM_RUNTIME_DRIVER=kubernetes; charts/ruum sets them with the app runtime.

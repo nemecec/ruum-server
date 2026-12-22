@@ -24,6 +24,12 @@
 //!   one runs in the background, and every request in the meantime waits for the same one. A
 //!   request waits at most [`WAKE_WAIT`] (below the gateway client's 5 s timeout) and then gets
 //!   `starting`; the gateway asks again until its own hold limit.
+//! - **A start waits for the health check, like a wake** (card APP-KEYS, backlog P-91). An
+//!   instance that runs, has a health check and has no result of it yet
+//!   ([`InstanceStatus::warming`]) gets no request: the request waits as for a start, and is
+//!   answered `starting` after [`WAKE_WAIT`]. The driver bounds the time without a result (the
+//!   start period and the check's own timeout, then the instance is unhealthy and gets requests
+//!   as before), and every replica asks the driver, so all of them wait alike.
 //! - **An instance that ended starts again** (card SANDBOX-2, RUNTIME-2; design 9.10 "restart on
 //!   crash with backoff"). Nothing below the directory restarts an app: the sandbox supervisor
 //!   exits with its app, and the pod is never restarted. So the next request replaces an
@@ -96,6 +102,9 @@ use uuid::Uuid;
 pub const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// A wake or a start in the background gives up after this long.
 pub const FLIGHT_LIMIT: Duration = Duration::from_secs(60);
+/// How long one flight waits for the first result of a health check (backlog P-91). Below
+/// [`FLIGHT_LIMIT`]; the next request goes on waiting, until the driver has a result.
+const HEALTH_WAIT: Duration = Duration::from_secs(30);
 /// How often a starting instance is polled.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a replica's start holds the shared slot (card I6-15) before another replica may
@@ -775,6 +784,7 @@ impl SandboxDirectory {
                         return Ok(UpstreamAnswer::NotRunning);
                     }
                     Ok(st) => match st.state {
+                        InstanceState::Running if st.warming() => Action::Poll(id),
                         InstanceState::Running => return Ok(self.inner.ready(q, &st).await),
                         InstanceState::Starting => Action::Poll(id),
                         InstanceState::ScaledToZero => Action::Wake(id),
@@ -826,6 +836,7 @@ impl SandboxDirectory {
                 Ok(Flight::Healing) => UpstreamAnswer::Starting,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
                 Ok(Flight::Status(st)) => match st.state {
+                    InstanceState::Running if st.warming() => UpstreamAnswer::Starting,
                     InstanceState::Running => self.inner.ready(q, &st).await,
                     InstanceState::Starting | InstanceState::ScaledToZero => {
                         UpstreamAnswer::Starting
@@ -1233,9 +1244,19 @@ impl Inner {
         slot.flight = None;
     }
 
-    /// Waits while an instance is starting.
+    /// Waits while an instance is starting, and then at most [`HEALTH_WAIT`] for the first result
+    /// of its health check (backlog P-91).
     async fn settle(&self, tenant: TenantId, mut st: InstanceStatus) -> Flight {
-        while st.state == InstanceState::Starting {
+        let mut warm_by = None;
+        loop {
+            if st.warming() {
+                let by = *warm_by.get_or_insert_with(|| tokio::time::Instant::now() + HEALTH_WAIT);
+                if tokio::time::Instant::now() >= by {
+                    break;
+                }
+            } else if st.state != InstanceState::Starting {
+                break;
+            }
             tokio::time::sleep(POLL).await;
             st = match self.driver.status(tenant, st.id).await {
                 Ok(s) => s,
@@ -2720,6 +2741,95 @@ mod tests {
             assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Crashed);
         }
         assert_eq!(w.driver.starts.load(Ordering::SeqCst), 5, "no restart yet");
+    }
+
+    /// A spec with a health check and `steps` (backlog P-91).
+    fn checked_spec(identity: WorkloadIdentity, steps: &[&str]) -> WorkloadSpec {
+        let mut spec = spec_for(identity, steps.iter().map(|s| (*s).to_owned()).collect());
+        if let WorkloadKind::Service(s) = &mut spec.kind {
+            s.health = Some(crate::runtime::HealthCheck {
+                path: "/healthz".into(),
+                interval: Duration::from_millis(100),
+                failure_threshold: 3,
+            });
+        }
+        spec
+    }
+
+    /// Backlog P-91: an app that runs but has not passed its health check gets no request, after
+    /// a start and at a replica that finds it running; the request waits as at a wake. A request
+    /// whose wait ends first gets `starting`.
+    #[tokio::test]
+    async fn a_start_waits_for_the_health_check() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        let q = query(&row, AppEnv::Preview);
+        let spec: SpecMaker = Arc::new(|row: DeploymentRow| {
+            let spec = Some(checked_spec(identity_of(&row), &["sleep:1000", "serve"]));
+            Box::pin(async move { spec })
+        });
+        let d = w.directory(Some(spec.clone()));
+        let hasty = w
+            .directory(Some(spec))
+            .with_wait(Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        assert_eq!(hasty.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        // It runs now (the program sleeps), known to the other replica by the shared slot.
+        assert!(matches!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        assert!(began.elapsed() >= Duration::from_millis(1000), "sent early");
+        let id = d.instance_of(&q).unwrap();
+        let st = w.driver.status(a.tenant, id).await.unwrap();
+        assert_eq!(st.health, crate::runtime::Health::Healthy);
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Backlog P-91: the wait ends with the driver's first result, also a bad one: an app whose
+    /// check fails gets requests as before (its visitors see the app's own answer), and an
+    /// instance without a health check is never held.
+    #[tokio::test]
+    async fn an_unhealthy_app_and_one_without_a_check_are_not_held() {
+        for (steps, checked) in [("unhealthy", true), ("serve", false)] {
+            let w = world().await;
+            let (a, owner) = w.tenant_app("acme").await;
+            let row = w
+                .deployment(
+                    &a,
+                    owner,
+                    RecordEnv::Preview,
+                    DeploymentState::Ready,
+                    "node22",
+                )
+                .await;
+            let spec: SpecMaker = Arc::new(move |row: DeploymentRow| {
+                let id = identity_of(&row);
+                let spec = Some(if checked {
+                    checked_spec(id, &[steps])
+                } else {
+                    spec_for(id, vec!["sleep:60000".into()])
+                });
+                Box::pin(async move { spec })
+            });
+            let d = w.directory(Some(spec));
+            assert!(
+                matches!(
+                    d.upstream(&query(&row, AppEnv::Preview)).await.unwrap(),
+                    UpstreamAnswer::Ready { .. }
+                ),
+                "{steps}"
+            );
+        }
     }
 
     /// Waits until the instance ended by itself.

@@ -4,8 +4,8 @@
 
 use crate::http::{self, HttpError};
 use crate::protocol::{
-    DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES,
-    TOKEN_KEY_HEADER, TokenAnswer,
+    APP_JWKS_ENV, APP_JWKS_NAME, DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED,
+    Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer, app_jwks_ok,
 };
 use crate::redact::{LineRedactor, MAX_KEPT_TOKENS, MAX_SECRET_VALUE_BYTES};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -366,7 +366,7 @@ fn pump(
     let _ = done.send(which);
 }
 
-/// Writes the token file whole: a new file under a fresh name, renamed over the old one, so a
+/// Writes the token file (or the key set file) whole: a new file under a fresh name, renamed over the old one, so a
 /// reader never sees a partial token. The app (the same user) can write the folder, so the new
 /// file is made with `O_CREAT | O_EXCL` (`create_new`): an existing name, also a symbolic link
 /// the app planted (say to `/proc/self/fd/1`, the supervisor's raw output), fails instead of
@@ -488,6 +488,21 @@ pub fn supervise(
             Some(opts.token_file.clone())
         }
     };
+    // Kubernetes: the public key set next to the token file, before the app starts (card
+    // APP-KEYS). The variable is set only for a file that is there: the SDK treats a named file
+    // it cannot read as an error at start. Docker: the driver binds the file and sets it.
+    let app_jwks = match (&opts.source, &launch.app_jwks) {
+        (Source::Http { .. }, Some(set)) => {
+            let path = opts.token_file.with_file_name(APP_JWKS_NAME);
+            if let Err(e) = write_token_file(&path, set) {
+                say(&format!("cannot write the app key set: {}", e.kind()));
+                return EXIT_LAUNCH_FAILED;
+            }
+            Some((path, set.clone()))
+        }
+        _ => None,
+    };
+    let app_jwks_path = app_jwks.as_ref().map(|(p, _)| p.clone());
     // Signals: blocked in every thread made from here on; one thread waits for them and forwards
     // them to the app.
     if opts.init {
@@ -531,6 +546,7 @@ pub fn supervise(
         let token_key = launch.token_key.clone();
         let path = opts.token_file.clone();
         let shared = shared.clone();
+        let mut app_jwks = app_jwks;
         let every = launch
             .token_poll_secs
             .map(Duration::from_secs)
@@ -555,8 +571,17 @@ pub fn supervise(
                         serde_json::from_slice::<TokenAnswer>(&raw)
                             .map_err(|_| "the token answer does not parse".to_owned())
                     })
-                    .and_then(|a| a.check().map(|()| a.token));
-                    match got {
+                    .and_then(|a| a.check().map(|()| (a.token, a.app_jwks)));
+                    // The key set first: it does not depend on whether the token changed. Tried
+                    // again at the next poll when the write fails.
+                    if let (Ok((_, Some(new))), Some((path, now))) = (&got, &mut app_jwks)
+                        && new != now
+                        && app_jwks_ok(new)
+                        && write_token_file(path, new).is_ok()
+                    {
+                        now.clone_from(new);
+                    }
+                    match got.map(|(t, _)| t) {
                         Ok(t) if t != current => {
                             shared
                                 .lock()
@@ -607,6 +632,9 @@ pub fn supervise(
         c.args(&launch.argv[1..]);
         c
     };
+    if let Some(p) = &app_jwks_path {
+        cmd.env(APP_JWKS_ENV, p);
+    }
     cmd.envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -768,6 +796,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: None,
             token_key: None,
+            app_jwks: None,
         }
     }
 
@@ -961,16 +990,20 @@ mod tests {
         let key = "7e".repeat(32);
         let tf = d.join("token");
         let mut first = launch(
-            "while [ \"$(cat \"$SUP_TEST_TOKEN_FILE\")\" != the-renewed-token ]; do sleep 0.1; done; \
+            "echo first=$(cat \"$RUUM_APP_JWKS_FILE\"); \
+             while [ \"$(cat \"$SUP_TEST_TOKEN_FILE\")\" != the-renewed-token ]; do sleep 0.1; done; \
+             echo then=$(cat \"$RUUM_APP_JWKS_FILE\"); \
              cat \"$SUP_TEST_TOKEN_FILE\"; echo; env; echo done",
             &[("SUP_TEST_TOKEN_FILE", &tf.display().to_string())],
         );
         first.token = Some("the-first-token".into());
         first.token_poll_secs = Some(1);
         first.token_key = Some(key.clone());
+        first.app_jwks = Some("{\"keys\":[\"old\"]}".into());
         let renewed = serde_json::to_vec(&TokenAnswer {
             v: LAUNCH_VERSION,
             token: "the-renewed-token".into(),
+            app_jwks: Some("{\"keys\":[\"old\",\"new\"]}".into()),
         })
         .unwrap();
         let want = key.clone();
@@ -1017,6 +1050,13 @@ mod tests {
         assert!(
             !out.contains(&key),
             "the app never sees the token key: {out:?}"
+        );
+        // Card APP-KEYS: the app finds the key set at its start, and the set of the token answer
+        // without a restart.
+        assert!(
+            out.contains("first={\"keys\":[\"old\"]}")
+                && out.contains("then={\"keys\":[\"old\",\"new\"]}"),
+            "{out:?}"
         );
     }
 

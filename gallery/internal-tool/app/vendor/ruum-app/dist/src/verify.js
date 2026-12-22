@@ -109,6 +109,7 @@ export class UserTokenVerifier {
     issuer;
     audience;
     env;
+    allowUnknownActors;
     /**
      * @param config what the app expects; usually {@link configFromEnv}. The verifier copies the
      *   values it needs; a change to `config` after this call has no effect (make a new verifier).
@@ -157,6 +158,7 @@ export class UserTokenVerifier {
         this.issuer = issuer;
         this.audience = config.audience;
         this.env = config.env;
+        this.allowUnknownActors = config.allowUnknownActors === true;
     }
     /**
      * Verifies a `Ruum-User` token and returns the user, or throws {@link RuumTokenError}.
@@ -166,7 +168,8 @@ export class UserTokenVerifier {
      * `iat` and `exp`, `exp` after now, `exp - iat` from 1 to 60 s, `iat` at most 5 s in the future,
      * and the known claims against `user-token.schema.json` (`sub`, `tenant`, `actor`, `roles`,
      * `node_roles`, `jti`, and `name`, `email`, `locale`, `on_behalf_of`, `chain`, `scopes` when
-     * present). Unknown claims, actors and `sub` prefixes are accepted.
+     * present), then the actor: one that this SDK does not know is refused unless
+     * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
      */
     async verify(token) {
         if (token === undefined || token === null || token === "")
@@ -283,6 +286,8 @@ export class UserTokenVerifier {
             if (!Array.isArray(scopes) || !scopes.every(isString))
                 throw new RuumTokenError("bad_claims");
         }
+        if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor))
+            throw new RuumTokenError("unknown_actor");
         const user = {
             sub,
             tenant,

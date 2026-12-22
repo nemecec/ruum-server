@@ -45,10 +45,10 @@ use ruum_core::ids::TenantId;
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value};
 use ruum_core::runtime::run_tokens::{RENEW_AFTER, RunTokens, is_fresh, renewal_due};
 use ruum_core::runtime::{
-    Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
-    InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route, RuntimeDriver,
-    RuntimeError, RuntimeUsage, RuntimeUsageSink, SecretValue, WorkloadIdentity, WorkloadKind,
-    WorkloadSpec,
+    AppKeys, Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId,
+    InstanceState, InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route,
+    RuntimeDriver, RuntimeError, RuntimeUsage, RuntimeUsageSink, SecretValue, WorkloadIdentity,
+    WorkloadKind, WorkloadSpec,
 };
 /// The header of a token request that carries the run's token key (card RT-TOKEN).
 pub use ruum_supervisor::protocol::TOKEN_KEY_HEADER;
@@ -781,6 +781,9 @@ struct Inner {
     /// a fresh token at each launch, a new one at a token request once the current one is
     /// [`RENEW_AFTER`] old. Unset: the token of the spec and of rotations only.
     run_tokens: std::sync::OnceLock<Arc<dyn RunTokens>>,
+    /// The gateway's public app-token keys (card APP-KEYS, [`KubeDriver::set_app_keys`]): in
+    /// every launch and token answer; the supervisor writes the file. Unset: no key file.
+    app_keys: std::sync::OnceLock<Arc<AppKeys>>,
     /// The clock of the tokens' ages (milliseconds since the Unix epoch); the tests move it.
     token_clock: Mutex<Option<TokenClock>>,
     /// Per instance, the time (of [`Inner::token_now`]) before which a token request does not
@@ -921,6 +924,7 @@ impl KubeDriver {
             refused_peers: Mutex::new(HashMap::new()),
             sealed_runs: Mutex::new(HashMap::new()),
             run_tokens: std::sync::OnceLock::new(),
+            app_keys: std::sync::OnceLock::new(),
             token_clock: Mutex::new(None),
             mint_after: Mutex::new(HashMap::new()),
             renewal_lock_waits: std::sync::atomic::AtomicUsize::new(0),
@@ -977,6 +981,14 @@ impl KubeDriver {
     /// when it was set before.
     pub fn set_run_tokens(&self, tokens: Arc<dyn RunTokens>) -> bool {
         self.inner.run_tokens.set(tokens).is_ok()
+    }
+
+    /// Sets the public app-token keys that every sandbox gets as a file (card APP-KEYS;
+    /// `ruum_core::runtime::app_keys`): each launch answers the set of now, and each token
+    /// request of a running sandbox (every 30 s) too, so a new key reaches a run that lives. Once
+    /// per driver: `false` when it was set before.
+    pub fn set_app_keys(&self, keys: Arc<AppKeys>) -> bool {
+        self.inner.app_keys.set(keys).is_ok()
     }
 
     /// Replaces the clock of the tokens' ages (milliseconds since the Unix epoch), for the
@@ -1579,6 +1591,11 @@ impl Inner {
         ))
     }
 
+    /// The app-token key set of now, for a launch or token answer (card APP-KEYS).
+    fn app_jwks(&self) -> Option<String> {
+        self.app_keys.get().map(|k| k.text().to_string())
+    }
+
     fn status_of(&self, rec: &Record, health: Health) -> InstanceStatus {
         InstanceStatus {
             id: rec.instance,
@@ -1586,6 +1603,7 @@ impl Inner {
             kind: rec.kind.name(),
             state: rec.state,
             health,
+            health_check: matches!(&rec.kind, KindRec::Service { health, .. } if health.is_some()),
             applied: Applied {
                 routes: rec.routes.clone(),
                 network: Some(self.network(&rec.identity)),
@@ -3721,6 +3739,7 @@ impl Inner {
                 return serde_json::to_vec(&TokenAnswer {
                     v: LAUNCH_VERSION,
                     token,
+                    app_jwks: self.app_jwks(),
                 })
                 .map_err(|_| LaunchRefusal::NotReady);
             }
@@ -3900,6 +3919,7 @@ impl Inner {
                         file_size_limit: Some(file_size_limit(&rec.limits)),
                         token_poll_secs: Some(TOKEN_POLL_SECS),
                         token_key: Some(key),
+                        app_jwks: self.app_jwks(),
                     };
                     return serde_json::to_vec(&answer).map_err(|_| LaunchRefusal::NotReady);
                 }
@@ -4437,6 +4457,7 @@ impl RuntimeDriver for KubeDriver {
             file_size_limit: Some(file_size_limit(&spec.limits)),
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: Some("0".repeat(TOKEN_KEY_LEN)),
+            app_jwks: inner.app_jwks(),
         }
         .check()
         .map_err(|why| RuntimeError::invalid("spec", why))?;
@@ -5177,6 +5198,7 @@ fn static_status(id: InstanceId, s: &StaticInst) -> InstanceStatus {
         kind: s.kind,
         state: s.state,
         health: Health::Healthy,
+        health_check: false,
         applied: Applied {
             routes: Vec::new(),
             network: None,
@@ -5325,6 +5347,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: None,
+            app_jwks: None,
         }
     }
 

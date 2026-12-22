@@ -61,6 +61,12 @@ pub const MIN_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 /// before [`Launch::file_size_limit`], during a rolling update or after a rollback): 256 MiB, the
 /// default disk limit of an app (Kimi review of SBX-2, finding 1).
 pub const DEFAULT_FILE_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+/// The file of the gateway's public app-token keys, next to the token file (card APP-KEYS).
+pub const APP_JWKS_NAME: &str = "app-jwks.json";
+/// The variable the supervisor sets for the app when it wrote that file.
+pub const APP_JWKS_ENV: &str = concat!("RUUM_", "APP_JWKS_FILE");
+/// The largest key set the supervisor writes: what the SDK reads.
+pub const MAX_APP_JWKS_BYTES: usize = 64 * 1024;
 /// The most arguments of the app's command, and their bytes in all.
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -104,6 +110,12 @@ pub struct Launch {
     /// can read it. `None` from a server of an earlier release.
     #[serde(default)]
     pub token_key: Option<String>,
+    /// The gateway's public app-token key set (Kubernetes; card APP-KEYS): the supervisor writes
+    /// it next to the token file ([`APP_JWKS_NAME`]) and sets [`APP_JWKS_ENV`]. Public, so it is
+    /// not redacted. `None` from a server of an earlier release or without the keys: no file, no
+    /// variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_jwks: Option<String>,
 }
 
 impl fmt::Debug for Launch {
@@ -129,6 +141,10 @@ impl fmt::Debug for Launch {
 pub struct TokenAnswer {
     pub v: u32,
     pub token: String,
+    /// The public app-token key set of now (card APP-KEYS); the supervisor writes the file again
+    /// when it changed. `None` leaves the file as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_jwks: Option<String>,
 }
 
 impl fmt::Debug for TokenAnswer {
@@ -151,6 +167,11 @@ pub fn env_name_ok(name: &str) -> bool {
 /// Whether `key` has the shape of a token key ([`TOKEN_KEY_LEN`] lowercase hex digits).
 pub fn token_key_ok(key: &str) -> bool {
     key.len() == TOKEN_KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `text` may be written as the key set file (the content is the server's).
+pub fn app_jwks_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_APP_JWKS_BYTES
 }
 
 /// Checks one value to redact against the redactor's limit.
@@ -237,6 +258,9 @@ impl Launch {
                 "the token key is not {TOKEN_KEY_LEN} lowercase hex digits"
             ));
         }
+        if self.app_jwks.as_ref().is_some_and(|k| !app_jwks_ok(k)) {
+            return Err("the app key set is empty or too large".to_owned());
+        }
         if self.pids_limit.is_some_and(|p| p < 8) {
             return Err("a PID limit below 8 cannot run the supervisor".to_owned());
         }
@@ -282,6 +306,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: None,
             token_key: Some("ab".repeat(32)),
+            app_jwks: None,
         }
     }
 
@@ -299,6 +324,7 @@ mod tests {
         let t = TokenAnswer {
             v: 1,
             token: "s3cr3t-token".into(),
+            app_jwks: None,
         };
         assert!(!format!("{t:?}").contains("s3cr3t"));
     }
@@ -341,6 +367,11 @@ mod tests {
         let mut l = launch();
         l.argv.push("a\0b".into());
         assert!(l.check().is_err());
+        for bad in [String::new(), "x".repeat(MAX_APP_JWKS_BYTES + 1)] {
+            let mut l = launch();
+            l.app_jwks = Some(bad);
+            assert!(l.check().is_err(), "a key set of a bad size");
+        }
         for bad in [
             "",
             "AB".repeat(32).as_str(),
@@ -370,6 +401,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: None,
             token_key: None,
+            app_jwks: Some("x".repeat(MAX_APP_JWKS_BYTES)),
         };
         assert_eq!(l.check(), Ok(()));
     }

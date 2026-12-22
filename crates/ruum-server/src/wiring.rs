@@ -105,6 +105,7 @@ pub async fn services_with(
     let token_settings = crate::config::WorkloadTokenSettings::from_env();
     services.workload_tokens = workload_tokens(&identity.public_url, &token_settings)?;
     services.app_user_tokens = app_user_tokens(&token_settings)?;
+    services.app_keys = app_keys(&token_settings, services.app_user_tokens.as_deref())?;
     install_apps(&mut services, pool.clone(), &handles)?;
     install_issues(&mut services, pool.clone(), &handles)?;
     // The setups of `instantiateTemplate` (card L-2): `template_setups` with a pool.
@@ -523,6 +524,15 @@ pub fn install_apps(
                 services.apps.store().clone(),
                 issuer.clone(),
             )));
+        }
+        // The public keys that check a visitor, as a file in every sandbox (card APP-KEYS).
+        match &services.app_keys {
+            Some(keys) => {
+                k.set_app_keys(keys.clone());
+            }
+            None => tracing::warn!(
+                "the sandboxes get no app-token key set (neither RUUM_APP_USER_TOKEN_KEY_FILE nor RUUM_APP_USER_PUBLISHED_JWKS_FILE): an app cannot check its visitor"
+            ),
         }
         // The runtime API's caller network check asks the driver's record of its pods'
         // addresses (card RT-GATE, the core's internal route `peer`).
@@ -1132,6 +1142,75 @@ pub fn app_user_tokens(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!(kid = %key.kid, "app user tokens: the core signs internal gateway calls");
     Ok(Some(Arc::new(key)))
+}
+
+/// The public app-token keys that the runtime driver puts into every sandbox (card APP-KEYS,
+/// backlog P-97; `ruum_core::runtime::app_keys`): the published user-token key set
+/// (`RUUM_APP_USER_PUBLISHED_JWKS_FILE`), read again while the server runs, and the core's own
+/// key, which signs the `Ruum-User` of internal calls. `None` without any key.
+///
+/// The log line "the app key set is loaded" names the `kid`s: in a key rotation the platform
+/// step waits for it from every server pod, then for the sandboxes' next poll, before the new
+/// key signs (`deploy/staging/k8s/apply.sh`).
+pub fn app_keys(
+    settings: &crate::config::WorkloadTokenSettings,
+    own: Option<&ruum_core::apps::workload_tokens::Ed25519Key>,
+) -> anyhow::Result<Option<Arc<ruum_core::runtime::AppKeys>>> {
+    app_keys_every(settings, own, ruum_core::apps::key_files::RELOAD_EVERY)
+}
+
+fn app_keys_every(
+    settings: &crate::config::WorkloadTokenSettings,
+    own: Option<&ruum_core::apps::workload_tokens::Ed25519Key>,
+    every: Duration,
+) -> anyhow::Result<Option<Arc<ruum_core::runtime::AppKeys>>> {
+    use ruum_core::apps::key_files::{KeyFile, SharedKeys, spawn_reload};
+    use ruum_core::runtime::AppKeys;
+    let own: Vec<serde_json::Value> = own.iter().map(|k| k.jwks()).collect();
+    let mut file = settings
+        .published_app_user_jwks_file
+        .clone()
+        .map(KeyFile::new);
+    let published = file.as_mut().and_then(|f| match f.load() {
+        Ok(set) => Some(set),
+        Err(e) => {
+            tracing::warn!(error = %e, "the published app-token keys cannot be used yet; the sandboxes get the own key only");
+            None
+        }
+    });
+    let sets = |published: Option<serde_json::Value>| -> Vec<serde_json::Value> {
+        published.into_iter().chain(own.iter().cloned()).collect()
+    };
+    let first = sets(published.as_ref().map(|p| p.jwks()));
+    if first.is_empty() {
+        return Ok(None);
+    }
+    let keys = Arc::new(AppKeys::new(&first).map_err(|e| anyhow::anyhow!("the app key set: {e}"))?);
+    let log = |keys: &AppKeys| {
+        tracing::info!(user_kids = %keys.kids().join(","), "the app key set is loaded");
+    };
+    log(&keys);
+    let Some(file) = file else {
+        return Ok(Some(keys));
+    };
+    let start = match published {
+        Some(p) => p,
+        None => ruum_core::apps::runtime_tokens::KeySet::from_jwks(&first[0])
+            .map_err(|e| anyhow::anyhow!("the app key set: {e}"))?,
+    };
+    let shared = Arc::new(SharedKeys::new(start));
+    let (source, target, own) = (shared.clone(), keys.clone(), own.clone());
+    spawn_reload(vec![(shared, file)], every, move || {
+        let mut sets = vec![source.get().jwks()];
+        sets.extend(own.iter().cloned());
+        match target.set(&sets) {
+            Ok(()) => log(&target),
+            Err(e) => {
+                tracing::warn!(error = %e, "the published app-token keys cannot be used; the last good key set stays");
+            }
+        }
+    });
+    Ok(Some(keys))
 }
 
 /// How often the preview sweeper ends expired previews.
@@ -1815,6 +1894,7 @@ mod workload_token_tests {
             key_file: Some(key.clone()),
             jwks_file: Some(jwks.clone()),
             published_jwks_file: None,
+            published_app_user_jwks_file: None,
             app_user_key_file: None,
         };
         let issuer = workload_tokens("https://ruum.localhost/", &settings)
@@ -1859,6 +1939,61 @@ mod workload_token_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Card APP-KEYS (backlog P-97): the sandboxes get the published user-token keys and the own
+    /// key; a key added to the file arrives without a restart, a removed one goes, and a missing
+    /// or broken file never empties the set.
+    #[tokio::test]
+    async fn the_sandboxes_keys_follow_the_published_file() {
+        use ruum_core::apps::workload_tokens::Ed25519Key;
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("ruum-appkeys-{}", ruum_core::TenantId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("user.json");
+        let settings = WorkloadTokenSettings {
+            published_app_user_jwks_file: Some(file.clone()),
+            ..Default::default()
+        };
+        let (own, gateway, next) = (
+            Ed25519Key::generate(),
+            Ed25519Key::generate(),
+            Ed25519Key::generate(),
+        );
+        let every = Duration::from_millis(20);
+        let build = |own| app_keys_every(&settings, own, every).unwrap();
+        assert!(build(None).is_none(), "no key at all");
+        let keys = build(Some(&own)).expect("the own key without a file");
+        assert_eq!(keys.kids(), std::slice::from_ref(&own.kid));
+        let union = |sets: &[&Ed25519Key]| {
+            let keys: Vec<Value> = sets.iter().map(|k| k.jwks()["keys"][0].clone()).collect();
+            json!({ "keys": keys }).to_string()
+        };
+        let becomes = async |want: &[&Ed25519Key]| {
+            let want: Vec<String> = want.iter().map(|k| k.kid.clone()).collect();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while keys.kids() != want {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{:?}, want {want:?}",
+                    keys.kids()
+                );
+                tokio::time::sleep(every).await;
+            }
+        };
+        std::fs::write(&file, union(&[&gateway])).unwrap();
+        becomes(&[&gateway, &own]).await;
+        std::fs::write(&file, union(&[&next, &gateway])).unwrap();
+        becomes(&[&next, &gateway, &own]).await;
+        for bad in ["", "not json", "{\"keys\":[]}"] {
+            std::fs::write(&file, bad).unwrap();
+            tokio::time::sleep(every * 5).await;
+            becomes(&[&next, &gateway, &own]).await;
+        }
+        std::fs::write(&file, union(&[&next])).unwrap();
+        becomes(&[&next, &own]).await;
+        assert_eq!(build(None).unwrap().kids(), [next.kid]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The staging deploy derives the runtime API's key sets from the seeds in a shell script
     /// (`deploy/staging/k8s/ed25519-jwks.sh`, card RT-DEPLOY). Its `x` and `kid` for the test
     /// vector of RFC 8037 appendix A must be the server's, or the runtime API never finds the
@@ -1877,6 +2012,7 @@ mod workload_token_tests {
             key_file: Some(key),
             jwks_file: None,
             published_jwks_file: None,
+            published_app_user_jwks_file: None,
             app_user_key_file: None,
         };
         let issuer = workload_tokens("https://ruum.localhost", &settings)

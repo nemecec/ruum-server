@@ -32,9 +32,14 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
 ## Rules
 
 - **Clients are open to later steps.** Apps and the SDK ignore claims they do not know, accept
-  unknown values of `actor` and new `sub` prefixes, and check only the signature, `iss`
+  new `sub` prefixes, and check only the signature, `iss`
   (`RUUM_ISSUER`), `aud` (`RUUM_AUDIENCE`), `typ`, `env` (`RUUM_ENV`) and `exp`. The issuer is the
-  instance's origin, so a self-hosted instance (design 7.5) issues valid tokens.
+  instance's origin, so a self-hosted instance (design 7.5) issues valid tokens. A later step
+  may add values of `actor`. The SDK refuses a token with an `actor` it does not know, unless the
+  app sets `allowUnknownActors`; such an app treats that visitor like `anonymous`.
+- **The keys come from the runtime.** The gateway's public key set is the file
+  `RUUM_APP_JWKS_FILE` in the sandbox (`/var/run/ruum/app-jwks.json`, `runtime.openapi.yaml`). The
+  runtime writes it again when the keys rotate; an app needs no network path for it.
 - **Previews have their own audience.** A preview's user token has
   `aud: app:<app-id>/preview/<deployment-id>` and `env: preview`; the live app refuses it, and
   `exchangeAppUserToken` refuses a token whose `aud` or `env` does not match the caller.

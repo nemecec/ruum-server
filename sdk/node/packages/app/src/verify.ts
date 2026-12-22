@@ -32,6 +32,7 @@ export type RefusalReason =
   | "expired"
   | "lifetime_too_long"
   | "issued_in_future"
+  | "unknown_actor"
   | "bad_claims";
 
 /**
@@ -65,7 +66,10 @@ export interface RuumUser {
   node_roles: Record<string, string>;
   /** `user`, `agent`, `app`, `partner`, `anonymous`, or a later value. */
   actor: string;
-  /** Whether `actor` is one of the values this SDK knows. Treat an unknown actor like `anonymous`. */
+  /**
+   * Whether `actor` is one of the values this SDK knows. `false` only with
+   * {@link VerifierConfig.allowUnknownActors}: treat such a visitor like `anonymous`.
+   */
   actorKnown: boolean;
   /** Whether this is a visitor without sign-in (`sub` starts with `anonymous:`). */
   anonymous: boolean;
@@ -97,6 +101,12 @@ export interface VerifierConfig {
   jwks?: Jwks;
   /** `RUUM_APP_JWKS_FILE`: a file with the key set. */
   jwksFile?: string | undefined;
+  /**
+   * Whether a token with an `actor` this SDK does not know is accepted (a later step of the
+   * platform may add one). Default `false`: it is refused (`unknown_actor`). With `true`, look
+   * at {@link RuumUser.actorKnown} and treat such a visitor like `anonymous`.
+   */
+  allowUnknownActors?: boolean;
   /** The shortest time between two key-set refreshes, in milliseconds. */
   minRefreshMs?: number;
   /** Replaces the HTTPS GET of the key set (tests). */
@@ -186,6 +196,7 @@ export class UserTokenVerifier {
   private readonly issuer: string;
   private readonly audience: string;
   private readonly env: string;
+  private readonly allowUnknownActors: boolean;
 
   /**
    * @param config what the app expects; usually {@link configFromEnv}. The verifier copies the
@@ -236,6 +247,7 @@ export class UserTokenVerifier {
     this.issuer = issuer;
     this.audience = config.audience;
     this.env = config.env;
+    this.allowUnknownActors = config.allowUnknownActors === true;
   }
 
   /**
@@ -246,7 +258,8 @@ export class UserTokenVerifier {
    * `iat` and `exp`, `exp` after now, `exp - iat` from 1 to 60 s, `iat` at most 5 s in the future,
    * and the known claims against `user-token.schema.json` (`sub`, `tenant`, `actor`, `roles`,
    * `node_roles`, `jti`, and `name`, `email`, `locale`, `on_behalf_of`, `chain`, `scopes` when
-   * present). Unknown claims, actors and `sub` prefixes are accepted.
+   * present), then the actor: one that this SDK does not know is refused unless
+   * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
    */
   async verify(token: unknown): Promise<RuumUser> {
     if (token === undefined || token === null || token === "") throw new RuumTokenError("missing");
@@ -336,6 +349,8 @@ export class UserTokenVerifier {
       const scopes = c["scopes"];
       if (!Array.isArray(scopes) || !scopes.every(isString)) throw new RuumTokenError("bad_claims");
     }
+
+    if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor)) throw new RuumTokenError("unknown_actor");
 
     const user: RuumUser = {
       sub,

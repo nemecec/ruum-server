@@ -3,12 +3,14 @@
  *
  * Sources, in this order:
  * 1. a static key set given in code (tests, dev mode);
- * 2. the file `RUUM_APP_JWKS_FILE` (a proposal: the runtime may mount the key set as a file,
- *    because a sandboxed app has no route to the platform origin by default); read at start and
- *    again for an unknown `kid`;
+ * 2. the file `RUUM_APP_JWKS_FILE`: the runtime puts the key set into the sandbox and writes the
+ *    file again when the keys rotate (`contracts/apps/runtime.openapi.yaml`), because an app has
+ *    no route to the platform; read at start, and again at a lookup when the last read is at least
+ *    {@link FILE_REFRESH_MS} old, so a new key works and a key that left the set stops, without
+ *    a restart;
  * 3. an HTTPS GET of `<RUUM_ISSUER>/.well-known/app-jwks.json`, through `HTTPS_PROXY` when set.
  *
- * Only Ed25519 keys with a `kid` are kept, at most {@link MAX_KEYS}. A refresh for an unknown
+ * Only Ed25519 keys with a `kid` are kept, at most {@link MAX_KEYS}. A fetch for an unknown
  * `kid` happens at most once per `minRefreshMs`, so a flood of made-up `kid`s cannot make the app
  * fetch in a loop.
  */
@@ -24,6 +26,8 @@ export const MAX_KEYS = 16;
 export const MAX_JWKS_BYTES = 64 * 1024;
 /** The default shortest time between two refreshes, in milliseconds. */
 export const DEFAULT_MIN_REFRESH_MS = 30_000;
+/** The default shortest time between two reads of the key set file, in milliseconds. */
+export const FILE_REFRESH_MS = 5_000;
 
 /**
  * The JWK member that marks a dev-mode key (`ruum-dev-token init` writes it). The gateway's keys
@@ -56,7 +60,7 @@ export interface KeySetOptions {
   file?: string | undefined;
   /** The URL of the key set (`<issuer>/.well-known/app-jwks.json`). Must be `https:`. */
   url?: string | undefined;
-  /** The shortest time between two refreshes, in milliseconds. Default 30 s. */
+  /** The shortest time between two refreshes, in milliseconds. Default 30 s; 5 s for a file. */
   minRefreshMs?: number;
   /** Replaces the HTTPS GET (tests). Returns the body text. */
   fetchText?: (url: string) => Promise<string>;
@@ -117,7 +121,7 @@ export class KeySet {
   private readonly allowDev: boolean;
 
   constructor(private readonly options: KeySetOptions) {
-    this.minRefreshMs = options.minRefreshMs ?? DEFAULT_MIN_REFRESH_MS;
+    this.minRefreshMs = options.minRefreshMs ?? (options.file && !options.jwks ? FILE_REFRESH_MS : DEFAULT_MIN_REFRESH_MS);
     this.nowMs = options.nowMs ?? Date.now;
     this.allowDev = options.allowDevKeys === true;
     if (options.jwks) {
@@ -146,16 +150,28 @@ export class KeySet {
   }
 
   private async load(): Promise<void> {
-    if (this.options.file) {
-      this.keys = keysFromJwks(this.readFile(this.options.file), this.allowDev);
-      return;
-    }
     const url = this.options.url as string;
     const text = this.options.fetchText
       ? await this.options.fetchText(url)
       : await httpsGet(url, { maxBytes: MAX_JWKS_BYTES, timeoutMs: 5000 });
     if (Buffer.byteLength(text) > MAX_JWKS_BYTES) throw new Error("the key set is too large");
     this.keys = keysFromJwks(parseStrictJson(text), this.allowDev);
+  }
+
+  /**
+   * Reads the key set file again when the last read is old enough. A file that cannot be read or
+   * has no usable key changes nothing: the last good set stays.
+   */
+  private rereadFile(file: string): void {
+    const now = this.nowMs();
+    if (now - this.lastRefreshMs < this.minRefreshMs) return;
+    this.lastRefreshMs = now;
+    try {
+      const keys = keysFromJwks(this.readFile(file), this.allowDev);
+      if (keys.size > 0) this.keys = keys;
+    } catch {
+      // Keep the last good set. Never log the key set.
+    }
   }
 
   /** Refreshes now unless the last refresh was less than `minRefreshMs` ago. */
@@ -175,8 +191,15 @@ export class KeySet {
     return this.inflight;
   }
 
-  /** The key of `kid`, refreshing the set at most once per interval for an unknown `kid`. */
+  /**
+   * The key of `kid`. A key set file is read again at most once per interval, for a known `kid`
+   * too; a key set URL is fetched at most once per interval, for an unknown `kid` only.
+   */
   async get(kid: string): Promise<KeyObject | undefined> {
+    if (this.options.file && !this.options.jwks) {
+      this.rereadFile(this.options.file);
+      return this.keys.get(kid);
+    }
     const k = this.keys.get(kid);
     if (k) return k;
     await this.refresh();

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/apps/user-token.schema.json",
   "title": "Ruum-User token claims",
-  "description": "The claims of the signed token that the app gateway sends to an app in the header `Ruum-User` (docs/DESIGN.md section 9.4; the design text calls it `Platform-User`). A JWT (EdDSA) signed with the platform's app-token keys (`<issuer>/.well-known/app-jwks.json`, a key set apart from the API keys). The app checks it with the Ruum SDK: signature, `iss` = `RUUM_ISSUER`, `aud` = `RUUM_AUDIENCE` (its own app ID, or for a preview the preview audience), `typ` = `app_user`, `env` = `RUUM_ENV`, `exp`. It holds only the facts this app may know. It is made for each request (or cached for at most 5 seconds), so a removed role stops working at once; the app should not keep its own copy of roles. The same format identifies calls from other apps (`actor: app`, design 9.10) and from partners (`actor: partner`). **Open for later steps** (contracts/apps/README.md): apps and the SDK ignore claims they do not know and accept unknown values of `actor` and new `sub` prefixes; they never reject a token for an extra claim. DRAFT for review (step 3 specify phase, docs/STEP3.md).",
+  "description": "The claims of the signed token that the app gateway sends to an app in the header `Ruum-User` (docs/DESIGN.md section 9.4; the design text calls it `Platform-User`). A JWT (EdDSA) signed with the platform's app-token keys (`<issuer>/.well-known/app-jwks.json`, a key set apart from the API keys). The app checks it with the Ruum SDK: signature, `iss` = `RUUM_ISSUER`, `aud` = `RUUM_AUDIENCE` (its own app ID, or for a preview the preview audience), `typ` = `app_user`, `env` = `RUUM_ENV`, `exp`. It holds only the facts this app may know. It is made for each request (or cached for at most 5 seconds), so a removed role stops working at once; the app should not keep its own copy of roles. The same format identifies calls from other apps (`actor: app`, design 9.10) and from partners (`actor: partner`). **Open for later steps** (contracts/apps/README.md): apps and the SDK ignore claims they do not know and accept new `sub` prefixes; they never reject a token for an extra claim. A later step may add values of `actor`: the SDK refuses a token with an `actor` it does not know unless the app allows it (`allowUnknownActors`). The runtime puts the public keys into the sandbox as the file `RUUM_APP_JWKS_FILE` (`runtime.openapi.yaml`). DRAFT for review (step 3 specify phase, docs/STEP3.md).",
   "type": "object",
   "required": [
     "iss",
@@ -84,7 +84,7 @@
     "actor": {
       "type": "string",
       "pattern": "^[a-z][a-z_]{0,31}$",
-      "description": "Who sends the request. Known values: `user`, `agent` (an agent acting for a user; its user's pairwise ID is `on_behalf_of`; in step 3 only on preview hosts), `app`, `partner`, `anonymous`. An open set: apps treat an unknown value like `anonymous` for their own decisions.",
+      "description": "Who sends the request. Known values: `user`, `agent` (an agent acting for a user; its user's pairwise ID is `on_behalf_of`; in step 3 only on preview hosts), `app`, `partner`, `anonymous`. An open set: the SDK refuses an unknown value by default, and an app that allows it treats it like `anonymous` for its own decisions.",
       "examples": [
         "user",
         "agent",

@@ -3209,6 +3209,7 @@ dependencies = [
  "reqwest",
  "ruum-core",
  "ruum-egress",
+ "ruum-gateway",
  "ruum-supervisor",
  "serde",
  "serde_json",

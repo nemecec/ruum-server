@@ -16,6 +16,11 @@ export interface MiddlewareOptions {
    * (`sub: anonymous:<visit>`); a request without `Ruum-User` is always refused. Default `false`.
    */
   allowAnonymous?: boolean;
+  /**
+   * Whether a visitor whose `actor` this SDK does not know is let in; see
+   * {@link VerifierConfig.allowUnknownActors}. Not used with `verifier` (it has its own setting).
+   */
+  allowUnknownActors?: boolean;
   /** The configuration. Default: {@link configFromEnv} (read once, when the middleware is made). */
   config?: VerifierConfig;
   /** A verifier to share between helpers. Default: one made from `config`. */
@@ -68,7 +73,10 @@ async function check(
 }
 
 function verifierOf(options: MiddlewareOptions): UserTokenVerifier {
-  return options.verifier ?? new UserTokenVerifier(options.config ?? configFromEnv());
+  if (options.verifier) return options.verifier;
+  const config = options.config ?? configFromEnv();
+  const { allowUnknownActors = config.allowUnknownActors ?? false } = options;
+  return new UserTokenVerifier({ ...config, allowUnknownActors });
 }
 
 /**

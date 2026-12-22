@@ -10,7 +10,7 @@ export declare const CLOCK_SKEW_SECONDS = 5;
 /** The longest token accepted, in characters. */
 export declare const MAX_TOKEN_LENGTH = 8192;
 /** The machine-readable reasons of a refused token. */
-export type RefusalReason = "missing" | "malformed" | "too_large" | "bad_header" | "alg_not_allowed" | "unknown_kid" | "bad_signature" | "duplicate_claim" | "wrong_issuer" | "wrong_audience" | "wrong_type" | "wrong_env" | "bad_time" | "expired" | "lifetime_too_long" | "issued_in_future" | "bad_claims";
+export type RefusalReason = "missing" | "malformed" | "too_large" | "bad_header" | "alg_not_allowed" | "unknown_kid" | "bad_signature" | "duplicate_claim" | "wrong_issuer" | "wrong_audience" | "wrong_type" | "wrong_env" | "bad_time" | "expired" | "lifetime_too_long" | "issued_in_future" | "unknown_actor" | "bad_claims";
 /**
  * The one error type of a refused token. `reason` is machine-readable; the message never holds
  * the token, a key or a claim value.
@@ -35,7 +35,10 @@ export interface RuumUser {
     node_roles: Record<string, string>;
     /** `user`, `agent`, `app`, `partner`, `anonymous`, or a later value. */
     actor: string;
-    /** Whether `actor` is one of the values this SDK knows. Treat an unknown actor like `anonymous`. */
+    /**
+     * Whether `actor` is one of the values this SDK knows. `false` only with
+     * {@link VerifierConfig.allowUnknownActors}: treat such a visitor like `anonymous`.
+     */
     actorKnown: boolean;
     /** Whether this is a visitor without sign-in (`sub` starts with `anonymous:`). */
     anonymous: boolean;
@@ -65,6 +68,12 @@ export interface VerifierConfig {
     jwks?: Jwks;
     /** `RUUM_APP_JWKS_FILE`: a file with the key set. */
     jwksFile?: string | undefined;
+    /**
+     * Whether a token with an `actor` this SDK does not know is accepted (a later step of the
+     * platform may add one). Default `false`: it is refused (`unknown_actor`). With `true`, look
+     * at {@link RuumUser.actorKnown} and treat such a visitor like `anonymous`.
+     */
+    allowUnknownActors?: boolean;
     /** The shortest time between two key-set refreshes, in milliseconds. */
     minRefreshMs?: number;
     /** Replaces the HTTPS GET of the key set (tests). */
@@ -87,6 +96,7 @@ export declare class UserTokenVerifier {
     private readonly issuer;
     private readonly audience;
     private readonly env;
+    private readonly allowUnknownActors;
     /**
      * @param config what the app expects; usually {@link configFromEnv}. The verifier copies the
      *   values it needs; a change to `config` after this call has no effect (make a new verifier).
@@ -101,7 +111,8 @@ export declare class UserTokenVerifier {
      * `iat` and `exp`, `exp` after now, `exp - iat` from 1 to 60 s, `iat` at most 5 s in the future,
      * and the known claims against `user-token.schema.json` (`sub`, `tenant`, `actor`, `roles`,
      * `node_roles`, `jti`, and `name`, `email`, `locale`, `on_behalf_of`, `chain`, `scopes` when
-     * present). Unknown claims, actors and `sub` prefixes are accepted.
+     * present), then the actor: one that this SDK does not know is refused unless
+     * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
      */
     verify(token: unknown): Promise<RuumUser>;
 }
