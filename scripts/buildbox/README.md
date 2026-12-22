@@ -107,7 +107,8 @@ scripts/buildbox/run.sh <name> --stop
 - **A dropped SSH connection does not stop the command** (B-70). It runs in a session of its own and
   writes to log files on the server. `run.sh` connects again and goes on where the output stopped,
   for up to 30 minutes (`BUILDBOX_RECONNECT_SECONDS`). After that it exits 255, and `--attach`
-  gives the output and the status later. For a long check that must also survive the end of your
+  gives the output and the status later. The server keeps the output of the last ten runs of a name
+  (`~/w/.<name>.runs/`). For a long check that must also survive the end of your
   tool's call, use `--detach`, then `--status` and `--attach`.
 - **One run at a time per name** (B-64). A second call for a name whose command still runs copies
   nothing and exits 75. Use a second name for side work, and stop it.

@@ -25,41 +25,70 @@ trap kread_cleanup EXIT
 log() { printf 'nats-remove: %s\n' "$*"; }
 die() { printf 'nats-remove: error: %s\n' "$*" >&2; exit 1; }
 
+# `die` in a command substitution ends only that subshell, and bash does not pass `set -e` into
+# one: so every VAR="$(...)" below that may die ends with `|| exit 1`, and no such call stands
+# inside a test or a for loop's list.
 # read_or_die WHAT COMMAND...: the answer of a cluster read; a read that fails stops the script.
 read_or_die() {
   local what="$1"
   shift
   kread "$@" || die "cannot read $what: $(kread_err)"
 }
-claims() { read_or_die "the volume claims of $NS" kubectl -n "$NS" get pvc -o json; }
-# no_workload: stops unless neither the helm release nor any pod is left in the namespace.
+# items WHAT COMMAND...: the names in a JSON list, one per line. An answer that is not a list (an
+# empty one too: a cut read can end well) stops the script; it never counts as "none".
+items() {
+  local what="$1" doc
+  shift
+  doc="$(read_or_die "$what" "$@")" || exit 1
+  jq -er 'if type == "array" then . elif (.items | type) == "array" then .items else error("no list") end | map(.metadata.name // .name) | if all(type == "string") then join("\n") else error("no name") end' <<<"$doc" 2>/dev/null ||
+    die "cannot read $what: the answer is not a list"
+}
+releases() { items "the helm releases of $NS" helm list -n "$NS" -o json; }
+# claims: "<name> <uid>" per volume claim, sorted.
+claims() {
+  local doc
+  doc="$(read_or_die "the volume claims of $NS" kubectl -n "$NS" get pvc -o json)" || exit 1
+  jq -er 'if (.items | type) == "array" then .items else error("no list") end | map("\(.metadata.name) \(.metadata.uid)") | sort | join("\n")' <<<"$doc" 2>/dev/null ||
+    die "cannot read the volume claims of $NS: the answer is not a list"
+}
+# running: the pods of the namespace, and whatever could make new ones.
+running() {
+  local kind names
+  for kind in pods statefulsets.apps deployments.apps replicasets.apps daemonsets.apps jobs.batch cronjobs.batch; do
+    names="$(items "the $kind of $NS" kubectl -n "$NS" get "$kind" -o json)" || exit 1
+    [[ -z "$names" ]] || sed "s#^#$kind/#" <<<"$names"
+  done
+}
+# no_workload: stops unless neither a helm release nor a pod nor a controller is left.
 no_workload() {
-  local rel pods
-  rel="$(read_or_die "the helm releases of $NS" helm list -n "$NS" --short)"
-  [[ -z "${rel//[[:space:]]/}" ]] || die "a helm release is still in $NS ($(echo $rel)): run the platform step first"
-  pods="$(read_or_die "the pods of $NS" kubectl -n "$NS" get pods -o name)"
-  [[ -z "${pods//[[:space:]]/}" ]] || die "pods are still in $NS ($(echo $pods))"
+  local rel left
+  rel="$(releases)" || exit 1
+  [[ -z "$rel" ]] || die "a helm release is still in $NS ($(echo $rel)): run the platform step first"
+  left="$(running)" || exit 1
+  [[ -z "$left" ]] || die "pods or their controllers are still in $NS ($(echo $left))"
 }
 
 workload() {
-  local rel before after sts pods i
-  rel="$(read_or_die "the helm releases of $NS" helm list -n "$NS" --short)"
+  local ns rel before after sts left i
+  ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)" || exit 1
+  [[ -n "${ns//[[:space:]]/}" ]] || return 0 # a new cluster, or after `volume --delete`
+  rel="$(releases)" || exit 1
   if grep -qx nats <<<"$rel"; then
     # A StatefulSet can say that its claims go with it. This one does not; check, do not assume.
-    sts="$(read_or_die "the StatefulSets of $NS" kubectl -n "$NS" get statefulsets -o json)"
+    sts="$(read_or_die "the StatefulSets of $NS" kubectl -n "$NS" get statefulsets -o json)" || exit 1
     jq -e 'all(.items[]; (.spec.persistentVolumeClaimRetentionPolicy.whenDeleted // "Retain") == "Retain")' >/dev/null <<<"$sts" ||
       die "a StatefulSet of $NS deletes its volume claims with itself; nothing was removed"
-    before="$(claims | jq -r '.items[].metadata.uid' | sort)"
+    before="$(claims)" || exit 1
     helm uninstall nats -n "$NS" --wait --timeout 5m >/dev/null || die "helm uninstall nats failed"
-    after="$(claims | jq -r '.items[].metadata.uid' | sort)"
+    after="$(claims)" || exit 1
     [[ "$before" == "$after" ]] || die "the volume claims of $NS changed with the uninstall"
     log "the helm release nats is uninstalled; its volume stays (ops/nats-remove.sh volume)"
   fi
   # The platform chart drops the namespace's network policies next, so no pod may be left.
   for ((i = 1; ; i++)); do
-    pods="$(read_or_die "the pods of $NS" kubectl -n "$NS" get pods -o name)"
-    [[ -n "${pods//[[:space:]]/}" ]] || break
-    ((i < 30)) || die "pods are still in $NS ($(echo $pods))"
+    left="$(running)" || exit 1
+    [[ -n "$left" ]] || break
+    ((i < 30)) || die "pods or their controllers are still in $NS ($(echo $left))"
     sleep "$KUBE_POLL"
   done
   kubectl -n "$NS" delete secret nats-auth --ignore-not-found >/dev/null || die "cannot delete the Secret $NS/nats-auth"
@@ -91,7 +120,7 @@ prove_empty() {
   pod_gone "$NS" "$POD" || die "could not remove a leftover pod $NS/$POD: $(kread_err)"
   check_pod "$claim" | kubectl create -f - >/dev/null || die "cannot make the pod $NS/$POD"
   phase="$(pod_end "$NS" "$POD" 60)" || die "the pod $NS/$POD did not end (phase '${phase:-unknown}'): $(kread_err)"
-  out="$(read_or_die "the log of $NS/$POD" kubectl -n "$NS" logs "$POD")"
+  out="$(read_or_die "the log of $NS/$POD" kubectl -n "$NS" logs "$POD")" || exit 1
   pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
   [[ "$phase" == Succeeded && "$(head -n 1 <<<"$out")" == NATS-CHECK-BEGIN && "$(tail -n 1 <<<"$out")" == NATS-CHECK-END ]] ||
     die "the listing of $claim is not complete (phase $phase), so nothing is proven: $(tail -n 1 <<<"$out")"
@@ -105,28 +134,53 @@ prove_empty() {
   log "proven: $claim holds no stream and no file"
 }
 
+# close_namespace PODS: a ResourceQuota that lets the API server refuse every new controller in the
+# namespace, and more than PODS pods at a time, so that nothing can start to write to the volume
+# while this script looks at it and deletes it (an older checkout's platform step, for example).
+# The quota counts only when the API server has taken it over into its status.
+close_namespace() {
+  local i got
+  jq -cn --arg ns "$NS" --arg pods "$1" '{apiVersion: "v1", kind: "ResourceQuota", metadata: {name: "nats-closed", namespace: $ns},
+    spec: {hard: {pods: $pods, "count/statefulsets.apps": "0", "count/deployments.apps": "0", "count/replicasets.apps": "0",
+      "count/daemonsets.apps": "0", "count/jobs.batch": "0", "count/cronjobs.batch": "0"}}}' |
+    kubectl apply -f - >/dev/null || die "cannot close the namespace $NS (ResourceQuota nats-closed)"
+  for ((i = 1; ; i++)); do
+    got="$(read_or_die "the ResourceQuota nats-closed" kubectl -n "$NS" get resourcequota nats-closed -o json)" || exit 1
+    jq -e --arg pods "$1" '.spec.hard.pods == $pods and .status.hard == .spec.hard' >/dev/null 2>&1 <<<"$got" && return 0
+    ((i < 30)) || die "the ResourceQuota nats-closed does not come into force"
+    sleep "$KUBE_POLL"
+  done
+}
+
 volume() {
-  local delete="$1" ns doc now claim names
-  ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)"
+  local delete="$1" ns found now claim
+  ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)" || exit 1
   [[ -n "${ns//[[:space:]]/}" ]] || { log "no namespace $NS: nothing left to remove"; return 0; }
   no_workload
-  doc="$(claims)"
-  names="$(jq -r '.items[].metadata.name' <<<"$doc")"
-  for claim in $names; do prove_empty "$claim"; done
-  [[ -n "$names" ]] || log "no volume claim in $NS"
+  if [[ "$delete" == yes ]]; then
+    close_namespace 1 # the check pod
+    log "the namespace $NS is closed for new workloads (to open it again: kubectl -n $NS delete resourcequota nats-closed)"
+    no_workload
+  fi
+  found="$(claims)" || exit 1
+  while read -r claim _; do
+    [[ -z "$claim" ]] || prove_empty "$claim"
+  done <<<"$found"
+  [[ -n "$found" ]] || log "no volume claim in $NS"
   if [[ "$delete" != yes ]]; then
     log "nothing deleted (pass --delete to delete the claims above and the namespace $NS)"
     return 0
   fi
-  # The same claims as proven above, and still nothing that could have written to them.
+  # From here no pod can start at all; then the same claims as proven, and nothing that uses them.
+  close_namespace 0
   no_workload
-  now="$(claims)"
-  [[ "$(jq -c '[.items[].metadata.uid] | sort' <<<"$now")" == "$(jq -c '[.items[].metadata.uid] | sort' <<<"$doc")" ]] ||
-    die "the volume claims changed during the check; nothing deleted"
-  for claim in $names; do
+  now="$(claims)" || exit 1
+  [[ "$now" == "$found" ]] || die "the volume claims changed during the check; nothing deleted"
+  while read -r claim _; do
+    [[ -n "$claim" ]] || continue
     kubectl -n "$NS" delete pvc "$claim" --wait=true --timeout=5m >/dev/null || die "cannot delete the claim $claim"
     log "deleted the volume claim $NS/$claim"
-  done
+  done <<<"$found"
   kubectl delete namespace "$NS" --wait=true --timeout=5m >/dev/null || die "cannot delete the namespace $NS"
   log "deleted the namespace $NS"
 }
