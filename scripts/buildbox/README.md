@@ -114,6 +114,8 @@ scripts/buildbox/run.sh <name> --stop
 - **One run at a time per name** (B-64). A second call for a name whose command still runs copies
   nothing and exits 75. Use a second name for side work, and stop it. A process that a command left in
   the background keeps the name too: `--kill` ends it, and keeps the databases and the build.
+  `run.sh` finds such a process by its process group and by `BUILDBOX_RUN` in its environment. A
+  process that has left both is not found: do not do that.
 - A tree that lacks migrations or schema relations of an earlier tree of the same name needs
   `--reset-db` (B-26).
 - Files named `target`, `target.*` and `target-*` are not copied (B-30).
@@ -199,7 +201,7 @@ that is killed still leaves its containers, so:
   `ruum.buildbox.run=<run ID>`: with a `docker` in front of `PATH` for the command line, and in
   the Rust tests with `BUILDBOX_RUN` for what goes over the engine's API.
 - `sweep.sh` removes what carries the ID of a run that is over. A run is alive while its process
-  group is; the ID holds the PID, its start time and the boot of the server. A run that is alive is
+  group is, or while a process has its ID in the environment; the ID holds the PID, its start time and the boot of the server. A run that is alive is
   never touched. `run.sh` sweeps at the start and end of each run and at `--stop`.
 - `setup.sh` runs `sweep.sh --all`: also the images of test registries that are gone, and build
   cache unused for a week. It lists test containers without a run label; look at them and remove
