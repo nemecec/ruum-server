@@ -34,7 +34,12 @@ pub struct Swept {
 
 /// One sweep, in one system transaction.
 pub async fn sweep(pool: &PgPool) -> Result<Swept> {
+    crate::db_pool::with_maintenance_timeouts(sweep_here(pool)).await
+}
+
+async fn sweep_here(pool: &PgPool) -> Result<Swept> {
     let mut tx = pool.begin().await?;
+    crate::db_pool::apply_maintenance_timeout(&mut tx).await?;
     sqlx::query("set local ruum.system = 'on'")
         .execute(&mut *tx)
         .await?;

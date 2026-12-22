@@ -225,7 +225,9 @@ fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>
     let variant = f(cause.map(|c| &c.variant));
     let location = f(cause.map(|c| &c.location));
     let status = status.as_u16();
-    if is_expected_server_error(e.code) {
+    // A `503` with a cause is a database error of the platform (a statement or a lock wait that
+    // Postgres ended at the pool's limit, card CORE-3): a fault, with its SQLSTATE.
+    if is_expected_server_error(e.code) && cause.is_none() {
         tracing::warn!(reference, status, code, kind, "server error");
     } else {
         tracing::error!(
@@ -619,6 +621,26 @@ mod tests {
         assert!(line.contains("ERROR"), "{line}");
     }
 
+    /// Card CORE-3: a statement of the platform that Postgres ended at the limit of the core pool
+    /// answers `503` with `Retry-After` and no detail, and its line is an ERROR with the
+    /// SQLSTATE: a slow platform statement is a fault, unlike a tenant's own slow query.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_statement_cut_by_the_pool_is_a_503_and_an_error_line() {
+        let (log, _guard) = capture();
+        let e = sqlx::Error::Database(Box::new(TestDbError {
+            code: "57014",
+            message: "canceling statement due to statement timeout",
+        }));
+        let res = HttpError(Error::Database(e)).into_response();
+        assert_eq!(res.status().as_u16(), 503);
+        assert!(res.headers().contains_key("retry-after"));
+        let v = json_of(res).await;
+        assert_eq!(v["error"]["code"], "unavailable");
+        assert!(!v.to_string().contains("canceling"), "{v}");
+        let text = log.text();
+        assert!(text.contains("ERROR") && text.contains("57014"), "{text}");
+    }
+
     /// ERR-1: a panic and a 5xx without the error JSON become the standard internal error with
     /// a reference, the log line names the route template (not the path's values), and the
     /// other headers stay.
@@ -737,6 +759,42 @@ mod tests {
         }
         fn kind(&self) -> sqlx::error::ErrorKind {
             sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    /// A database error with a code and a message.
+    #[derive(Debug)]
+    struct TestDbError {
+        code: &'static str,
+        message: &'static str,
+    }
+
+    impl std::fmt::Display for TestDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for TestDbError {}
+
+    impl sqlx::error::DatabaseError for TestDbError {
+        fn message(&self) -> &str {
+            self.message
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.code.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
         }
     }
 

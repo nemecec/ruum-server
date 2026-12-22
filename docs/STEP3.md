@@ -699,7 +699,7 @@ release starts more than 30 minutes after the end of a watch (`RELEASE_DEADLINE`
 then given up as `rollback_blocked` with an issue). A change of `auto_rollback` in
 `updateAppSettings` waits for a running publish or rollback (the live switch) and answers `409
 conflict` with `retry_after` after 30 seconds. Accepted limits and numbers: backlog W3C-D1,
-W3C-D2, P-210; database-level timeouts T-247.
+W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the core pool").
 **Decided on 2026-12-22, not built yet** (decision 0011-3): one visitor's crash may not take an app back.
 The rule above (one crash or one `Unhealthy` reading) is what runs today, until the cards of
 `docs/design-proposals/2026-12-22-automatic-rollback.md` replace it (backlog T-457).
@@ -1033,6 +1033,19 @@ BLAKE3 digests of the tenant and the visitor, never a raw address or user ID), s
 server, with a per-process pre-check before the publication lookup; every core-database read of
 the public path (also the optional sign-in) runs with a 2 s `statement_timeout` and a 1 s
 `lock_timeout` (`504 statement_timeout`); the cache stays per process.
+
+Card CORE-3 (T-258) closes the two gaps that were left. **Functions**: a public statement calls
+only the functions on the list of its engine (`databases/query/public_functions.rs`; before, a
+deny-list); a quoted name, a function of an extension or of the tenant, a function that returns
+rows, and the one-call memory amplifiers (`repeat`, `lpad`, `format`) are `422
+statement_not_allowed`. **Row order**: an index that holds a hidden column gives rows in the order
+of the hidden values, also when the statement never names the column. When the database has a
+hidden column, the engine runs a public statement with the index-ordered scans off
+(`DatabaseEngine::execute_without_index_order`; `enable_indexscan` and `enable_indexonlyscan` off
+for the transaction), so rows come in the order of the table or of the statement's own `order by`,
+and a condition still uses its index through a bitmap scan. The cost: a top-N query sorts its
+rows, inside the 2 s limit. A table that its owner rewrote in the order of a hidden column
+(`CLUSTER`) still shows that order.
 
 ## Apps calling apps (design 9.10)
 
@@ -1566,6 +1579,23 @@ Runbooks: a sandbox escape suspicion, an egress abuse, a phishing report against
 failing certificate renewal, an erasure request. Game days on staging (19.5) add "an app floods
 the egress proxy" and "a preview tries to reach the live database".
 
+**Limits of the core pool (card CORE-3, T-247, T-259)**: `ruum-server` opens every connection to the
+core database with `statement_timeout` 120 s, `lock_timeout` 100 s and
+`idle_in_transaction_session_timeout` 60 s (`ruum_core::db_pool`, in the start-up packet). So a
+write that never gets its answer (the final write of an automatic release, a cleanup write, a
+publish) ends, rolled back for certain, and the app's live switch is free again. The client gets
+`503 unavailable` with `Retry-After`; the log line is an ERROR with the SQLSTATE (`57014`,
+`55P03`). The values rest on a measurement on the build server (the constants name it;
+`nodes::statement_times_tests` repeats it): the longest statement of a space with 200,000 files
+took 9 s, and 120 s is what a request has anyway. Exceptions: the migration step has no limit;
+maintenance (identity sweep, content maintenance) may run statements of 10 minutes; a transaction
+that is idle because it guards work outside the database (the live switch, site, migration and
+error-group locks, a provider delivery, a mail, the database role lock, a purge) has no idle
+limit. **A new transaction that calls out (an engine, a mail server, an object store) for more
+than a few seconds needs `db_pool::hold_while_idle`, or it loses its locks after 60 s.** Not
+covered: a lost network path between the core and Postgres, which ends with the TCP keepalive;
+the pools of the gateway.
+
 ## Costs and metering (design 21)
 
 | Meter | Level (21.2) | Charged to | Source |
@@ -1694,12 +1724,16 @@ file; the `409 plan_lower_limits` carries `details.versions_kept_days`, the audi
 `data.versions_kept_until`, and the activity log and the dialog show the date (T-316). The
 dialog says when each lower limit acts (T-317). A smaller plan also checks each guest's own
 agent limit (`guest_agents`: the most live agents of one guest, read under the hold; Kimi
-re-check of PLAN-2 on the run 38 main, finding 1). **Release gate (migration 0044, finding 2):**
+re-check of PLAN-2 on the run 38 main, finding 1). `updateMember` checks the same limit when a
+person becomes a guest (card CORE-3, T-333): with more live agents than a guest may own it is
+`409 conflict`, hint `guest_agents_over_limit`, and nothing changes; the server never picks
+agents to disable. **Release gate (migration 0044, finding 2):**
 a server of the release before PLAN-2 reads the plan before its lock, re-enables agents without
 a check and prunes versions without the grace, so while one may run, no change with a lower
-limit is safe. Old servers serve the plan route too: a trigger of migration 0044 refuses every
-change of `tenants.plan` by a transaction that did not set `ruum.plan_change` (only this
-release's gated plan change does), so an old server changes no plan at all. The server
+limit is safe. Old servers serve the plan route too, so migration 0044 had a trigger that let
+them change no plan at all; migration 0054 dropped it (card CORE-3, T-332): the release before
+it (run 39, 3ab39b5a) has the lock, the grace and the gate, and its plan change works with and
+without the trigger. The server
 setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such change with
 `409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still goes through.
 The operator sets `on` after the rollout of this release has ended and `paused` before a
@@ -2792,7 +2826,7 @@ Choices of run 31 (W-3c, V-1b; provisional, `docs/digests/2026-12-15-run31.md`):
   has 15 minutes up to its final write and none starts more than 30 minutes after a watch ends
   (P-210); a settings change of `auto_rollback` waits up to 30 s for the live switch, then `409`.
   The integration wrote the contract text (W3C-1). See "Automatic rollback as built (W-3c, run
-  31)". Database-level timeouts are open (T-247).
+  31)". Database-level timeouts were open (T-247; built by CORE-3, see "Limits of the core pool").
 - **V-1b**: `queryPublicDatabase` is a separate additive operation, not an extension of
   `queryDatabase`; plain `SELECT` only (no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
   SETS`, at most 8 tables, no name over 63 bytes on Postgres); a NULL in a hidden column stays

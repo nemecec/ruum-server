@@ -465,6 +465,12 @@ export interface paths {
          *     member gets the given content role, else `manage`. A member who becomes an admin, owner
          *     or guest loses the content role (`null`). Every change of `role` or `content_role` is
          *     one `member.role_changed` audit entry.
+         *
+         *     A member, admin or owner who becomes a guest keeps their agents, and a guest may own only
+         *     as many active agents as the plan gives one member. Over that number the call is `409
+         *     conflict` with the hint `guest_agents_over_limit` and `details.over` (`limit`
+         *     `guest_agents`, `used`, `max`), and nothing changes: an admin or the person disables some
+         *     agents first.
          */
         patch: operations["updateMember"];
         trace?: never;
@@ -2659,7 +2665,10 @@ export interface paths {
          *     (unqualified names), all other tables, system catalogs (`pg_catalog`, `information_schema`,
          *     `pg_*`, `sqlite_*`) and `ruum_*` schemas are refused, and `personal` and `secret` columns
          *     always return the hidden-value marker (never plain text and never pseudonyms, so outsiders
-         *     cannot link records). Branches are never readable through this path. Enforces a short
+         *     cannot link records). Branches are never readable through this path. A statement calls only
+         *     the functions on the server's list for the engine (aggregates, window functions, numbers,
+         *     text, dates, JSON, text search and simple map functions); another function is `422
+         *     statement_not_allowed`. Without `ORDER BY` the order of the rows has no meaning. Enforces a short
          *     statement timeout (at most 2 s), a low row cap (at most 100 rows), per-visitor and
          *     per-database rate limits (visitor IPs are never stored in meters), and short response
          *     caching.

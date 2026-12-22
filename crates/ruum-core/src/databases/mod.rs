@@ -1120,7 +1120,7 @@ impl PgDatabaseStore {
                 .max_connections(migrations::LOCK_CONNECTIONS)
                 .min_connections(0)
                 .idle_timeout(std::time::Duration::from_secs(60))
-                .connect_lazy_with((*self.pool.connect_options()).clone())
+                .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
         })
     }
 }
@@ -1727,9 +1727,13 @@ impl crate::providers::hooks::CopyAdmission for DatabaseService {
                 Some(v) => self.deps.store.manifest(ctx.tenant, v).await?,
                 None => None,
             };
-            let engine = manifest.as_ref().and_then(engine_of).ok_or_else(|| {
-                Error::Internal("databases: a copied database without its engine".into())
-            })?;
+            // A database without a head manifest (its first version is not there yet) cannot be
+            // copied: the copy needs that manifest too. A state of the source, not a fault of
+            // the server (card CORE-3, T-336).
+            let engine = manifest
+                .as_ref()
+                .and_then(engine_of)
+                .ok_or_else(copy_source_not_ready)?;
             match adding.iter_mut().find(|(e, _)| *e == engine) {
                 Some((_, count)) => *count += 1,
                 None => adding.push((engine, 1)),
@@ -1753,6 +1757,19 @@ pub fn guests_may_not_create() -> Error {
             "guests may not create databases in this space",
         )
         .with_hint("guests_create_resources"),
+    )
+}
+
+/// `409 conflict` for a copy of a database that has no manifest yet (T-336). Names no database:
+/// a folder copy can hold one that the caller did not name.
+fn copy_source_not_ready() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "a database in the copy is not set up yet; nothing was copied",
+        )
+        .with_hint("database_not_ready")
+        .with_retry_after(5),
     )
 }
 

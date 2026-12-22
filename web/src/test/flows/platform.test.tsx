@@ -271,6 +271,29 @@ describe('Ruum admin console', () => {
     expect(alert).not.toHaveTextContent('stay until')
   })
 
+  it('names the agents of one guest, and says when lower limits are off (T-334)', async () => {
+    setPlatformAdmin(true)
+    const refusals = [
+      { code: 'conflict', message: 'over', hint: 'plan_over_limits', details: { over: [{ limit: 'guest_agents', used: 3, max: 2 }] } },
+      { code: 'conflict', message: 'plan changes that lower a limit are paused', hint: 'plan_downgrades_paused' },
+    ]
+    server.use(http.put('*/v1/platform/tenants/:tenant/plan', () => HttpResponse.json({ error: refusals.shift() }, { status: 409 })))
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const bakery = within(table).getByRole('rowheader', { name: /^Tallinn Bakery/ }).closest('tr')!
+    await user.click(within(bakery).getAllByRole('button', { name: 'Change plan for Tallinn Bakery' })[0])
+    const d = await dialog('Plan of Tallinn Bakery')
+    const plan = within(d).getByRole('combobox', { name: 'Plan' })
+    await user.selectOptions(plan, 'free')
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'stopped paying')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    expect(await within(d).findByText('Agents of one guest: 3, the plan allows 2')).toBeInTheDocument()
+    await user.selectOptions(plan, 'personal')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(within(d).getByRole('alert')).toHaveTextContent('An update is running, so changes that lower a limit are off for now.'))
+    expect(within(d).getByRole('alert')).not.toHaveTextContent('paused')
+  })
+
   it('shows the plan dialog in Estonian', async () => {
     setPlatformAdmin(true)
     db.preferences = { locale: 'et' }

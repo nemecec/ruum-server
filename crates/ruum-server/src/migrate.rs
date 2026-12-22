@@ -79,6 +79,10 @@ pub async fn run(pool: &PgPool, migrator: &Migrator, wait: Duration) -> anyhow::
         .await
         .context("connect for the migrations")?
         .detach();
+    // A migration takes the time it needs: no limit of the serving pool (card CORE-3).
+    ruum_core::db_pool::lift_all(&mut conn)
+        .await
+        .context("lift the limits of the serving pool")?;
     let start = Instant::now();
     let mut told = false;
     loop {
@@ -350,6 +354,32 @@ mod tests {
             .unwrap();
         // The new image does not serve without its migration.
         assert!(check(&pool, &broken).await.is_err());
+    }
+
+    /// Card CORE-3: the limits of the serving pool do not cut a migration that takes longer.
+    #[sqlx::test(migrations = false)]
+    async fn a_migration_outlives_the_limits_of_the_pool(
+        _opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(connect.options([("statement_timeout", "2s")]))
+            .await
+            .unwrap();
+        let all = load(&migrations_dir()).await.unwrap();
+        run(&pool, &all, LOCK_WAIT).await.unwrap();
+        let next = next_release("SELECT pg_sleep(3);");
+        let slow = load(next.path()).await.unwrap();
+        assert_eq!(run(&pool, &slow, LOCK_WAIT).await.unwrap(), 1);
+        // The pool keeps its limit for everyone else.
+        assert!(
+            sqlx::query("SELECT pg_sleep(3)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        pool.close().await;
     }
 
     #[test]

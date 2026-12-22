@@ -528,7 +528,16 @@ impl DatabaseEngine for PostgresEngine {
         _key: &PseudonymKey,
         request: &StatementRequest,
     ) -> Result<StatementOutcome, EngineError> {
-        session::execute(self, role, request).await
+        session::execute(self, role, request, true).await
+    }
+
+    async fn execute_without_index_order(
+        &self,
+        role: &RoleRef,
+        _key: &PseudonymKey,
+        request: &StatementRequest,
+    ) -> Result<StatementOutcome, EngineError> {
+        session::execute(self, role, request, false).await
     }
 
     async fn apply_migration(

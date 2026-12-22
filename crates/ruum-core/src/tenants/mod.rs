@@ -477,7 +477,9 @@ pub trait TenantStore: Send + Sync {
     /// only when the new role is `member` (else `validation_failed`); a member who stays a
     /// member keeps their content role when none is given; a person who becomes a member gets
     /// the given one, else `manage`; any other role has none. Every change of the role or the
-    /// content role moves `memberships.updated_at` and writes the tuples of the change.
+    /// content role moves `memberships.updated_at` and writes the tuples of the change. A
+    /// person who becomes a guest and owns more live agents than a guest may is `409 conflict`
+    /// with the hint `guest_agents_over_limit` ([`rules::check_guest_agents`]).
     async fn update_member(
         &self,
         ctx: &Context,

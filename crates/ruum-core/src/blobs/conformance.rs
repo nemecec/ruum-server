@@ -1051,12 +1051,6 @@ async fn a_file_commit_waits_for_the_limit_lock(pool: PgPool) {
     let done = tokio::spawn(async move { tt.complete_upload(&o, held).await });
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!done.is_finished(), "the commit waits for the lock");
-    // As `set_plan_audited` does: the database gate of migration 0044 lets only a gated plan
-    // change write the plan.
-    sqlx::query("select set_config('ruum.plan_change', 'gated', true)")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
     sqlx::query("update tenants set plan = 'free' where id = $1")
         .bind(h.tenant.0)
         .execute(&mut *lock)
@@ -1071,10 +1065,6 @@ async fn a_file_commit_waits_for_the_limit_lock(pool: PgPool) {
     assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded, "{e:?}");
     // Back on Personal, an upload commits.
     let mut back = h.pool.begin().await.unwrap();
-    sqlx::query("select set_config('ruum.plan_change', 'gated', true)")
-        .execute(&mut *back)
-        .await
-        .unwrap();
     sqlx::query("update tenants set plan = 'personal' where id = $1")
         .bind(h.tenant.0)
         .execute(&mut *back)

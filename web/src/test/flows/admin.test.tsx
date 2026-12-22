@@ -1,6 +1,8 @@
 import { screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db, userRef } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -129,6 +131,22 @@ describe('tenant admin', () => {
     expect(await screen.findByText('taken-one is taken. Try another one.')).toBeInTheDocument()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'Choose an address' })).toHaveAccessibleDescription(/taken-one is taken/)
+  })
+
+  it('says why a member with many agents cannot become a guest (T-333)', async () => {
+    server.use(
+      http.patch('*/v1/tenants/:tenant/members/:user', () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'over', hint: 'guest_agents_over_limit', details: { over: [{ limit: 'guest_agents', used: 12, max: 10 }] } } },
+          { status: 409 },
+        ),
+      ),
+    )
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, /Role of Grace Hopper/, /^Guest/)
+    await user.click(within(await dialog('Make Grace Hopper a guest?')).getByRole('button', { name: 'Make guest' }))
+    expect(await screen.findByText(/^Grace Hopper has 12 active agents, and a guest can have at most 10\. Pause some/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Role of Grace Hopper/ })).toHaveTextContent('Member')
   })
 
   it('gives a member a content role, and a guest who becomes a member one in the same step (0003-1)', async () => {

@@ -370,6 +370,8 @@ impl TypedNodeStore for PgTypedNodeStore {
         deliver: &dyn Deliver,
     ) -> Result<Option<(PendingDelivery, DeliveryOutcome)>> {
         let mut tx = begin_system(&self.pool).await?;
+        // The row lock guards the provider call below, so the transaction is idle on purpose.
+        crate::db_pool::hold_while_idle(&mut tx).await?;
         // The oldest due row that is first in its queue: no undelivered row of the same tenant
         // and node with a smaller (seq, delivery_id), or for a tenant hook, no undelivered
         // tenant hook of the same tenant with a smaller delivery_id (UUIDv7: the write order).

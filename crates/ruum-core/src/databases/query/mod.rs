@@ -70,6 +70,7 @@ pub mod log;
 pub mod postgres_mask;
 pub mod public;
 pub mod public_ast;
+mod public_functions;
 pub mod rules;
 pub mod sqlite_mask;
 

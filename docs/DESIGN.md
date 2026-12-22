@@ -1237,7 +1237,9 @@ the Postgres or the SQLite dialect, with real scopes; card PUBQ-2), and refuses 
 not know. It takes plain `SELECT` statements only: no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
 SETS`, at most 8 tables, no name longer than 63 bytes on Postgres (Postgres cuts longer names, so
 a longer alias could name a hidden column), and a hidden column only as a plain item of the select
-list. As defence in depth, an answer with a column read from a table outside the public schema is
+list. It calls only the functions on a list per engine (card CORE-3), and the rows never come in
+the order of an index of a table with hidden columns, because that order would tell the hidden
+values. As defence in depth, an answer with a column read from a table outside the public schema is
 refused (on SQLite, where a view column names its base table, only when no listed entry is a
 view).
 
@@ -2160,8 +2162,9 @@ every restart); this section is the target before real users.
   backup before it, and is reviewed as risky (section 18).
 - One exception (provisional, P-234): a migration may refuse on purpose one write of the previous
   release when that write is unsafe while both releases run, and only fail closed (an error,
-  nothing written). Migration 0044 does this for the previous release's plan change (the trigger
-  `tenants_plan_gate`, card PLAN-2c). The deploy notes of the release name the refused write.
+  nothing written). Migration 0044 did this for the previous release's plan change (the trigger
+  `tenants_plan_gate`, card PLAN-2c); migration 0054 dropped it when no release without the gate
+  was one release back (card CORE-3). The deploy notes of the release name the refused write.
 - **CI checks the rule**: the test suite of the previous release (the commit live on staging, or the
   last tag) runs against the database after the new migrations. A failure blocks the merge.
   Agents that write migrations get the rule in their brief; reviewers check the split.
