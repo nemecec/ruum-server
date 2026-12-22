@@ -18,6 +18,7 @@
 //! `409 conflict` and the secret is never in the database (decision 0001-7: only SHA-256).
 
 use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::identity::secret;
 use crate::ids::TenantId;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -38,24 +39,13 @@ pub struct StoredResponse {
     pub body: Vec<u8>,
 }
 
-/// The visible prefixes of the secrets that Ruum shows once.
-pub const SECRET_PREFIXES: &[&str] = &[
-    crate::agents::API_KEY_PREFIX,
-    crate::apps::apis::PARTNER_KEY_PREFIX,
-    crate::identity::APP_PASSWORD_PREFIX,
-    crate::agents::oauth::REFRESH_PREFIX,
-    crate::agents::oauth::CLIENT_PREFIX,
-    crate::tenants::INVITATION_PREFIX,
-    crate::sharing::rules::LINK_TOKEN_PREFIX,
-];
-
 /// The length of the random part of a secret (`secret::random_secret`: 43 base64url characters).
 const SECRET_BODY_LEN: usize = 43;
 
-/// Whether `body` holds a whole secret: one of [`SECRET_PREFIXES`] followed by at least 43
-/// base64url characters. A display prefix (`ruum_agent_AbCd`) is not a secret.
+/// Whether `body` holds a whole secret: one of [`secret::PLATFORM_SECRET_PREFIXES`] followed by
+/// at least 43 base64url characters. A display prefix (`ruum_agent_AbCd`) is not a secret.
 pub fn body_holds_secret(body: &[u8]) -> bool {
-    SECRET_PREFIXES.iter().any(|p| {
+    secret::PLATFORM_SECRET_PREFIXES.iter().any(|p| {
         let p = p.as_bytes();
         body.windows(p.len()).enumerate().any(|(i, w)| {
             w == p
