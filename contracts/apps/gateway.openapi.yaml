@@ -243,10 +243,16 @@ paths:
       responses:
         '302':
           description: Redirect to the report page of the platform origin with the code.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
         '400':
           description: Not a top-level navigation, or a bad state.
         '429':
           description: Too many reports from this visitor.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
   /.ruum-report/v1/session:
     post:
       tags: [reports]
@@ -357,12 +363,18 @@ paths:
       responses:
         '201':
           description: The report is filed.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AppReportReceipt'
         '401':
           description: No report session.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
         '403':
           description: A missing or wrong CSRF token.
         '413':
@@ -371,7 +383,21 @@ paths:
           description: The report is not valid.
         '429':
           description: Too many reports.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
 components:
+  headers:
+    RuumReportAddress:
+      description: |
+        Where the gateway took the client address of this request from, never the address:
+        `forwarded` (the `X-Forwarded-For` of the edge), `peer` (the connection itself) or `proxy`
+        (a local proxy sent no usable `X-Forwarded-For`, so its own address counts). Every answer
+        for which the gateway read the address has it, also a refusal. For operators; a client
+        needs nothing from it.
+      schema:
+        type: string
+        enum: [forwarded, peer, proxy]
   securitySchemes:
     appSession:
       type: apiKey

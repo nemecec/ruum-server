@@ -795,6 +795,51 @@ async fn without_a_client_address_anonymous_reports_fail_closed() {
     assert_eq!(r.status, 201, "the session was not released: {}", r.text());
 }
 
+/// Card REPORT-6 (Kimi, findings 2 and 3): the answer to a handoff and to a filing says where the
+/// client address of that request came from, never the address: also when a bucket is full
+/// (`429`) and without a report session (`401`), so the staging check needs no free allowance.
+/// A request that is refused before its address counts has no such header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_says_where_the_client_address_came_from() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_app: 1,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    let source = |r: &gateway::Resp| r.header("ruum-report-address").map(str::to_string);
+    for (from, status, want) in [
+        ("203.0.113.7", 302, "forwarded"),
+        ("198.51.100.4", 429, "forwarded"),
+        ("not-an-address", 429, "proxy"),
+    ] {
+        let r = handoff_from(&w, &host, from, "").await;
+        assert_eq!((r.status, source(&r).as_deref()), (status, Some(want)));
+    }
+    for (from, want) in [("203.0.113.7", "forwarded"), ("not-an-address", "proxy")] {
+        let r = send(
+            &w,
+            Req::post(PLATFORM, "/.ruum-report/v1/reports").header("X-Forwarded-For", from),
+        )
+        .await;
+        assert_eq!((r.status, source(&r).as_deref()), (401, Some(want)));
+    }
+    let r = send(
+        &w,
+        Req::get(
+            &host,
+            &format!("/.ruum/v1/reports/handoff?state={}", state()),
+        )
+        .header("X-Forwarded-For", "203.0.113.7"),
+    )
+    .await;
+    assert_eq!((r.status, source(&r)), (400, None), "not a navigation");
+}
+
 // ---------------------------------------------------------------------------- replicas
 
 /// A request to the gateway replica at `addr`.
