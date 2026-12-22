@@ -911,7 +911,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
   stays off (`reports.widgetEnabled: false`, `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` default off;
   P-204) until the rest of T-235 is done (the error-group link); T-241 and T-242 are done (run
   38), the visit map is shared (T-325, run 39) and the replica check runs in `status.sh
-  --checks` (T-326, run 39; its first live pass is the release's).
+  --checks` (T-326, passed at run 39's release).
 - **Reports across gateway replicas (GW-SHARED, run 38; provisional, P-232)**: the handoff
   codes (60 s), the report sessions (15 min) and the report limit windows live in the platform's
   Postgres (migration 0045, tables `gateway_report_pending` and `gateway_report_windows`), which
@@ -1259,7 +1259,7 @@ only. The registry volume was not lost and the digests on the deployments were r
   kept until the platform's sweep deletes it: the sweep, the per-tenant quota and the erasure of
   I613-4 (T-287) came in run 36 (see "App images: sweep, quota, erasure (REG-CAP, run 36)").
 - **Lost images.** A deleted image comes back only with a new deployment of the app (its owner;
-  an agent has no sign-in). A rebuild from the stored archive is T-288.
+  an agent has no sign-in). A rebuild from the stored archive came with APP-HEAL (run 40).
 - **Content maintenance.** A separate bug: `prune` thinned all versions of an app node, also a
   release that a deployment names, and the foreign key stopped the pass of that tenant each time
   (one transaction, rolled back: no data lost, but no expiry, pruning or chunk GC for that tenant).
@@ -2942,6 +2942,34 @@ the first passing release run. Left before the widget switch (P-204, the person'
 release's replica check, the measurement of the core's filing (T-343), the error-group link (the
 rest of T-235), and the questions P-202, P-203 and P-237. Plan limits (C-4) now hold for typed
 copies too.
+
+Choices of run 40 (RT-SEC, REPORT-6, APP-HEAL; provisional, `docs/digests/2026-12-25-run40.md`):
+
+- **Migrations 0047** (RT-SEC, `0047_app_release_starts.sql`) and **0048 to 0050** (APP-HEAL,
+  `0048_app_image_heals.sql` and two indexes built `CONCURRENTLY`; the card had them as 0047 to
+  0049), expand only. Contract changes are additive: the reason `image_rebuilding` of
+  `publishAppDeployment` and `restoreVersion`, and the header `Ruum-Report-Address` of the
+  gateway's report answers.
+- **RT-SEC**: `peer/tenant` on a listener of its own, 8496 (T-275); run tokens of a start before a
+  release rest on a stored record (T-307), those of a preview on its running start stage, at most
+  10 minutes (T-308); a new key is accepted by the runtime API and the core before it signs
+  (T-276; P-238). See "The sandbox supervisor" and "The runtime API on staging".
+- **REPORT-6**: the release proves the client address of a report request through the edge
+  (T-348) and needs `STG_SMOKE_REPORT_HOST`; the core's filing is measured (T-343): at least 15
+  reports a second against a limit of 500 an hour per tenant, so no limit changes (P-237, P-239).
+- **APP-HEAL**: a lost image of a release is rebuilt from its stored source (T-288), and content
+  maintenance holds the source versions of kept deployments (T-286; P-240). See "Lost app images
+  come back".
+- **The integration**: the staging check that deletes a live image holds the live switch, so no
+  release goes live meanwhile (Kimi's final re-check of run 40).
+- **Not accepted**: none.
+
+Milestones after run 40: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built**. T-326 passed at run 39's
+release and T-343 is measured. Left before the widget switch (P-204, the person's decision): the
+first passing edge check at run 40's release (T-348), the error-group link (the rest of T-235),
+and the questions P-202, P-203 and P-237. M2 on staging: a lost app image comes back without its
+owner.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
