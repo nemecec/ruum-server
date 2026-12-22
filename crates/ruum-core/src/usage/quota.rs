@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 /// The room of a buffer. A tenant holds at most `tenant` rows. When all tenants together hold
 /// `all`, a tenant still gets its first `reserved` rows, so a full buffer refuses only tenants
-/// that hold a share of it.
+/// that hold a share of it. The reserves come on top of `all`: the memory is bounded by `all`
+/// and `reserved` rows for each space that has apps in use, not by `all` alone.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
     pub all: usize,

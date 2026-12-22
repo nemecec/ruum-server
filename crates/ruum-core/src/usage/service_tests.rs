@@ -403,6 +403,28 @@ async fn storage_is_a_daily_snapshot(store: Arc<dyn UsageStore>) {
     assert_eq!(u.storage_bytes, 1000);
 }
 
+/// A process that claims the snapshot of a day and dies does not stop the others: they measure
+/// when its claim has run out.
+async fn a_dead_claim_is_taken_over(store: Arc<dyn UsageStore>) {
+    use super::store::{SNAPSHOT_LEASE, StorageClaim};
+    let w = world(store);
+    let space = w.space("claimed").await;
+    let app = w.app(&space, "garden").await;
+    w.deploy(&space.ctx(), app, Environment::Live, "static")
+        .await;
+    // Both passes are on one day.
+    let now = crate::now().replace_time(time::Time::from_hms(12, 0, 0).unwrap());
+    let store = &w.parts.store;
+    let dead = store.claim_storage_day(space.tenant, now.date(), now).await;
+    assert!(matches!(dead.unwrap(), StorageClaim::Mine(_)));
+    let other = w.replica();
+    other.pass(now).await;
+    assert_eq!(store.storage_bytes(space.tenant).await.unwrap(), None);
+    other.pass(now + SNAPSHOT_LEASE).await;
+    let bytes = store.storage_bytes(space.tenant).await.unwrap();
+    assert_eq!(bytes, Some(1000));
+}
+
 /// The previews stop first, then the live apps are suspended; the next month they serve again.
 /// Another space notices nothing.
 async fn caps_stop_previews_first(store: Arc<dyn UsageStore>) {
@@ -668,6 +690,7 @@ both!(
     requests_of_live_deployments_count,
     workloads_are_charged,
     storage_is_a_daily_snapshot,
+    a_dead_claim_is_taken_over,
     caps_stop_previews_first,
 );
 

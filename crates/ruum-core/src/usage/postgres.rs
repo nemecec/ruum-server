@@ -5,7 +5,7 @@ use super::requests::{SlotCounts, SlotHour, merge};
 use super::runtime::RunUse;
 use super::store::{
     BATCH_MEMORY, Batch, Counter, EventRow, Payer, RUN_MEMORY, SLOT_MEMORY, SNAPSHOT_LEASE,
-    SpaceLock, Suspension, Totals, UsageStore,
+    SpaceLock, StorageClaim, Suspension, Totals, UsageStore,
 };
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};
@@ -414,7 +414,7 @@ impl UsageStore for PgUsageStore {
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<Option<Uuid>> {
+    ) -> Result<StorageClaim> {
         let claim = Uuid::now_v7();
         let mut tx = self.tenant_tx(tenant).await?;
         let n = sqlx::query(
@@ -431,8 +431,20 @@ impl UsageStore for PgUsageStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let done: bool = sqlx::query_scalar(
+            "select measured_at is not null from app_storage_days \
+             where tenant_id = $1 and day = $2",
+        )
+        .bind(tenant)
+        .bind(day)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok((n == 1).then_some(claim))
+        Ok(match (n, done) {
+            (1, _) => StorageClaim::Mine(claim),
+            (_, true) => StorageClaim::Done,
+            _ => StorageClaim::Held,
+        })
     }
 
     async fn put_storage_day(

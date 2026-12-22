@@ -8,8 +8,8 @@ use super::quota::Room;
 use super::requests::{SlotCounts, SlotHour};
 use super::runtime::{RunSoFar, RunUse};
 use super::store::{
-    BATCH_LIFE, BATCH_MEMORY, Batch, Counter, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, Suspension,
-    Totals, UsageStore,
+    BATCH_LIFE, BATCH_MEMORY, Batch, Counter, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, StorageClaim,
+    Suspension, Totals, UsageStore,
 };
 use super::*;
 use crate::actor::PrincipalRef;
@@ -64,6 +64,14 @@ fn batch(tenant: TenantId, app: NodeId, q: i64) -> Batch {
 async fn bytes(store: &dyn UsageStore, tenant: TenantId) -> i64 {
     let t = store.totals(tenant, MONTH, NEXT).await.unwrap();
     t.get(Meter::TelemetryBytes)
+}
+
+/// The claim of a day that nobody holds.
+async fn claimed(s: &dyn UsageStore, t: TenantId, day: time::Date, now: OffsetDateTime) -> Uuid {
+    match s.claim_storage_day(t, day, now).await.unwrap() {
+        StorageClaim::Mine(c) => c,
+        other => panic!("no claim: {other:?}"),
+    }
 }
 
 /// A store with faults: it loses the answers of the first `lose` writes after the inner store
@@ -142,7 +150,7 @@ impl UsageStore for Faulty {
         t: TenantId,
         d: time::Date,
         now: OffsetDateTime,
-    ) -> Result<Option<Uuid>> {
+    ) -> Result<StorageClaim> {
         self.inner.claim_storage_day(t, d, now).await
     }
     async fn put_storage_day(
@@ -395,7 +403,7 @@ async fn tenants_are_apart(store: Arc<dyn UsageStore>) {
     assert_eq!(all[&b].get(Meter::TelemetryBytes), 9);
 
     let (day, now) = (date!(2026 - 12 - 10), HOUR);
-    let claim = store.claim_storage_day(a, day, now).await.unwrap().unwrap();
+    let claim = claimed(&*store, a, day, now).await;
     assert!(!store.put_storage_day(b, day, claim, 9).await.unwrap());
     assert!(store.put_storage_day(a, day, claim, 50).await.unwrap());
     assert_eq!(store.storage_bytes(b).await.unwrap(), None);
@@ -412,13 +420,14 @@ async fn storage_days(store: Arc<dyn UsageStore>) {
         store.claim_storage_day(t, day, HOUR),
         store.claim_storage_day(t, day, HOUR)
     );
-    let (one, two) = (one.unwrap(), two.unwrap());
-    assert!(one.is_some() ^ two.is_some(), "one claim");
-    let stale = one.or(two).unwrap();
+    let stale = match (one.unwrap(), two.unwrap()) {
+        (StorageClaim::Mine(c), StorageClaim::Held) => c,
+        (StorageClaim::Held, StorageClaim::Mine(c)) => c,
+        other => panic!("one claim: {other:?}"),
+    };
     assert_eq!(store.storage_bytes(t).await.unwrap(), None);
     let late = HOUR + SNAPSHOT_LEASE;
-    let claim = store.claim_storage_day(t, day, late).await.unwrap();
-    let claim = claim.expect("the first claim ran out");
+    let claim = claimed(&*store, t, day, late).await;
     // The process that lost its claim comes back, before and after the other one is done.
     let put = |claim, bytes| store.put_storage_day(t, day, claim, bytes);
     assert!(!put(stale, 7).await.unwrap());
@@ -426,12 +435,13 @@ async fn storage_days(store: Arc<dyn UsageStore>) {
     assert!(!put(stale, 7).await.unwrap());
     assert!(!put(claim, 8).await.unwrap(), "a finished day stands");
     let later = late + SNAPSHOT_LEASE;
-    assert_eq!(store.claim_storage_day(t, day, later).await.unwrap(), None);
+    let done = store.claim_storage_day(t, day, later).await.unwrap();
+    assert_eq!(done, StorageClaim::Done);
     // The newest finished snapshot counts while the next one is measured.
     let next = date!(2026 - 12 - 11);
-    let claim = store.claim_storage_day(t, next, later).await.unwrap();
+    let claim = claimed(&*store, t, next, later).await;
     assert_eq!(store.storage_bytes(t).await.unwrap(), Some(50));
-    let done = store.put_storage_day(t, next, claim.unwrap(), 20).await;
+    let done = store.put_storage_day(t, next, claim, 20).await;
     assert!(done.unwrap());
     assert_eq!(store.storage_bytes(t).await.unwrap(), Some(20));
 }
@@ -613,11 +623,7 @@ async fn postgres_keeps_tenants_apart_twice(pool: PgPool) {
     });
     store.apply(&of_a).await.unwrap();
     let day = date!(2026 - 12 - 10);
-    let claim = store
-        .claim_storage_day(a, day, HOUR)
-        .await
-        .unwrap()
-        .unwrap();
+    let claim = claimed(&store, a, day, HOUR).await;
     store.put_storage_day(a, day, claim, 5).await.unwrap();
     let run = RunUse {
         instance: crate::runtime::InstanceId::new(),

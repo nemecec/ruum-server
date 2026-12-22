@@ -22,7 +22,9 @@ use super::buffer::BufferedSink;
 use super::caps::{CapLevel, UsageCaps};
 use super::requests::{RequestCounts, SlotCounts};
 use super::runtime::{BuildRun, EgressUsage, RunKey, RunUse, RuntimeMeter};
-use super::store::{Batch, Counter, Payer, RUN_LIFE, SLOT_LIFE, Suspension, UsageStore};
+use super::store::{
+    Batch, Counter, Payer, RUN_LIFE, SLOT_LIFE, StorageClaim, Suspension, UsageStore,
+};
 use super::{Charged, Meter, UsageEvent, UsageSink, hour_of, month_of};
 use crate::apps::AppService;
 use crate::apps::sandboxes::is_sandbox;
@@ -686,10 +688,13 @@ impl UsageService {
         loop {
             let tenants = self.apps.deps().tenants.list_all(after, PAGE).await?;
             for t in &tenants {
-                if let Err(e) = self.measure_space(t.id, day, now).await {
-                    whole = false;
-                    tracing::warn!(target: "ruum::usage", tenant = %t.id, error = %e,
-                        "could not measure the app storage of a space");
+                match self.measure_space(t.id, day, now).await {
+                    Ok(done) => whole &= done,
+                    Err(e) => {
+                        whole = false;
+                        tracing::warn!(target: "ruum::usage", tenant = %t.id, error = %e,
+                            "could not measure the app storage of a space");
+                    }
                 }
             }
             after = tenants.last().map(|t| t.id);
@@ -703,25 +708,34 @@ impl UsageService {
         Ok(())
     }
 
-    async fn measure_space(&self, tenant: TenantId, day: Date, now: OffsetDateTime) -> Result<()> {
+    /// Whether the day of the space is done: measured, or nothing to measure. Not while another
+    /// process holds the claim: it may never finish, and a later pass takes over (Kimi review 3
+    /// of I-8, finding 1).
+    async fn measure_space(
+        &self,
+        tenant: TenantId,
+        day: Date,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
         let store = &self.parts.store;
         // A space whose apps are all gone gets a zero after its last snapshot, then no more.
         if self.apps.store().count_apps(tenant).await? == 0
             && store.storage_bytes(tenant).await?.unwrap_or(0) == 0
         {
-            return Ok(());
+            return Ok(true);
         }
-        let Some(claim) = store.claim_storage_day(tenant, day, now).await? else {
-            return Ok(());
+        let claim = match store.claim_storage_day(tenant, day, now).await? {
+            StorageClaim::Mine(claim) => claim,
+            StorageClaim::Held => return Ok(false),
+            StorageClaim::Done => return Ok(true),
         };
         let sites = self.apps.sites().stored_bytes(tenant).await?;
         let images = self.apps.image_bytes(tenant).await?;
         let total = i64::try_from(sites.saturating_add(images))
             .unwrap_or(i64::MAX)
             .saturating_add(self.archive_bytes(tenant).await?);
-        // Another process took the claim over: its number stands.
-        store.put_storage_day(tenant, day, claim, total).await?;
-        Ok(())
+        // `false`: another process took the claim over, and may still measure.
+        store.put_storage_day(tenant, day, claim, total).await
     }
 
     /// The archives that the space keeps: of every live deployment (the rollback list) and of
