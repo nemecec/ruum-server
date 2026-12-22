@@ -588,9 +588,12 @@ async fn status_pages_name_nothing_internal() {
     })
     .await
     .unwrap();
-    // Crashed: 502.
+    // Crashed: 502. The next request replaces the first crash at once (card SANDBOX-2, RUNTIME-2;
+    // before, every crash stayed), so the page comes with the second crash in a row, which waits.
     let app = Echo::start().await;
     let (host, d, _) = public_sandbox(&w, "acme", "garden", &app.url).await;
+    assert!(gateway::is_echo(&send(&w, Req::get(&host, "/")).await));
+    w.crash_instance(&d).await.unwrap();
     assert!(gateway::is_echo(&send(&w, Req::get(&host, "/")).await));
     let instance = w.crash_instance(&d).await.unwrap();
     let r = send(&w, Req::get(&host, "/")).await;
