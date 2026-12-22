@@ -35,7 +35,7 @@ const CORE_WAIT: Duration = Duration::from_millis(300);
 /// The idle time after which an instance of the world scales to zero.
 const IDLE: Duration = Duration::from_millis(800);
 
-fn image() -> OciDigest {
+pub(super) fn image() -> OciDigest {
     OciDigest::of(b"int-cold node22 image")
 }
 
@@ -75,7 +75,7 @@ fn spec_of(identity: WorkloadIdentity) -> WorkloadSpec {
 }
 
 /// The memory driver with a delay before each start and wake, counting the wakes.
-struct SlowDriver {
+pub(super) struct SlowDriver {
     inner: MemoryDriver,
     wakes: AtomicUsize,
     delay: Mutex<Duration>,
@@ -92,11 +92,11 @@ impl SlowDriver {
         }
     }
 
-    fn set_delay(&self, d: Duration) {
+    pub(super) fn set_delay(&self, d: Duration) {
         *self.delay.lock().unwrap() = d;
     }
 
-    fn wakes(&self) -> usize {
+    pub(super) fn wakes(&self) -> usize {
         self.wakes.load(Ordering::SeqCst)
     }
 
@@ -236,13 +236,18 @@ impl Later {
 /// The address of the called app's running instance: a new port for each run, which listens
 /// after the listen delay (an app that still boots), and goes away at [`Ports::close`].
 #[derive(Default)]
-struct Ports {
+pub(super) struct Ports {
     run: Mutex<Option<(u16, tokio::task::JoinHandle<()>)>>,
     listen_delay: Mutex<Duration>,
     hits: Arc<AtomicUsize>,
 }
 
 impl Ports {
+    /// The next run of the app listens `delay` after it runs.
+    pub(super) fn listen_after(&self, delay: Duration) {
+        *self.listen_delay.lock().unwrap() = delay;
+    }
+
     fn locate(&self, st: &InstanceStatus) -> Option<Upstream> {
         if st.state != InstanceState::Running {
             return None;
@@ -264,7 +269,7 @@ impl Ports {
         })
     }
 
-    fn hits(&self) -> usize {
+    pub(super) fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
 
@@ -280,14 +285,14 @@ impl Ports {
 
 /// A world whose core runs sandboxes on [`SlowDriver`] (card G-1b's directory, the wake of the
 /// app gateway).
-struct Cold {
-    w: World,
-    driver: Arc<SlowDriver>,
-    ports: Arc<Ports>,
-    registry: Arc<MemoryRegistry>,
+pub(super) struct Cold {
+    pub(super) w: World,
+    pub(super) driver: Arc<SlowDriver>,
+    pub(super) ports: Arc<Ports>,
+    pub(super) registry: Arc<MemoryRegistry>,
 }
 
-async fn cold_world(caps: Caps) -> Cold {
+pub(super) async fn cold_world(caps: Caps) -> Cold {
     cold_world_with(caps, CORE_WAIT).await
 }
 
@@ -298,6 +303,7 @@ async fn cold_world_with(caps: Caps, core_wait: Duration) -> Cold {
     let ports = Arc::new(Ports::default());
     let (d, p) = (driver.clone(), ports.clone());
     let tweak: Tweak = Arc::new(move |s: &mut ruum_core::Services| {
+        super::jobs::turn_on(s);
         let p = p.clone();
         let locator: Locator = Arc::new(move |st: &InstanceStatus| p.locate(st));
         let spec: SpecMaker = Arc::new(|row: DeploymentRow| {
@@ -415,7 +421,7 @@ async fn sandbox_scene_with(
 }
 
 /// Waits until the called app's instance scaled to zero, then closes its address.
-async fn scaled_to_zero(c: &Cold) {
+pub(super) async fn scaled_to_zero(c: &Cold) {
     let (tenant, id) = c.driver.last.lock().unwrap().expect("an instance ran");
     let end = Instant::now() + Duration::from_secs(10);
     loop {

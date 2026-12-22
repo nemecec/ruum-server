@@ -124,9 +124,32 @@ pub async fn services_with(
     } else {
         ruum_core::publication::install_memory(&mut services, &handles);
     }
+    install_jobs(&mut services, pool.clone())?;
     install_telemetry(&mut services, pool)?;
     install_templates(&mut services, &crate::config::GallerySettings::from_env()?)?;
     Ok(services)
+}
+
+/// The scheduled jobs of apps (card R-5): on when `RUUM_RUNTIME_JOBS_TOKEN_FILE` names the
+/// scheduler's credential (the same file as in the runtime API). Off without it: the scheduler's
+/// routes refuse, and so does a deployment with `jobs`.
+pub fn install_jobs(services: &mut Services, pool: Option<sqlx::PgPool>) -> anyhow::Result<()> {
+    use ruum_core::apps::jobs::{AppJobs, store, token_from_file};
+    const NAME: &str = "RUUM_RUNTIME_JOBS_TOKEN_FILE";
+    let Some(path) = std::env::var(NAME).ok().filter(|v| !v.trim().is_empty()) else {
+        return Ok(());
+    };
+    let token = token_from_file(std::path::Path::new(path.trim()))
+        .map_err(|e| anyhow::anyhow!("{NAME}: {e}"))?;
+    let store: Arc<dyn store::JobStore> = match pool {
+        Some(pool) => Arc::new(store::PgJobStore::new(pool)),
+        None => Arc::new(store::MemoryJobStore::default()),
+    };
+    let jobs = AppJobs::new(store, token)
+        .ok_or_else(|| anyhow::anyhow!("{NAME}: the credential is too short"))?;
+    services.set_app_jobs(jobs);
+    tracing::info!("scheduled jobs of apps: on");
+    Ok(())
 }
 
 /// The issues area (card X-1): the provider `ruum.issue` over the Postgres store with a pool;

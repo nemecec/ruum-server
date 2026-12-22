@@ -4155,6 +4155,61 @@ pub(crate) async fn image_deployments_say_what_must_stay(h: &dyn Harness) {
     assert_eq!(read(a).await, kept);
 }
 
+/// The scheduler's list (card R-5): only the live deployment of an app, only with `jobs`, in
+/// pages over every tenant.
+async fn only_live_deployments_have_jobs(h: &dyn Harness) {
+    let s = h.store();
+    let with_jobs = |app, env, state, n: u32| NewDeployment {
+        manifest: Some(serde_json::json!({ "runtime": "node22", "jobs": { "n": n } })),
+        ..deployment(app, env, state)
+    };
+    let live = |app, n| with_jobs(app, Environment::Live, DeploymentState::Live, n);
+    let mut want = Vec::new();
+    let mut tenants = Vec::new();
+    for _ in 0..2 {
+        let (t, u) = h.tenant().await;
+        let c = ctx(t, u);
+        tenants.push(t);
+        let mut apps = Vec::new();
+        for i in 0..4 {
+            let node = h.app_node(t, u).await;
+            s.insert_app(&c, app(node, &unique(&format!("jobs{i}"))))
+                .await
+                .unwrap()
+                .unwrap();
+            apps.push(node);
+        }
+        // Replaced: only the second one counts.
+        s.insert_deployment(&c, live(apps[0], 1)).await.unwrap();
+        let second = s.insert_deployment(&c, live(apps[0], 2)).await.unwrap();
+        want.push((t, apps[0], second.id));
+        let third = s.insert_deployment(&c, live(apps[1], 2)).await.unwrap();
+        want.push((t, apps[1], third.id));
+        // A preview only, and a live deployment without jobs (its former one had some).
+        let preview = with_jobs(apps[2], Environment::Preview, DeploymentState::Ready, 3);
+        s.insert_deployment(&c, preview).await.unwrap();
+        s.insert_deployment(&c, live(apps[3], 1)).await.unwrap();
+        let without = deployment(apps[3], Environment::Live, DeploymentState::Live);
+        s.insert_deployment(&c, without).await.unwrap();
+    }
+    want.sort();
+    let mut got = Vec::new();
+    let mut after = None;
+    loop {
+        let page = s.live_job_apps(after, 1).await.unwrap();
+        let Some(j) = page.into_iter().next() else {
+            break;
+        };
+        after = Some((j.tenant_id, j.app_id));
+        if tenants.contains(&j.tenant_id) {
+            assert_eq!(j.jobs, serde_json::json!({ "n": 2 }));
+            assert!((crate::now() - j.live_since).abs() < time::Duration::minutes(5));
+            got.push((j.tenant_id, j.app_id, j.deployment_id));
+        }
+    }
+    assert_eq!(got, want);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -4184,6 +4239,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
+    only_live_deployments_have_jobs(h).await;
 }
 
 /// Kimi round 7, finding 2: the automatic release takes the claim from the deciding tick under

@@ -110,6 +110,10 @@ RUUM_OPENBAO_TRANSIT_MOUNT optional
 # key set goes. Off without the key file.
 RUUM_WORKLOAD_TOKEN_KEY_FILE optional
 RUUM_WORKLOAD_JWKS_FILE optional
+
+# The credential of the job scheduler in the runtime API (card R-5; wiring.rs). Without it apps run
+# no jobs, and a manifest with `jobs` is refused.
+RUUM_RUNTIME_JOBS_TOKEN_FILE optional
 RUUM_APP_USER_TOKEN_KEY_FILE optional
 
 # The runtime driver of the sandboxes (backlog I6-1; config.rs RuntimeSettings, wiring.rs).

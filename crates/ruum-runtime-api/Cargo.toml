@@ -34,6 +34,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The clock of the scheduler's tests (card R-5).
+time.workspace = true
 ruum-api.workspace = true
 ruum-testkit.workspace = true
 # The T-6 world signs user tokens with the gateway's own signer (read only; card R-3).

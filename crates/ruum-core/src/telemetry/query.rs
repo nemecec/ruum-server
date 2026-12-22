@@ -1138,6 +1138,15 @@ impl TelemetryService {
             metrics: Vec::new(),
             spans: Vec::new(),
         };
+        self.write_metered(target, batch).await
+    }
+
+    /// Meters a record that the platform made, then writes it.
+    async fn write_metered(
+        &self,
+        target: SourceIdentity,
+        batch: super::ClassifiedBatch,
+    ) -> Result<()> {
         self.usage
             .record(crate::usage::UsageEvent {
                 tenant: target.tenant,
@@ -1150,6 +1159,68 @@ impl TelemetryService {
             })
             .await?;
         self.store.write(&target, batch).await
+    }
+
+    /// Writes the platform's one record of a job's due time into the app's logs (card R-5,
+    /// `apps::jobs`), metered as [`Self::record_app_api_call`]. The values are the platform's own,
+    /// and the job's name, which the manifest schema limits to `[a-z0-9_]`.
+    pub async fn record_job(
+        &self,
+        target: SourceIdentity,
+        r: &crate::apps::jobs::JobRecord,
+    ) -> Result<()> {
+        let attributes = vec![
+            StoredAttribute::text(super::ATTR_TENANT, target.tenant.to_string()),
+            StoredAttribute::text(super::ATTR_APP, target.app.to_string()),
+            StoredAttribute::text(super::ATTR_DEPLOYMENT, target.deployment.to_string()),
+            StoredAttribute::text(super::ATTR_ENVIRONMENT, target.environment.as_str()),
+            StoredAttribute::text(super::ATTR_ORIGIN, LogOrigin::Platform.as_str()),
+            StoredAttribute::text(super::ATTR_SOURCE, "scheduler"),
+        ];
+        let int = |key: &str, v: i64| StoredAttribute {
+            key: key.to_owned(),
+            value: super::StoredValue::Int(v),
+        };
+        let due = r
+            .slot
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|e| crate::Error::Internal(e.to_string()))?;
+        let mut fields = vec![
+            StoredAttribute::text(super::ATTR_JOB, &r.job),
+            StoredAttribute::text(super::ATTR_OUTCOME, r.outcome),
+            StoredAttribute::text(super::ATTR_DUE, due),
+        ];
+        if let Some(run) = r.run {
+            fields.push(StoredAttribute::text(super::ATTR_RUN, run.to_string()));
+        }
+        if let Some(reason) = r.reason {
+            fields.push(StoredAttribute::text(super::ATTR_REASON, reason));
+        }
+        if let Some(status) = r.status {
+            fields.push(int(super::ATTR_STATUS, i64::from(status)));
+        }
+        if let Some(ms) = r.duration_ms {
+            let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+            fields.push(int(super::ATTR_DURATION_MS, ms));
+        }
+        let batch = super::ClassifiedBatch {
+            logs: vec![super::StoredLog {
+                source: target,
+                time: crate::now(),
+                severity: if r.outcome == "succeeded" {
+                    Severity::Info
+                } else {
+                    Severity::Warn
+                },
+                template: Some("job {ruum.job}: {ruum.outcome}".to_owned()),
+                text: None,
+                fields,
+                attributes,
+            }],
+            metrics: Vec::new(),
+            spans: Vec::new(),
+        };
+        self.write_metered(target, batch).await
     }
 
     /// The store the reads go to.

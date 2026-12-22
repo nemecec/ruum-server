@@ -434,6 +434,7 @@ pub(crate) fn checked_manifest(
     plan: &AppPlanLimits,
     node22_on: bool,
     secrets_on: bool,
+    jobs_on: bool,
 ) -> Result<Value> {
     let Some(entry) = unpacked.get("app.yaml") else {
         return Err(Error::Api(
@@ -464,14 +465,20 @@ pub(crate) fn checked_manifest(
     if !result.valid {
         return Err(manifest_error(&result.problems));
     }
-    fail_closed(&manifest, node22_on, secrets_on)?;
+    fail_closed(&manifest, node22_on, secrets_on, jobs_on)?;
     Ok(manifest)
 }
 
 /// The parts of a manifest whose cards are not built yet refuse the deployment (fail closed).
 /// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]);
-/// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4).
-pub(crate) fn fail_closed(m: &Value, node22_on: bool, secrets_on: bool) -> Result<()> {
+/// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4);
+/// `jobs_on`: the server runs scheduled jobs ([`AppService::jobs_enabled`], card R-5).
+pub(crate) fn fail_closed(
+    m: &Value,
+    node22_on: bool,
+    secrets_on: bool,
+    jobs_on: bool,
+) -> Result<()> {
     let runtime = m.get("runtime").and_then(Value::as_str);
     let server = node22_on && runtime == Some(node22::RUNTIME);
     if runtime != Some("static") && !server {
@@ -490,6 +497,9 @@ pub(crate) fn fail_closed(m: &Value, node22_on: bool, secrets_on: bool) -> Resul
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
+    if non_empty("jobs") && !jobs_on {
+        return Err(not_ready("scheduled jobs", "runtime_not_ready", "/jobs"));
+    }
     // `migrations` run on a preview's branch (card W-2d) and on live at publish (card W-3a-m).
     if non_empty("secrets") {
         if !secrets_on {
@@ -748,11 +758,12 @@ impl AppService {
         // request cannot free the slot while the unpacking still runs (Kimi W-2s run 11, 4).
         let node22_on = self.node22().is_some();
         let secrets_on = self.secrets().is_some();
+        let jobs_on = self.jobs_enabled();
         let ((packed, manifest, files, need, privacy, migrations), slot) =
             blocking_with_slot(slot, move || {
                 let unpacked =
                     archive::unpack(&packed.bytes, &limits).map_err(|r| r.into_error())?;
-                let manifest = checked_manifest(&unpacked, &plan, node22_on, secrets_on)?;
+                let manifest = checked_manifest(&unpacked, &plan, node22_on, secrets_on, jobs_on)?;
                 // Card W-2d: the migrations of the archive (a direct `422` when one is bad).
                 let migrations = preview_migrations::planned(&unpacked, &manifest)?;
                 // Card O-2: the privacy file's suggestions (a direct `422` when it is bad).
@@ -1272,7 +1283,12 @@ impl AppService {
             .clone()
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
         // The rules of today, also for an old deployment.
-        fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
+        fail_closed(
+            &manifest,
+            self.node22().is_some(),
+            self.secrets().is_some(),
+            self.jobs_enabled(),
+        )?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;

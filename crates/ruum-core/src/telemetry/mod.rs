@@ -142,6 +142,19 @@ pub const ATTR_STATUS: &str = "ruum.status";
 /// the call's ticket, also `data.call` of the hop's audit record, so the two link.
 pub const ATTR_CALL: &str = "ruum.call";
 
+/// The scheduled job of a run's record (card R-5, `apps::jobs`).
+pub const ATTR_JOB: &str = "ruum.job";
+/// The run ID of a job's record; none for a due time without a run.
+pub const ATTR_RUN: &str = "ruum.run";
+/// The due time of a job's record (RFC 3339, UTC).
+pub const ATTR_DUE: &str = "ruum.due";
+/// How a due time of a job ended (`apps::jobs::JobRecord::outcome`).
+pub const ATTR_OUTCOME: &str = "ruum.outcome";
+/// Why a due time of a job was skipped or did not start.
+pub const ATTR_REASON: &str = "ruum.reason";
+/// How long the run of a job took, in milliseconds.
+pub const ATTR_DURATION_MS: &str = "ruum.duration_ms";
+
 // ---------------------------------------------------------------------------- classes
 
 /// The kind of a telemetry field (`telemetry_field_kind`). The same name with another kind is

@@ -42,7 +42,8 @@
 //!
 //! Fail closed: parts of a node22 manifest whose cards are not built refuse the deployment
 //! before the answer (`409 runtime_not_ready` with the pointer): `static` (the gateway does not
-//! serve static files next to a server yet), `jobs` (R-5), `events` (R-6), `apis` entries with
+//! serve static files next to a server yet), `jobs` on a server without a scheduler
+//! ([`AppService::jobs_enabled`], card R-5), `events` (R-6), `apis` entries with
 //! `visibility: internal` (B-3b) or `protocol: events` (R-6) — `external` `http` APIs are
 //! accepted by card B-3a — and `egress.allow` (no runtime path narrows the egress proxy's allow
 //! list yet: the app would get more than it asked for; also an empty list) and
@@ -153,7 +154,6 @@ pub(crate) fn refuse_unbuilt(m: &Value) -> Result<()> {
     };
     for (key, what) in [
         ("static", "static files next to a node22 server"),
-        ("jobs", "scheduled jobs"),
         ("events", "events"),
     ] {
         if present(key) {

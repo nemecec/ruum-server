@@ -29,11 +29,16 @@
 //!   while a core of a release before G-3c still runs (that core has no `call-done` route). Any
 //!   other value stops the start.
 //!
+//! - `RUUM_RUNTIME_JOBS_TOKEN_FILE` (card R-5): the credential of the job scheduler at the core
+//!   (the same file as the core's setting of this name; at least 32 bytes). Without it this
+//!   process starts no jobs.
+//!
 //! Key rotation: the key sets are read at start; a new key means a restart (a later card may
 //! reload them).
 
 use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
+use ruum_runtime_api::scheduler::{HttpJobCore, Scheduler, Settings};
 use ruum_runtime_api::token::KeySet;
 use ruum_runtime_api::{Config, RuntimeApi};
 use std::path::PathBuf;
@@ -98,6 +103,21 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
     tracing::info!(addr = %bind, "the runtime API listens");
+    match var("JOBS_TOKEN_FILE") {
+        Some(path) => {
+            let token = ruum_core::apps::jobs::token_from_file(&PathBuf::from(path))
+                .map_err(|e| format!("{}: {e}", setting("JOBS_TOKEN_FILE")))?;
+            let core =
+                HttpJobCore::new(&required("INTERNAL_URL")?, token).map_err(|e| e.to_string())?;
+            let scheduler = Scheduler::new(rt.clone(), Arc::new(core), Settings::default());
+            tokio::spawn(scheduler.run());
+            tracing::info!(target: "ruum::jobs", "the job scheduler runs");
+        }
+        None => tracing::warn!(
+            target: "ruum::jobs",
+            "no scheduler credential: this process starts no scheduled jobs"
+        ),
+    }
     ruum_runtime_api::serve(listener, rt)
         .await
         .map_err(|e| e.to_string())
