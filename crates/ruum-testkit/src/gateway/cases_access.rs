@@ -650,5 +650,59 @@ pub fn cases() -> Vec<GatewayCase> {
                 Ok(())
             }
         ),
+        case!(
+            "a_posted_sign_in_code_is_never_in_an_address",
+            "The platform's page posts the code to /.ruum/v1/auth/callback without the gateway's \
+             cookies (it comes from another site): the answer sets no app session and sends the \
+             browser to an address without the code; the browser that started the sign-in is \
+             then signed in, and one that did not start it is refused (400)",
+            "card GATEWAY-3 (app code can read the addresses of its origin); \
+             gateway.openapi.yaml /.ruum/v1/auth/callback (appAuthCode)",
+            ["appAuthCode", "appAuthCallback"],
+            |cx| {
+                let s = scene(&cx, true).await?;
+                for started_here in [true, false] {
+                    let mut jar = Jar::default();
+                    let start = cx.auth_start(&mut jar, &s.host, "/").await?;
+                    let cb = cx.authorize(&s.user, &s.host, &start).await?;
+                    let (path, form) = cb.split_once('?').unwrap_or((&cb, ""));
+                    let code = query_param(&cb, "code").unwrap_or_default();
+                    let label = format!("POST {}{path} with a sign-in code", s.host);
+                    let req = Req::post(&s.host, path)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .header("Origin", "null")
+                        .body(form);
+                    let resp = cx.send(req).await?;
+                    expect_no_session(&label, &resp)?;
+                    let next = resp
+                        .header("location")
+                        .and_then(|l| same_origin_path(l, &s.host));
+                    let Some(next) = next.filter(|_| resp.is_redirect()) else {
+                        gw_fail!(
+                            "{label}: expected a redirect on the origin, got {}",
+                            resp.status
+                        )
+                    };
+                    gw_check!(
+                        !code.is_empty() && !next.contains(&code),
+                        "{label}: the code is in the next address"
+                    );
+                    let mut browser = if started_here { jar } else { Jar::default() };
+                    for c in resp.set_cookies() {
+                        browser.store(&s.host, c);
+                    }
+                    let resp = cx.send_jar(&mut browser, Req::get(&s.host, &next)).await?;
+                    if started_here {
+                        let resp = cx.send_jar(&mut browser, Req::get(&s.host, "/")).await?;
+                        echoed(&format!("GET {}/ after a posted code", s.host), &resp)?;
+                    } else {
+                        let label = format!("{label} in a browser that did not start the sign-in");
+                        expect_refusal(&label, &resp, &[400])?;
+                        expect_no_session(&label, &resp)?;
+                    }
+                }
+                Ok(())
+            }
+        ),
     ]
 }
