@@ -335,7 +335,7 @@ minute, decide what of the visit she shares, and later see what happened to the 
 | State | What the person sees |
 |---|---|
 | Loading | The report page: the title at once, skeleton rows for the records. |
-| Empty | No records with personal details: "Ruum found *14* records of your visit. None of them has a field or text that may hold personal details." No records at all: "Ruum found no records of this visit." (the part stays, with nothing to choose). |
+| Empty | No records with personal details: "Ruum found *14* records of your visit. None of them has a field or free text that Ruum treats as personal." No records at all: "Ruum found no records of this visit." (the part stays, with nothing to choose). |
 | Error | The handoff failed or the session ended (15 minutes): "This report page has ended. Go back to *app* and click Report a problem again." Too many reports (`429`): "That was a lot of reports at once. Try again in a few minutes." Screenshot too large (`413`): "The screenshot is larger than 5 MB. Make the window smaller, or leave it out." The description is empty: under the field, "Tell the team what happened." |
 | Receipt link ended | The issue was deleted or the link is wrong: "This link doesn't work. The report may have been removed." |
 | Original values gone | After the issue closed or 30 days: "Ruum holds no original values for this report, so you can't share more. What you already shared stays with the report." The request list shows "Ended". |

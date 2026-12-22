@@ -893,15 +893,16 @@ do not federate in the first version of federation (typed nodes are read-only pl
   and receipt pages and the `/.ruum-report/` route came with U-4b (run 30, below).
 - **What a report holds (PRIV-2, run 42; provisional)**: "Remove" keeps nothing of the field in
   the report: its locator is dropped, nobody can ask for it later, and a record without a field
-  that can still be revealed holds no raw copy. The hold is on the key of the person, visit and
-  day: when the reporter removes one field and leaves another open, the removed field's ciphertext
-  stays readable by that key as long as the other's, but no path of Ruum decrypts it. The app's own logs do not change (they cannot
+  that can still be revealed holds no raw copy. All fields of a person, visit and day have one
+  key, so a report with a removed field holds the copies only as long as they live without a
+  report (`raw_copy_days`), also after a reopen. The app's own logs do not change (they cannot
   delete one entry), and the report page says so. Free text, exception messages, stacks and
   addresses with a stand-in count as `personal` fields of a preview; the preview has the template
-  and stored text only of records that the reporter's own browser sent. The page sends the IDs of the preview's records
-  (`records`); a record with `personal` fields that is not among them is not attached, and a value
-  that the preview did not show is not revealed; without the list no value is. The stand-in of a revealed value is made with the
-  key of the source that wrote the record, so a preview's report never shows a live stand-in.
+  and stored text only of records that the reporter's own browser sent. The page sends the IDs of
+  the preview's records (`records`). A record with `personal` fields that is not among them is not
+  attached, a value that the preview did not show is not revealed, and without the list no value
+  is. The stand-in of a revealed value is made with the key of the source that wrote the record,
+  so a preview's report never shows a live stand-in.
 - **Report pages as built (U-4b, run 30; provisional)**: `/report` and `/report/callback` (one
   route) start the handoff, redeem the code and show three steps (what happened, what Ruum
   attaches, send). `?app_origin=` is the only query parameter read: it must be a bare origin

@@ -3462,8 +3462,34 @@ mod report_origin {
 
         let report = after_preview(&sc, &me, visit, &[("order", "remove")]).await;
         let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let issue = NodeId(filed.issue_id.unwrap());
+        let reopen =
+            sc.w.s
+                .issues
+                .plan_report_hold_change(
+                    &sc.w.s,
+                    sc.id.tenant,
+                    issue,
+                    Some(sc.id.app),
+                    IssueStatus::Closed,
+                    IssueStatus::Open,
+                    crate::now(),
+                )
+                .await
+                .unwrap();
         let row = sc.row(&filed).await;
-        assert!(row.raw_copy_hold_until.is_some());
+        // The other field can still be asked for, but only while the copy lives anyway: both
+        // have one key, and the app keeps raw copies for 7 days.
+        let until = row.raw_copy_hold_until.expect("the phone number is open");
+        assert!(until <= row.created_at + time::Duration::days(7), "{until}");
+        assert!(until > row.created_at + time::Duration::days(5), "{until}");
+        assert_eq!(
+            reopen,
+            Some(crate::issues::store::ReportHoldChange::Reopen {
+                hold_until: Some(until)
+            }),
+            "reopening holds the removed value longer"
+        );
         assert_eq!(
             row.raw_records[0]["available_fields"],
             json!(["fields[1].phone"]),
@@ -3602,6 +3628,24 @@ mod report_origin {
         assert!(!shown.contains("server text"), "{shown}");
     }
 
+    /// Card PRIV-2: a looked-up value gives the stand-in of the person, however it is typed.
+    #[tokio::test]
+    async fn a_lookup_finds_the_person_in_any_form() {
+        let sc = scene(0).await;
+        let mut seen = Vec::new();
+        for value in ["kati@example.com", "Kati@Example.COM", "kati%40example.com"] {
+            let answer =
+                sc.w.s
+                    .telemetry
+                    .pseudonym(&sc.w.s, &sc.w.o(), sc.id.app, "customer", value)
+                    .await
+                    .unwrap();
+            seen.push(answer["id"].as_str().unwrap().to_owned());
+        }
+        assert!(seen[0].starts_with("p_"));
+        assert!(seen.iter().all(|id| *id == seen[0]), "{seen:?}");
+    }
+
     /// Review T-5, PV-9: the stand-in of a value revealed from a preview report is the one in
     /// the preview's own record, never the live one of the same person.
     #[tokio::test]
@@ -3613,7 +3657,7 @@ mod report_origin {
             sc.id.environment = environment;
             let id = Uuid::now_v7();
             let records = sc
-                .log(&me.subject, id, order_and_phone("kati@example.com"))
+                .log(&me.subject, id, order_and_phone("Kati@Example.com"))
                 .await;
             let mut visit = sc.visit("v_priv2", id, records);
             visit.environment = match environment {
