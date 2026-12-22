@@ -31,8 +31,9 @@
 //!   from the time it is sent until its answer's body has gone out and its own body has come in
 //!   ([`SandboxHold::open_request`], [`crate::proxy::send`]), so also while a streaming app keeps
 //!   its answer open: [`HoldConfig::open_per_app`] (all deployments of the app together),
-//!   [`HoldConfig::open_per_tenant`] and [`HoldConfig::open_global`]. Over any of them, the
-//!   `503` page with `Retry-After` before the app is asked.
+//!   [`HoldConfig::open_per_tenant`] and [`HoldConfig::open_global`], and of one visitor of the app
+//!   [`HoldConfig::open_per_visitor`], so one client alone cannot take all places of a public app.
+//!   Over any of them, the `503` page with `Retry-After` before the app is asked.
 //! - **Ready means it takes a connection** (kimi-run12-g1b 2). A runtime reports an instance
 //!   as running when its process runs, which can be before the app listens on its port. So
 //!   before the gateway uses an address that the core answered, it connects to it (TCP, then
@@ -210,6 +211,10 @@ pub struct HoldConfig {
     pub ws_global: usize,
     /// Open requests per app, all its deployments together (`RUUM_GATEWAY_OPEN_PER_APP`).
     pub open_per_app: usize,
+    /// Open requests of one visitor to an app (`RUUM_GATEWAY_OPEN_PER_VISITOR`): a person, a
+    /// partner key, a calling app, or the address of an anonymous visitor. About what a browser
+    /// asks for at once over one HTTP/2 connection.
+    pub open_per_visitor: usize,
     /// Open requests per tenant (`RUUM_GATEWAY_OPEN_PER_TENANT`).
     pub open_per_tenant: usize,
     /// Open requests in all (`RUUM_GATEWAY_OPEN_GLOBAL`).
@@ -229,6 +234,7 @@ impl Default for HoldConfig {
             ws_per_tenant: 2048,
             ws_global: 8192,
             open_per_app: 128,
+            open_per_visitor: 100,
             open_per_tenant: 256,
             open_global: 1024,
             retry: Duration::from_millis(100),
@@ -346,6 +352,12 @@ impl Drop for Slot {
     }
 }
 
+/// The places of one open request or WebSocket.
+pub struct Places {
+    _app: Slot,
+    _visitor: Option<Slot>,
+}
+
 /// The hold of sandbox requests (see the module docs).
 pub struct SandboxHold {
     inner: Arc<dyn Sandboxes>,
@@ -355,6 +367,7 @@ pub struct SandboxHold {
     held: Arc<Counter>,
     sockets: Arc<Counter>,
     open: Arc<Counter>,
+    visitors: Arc<Counter>,
 }
 
 impl SandboxHold {
@@ -367,6 +380,7 @@ impl SandboxHold {
             held: Arc::default(),
             sockets: Arc::default(),
             open: Arc::default(),
+            visitors: Arc::default(),
         }
     }
 
@@ -382,8 +396,12 @@ impl SandboxHold {
 
     /// Takes a WebSocket slot of the app of `tenant`, or `None` over the app's share, the
     /// tenant's share or the global cap.
-    pub fn open_socket(&self, tenant: ruum_core::TenantId, app: ruum_core::NodeId) -> Option<Slot> {
-        self.sockets.acquire(
+    pub fn open_socket(
+        &self,
+        tenant: ruum_core::TenantId,
+        app: ruum_core::NodeId,
+    ) -> Option<Places> {
+        let slot = self.sockets.acquire(
             tenant,
             app.0,
             Limits {
@@ -391,7 +409,11 @@ impl SandboxHold {
                 per_tenant: self.config.ws_per_tenant,
                 global: self.config.ws_global,
             },
-        )
+        )?;
+        Some(Places {
+            _app: slot,
+            _visitor: None,
+        })
     }
 
     /// Open requests now (for tests).
@@ -399,14 +421,24 @@ impl SandboxHold {
         self.open.total()
     }
 
-    /// Takes an open slot for a request to the app of `tenant` (card GW-2), or `None` over the
-    /// app's share, the tenant's share or the global cap.
+    /// Takes the places of a request of `visitor` (a key of the app and its visitor) to the app of
+    /// `tenant` (card GW-2), or `None` over a share or the global cap.
     pub fn open_request(
         &self,
         tenant: ruum_core::TenantId,
         app: ruum_core::NodeId,
-    ) -> Option<Slot> {
-        self.open.acquire(
+        visitor: Uuid,
+    ) -> Option<Places> {
+        let mine = self.visitors.acquire(
+            tenant,
+            visitor,
+            Limits {
+                per_key: self.config.open_per_visitor,
+                per_tenant: usize::MAX,
+                global: usize::MAX,
+            },
+        )?;
+        let slot = self.open.acquire(
             tenant,
             app.0,
             Limits {
@@ -414,7 +446,11 @@ impl SandboxHold {
                 per_tenant: self.config.open_per_tenant,
                 global: self.config.open_global,
             },
-        )
+        )?;
+        Some(Places {
+            _app: slot,
+            _visitor: Some(mine),
+        })
     }
 
     /// Forgets the cached address of a query (the instance did not take a connection).

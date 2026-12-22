@@ -3706,11 +3706,11 @@ lim="$(sed -n '/^runtimeApi:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -
   ok "the runtime API's memory limit (${lim} MiB) covers HELD_BYTES_GLOBAL (${held} MiB) and the process" || bad "the runtime API's memory limit '${lim}' is below HELD_BYTES_GLOBAL '${held}' MiB plus 128"
 # The app gateway's memory limit covers its open requests, WebSockets and held requests at their
 # measured worst (card GW-2; charts/ruum values.yaml `gateway`), and its connection cap is above
-# them. In tenths of a MiB.
+# them. In hundredths of a MiB.
 gwv() { sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE "^  $1: [0-9]+" | tr -dc '0-9'; }
 lim="$(sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE 'limits: \{ memory: [0-9]+Mi \}' | tr -dc '0-9')"
 o="$(gwv openGlobal)" w="$(gwv wsGlobal)" h="$(gwv holdGlobal)" c="$(gwv connections)"
-[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && $(( o * 10 + w * 6 + h * 2 + 640 )) -le $(( lim * 10 )) && "$c" -gt $(( o + w + h )) ]] &&
+[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && $(( o * 110 + w * 60 + h * 20 + c * 2 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h )) ]] &&
   ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets and $h held requests at their worst; $c connections are above them" ||
   bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets and $h held requests"
 # The key set script keeps the seed out of files (review of RT-DEPLOY, 4).

@@ -32,7 +32,8 @@
 //!   (64), `RUUM_GATEWAY_HOLD_PER_TENANT` (256) and `RUUM_GATEWAY_HOLD_GLOBAL` (1024): held
 //!   requests per deployment, per tenant and in all; `RUUM_GATEWAY_WS_PER_APP` (256),
 //!   `RUUM_GATEWAY_WS_PER_TENANT` (2048) and `RUUM_GATEWAY_WS_GLOBAL` (8192): open WebSockets per
-//!   app, per tenant and in all; `RUUM_GATEWAY_OPEN_PER_APP` (128), `RUUM_GATEWAY_OPEN_PER_TENANT`
+//!   app, per tenant and in all; `RUUM_GATEWAY_OPEN_PER_APP` (128),
+//!   `RUUM_GATEWAY_OPEN_PER_VISITOR` (100), `RUUM_GATEWAY_OPEN_PER_TENANT`
 //!   (256) and `RUUM_GATEWAY_OPEN_GLOBAL` (1024): open requests to apps and static files, until
 //!   the answer's body ended (card GW-2; at worst 1 MiB each); `RUUM_GATEWAY_CONNECTIONS`
 //!   (12288): open connections in all; `RUUM_GATEWAY_UPSTREAM_TIMEOUT` (60): until the head of an app's
@@ -117,6 +118,7 @@ fn hold_config() -> Result<HoldConfig, String> {
         ws_per_tenant: size("RUUM_GATEWAY_WS_PER_TENANT", d.ws_per_tenant)?,
         ws_global: size("RUUM_GATEWAY_WS_GLOBAL", d.ws_global)?,
         open_per_app: size("RUUM_GATEWAY_OPEN_PER_APP", d.open_per_app)?,
+        open_per_visitor: size("RUUM_GATEWAY_OPEN_PER_VISITOR", d.open_per_visitor)?,
         open_per_tenant: size("RUUM_GATEWAY_OPEN_PER_TENANT", d.open_per_tenant)?,
         open_global: size("RUUM_GATEWAY_OPEN_GLOBAL", d.open_global)?,
         retry: d.retry,
