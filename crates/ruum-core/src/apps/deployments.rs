@@ -220,7 +220,7 @@ type LockMap =
     std::collections::HashMap<(TenantId, NodeId), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 impl LiveLocks {
-    fn of(&self, tenant: TenantId, app: NodeId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn of(&self, tenant: TenantId, app: NodeId) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, l| l.strong_count() > 0);
         if let Some(l) = locks.get(&(tenant, app)).and_then(std::sync::Weak::upgrade) {
@@ -1570,12 +1570,12 @@ impl AppService {
                 }
                 // From here on the live side changes. The record lets the sweeper put it right when
                 // this server stops before the end (card PUBLISH-2).
-                let grants_complete = match before.as_ref() {
-                    Some(live) => {
-                        self.live_bindings_complete(ctx.tenant, app.node_id, live)
-                            .await?
-                    }
-                    None => true,
+                let regrant_live = match (app.live_deployment_id, before.as_ref()) {
+                    (Some(live), Some(manifest)) => self
+                        .live_bindings_complete(ctx.tenant, app.node_id, manifest)
+                        .await?
+                        .then_some(live),
+                    _ => None,
                 };
                 let migrations = allowed_migrations
                     .iter()
@@ -1593,7 +1593,7 @@ impl AppService {
                         store::NewReleaseRun {
                             app_node_id: app.node_id,
                             deployment_id: id,
-                            grants_complete,
+                            regrant_live,
                             migrations,
                         },
                     )

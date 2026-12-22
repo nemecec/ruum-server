@@ -16,9 +16,9 @@
 -- once everything follows the live manifest again. A server that stops in between leaves the
 -- row. The sweeper takes the live switch (so no release of the app runs), puts the role flags,
 -- the secret options and the live grants right and deletes the row. The actor is who published:
--- the repair grants only with that person's rights of now. `grants_complete`: whether the live
--- version had all its grants when the release began (else a release that did not go live gives
--- none back). `migrations`: what the release was about to run on live databases
+-- the repair grants only with that person's rights of now. `regrant_live_id`: the
+-- version that was live with all its grants when the release began, or null. Only when it still
+-- is live does the repair give back grants that a release ended without going live. `migrations`: what the release was about to run on live databases
 -- (`[{database_id, name}]`), so a release that was cut off before it went live can say in an
 -- issue which of them ran.
 
@@ -31,7 +31,7 @@ create table app_release_runs (
     actor_kind     principal_kind not null,
     actor_id       uuid not null,
     actor_obo      uuid,
-    grants_complete boolean not null,
+    regrant_live_id uuid,
     migrations     jsonb not null default '[]',
     started_at     timestamptz not null default now(),
     primary key (tenant_id, deployment_id),

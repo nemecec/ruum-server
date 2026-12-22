@@ -674,12 +674,15 @@ release runs, so the release was cut off. Then the sweeper does this:
 
 - It writes the role flags and the secret options of the live manifest again.
 - It gives the live grants that miss, with the rights the publisher has now. When the release did not
-  go live, it does so only if the live version had all its grants when the release began. For an
-  agent's publish it gives no grants and logs an error; a person then publishes the live version
-  again.
+  go live, it does so only if the version that was live when it began still is, and had all its
+  grants then. For an agent's publish and for an automatic rollback it gives no grants: an issue of
+  the app asks a person to publish the live version again.
 - It never undoes a migration that the cut release committed. When the release did not go live, an
   issue of the app names the migrations that ran or may have run (severity `critical`, one per
   release).
+
+An app in the trash gets nothing back. The trash ends the grants at once, and again under the live
+switch, so a release or a repair that runs at that moment leaves no grant.
 
 It tries a failed repair again for 24 hours (provisional).
 
@@ -726,9 +729,11 @@ visitors and signed-in outsiders together are one visitor; a request with a body
 gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
 `TimedOut`) and failed health checks. A pod that the cluster removes (a deletion, an eviction, a
-node drain) reads as `Killed` with any exit code, unless its container ended before the deletion.
+node drain) reads as `Killed` with any exit code, unless its container ended before that began.
 The `502` page of an instance that the platform stopped, or could not start, wake or read, is not
-counted: the core marks the answer (`platform_fault`, PUBLISH-2). The `5xx` rule needs at least 5 visitors with a server error,
+counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request with a body that finds
+no instance at a remembered address is counted only when the core still names that address or says
+that the app ended itself. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the

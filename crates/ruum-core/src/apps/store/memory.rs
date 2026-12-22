@@ -1979,7 +1979,7 @@ impl AppStore for MemoryAppStore {
                 app_node_id: run.app_node_id,
                 deployment_id: run.deployment_id,
                 actor: ctx.actor,
-                grants_complete: run.grants_complete,
+                regrant_live: run.regrant_live,
                 migrations: run.migrations,
                 started_at: crate::now(),
             },

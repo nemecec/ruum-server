@@ -17,12 +17,13 @@
 //! that is still there belongs to a release that was cut off, and its live side is put right:
 //! the role flags and the secret options of the live manifest, and the live grants with the
 //! rights the publisher has now (decision 0006-3). An agent's rights came with its request and
-//! with a person's approval, so its missing grants are not given here: that is logged, and a
-//! person publishes the live version again.
+//! with a person's approval, and an automatic rollback has none, so their missing grants are not
+//! given here: an issue asks a person to publish the live version again ([`CutReleaseNotice`]).
 //!
-//! The live grants of a release that did not go live are given back only when the live version had
-//! all of them when the release began: grants that had ended before (a restore from the trash)
-//! wait for a person's publish.
+//! The live grants of a release that did not go live are given back only when the version that was
+//! live when it began still is, and had all its grants then. Grants that had ended before (a
+//! restore from the trash) wait for a person's publish, and a later release has a record of its
+//! own.
 //!
 //! Not repaired here: migrations that a cut release committed on a live database. A restore
 //! would also take away what the live app wrote since, so a person decides: an issue in the
@@ -302,15 +303,15 @@ impl AppService {
         {
             return Ok(());
         }
-        if live != run.deployment_id && !run.grants_complete {
+        if live != run.deployment_id && run.regrant_live != Some(live) {
             tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %live,
-                "the live version missed access before the release that was cut off; a person publishes it again");
+                "the live version misses access that the release which was cut off did not end");
             return Ok(());
         }
         if !run.actor.is_user() {
-            tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %live,
-                "the live version misses access after a release that was cut off; a person publishes it again");
-            return Ok(());
+            return self
+                .tell_cut_release(run, CutRelease::AccessMissing(live))
+                .await;
         }
         let ctx = Context {
             tenant,
@@ -364,29 +365,43 @@ impl AppService {
         if left.is_empty() {
             return Ok(());
         }
-        tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, migrations = left.len(),
-            "a release was cut off after it ran migrations on live databases; they stay");
+        self.tell_cut_release(run, CutRelease::Migrations(left))
+            .await
+    }
+
+    async fn tell_cut_release(&self, run: &ReleaseRun, what: CutRelease) -> Result<()> {
+        tracing::error!(target: "ruum::apps", tenant = %run.tenant_id, app = %run.app_node_id, deployment = %run.deployment_id, ?what,
+            "a release was cut off and needs a person");
         let notice = self
             .cut_notice
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         match notice {
-            Some(n) => n.tell(run, &left).await,
+            Some(n) => n.tell(run, &what).await,
             None => Ok(()),
         }
     }
 }
 
-/// Tells the owner of an app about the migrations that a release left on live databases when it was
-/// cut off before it went live.
+/// What a release that was cut off left for a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutRelease {
+    /// It never went live, and these migrations ran, or may have run, on live databases.
+    Migrations(Vec<RunMigration>),
+    /// This live version misses grants, and nobody may give them for the publisher (an agent or
+    /// an automatic rollback).
+    AccessMissing(Uuid),
+}
+
+/// Tells the owner of an app what a release that was cut off left for a person.
 #[async_trait]
 pub trait CutReleaseNotice: Send + Sync {
-    async fn tell(&self, run: &ReleaseRun, left: &[RunMigration]) -> Result<()>;
+    async fn tell(&self, run: &ReleaseRun, what: &CutRelease) -> Result<()>;
 }
 
 /// The server's [`CutReleaseNotice`]: an issue in the app's monitoring folder with the app as
-/// actor, once per release (its fingerprint). It holds a copy of the services as
+/// actor, once per release and kind (its fingerprint). It holds a copy of the services as
 /// [`super::super::image_heal::IssueNotice`] does; set it once they are complete.
 pub struct CutReleaseIssues {
     services: crate::Services,
@@ -400,18 +415,23 @@ impl CutReleaseIssues {
 
 /// The fingerprint of the issue of a cut release: prefix `c` (not one of `0`, `a`, `d`, `e`, `f`,
 /// the other issues of the platform), 32 lower-case hex characters.
-fn cut_fingerprint(deployment: Uuid) -> String {
-    let digest = blake3::hash(format!("ruum.cut_release.v1\0{deployment}").as_bytes()).to_hex();
+fn cut_fingerprint(deployment: Uuid, what: &CutRelease) -> String {
+    let kind = match what {
+        CutRelease::Migrations(_) => "migrations",
+        CutRelease::AccessMissing(_) => "access",
+    };
+    let digest =
+        blake3::hash(format!("ruum.cut_release.v1\0{kind}\0{deployment}").as_bytes()).to_hex();
     format!("c{}", &digest.as_str()[..31])
 }
 
 #[async_trait]
 impl CutReleaseNotice for CutReleaseIssues {
-    async fn tell(&self, run: &ReleaseRun, left: &[RunMigration]) -> Result<()> {
+    async fn tell(&self, run: &ReleaseRun, what: &CutRelease) -> Result<()> {
         use crate::issues::{IssueSource, PlatformIssue};
         use serde_json::{Map, Value};
         let (tenant, app) = (run.tenant_id, run.app_node_id);
-        let fp = cut_fingerprint(run.deployment_id);
+        let fp = cut_fingerprint(run.deployment_id, what);
         let store = self.services.issues.store();
         if store.error_group(tenant, app, &fp).await?.is_some() {
             return Ok(());
@@ -421,20 +441,40 @@ impl CutReleaseNotice for CutReleaseIssues {
                 "no monitoring folder for the issue of a release that was cut off");
             return Ok(());
         };
-        let list: String = left
-            .iter()
-            .map(|m| format!("- `{}` on database `{}`\n", m.name, m.database_id))
-            .collect();
-        let title = "A publish stopped after it changed a database".to_string();
-        let body = format!(
-            "The server stopped in the middle of a publish (deployment `{}`). The version did not \
-             go live, but these migrations ran, or may have run, on live databases:\n\n{list}\n\
-             Ruum did not undo them: a restore would also remove what the app wrote since. The \
-             version that was live before still serves.\n\n\
-             Check that the app works. Then publish the version again (migrations that ran do not \
-             run twice), or restore the database from its restore point of before the migration.",
-            run.deployment_id
-        );
+        let (title, body) = match what {
+            CutRelease::Migrations(left) => {
+                let list: String = left
+                    .iter()
+                    .map(|m| format!("- `{}` on database `{}`\n", m.name, m.database_id))
+                    .collect();
+                (
+                    "A publish stopped after it changed a database",
+                    format!(
+                        "The server stopped in the middle of a publish (deployment `{}`). The \
+                         version did not go live, but these migrations ran, or may have run, on \
+                         live databases:\n\n{list}\n\
+                         Ruum did not undo them: a restore would also remove what the app wrote \
+                         since. The version that was live before still serves.\n\n\
+                         Check that the app works. Then publish the version again (migrations \
+                         that ran do not run twice), or restore the database from its restore \
+                         point of before the migration.",
+                        run.deployment_id
+                    ),
+                )
+            }
+            CutRelease::AccessMissing(live) => (
+                "The live version misses access after a publish stopped",
+                format!(
+                    "The server stopped in the middle of a publish by an agent or of an automatic \
+                     rollback (deployment `{}`). The live version (deployment `{live}`) does not \
+                     have all the access that its app.yaml asks for, and only a person can give \
+                     it.\n\n\
+                     Publish the live version again: that gives the missing access.",
+                    run.deployment_id
+                ),
+            ),
+        };
+        let title = title.to_string();
         let mut fields = Map::new();
         fields.insert("error_type".into(), Value::from("PublishInterrupted"));
         fields.insert("message_template".into(), Value::from(title.clone()));

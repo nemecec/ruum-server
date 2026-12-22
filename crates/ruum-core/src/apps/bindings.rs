@@ -2143,6 +2143,7 @@ impl AppService {
             authz: self.deps().authz.clone(),
             nodes: self.deps().nodes.clone(),
             db: self.db_bindings.clone(),
+            live_locks: self.live_locks.clone(),
         }
     }
 }
@@ -2304,7 +2305,12 @@ pub struct BindingHooks {
     authz: Arc<dyn authz::Authz>,
     nodes: Arc<dyn crate::nodes::NodeStore>,
     db: database::DbSlot,
+    live_locks: Arc<super::deployments::LiveLocks>,
 }
+
+/// How long the trash hook waits for a release of the app that runs (it is delivered again when
+/// that takes longer).
+const TRASH_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl BindingHooks {
     fn ends(&self) -> Ends<'_> {
@@ -2319,8 +2325,33 @@ impl BindingHooks {
 
 #[async_trait::async_trait]
 impl super::provider::LifecycleHook for BindingHooks {
-    /// Every active row of the app ends (`app_trashed`, the app as actor).
+    /// Every active row of the app ends (`app_trashed`, the app as actor): at once, and again
+    /// under the app's live switch, so a release or the repair of a cut release (card PUBLISH-2)
+    /// that ran meanwhile leaves no grant behind. A busy switch fails the hook, and it runs again.
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.end_all(tenant, app).await?;
+        let _local = tokio::time::timeout(
+            TRASH_SWITCH_WAIT,
+            self.live_locks.of(tenant, app).lock_owned(),
+        )
+        .await
+        .map_err(|_| super::deployments::live_switch_busy())?;
+        let _store = self
+            .store
+            .lock_live_switch(tenant, app, TRASH_SWITCH_WAIT)
+            .await?;
+        self.end_all(tenant, app).await
+    }
+
+    /// Nothing comes back by itself (see the module docs).
+    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl BindingHooks {
+    /// Ends the records of releases and every active row of the app.
+    async fn end_all(&self, tenant: TenantId, app: NodeId) -> Result<()> {
         // After a restore a person grants again (see the module docs), so the repair of a
         // release that was cut off must not (card PUBLISH-2).
         self.store.end_release_run(tenant, app, None).await?;
@@ -2345,11 +2376,6 @@ impl super::provider::LifecycleHook for BindingHooks {
         Err(Error::Internal(
             "the trash of an app did not end all its bindings; the hook runs again".into(),
         ))
-    }
-
-    /// Nothing comes back by itself (see the module docs).
-    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
-        Ok(())
     }
 }
 

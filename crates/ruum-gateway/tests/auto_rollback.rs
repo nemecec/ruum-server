@@ -717,6 +717,55 @@ async fn a_platform_fault_never_counts_towards_a_rollback() {
     assert_eq!(live_of(&sc).await, Some(sc.v2_id));
 }
 
+/// RELIABILITY-6: the instance goes away under an address that the gateway remembers, and a request
+/// with a body finds nobody there. It counts only when the core does not say that the platform took
+/// the instance away.
+#[tokio::test]
+async fn a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
+    let other = "http://127.0.0.1:9".to_string();
+    // (the core's answer after the instance went, with the platform's fault, counted)
+    for (after, fault, counted) in [
+        (Some(UpstreamAnswer::Crashed), true, 0),
+        (Some(UpstreamAnswer::Starting), false, 0),
+        (Some(UpstreamAnswer::Ready { url: other }), false, 0),
+        (Some(UpstreamAnswer::Crashed), false, 1),
+        // The same address: the instance is there and does not listen.
+        (None, false, 1),
+    ] {
+        let sc = setup_scene(true).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(async || StatusCode::OK);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let same = UpstreamAnswer::Ready { url };
+        sc.sandboxes.set(same.clone());
+        let send = async || {
+            send_as(
+                &sc.gw,
+                &sc.host_name,
+                Method::POST,
+                "/",
+                Some("member-a"),
+                Some("a body"),
+            )
+            .await
+        };
+        assert_eq!(send().await, StatusCode::OK);
+        server.abort();
+        let _ = server.await;
+        let what = format!("{after:?} {fault}");
+        sc.sandboxes.set(after.unwrap_or(same));
+        sc.sandboxes
+            .platform_fault
+            .store(fault, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(send().await, StatusCode::BAD_GATEWAY, "{what}");
+        sc.gw.flush_metrics().await.unwrap();
+        assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{what}");
+    }
+}
+
 #[tokio::test]
 async fn visitor_4xx_flood_and_forged_browser_telemetry_never_trigger_rollback() {
     let sc = setup_scene(false).await;

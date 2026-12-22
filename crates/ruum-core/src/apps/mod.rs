@@ -616,7 +616,7 @@ pub struct AppService {
     deploy_slots: deployments::DeploySlots,
     /// The live-switch locks of this process, one per app (Kimi W-2s run 10b, 1); the store's
     /// lock serializes the processes.
-    live_locks: deployments::LiveLocks,
+    live_locks: Arc<deployments::LiveLocks>,
     /// The publishes and the stages of previews that run in this process (card PUBLISH-2).
     background: Arc<deployments::runs::Background>,
     /// Who tells the owner about the migrations of a release that was cut off (card PUBLISH-2).
@@ -751,7 +751,7 @@ impl AppService {
                 deployments::GLOBAL_DEPLOYS,
                 deployments::DEPLOY_SLOT_WAIT,
             ),
-            live_locks: deployments::LiveLocks::default(),
+            live_locks: Default::default(),
             background: Default::default(),
             cut_notice: Default::default(),
             site_locks: static_gc::SiteLocks::default(),
