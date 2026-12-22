@@ -120,7 +120,7 @@ printf 'services:\n  spicedb:\n    image: authzed/spicedb:x\n' >"$BOXHOME/ruum-s
 
 # A copy of the scripts whose /usr/bin/docker is the fake, and a small worktree.
 mkdir -p "$TMP/box" "$TMP/tree/dir"
-cp "$HERE"/*.sh "$TMP/box/"
+cp "$HERE"/*.sh "$HERE"/*.py "$TMP/box/"
 sed -i "s#/usr/bin/docker#$TMP/bin/docker#g" "$TMP/box/run.sh"
 git -C "$TMP/tree" init -q
 echo one >"$TMP/tree/file"; echo two >"$TMP/tree/dir/other"
@@ -137,6 +137,24 @@ is "$(cat "$TMP/o")" one "standard output holds only the command's, and the comm
 grep -qx problem "$TMP/e" && ok "standard error comes back apart" || bad "no standard error: $(cat "$TMP/e")"
 is "$(box "$K" --fetch dir/other 2>/dev/null)" two "--fetch prints a file of the worktree"
 box "$K" --fetch ../../.cargo/env >/dev/null 2>&1 && bad "--fetch leaves the worktree" || ok "--fetch refuses a path out of the worktree"
+mkdir -p "$BOXHOME/secret"; echo hidden >"$BOXHOME/secret/env"
+ln -s ../../secret/env "$TMP/tree/relative"; ln -s "$BOXHOME/secret/env" "$TMP/tree/absolute"; ln -s ../../secret "$TMP/tree/folder"; ln -s file "$TMP/tree/inside"
+box "$K" "$TMP/tree" -- cat relative absolute folder/env >"$TMP/o" 2>/dev/null
+is "$(sort -u "$TMP/o")" hidden "control: the symlinks were copied and lead out of the worktree"
+for f in relative absolute folder/env; do
+  rc=0; out="$(box "$K" --fetch "$f" 2>/dev/null)" || rc=$?
+  is "$rc:$out" 2: "--fetch refuses a symlink out of the worktree ($f)"
+done
+is "$(box "$K" --fetch inside 2>/dev/null)" one "--fetch follows a symlink inside the worktree"
+rm "$TMP/tree"/{relative,absolute,folder,inside}
+# Logs are private, also in a folder that an older run.sh made; the command keeps the umask of the login.
+chmod 755 "$BOXHOME/w/.$K.runs"; touch "$BOXHOME/w/.$K.dev/start.log"; chmod 644 "$BOXHOME/w/.$K.dev/start.log"
+is "$(umask 022; box "$K" "$TMP/tree" -- bash -c 'umask' 2>/dev/null)" 0022 "the command runs with the umask of the login"
+is "$(stat -c %a "$BOXHOME/w/.$K.runs" "$BOXHOME/w/.$K.dev/start.log" "$(ls -t "$BOXHOME/w/.$K.runs"/*.out | head -1)" "$(ls -t "$BOXHOME/w/.$K.runs"/*.err | head -1)" | tr '\n' ' ')" "700 600 600 600 " "the logs of a run are private"
+rc=0; box "$K" "$TMP/tree" -- no-such-command >/dev/null 2>"$TMP/e" || rc=$?
+is "$rc" 127 "a command that is not there exits 127"
+rc=0; box "$K" "$TMP/tree" -- bash -c 'kill -9 $$' >/dev/null 2>&1 || rc=$?
+is "$rc" 137 "a command that a signal ended exits 128 plus its number"
 rc=0; box "$K" "$TMP/tree" -- sh -c 'exit 255' >/dev/null 2>&1 || rc=$?
 is "$rc" 255 "a command that exits 255 is not a dropped connection"
 
@@ -316,6 +334,32 @@ is "$rc" 75 "... and the name"
 box "$K" --kill >/dev/null 2>&1
 rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 0 "... until --kill, which ends it"
+# No environment, no process group, no session of the run: only the leader still knows it.
+HIDE='docker run -d --name hidden image; setsid env -u BUILDBOX_RUN bash -c "echo \$\$ >\"\$HOME/hidden\"; exec sleep $0" >/dev/null 2>&1 & until [[ -s "$HOME/hidden" ]]; do sleep 0.1; done'
+box "$K" "$TMP/tree" -- bash -c "$HIDE" 49 >/dev/null 2>"$TMP/e"
+hidden="$(cat "$BOXHOME/hidden")"
+[[ "$(ps -o pgid= -p "$hidden" | tr -d ' ')" == "$hidden" ]] && ! grep -qz '^BUILDBOX_RUN=' "/proc/$hidden/environ" && ok "control: a process without the run's group and environment" || bad "control: the process has a sign of the run"
+has "$(cat "$TMP/e")" "left processes running" "the run says that a process is left"
+env HOME="$BOXHOME" PATH="$FAKE_PATH" bash "$TMP/box/sweep.sh" >/dev/null 2>&1
+[[ -e "$FAKE/container.hidden" ]] && ok "it keeps its container, also from another sweep" || bad "the container of a hidden process is gone"
+echo over >"$TMP/tree/file"
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" "75:under" "... and the name, and its files"
+box "$K" --kill >/dev/null 2>&1
+kill -0 "$hidden" 2>/dev/null && bad "--kill left the hidden process" || ok "--kill ends it"
+[[ ! -e "$FAKE/container.hidden" ]] && ok "... and then its container goes" || bad "the container of the hidden process stays after --kill"
+rm -f "$BOXHOME/hidden"
+box "$K" "$TMP/tree" -- bash -c "$HIDE" 4 >/dev/null 2>&1
+[[ -e "$FAKE/container.hidden" ]] && ok "control: the container is there while the process lives" || bad "control: no container"
+for _ in $(seq 1 100); do [[ -e "$FAKE/container.hidden" ]] || break; sleep 0.1; done
+[[ ! -e "$FAKE/container.hidden" ]] && ok "the run removes its things when its last process ends by itself" || bad "the container stays after the last process"
+sleep 0.5
+# A process that ignores SIGTERM and starts another one.
+box "$K" "$TMP/tree" -- bash -c 'setsid env -u BUILDBOX_RUN bash -c "trap : TERM; echo \$\$ >\"\$HOME/stubborn\"; while :; do sleep 1; done" >/dev/null 2>&1 & until [[ -s "$HOME/stubborn" ]]; do sleep 0.1; done' >/dev/null 2>&1
+box "$K" --kill >/dev/null 2>&1
+kill -0 "$(cat "$BOXHOME/stubborn")" 2>/dev/null && bad "--kill left a process that ignores SIGTERM" || ok "--kill ends a hidden process that ignores SIGTERM"
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 0 "... and the name is free"
 [[ ! -e "$FAKE/container.kept" ]] && ok "the container of the ended process goes with the next run" || bad "the container of the ended process stays"
 sleep 0.3
 
@@ -398,6 +442,14 @@ there "anon.$a1" "... also when the live run is of an older run.sh, which writes
 echo "old.$boot.$group.1" >"$BOXHOME/w/.old.run"; touch -d '8 hours ago' "$BOXHOME/w/.old.run"
 sweep >/dev/null
 away "anon.$a1" "the PID file of a killed run does not count as a live run"
+# An older run.sh got the PID of a killed run: it wrote only the PID file, later than the run file.
+printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
+touch -d '9 hours ago' "$BOXHOME/w/.old.run"
+sweep >/dev/null
+there "anon.$a1" "a live run of an older run.sh counts, also with the PID of a killed run"
+rc=0; box old "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "... and keeps its name"
+rm -f "$FAKE/anon.$a1"
 kill "$group"; rm -f "$BOXHOME"/w/.old.*
 printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
 echo "k.$boot.$live.$(startof "$live")" >"$BOXHOME/w/.k.run"; touch -d '1 hour ago' "$BOXHOME/w/.k.run"
@@ -419,6 +471,11 @@ echo "ps -a" >"$FAKE/fail"
 rc=0; sweep >/dev/null || rc=$?
 is "$rc" 1 "an engine that does not answer is an error, not an empty list"
 rm -f "$FAKE/fail"
+env "BUILDBOX_RUN=k.$boot.999999999.5" sleep 60 & marked=$!
+sleep 0.2
+sweep --run "k.$boot.999999999.5" >/dev/null
+there container.ended "--run removes nothing while a process has the run's ID"
+kill "$marked"; wait "$marked" 2>/dev/null
 sweep --run "k.$boot.999999999.5" >/dev/null
 away container.ended "--run removes what that run left"
 con other "k.$boot.999999998.5"

@@ -39,7 +39,7 @@
 #   - TMPDIR=/tmp/ruum-bb-<name>, which --stop deletes, and a `docker` in front of PATH that gives
 #     each container, network and volume that the command makes the label ruum.buildbox.run=<run
 #     ID> (runid.sh). When the command ends, what it left in Docker is removed (sweep.sh); a
-#     process that it left running keeps its things until it ends. Containers made without the
+#     process that it left running, in whatever session, keeps its things until it ends. Containers made without the
 #     docker command line need the label from BUILDBOX_RUN.
 # The output streams here; the exit status is the command's. The command gets no stdin. Ctrl-C or
 # SIGTERM stops the command on the server too.
@@ -83,6 +83,10 @@ usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 # The part that runs on the server: bash -c "$REMOTE" buildbox <action> <name> [args...]
 read -r -d '' REMOTE <<'EOF' || true
 set -euo pipefail
+# The files of this script are private: the output of a failed check can hold a database URL or a
+# token. The command itself runs with the umask of the login (images that it builds need it).
+LOGIN_UMASK=$(umask)
+umask 077
 action=$1 name=$2
 shift 2
 W=$HOME/w/$name T=$HOME/targets/$name C=spicedb-$name BASE=$HOME/ruum-server
@@ -99,6 +103,7 @@ KEEP_RUNS=10
 SYNCLOCK=$HOME/w/.$name.sync # held while files are copied and while a run is prepared
 SYNC=$D/bin/sync
 SWEEP=$D/bin/sweep.sh
+SUPERVISE=$D/bin/supervise.py
 STARTED=$HOME/w/.$name.token # the token of the call that started the last run
 CLAIM_SECONDS=900
 mkdir -p "$HOME/w"
@@ -107,11 +112,11 @@ source "$HOME/.cargo/env"
 export PATH="$HOME/.local/bin:$PATH"
 
 # busy: whether anything of the last run of this name still runs: its command, or a process that
-# the command left in its group. An older run.sh writes no run ID: then the PID file decides.
+# the command left. An older run.sh writes no run ID: then the PID file decides.
 busy() {
   local pid="" run=""
   run=$(cat "$RUNFILE" 2>/dev/null || true) pid=$(cat "$PIDFILE" 2>/dev/null || true)
-  if [[ $run =~ $RUN_ID_RE && ( -z $pid || $run == *."$pid".* ) ]]; then run_live "$run"
+  if [[ $run =~ $RUN_ID_RE ]] && { [[ -z $pid ]] || pid_file_of_run "$PIDFILE" "$RUNFILE"; }; then run_live "$run"
   else [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; fi
 }
 kill_running() {
@@ -119,15 +124,22 @@ kill_running() {
     local pid run
     pid=$(cat "$PIDFILE" 2>/dev/null) || pid=$(cut -d. -f3 "$RUNFILE")
     run=$(cat "$RUNFILE" 2>/dev/null || true)
+    # TERM to the group, the leader too: it stays, and writes the status. KILL only to the others:
+    # without the leader nobody would know the processes that hide from the group.
     signal_run() {
-      kill "-$1" -- "-$pid" 2>/dev/null || true
-      # shellcheck disable=SC2046
-      [[ ! $run =~ $RUN_ID_RE ]] || kill "-$1" $(run_pids "$run") 2>/dev/null || true
+      local pids
+      pids=$(run_tree "$pid")
+      [[ ! $run =~ $RUN_ID_RE ]] || pids+=" $(run_pids "$run")"
+      { [[ $1 == KILL ]] && leader_live "$run"; } || kill "-$1" -- "-$pid" 2>/dev/null || true
+      # shellcheck disable=SC2086
+      [[ -z ${pids// /} ]] || kill "-$1" $pids 2>/dev/null || true
     }
     signal_run TERM
-    # What ignores SIGTERM gets SIGKILL after 10 s.
+    # What ignores SIGTERM gets SIGKILL after 10 s, again and again: it may start new processes.
     for _ in $(seq 1 50); do busy || break; sleep 0.2; done
-    if busy; then signal_run KILL; sleep 0.2; fi
+    for _ in $(seq 1 100); do busy || break; signal_run KILL; sleep 0.2; done
+    # The leader ends when nothing is left and its sweep is done. One that does not goes now.
+    if busy; then kill -KILL -- "-$pid" 2>/dev/null || true; sleep 0.2; fi
   fi
   rm -f "$PIDFILE"
 }
@@ -191,6 +203,7 @@ WRAPPER
   prune) # <token>, stdin: the NUL-separated list of files that the worktree has
     # A call that slept past its claim (a laptop does) must not touch the files of a newer run.
     [[ ${BUILDBOX_SYNC:-} == "$1" ]] || BUILDBOX_SYNC=$1 exec "$SYNC" "$name" "$1" bash -c "$BASH_EXECUTION_STRING" buildbox "$action" "$name" "$1"
+    umask "$LOGIN_UMASK"
     mkdir -p "$W"
     cd "$W"
     declare -A keep=()
@@ -356,7 +369,7 @@ print(*[x.getsockname()[1] for x in s])')
     export RUUM_E2E_PORT=${RUUM_E2E_PORT:-$p1} RUUM_E2E_DAV_PORT=${RUUM_E2E_DAV_PORT:-$p2}
     export RUUM_E2E_BROWSER_PORT=${RUUM_E2E_BROWSER_PORT:-$p3} RUUM_E2E_BROWSER_DAV_PORT=${RUUM_E2E_BROWSER_DAV_PORT:-$p4}
     export RUUM_E2E_WEB_PORT=${RUUM_E2E_WEB_PORT:-$p5} RUUM_E2E_MOCK_PORT=${RUUM_E2E_MOCK_PORT:-$p6}
-    mkdir -p "$T"
+    (umask "$LOGIN_UMASK" && mkdir -p "$T")
     cd "$W"
     echo "postgres $P on :$pg; data cluster $( [[ $pgd == none ]] && echo "the stack's (no deploy/dev/postgres-data)" || echo "$PD on :$pgd" ); spicedb $C on grpc :$grpc http :$http; target $T; e2e ports: smoke $RUUM_E2E_PORT $RUUM_E2E_DAV_PORT, browser $RUUM_E2E_BROWSER_PORT $RUUM_E2E_BROWSER_DAV_PORT web $RUUM_E2E_WEB_PORT mock $RUUM_E2E_MOCK_PORT" >&2
     mkdir -p -m 700 "$TD"
@@ -383,38 +396,26 @@ WRAPPER
     rm -f "$RUNFILE" "$PIDFILE"
     echo "$token" >"$STARTED"
     exec 9>&-
+    # Also tightened when an older run.sh made it.
     mkdir -p "$RUNS"
-    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status}; done || true
+    chmod 700 "$RUNS"
+    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status,left}; done || true
     # A session of its own that no connection holds: a signal reaches the whole process group, and
-    # a dropped connection reaches nothing. The leader stays as the parent of the command, to
-    # write its status.
+    # a dropped connection reaches nothing. The leader (supervise.py) is the parent of the command.
+    printf '%s\n' "$SUPERVISE_PY" >"$SUPERVISE.new" && mv "$SUPERVISE.new" "$SUPERVISE"
+    rm -f "$D/start.log"
     export BUILDBOX_RUNID_LIB=$RUNID_LIB
     setsid bash -c '
       eval "$BUILDBOX_RUNID_LIB"
       unset BUILDBOX_RUNID_LIB
-      runfile=$1 pidfile=$2 runs=$3 sweep=$4 name=$5
-      shift 5
+      name=$1 login_umask=$2 supervise=$3 pidfile=$4 runfile=$5 runs=$6 sweep=$7
+      shift 7
       read -r _ _ started <<<"$(proc_stat $$)"
-      export BUILDBOX_RUN="$name.$(boot_id).$$.$started"
-      exec >"$runs/$BUILDBOX_RUN.out" 2>"$runs/$BUILDBOX_RUN.err"
-      trap : TERM INT
-      echo $$ >"$pidfile"
-      echo "$BUILDBOX_RUN" >"$runfile.new" && mv "$runfile.new" "$runfile"
-      "$@"
-      status=$?
-      left=
-      for p in /proc/[0-9]*; do
-        [[ $p != "/proc/$$" ]] || continue
-        { read -r s <"$p/stat"; } 2>/dev/null || continue
-        set -- ${s##*) }
-        [[ $3 != "$$" || $1 == Z ]] || left=1
-      done
-      [[ -z $(run_pids "$BUILDBOX_RUN") ]] || left=1
-      if [[ -z $left ]]; then bash "$sweep" --run "$BUILDBOX_RUN"
-      else echo "buildbox: the command left processes running; the name and its containers stay taken until they end (--kill)" >&2; fi
-      echo "$status" >"$runs/$BUILDBOX_RUN.new" && mv "$runs/$BUILDBOX_RUN.new" "$runs/$BUILDBOX_RUN.status"
-      rm -f "$pidfile"
-    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 5>&- 6>&- 7>&- 9>&- &
+      run="$name.$(boot_id).$$.$started" # exec keeps the PID and the start time
+      : >"$runs/$run.out" && : >"$runs/$run.err" || exit
+      umask "$login_umask"
+      exec python3 -I "$supervise" "$run" "$pidfile" "$runfile" "$runs" "$sweep" "$@" >"$runs/$run.out" 2>"$runs/$run.err"
+    ' buildbox-run "$name" "$LOGIN_UMASK" "$SUPERVISE" "$PIDFILE" "$RUNFILE" "$RUNS" "$SWEEP" "$@" >"$D/start.log" 2>&1 </dev/null 5>&- 6>&- 7>&- 9>&- &
     for _ in $(seq 1 100); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
     [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$D/start.log" >&2; exit 2; }
     rm -f "$CLAIM"
@@ -422,9 +423,14 @@ WRAPPER
     ;;
   follow) # <run ID> <bytes of stdout> <bytes of stderr>: the rest of the output until the run ends
     [[ $1 =~ $RUN_ID_RE && -f $RUNS/$1.out && -f $RUNS/$1.err ]] || exit 76
-    IFS=. read -r _ _ pid _ <<<"$1"
-    run_live "$1" || pid=
-    # The leader writes the status before it ends, and tail reads once more after that.
+    # The watcher ends when the leader has ended, or when only processes that the command left
+    # still run. The status is written by then, and tail reads once more after that.
+    going() { [[ ! -e $RUNS/$1.left ]] && leader_live "$1"; }
+    pid=
+    if going "$1"; then
+      while going "$1"; do sleep 0.5; done >/dev/null 2>&1 &
+      pid=$!
+    fi
     tail -c "+$(($2 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$RUNS/$1.out" &
     one=$!
     tail -c "+$(($3 + 1))" ${pid:+-f -s 0.5 --pid="$pid"} "$RUNS/$1.err" >&2 &
@@ -434,6 +440,7 @@ WRAPPER
     wait -n "$one" "$two" || { failed=1; kill "$one" "$two" 2>/dev/null || true; }
     wait "$one" || failed=1
     wait "$two" || failed=1
+    [[ -z $pid ]] || kill "$pid" 2>/dev/null || true
     exit "$failed"
     ;;
   result) # <run ID>: "running", "ended <status>", or "lost" (killed, or the server restarted)
@@ -444,8 +451,10 @@ WRAPPER
     ;;
   last) cat "$RUNFILE" 2>/dev/null || true ;;
   fetch)
-    [[ $1 != /* && "/$1/" != */../* && -f $W/$1 ]] || { echo "no file $1 in $W" >&2; exit 2; }
-    cat -- "$W/$1"
+    # The real path decides: a symlink of the worktree can point anywhere, at the stack's .env too.
+    root=$(realpath -e -- "$W" 2>/dev/null) && file=$(realpath -e -- "$W/$1" 2>/dev/null) || file=
+    [[ $1 != /* && "/$1/" != */../* && -n $file && $file == "$root"/* && -f $file ]] || { echo "no file $1 in $W" >&2; exit 2; }
+    cat -- "$file"
     ;;
   kill) # <run ID or token>: only that run, never a newer one of the same name
     if [[ $(cat "$STARTED" 2>/dev/null) == "$1" ]]; then
@@ -485,7 +494,7 @@ esac
 EOF
 
 RUNID_LIB="$(cat "$HERE/runid.sh")"
-REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"$REMOTE"
+REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"$REMOTE"
 
 # remote <action> <name> [args...]: run the server part over ssh; extra ssh options come first in SSH_EXTRA.
 remote() {
