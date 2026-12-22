@@ -32,7 +32,10 @@
 //!   (64), `RUUM_GATEWAY_HOLD_PER_TENANT` (256) and `RUUM_GATEWAY_HOLD_GLOBAL` (1024): held
 //!   requests per deployment, per tenant and in all; `RUUM_GATEWAY_WS_PER_APP` (256),
 //!   `RUUM_GATEWAY_WS_PER_TENANT` (2048) and `RUUM_GATEWAY_WS_GLOBAL` (8192): open WebSockets per
-//!   app, per tenant and in all; `RUUM_GATEWAY_UPSTREAM_TIMEOUT` (60): until the head of an app's
+//!   app, per tenant and in all; `RUUM_GATEWAY_OPEN_PER_APP` (128), `RUUM_GATEWAY_OPEN_PER_TENANT`
+//!   (256) and `RUUM_GATEWAY_OPEN_GLOBAL` (1024): open requests to apps and static files, until
+//!   the answer's body ended (card GW-2; at worst 1 MiB each); `RUUM_GATEWAY_CONNECTIONS`
+//!   (12288): open connections in all; `RUUM_GATEWAY_UPSTREAM_TIMEOUT` (60): until the head of an app's
 //!   answer; `RUUM_GATEWAY_WS_IDLE` (600): an idle WebSocket closes. Where an instance runs comes
 //!   from the core's internal listener (`RUUM_GATEWAY_INTERNAL_URL`), never from a setting.
 //! - Browser telemetry (card G-2): `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` (optional): the file
@@ -57,6 +60,7 @@
 //!   such host gets the gateway's `404` at once, with no lookup (the chart turns it on with
 //!   `apps.customDomains.enabled`, together with `RUUM_APPS_CUSTOM_DOMAINS` of `ruum-server`).
 
+use ruum_gateway::connections::ConnectionConfig;
 use ruum_gateway::core_api::HttpCore;
 use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
@@ -110,7 +114,22 @@ fn hold_config() -> Result<HoldConfig, String> {
         ws_per_app: size("RUUM_GATEWAY_WS_PER_APP", d.ws_per_app)?,
         ws_per_tenant: size("RUUM_GATEWAY_WS_PER_TENANT", d.ws_per_tenant)?,
         ws_global: size("RUUM_GATEWAY_WS_GLOBAL", d.ws_global)?,
+        open_per_app: size("RUUM_GATEWAY_OPEN_PER_APP", d.open_per_app)?,
+        open_per_tenant: size("RUUM_GATEWAY_OPEN_PER_TENANT", d.open_per_tenant)?,
+        open_global: size("RUUM_GATEWAY_OPEN_GLOBAL", d.open_global)?,
         retry: d.retry,
+    })
+}
+
+fn connection_config() -> Result<ConnectionConfig, String> {
+    let d = ConnectionConfig::default();
+    let most = count("RUUM_GATEWAY_CONNECTIONS", d.most as u64)?;
+    Ok(ConnectionConfig {
+        most: usize::try_from(most)
+            .ok()
+            .filter(|n| *n <= tokio::sync::Semaphore::MAX_PERMITS)
+            .ok_or("RUUM_GATEWAY_CONNECTIONS is too large")?,
+        ..d
     })
 }
 
@@ -212,6 +231,7 @@ async fn run() -> Result<(), String> {
         gateway
             .with_sandboxes(Arc::new(sandboxes), hold_config()?)
             .with_proxy(proxy_config()?)
+            .with_connections(connection_config()?)
             .with_telemetry(telemetry_sink, telemetry_config)
             .with_reports(report_config, Arc::new(report_core))
             .with_report_store(report_store)

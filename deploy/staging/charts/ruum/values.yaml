@@ -101,7 +101,12 @@ gateway:
   preStopSeconds: 5
   resources:
     requests: { cpu: 50m, memory: 64Mi }
-    limits: { memory: 256Mi }
+    # Covers every open request, WebSocket and held request at its worst (card GW-2, measured with
+    # crates/ruum-gateway/examples/open_requests.rs): 1 MiB an open request whose app and visitor
+    # both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 64 MiB for the rest. A
+    # quiet stream (server-sent events) costs 0.04 MiB. tests/run.sh checks the sum: change them
+    # together.
+    limits: { memory: 768Mi }
   # RUUM_GATEWAY_WAKE_HOLD: how long a request waits while its app starts (decision 25: 3 s
   # cold start; a margin for gVisor).
   wakeHoldSeconds: 10
@@ -109,10 +114,20 @@ gateway:
   upstreamTimeoutSeconds: 60
   # Held requests and WebSockets in all (RUUM_GATEWAY_HOLD_GLOBAL, RUUM_GATEWAY_WS_GLOBAL), lower
   # than the defaults (1024, 8192) for three small nodes; the per-tenant shares stay a quarter.
+  # (card GW-2: 256 WebSockets, was 1024, so the memory limit covers them.)
   holdGlobal: 256
   holdPerTenant: 64
-  wsGlobal: 1024
-  wsPerTenant: 256
+  wsGlobal: 256
+  wsPerTenant: 64
+  # Open requests to apps and static files until the answer's body ended (card GW-2;
+  # RUUM_GATEWAY_OPEN_*): in all, per tenant and per app, each replica for itself. An app that
+  # streams keeps one place per open stream.
+  openGlobal: 384
+  openPerTenant: 128
+  openPerApp: 128
+  # Open connections in all (RUUM_GATEWAY_CONNECTIONS): above the three numbers in all together,
+  # with room for the edge's unused connections.
+  connections: 2048
 
 # The report widget button in the browser script (cards G-2, G-4, U-4b, decision 0006-19):
 # stays off by default. Turn on only for testing (see deploy/staging/README.md "Turning the

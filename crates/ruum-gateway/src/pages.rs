@@ -104,6 +104,20 @@ pub fn starting(look: Look) -> Response {
     r
 }
 
+/// Too many requests of the app, its workspace or the gateway are open (card GW-2): `503` with
+/// `Retry-After`.
+pub fn busy(look: Look) -> Response {
+    let mut r = page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "This app is busy. Try again in a moment.",
+        look.0,
+        look.1,
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
+    r
+}
+
 /// The app is not running (no instance, or none can start), or the gateway refused the address
 /// the core gave: `502`. A page of the gateway: no text of the app or the runtime.
 pub fn not_running(look: Look) -> Response {
