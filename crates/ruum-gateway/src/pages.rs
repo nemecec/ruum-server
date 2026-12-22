@@ -169,6 +169,16 @@ pub fn timeout(look: Look) -> Response {
     )
 }
 
+/// The request body did not end in time: `408` (card GW-2).
+pub fn body_late(look: Look) -> Response {
+    page(
+        StatusCode::REQUEST_TIMEOUT,
+        "This request took too long.",
+        look.0,
+        look.1,
+    )
+}
+
 /// The request body is over the gateway's limit: `413`.
 pub fn too_large(look: Look) -> Response {
     page(
