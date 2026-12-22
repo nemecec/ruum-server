@@ -98,6 +98,12 @@ const LOG_MISSES: u32 = 4;
 pub const LAUNCH_CLAIM_WITHIN: Duration = Duration::from_secs(12);
 /// ... and its seal is written at most this long after the start.
 pub const LAUNCH_WRITE_WITHIN: Duration = Duration::from_secs(18);
+/// The time to give a claim back to the ledger after a launch that surely did not happen.
+const LAUNCH_RELEASE_WITHIN: Duration = Duration::from_secs(5);
+/// The most launches in work at once, with or without a caller: a launch in its own task no
+/// longer ends with its connection, so the listener's connection cap (the same number) does not
+/// bound it (Kimi review of SANDBOX-2, finding 3).
+const MAX_LAUNCHES: usize = 1024;
 /// How long the pod of an exited run stays, so the log followers read its end.
 const EXITED_POD_KEEP: Duration = Duration::from_secs(60);
 /// The tries of a sealed record write that loses a race.
@@ -653,6 +659,8 @@ struct Inner {
     live: Arc<LogBudget>,
     /// Positive `TokenReview`s: the token's SHA-256, the pod name and uid, and until when.
     reviews: Mutex<HashMap<[u8; 32], CachedReview>>,
+    /// The places of the launches in work ([`MAX_LAUNCHES`]).
+    launches: Arc<tokio::sync::Semaphore>,
     /// The highest seal generation this process saw per record (instance and record uid): the
     /// cheap first check; the shared authority is `ledger` (backlog I620-9).
     gens: Mutex<HashMap<(InstanceId, String), u64>>,
@@ -805,6 +813,7 @@ impl KubeDriver {
             last_register: Mutex::new(HashMap::new()),
             live,
             reviews: Mutex::new(HashMap::new()),
+            launches: Arc::new(tokio::sync::Semaphore::new(MAX_LAUNCHES)),
             gens: Mutex::new(HashMap::new()),
             ledger,
             peers: Mutex::new(HashMap::new()),
@@ -905,16 +914,25 @@ impl KubeDriver {
     ///
     /// The launch runs in a task of its own (card SANDBOX-2, RUNTIME-3): a caller that goes away
     /// (the supervisor closed its connection, the listener's time limit) does not stop it half
-    /// way, so a claim in the ledger whose launch surely did not happen is always released.
+    /// way, so a claim in the ledger whose launch surely did not happen is always released. Each
+    /// step has a time limit, and at most [`MAX_LAUNCHES`] run at once.
     pub async fn supervisor_launch(
         &self,
         bearer: &str,
         peer: IpAddr,
     ) -> Result<Vec<u8>, LaunchRefusal> {
+        let started = tokio::time::Instant::now();
+        let Ok(place) = self.inner.launches.clone().try_acquire_owned() else {
+            tracing::warn!(target: "ruum::runtime", "too many launches at once");
+            return Err(LaunchRefusal::TooMany);
+        };
         let (inner, bearer) = (self.inner.clone(), bearer.to_owned());
-        tokio::spawn(async move { inner.supervisor(&bearer, peer, true, None).await })
-            .await
-            .unwrap_or(Err(LaunchRefusal::NotReady))
+        tokio::spawn(async move {
+            let _place = place;
+            inner.supervisor(&bearer, peer, true, None, started).await
+        })
+        .await
+        .unwrap_or(Err(LaunchRefusal::NotReady))
     }
 
     /// `POST /v1/token` of the supervisor listener: the current workload token, as JSON, for a
@@ -928,7 +946,10 @@ impl KubeDriver {
         peer: IpAddr,
         token_key: Option<&str>,
     ) -> Result<Vec<u8>, LaunchRefusal> {
-        self.inner.supervisor(bearer, peer, false, token_key).await
+        let started = tokio::time::Instant::now();
+        self.inner
+            .supervisor(bearer, peer, false, token_key, started)
+            .await
     }
 }
 
@@ -1884,8 +1905,8 @@ impl Inner {
 
     /// The exit of an ended pod as the platform reports it (card SANDBOX-2, RUNTIME-2): a pod
     /// that never took its launch data never ran the app, so an exit code is its supervisor's
-    /// (125) and the end is the platform's (`Killed`), not a crash of the app: no automatic
-    /// rollback counts it and the next request starts the app again. The seal decides, not the
+    /// (125) and the end is the platform's (`Killed`), not a crash of the app; so is the end of a
+    /// supervisor that ran out of memory before the launch. No automatic rollback counts it and the next request starts the app again. The seal decides, not the
     /// code, which an app can choose too. A record read from before the launch was written gives
     /// `Killed` here for a launched pod, but its write then loses to the newer record, and the
     /// caller looks again.
@@ -1902,7 +1923,7 @@ impl Inner {
         pod: Option<&Value>,
         exit: ExitStatus,
     ) -> ExitStatus {
-        if exit.reason != ExitReason::Completed {
+        if !matches!(exit.reason, ExitReason::Completed | ExitReason::OutOfMemory) {
             return exit;
         }
         let uid = |v: &Value| {
@@ -1911,7 +1932,8 @@ impl Inner {
                 .unwrap_or_default()
                 .to_owned()
         };
-        if matches!(rec.kind, KindRec::Service { .. })
+        if exit.reason == ExitReason::Completed
+            && matches!(rec.kind, KindRec::Service { .. })
             && pod.is_some_and(|p| {
                 p.pointer("/metadata/deletionTimestamp")
                     .is_some_and(|t| !t.is_null())
@@ -3173,14 +3195,17 @@ impl Inner {
         peer: IpAddr,
         launch: bool,
         token_key: Option<&str>,
+        started: tokio::time::Instant,
     ) -> Result<Vec<u8>, LaunchRefusal> {
-        let started = tokio::time::Instant::now();
         let peer = canonical(peer);
         if !self.peer_ok(peer) {
             tracing::warn!(target: "ruum::runtime", %peer, "too many supervisor requests from one address");
             return Err(LaunchRefusal::TooMany);
         }
-        let (pod_n, pod_uid, _) = self.review(bearer, peer).await?;
+        let review = self.review(bearer, peer);
+        let (pod_n, pod_uid, _) = tokio::time::timeout_at(started + LAUNCH_CLAIM_WITHIN, review)
+            .await
+            .map_err(|_| LaunchRefusal::NotReady)??;
         // The ledger claim of this request, and whether a seal that lists the launch may have
         // been written. A claim whose launch surely did not happen (nothing written, no answer)
         // is released, so the supervisor's next ask can take it (review of I620-G, required
@@ -3206,9 +3231,17 @@ impl Inner {
         if out.is_err()
             && !maybe_written
             && let Some(r) = claim
-            && let Err(e) = self.ledger.release(&r, &pod_uid).await
         {
-            tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "the seal ledger did not release a launch that did not happen");
+            let release = self.ledger.release(&r, &pod_uid);
+            match tokio::time::timeout(LAUNCH_RELEASE_WITHIN, release).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "the seal ledger did not release a launch that did not happen");
+                }
+                Err(_) => {
+                    tracing::warn!(target: "ruum::runtime", pod = %pod_n, "the seal ledger took too long to release a launch that did not happen");
+                }
+            }
         }
         out
     }
@@ -3467,7 +3500,12 @@ impl Inner {
                     instance: rec.instance,
                     record_uid: rec_uid.clone(),
                 };
-                match self.ledger.claim_launch(&r, pod_uid).await {
+                // An answer that comes too late is not known: nothing is released, because the
+                // claim can be another request's. If it was taken, the run ends, as after any
+                // lost answer.
+                let claimed =
+                    tokio::time::timeout_at(claim_by, self.ledger.claim_launch(&r, pod_uid)).await;
+                match claimed.map_err(|_| too_slow())? {
                     Ok(true) => *claim = Some(r),
                     Ok(false) => {
                         tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a second launch of a pod was refused (the seal ledger)");
