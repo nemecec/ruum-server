@@ -1556,7 +1556,9 @@ impl Inner {
                 if let Err(e) = self.driver.stop(tenant, started).await {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance");
                 }
-                (Flight::NotRunning, None)
+                // A pod was made for nothing: as a start that failed, not again at once
+                // (independent Kimi review of SANDBOX-2, finding 4).
+                (self.note_failed_start(&key), None)
             }
         }
     }
@@ -2820,6 +2822,42 @@ mod tests {
         assert!(failed.elapsed() < wait, "the machine is too slow");
         assert_eq!(w.driver.starts.load(Ordering::SeqCst), 2, "a start storm");
         w.driver.failing_starts.store(false, Ordering::SeqCst);
+        tokio::time::sleep_until(failed + wait + Duration::from_millis(100)).await;
+        assert!(matches!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+    }
+
+    /// Card SANDBOX-2 (independent Kimi review, finding 4): a start whose instance ran but whose
+    /// end the store did not take is a failed start too: its instance stops, and the next
+    /// requests start nothing until the wait has passed.
+    #[tokio::test]
+    async fn a_start_that_cannot_be_recorded_is_not_tried_again_at_every_request() {
+        let store = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let w = Replicas::new(
+            vec![store.clone()],
+            TenantId::new(),
+            UserId::new(),
+            NodeId::new(),
+        )
+        .await;
+        let row = w.row().await;
+        let wait = Duration::from_millis(1500);
+        let d = w.replica(0, None).with_restarts(RestartPolicy {
+            platform: wait,
+            ..RestartPolicy::default()
+        });
+        let q = query(&row, AppEnv::Preview);
+        store.fail_sandbox_start_ends(1);
+        assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::NotRunning);
+        let failed = tokio::time::Instant::now();
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 1);
+        for _ in 0..10 {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        }
+        assert!(failed.elapsed() < wait, "the machine is too slow");
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), 1, "a start storm");
         tokio::time::sleep_until(failed + wait + Duration::from_millis(100)).await;
         assert!(matches!(
             d.upstream(&q).await.unwrap(),

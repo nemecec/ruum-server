@@ -211,6 +211,14 @@ pub(crate) fn labels(cfg: &KubeConfig, identity: &WorkloadIdentity, id: Instance
     json!(l)
 }
 
+/// Whether the stored object `o` has every extra label of `cfg` (the sweep selects on them).
+pub(crate) fn has_extra_labels(cfg: &KubeConfig, o: &Value) -> bool {
+    let labels = o.pointer("/metadata/labels");
+    cfg.extra_labels
+        .iter()
+        .all(|(k, v)| labels.and_then(|l| l.get(k)).and_then(Value::as_str) == Some(v))
+}
+
 pub(crate) fn record_body(cfg: &KubeConfig, rec: &Record, resource_version: Option<&str>) -> Value {
     let mut meta = json!({
         "name": object_name(rec.instance),

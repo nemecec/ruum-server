@@ -20,8 +20,9 @@
 use async_trait::async_trait;
 use ruum_core::ids::TenantId;
 use ruum_core::runtime::{InstanceId, RuntimeError};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The record a mark belongs to: the instance and its record ConfigMap's `metadata.uid` (a
 /// record deleted and made again under the same name is another record).
@@ -44,6 +45,14 @@ pub trait SealLedger: Send + Sync {
     /// `Ok(false)` when the pod was launched before. Atomic.
     async fn claim_launch(&self, record: &RecordRef, pod_uid: &str) -> Result<bool, RuntimeError>;
 
+    /// How long ago `pod_uid` was claimed for `record`, by the ledger's own clock; `None` when it
+    /// is not claimed (now).
+    async fn claim_age(
+        &self,
+        record: &RecordRef,
+        pod_uid: &str,
+    ) -> Result<Option<Duration>, RuntimeError>;
+
     /// Takes back the launch claim of `pod_uid` when its launch surely did not happen (the seal
     /// that lists it was not written, and no answer left): the supervisor's next ask may claim
     /// it again (review of I620-G, required change 2). A pod that was not claimed is fine.
@@ -60,7 +69,7 @@ pub trait SealLedger: Send + Sync {
 #[derive(Default)]
 pub struct MemoryLedger {
     marks: Mutex<HashMap<RecordRef, u64>>,
-    launches: Mutex<HashMap<RecordRef, HashSet<String>>>,
+    launches: Mutex<HashMap<RecordRef, HashMap<String, Instant>>>,
 }
 
 impl MemoryLedger {
@@ -82,13 +91,30 @@ impl SealLedger for MemoryLedger {
     }
 
     async fn claim_launch(&self, record: &RecordRef, pod_uid: &str) -> Result<bool, RuntimeError> {
-        Ok(self
-            .launches
-            .lock()
-            .expect("ledger launches lock")
+        use std::collections::hash_map::Entry;
+        let mut l = self.launches.lock().expect("ledger launches lock");
+        match l
             .entry(record.clone())
             .or_default()
-            .insert(pod_uid.to_owned()))
+            .entry(pod_uid.to_owned())
+        {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(v) => {
+                v.insert(Instant::now());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn claim_age(
+        &self,
+        record: &RecordRef,
+        pod_uid: &str,
+    ) -> Result<Option<Duration>, RuntimeError> {
+        let l = self.launches.lock().expect("ledger launches lock");
+        Ok(l.get(record)
+            .and_then(|p| p.get(pod_uid))
+            .map(Instant::elapsed))
     }
 
     async fn release(&self, record: &RecordRef, pod_uid: &str) -> Result<(), RuntimeError> {
@@ -135,7 +161,17 @@ pub async fn conformance(ledger: &dyn SealLedger, tenant: TenantId) {
     assert!(ledger.observe(&a2, 1).await.unwrap());
     assert!(!ledger.observe(&a, 3).await.unwrap());
     // One launch per pod.
+    assert_eq!(ledger.claim_age(&a, "pod-1").await.unwrap(), None);
     assert!(ledger.claim_launch(&a, "pod-1").await.unwrap());
+    let first = ledger.claim_age(&a, "pod-1").await.unwrap().unwrap();
+    assert!(first < Duration::from_secs(60), "{first:?}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(ledger.claim_age(&a, "pod-1").await.unwrap().unwrap() > first);
+    assert_eq!(
+        ledger.claim_age(&a2, "pod-1").await.unwrap(),
+        None,
+        "the claim of another record"
+    );
     assert!(
         !ledger.claim_launch(&a, "pod-1").await.unwrap(),
         "a second launch"
