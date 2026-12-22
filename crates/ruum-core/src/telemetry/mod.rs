@@ -955,8 +955,8 @@ pub trait TelemetryStore: Send + Sync {
     async fn read(&self, tenant: TenantId, filter: &TelemetryFilter) -> Result<ClassifiedBatch>;
 
     /// Deletes the log records of the storage tenant `tenant` from before `before` (backlog
-    /// T-323, [`retention`]). A store may finish the deletion later, but no read shows such a
-    /// record again.
+    /// T-323, [`retention`]). A store may take minutes to leave them out of its answers and longer
+    /// to delete them from its files; the day between two sweeps covers both.
     async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()>;
 }
 
