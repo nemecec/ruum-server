@@ -112,10 +112,15 @@ const SYNCS: usize = 50;
 const SETTLES: u32 = 200;
 /// How long the upkeep may take.
 const UPKEEP_LIMIT: Duration = Duration::from_secs(5);
-/// How long after its begin a round still claims, and how long one claim may take: with these the
-/// answer comes before the runtime API stops waiting for it (20 s).
+/// How long each read of a round may take, with its wait for a connection: the clock and the queue.
+const READ_LIMIT: Duration = Duration::from_secs(3);
+/// How long after its begin a round still begins a claim, and how long one claim may take.
 const CLAIMS_LIMIT: Duration = Duration::from_secs(10);
 const CLAIM_ONE_LIMIT: Duration = Duration::from_secs(5);
+/// How long the runtime API waits for a round. A round that has claimed something answers before.
+pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(20);
+const _: () =
+    assert!(CLAIMS_LIMIT.as_secs() + CLAIM_ONE_LIMIT.as_secs() + 3 < CLAIM_TIMEOUT.as_secs());
 
 // The writing of records into the logs ([`JobService::publish_forever`]).
 /// How many are taken at a time, in all and of one tenant.
@@ -462,14 +467,23 @@ impl JobService {
     /// out, the due times to skip. Then at most `limit` claims. It ends in time for the runtime
     /// API to get the claims, however slow the database is.
     pub async fn claim(&self, limit: u32) -> Result<Vec<JobRun>> {
-        let now = self.store()?.now().await?;
-        self.claim_at(limit, now).await
+        let begun = tokio::time::Instant::now();
+        let now = in_time(self.store()?.now()).await?;
+        self.round(limit, now, begun).await
     }
 
     /// [`Self::claim`] at `now` (tests).
     pub async fn claim_at(&self, limit: u32, now: OffsetDateTime) -> Result<Vec<JobRun>> {
+        self.round(limit, now, tokio::time::Instant::now()).await
+    }
+
+    async fn round(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+        begun: tokio::time::Instant,
+    ) -> Result<Vec<JobRun>> {
         let jobs = self.jobs()?;
-        let begun = tokio::time::Instant::now();
         let upkeep = async {
             warn_on("the runs that ran out", self.settle(now).await);
             warn_on("the due times to skip", self.skip(now).await);
@@ -482,7 +496,8 @@ impl JobService {
         let mut runs = Vec::new();
         if limit > 0 {
             let after = jobs.claimed.get();
-            let (due, next) = jobs.store.due(now, TENANT_RUNS, limit, after).await?;
+            let due = jobs.store.due(now, TENANT_RUNS, limit, after);
+            let (due, next) = in_time(due).await?;
             jobs.claimed.advance(after, next);
             for due in due {
                 if begun.elapsed() > CLAIMS_LIMIT {
@@ -864,6 +879,12 @@ impl JobService {
         self.s.telemetry.record_job(source, &p.record, p.at).await?;
         self.store()?.drop_record(p.tenant, p.id).await
     }
+}
+
+/// A read of a round within [`READ_LIMIT`].
+async fn in_time<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
+    let late = |_| Error::Internal("the database took too long".into());
+    tokio::time::timeout(READ_LIMIT, read).await.map_err(late)?
 }
 
 fn warn_on(what: &str, r: Result<()>) {

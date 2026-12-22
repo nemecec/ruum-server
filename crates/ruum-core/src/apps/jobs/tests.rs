@@ -222,3 +222,22 @@ async fn hanging_logs_hold_up_no_claim() {
     c.advance(None, Some(1));
     assert_eq!(c.get(), Some(2));
 }
+
+/// Kimi review 3 of R-5, finding 1: a round whose clock or queue takes too long ends before the
+/// runtime API stops waiting, and claims nothing that nobody would get.
+#[tokio::test]
+async fn a_round_with_a_slow_database_claims_nothing_late() {
+    let mut s = Services::in_memory();
+    let mut store = store::MemoryJobStore::default();
+    store.slow = CLAIM_TIMEOUT * 2;
+    let token = SecretValue::new("a".repeat(MIN_TOKEN_BYTES));
+    s.set_app_jobs(AppJobs::new(Arc::new(store), token).unwrap());
+    let svc = JobService::new(&s);
+    let late = READ_LIMIT + Duration::from_secs(2);
+    let (clock, queue) = tokio::join!(
+        tokio::time::timeout(late, svc.claim(5)),
+        tokio::time::timeout(late, svc.claim_at(5, crate::now())),
+    );
+    assert!(clock.expect("the clock had no limit").is_err());
+    assert!(queue.expect("the queue had no limit").is_err());
+}
