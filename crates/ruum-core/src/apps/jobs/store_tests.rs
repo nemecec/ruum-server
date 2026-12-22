@@ -179,6 +179,16 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         Marked::NotClaimed
     );
 
+    // Its lease is renewed, never shortened, and not by another tenant.
+    let lease = a.run(&key, run).await.unwrap().unwrap().lease;
+    assert!(!b.renew(&foreign, run, LONG * 2).await.unwrap());
+    assert!(!b.renew(&key, none, LONG * 2).await.unwrap());
+    assert!(b.renew(&key, run, SHORT).await.unwrap());
+    let open = a.run(&key, run).await.unwrap().unwrap();
+    assert!(open.lease == lease && !open.expired);
+    assert!(b.renew(&key, run, LONG * 2).await.unwrap());
+    assert_ne!(a.run(&key, run).await.unwrap().unwrap().lease, lease);
+
     // While it goes on, the next due time is skipped, once.
     let t1 = T0 + FIVE;
     assert_eq!(b.due(t1, 2, 10, None).await.unwrap().0, vec![]);
@@ -229,6 +239,8 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         a.mark_started(&key, lapsed.run, LONG).await.unwrap(),
         Marked::NotClaimed
     );
+    // Only the lease of a started run is renewed.
+    assert!(!a.renew(&key, lapsed.run, LONG).await.unwrap());
     let gone = b.expired(10).await.unwrap();
     assert_eq!(
         (gone.len(), &gone[0].0, gone[0].1.id),
@@ -252,10 +264,21 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert!(lost.started);
     assert!(!a.expire(&key, &lost, t2, None).await.unwrap());
 
+    // A run that goes on renews its lease also after it ran out: it is not ended then.
+    let r = record("nightly", Some(lost.id), t2, "lost");
+    assert!(b.renew(&key, lost.id, SHORT * 4).await.unwrap());
+    assert_eq!(a.expired(10).await.unwrap(), vec![]);
+    assert!(!a.expire(&key, &lost, t2, Some(&r)).await.unwrap());
+    ran_out().await;
+    ran_out().await;
+    let lost = OpenRun {
+        lease: b.expired(10).await.unwrap().remove(0).1.lease,
+        ..lost
+    };
+
     // The job is gone from the live deployment: its lost run is still found and recorded.
     h.release(t, apps[0], &[], T0).await;
     assert_eq!(b.expired(10).await.unwrap().len(), 1);
-    let r = record("nightly", Some(lost.id), t2, "lost");
     assert!(a.expire(&key, &lost, t2, Some(&r)).await.unwrap());
     assert_eq!(h.records().await, [("lost".to_owned(), t2)]);
     assert_eq!(a.due(t2 + FIVE * 10, 2, 10, None).await.unwrap().0, vec![]);

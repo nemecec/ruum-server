@@ -60,6 +60,8 @@ pub struct OpenRun {
     pub started: bool,
     /// Whether its lease ran out.
     pub expired: bool,
+    /// Which lease it has: another number after [`JobStore::renew`] moved its end.
+    pub lease: i64,
 }
 
 /// A job of a live deployment ([`JobStore::sync`]).
@@ -191,6 +193,10 @@ pub trait JobStore: Send + Sync {
     /// (Postgres; the in-memory store has no app rows, and the service checks just before).
     async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked>;
 
+    /// Lets the lease of a started run last at least `lease` from now, also when it ran out but the
+    /// run was not ended. Whether the run is open and started.
+    async fn renew(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool>;
+
     /// Ends the open run and keeps `record`, in one transaction. Whether it was open.
     async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool>;
 
@@ -253,6 +259,7 @@ struct MemRun {
     deployment: Uuid,
     started: bool,
     until: tokio::time::Instant,
+    leases: i64,
 }
 
 impl MemRun {
@@ -263,6 +270,7 @@ impl MemRun {
             deployment: self.deployment,
             started: self.started,
             expired: self.until <= tokio::time::Instant::now(),
+            lease: self.leases,
         }
     }
 }
@@ -464,6 +472,7 @@ impl JobStore for MemoryJobStore {
             deployment: r.due.deployment,
             started: false,
             until: tokio::time::Instant::now() + r.lease,
+            leases: 0,
         });
         rows.keep(&r.due.key, r.record.as_ref());
         Ok(true)
@@ -499,7 +508,22 @@ impl JobStore for MemoryJobStore {
         };
         r.started = true;
         r.until = tokio::time::Instant::now() + lease;
+        r.leases += 1;
         Ok(Marked::Yes)
+    }
+
+    async fn renew(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool> {
+        let mut rows = self.lock();
+        let open = rows.jobs.get_mut(key).and_then(|j| j.run.as_mut());
+        let Some(r) = open.filter(|r| r.id == run && r.started) else {
+            return Ok(false);
+        };
+        let until = tokio::time::Instant::now() + lease;
+        if until > r.until {
+            r.until = until;
+            r.leases += 1;
+        }
+        Ok(true)
     }
 
     async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool> {
@@ -590,7 +614,8 @@ impl JobStore for MemoryJobStore {
 type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 const RUN_COLUMNS: &str = "run_id, run_slot, run_deployment, started_at is not null as started, \
-                           lease_until <= clock_timestamp() as expired";
+                           lease_until <= clock_timestamp() as expired, \
+                           (extract(epoch from lease_until) * 1000000)::bigint as lease";
 
 const CLEAR_RUN: &str = "run_id = null, run_slot = null, run_deployment = null, \
                          started_at = null, lease_until = null, updated_at = now()";
@@ -673,6 +698,7 @@ fn run_of(row: &PgRow) -> Result<Option<OpenRun>> {
         deployment: row.try_get("run_deployment")?,
         started: row.try_get("started")?,
         expired: row.try_get("expired")?,
+        lease: row.try_get("lease")?,
     }))
 }
 
@@ -1052,6 +1078,26 @@ impl JobStore for PgJobStore {
         .await?;
         tx.commit().await?;
         Ok(Marked::Yes)
+    }
+
+    async fn renew(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool> {
+        let mut tx = self.tenant(key.tenant).await?;
+        // Locks only the job's row, so it needs no place in the lock order.
+        let done = sqlx::query(
+            "update app_jobs set updated_at = now(), lease_until = greatest(lease_until, \
+                    clock_timestamp() + make_interval(secs => $5)) \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 \
+               and started_at is not null",
+        )
+        .bind(key.tenant)
+        .bind(key.app)
+        .bind(&key.job)
+        .bind(run)
+        .bind(lease.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool> {

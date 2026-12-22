@@ -3,12 +3,13 @@
 //! time over all replicas, the timeout, no runs of previews, replaced deployments, trashed or
 //! suspended apps, and one record in the app's logs for each due time.
 
-use super::cold::{cold_world, image, scaled_to_zero};
+use super::cold::{cold_world, held_port, image, scaled_to_zero};
 use super::support::*;
 use async_trait::async_trait;
 use ruum_core::apps::jobs::store::{JobKey, JobStore, Marked, MemoryJobStore, SyncJob};
 use ruum_core::apps::jobs::wire::{
-    CLAIM, DONE, DoneAnswer, JobRun, NotStarted, RunDone, RunRef, START, StartAnswer,
+    ADDRESS, AddressAnswer, CLAIM, DONE, DoneAnswer, JobRun, NotStarted, RunDone, RunEnd, RunRef,
+    START, StartAnswer,
 };
 use ruum_core::apps::jobs::{AppJobs, JobService, TENANT_RUNS};
 use ruum_core::apps::runtime_tokens::verify_user;
@@ -37,7 +38,10 @@ const FIVE: time::Duration = time::Duration::minutes(5);
 
 pub(super) fn turn_on(s: &mut ruum_core::Services) {
     let store = Arc::new(MemoryJobStore::default());
-    s.set_app_jobs(AppJobs::new(store, SecretValue::new(TOKEN)).unwrap());
+    let mut jobs = AppJobs::new(store, SecretValue::new(TOKEN)).unwrap();
+    // The grace has a test of its own in `apps/jobs/tests.rs`.
+    jobs.lost_grace = Duration::ZERO;
+    s.set_app_jobs(jobs);
 }
 
 async fn world() -> World {
@@ -47,10 +51,15 @@ async fn world() -> World {
         .unwrap()
 }
 
+/// Changes the core's answer to the nth question for an address (from 0).
+type Addresses = Box<dyn Fn(usize, AddressAnswer) -> AddressAnswer + Send + Sync>;
+
 /// The core's service with a clock that the test sets.
 struct Clocked {
     svc: JobService,
     now: Mutex<OffsetDateTime>,
+    addresses: Mutex<Option<Addresses>>,
+    asked: AtomicUsize,
 }
 
 fn core<T>(r: ruum_core::Result<T>) -> CoreResult<T> {
@@ -65,6 +74,14 @@ impl JobCore for Clocked {
     }
     async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer> {
         core(self.svc.start(r).await)
+    }
+    async fn address(&self, r: &RunRef) -> CoreResult<AddressAnswer> {
+        let n = self.asked.fetch_add(1, Ordering::SeqCst);
+        let answer = core(self.svc.address(r).await)?;
+        Ok(match &*self.addresses.lock().unwrap() {
+            Some(change) => change(n, answer),
+            None => answer,
+        })
     }
     async fn alive(&self, r: &RunRef) -> CoreResult<bool> {
         core(self.svc.alive(r).await)
@@ -97,6 +114,8 @@ impl Scene {
         let core = Arc::new(Clocked {
             svc: JobService::new(&w.state.services),
             now: Mutex::new(ruum_core::now()),
+            addresses: Mutex::new(None),
+            asked: AtomicUsize::new(0),
         });
         let scheduler = Scheduler::new(w.rt.clone(), core.clone(), settings);
         Self { core, scheduler }
@@ -179,6 +198,10 @@ struct App {
 impl App {
     async fn listen(status: u16, delay: Duration) -> Self {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::serve(l, status, delay)
+    }
+
+    fn serve(l: tokio::net::TcpListener, status: u16, delay: Duration) -> Self {
         let app = App {
             url: format!("http://{}", l.local_addr().unwrap()),
             heads: Arc::default(),
@@ -467,7 +490,7 @@ async fn only_the_live_deployment_runs_jobs() {
     // The claim of the old one is given up; the next due time runs the new one.
     let done = RunDone {
         run: old[0].run.clone(),
-        end: ruum_core::apps::jobs::wire::RunEnd::NotStarted {
+        end: RunEnd::NotStarted {
             reason: NotStarted::Gone,
         },
         duration_ms: 0,
@@ -536,7 +559,28 @@ async fn a_claimed_run_of_a_suspended_or_trashed_app_does_not_start() {
         let answer = svc.start(&r.run).await.unwrap();
         if r.run.app_id == c.app {
             assert!(matches!(answer, StartAnswer::Ready { .. }), "{answer:?}");
+            // A started run has an address, and none once the app is in the trash.
+            let upstream_url = None;
+            let ready = AddressAnswer::Ready { upstream_url };
+            assert_eq!(svc.address(&r.run).await.unwrap(), ready);
+            let foreign = RunRef {
+                tenant_id: ruum_core::TenantId::new(),
+                ..r.run.clone()
+            };
+            let reason = NotStarted::NotClaimed;
+            let none = AddressAnswer::No { reason };
+            assert_eq!(svc.address(&foreign).await.unwrap(), none);
+            nodes
+                .trash(&World::ctx(c.tenant, c.owner), c.app, None)
+                .await
+                .unwrap();
+            let reason = NotStarted::Gone;
+            let gone = AddressAnswer::No { reason };
+            assert_eq!(svc.address(&r.run).await.unwrap(), gone);
         } else {
+            let reason = NotStarted::NotClaimed;
+            let none = AddressAnswer::No { reason };
+            assert_eq!(svc.address(&r.run).await.unwrap(), none);
             let reason = NotStarted::Gone;
             assert_eq!(answer, StartAnswer::No { reason });
         }
@@ -696,7 +740,7 @@ async fn the_routes_take_only_the_schedulers_credential() {
 
     let workload = w.token_for(&seed, seed.live, Env::Live);
     let run = json!({ "tenant_id": seed.tenant, "app_id": seed.app, "job": "j", "run_id": Uuid::now_v7() });
-    for route in [CLAIM, START, "/jobs/alive", DONE] {
+    for route in [CLAIM, START, ADDRESS, "/jobs/alive", DONE] {
         for bearer in [None, Some(workload.as_str()), Some("wrong"), Some("")] {
             let (status, body) = w.core_route(route, bearer, &json!({ "limit": 5 })).await;
             assert_eq!((status, body.as_str()), (401, ""), "{route} {bearer:?}");
@@ -819,4 +863,113 @@ async fn a_long_run_keeps_its_sandbox_awake() {
     }
     assert_eq!(c.driver.wakes(), 0);
     assert_eq!(records(w, &seed).await, ["j succeeded 200"]);
+}
+
+/// Kimi's independent review of R-5, finding 1: the app's sandbox ends before it listens, and its
+/// address goes to a sandbox of another tenant. The scheduler asks for the address before each
+/// try, so the other sandbox gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_that_went_to_another_sandbox_is_not_called() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let mut seed = w.seed(&a).unwrap();
+    let jobs = json!({ "j": every_five("/j", 5) });
+    seed.live = deploy(&w, &seed, jobs, RecordEnv::Live).await;
+    let slot = next_slot();
+    for (i, answer) in [
+        AddressAnswer::Ready {
+            upstream_url: Some(app.url.clone()),
+        },
+        AddressAnswer::No {
+            reason: NotStarted::Gone,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = Scene::new(&w);
+        let (port, socket) = held_port();
+        let socket = Mutex::new(Some(socket));
+        let other: Arc<Mutex<Option<App>>> = Arc::default();
+        let theirs = other.clone();
+        *s.core.addresses.lock().unwrap() = Some(Box::new(move |n, _| {
+            if n == 0 {
+                // Refuses: the app does not listen yet.
+                let upstream_url = Some(format!("http://127.0.0.1:{port}"));
+                return AddressAnswer::Ready { upstream_url };
+            }
+            if let Some(socket) = socket.lock().unwrap().take() {
+                let app = App::serve(socket.listen(16).unwrap(), 200, Duration::ZERO);
+                *theirs.lock().unwrap() = Some(app);
+            }
+            answer.clone()
+        }));
+        assert_eq!(s.round_at(slot + FIVE * i as i32).await, 1);
+        assert_eq!(s.core.asked.load(Ordering::SeqCst), 2);
+        let other = other
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the address was reused");
+        assert_eq!(other.hits(), 0, "another tenant's sandbox got the request");
+    }
+    assert_eq!(app.hits(), 1);
+    assert_eq!(
+        records(&w, &seed).await,
+        ["j succeeded 200", "j not_started gone"]
+    );
+}
+
+/// Kimi's independent review of R-5, finding 2: when the core has ended a run that goes on (its
+/// replica stood still for longer than the lease), the replica closes the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_the_core_ended_is_closed() {
+    let w = world().await;
+    let app = App::listen(200, Duration::from_secs(60)).await;
+    let jobs = json!({ "j": every_five("/j", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let s = Scene::with(
+        &w,
+        Settings {
+            alive_every: Duration::from_millis(200),
+            ..settings()
+        },
+    );
+    let tasks = s.begin_at(next_slot()).await;
+    app.until_hits(1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(app.cut.load(Ordering::SeqCst), 0, "an open run goes on");
+    // The core gives the run up.
+    let id = {
+        let head = app.heads.lock().unwrap()[0].clone();
+        let id = head
+            .lines()
+            .find_map(|l| l.strip_prefix("ruum-request-id: "));
+        Uuid::parse_str(id.unwrap()).unwrap()
+    };
+    let run = RunRef {
+        tenant_id: seed.tenant,
+        app_id: seed.app,
+        job: "j".into(),
+        run_id: id,
+    };
+    let end = RunDone {
+        run,
+        end: RunEnd::NoAnswer,
+        duration_ms: 1,
+    };
+    assert!(s.core.svc.done(&end).await.unwrap().recorded);
+    for t in tasks {
+        let ended = tokio::time::timeout(Duration::from_secs(5), t).await;
+        ended.expect("the request stayed open").unwrap();
+    }
+    for _ in 0..100 {
+        if app.cut.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(app.cut.load(Ordering::SeqCst), 1);
+    assert_eq!(records(&w, &seed).await, ["j no_answer"], "recorded once");
 }

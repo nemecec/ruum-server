@@ -14,7 +14,12 @@
 //!    app itself) and marks the run as started, once.
 //! 3. `done`: the result. The core ends the run and keeps its record in one transaction.
 //!
-//! `alive` keeps the sandbox of a long run awake.
+//! `address` says where to send the request of a started run. The runtime API asks right before
+//! every connection, also each time it connects again: a sandbox may end meanwhile, and its
+//! address may go to a sandbox of another tenant. The core answers only with the address of an
+//! instance whose status names the run's tenant, app and deployment, and not for an app that no
+//! longer serves. `alive` keeps the sandbox of a long run awake, renews the run's lease, and says
+//! whether the run is still open; when it is not, the runtime API closes the request.
 //!
 //! # Who may call
 //!
@@ -33,6 +38,12 @@
 //!   skipped, and so is one while the app is suspended.
 //! - **A due time starts at most one run.** A claim whose replica stopped before the start may be
 //!   claimed again; a started run never is, whatever happened to it.
+//! - **A lost run frees its job late.** The lease of a started run outlives its timeout, and the
+//!   core ends the run only [`LOST_GRACE`] after it saw the lease run out, by its own monotonic
+//!   clock. The scheduler of a run that goes on renews the lease within that time, so a jump of the
+//!   database clock does not start a second run beside it. What no lease can stop is code of the app
+//!   that works on after the job's timeout, also when the replica that called it stands still and
+//!   closes nothing: a later run may then overlap with that code, as after every timeout.
 //! - **Missed due times are recorded, not piled up**: a due time older than [`START_WINDOW`]
 //!   does not start; the newest one is recorded.
 //! - **The timeout** is the job's `timeout_seconds` (default [`DEFAULT_TIMEOUT`]). The runtime API
@@ -64,6 +75,7 @@ use crate::runtime::SecretValue;
 use crate::telemetry::SourceIdentity;
 use cron::Cron;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{DueJob, JobKey, JobRecord, JobStore, Marked, NewRun, OpenRun, PendingRecord, SyncJob};
@@ -94,6 +106,11 @@ pub const CONNECT_LIMIT: Duration = Duration::from_secs(40);
 /// What the lease of a started run has on top of the connect limit and the timeout: the requests
 /// that end the run.
 pub const LEASE_MARGIN: Duration = Duration::from_secs(60);
+/// What `alive` gives a started run at least, from now on.
+pub const ALIVE_LEASE: Duration = Duration::from_secs(180);
+/// How long the lease of a started run must have run out, by the monotonic clock of the core,
+/// before the run is lost: longer than two tries of `alive` take.
+pub const LOST_GRACE: Duration = Duration::from_secs(150);
 /// The life of the `Ruum-User` of a run.
 pub const JOB_USER_TOKEN_SECONDS: i64 = 60;
 /// The most runs one `claim` gives.
@@ -136,7 +153,7 @@ const PUBLISH_EVERY: Duration = Duration::from_secs(5);
 const _: () = assert!(CLAIM_LEASE.as_secs() > WAKE_LIMIT.as_secs() + 30);
 const _: () = assert!(CONNECT_LIMIT.as_secs() < JOB_USER_TOKEN_SECONDS as u64);
 
-/// The types of the routes `claim`, `start`, `alive` and `done`.
+/// The types of the routes `claim`, `start`, `address`, `alive` and `done`.
 pub mod wire {
     use super::*;
     use crate::apps::runtime_api::wire::SignedUserToken;
@@ -145,6 +162,7 @@ pub mod wire {
     /// The routes, under `runtime_api::wire::PREFIX`.
     pub const CLAIM: &str = "/jobs/claim";
     pub const START: &str = "/jobs/start";
+    pub const ADDRESS: &str = "/jobs/address";
     pub const ALIVE: &str = "/jobs/alive";
     pub const DONE: &str = "/jobs/done";
 
@@ -182,16 +200,26 @@ pub mod wire {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "state", rename_all = "snake_case")]
     pub enum StartAnswer {
-        /// Call the app now: the run counts as started.
+        /// The app is awake and the run counts as started: ask for the address and call it.
+        Ready { user_token: SignedUserToken },
+        /// The app wakes, or the workspace has its most sandboxes: ask again.
+        Wait { reason: NotStarted },
+        /// Do not call the app. The runtime API still sends `done`.
+        No { reason: NotStarted },
+    }
+
+    /// The answer of `POST /jobs/address` (a [`RunRef`]), good for one connection made at once.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum AddressAnswer {
         Ready {
             /// `None`: the core has no sandboxes (the runtime API uses a test upstream).
             #[serde(default, skip_serializing_if = "Option::is_none")]
             upstream_url: Option<String>,
-            user_token: SignedUserToken,
         },
-        /// The app wakes, or the workspace has its most sandboxes: ask again.
+        /// As [`StartAnswer::Wait`].
         Wait { reason: NotStarted },
-        /// Do not call the app. The runtime API still sends `done`.
+        /// Do not call the app (any more).
         No { reason: NotStarted },
     }
 
@@ -259,6 +287,11 @@ pub struct AppJobs {
     published: Cursor<TenantId>,
     /// There are new records.
     records: tokio::sync::Notify,
+    /// [`LOST_GRACE`]; tests set it shorter.
+    pub lost_grace: Duration,
+    /// The started runs whose lease has run out (the run and that lease), and since when this
+    /// process knows it.
+    lapsed: Mutex<HashMap<(Uuid, i64), tokio::time::Instant>>,
 }
 
 /// A place in a list that is walked in rounds.
@@ -292,7 +325,27 @@ impl AppJobs {
             claimed: Cursor::new(),
             published: Cursor::new(),
             records: tokio::sync::Notify::new(),
+            lost_grace: LOST_GRACE,
+            lapsed: Mutex::default(),
         })
+    }
+
+    /// Which of the started runs in `expired` (all that ran out now) did so [`Self::lost_grace`]
+    /// ago or longer. A renewed lease starts the time again.
+    fn lost(&self, expired: &[(JobKey, OpenRun)]) -> HashSet<Uuid> {
+        let now = tokio::time::Instant::now();
+        let mut lapsed = self.lapsed.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::mem::take(&mut *lapsed);
+        let mut lost = HashSet::new();
+        for (_, run) in expired.iter().filter(|(_, run)| run.started) {
+            let key = (run.id, run.lease);
+            let since = before.get(&key).copied().unwrap_or(now);
+            lapsed.insert(key, since);
+            if now.duration_since(since) >= self.lost_grace {
+                lost.insert(run.id);
+            }
+        }
+        lost
     }
 
     /// Whether `bearer` is the scheduler's credential (compared in constant time).
@@ -581,11 +634,16 @@ impl JobService {
         self.store()?.sync(tenant, app, id, &jobs).await
     }
 
-    /// Ends the runs whose lease ran out: a started one is lost. One that never started goes back
+    /// Ends the runs whose lease ran out: a started one is lost, after [`LOST_GRACE`]. One that never started goes back
     /// into the queue while its due time is young enough and still the newest one.
     async fn settle(&self, now: OffsetDateTime) -> Result<()> {
         let store = self.store()?;
-        for (key, run) in store.expired(SETTLES).await? {
+        let expired = store.expired(SETTLES).await?;
+        let lost = self.jobs()?.lost(&expired);
+        for (key, run) in expired {
+            if run.started && !lost.contains(&run.id) {
+                continue;
+            }
             let ended = async {
                 let young = now - run.slot <= START_WINDOW;
                 if !run.started && young && store.expire(&key, &run, now, None).await? {
@@ -718,28 +776,12 @@ impl JobService {
         let Some(timeout) = timeout else {
             return no(NotStarted::Gone);
         };
-        let upstream_url = match &self.s.sandboxes {
-            None => None,
-            Some(dir) => match dir
-                .upstream(&Self::upstream_query(r, open.deployment))
-                .await?
-            {
-                UpstreamAnswer::Ready { url } => Some(url),
-                UpstreamAnswer::Starting => {
-                    return Ok(StartAnswer::Wait {
-                        reason: NotStarted::Starting,
-                    });
-                }
-                UpstreamAnswer::OverLimit => {
-                    return Ok(StartAnswer::Wait {
-                        reason: NotStarted::OverLimit,
-                    });
-                }
-                UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => {
-                    return no(NotStarted::NotRunning);
-                }
-            },
-        };
+        match self.locate(r, open.deployment).await? {
+            // The address is not kept: `address` gives it when it is used.
+            AddressAnswer::Ready { .. } => {}
+            AddressAnswer::Wait { reason } => return Ok(StartAnswer::Wait { reason }),
+            AddressAnswer::No { reason } => return no(reason),
+        }
         let user_token = self.user_token(r).await?;
         // The wake took its time: does the deployment still serve? The Postgres store checks it
         // once more, under locks, in the transaction that starts the run.
@@ -749,13 +791,47 @@ impl JobService {
         // The last step: after it the run counts as started, also when the answer gets lost.
         let lease = CONNECT_LIMIT + timeout + LEASE_MARGIN;
         match store.mark_started(&key, r.run_id, lease).await? {
-            Marked::Yes => Ok(StartAnswer::Ready {
-                upstream_url,
-                user_token,
-            }),
+            Marked::Yes => Ok(StartAnswer::Ready { user_token }),
             Marked::NotClaimed => no(NotStarted::NotClaimed),
             Marked::Gone => no(NotStarted::Gone),
         }
+    }
+
+    /// `POST /jobs/address`: where the request of a started run goes now (see the module docs).
+    pub async fn address(&self, r: &RunRef) -> Result<AddressAnswer> {
+        let no = |reason| Ok(AddressAnswer::No { reason });
+        let open = self.store()?.run(&key_of_ref(r), r.run_id).await?;
+        let Some(open) = open.filter(|o| o.started) else {
+            return no(NotStarted::NotClaimed);
+        };
+        let caller = live_caller(r.tenant_id, r.app_id, open.deployment);
+        if self.runtime.serving(&caller).await?.is_none() {
+            return no(NotStarted::Gone);
+        }
+        self.locate(r, open.deployment).await
+    }
+
+    /// The address of the deployment's running instance, whose status the directory reads and
+    /// checks now; a sleeping one is woken.
+    async fn locate(&self, r: &RunRef, deployment: Uuid) -> Result<AddressAnswer> {
+        let Some(dir) = &self.s.sandboxes else {
+            return Ok(AddressAnswer::Ready { upstream_url: None });
+        };
+        let answer = dir.upstream(&Self::upstream_query(r, deployment)).await?;
+        Ok(match answer {
+            UpstreamAnswer::Ready { url } => AddressAnswer::Ready {
+                upstream_url: Some(url),
+            },
+            UpstreamAnswer::Starting => AddressAnswer::Wait {
+                reason: NotStarted::Starting,
+            },
+            UpstreamAnswer::OverLimit => AddressAnswer::Wait {
+                reason: NotStarted::OverLimit,
+            },
+            UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => AddressAnswer::No {
+                reason: NotStarted::NotRunning,
+            },
+        })
     }
 
     /// The `Ruum-User` of a run (`contracts/apps/user-token.schema.json`): the actor is the app
@@ -787,12 +863,16 @@ impl JobService {
     }
 
     /// `POST /jobs/alive`: a request for the sandbox of a started run, so that it does not scale to
-    /// zero while the app works on it. Whether the run is still open.
+    /// zero while the app works on it, and at least [`ALIVE_LEASE`] for the run from now on (also
+    /// when its lease ran out by a jump of the database clock). Whether the run is still open.
     pub async fn alive(&self, r: &RunRef) -> Result<bool> {
-        let open = self.store()?.run(&key_of_ref(r), r.run_id).await?;
-        let Some(open) = open.filter(|o| o.started && !o.expired) else {
+        let (store, key) = (self.store()?, key_of_ref(r));
+        let Some(open) = store.run(&key, r.run_id).await? else {
             return Ok(false);
         };
+        if !store.renew(&key, r.run_id, ALIVE_LEASE).await? {
+            return Ok(false);
+        }
         if let Some(dir) = &self.s.sandboxes {
             dir.upstream(&Self::upstream_query(r, open.deployment))
                 .await?;

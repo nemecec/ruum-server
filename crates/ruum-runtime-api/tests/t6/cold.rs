@@ -178,7 +178,7 @@ impl RuntimeDriver for SlowDriver {
 
 /// A port on 127.0.0.1 that nothing listens on: it refuses connections until its socket listens.
 /// The socket stays bound meanwhile, so no server of another test gets the port (card R-5).
-fn held_port() -> (u16, tokio::net::TcpSocket) {
+pub(super) fn held_port() -> (u16, tokio::net::TcpSocket) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
     (socket.local_addr().unwrap().port(), socket)
