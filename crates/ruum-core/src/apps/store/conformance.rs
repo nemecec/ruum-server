@@ -4212,6 +4212,7 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
         assert!(d.version_id.is_some(), "a release has an app version");
         (n, d.id)
     };
+    let log = crate::audit::memory::MemoryAuditLog::default();
     let bound = HealBound {
         window: std::time::Duration::from_secs(3600),
         max: 3,
@@ -4379,7 +4380,11 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
             .await
             .unwrap()
     );
-    assert!(!s.replace_image_digest(&second, &digest(3)).await.unwrap());
+    assert!(
+        !s.replace_image_digest(&second, &digest(3), &log)
+            .await
+            .unwrap()
+    );
     let live_claim = HealBound {
         lease: hour,
         ..no_wait
@@ -4451,22 +4456,34 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
     // Done: the release moves from the old digest to the new one, once, and only by the
     // rebuild that holds the claim.
     assert!(
-        s.replace_image_digest(&third, "sha256:nothex")
+        s.replace_image_digest(&third, "sha256:nothex", &log)
             .await
             .is_err()
     );
-    assert!(!s.replace_image_digest(&second, &digest(3)).await.unwrap());
+    assert!(
+        !s.replace_image_digest(&second, &digest(3), &log)
+            .await
+            .unwrap()
+    );
     let other_tenant = ImageHeal {
         tenant_id: b,
         ..third.clone()
     };
     assert!(
-        !s.replace_image_digest(&other_tenant, &digest(3))
+        !s.replace_image_digest(&other_tenant, &digest(3), &log)
             .await
             .unwrap()
     );
-    assert!(s.replace_image_digest(&third, &digest(3)).await.unwrap());
-    assert!(!s.replace_image_digest(&third, &digest(3)).await.unwrap());
+    assert!(
+        s.replace_image_digest(&third, &digest(3), &log)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.replace_image_digest(&third, &digest(3), &log)
+            .await
+            .unwrap()
+    );
     assert!(
         s.end_image_heal(
             a,
@@ -4560,6 +4577,103 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
         }
         other => panic!("source_gone stops later rebuilds, got {other:?}"),
     }
+}
+
+/// Card APP-HEAL (review 1): the move of a release to its rebuilt image is one entry in the
+/// audit log of its own tenant, with the app as actor and nobody behind it; a rebuild without
+/// its claim moves nothing and writes nothing. `audit` is where the store's entries are read.
+pub(crate) async fn a_rebuilt_image_is_in_the_audit_log(
+    h: &dyn Harness,
+    audit: &dyn crate::audit::AuditLog,
+) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let digest = |i: u8| format!("sha256:{}", format!("{i:x}").repeat(64));
+    let n = h.app_node(a, ua).await;
+    s.insert_app(&ctx(a, ua), app(n, &unique("healaudit")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+    d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+    d.image_digest = Some(digest(1));
+    let dep = s.insert_deployment(&ctx(a, ua), d).await.unwrap().id;
+    let entries = |t: TenantId, u: UserId| async move {
+        audit
+            .list(
+                &ctx(t, u),
+                crate::audit::AuditQuery {
+                    action: Some("app.image_".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .items
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    let bound = HealBound {
+        window: hour,
+        max: 5,
+        retry_after: std::time::Duration::ZERO,
+        lease: std::time::Duration::ZERO,
+    };
+    // The claim of the first rebuild ran out.
+    let HealBegin::Started(lost) = s
+        .begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), bound, 5)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    assert!(
+        !s.replace_image_digest(&lost, &digest(2), audit)
+            .await
+            .unwrap()
+    );
+    assert!(entries(a, ua).await.is_empty());
+    let held = HealBound {
+        lease: hour,
+        ..bound
+    };
+    let HealBegin::Started(heal) = s
+        .begin_image_heal(a, n, dep, HealTrigger::Command, &digest(1), held, 5)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    assert!(
+        s.replace_image_digest(&heal, &digest(2), audit)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.replace_image_digest(&heal, &digest(2), audit)
+            .await
+            .unwrap()
+    );
+    let got = entries(a, ua).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    let e = &got[0];
+    assert_eq!(e.action, "app.image_rebuilt");
+    assert_eq!(e.actor.actor.kind, crate::actor::PrincipalKind::App);
+    assert_eq!(e.actor.actor.id.0, n.0);
+    assert_eq!(e.actor.on_behalf_of, None);
+    assert_eq!(e.target_type.as_deref(), Some("node"));
+    assert_eq!(e.target_id, Some(n.to_string()));
+    assert_eq!(
+        e.data,
+        serde_json::json!({
+            "deployment_id": dep,
+            "rebuild_id": heal.id,
+            "old_digest": digest(1),
+            "new_digest": digest(2),
+            "trigger": "command",
+        })
+    );
+    assert!(entries(b, ub).await.is_empty());
 }
 
 /// The release of `app` of the tenant (its live deployment).
@@ -5200,6 +5314,42 @@ pub(crate) mod tests {
         approval_changes_carry_their_audit_entry(&h, &audit).await;
     }
 
+    #[tokio::test]
+    async fn memory_a_rebuilt_image_is_in_the_audit_log() {
+        let h = Mem(MemoryAppStore::new(None));
+        let audit = crate::audit::memory::MemoryAuditLog::default();
+        a_rebuilt_image_is_in_the_audit_log(&h, &audit).await;
+    }
+
+    /// Card APP-HEAL: when the memory store's audit record fails, the release keeps its image,
+    /// as the rollback of the Postgres transaction leaves it.
+    #[tokio::test]
+    async fn memory_a_failed_audit_record_keeps_the_old_image() {
+        let s = MemoryAppStore::new(None);
+        let (t, u, n) = (TenantId::new(), UserId::new(), NodeId::new());
+        let c = ctx(t, u);
+        s.insert_app(&c, app(n, "healfail")).await.unwrap().unwrap();
+        let digest = |i: &str| format!("sha256:{}", i.repeat(64));
+        let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+        d.image_digest = Some(digest("1"));
+        let dep = s.insert_deployment(&c, d).await.unwrap().id;
+        let bound = crate::apps::image_heal::heal_bound();
+        let HealBegin::Started(heal) = s
+            .begin_image_heal(t, n, dep, HealTrigger::Start, &digest("1"), bound, 5)
+            .await
+            .unwrap()
+        else {
+            panic!("a rebuild begins");
+        };
+        assert!(
+            s.replace_image_digest(&heal, &digest("2"), &FailingAudit)
+                .await
+                .is_err()
+        );
+        let now = s.get_deployment(t, n, dep).await.unwrap().unwrap();
+        assert_eq!(now.image_digest, Some(digest("1")));
+    }
+
     pub(crate) struct Pg {
         pub pool: sqlx::PgPool,
         pub store: PgAppStore,
@@ -5516,6 +5666,16 @@ pub(crate) mod tests {
             pool,
         };
         approval_changes_carry_their_audit_entry(&h, &audit).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_rebuilt_image_is_in_the_audit_log(pool: sqlx::PgPool) {
+        let audit = crate::audit::postgres::PgAuditLog::new(pool.clone());
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        a_rebuilt_image_is_in_the_audit_log(&h, &audit).await;
     }
 
     /// Card I-6 (review of I-6 1): an app in the trash serves nothing, so its live host gets no
@@ -6701,6 +6861,83 @@ pub(crate) mod tests {
                 .unwrap(),
             HealBegin::Started(_)
         ));
+    }
+
+    /// A rebuild whose claim ran out ends `source_gone` while another one begins (Kimi review 2
+    /// of APP-HEAL): the begin waits for that end and reads it, so no rebuild begins again and
+    /// the end is not lost.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_begin_waits_for_the_end_of_the_last_heal(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("healrace")))
+            .await
+            .unwrap()
+            .unwrap();
+        let old = format!("sha256:{}", "a".repeat(64));
+        let mut live = deployment(n, Environment::Live, DeploymentState::Live);
+        live.archive.chunks = Vec::new();
+        live.image_digest = Some(old.clone());
+        let row = store.insert_deployment(&c, live).await.unwrap();
+        let bound = crate::apps::image_heal::heal_bound();
+        let expired = HealBound {
+            lease: std::time::Duration::ZERO,
+            ..bound
+        };
+        let HealBegin::Started(first) = store
+            .begin_image_heal(t, n, row.id, HealTrigger::Start, &old, expired, 5)
+            .await
+            .unwrap()
+        else {
+            panic!("a rebuild begins");
+        };
+        // The end of the first rebuild, not committed yet (as `end_image_heal` writes it).
+        let mut end = pg_system(&pool).await;
+        sqlx::query(
+            "update app_image_heals set state = 'source_gone', reason = 'source_gone', \
+             ended_at = now() where tenant_id = $1 and id = $2 and claim_token = $3 \
+             and state = 'running'",
+        )
+        .bind(t)
+        .bind(first.id)
+        .bind(first.claim_token)
+        .execute(&mut *end)
+        .await
+        .unwrap();
+        let begin = {
+            let (store, old, id) = (PgAppStore::new(pool.clone()), old.clone(), row.id);
+            tokio::spawn(async move {
+                store
+                    .begin_image_heal(t, n, id, HealTrigger::Sweep, &old, bound, 5)
+                    .await
+            })
+        };
+        let mut waits = false;
+        for _ in 0..1000 {
+            waits = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(waits, "the begin waits for the end of the last rebuild");
+        end.commit().await.unwrap();
+        match begin.await.unwrap().unwrap() {
+            HealBegin::SourceGone(h) => assert_eq!(h.id, first.id),
+            other => panic!("source_gone is read, got {other:?}"),
+        }
+        let heals = store.image_heals(t, row.id).await.unwrap();
+        assert_eq!(heals.len(), 1);
+        assert_eq!(heals[0].state, HealState::SourceGone);
     }
 
     /// Every foreign key to `versions` is one that content maintenance knows, column by

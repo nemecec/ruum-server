@@ -428,6 +428,8 @@ pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
         secret_store,
         services.tenant_keys.clone(),
     ));
+    // The rebuild of a lost image is in the tenant's audit log (card APP-HEAL).
+    services.apps.set_heal_audit(services.audit.clone());
     Ok(())
 }
 
@@ -1716,6 +1718,18 @@ impl AppService {
             tenant_slug: t.slug,
             app_slug: slug,
         })
+    }
+
+    /// The live host of the app `row` under the apps domain (never a custom domain).
+    async fn live_host(&self, row: &AppRow) -> Result<String> {
+        let t = match self.deps.store.tenant_settings(row.tenant_id).await? {
+            Some(t) => t,
+            None => provisional_tenant(&self.deps.tenants.find(row.tenant_id).await?),
+        };
+        Ok(format!(
+            "{}.{}.{}",
+            row.slug, t.slug, self.deps.config.apps_domain
+        ))
     }
 
     /// The `App` answer of a web app node the caller sees.

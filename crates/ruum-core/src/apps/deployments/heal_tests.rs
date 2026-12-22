@@ -26,6 +26,22 @@ impl World {
             .unwrap()
     }
 
+    /// The entries of rebuilt images in the tenant's audit log.
+    async fn rebuilt_entries(&self) -> Vec<crate::audit::AuditEntry> {
+        self.s
+            .audit
+            .list(
+                &self.o(),
+                crate::audit::AuditQuery {
+                    action: Some("app.image_rebuilt".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .items
+    }
+
     /// The rebuilds of `deployment`, newest first, once the newest one ended (at most 5 s).
     async fn heals_ended(&self, deployment: Uuid) -> Vec<ImageHeal> {
         for _ in 0..500 {
@@ -118,6 +134,13 @@ async fn a_lost_live_image_is_rebuilt_from_the_stored_source() {
             .any(|i| i.digest == digest && i.deployment() == Some(live.id)),
         "the rebuilt image carries the release's tag"
     );
+    // The tenant's audit log names the change once, by the app.
+    let log = w.rebuilt_entries().await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].actor.actor.id.0, app.0);
+    assert_eq!(log[0].actor.on_behalf_of, None);
+    assert_eq!(log[0].data["deployment_id"], serde_json::json!(live.id));
+    assert_eq!(log[0].data["trigger"], "start");
     // Built from the same archive (the memory builder's digest is the archive's hash).
     assert_eq!(digest, lost);
     // Nothing more to do; a sweep keeps it.
@@ -558,4 +581,157 @@ async fn a_rebuild_without_its_claim_drains_its_push() {
             .unwrap(),
         "the late image of a purged app is deleted"
     );
+}
+
+/// An agent's approved rollback to a lost image (review 1 of APP-HEAL): the answer
+/// `image_rebuilding` does not use the approval, and the same call goes live once the image is
+/// back. The person approves once.
+#[tokio::test]
+async fn a_lost_image_does_not_use_an_agents_approval() {
+    const URL: &str = "https://app.ruum.test";
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let first = w.live_row(app).await;
+    let v2 = w.server_preview(app, "v2").await;
+    w.publish(&w.m(), app, v2.id).await.unwrap();
+    let second = w.live_row(app).await;
+    let agent = w.agent(Role::Edit).await;
+    let Published::ApprovalRequired(v) = w.publish(&agent, app, first.id).await.unwrap() else {
+        panic!("an agent's rollback waits for a person");
+    };
+    let id: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
+    let approve = serde_json::from_value(serde_json::json!({ "decision": "approve" })).unwrap();
+    w.s.apps
+        .decide_approval(&w.s, &w.o(), app, id, approve, URL)
+        .await
+        .unwrap();
+    lose(&registry, &first).await;
+    let go = || {
+        w.s.apps.publish_deployment(
+            &agent,
+            app,
+            first.id,
+            PublishDeployment {
+                approval_id: Some(id),
+                force: false,
+            },
+            URL,
+        )
+    };
+    let status = || async {
+        w.s.apps
+            .store()
+            .get_approval(t, app, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let e = go().await.unwrap_err().to_api();
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert_eq!(e.details.unwrap()["reason"], "image_rebuilding");
+    assert!(e.retry_after.is_some());
+    assert_eq!(status().await, "approved");
+    assert_eq!(w.live_row(app).await.id, second.id);
+    let heals = w.heals_ended(first.id).await;
+    assert_eq!(heals[0].state, HealState::Done, "{:?}", heals[0]);
+    assert!(matches!(go().await.unwrap(), Published::Live(_)));
+    assert_eq!(status().await, "used");
+    assert_ne!(w.live_row(app).await.id, second.id);
+}
+
+/// A start that read the release just before its rebuild ended: the release names another
+/// image now, so the app is starting, not down.
+#[tokio::test]
+async fn a_start_just_before_the_end_of_a_rebuild_is_told_to_read_again() {
+    let (w, registry) = image_world(roomy()).await;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let before = w.live_row(app).await;
+    lose(&registry, &before).await;
+    registry.push(
+        &WorkloadIdentity {
+            tenant: before.tenant_id,
+            app,
+            deployment: before.id,
+            environment: crate::runtime::Environment::Live,
+        },
+        &OciDigest::of(b"another image"),
+    );
+    w.s.apps
+        .heal_image_now(&before, HealTrigger::Start)
+        .await
+        .expect("a rebuild begins");
+    assert_eq!(
+        w.s.apps
+            .request_image_heal(&before, HealTrigger::Start)
+            .await,
+        HealAnswer::Moved
+    );
+    assert_eq!(
+        (w.s.apps.image_lost_hook())(before.clone()).await,
+        crate::apps::sandboxes::ImageLostAnswer::Rebuilding
+    );
+}
+
+/// The staging check's drop deletes nothing when the host is not the app's, or when the stored
+/// source could not bring the image back; else it deletes the live image, which is rebuilt.
+#[tokio::test]
+async fn the_check_drops_only_an_image_that_can_come_back() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let digest = OciDigest::parse(live.image_digest.as_deref().unwrap()).unwrap();
+    let repo = ImageRepo { tenant: t, app };
+    let held = || async {
+        ImageRegistry::contains(&*registry, repo, &digest)
+            .await
+            .unwrap()
+    };
+    let row = w.s.apps.store().get_app(t, app).await.unwrap().unwrap();
+    let host = w.s.apps.live_host(&row).await.unwrap();
+    assert!(host.starts_with(&format!("{}.", row.slug)), "{host}");
+    let other = host.replacen("greeter", "other", 1);
+    assert_ne!(other, host);
+    assert!(
+        w.s.apps
+            .drop_live_image_for_check(t, app, &other)
+            .await
+            .is_err()
+    );
+    assert!(held().await, "another app's host deletes nothing");
+    let dropped =
+        w.s.apps
+            .drop_live_image_for_check(t, app, &host)
+            .await
+            .unwrap();
+    assert_eq!(dropped.deployment, live.id);
+    assert_eq!(dropped.digest, digest.to_string());
+    assert!(!held().await);
+    let healed = w.s.apps.heal_live_image_now(t, app).await.unwrap();
+    assert!(matches!(healed, Ok(HealOutcome::Done { .. })), "{healed:?}");
+    assert!(held().await);
+    // The stored source is damaged: the only copy of the image stays.
+    let m = crate::blobs::Manifest::decode(
+        crate::blobs::ManifestFormat::ChunksV1,
+        &live.archive.chunks,
+    )
+    .unwrap();
+    for c in &m.chunks {
+        w.s.blobs.delete_chunk(t, c.hash).await.unwrap();
+    }
+    assert!(
+        w.s.apps
+            .drop_live_image_for_check(t, app, &host)
+            .await
+            .is_err()
+    );
+    assert!(held().await, "an image that cannot come back is kept");
 }

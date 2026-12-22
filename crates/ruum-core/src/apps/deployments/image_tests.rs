@@ -465,6 +465,11 @@ async fn erasure_deletes_the_repository_of_an_app_and_of_a_tenant() {
     let r = w.s.apps.sweep_images(ghost).await.unwrap();
     assert_eq!((r.erased, r.failed), (2, 0), "{r:?}");
     assert_eq!(ghosts(), 0);
+    // Not proven by the run that deleted them, but by a later one that finds none (card
+    // APP-HEAL).
+    assert!(r.unsettled, "{r:?}");
+    let r = w.s.apps.sweep_images(ghost).await.unwrap();
+    assert!(!r.unsettled, "{r:?}");
     assert!(
         has(&registry, t, stays, &kept_digest),
         "a live tenant lost an image"

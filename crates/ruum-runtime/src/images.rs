@@ -21,11 +21,15 @@
 //! Every answer is read under a cap. A manifest is immutable under its digest, and a tag is
 //! never moved (the push user may create, not update), so the parsed manifests are cached
 //! ([`CACHE_ENTRIES`], cleared when full): a measure of all tenants reads each manifest once.
+//! One case makes a cached tag stale: another server deletes the image, and a rebuild of the
+//! release pushes a new one under the same tag (card APP-HEAL). So
+//! [`ImageRegistry::tagged_by`] always asks the registry, and a digest that the registry no
+//! longer has takes the cached tags that named it with it.
 
 use crate::builder::registry::{DOCKER_LIST, DOCKER_MANIFEST, OCI_INDEX, OCI_MANIFEST};
 use async_trait::async_trait;
 use bytes::Bytes;
-use ruum_core::runtime::images::{ImageBlob, ImageRegistry, ImageRepo, StoredImage};
+use ruum_core::runtime::images::{ImageBlob, ImageRegistry, ImageRepo, StoredImage, image_tag};
 use ruum_core::runtime::{OciDigest, RuntimeError, SecretValue};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -424,7 +428,7 @@ impl RegistryImages {
                 self.cache
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .remove(&key);
+                    .retain(|k, i| k != &key && !(k.0 == name && i.digest.as_str() == reference));
                 return Ok(None);
             }
             return Err(unavailable("manifest", status));
@@ -532,6 +536,15 @@ impl ImageRegistry for RegistryImages {
             }
         }
         Ok(out)
+    }
+
+    async fn tagged_by(
+        &self,
+        repo: ImageRepo,
+        deployment: uuid::Uuid,
+    ) -> Result<Option<StoredImage>, RuntimeError> {
+        let tag = image_tag(deployment);
+        self.manifest(repo, &tag, Some(&tag), true).await
     }
 
     async fn image(

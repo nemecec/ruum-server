@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     let mut storage_check = false;
     let mut erasure = None;
     let mut registry_sweep: Option<Option<ruum_core::TenantId>> = None;
-    let mut image_heal: Option<(ruum_core::TenantId, ruum_core::NodeId, bool)> = None;
+    let mut image_heal: Option<(ruum_core::TenantId, ruum_core::NodeId, Option<String>)> = None;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
@@ -85,15 +85,16 @@ async fn main() -> anyhow::Result<()> {
             registry_sweep = Some(Some(tenant.parse::<ruum_core::TenantId>()?));
         }
         // The rebuild of an app's lost live image now (card APP-HEAL), or, for the staging
-        // check only, the delete of that image and the stop of its instances.
+        // check only, the delete of that image and the stop of its instances (the live host of
+        // the app is named too, so mixed arguments delete nothing).
         [cmd, tenant, app] if cmd == "image-heal" => {
-            image_heal = Some((tenant.parse()?, app.parse()?, false));
+            image_heal = Some((tenant.parse()?, app.parse()?, None));
         }
-        [cmd, tenant, app, flag] if cmd == "image-heal" && flag == "--drop-for-check" => {
-            image_heal = Some((tenant.parse()?, app.parse()?, true));
+        [cmd, tenant, app, flag, host] if cmd == "image-heal" && flag == "--drop-for-check" => {
+            image_heal = Some((tenant.parse()?, app.parse()?, Some(host.clone())));
         }
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check]]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>] | image-heal <tenant> <app> [--drop-for-check <host>]]"
         ),
     }
     if storage_check {
@@ -159,10 +160,14 @@ async fn main() -> anyhow::Result<()> {
         );
         // This process ends with the command: no rebuild in the background.
         services.apps.pause_background_heals();
-        if drop {
-            let digest = services.apps.drop_live_image_for_check(tenant, app).await?;
+        if let Some(host) = drop {
+            let d = services
+                .apps
+                .drop_live_image_for_check(tenant, app, &host)
+                .await?;
             println!(
-                "deleted the live image {digest} and stopped its instances; the next request rebuilds it"
+                "deleted the live image {} of deployment {} and stopped its instances; the next request rebuilds it",
+                d.digest, d.deployment
             );
             return Ok(());
         }
@@ -202,6 +207,12 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(
             r.failed == 0 && r.delete_failed == 0,
             "the sweep of some tenants or images failed (see the log)"
+        );
+        // The erasure of a deleted tenant (card APP-HEAL): a build that ran at the deletion may
+        // still push, so a run that deleted something is no proof.
+        anyhow::ensure!(
+            !r.unsettled,
+            "the images are deleted, but the erasure is not proven yet: a build that still runs may push again. Run this command again 2 hours after the deletion of the tenant; the erasure is proven when that run deletes nothing"
         );
         return Ok(());
     }

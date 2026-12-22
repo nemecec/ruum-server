@@ -162,15 +162,32 @@ pub type SecretChanges =
     Arc<dyn Fn(TenantId, crate::ids::NodeId) -> BoxFuture<'static, Option<i64>> + Send + Sync>;
 
 /// Called when a start of a deployment failed with `image_not_found` (card APP-HEAL,
-/// [`crate::apps::AppService::image_lost_hook`]): true while the platform rebuilds the image,
-/// so the directory answers `starting` (the gateway's starting page, which no automatic
-/// rollback counts) instead of `not_running`, and starts nothing for the key during
-/// [`HEALING_CACHE`].
-pub type ImageLost = Arc<dyn Fn(DeploymentRow) -> BoxFuture<'static, bool> + Send + Sync>;
+/// [`crate::apps::AppService::image_lost_hook`]).
+pub type ImageLost =
+    Arc<dyn Fn(DeploymentRow) -> BoxFuture<'static, ImageLostAnswer> + Send + Sync>;
+
+/// The answer of [`ImageLost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageLostAnswer {
+    /// The platform rebuilds the image: the directory answers `starting` (the gateway's
+    /// starting page, which no automatic rollback counts) instead of `not_running`, and starts
+    /// nothing for the key during [`HEALING_CACHE`].
+    Rebuilding,
+    /// No rebuild runs: `not_running`. For this time the directory answers so without a start,
+    /// the registry or the store's rebuilds, unless the deployment names another image: the
+    /// requests of visitors for an app that cannot start cost next to nothing (Kimi review 2 of
+    /// APP-HEAL).
+    NotRunning(Duration),
+}
 
 /// How long a process answers `starting` for a key whose image is being rebuilt without trying
 /// a start again (card APP-HEAL): the gateway asks again and again while it holds a request.
 pub const HEALING_CACHE: Duration = Duration::from_secs(5);
+
+/// How long a process answers `not_running` for a deployment whose image is lost and is not
+/// rebuilt now (its source is gone, the bound is used, a rebuild failed a short time ago)
+/// without asking again (card APP-HEAL).
+pub const LOST_IMAGE_CACHE: Duration = Duration::from_secs(60);
 
 /// Whether a manifest runs in a sandbox: a `runtime` that is not `static`.
 pub fn is_sandbox(manifest: Option<&Value>) -> bool {
@@ -350,6 +367,9 @@ struct Slot {
     /// Until when this process answers `starting` for the key while its image is rebuilt
     /// ([`HEALING_CACHE`], card APP-HEAL).
     healing_until: Option<tokio::time::Instant>,
+    /// Until when this process answers `not_running` for the key while its deployment names
+    /// this image, which is lost and not rebuilt now ([`ImageLostAnswer::NotRunning`]).
+    lost_until: Option<(tokio::time::Instant, Option<String>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -704,6 +724,10 @@ impl SandboxDirectory {
             if matches!(action, Action::Start(_)) && self.inner.healing(&key) {
                 return Ok(UpstreamAnswer::Starting);
             }
+            // Its image is lost and not rebuilt now: nothing is asked until the cache ends.
+            if matches!(action, Action::Start(_)) && self.inner.lost(&key, &row) {
+                return Ok(UpstreamAnswer::NotRunning);
+            }
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
                 continue;
             };
@@ -977,6 +1001,27 @@ impl Inner {
         slots.entry(*key).or_default().healing_until =
             Some(tokio::time::Instant::now() + HEALING_CACHE);
         Flight::Healing
+    }
+
+    /// Whether the image that `row` names is lost and not rebuilt, as this process last heard
+    /// ([`ImageLostAnswer::NotRunning`], card APP-HEAL).
+    fn lost(&self, key: &Key, row: &DeploymentRow) -> bool {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        slots
+            .get(key)
+            .and_then(|s| s.lost_until.as_ref())
+            .is_some_and(|(t, image)| {
+                *t > tokio::time::Instant::now() && *image == row.image_digest
+            })
+    }
+
+    fn note_lost(&self, key: &Key, row: &DeploymentRow, retry: Duration) -> Flight {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        slots.entry(*key).or_default().lost_until = Some((
+            tokio::time::Instant::now() + retry,
+            row.image_digest.clone(),
+        ));
+        Flight::NotRunning
     }
 
     /// Whether the key was refused by the workspace limit within [`OVER_LIMIT_CACHE`].
@@ -1332,9 +1377,12 @@ impl Inner {
                 // hook checks the registry itself before anything begins.
                 if matches!(e, RuntimeError::ImageNotFound { .. })
                     && let Some(lost) = &self.image_lost
-                    && lost(row.clone()).await
                 {
-                    return (self.note_healing(&key), None);
+                    let out = match lost(row.clone()).await {
+                        ImageLostAnswer::Rebuilding => self.note_healing(&key),
+                        ImageLostAnswer::NotRunning(retry) => self.note_lost(&key, row, retry),
+                    };
+                    return (out, None);
                 }
                 return (Flight::NotRunning, None);
             }
@@ -2263,7 +2311,7 @@ mod tests {
                 .unwrap()
         );
         let asked = Arc::new(AtomicUsize::new(0));
-        let hook = |rebuilds: bool| -> ImageLost {
+        let hook = |answer: ImageLostAnswer| -> ImageLost {
             let asked = asked.clone();
             let want = row.id;
             Arc::new(move |r: DeploymentRow| {
@@ -2272,7 +2320,7 @@ mod tests {
                     "the hook gets the deployment whose start failed"
                 );
                 asked.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move { rebuilds })
+                Box::pin(async move { answer })
             })
         };
         // Without a hook: not running.
@@ -2282,19 +2330,47 @@ mod tests {
             plain.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
             UpstreamAnswer::NotRunning
         );
-        // A hook that rebuilds nothing: not running, asked once per start.
+        // A hook that rebuilds nothing: not running. The next requests start nothing and ask
+        // nothing until its time ends.
+        let retry = Duration::from_millis(500);
         let none = w
             .directory(Some(counting_spec(calls.clone())))
-            .with_image_lost(hook(false));
+            .with_image_lost(hook(ImageLostAnswer::NotRunning(retry)));
+        let starts = w.driver.starts.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(
+                none.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
+                UpstreamAnswer::NotRunning
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(w.driver.starts.load(Ordering::SeqCst), starts + 1);
+        tokio::time::sleep(retry + Duration::from_millis(50)).await;
         assert_eq!(
             none.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
             UpstreamAnswer::NotRunning
         );
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // The answer holds for the image it was about: a deployment that names another image is
+        // tried at once.
+        let named = |image: &str| {
+            let mut r = row.clone();
+            r.image_digest = Some(image.to_owned());
+            r
+        };
+        let (key, old, new) = (
+            (row.tenant_id, row.id, Environment::Live),
+            named("sha256:old"),
+            named("sha256:new"),
+        );
+        none.inner.note_lost(&key, &old, Duration::from_secs(60));
+        assert!(none.inner.lost(&key, &old));
+        assert!(!none.inner.lost(&key, &new));
+        asked.store(1, Ordering::SeqCst);
         // A hook that rebuilds: starting, and the next requests within the cache start nothing.
         let healing = w
             .directory(Some(counting_spec(calls.clone())))
-            .with_image_lost(hook(true));
+            .with_image_lost(hook(ImageLostAnswer::Rebuilding));
         assert_eq!(
             healing.upstream(&query(&row, AppEnv::Live)).await.unwrap(),
             UpstreamAnswer::Starting
@@ -2345,7 +2421,7 @@ mod tests {
                 let asked = asked.clone();
                 Arc::new(move |_| {
                     asked.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async { true })
+                    Box::pin(async { ImageLostAnswer::Rebuilding })
                 })
             };
             let first = w
