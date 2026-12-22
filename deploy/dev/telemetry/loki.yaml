@@ -54,6 +54,10 @@ compactor:
   retention_enabled: true
   retention_delete_delay: 1h
   delete_request_store: filesystem
+  # The core asks for the deletion of a tenant's records at the end of the plan's days (backlog
+  # T-323). By default Loki waits 24 hours, so that somebody can take a request back; the notice of
+  # an app promises the plan's days, so it does not wait here.
+  delete_request_cancel_period: 10m
 
 ruler:
   enable_api: false

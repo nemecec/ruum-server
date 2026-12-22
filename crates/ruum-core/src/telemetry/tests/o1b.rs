@@ -1886,7 +1886,10 @@ async fn a_deletion_of_old_logs_asks_loki_and_reports_a_refusal() {
     assert!(store.expire_logs(tenant, before).await.is_err());
     let first = paths.lock().unwrap()[0].clone();
     assert!(first.starts_with("/loki/api/v1/delete?query="), "{first}");
-    assert!(first.ends_with("&start=1&end=1800000000"), "{first}");
+    assert!(
+        first.ends_with("&start=1000000000&end=1800000000"),
+        "{first}"
+    );
 }
 
 /// Kimi run 13 finding 2: a store answer over the read cap is refused, whether it declares
