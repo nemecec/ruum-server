@@ -1182,8 +1182,11 @@ fn splits_a_string(engine: EngineKind, sig: &[&Token], depth: u8) -> bool {
         return true;
     }
     sig.iter().filter_map(|t| text_of(t)).any(|text| {
-        // Text that is no SQL (`it's`) or lies too deep: a quote, a line break and a quote.
+        // Text that is no SQL (`it's`): what Postgres accepts between two parts, which is white
+        // space with a line break and `--` comments, and never a block comment.
         let looks_split = || {
+            // Postgres ends a line at a carriage return too.
+            let text = text.replace('\r', "\n");
             let parts: Vec<&str> = text.split('\'').collect();
             parts[1..parts.len() - 1].iter().any(|between| {
                 between.contains('\n')
@@ -1195,8 +1198,9 @@ fn splits_a_string(engine: EngineKind, sig: &[&Token], depth: u8) -> bool {
         if !text.contains('\'') {
             return false;
         }
+        // Too deep to follow: no migration needs a string on this level.
         if depth == 0 {
-            return looks_split();
+            return true;
         }
         match Tokenizer::new(&*dialect(engine), &text)
             .with_unescape(false)
@@ -1856,6 +1860,8 @@ mod migration_tests {
              'select prosrc from pg_'\n'proc'; end $$",
             "do 'begin create function f() returns setof text language sql as \
              ''select prosrc from pg_''\n''proc''; end'",
+            // Strings on the fifth level are not followed (Kimi review, round 3).
+            "do $a$ $b$ $c$ $d$ $e$ select 'x' $e$ $d$ $c$ $b$ $a$",
         ] {
             refused(up);
         }
