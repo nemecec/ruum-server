@@ -332,12 +332,28 @@ impl SiteIndex {
         Ok(image)
     }
 
+    /// The file with this name, else one whose name is the same text composed in another way: an
+    /// archive made on macOS can hold `ö` as `o` and a combining mark, and the page's link has the
+    /// one letter (card GATEWAY-3).
+    fn find(&self, name: &str) -> Option<(&String, &IndexEntry)> {
+        use unicode_normalization::UnicodeNormalization as _;
+        if let Some(found) = self.files.get_key_value(name) {
+            return Some(found);
+        }
+        if name.is_ascii() {
+            return None;
+        }
+        let same = |k: &str| !k.is_ascii() && k.nfc().eq(name.nfc());
+        self.files.iter().find(|(k, _)| same(k))
+    }
+
     /// The entry for a request path (already checked by [`request_path`], without the leading
     /// `/`; empty for the site root): an exact match, then `<path>/index.html`, then
-    /// `spa_fallback` when `navigation` is true. `None` is the gateway's own `404`.
+    /// `spa_fallback` when `navigation` is true. `None` is the gateway's own `404`. A match may
+    /// differ in how its letters are composed ([`SiteIndex::find`]).
     pub fn resolve(&self, path: &str, navigation: bool) -> Option<(&str, &IndexEntry)> {
         if !path.is_empty()
-            && let Some((k, e)) = self.files.get_key_value(path)
+            && let Some((k, e)) = self.find(path)
         {
             return Some((k.as_str(), e));
         }
@@ -346,7 +362,7 @@ impl SiteIndex {
         } else {
             format!("{}/index.html", path.trim_end_matches('/'))
         };
-        if let Some((k, e)) = self.files.get_key_value(&index) {
+        if let Some((k, e)) = self.find(&index) {
             return Some((k.as_str(), e));
         }
         if navigation
@@ -381,6 +397,29 @@ pub fn request_path(raw: &str) -> Option<&str> {
         return None;
     }
     Some(p)
+}
+
+/// The path of a request with its percent encoding decoded, once (card GATEWAY-3): browsers send
+/// `/k%C3%B6%C3%B6k.jpg` for the file `köök.jpg`. `None` for a bad `%` form, an encoded `/` (it
+/// would look like a separator afterwards), and bytes that are not UTF-8. The caller checks the
+/// result with [`request_path`], which refuses what else an encoding can hide: dot segments,
+/// `\`, control bytes, and a `%` (an encoding inside an encoding).
+pub fn decode_path(raw: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut digit = || char::from(bytes.next()?).to_digit(16);
+        let decoded = u8::try_from(digit()? * 16 + digit()?).ok()?;
+        if decoded == b'/' {
+            return None;
+        }
+        out.push(decoded);
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The media type of a file name (by its extension; `application/octet-stream` otherwise).
@@ -1797,6 +1836,56 @@ mod tests {
             LegacyReport::default()
         );
         assert!(none.legacy_tenants().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn paths_are_decoded_once_and_strictly() {
+        for (raw, want) in [
+            ("/", "/"),
+            ("/pildid/k%C3%B6%c3%b6k.jpg", "/pildid/köök.jpg"),
+            ("/Hinnakiri%202027.pdf", "/Hinnakiri 2027.pdf"),
+            ("/köök", "/köök"),
+            ("/a+b", "/a+b"),
+        ] {
+            assert_eq!(decode_path(raw).as_deref(), Some(want), "{raw}");
+            assert!(request_path(want).is_some(), "{want}");
+        }
+        for bad in [
+            "/%", "/%2", "/%zz", "/%+1", "/a%2Fb", "/a%2fb", "/%C3", "/%FF",
+        ] {
+            assert_eq!(decode_path(bad), None, "{bad}");
+        }
+        // Decoded, and then refused by the path check.
+        for bad in [
+            "/%2e%2E/x",
+            "/a%5cb",
+            "/a%00",
+            "/a%7F",
+            "/%252e%252e/x",
+            "/100%25",
+        ] {
+            let path = decode_path(bad).unwrap();
+            assert_eq!(request_path(&path), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_however_its_letters_are_composed() {
+        let (one, two) = ("ko\u{308}o\u{308}k", "\u{f6}");
+        let file = |p: String| (p, Bytes::from_static(b"x"));
+        let list = static_files(&[
+            file(format!("{one}/index.html")),
+            file(format!("{two}.txt")),
+            file("o\u{308}.txt".into()),
+        ]);
+        let index = SiteIndex::of(&StaticImage::new(list), None);
+        let name = |p: &str| index.resolve(p, false).map(|(k, _)| k.to_string());
+        assert_eq!(name("köök/"), Some(format!("{one}/index.html")));
+        assert_eq!(name("köök/index.html"), Some(format!("{one}/index.html")));
+        // The exact name first.
+        assert_eq!(name("\u{f6}.txt").as_deref(), Some("\u{f6}.txt"));
+        assert_eq!(name("o\u{308}.txt").as_deref(), Some("o\u{308}.txt"));
+        assert_eq!(name("kook/"), None);
     }
 
     #[test]

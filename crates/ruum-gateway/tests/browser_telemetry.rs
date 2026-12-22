@@ -737,6 +737,7 @@ async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
             report_widget_enabled: true,
             ..Default::default()
         },
+        default_reports: true,
         ..Opts::default()
     })
     .await

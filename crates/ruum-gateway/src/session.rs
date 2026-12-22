@@ -3,14 +3,18 @@
 //!
 //! - `GET /.ruum/v1/auth/start?return_to=<path>`: `return_to` must be a path on this origin
 //!   ([`valid_return_to`]; `//host`, a scheme, a backslash or a control byte is `400`). The gateway
-//!   seals a state (the host, `return_to`, a nonce, the tenant, the app and the deployment the
+//!   seals a state (the host, `return_to`, the hash of a nonce, the tenant, the app and the deployment the
 //!   host resolves to; 10 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
 //!   the platform's `loginStart` with the app audience.
 //! - `GET /.ruum/v1/auth/callback?code&state`: the state must open, name this host and the app
 //!   (and the preview) the host resolves to now, and carry the nonce of the browser's
 //!   `__Host-ruum_auth`; then the core redeems the code once. The answer sets `__Host-ruum_app`
 //!   (a random session secret, never a token; 12 hours) and redirects to `return_to`. Anything
-//!   else is `400` and sets no session.
+//!   else is `400` and sets no session, and **spends the code** (card GATEWAY-3): app code runs on
+//!   this origin and could read the address of a refused callback in a window that it opened, and
+//!   use the code with a nonce of its own. Every answer cuts such a window off
+//!   (`Cross-Origin-Opener-Policy`), and `crate::paths` keeps service workers away from this
+//!   path.
 //! - `POST /.ruum/v1/auth/logout`: ends the session in the core (`204`).
 //!
 //! Every cookie of the gateway is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
@@ -127,6 +131,12 @@ pub async fn gateway_path(
     }
 }
 
+/// What the state holds of a nonce. The app's pages can read a state, so not the nonce itself: with
+/// it a code could be used in another browser.
+fn nonce_hash(nonce: &str) -> String {
+    URL_SAFE_NO_PAD.encode(credential_key(&format!("ruum-auth-nonce\0{nonce}")))
+}
+
 fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     let q = query(uri);
     let return_to = q.get("return_to").map(String::as_str).unwrap_or("/");
@@ -137,7 +147,7 @@ fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     let state = json!({
         "host": site.name,
         "rt": return_to,
-        "n": nonce,
+        "nh": nonce_hash(&nonce),
         "t": site.resolved.tenant_id,
         "a": site.resolved.app_id,
         "d": site.resolved.deployment_id,
@@ -167,7 +177,63 @@ fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     r
 }
 
+/// `return_to` of a callback whose state opens, is for this site and carries the hash of the nonce of
+/// this browser.
+fn checked_state(gw: &Gateway, site: &Site, state: &str, headers: &HeaderMap) -> Option<String> {
+    let v = gw.tokens.open(state)?;
+    let same_app = v["host"] == site.name.as_str()
+        && v["t"] == json!(site.resolved.tenant_id)
+        && v["a"] == json!(site.resolved.app_id)
+        && (site.info.environment == AppEnv::Live || v["d"] == json!(site.resolved.deployment_id));
+    let nonce_ok = match (v["nh"].as_str(), gateway_cookie(headers, AUTH_COOKIE)) {
+        (Some(h), Some(c)) => {
+            ruum_core::identity::secret::constant_time_eq(h.as_bytes(), nonce_hash(&c).as_bytes())
+        }
+        _ => false,
+    };
+    if !same_app || !nonce_ok {
+        return None;
+    }
+    v["rt"]
+        .as_str()
+        .filter(|r| valid_return_to(r))
+        .map(str::to_string)
+}
+
+/// Spends the code of a refused callback: the core marks a code as used on its first try, also
+/// with a state that does not match.
+async fn spend_code(gw: &Gateway, site: &Site, code: &str) {
+    if !is_random_value(code) {
+        return;
+    }
+    let spent = gw
+        .core
+        .redeem(&RedeemRequest {
+            binding: site.binding,
+            code: code.to_string(),
+            state: random_value(),
+        })
+        .await;
+    if let Err(e) = spent {
+        tracing::warn!(target: "ruum::gateway", error = %e, "the code of a refused sign-in was not spent");
+    }
+}
+
 async fn callback(
+    gw: &Gateway,
+    site: &Site,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Response {
+    let mut r = finish_sign_in(gw, site, uri, headers).await;
+    r.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    r
+}
+
+async fn finish_sign_in(
     gw: &Gateway,
     site: &Site,
     uri: &axum::http::Uri,
@@ -179,28 +245,16 @@ async fn callback(
         r
     };
     let q = query(uri);
-    let (Some(code), Some(state)) = (q.get("code"), q.get("state")) else {
+    let Some(code) = q.get("code") else {
         return refuse();
     };
-    let Some(v) = gw.tokens.open(state) else {
+    let checked = q
+        .get("state")
+        .and_then(|state| Some((state, checked_state(gw, site, state, headers)?)));
+    let Some((state, return_to)) = checked else {
+        spend_code(gw, site, code).await;
         return refuse();
     };
-    let same_app = v["host"] == site.name.as_str()
-        && v["t"] == json!(site.resolved.tenant_id)
-        && v["a"] == json!(site.resolved.app_id)
-        && (site.info.environment == AppEnv::Live || v["d"] == json!(site.resolved.deployment_id));
-    let nonce_ok = match (v["n"].as_str(), gateway_cookie(headers, AUTH_COOKIE)) {
-        (Some(n), Some(c)) => {
-            ruum_core::identity::secret::constant_time_eq(n.as_bytes(), c.as_bytes())
-        }
-        _ => false,
-    };
-    let Some(return_to) = v["rt"].as_str().filter(|r| valid_return_to(r)) else {
-        return refuse();
-    };
-    if !same_app || !nonce_ok {
-        return refuse();
-    }
     let redeemed = gw
         .core
         .redeem(&RedeemRequest {
@@ -217,7 +271,7 @@ async fn callback(
             return pages::unavailable(site.look());
         }
     };
-    let mut r = redirect(return_to);
+    let mut r = redirect(&return_to);
     add_cookie(
         &mut r,
         &set_cookie(APP_COOKIE, &session.session, Some(session.max_age)),
@@ -620,7 +674,7 @@ mod tests {
         assert!(!c.to_ascii_lowercase().contains("domain"));
         for n in [APP_COOKIE, VISIT_COOKIE, AUTH_COOKIE] {
             assert!(n.starts_with("__Host-ruum"));
-            assert!(crate::proxy::gateway_cookie_name(n));
+            assert!(crate::proxy::gateway_cookie_name(n.as_bytes()));
         }
     }
 

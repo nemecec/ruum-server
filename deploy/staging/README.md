@@ -1534,13 +1534,17 @@ Before turning the widget on for a test app on staging:
    windows (migration 0045) and the visit map (migration 0046: the traces and raw-copy locators
    of a visit) are shared by every gateway replica. `ops/report-replicas-check.sh` checks the
    handoff across the two pods in `status.sh --checks` (with `STG_SMOKE_REPORT_HOST` in
-   `secrets.env`, the host of a public live app). `ops/report-edge-check.sh` (backlog T-348) checks
+   `secrets.env`, the host of a public live app that takes reports, see 4). `ops/report-edge-check.sh` (backlog T-348) checks
    there that the edge gives the gateway each reporter's address, so anonymous reporters do not
    share one limit.
 3. **Enable the chart switch:** deploy with `reports.widgetEnabled: true` in the values file
    (sets `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`).
-4. **Check the widget setting of the test app:** `report_widget.enabled` (default `true`) in the
-   app's **Settings** tab (`updateAppSettings`).
+4. **Check the report setting of the test app:** `report_widget.enabled` in the app's **Settings**
+   tab (`updateAppSettings`): on for a platform app by default, **off for a public app** until a
+   person turns it on. With it off the gateway answers the handoff with `404`, whatever the chart
+   switch says (card GATEWAY-3). So the app of `STG_SMOKE_REPORT_HOST` needs it on, or
+   `ops/report-replicas-check.sh` and `ops/report-edge-check.sh` fail. The chart switch hides the
+   button only.
 5. **Turn it back off** after the test by deploying with `reports.widgetEnabled: false`.
 
 ## Costs

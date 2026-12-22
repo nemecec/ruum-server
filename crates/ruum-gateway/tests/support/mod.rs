@@ -130,6 +130,8 @@ pub struct World {
     pub telemetry_store: Arc<MemoryTelemetryStore>,
     /// Workload / binding token issuer wired into `state.services.workload_tokens` (card B-3b).
     pub workload_tokens: Arc<ruum_core::apps::workload_tokens::WorkloadTokenIssuer>,
+    /// `Opts::default_reports`.
+    default_reports: bool,
 }
 
 /// The settings of a world.
@@ -163,6 +165,9 @@ pub struct Opts {
     pub visit_store: Option<Arc<dyn ruum_gateway::visit_store::VisitStore>>,
     /// Card REPORT-5: the shared visit map of the second replica (off when `None`).
     pub replica_visit_store: Option<Arc<dyn ruum_gateway::visit_store::VisitStore>>,
+    /// Card GATEWAY-3: seeded apps keep the product's own default of `report_widget.enabled` (off for
+    /// a public app). Without it every seeded app takes reports.
+    pub default_reports: bool,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -756,6 +761,7 @@ impl World {
             internal,
             telemetry_store,
             workload_tokens,
+            default_reports: opts.default_reports,
         })
     }
 
@@ -1263,6 +1269,14 @@ impl GatewayWorld for World {
                 Access::Platform => ruum_core::apps::settings::Access::Platform,
                 Access::Public => ruum_core::apps::settings::Access::Public,
             }),
+            // Reports are off for a new public app (decision 0006-19) and the handoff then answers
+            // 404 (card GATEWAY-3); the apps of the cases take reports.
+            report_widget: (!self.default_reports).then_some(
+                ruum_core::apps::settings::WidgetInput {
+                    enabled: Some(true),
+                    position: None,
+                },
+            ),
             ..Default::default()
         };
         let app = self

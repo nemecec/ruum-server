@@ -12,68 +12,15 @@
 // the state cookie and sets the report session, and the report goes to the core and gives a
 // receipt that the real server resolves.
 import { execFileSync } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
-import { expect, test, type Page, type Request } from '@playwright/test'
+import { expect, test, type Request } from '@playwright/test'
 import { readRun, storageStatePath } from './support/env.ts'
-import { api, tenantOf, toast, uniqueName } from './support/app.ts'
+import { api, tenantOf, uniqueName } from './support/app.ts'
+import { publishedApp, siteFolder } from './support/staticApp.ts'
 
 const gatewayPort = process.env.RUUM_E2E_GATEWAY_PORT
 const databaseUrl = process.env.RUUM_E2E_DATABASE_URL
 
 test.use({ storageState: storageStatePath('ben') })
-
-function siteFolder(root: string, name: string, files: Record<string, string>): string {
-  const dir = path.join(root, name)
-  for (const [p, body] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true })
-    fs.writeFileSync(path.join(dir, p), body)
-  }
-  return dir
-}
-
-/** Uploads the folder, makes an app of it and publishes version 1; returns the app's node ID. */
-async function publishedApp(page: Page, dir: string, name: string): Promise<string> {
-  const folder = path.basename(dir)
-  await page.goto('/')
-  await expect(page.getByRole('heading', { name: 'Files', level: 1 })).toBeVisible()
-  await page.getByLabel('Upload a folder').setInputFiles(dir)
-  await expect(toast(page, `Uploaded 2 files to ${folder}.`)).toBeVisible({
-    timeout: 60_000,
-  })
-  await page.mouse.move(0, 0)
-  await expect(page.getByRole('region', { name: 'Uploads' })).toHaveCount(0, {
-    timeout: 15_000,
-  })
-
-  await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Apps' }).click()
-  await expect(page.getByRole('heading', { name: 'Apps', level: 1 })).toBeVisible()
-  await page.getByRole('button', { name: 'New app' }).first().click()
-  const d = page.getByRole('dialog', { name: 'New app' })
-  await d.getByRole('radio', { name: folder, exact: true }).click()
-  await d.getByRole('button', { name: `Use “${folder}”` }).click()
-  await d.getByLabel('App name').fill(name)
-  await d.getByRole('button', { name: 'Make the app' }).click()
-
-  await expect(page.getByRole('heading', { name: /^Preview of /, level: 1 })).toBeVisible()
-  const ready = page.getByRole('status').getByText(/^Ready to try/)
-  const failed = page.getByRole('status').getByText(/^Failed at step/)
-  await expect(ready.or(failed)).toBeVisible({ timeout: 120_000 })
-  expect(await failed.isVisible(), 'the preview failed').toBe(false)
-  await page.getByRole('button', { name: 'Publish', exact: true }).click()
-  await page
-    .getByRole('dialog', { name: /^Publish Preview of .*\?$/ })
-    .getByRole('button', { name: 'Publish', exact: true })
-    .click()
-  await expect(toast(page, `${name} is live! Version 1.`)).toBeVisible({
-    timeout: 60_000,
-  })
-  await page.getByRole('navigation', { name: 'Breadcrumbs' }).getByRole('link', { name }).click()
-  await expect(page.getByRole('heading', { name, level: 1 })).toBeVisible()
-  const m = /\/apps\/([0-9a-f-]{36})/.exec(page.url())
-  if (!m) throw new Error(`no app ID in ${page.url()}`)
-  return m[1]
-}
 
 test('a report through the real gateway: state cookie, Origin check, cookie clearing, receipt', async ({
   page,
@@ -121,7 +68,9 @@ test('a report through the real gateway: state cookie, Origin check, cookie clea
   expect(approved).toContain('UPDATE 1')
   const settings = await api(page, 'PATCH', `/v1/apps/${appId}/settings`, {
     tenant,
-    body: { access: 'public' },
+    // Making an app public turns its reports off, and then the gateway refuses the handoff
+    // (decision 0006-19, card GATEWAY-3), unless the same request turns them on.
+    body: { access: 'public', report_widget: { enabled: true } },
   })
   expect(settings.status, JSON.stringify(settings.body)).toBe(200)
   // The gateway takes the change within a few seconds; then it serves the app to anyone.
@@ -168,6 +117,8 @@ test('a report through the real gateway: state cookie, Origin check, cookie clea
   ).toBeVisible({
     timeout: 30_000,
   })
+  // The page names the app's address, which the gateway says and not the link (backlog T-243).
+  await expect(visitor.getByText(`The app's address is ${new URL(appOrigin).hostname}.`)).toBeVisible()
   expect(handoffs).toHaveLength(1)
   expect(handoffs[0].status).toBe(302)
   const callback = new URL(handoffs[0].location)

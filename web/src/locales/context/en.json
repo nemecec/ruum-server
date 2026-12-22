@@ -2084,6 +2084,11 @@
       "tone": "calm",
       "maxLength": 120
     },
+    "apps.stepError.staticNamePercent": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A static app has a file with a percent sign in its name; no web address can open such a file.",
+      "tone": "calm",
+      "maxLength": 170
+    },
     "apps.stepError.staticRootEmpty": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A static app whose static root folder is empty. static.root is a field name: keep it.",
       "tone": "calm",
@@ -9483,6 +9488,11 @@
       "description": "Report page: heading shown when /report is opened directly without an app handoff.",
       "tone": "calm",
       "maxLength": 30
+    },
+    "report.host": {
+      "description": "Report page: under the subtitle. {host} is the address of the app that the report is about (a host name). It tells the reporter that the app is somebody else's, also when the app calls itself Ruum. Ruum is the product name.",
+      "tone": "neutral",
+      "maxLength": 90
     },
     "report.offline": {
       "description": "Report page: warning shown when the browser is offline and Send report is disabled.",

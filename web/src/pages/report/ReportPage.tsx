@@ -467,6 +467,8 @@ function ReportForm({
       <Stack gap={1}>
         <h1>{t('report.title', { app: session.app_name })}</h1>
         <Text tone="muted">{t('report.subtitle', { app: session.app_name })}</Text>
+        {/* Anyone can call an app "Ruum" and link here, so the page says whose app it is (backlog T-243). */}
+        {session.app_host && <Text tone="muted">{t('report.host', { host: session.app_host })}</Text>}
       </Stack>
 
       <Card aria-labelledby="report-step-1">

@@ -1091,13 +1091,22 @@ pub mod gateway {
 
     /// The reporter of a report visit (card G-4): a signed-in visitor from the core's own
     /// session store, or the gateway's anonymous subject on a public app that the tenant
-    /// approved. The deployment must serve and the app must not be in the trash.
+    /// approved. The deployment must serve, the app must take reports, and it must not be in the
+    /// trash.
     async fn reporter_of(
         s: &AppState,
         v: &ReportVisitWire,
     ) -> ruum_core::Result<Result<Reporter, ReportRefusal>> {
         let info = match deployment_info(s, v.tenant_id, v.app_id, v.deployment_id).await? {
-            Some(info) if info.serving && info.environment == v.environment => info,
+            // The app's own setting counts here again (card GATEWAY-3): a session from before the
+            // app turned its reports off files nothing.
+            Some(info)
+                if info.serving
+                    && info.environment == v.environment
+                    && info.report_widget_enabled =>
+            {
+                info
+            }
             _ => return Ok(Err(ReportRefusal::NotFound)),
         };
         if app_in_trash(s, v.tenant_id, v.app_id).await? {
@@ -1160,7 +1169,7 @@ pub mod gateway {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         match deployment_info(&s, q.tenant_id, q.app_id, q.deployment_id).await {
-            Ok(Some(info)) if info.serving => {}
+            Ok(Some(info)) if info.serving && info.report_widget_enabled => {}
             Ok(_) => return StatusCode::NOT_FOUND.into_response(),
             Err(e) => return failed("report app", e),
         }

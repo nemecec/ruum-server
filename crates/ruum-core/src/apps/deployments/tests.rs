@@ -441,6 +441,47 @@ async fn a_static_preview_end_to_end() {
     assert!(d.source.version_id.is_some());
 }
 
+/// Card GATEWAY-3: a file whose address needs an encoding is served and passes the check, and a
+/// name that no address can reach fails with a message instead of silently.
+#[tokio::test]
+async fn static_names_that_need_an_encoding() {
+    let w = world().await;
+    let app = w.app("Pildid").await;
+    let site = w
+        .folder(
+            "pildid",
+            &[
+                (
+                    "app.yaml",
+                    b"runtime: static\ncheck:\n  routes: [/k%C3%B6%C3%B6k%20ja%20aed.html?x=1]\n",
+                ),
+                ("index.html", INDEX),
+                ("köök ja aed.html", INDEX),
+            ],
+        )
+        .await;
+    let d = w.deploy(&w.m(), app, site, None).await.unwrap();
+    let d = w.settled(app, d.id).await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let site = w
+        .folder(
+            "protsent",
+            &[
+                ("app.yaml", b"runtime: static\n"),
+                ("index.html", INDEX),
+                ("100% puuvill.html", INDEX),
+            ],
+        )
+        .await;
+    let d = w.deploy(&w.m(), app, site, None).await.unwrap();
+    let d = w.settled(app, d.id).await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    let e = &stage(&d, "image")["error"];
+    assert_eq!(e["code"], "validation_failed", "{e}");
+    assert_eq!(e["hint"], "static_name_percent");
+    assert_eq!(e["details"]["file"], "100% puuvill.html");
+}
+
 #[tokio::test]
 async fn a_failed_check_records_the_result_and_the_stage() {
     let w = world().await;

@@ -21,6 +21,8 @@ export type ReportSession = {
   csrf_token: string
   /** Untrusted text: the app's name, rendered as plain text only. */
   app_name: string
+  /** The host name the reporter used the app at, from the gateway and never from the link. Absent from an older gateway. */
+  app_host?: string
   expires_at: string
 }
 

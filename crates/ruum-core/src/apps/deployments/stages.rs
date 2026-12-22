@@ -398,7 +398,11 @@ pub fn check_site(index: &SiteIndex, manifest: &Value) -> CheckOutcome {
     let mut details = Vec::new();
     for r in &routes {
         let path = r.split(['?', '#']).next().unwrap_or_default();
-        let found = super::super::static_site::request_path(path)
+        // Decoded as the gateway decodes the path of a request (card GATEWAY-3).
+        let path = super::super::static_site::decode_path(path);
+        let found = path
+            .as_deref()
+            .and_then(super::super::static_site::request_path)
             .and_then(|p| index.resolve(p, true))
             .is_some();
         if !found && details.len() < 50 {
@@ -524,6 +528,19 @@ impl AppService {
             e.code = ErrorCode::ValidationFailed;
             e.hint = Some("/static/root".into());
             e.details = json!({ "pointer": "/static/root" });
+            return Err(Box::new((e, None)));
+        }
+        // No request can name such a file: an address with `%25` is refused, so that an encoding
+        // inside an encoding never passes (card GATEWAY-3).
+        if let Some((name, _)) = run.files.iter().find(|(name, _)| name.contains('%')) {
+            let mut e = StageError::new(
+                "image",
+                "static_name_percent",
+                "a file name of a static site cannot have a %",
+            );
+            e.code = ErrorCode::ValidationFailed;
+            e.hint = Some("static_name_percent".into());
+            e.details = json!({ "file": name });
             return Err(Box::new((e, None)));
         }
         let spa = spa_fallback(&run.manifest);
