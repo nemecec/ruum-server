@@ -18,7 +18,7 @@
 #    - the next due time starts exactly one run: one line "a job run starts" with this due time in the
 #      logs of all runtime API pods together, and the app got that run once;
 #    - the queue has gone on to the next due time.
-#    It waits for the due time, so it takes up to about 7 minutes.
+#    It waits for the due time, so it takes up to about 9 minutes.
 #    Without the setting: a SKIP line, and the last line says "(job app SKIPPED)".
 # 4. In the test app's own space (an operator tool looks at no other space's apps; decisions 0004,
 #    0005): apps with a job that are suspended or in the trash get no run and no sandbox at that due
@@ -32,10 +32,11 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
 trap kread_cleanup EXIT
 HOST="${RUUM_JOBS_HOST:-}"
-# The longest wait for a due time (the job's 5 minutes and some room), then for its run, and how
-# long a second run is looked for (more than two rounds of the scheduler).
+# The longest wait for a due time (the job's 5 minutes and some room), then for its run to reach the
+# app (longer than WAKE_LIMIT and CONNECT_LIMIT of crates/ruum-core/src/apps/jobs/mod.rs together: 130
+# seconds), and how long a second run is looked for (more than two rounds of the scheduler).
 DUE_WAIT="${RUUM_JOBS_DUE_WAIT:-330}"
-RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-120}"
+RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-180}"
 AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
 POLL="${RUUM_JOBS_POLL:-5}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -188,13 +189,17 @@ while [[ -z "$due" && $(date +%s) -lt $end ]]; do
   fi
 done
 [[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job?)"; finish; }
-# Until the run starts, then for AGAIN_WAIT more (a second one would come now). The app is asked all
-# the time, so its sandbox stays the same one and keeps its list.
+# Until the app got the run (the scheduler logs the start before it connects, and an app that boots may
+# take a while), then for AGAIN_WAIT more (a second one would come now). The app is asked all the time,
+# so its sandbox stays the same one and keeps its list.
 end=$((due - offset + RUN_WAIT)) again=0
 while :; do
   app_runs || true
   at="$(date +%s)"
-  if [[ $again == 0 ]] && ((at >= due - offset)) && [[ -n "$(starts "$A" '. == $due')" ]]; then again=$((at + AGAIN_WAIT)); fi
+  if [[ $again == 0 ]] && ((at >= due - offset)) && first="$(starts "$A" '. == $due' | head -n 1)" &&
+    [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
+    again=$(($(date +%s) + AGAIN_WAIT))
+  fi
   if [[ $again != 0 ]]; then ((at < again)) || break; else ((at < end)) || break; fi
   sleep "$POLL"
 done

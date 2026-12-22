@@ -1330,7 +1330,8 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   `space.ruum.job-scheduler`) first makes the live `ruum-server` refuse jobs, then changes the runtime
   API. `ruum-release` records the state (`jobs`: `on`, `scheduler` or `off`).
 - **Turning them off**: `jobs.enabled: false`, the platform step (it installs the chart) and a deploy. Both
-  sides go off in that release. An app with jobs that is live already stays live, but **its jobs do not run**: the
+  sides go off in that release, `ruum-server` first (in step 3a, or in a step of its own when the
+  runtime API stays the same). An app with jobs that is live already stays live, but **its jobs do not run**: the
   deploy says so, and `ops/jobs-check.sh` prints how many apps that are.
 - **The first release with this card**: run `secrets-init.sh` (it adds `STG_RUNTIME_JOBS_TOKEN`), then
   release as always (`secrets-push.sh platform` refuses to run without the name).
@@ -1341,7 +1342,7 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
 - **The check** (`ops/jobs-check.sh`, in `status.sh --checks`; `release.sh` needs its last line). It fails when
   only one side has the credential. It prints a NOTE when the scheduler had no free place or when due
   times were missed in the last 24 hours (backlog T-472); `release.sh` shows a NOTE as a warning. With
-  the test app it waits for the next due time (up to about 7 minutes) and wants exactly one start of
+  the test app it waits for the next due time (up to about 9 minutes) and wants exactly one start of
   that due time in the logs of all runtime API pods together (`a job run starts`, with `due`), that run
   once in the app, and the app's `403` for a request from outside to the job's path. In the test
   app's own space it also looks at apps with a job that are in the trash or suspended: no start of

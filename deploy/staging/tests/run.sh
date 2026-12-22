@@ -3693,8 +3693,8 @@ rbrun() { # rbrun <history> <fail3b> <rollback rc> [<lock rc> [<rollback mode> [
   rbn=$((rbn + 1))
   printf '%s' "$1" >"$rb/history"; echo "$2" >"$rb/fail3b"; echo "$3" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp$rbn"
   RB="$rb" LOCK_RC="${4:-0}" RBK="${5:-0}" LRT="${6-old-rt}" TRT="${7-new-rt}" PATH="$rb/bin:$PATH" bash -c 'set -euo pipefail
-    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --argjson p "$peer_compat" --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st, server: {peerTenantAlsoInternal: \$p}} + (if \"${JOBS:-}\" == \"\" then {} else {jobs: {scheduler: $jobs, accept: $jobs_accept}} end)" >"$1"; }
-    jobs="${JOBS:-false}" jobs_accept="${JOBS:-false}" live_jobs="${LIVE_JOBS:-}"
+    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --argjson p "$peer_compat" --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st, server: {peerTenantAlsoInternal: \$p}} + (if \"${JOBS:-}\" == \"\" then {} else {jobs: {scheduler: $jobs_scheduler, accept: $jobs_accept}} end)" >"$1"; }
+    jobs="${JOBS:-false}" jobs_scheduler="${JOBS:-false}" jobs_accept="${JOBS:-false}" live_jobs="${LIVE_JOBS:-}"
     ghcr_label() { [[ "$2" == space.ruum.peer-tenant-listener ]] || return 1; case "$1" in down*) return 1 ;; before*) : ;; *) echo 8496 ;; esac; }; peer_compat=false
     ruum_lock_renew() { return "$LOCK_RC"; }
     STG=/x; tmp="$1"; holder=h; commit=c-this; rollback=$RBK; live_rtapi=$LRT; rtapi=$TRT; source "$2"' _ "$rb/tmp$rbn" "$rb/part.sh" >"$rb/out" 2>&1
@@ -3779,7 +3779,11 @@ jobs_case "jobs go on without a new runtime API image: two steps too" "full:true
 jobs_case "a deploy after one that stopped before step 3c takes the last step" "full:true/false last:true/true" true scheduler "$H2" 0 0 0 0 new-rt new-rt
 jobs_case "jobs that are on stay on in every step" "core:true/true full:true/true" true on "$H2" 0 0 0 0 old-rt new-rt
 jobs_case "jobs that are on: a redeploy takes one step" "full:true/true" true on "$H2" 0 0 0 0 new-rt new-rt
-jobs_case "jobs.enabled false: both sides off" "core:false/false full:false/false" false on "$H2" 0 0 0 0 old-rt new-rt
+# Kimi review 2 of JOBS-1, finding 1: off in the other order, also in a deploy and a redeploy.
+jobs_case "jobs go off in a deploy: ruum-server stops taking them first (3a), then the scheduler goes (3b)" "core:true/false full:false/false" false on "$H2" 0 0 0 0 old-rt new-rt
+jobs_case "jobs go off with the same runtime API: two steps too" "jobs-off:true/false full:false/false" false on "$H2" 0 0 0 0 new-rt new-rt
+jobs_case "a failed last step of that goes back to the release before the deploy" "jobs-off:true/false full:false/false helm rollback 42" false on "$H2" 1 0 0 0 new-rt new-rt
+jobs_case "jobs that are off stay off in one step" "full:false/false" false off "$H2" 0 0 0 0 new-rt new-rt
 echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"new-rt"},"jobs":{"enabled":true,"scheduler":true,"accept":true}}' >"$rb/values-live"
 jobs_case "a rollback to a runtime API without the scheduler: the live core stops taking jobs first" \
   "before:true/false rtapi:false/false full:false/false" false on "$H2" 0 0 0 1 new-rt old-rt
@@ -3792,7 +3796,7 @@ JOBS=true LIVE_JOBS="" rbrun "$H2" 0 0 0 0 old-rt new-rt && r1=0 || r1=1
   ok "a failed step 3c says that jobs are not on" || bad "a failed step 3c of the jobs ($r1): $(cat "$rb/out")"
 rm "$rb/fail3c"
 grep -qxF 'LABEL space.ruum.job-scheduler="1"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'label="$(ghcr_label "$rtapi" space.ruum.job-scheduler)" || die' "$dc" &&
-  grep -qF 'jobs: { enabled: $jobs_enabled, scheduler: $jobs, accept: $jobs_accept }' "$dc" && grep -qF 'live_jobs="$(kubectl -n ruum get configmap ruum-release' "$dc" &&
+  grep -qF 'jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept }' "$dc" && grep -qF 'live_jobs="$(kubectl -n ruum get configmap ruum-release' "$dc" &&
   ok "the ruum-gateway image names its scheduler, and every release sets the three values of the jobs" || bad "the label or the values of the scheduled jobs are missing"
 # The setting is read from this chart's values.yaml by the script's own line.
 je="$(grep '^jobs_enabled="' "$dc")"

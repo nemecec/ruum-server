@@ -118,6 +118,11 @@ reset; sent $((DUE + 1)) $A $((DUE - 300)) $R2; printf '%s %s\n' $((DUE + 1)) $R
 want 0 "$PASSED" 'started one run' "and it does not count as a second run of this one"
 reset; printf '%s %s\n' $((START - 200)) $R0 >"$F/runs"; run
 want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 0 times" "a run that did not reach the app fails"
+# Kimi review 2 of JOBS-1, finding 2: the start is logged before the connection.
+reset; printf '%s %s\n' $((DUE + 38)) $R1 >"$F/runs"; run
+want 0 "$PASSED" 'the app got this run once' "an app that listens 35 seconds after the start of the run passes"
+reset; printf '%s %s\n' $((DUE + 38)) $R1 $((DUE + 50)) $R1 >"$F/runs"; run
+want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "a second request after a slow first one fails"
 reset; echo pod/a >"$F/rt-pods"; run
 want 1 'jobs-check: FAILED' 'two are needed' "one runtime API pod proves nothing"
 reset; printf 200 >"$F/outside"; run

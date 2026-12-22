@@ -302,13 +302,13 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step;
 # revision of a step 3a (a half-changed pair, never a target of restore_revision); a full
 # release sets it empty (--reset-then-reuse-values would keep it otherwise). The chart reads no
 # such value. peer_compat (below) goes in every values file, so no release keeps an old true.
-# So do the three values of the scheduled jobs (card JOBS-1): jobs_accept is false until the step
-# below in which every runtime API has the scheduler.
+# So do the three values of the scheduled jobs (card JOBS-1): jobs_scheduler and jobs_accept are what
+# the runtime API and the core of the next step have (below).
 peer_compat=false
-jobs_accept=$jobs
+jobs_scheduler=$jobs jobs_accept=$jobs
 values() {
-  jq -n --argjson peer "$peer_compat" --argjson jobs_enabled "$jobs_enabled" --argjson jobs "$jobs" --argjson jobs_accept "$jobs_accept" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer }, jobs: { enabled: $jobs_enabled, scheduler: $jobs, accept: $jobs_accept } }
+  jq -n --argjson peer "$peer_compat" --argjson jobs_enabled "$jobs_enabled" --argjson jobs "$jobs_scheduler" --argjson jobs_accept "$jobs_accept" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer }, jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept } }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }
@@ -399,18 +399,23 @@ old_peer_client() {
 #
 # The scheduled jobs (card JOBS-1): when they go on, every step up to 3b has the scheduler in the
 # runtime API only, and step 3c lets the core take apps with jobs. A scheduler that the core does
-# not know yet gets 401 and starts nothing. In a rollback to a runtime API without the
-# scheduler, the live core stops taking them before step 3a. A release that finds them on
-# (ruum-release) keeps them on in every step.
+# not know yet gets 401 and starts nothing. When they go off, the core stops taking them first, and
+# the scheduler goes in a later step (jobs_off): in step 3a of a deploy, in a step of its own when
+# the runtime API stays the same, and before step 3a of a rollback. A release that finds them on
+# (ruum-release) and keeps them has them on in every step.
 [[ $jobs == false || "$live_jobs" == on ]] || jobs_accept=false
+jobs_off=0
+[[ $jobs == true || "$live_jobs" != on ]] || jobs_off=1
 restore=""
 if [[ "$live_rtapi" != "$rtapi" ]]; then
   restore="$(restore_revision)" || exit 1
   if [[ $rollback == 0 ]]; then
     if old_peer_client "$live_rtapi" && ! old_peer_client "$rtapi"; then peer_compat=true; fi
     echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
+    [[ $jobs_off == 0 ]] || jobs_scheduler=true
     values "$tmp/values-core.json" "$live_rtapi" core-first
     rollout "$tmp/values-core.json" "the core"
+    jobs_scheduler=$jobs
     between="the new core runs next to the old runtime API (${live_rtapi:-none}), ruum-release names this commit with runtimeApi still the old image"
   else
     echo "==> step 3a (rollback): the runtime API of $commit (${rtapi:-none: a commit from before card RT-DEPLOY}) next to the live core" >&2
@@ -423,7 +428,7 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
       jq '.server.peerTenantAlsoInternal = true | .deployStep = "peer-tenant-compat"' "$tmp/values-live.json" >"$tmp/values-peer.json"
       mv "$tmp/values-peer.json" "$tmp/values-live.json"
     fi
-    if [[ $jobs == false && "$live_jobs" == on ]]; then
+    if [[ $jobs_off == 1 ]]; then
       before="${before:+$before and }no apps with scheduled jobs"
       jq '.jobs.accept = false | .deployStep = "jobs-off"' "$tmp/values-live.json" >"$tmp/values-jobs.json"
       mv "$tmp/values-jobs.json" "$tmp/values-live.json"
@@ -442,6 +447,14 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
   # the steps keeps serving.
   ruum_lock_renew "$holder" || die "lost the deploy lock after step 3a: $between; run deploy.sh again"
   echo "==> step 3b: the release of $commit" >&2
+elif [[ $jobs_off == 1 ]]; then
+  restore="$(restore_revision)" || exit 1
+  echo "==> before the release: the core takes no apps with scheduled jobs, the scheduler still runs" >&2
+  jobs_scheduler=true
+  values "$tmp/values-jobs-off.json" "$rtapi" jobs-off
+  rollout "$tmp/values-jobs-off.json" "the core without scheduled jobs"
+  jobs_scheduler=false
+  ruum_lock_renew "$holder" || die "lost the deploy lock: the core of $commit runs and takes no apps with scheduled jobs, the scheduler still runs; run deploy.sh again"
 fi
 values "$tmp/values.json" "$rtapi"
 rollout "$tmp/values.json" "the release" "$restore"
