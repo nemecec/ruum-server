@@ -926,6 +926,74 @@ async fn a_held_call_mark_counts_only_for_its_own_call() {
     );
 }
 
+/// A space over its usage cap (card I-8): a call from one app to another answers `over_limit`
+/// and wakes nothing, also before the called app has its `suspended` state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_usage_cap_stops_calls_between_apps() {
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery, Caller};
+    use ruum_core::identity::app_sign_in::AppEnv;
+    use ruum_core::usage::caps::{MeterCaps, UsageCaps};
+    use ruum_core::usage::{UsageParts, UsageService};
+    let c = cold_world(Caps::default()).await;
+    let (sa, _, _) = sandbox_scene(&c).await;
+    let mut services = c.w.state.services.clone();
+    let question = ApiCallQuery {
+        caller: Caller {
+            tenant_id: sa.tenant,
+            app_id: sa.app,
+            principal: sa.app.0,
+            deployment_id: sa.live,
+            environment: AppEnv::Live,
+        },
+        binding: "orders".into(),
+        api: "api".into(),
+        delegation: None,
+        status_after: true,
+        held: None,
+    };
+    let store = services.usage.store().clone();
+    let event = ruum_core::usage::UsageEvent {
+        tenant: sa.tenant,
+        app: sa.app,
+        deployment: None,
+        charged: ruum_core::usage::Charged::App,
+        meter: ruum_core::usage::Meter::EgressBytes,
+        quantity: 1,
+        at: ruum_core::now(),
+    };
+    services.apps.usage().record(event).await.unwrap();
+    services.usage.flush().await;
+    let capped = UsageService::new(UsageParts::new(store), services.apps.clone()).with_caps(|_| {
+        let space = MeterCaps {
+            egress_bytes: Some(1),
+            ..MeterCaps::OFF
+        };
+        UsageCaps {
+            space,
+            ..UsageCaps::OFF
+        }
+    });
+    // Only the level: the state of the called app is put back, so the cap alone answers.
+    capped.enforce(ruum_core::now()).await.unwrap();
+    let open = services.usage.clone();
+    open.enforce(ruum_core::now()).await.unwrap();
+    services.usage = std::sync::Arc::new(capped);
+    let core = RuntimeApiService::new(&services);
+    let a = core.call_api(&question).await.unwrap();
+    assert!(matches!(a, ApiCallAnswer::OverLimit), "{a:?}");
+    services.usage = open;
+    let core = RuntimeApiService::new(&services);
+    let a = core.call_api(&question).await.unwrap();
+    assert!(
+        matches!(
+            a,
+            ApiCallAnswer::Starting { .. } | ApiCallAnswer::Allowed { .. }
+        ),
+        "{a:?}"
+    );
+}
+
 /// Two core replicas (Kimi review of LIMITS-3, round 3, finding 2): the runtime API's
 /// questions of one held call may reach either replica. Both read the same stores and tenant
 /// keys, and each has its own rate windows and taken marks (as two processes). The call's

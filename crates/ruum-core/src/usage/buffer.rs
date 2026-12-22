@@ -7,7 +7,11 @@
 //! it at most once. Meters recorded in the meantime go into the next batch. A process that dies
 //! loses what it recorded since its last flush (an undercount, never a double count); a clean
 //! stop flushes first.
+//!
+//! What waits is bounded per tenant and in all ([`Room`]). Over it (a long outage of the
+//! database) a new counter is refused; counters that wait already go on.
 
+use super::quota::{Quota, Room};
 use super::store::{Batch, Counter, EventRow, Payer, UsageStore};
 use super::{UsageEvent, UsageSink, hour_of};
 use crate::error::{Error, Result};
@@ -15,11 +19,8 @@ use crate::ids::TenantId;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use time::OffsetDateTime;
 use uuid::Uuid;
-
-/// The most counters and actions that wait for the store. Over it (a long outage of the
-/// database) a new counter is refused; counters that exist go on.
-pub const MAX_WAITING: usize = 100_000;
 
 #[derive(Default)]
 struct Buffer {
@@ -27,7 +28,7 @@ struct Buffer {
     /// Batches that the store may have taken already. They never change.
     sent: Vec<Arc<Batch>>,
     /// The counters and actions of `open` and `sent`.
-    rows: usize,
+    quota: Quota,
 }
 
 /// What a flush did.
@@ -42,20 +43,21 @@ pub struct BufferedSink {
     store: Arc<dyn UsageStore>,
     buffer: Mutex<Buffer>,
     flushing: tokio::sync::Mutex<()>,
-    max: usize,
 }
 
 impl BufferedSink {
     pub fn new(store: Arc<dyn UsageStore>) -> Self {
-        Self::with_max(store, MAX_WAITING)
+        Self::with_room(store, Room::DEFAULT)
     }
 
-    pub fn with_max(store: Arc<dyn UsageStore>, max: usize) -> Self {
+    pub fn with_room(store: Arc<dyn UsageStore>, room: Room) -> Self {
         Self {
             store,
-            buffer: Mutex::default(),
+            buffer: Mutex::new(Buffer {
+                quota: Quota::new(room),
+                ..Buffer::default()
+            }),
             flushing: tokio::sync::Mutex::default(),
-            max,
         }
     }
 
@@ -65,21 +67,34 @@ impl BufferedSink {
 
     /// Writes everything recorded so far. A tenant whose write fails does not stop the others.
     pub async fn flush(&self) -> Flushed {
+        self.flush_at(crate::now()).await
+    }
+
+    pub(super) async fn flush_at(&self, now: OffsetDateTime) -> Flushed {
         let _one = self.flushing.lock().await;
         let batches = {
             let mut b = self.lock();
             let open = std::mem::take(&mut b.open);
-            b.sent.extend(open.into_values().map(Arc::new));
+            b.sent.extend(open.into_values().map(|batch| {
+                Arc::new(Batch {
+                    made_at: now,
+                    ..batch
+                })
+            }));
             b.sent.clone()
         };
         let mut done = Flushed::default();
         for batch in batches {
+            if batch.is_expired(now) {
+                tracing::error!(target: "ruum::usage", tenant = %batch.tenant,
+                    "a usage batch could not be stored for days; it is given up and not counted");
+                self.settled(&batch);
+                continue;
+            }
             match self.store.apply(&batch).await {
                 Ok(_) => {
                     done.stored += 1;
-                    let mut b = self.lock();
-                    b.sent.retain(|s| s.id != batch.id);
-                    b.rows -= batch.counters.len() + batch.events.len();
+                    self.settled(&batch);
                 }
                 Err(e) => {
                     done.waiting += 1;
@@ -89,6 +104,14 @@ impl BufferedSink {
             }
         }
         done
+    }
+
+    /// Forgets a batch that is not sent again.
+    fn settled(&self, batch: &Batch) {
+        let mut b = self.lock();
+        b.sent.retain(|s| s.id != batch.id);
+        b.quota
+            .give_back(batch.tenant, batch.counters.len() + batch.events.len());
     }
 }
 
@@ -114,13 +137,15 @@ impl UsageSink for BufferedSink {
             .get(&event.tenant)
             .is_some_and(|o| o.counters.contains_key(&counter));
         let new = usize::from(!known) + usize::from(event.meter.is_event());
-        if new > 0 && b.rows + new > self.max {
-            return Err(Error::Internal("too much usage waits for the store".into()));
+        if !b.quota.take(event.tenant, new) {
+            return Err(Error::Internal(
+                "too much usage of the space waits for the store".into(),
+            ));
         }
-        b.rows += new;
         let open = b.open.entry(event.tenant).or_insert_with(|| Batch {
             id: Uuid::now_v7(),
             tenant: event.tenant,
+            made_at: event.at,
             counters: Default::default(),
             events: Vec::new(),
         });

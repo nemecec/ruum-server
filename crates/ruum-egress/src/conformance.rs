@@ -1571,6 +1571,7 @@ pub async fn case_control_auth(env: &Env) {
             ("PUT", "/v1/networks/a", Some(body.clone())),
             ("DELETE", "/v1/networks/a", None),
             ("GET", "/v1/usage", None),
+            ("POST", "/v1/usage/batches", Some("{}".to_owned())),
         ] {
             let (status, text) = env.h.control(method, path, token, b).await;
             assert_eq!(status, 401, "{what}: {method} {path}");

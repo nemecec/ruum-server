@@ -7,6 +7,8 @@
 //! - [`buffer`]: the sink of a server process, which adds up in memory and writes in batches;
 //! - [`store`], [`memory`], [`postgres`]: the stored counters per app, meter, payer and hour;
 //! - [`runtime`]: the records of the runtime driver, the builder and the egress proxy;
+//! - [`requests`]: the request counts that the gateways report;
+//! - [`quota`]: how much of a tenant may wait in memory;
 //! - [`caps`]: the hard caps of a space (all off until the person sets numbers);
 //! - [`service`]: the periodic work, `Usage.apps` of `getLimits`, and what a cap stops.
 //!
@@ -34,6 +36,8 @@ pub mod buffer;
 pub mod caps;
 pub mod memory;
 pub mod postgres;
+pub mod quota;
+pub mod requests;
 pub mod runtime;
 pub mod service;
 #[cfg(test)]

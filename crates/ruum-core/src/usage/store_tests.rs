@@ -4,13 +4,18 @@
 use super::buffer::BufferedSink;
 use super::memory::MemoryUsageStore;
 use super::postgres::PgUsageStore;
-use super::store::{Batch, Counter, Payer, SNAPSHOT_LEASE, Totals, UsageStore};
+use super::quota::Room;
+use super::requests::{SlotCounts, SlotHour};
+use super::store::{
+    BATCH_LIFE, BATCH_MEMORY, Batch, Counter, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, Suspension,
+    Totals, UsageStore,
+};
 use super::*;
 use crate::actor::PrincipalRef;
 use crate::ids::{PrincipalId, UserId};
 use sqlx::PgPool;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use time::macros::{date, datetime};
 
 const HOUR: OffsetDateTime = datetime!(2026-12-10 09:00 UTC);
@@ -49,6 +54,7 @@ fn batch(tenant: TenantId, app: NodeId, q: i64) -> Batch {
     Batch {
         id: Uuid::now_v7(),
         tenant,
+        made_at: HOUR,
         counters: [(c, q)].into(),
         events: Vec::new(),
     }
@@ -59,24 +65,40 @@ async fn bytes(store: &dyn UsageStore, tenant: TenantId) -> i64 {
     t.get(Meter::TelemetryBytes)
 }
 
-/// Loses the answer of the first `lose` writes after the store took them.
-struct LostAnswers {
-    inner: Arc<dyn UsageStore>,
-    lose: AtomicU32,
+/// A store with faults: it loses the answers of the first `lose` writes after the inner store
+/// took them, and refuses the sums of every space while `no_sums` is set.
+pub(super) struct Faulty {
+    pub inner: Arc<dyn UsageStore>,
+    pub lose: AtomicU32,
+    pub no_sums: AtomicBool,
+}
+
+impl Faulty {
+    pub fn new(inner: Arc<dyn UsageStore>, lose: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            lose: AtomicU32::new(lose),
+            no_sums: AtomicBool::new(false),
+        })
+    }
+
+    fn lost(&self) -> Result<()> {
+        let less = |n: u32| n.checked_sub(1);
+        match self
+            .lose
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, less)
+        {
+            Ok(_) => Err(Error::Internal("the answer is lost".into())),
+            Err(_) => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
-impl UsageStore for LostAnswers {
+impl UsageStore for Faulty {
     async fn apply(&self, batch: &Batch) -> Result<bool> {
         let r = self.inner.apply(batch).await?;
-        if self
-            .lose
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(Error::Internal("the answer is lost".into()));
-        }
-        Ok(r)
+        self.lost().map(|()| r)
     }
     async fn totals(&self, t: TenantId, a: OffsetDateTime, b: OffsetDateTime) -> Result<Totals> {
         self.inner.totals(t, a, b).await
@@ -97,10 +119,14 @@ impl UsageStore for LostAnswers {
         a: OffsetDateTime,
         b: OffsetDateTime,
     ) -> Result<BTreeMap<TenantId, Totals>> {
+        if self.no_sums.load(Ordering::SeqCst) {
+            return Err(Error::Internal("no sums".into()));
+        }
         self.inner.all_totals(a, b).await
     }
-    async fn roll_up_requests(&self, now: OffsetDateTime) -> Result<u64> {
-        self.inner.roll_up_requests(now).await
+    async fn add_slots(&self, t: TenantId, slots: &SlotCounts) -> Result<()> {
+        self.inner.add_slots(t, slots).await?;
+        self.lost()
     }
     async fn claim_storage_day(
         &self,
@@ -122,17 +148,20 @@ impl UsageStore for LostAnswers {
     async fn storage_bytes(&self, t: TenantId) -> Result<Option<i64>> {
         self.inner.storage_bytes(t).await
     }
-    async fn suspensions(&self) -> Result<Vec<(TenantId, NodeId)>> {
+    async fn lock_space(&self, t: TenantId) -> Result<store::SpaceLock> {
+        self.inner.lock_space(t).await
+    }
+    async fn suspensions(&self) -> Result<Vec<Suspension>> {
         self.inner.suspensions().await
     }
-    async fn add_suspension(&self, t: TenantId, a: NodeId) -> Result<()> {
-        self.inner.add_suspension(t, a).await
+    async fn add_suspension(&self, s: Suspension) -> Result<()> {
+        self.inner.add_suspension(s).await
     }
-    async fn remove_suspension(&self, t: TenantId, a: NodeId) -> Result<()> {
-        self.inner.remove_suspension(t, a).await
+    async fn remove_suspension(&self, s: Suspension) -> Result<()> {
+        self.inner.remove_suspension(s).await
     }
-    async fn prune_batches(&self, before: OffsetDateTime) -> Result<u64> {
-        self.inner.prune_batches(before).await
+    async fn prune(&self, now: OffsetDateTime) -> Result<u64> {
+        self.inner.prune(now).await
     }
 }
 
@@ -210,11 +239,7 @@ async fn delivers_again(store: Arc<dyn UsageStore>) {
     assert!(!store.apply(&b).await.unwrap());
     assert_eq!(bytes(&*store, t).await, 7);
 
-    let lossy = Arc::new(LostAnswers {
-        inner: store.clone(),
-        lose: AtomicU32::new(2),
-    });
-    let sink = BufferedSink::new(lossy);
+    let sink = BufferedSink::new(Faulty::new(store.clone(), 2));
     let tele = event(t, app, Charged::App, Meter::TelemetryBytes, 10);
     let cert = event(t, app, Charged::App, Meter::DomainCertificates, 1);
     sink.record(tele.clone()).await.unwrap();
@@ -228,6 +253,86 @@ async fn delivers_again(store: Arc<dyn UsageStore>) {
     let sums = store.totals(t, MONTH, NEXT).await.unwrap();
     assert_eq!(sums.get(Meter::DomainCertificates), 1);
     assert_eq!(store.events(t, app, 10).await.unwrap().len(), 1);
+}
+
+/// A batch whose answer is lost for days is given up before the store forgets it, so it never
+/// counts twice; the sink goes on.
+async fn gives_up_old_batches(store: Arc<dyn UsageStore>) {
+    assert!(BATCH_LIFE < BATCH_MEMORY);
+    let (t, app) = (TenantId::new(), NodeId::new());
+    let sink = BufferedSink::new(Faulty::new(store.clone(), 2));
+    let tele = event(t, app, Charged::App, Meter::TelemetryBytes, 10);
+    let cert = event(t, app, Charged::App, Meter::DomainCertificates, 1);
+    sink.record(tele.clone()).await.unwrap();
+    sink.record(cert).await.unwrap();
+    let now = crate::now();
+    assert_eq!(sink.flush_at(now).await.waiting, 1);
+    let still = now + BATCH_LIFE - time::Duration::hours(1);
+    store.prune(still).await.unwrap();
+    assert_eq!(sink.flush_at(still).await.waiting, 1, "sent again");
+    // The store forgot the batch; the sink does not send it any more.
+    let late = now + BATCH_MEMORY + time::Duration::hours(1);
+    assert_eq!(store.prune(late).await.unwrap(), 1);
+    sink.record(tele).await.unwrap();
+    let done = sink.flush_at(late).await;
+    assert_eq!((done.stored, done.waiting), (1, 0));
+    assert_eq!(bytes(&*store, t).await, 20);
+}
+
+/// The reports of a gateway slot are cumulative: any order, any repetition and any number of
+/// replicas count each request once, in the hour of the report that brought it.
+async fn counts_requests_once(store: Arc<dyn UsageStore>) {
+    let (t, other, app) = (TenantId::new(), TenantId::new(), NodeId::new());
+    let (deployment, gateways) = (Uuid::now_v7(), [Uuid::now_v7(), Uuid::now_v7()]);
+    let next_hour = HOUR + time::Duration::hours(1);
+    let slot = |gateway: usize, minute: i64, hour, n| {
+        let k = SlotHour {
+            deployment,
+            gateway: gateways[gateway],
+            slot_at: HOUR + time::Duration::minutes(minute),
+            app,
+            hour,
+        };
+        SlotCounts::from([(k, n)])
+    };
+    let requests =
+        |tenant| {
+            let store = store.clone();
+            async move {
+                let rows = store.counters(tenant, MONTH, NEXT).await.unwrap();
+                assert!(rows.iter().all(|(c, _)| c.meter == Meter::Requests
+                    && c.payer == Payer::App
+                    && c.app == app));
+                rows.iter().map(|(c, q)| (c.hour, *q)).collect::<Vec<_>>()
+            }
+        };
+    let mut both = slot(0, 5, HOUR, 10);
+    both.extend(slot(1, 5, HOUR, 20));
+    let (x, y) = tokio::join!(store.add_slots(t, &both), store.add_slots(t, &both));
+    x.unwrap();
+    y.unwrap();
+    assert_eq!(requests(t).await, [(HOUR, 30)]);
+    // An older report changes nothing; a newer one adds what is new.
+    store.add_slots(t, &slot(0, 5, HOUR, 4)).await.unwrap();
+    store.add_slots(t, &slot(0, 5, HOUR, 13)).await.unwrap();
+    assert_eq!(requests(t).await, [(HOUR, 33)]);
+    // A slot that crosses the hour: each part counts in its own hour.
+    let mut crossing = slot(0, 50, HOUR, 6);
+    crossing.extend(slot(0, 50, next_hour, 9));
+    store.add_slots(t, &crossing).await.unwrap();
+    store.add_slots(t, &crossing).await.unwrap();
+    assert_eq!(requests(t).await, [(HOUR, 39), (next_hour, 3)]);
+    // Another tenant with the same IDs has counts of its own.
+    store.add_slots(other, &both).await.unwrap();
+    assert_eq!(requests(other).await, [(HOUR, 30)]);
+    assert_eq!(requests(t).await, [(HOUR, 39), (next_hour, 3)]);
+    // An old slot that is forgotten does not disturb the growth of another.
+    let later = HOUR + time::Duration::minutes(10) + SLOT_MEMORY;
+    assert_eq!(store.prune(later).await.unwrap(), 4);
+    let mut more = slot(0, 50, next_hour, 12);
+    more.extend(slot(1, 55, next_hour, 1));
+    store.add_slots(t, &more).await.unwrap();
+    assert_eq!(requests(t).await, [(HOUR, 39), (next_hour, 7)]);
 }
 
 /// Several server processes add to the same counters at the same time.
@@ -277,9 +382,10 @@ async fn tenants_are_apart(store: Arc<dyn UsageStore>) {
     assert!(store.claim_storage_day(a, day, now).await.unwrap());
     store.put_storage_day(a, day, 50, now).await.unwrap();
     assert_eq!(store.storage_bytes(b).await.unwrap(), None);
-    store.add_suspension(a, app).await.unwrap();
-    store.remove_suspension(b, app).await.unwrap();
-    assert!(store.suspensions().await.unwrap().contains(&(a, app)));
+    let of = |tenant| Suspension { tenant, app };
+    store.add_suspension(of(a)).await.unwrap();
+    store.remove_suspension(of(b)).await.unwrap();
+    assert_eq!(store.suspensions().await.unwrap(), [of(a)]);
 }
 
 /// One process takes a day's snapshot; a claim that was not finished runs out.
@@ -304,22 +410,24 @@ async fn storage_days(store: Arc<dyn UsageStore>) {
     assert_eq!(store.storage_bytes(t).await.unwrap(), Some(20));
 }
 
-async fn suspensions_and_pruning(store: Arc<dyn UsageStore>) {
-    let (t, app) = (TenantId::new(), NodeId::new());
-    store.add_suspension(t, app).await.unwrap();
-    store.add_suspension(t, app).await.unwrap();
-    assert_eq!(store.suspensions().await.unwrap(), [(t, app)]);
-    store.remove_suspension(t, app).await.unwrap();
+async fn suspensions_and_locks(store: Arc<dyn UsageStore>) {
+    let tenant = TenantId::new();
+    let s = Suspension {
+        tenant,
+        app: NodeId::new(),
+    };
+    store.add_suspension(s).await.unwrap();
+    store.add_suspension(s).await.unwrap();
+    assert_eq!(store.suspensions().await.unwrap(), [s]);
+    store.remove_suspension(s).await.unwrap();
     assert!(store.suspensions().await.unwrap().is_empty());
 
-    let b = batch(t, app, 1);
-    store.apply(&b).await.unwrap();
-    let hour = time::Duration::hours(1);
-    let now = crate::now();
-    assert_eq!(store.prune_batches(now - hour).await.unwrap(), 0);
-    assert!(!store.apply(&b).await.unwrap());
-    assert_eq!(store.prune_batches(now + hour).await.unwrap(), 1);
-    assert_eq!(bytes(&*store, t).await, 1, "the counters stay");
+    let lock = store.lock_space(tenant).await.unwrap();
+    let wait = std::time::Duration::from_millis(200);
+    let second = tokio::time::timeout(wait, store.lock_space(tenant)).await;
+    assert!(second.is_err(), "one holder at a time");
+    drop(lock);
+    store.lock_space(tenant).await.unwrap();
 }
 
 macro_rules! both {
@@ -346,7 +454,9 @@ both!(
     replicas_add_up,
     tenants_are_apart,
     storage_days,
-    suspensions_and_pruning,
+    suspensions_and_locks,
+    gives_up_old_batches,
+    counts_requests_once,
 );
 
 /// Only the app or a deployer pays: any other principal (a visitor's share link, an app) is
@@ -371,22 +481,29 @@ async fn never_records_a_visitor() {
     assert_eq!(sink.flush().await, Default::default());
 }
 
-/// The buffer is bounded; counters that exist go on.
+/// What waits is bounded per tenant: a tenant that fills its share stops no other, and its own
+/// counters that wait already go on.
 #[tokio::test]
-async fn the_buffer_is_bounded() {
+async fn a_tenant_fills_only_its_share() {
     let store = Arc::new(MemoryUsageStore::new());
-    let sink = BufferedSink::with_max(store.clone(), 2);
-    let t = TenantId::new();
+    let room = Room {
+        all: 2,
+        tenant: 2,
+        reserved: 1,
+    };
+    let sink = BufferedSink::with_room(store.clone(), room);
+    let (a, b) = (TenantId::new(), TenantId::new());
     let apps = [NodeId::new(), NodeId::new(), NodeId::new()];
-    let tele = |app| event(t, app, Charged::App, Meter::TelemetryBytes, 1);
-    sink.record(tele(apps[0])).await.unwrap();
-    sink.record(tele(apps[1])).await.unwrap();
-    assert!(sink.record(tele(apps[2])).await.is_err());
-    sink.record(tele(apps[0])).await.unwrap();
+    let tele = |t, app| event(t, app, Charged::App, Meter::TelemetryBytes, 1);
+    sink.record(tele(a, apps[0])).await.unwrap();
+    sink.record(tele(a, apps[1])).await.unwrap();
+    assert!(sink.record(tele(a, apps[2])).await.is_err());
+    sink.record(tele(b, apps[2])).await.unwrap();
+    sink.record(tele(a, apps[0])).await.unwrap();
     sink.flush().await;
-    sink.record(tele(apps[2])).await.unwrap();
+    sink.record(tele(a, apps[2])).await.unwrap();
     sink.flush().await;
-    assert_eq!(bytes(&*store, t).await, 4);
+    assert_eq!((bytes(&*store, a).await, bytes(&*store, b).await), (4, 1));
 }
 
 #[test]
@@ -420,16 +537,27 @@ async fn postgres_keeps_tenants_apart_twice(pool: PgPool) {
     store.apply(&of_a).await.unwrap();
     let day = date!(2026 - 12 - 10);
     store.put_storage_day(a, day, 5, HOUR).await.unwrap();
-    store.add_suspension(a, app).await.unwrap();
+    let suspended = |tenant| Suspension { tenant, app };
+    store.add_suspension(suspended(a)).await.unwrap();
+    let slot = SlotHour {
+        deployment: Uuid::now_v7(),
+        gateway: Uuid::now_v7(),
+        slot_at: HOUR,
+        app,
+        hour: HOUR,
+    };
+    let slots = SlotCounts::from([(slot, 3)]);
+    store.add_slots(a, &slots).await.unwrap();
     let tables = [
         "app_usage_hours",
         "app_usage_events",
         "app_usage_batches",
         "app_storage_days",
         "app_usage_suspensions",
+        "app_usage_slots",
     ];
     for t in tables {
-        for (who, want) in [(a, 1i64), (b, 0)] {
+        for (who, some) in [(a, true), (b, false)] {
             let mut tx = crate::journal::postgres::begin_tenant(&pool, who)
                 .await
                 .unwrap();
@@ -438,7 +566,7 @@ async fn postgres_keeps_tenants_apart_twice(pool: PgPool) {
                     .fetch_one(&mut *tx)
                     .await
                     .unwrap();
-            assert_eq!(n, want, "{t}");
+            assert_eq!(n > 0, some, "{t}");
         }
     }
     for t in tables {
@@ -453,95 +581,9 @@ async fn postgres_keeps_tenants_apart_twice(pool: PgPool) {
     assert!(store.counters(b, MONTH, NEXT).await.unwrap().is_empty());
     assert!(store.events(b, app, 10).await.unwrap().is_empty());
     assert_eq!(store.storage_bytes(b).await.unwrap(), None);
-    store.remove_suspension(b, app).await.unwrap();
-    assert_eq!(store.suspensions().await.unwrap(), [(a, app)]);
-}
-
-/// The request counters are set from the gateways' counts: several gateways and slots add up,
-/// and any number of roll-ups by any number of replicas gives the same number.
-#[sqlx::test(migrations = "../../migrations")]
-async fn postgres_rolls_up_the_gateway_counts(pool: PgPool) {
-    // Only the counts matter here: no app rows.
-    let fks: Vec<String> = sqlx::query_scalar(
-        "select conname::text from pg_constraint \
-         where conrelid = 'app_gateway_metrics'::regclass and contype = 'f'",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    for fk in fks {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "alter table app_gateway_metrics drop constraint \"{fk}\""
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    let (a, b, app) = (TenantId::new(), TenantId::new(), NodeId::new());
-    let (deployment, gateways) = (Uuid::now_v7(), [Uuid::now_v7(), Uuid::now_v7()]);
-    let put = |t: TenantId, gw: Uuid, minutes: i64, n: i64| {
-        let pool = pool.clone();
-        async move {
-            let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
-                .await
-                .unwrap();
-            sqlx::query(
-                "insert into app_gateway_metrics (tenant_id, app_node_id, deployment_id, \
-                   gateway_id, slot_at, requests) values ($1, $2, $3, $4, $5, $6) \
-                 on conflict (tenant_id, app_node_id, deployment_id, gateway_id, slot_at) \
-                 do update set requests = excluded.requests",
-            )
-            .bind(t)
-            .bind(app.0)
-            .bind(deployment)
-            .bind(gw)
-            .bind(HOUR + time::Duration::minutes(minutes))
-            .bind(n)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            tx.commit().await.unwrap();
-        }
-    };
-    put(a, gateways[0], 5, 10).await;
-    put(a, gateways[1], 5, 20).await;
-    put(a, gateways[0], 25, 3).await;
-    put(a, gateways[0], -10, 7).await;
-    put(a, gateways[0], -100, 1000).await;
-    put(b, gateways[0], 5, 100).await;
-    let (one, two) = (
-        PgUsageStore::new(pool.clone()),
-        PgUsageStore::new(pool.clone()),
-    );
-    let now = HOUR + time::Duration::minutes(40);
-    let (x, y) = tokio::join!(one.roll_up_requests(now), two.roll_up_requests(now));
-    assert_eq!(x.unwrap() + y.unwrap(), 3);
-    assert_eq!(one.roll_up_requests(now).await.unwrap(), 0, "nothing new");
-    let requests = async |t| {
-        let rows = one.counters(t, MONTH, NEXT).await.unwrap();
-        assert!(
-            rows.iter()
-                .all(|(c, _)| c.meter == Meter::Requests && c.payer == Payer::App && c.app == app)
-        );
-        rows.iter().map(|(c, q)| (c.hour, *q)).collect::<Vec<_>>()
-    };
-    let before = HOUR - time::Duration::hours(1);
-    assert_eq!(requests(a).await, [(before, 7), (HOUR, 33)]);
-    assert_eq!(requests(b).await, [(HOUR, 100)]);
-
-    // A slot grows; a pruned slot never lowers the counter.
-    put(a, gateways[0], 25, 9).await;
-    assert_eq!(two.roll_up_requests(now).await.unwrap(), 1);
-    assert_eq!(requests(a).await, [(before, 7), (HOUR, 39)]);
-    let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
-        .await
-        .unwrap();
-    sqlx::query("delete from app_gateway_metrics where gateway_id = $1")
-        .bind(gateways[1])
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(two.roll_up_requests(now).await.unwrap(), 0);
-    assert_eq!(requests(a).await, [(before, 7), (HOUR, 39)]);
+    store.remove_suspension(suspended(b)).await.unwrap();
+    assert_eq!(store.suspensions().await.unwrap(), [suspended(a)]);
+    store.add_slots(b, &slots).await.unwrap();
+    let of_b = store.totals(b, MONTH, NEXT).await.unwrap();
+    assert_eq!(of_b.get(Meter::Requests), 3, "b's own slot");
 }

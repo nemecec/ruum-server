@@ -1278,6 +1278,9 @@ pub mod gateway {
         }
         let mut failed_tenants = 0usize;
         for (tenant, slots) in by_tenant {
+            // The request meter (card I-8) has its own rules; the store below keeps only what
+            // the automatic rollback reads.
+            s.services.usage.observe_requests(&slots, now);
             if let Err(e) = s
                 .services
                 .apps

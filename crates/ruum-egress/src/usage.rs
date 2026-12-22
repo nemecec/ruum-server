@@ -1,5 +1,5 @@
 //! Byte counters per identity and hour (decision 0006-18: never per visitor), drained by
-//! `GET /v1/usage`.
+//! `GET /v1/usage` or given out in confirmed batches (`POST /v1/usage/batches`, card I-8).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -7,10 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::OffsetDateTime;
 
-use crate::api::{ByteCounts, UsageEntry, UsageReport, WorkloadIdentity};
+use crate::api::{ByteCounts, UsageBatch, UsageEntry, UsageReport, WorkloadIdentity};
+use uuid::Uuid;
 
 /// The most counters between two drains. New identity-hours beyond it count into `overflow`.
 pub const MAX_ENTRIES: usize = 65_536;
+/// The most counters of one tenant between two drains, so one tenant never takes the counters
+/// of the others (card I-8).
+pub const MAX_TENANT_ENTRIES: usize = 4_096;
+/// A tenant gets its first counters also when [`MAX_ENTRIES`] is reached.
+pub const RESERVED_ENTRIES: usize = 16;
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
@@ -28,7 +34,11 @@ pub struct Usage {
 #[derive(Default)]
 struct Inner {
     map: HashMap<(WorkloadIdentity, i64), Counts>,
+    /// The counters per tenant.
+    held: HashMap<Uuid, usize>,
     overflow: ByteCounts,
+    /// The batch that nobody has confirmed yet.
+    pending: Option<UsageBatch>,
 }
 
 fn hour_now() -> i64 {
@@ -45,11 +55,22 @@ impl Usage {
 
     fn with(&self, id: &WorkloadIdentity, f: impl FnOnce(Option<&mut Counts>, &mut ByteCounts)) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Inner { map, overflow } = &mut *g;
+        let Inner {
+            map,
+            held,
+            overflow,
+            ..
+        } = &mut *g;
         let key = (*id, hour_now());
-        if !map.contains_key(&key) && map.len() >= MAX_ENTRIES {
-            f(None, overflow);
-            return;
+        if !map.contains_key(&key) {
+            let mine = held.entry(id.tenant).or_default();
+            if *mine >= MAX_TENANT_ENTRIES
+                || (map.len() >= MAX_ENTRIES && *mine >= RESERVED_ENTRIES)
+            {
+                f(None, overflow);
+                return;
+            }
+            *mine += 1;
         }
         f(Some(map.entry(key).or_default()), overflow);
     }
@@ -92,10 +113,32 @@ impl Usage {
     /// Returns every counter and starts again from zero.
     pub fn drain(&self) -> UsageReport {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let inner = std::mem::take(&mut *g);
-        drop(g);
-        let mut entries: Vec<UsageEntry> = inner
-            .map
+        g.drain()
+    }
+
+    /// Forgets the pending batch when it is `stored`, and gives the pending batch, or a new one
+    /// with every counter since the last. A batch without counters is not kept.
+    pub fn next_batch(&self, stored: Option<Uuid>) -> UsageBatch {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = g.pending.take_if(|b| Some(b.id) != stored) {
+            g.pending = Some(b.clone());
+            return b;
+        }
+        let batch = UsageBatch {
+            id: Uuid::now_v7(),
+            made_at: OffsetDateTime::now_utc(),
+            report: g.drain(),
+        };
+        let empty = batch.report == UsageReport::default();
+        g.pending = (!empty).then(|| batch.clone());
+        batch
+    }
+}
+
+impl Inner {
+    fn drain(&mut self) -> UsageReport {
+        self.held.clear();
+        let mut entries: Vec<UsageEntry> = std::mem::take(&mut self.map)
             .into_iter()
             .map(|((identity, hour), c)| UsageEntry {
                 identity,
@@ -110,7 +153,60 @@ impl Usage {
         entries.sort_by_key(|a| (a.hour, a.identity));
         UsageReport {
             entries,
-            overflow: inner.overflow,
+            overflow: std::mem::take(&mut self.overflow),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Environment;
+
+    fn identity(tenant: Uuid) -> WorkloadIdentity {
+        WorkloadIdentity {
+            tenant,
+            app: Uuid::now_v7(),
+            deployment: Uuid::now_v7(),
+            environment: Environment::Live,
+        }
+    }
+
+    fn up(b: &UsageBatch) -> u64 {
+        b.report.entries.iter().map(|e| e.bytes_up).sum()
+    }
+
+    /// A batch stays the same until it is confirmed; newer bytes wait for the next one.
+    #[test]
+    fn a_batch_comes_again_until_it_is_confirmed() {
+        let u = Usage::new();
+        let id = identity(Uuid::now_v7());
+        assert_eq!(up(&u.next_batch(None)), 0);
+        u.add_bytes(&id, 5, 1);
+        let first = u.next_batch(None);
+        assert_eq!(up(&first), 5);
+        u.add_bytes(&id, 7, 0);
+        assert_eq!(u.next_batch(None), first, "the answer was lost");
+        assert_eq!(u.next_batch(Some(Uuid::now_v7())), first, "another batch");
+        let second = u.next_batch(Some(first.id));
+        assert_eq!(up(&second), 7);
+        // A late confirmation of the first batch confirms nothing.
+        assert_eq!(u.next_batch(Some(first.id)), second);
+        assert_eq!(up(&u.next_batch(Some(second.id))), 0);
+    }
+
+    /// One tenant with many workloads leaves room for the others.
+    #[test]
+    fn a_tenant_has_a_share_of_the_counters() {
+        let u = Usage::new();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        for _ in 0..MAX_TENANT_ENTRIES + 1 {
+            u.add_bytes(&identity(a), 1, 0);
+        }
+        u.add_bytes(&identity(b), 3, 0);
+        let report = u.drain();
+        assert_eq!(report.entries.len(), MAX_TENANT_ENTRIES + 1);
+        assert_eq!(report.overflow.bytes_up, 1);
+        assert!(report.entries.iter().any(|e| e.identity.tenant == b));
     }
 }

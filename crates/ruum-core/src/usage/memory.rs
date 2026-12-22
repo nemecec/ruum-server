@@ -1,11 +1,16 @@
 //! The in-memory [`UsageStore`]: for tests and a server without a database.
 
-use super::store::{Batch, Counter, EventRow, SNAPSHOT_LEASE, Totals, UsageStore};
+use super::Meter;
+use super::requests::SlotCounts;
+use super::store::{
+    BATCH_MEMORY, Batch, Counter, EventRow, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, SpaceLock,
+    Suspension, Totals, UsageStore,
+};
 use crate::error::Result;
 use crate::ids::{NodeId, TenantId};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -15,7 +20,9 @@ struct Inner {
     events: Vec<(TenantId, EventRow)>,
     batches: HashMap<(TenantId, Uuid), OffsetDateTime>,
     storage: BTreeMap<(TenantId, Date), Day>,
-    suspended: BTreeSet<(TenantId, NodeId)>,
+    suspended: BTreeSet<Suspension>,
+    /// The highest count of each gateway slot: tenant, deployment, gateway, slot.
+    slots: HashMap<(TenantId, Uuid, Uuid, OffsetDateTime), i64>,
 }
 
 struct Day {
@@ -26,6 +33,8 @@ struct Day {
 #[derive(Default)]
 pub struct MemoryUsageStore {
     inner: Mutex<Inner>,
+    /// One lock for every space: this store lives in one process.
+    space: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryUsageStore {
@@ -111,8 +120,26 @@ impl UsageStore for MemoryUsageStore {
         Ok(out)
     }
 
-    async fn roll_up_requests(&self, _now: OffsetDateTime) -> Result<u64> {
-        Ok(0)
+    async fn add_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<()> {
+        let mut inner = self.lock();
+        for (k, requests) in slots {
+            let slot = (tenant, k.deployment, k.gateway, k.slot_at);
+            let seen = inner.slots.entry(slot).or_insert(0);
+            let new = requests.saturating_sub(*seen);
+            if new <= 0 {
+                continue;
+            }
+            *seen = *requests;
+            let c = Counter {
+                hour: k.hour,
+                app: k.app,
+                meter: Meter::Requests,
+                payer: Payer::App,
+            };
+            let v = inner.hours.entry((tenant, c)).or_insert(0);
+            *v = v.saturating_add(new);
+        }
+        Ok(())
     }
 
     async fn claim_storage_day(
@@ -164,24 +191,31 @@ impl UsageStore for MemoryUsageStore {
             .find_map(|(_, d)| d.bytes))
     }
 
-    async fn suspensions(&self) -> Result<Vec<(TenantId, NodeId)>> {
+    async fn lock_space(&self, _tenant: TenantId) -> Result<SpaceLock> {
+        Ok(Box::new(self.space.clone().lock_owned().await))
+    }
+
+    async fn suspensions(&self) -> Result<Vec<Suspension>> {
         Ok(self.lock().suspended.iter().copied().collect())
     }
 
-    async fn add_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        self.lock().suspended.insert((tenant, app));
+    async fn add_suspension(&self, s: Suspension) -> Result<()> {
+        self.lock().suspended.insert(s);
         Ok(())
     }
 
-    async fn remove_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        self.lock().suspended.remove(&(tenant, app));
+    async fn remove_suspension(&self, s: Suspension) -> Result<()> {
+        self.lock().suspended.remove(&s);
         Ok(())
     }
 
-    async fn prune_batches(&self, before: OffsetDateTime) -> Result<u64> {
+    async fn prune(&self, now: OffsetDateTime) -> Result<u64> {
         let mut inner = self.lock();
-        let n = inner.batches.len();
-        inner.batches.retain(|_, at| *at >= before);
-        Ok((n - inner.batches.len()) as u64)
+        let n = inner.batches.len() + inner.slots.len();
+        inner.batches.retain(|_, at| *at >= now - BATCH_MEMORY);
+        inner
+            .slots
+            .retain(|(_, _, _, at), _| *at >= now - SLOT_MEMORY);
+        Ok((n - inner.batches.len() - inner.slots.len()) as u64)
     }
 }

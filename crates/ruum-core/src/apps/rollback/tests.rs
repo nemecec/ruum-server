@@ -648,6 +648,47 @@ async fn burst_of_5xx_rolls_back_writes_app_actor_event_and_opens_issue() {
     assert_eq!(round2.checked, 0);
 }
 
+/// A space over its usage cap (card I-8) starts no release: the watch ends as blocked, and the
+/// issue says why.
+#[tokio::test]
+async fn a_usage_cap_stops_an_automatic_rollback() {
+    use crate::usage::caps::{MeterCaps, UsageCaps};
+    use crate::usage::{Charged, Meter, UsageEvent, UsageParts, UsageService};
+    let mut w = world().await;
+    let app = w.app("shop").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let before = crate::now() - time::Duration::minutes(5);
+    w.record(app, v1.id, before, 400, 0, 100, 0).await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let event = UsageEvent {
+        tenant: w.team.id,
+        app,
+        deployment: None,
+        charged: Charged::App,
+        meter: Meter::EgressBytes,
+        quantity: 10,
+        at: crate::now(),
+    };
+    w.s.apps.usage().record(event).await.unwrap();
+    w.s.usage.flush().await;
+    let parts = UsageParts::new(w.s.usage.store().clone());
+    let capped = UsageService::new(parts, w.s.apps.clone()).with_caps(|_| UsageCaps {
+        space: MeterCaps {
+            egress_bytes: Some(10),
+            ..MeterCaps::OFF
+        },
+        ..UsageCaps::OFF
+    });
+    capped.enforce(crate::now()).await.unwrap();
+    w.s.usage = Arc::new(capped);
+    let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!((round.rolled_back, round.rollback_blocked), (0, 1));
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+}
+
 #[tokio::test]
 async fn visitor_4xx_flood_and_browser_events_never_trigger_rollback() {
     let w = world().await;

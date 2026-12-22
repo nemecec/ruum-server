@@ -1,5 +1,6 @@
 //! The stored usage: what [`UsageStore`] keeps and the types it takes (card I-8).
 
+use super::requests::SlotCounts;
 use super::{Charged, Meter};
 use crate::actor::PrincipalKind;
 use crate::error::{Error, Result};
@@ -9,8 +10,17 @@ use std::collections::BTreeMap;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
-/// How long a store remembers the batches it added ([`UsageStore::prune_batches`]).
+/// How long a store remembers the batches it added ([`UsageStore::prune`]).
 pub const BATCH_MEMORY: time::Duration = time::Duration::days(7);
+/// A batch is sent at most this long. After it the batch is given up (an undercount): well
+/// before the store forgets it, so a late retry never counts twice (Kimi review of I-8,
+/// finding 7).
+pub const BATCH_LIFE: time::Duration = time::Duration::days(5);
+/// How long a store remembers the counting slots of the gateways. The core takes reports of
+/// slots of the last two hours only (`rollback::METRICS_RETENTION`).
+pub const SLOT_MEMORY: time::Duration = time::Duration::days(2);
+/// A slot that waited this long for the store is given up, well before the store forgets it.
+pub const SLOT_LIFE: time::Duration = time::Duration::days(1);
 /// A storage snapshot that a process claimed and did not finish may be taken over after this.
 pub const SNAPSHOT_LEASE: time::Duration = time::Duration::hours(1);
 
@@ -98,9 +108,27 @@ pub struct EventRow {
 pub struct Batch {
     pub id: Uuid,
     pub tenant: TenantId,
+    pub made_at: OffsetDateTime,
     pub counters: BTreeMap<Counter, i64>,
     pub events: Vec<EventRow>,
 }
+
+impl Batch {
+    /// Too old to be sent ([`BATCH_LIFE`]).
+    pub fn is_expired(&self, now: OffsetDateTime) -> bool {
+        now - self.made_at >= BATCH_LIFE
+    }
+}
+
+/// An app that a cap suspended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Suspension {
+    pub tenant: TenantId,
+    pub app: NodeId,
+}
+
+/// Holds the suspensions of a space for one process at a time ([`UsageStore::lock_space`]).
+pub type SpaceLock = Box<dyn std::any::Any + Send>;
 
 /// The sums per meter of a tenant over a time range.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,12 +184,10 @@ pub trait UsageStore: Send + Sync {
         to: OffsetDateTime,
     ) -> Result<BTreeMap<TenantId, Totals>>;
 
-    /// Sets the counters of [`Meter::Requests`] of the current and the last hour from the counts
-    /// that the gateways report (`app_gateway_metrics`, card W-3c): the sum per app of the
-    /// counting slots that start in the hour. It sets and never adds (and never lowers a
-    /// counter), so any number of processes may run it any number of times. The number of
-    /// counters that changed. The memory store has no gateway counts: 0.
-    async fn roll_up_requests(&self, now: OffsetDateTime) -> Result<u64>;
+    /// Adds the requests of the counting slots to the counters of [`Meter::Requests`], in one
+    /// unit: for each slot what its count is above the highest count the store has seen. The
+    /// caller has checked that the deployments are the tenant's.
+    async fn add_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<()>;
 
     /// Takes the storage snapshot of `day`: `true` for one caller, until its claim is older
     /// than [`SNAPSHOT_LEASE`] and not finished.
@@ -184,13 +210,20 @@ pub trait UsageStore: Send + Sync {
     /// The bytes of the newest finished snapshot.
     async fn storage_bytes(&self, tenant: TenantId) -> Result<Option<i64>>;
 
+    /// Waits until no other process changes the suspensions of `tenant`, and keeps others out
+    /// until the lock is dropped. A suspension and the state of its app are two writes; under
+    /// this lock an opposite change of another replica never comes between them (Kimi review
+    /// of I-8, finding 4).
+    async fn lock_space(&self, tenant: TenantId) -> Result<SpaceLock>;
+
     /// The apps that a hard cap suspended, of every tenant.
-    async fn suspensions(&self) -> Result<Vec<(TenantId, NodeId)>>;
+    async fn suspensions(&self) -> Result<Vec<Suspension>>;
 
-    async fn add_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()>;
+    async fn add_suspension(&self, s: Suspension) -> Result<()>;
 
-    async fn remove_suspension(&self, tenant: TenantId, app: NodeId) -> Result<()>;
+    async fn remove_suspension(&self, s: Suspension) -> Result<()>;
 
-    /// Forgets the batches added before `before`.
-    async fn prune_batches(&self, before: OffsetDateTime) -> Result<u64>;
+    /// Forgets the batches and slots that nobody sends any more at `now` ([`BATCH_MEMORY`],
+    /// [`SLOT_MEMORY`]). The counters stay.
+    async fn prune(&self, now: OffsetDateTime) -> Result<u64>;
 }
