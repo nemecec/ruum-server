@@ -344,6 +344,31 @@ fn content_role(u: &RelationshipUpdate) -> Option<(ObjectRef, SubjectRef)> {
         .then(|| (r.object.clone(), r.subject.clone()))
 }
 
+/// Puts the delete of a person's old content role into the unit of the new one, so both are one
+/// request: a step from one role to another passes a hold, and no end of a turn comes between.
+fn role_steps(mut all: Vec<Unit>) -> Vec<Unit> {
+    // The units are in the order of their stages, so the new roles are before the old ones.
+    let mut steps = HashMap::new();
+    let mut out: Vec<Unit> = Vec::with_capacity(all.len());
+    for unit in all.drain(..) {
+        let role = content_role(&unit.updates[0]);
+        if unit.stage == Stage::DeleteNarrowing
+            && let Some(step) = role.as_ref().and_then(|r| steps.get(r))
+        {
+            let step: &mut Unit = &mut out[*step];
+            step.updates.extend(unit.updates);
+            continue;
+        }
+        if unit.stage == Stage::TouchNarrowing
+            && let Some(role) = role
+        {
+            steps.entry(role).or_insert(out.len());
+        }
+        out.push(unit);
+    }
+    out
+}
+
 /// Whether a `parent` unit takes a node from one place to another (not a new or a purged node).
 fn is_move(unit: &Unit) -> bool {
     let touches = |u: &RelationshipUpdate| matches!(u, RelationshipUpdate::Touch(_));
@@ -494,10 +519,8 @@ async fn send(
             Err(e) => return Err(e),
         }
     }
-    let all = units(updates);
+    let all = role_steps(units(updates));
     let mut refusals = 0;
-    // The people whose new content role is in the engine: their old one can go behind a hold.
-    let mut limited: HashSet<(ObjectRef, SubjectRef)> = HashSet::new();
     // A stack: one stage after the other, and the first half of a refused part before the second.
     // With each part: whether it is the first one of its stage. That one is half as long after
     // each try, and what was refused goes to the end of its stage. So also an engine that takes
@@ -525,11 +548,7 @@ async fn send(
                 part.into_iter().partition(|u| match u.stage {
                     Stage::TouchNarrowing | Stage::DeleteGranting => true,
                     Stage::Parent => hold.share.is_empty() || is_move(u),
-                    Stage::TouchGranting => false,
-                    Stage::DeleteNarrowing => u
-                        .updates
-                        .iter()
-                        .all(|u| content_role(u).is_some_and(|p| limited.contains(&p))),
+                    Stage::TouchGranting | Stage::DeleteNarrowing => false,
                 });
             sent.left.extend(flat(&wait));
             go
@@ -571,13 +590,19 @@ async fn send(
                 sent.token = Some(t);
                 sent.progress = true;
                 sent.left.extend(left);
-                if stage == Stage::TouchNarrowing {
-                    limited.extend(flat(&part).iter().filter_map(content_role));
-                }
             }
             Err(m) => {
                 sent.refusal = Some(m);
-                if part.len() == 1 || turn.is_over() {
+                if let [one] = part.as_slice()
+                    && stage == Stage::TouchNarrowing
+                    && one.updates.len() > 1
+                {
+                    // Perhaps only the end of the old role is refused: the new one alone.
+                    let (new, old) = one.updates.split_at(1);
+                    last.extend(old.iter().cloned());
+                    let updates = new.to_vec();
+                    todo.push((true, vec![Unit { stage, updates }]));
+                } else if part.len() == 1 || turn.is_over() {
                     refusals += 1;
                     let left = flat(&part);
                     hold.add(&left);
@@ -627,30 +652,36 @@ impl Pending {
     }
 }
 
-/// What the keys of these rows are about, as the query of the later rows compares it: the nodes of
-/// [`Key::Place`], and "object subject" of the others.
-fn names_of<'a>(rows: impl Iterator<Item = &'a Pending>) -> (Vec<String>, Vec<String>) {
-    let (mut places, mut others) = (HashSet::new(), HashSet::new());
-    for u in rows.flat_map(|p| &p.updates) {
-        let r = u.relationship();
-        match Key::of(u) {
-            Key::Place(node) => places.insert(node.object_id),
-            Key::Role(..) | Key::One(_) => others.insert(format!(
-                "{} {}",
-                r.object.object_id, r.subject.object.object_id
-            )),
-        };
+/// The key of an update as text. [`KEY_NAME`] makes the same text in the database.
+fn key_name(u: &RelationshipUpdate) -> String {
+    let r = u.relationship();
+    let (object, subject) = (&r.object.object_id, &r.subject.object.object_id);
+    match Key::of(u) {
+        Key::Place(_) => format!("{object} place"),
+        Key::Role(..) => format!("{object} role {subject}"),
+        Key::One(_) => format!("{object} {} {subject}", r.relation),
     }
-    (places.into_iter().collect(), others.into_iter().collect())
 }
 
-/// Locks and reads the rows of a tenant that `filter` takes (`$2` is the row ID, `$3` and `$4` are
-/// `names`), in their order.
+/// [`key_name`] of the relationship `r` (a `jsonb`).
+const KEY_NAME: &str = "case \
+     when r #>> '{object,object_type}' = 'node' and r ->> 'relation' in \
+         ('parent', 'editors_share_off', 'editors_share_on') \
+         then (r #>> '{object,object_id}') || ' place' \
+     when r #>> '{object,object_type}' = 'tenant' and r ->> 'relation' in \
+         ('owner', 'admin', 'member', 'guest', \
+          'content_viewer', 'content_commenter', 'content_editor') \
+         then (r #>> '{object,object_id}') || ' role ' || (r #>> '{subject,object,object_id}') \
+     else (r #>> '{object,object_id}') || ' ' || (r ->> 'relation') || ' ' \
+         || (r #>> '{subject,object,object_id}') end";
+
+/// Locks and reads the rows of a tenant that `filter` takes (`$2` is the row ID, `$3` is `names`),
+/// in their order.
 async fn select_rows(
     conn: &mut PgConnection,
-    filter: &'static str,
+    filter: &str,
     (tenant, id): (TenantId, i64),
-    names: (Vec<String>, Vec<String>),
+    names: Vec<String>,
     locked: Locked,
 ) -> Result<Vec<sqlx::postgres::PgRow>> {
     let sql = format!(
@@ -658,7 +689,7 @@ async fn select_rows(
          coalesce(retry_at > now(), false) as parked, \
          (attempts > 0 or retry_at is not null) as tried \
          from authz_outbox where tenant_id = $1 and $3::text[] is not null \
-         and $4::text[] is not null and ({filter}) order by id for update{}",
+         and ({filter}) order by id for update{}",
         if locked == Locked::Leave {
             " nowait"
         } else {
@@ -668,8 +699,7 @@ async fn select_rows(
     Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(tenant.0)
         .bind(id)
-        .bind(names.0)
-        .bind(names.1)
+        .bind(names)
         .fetch_all(conn)
         .await?)
 }
@@ -715,7 +745,7 @@ async fn apply_rows(
         &mut *conn,
         "id = $2 or (applied_at is null and (id < $2 or attempts > 0 or retry_at is not null))",
         (tenant, id),
-        (Vec::new(), Vec::new()),
+        Vec::new(),
         locked,
     )
     .await?;
@@ -737,24 +767,23 @@ async fn apply_rows(
         }
         pending.push(Pending::read(&row)?);
     }
-    // Any later row can own what a row tried before still wants ([`settle`]), so those that name
-    // the same things are read as well, and only those.
-    let names = names_of(pending.iter().filter(|p| p.tried && p.id <= id));
-    if !names.0.is_empty() || !names.1.is_empty() {
-        let later = select_rows(
-            &mut *conn,
-            "id > $2 and applied_at is null and attempts = 0 and retry_at is null and exists \
-             (select 1 from jsonb_array_elements(updates) u, \
-              lateral (select coalesce(u -> 'Touch', u -> 'Delete') as r) x \
-              where (r ->> 'relation' in ('parent', 'editors_share_off', 'editors_share_on') \
-                     and r #>> '{object,object_id}' in (select unnest($3::text[]))) \
-              or (r #>> '{object,object_id}') || ' ' || (r #>> '{subject,object,object_id}') \
-                 in (select unnest($4::text[])))",
-            (tenant, id),
-            names,
-            locked,
-        )
-        .await?;
+    // Any later row can own what a row tried before still wants ([`settle`]). The newest one of
+    // each key is enough, so the backlog of the tenant does not count.
+    let names: HashSet<String> = pending
+        .iter()
+        .filter(|p| p.tried && p.id <= id)
+        .flat_map(|p| p.updates.iter().map(key_name))
+        .collect();
+    if !names.is_empty() {
+        let owners = format!(
+            "id in (select max(o.id) from authz_outbox o, jsonb_array_elements(o.updates) u, \
+             lateral (select coalesce(u -> 'Touch', u -> 'Delete') as r) x, \
+             lateral (select {KEY_NAME} as name) k \
+             where o.tenant_id = $1 and o.id > $2 and o.applied_at is null and o.attempts = 0 \
+             and o.retry_at is null and k.name in (select unnest($3::text[])) group by k.name)"
+        );
+        let names = names.into_iter().collect();
+        let later = select_rows(&mut *conn, &owners, (tenant, id), names, locked).await?;
         for row in &later {
             pending.push(Pending::read(row)?);
         }
@@ -2104,8 +2133,63 @@ mod tests {
         assert_eq!(left, serde_json::to_value(&removed[..1]).unwrap());
     }
 
-    /// Kimi's TREE1-RELIABILITY-2: a try of an old row reads the later rows that name the same
-    /// things, not the whole backlog of the tenant. Another transaction has a lock on a row of
+    /// Kimi's TREE1-TURN-3: behind a hold a step down goes also when each answer takes all the
+    /// time, so that a turn ends after each request.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_slow_step_down_goes_behind_a_hold(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::new(SHARE_OFF, Answer::Refuse);
+        let editor = [tenant_rel("member", "m"), tenant_rel("content_editor", "m")];
+        put(&pool, t, &editor).await;
+        put(&pool, t, &[share_off("x")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        put(
+            &pool,
+            t,
+            &[
+                off(tenant_rel("content_editor", "m")),
+                tenant_rel("member", "m"),
+                tenant_rel("content_viewer", "m"),
+            ],
+        )
+        .await;
+        for _ in 0..3 {
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+        }
+        assert!(!has(&authz, "tenant:t", "team_editor", "m").await);
+        assert!(has(&authz, "tenant:t", "team_viewer", "m").await);
+    }
+
+    /// The database and [`key_name`] make the same names.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_database_names_keys_as_we_do(pool: PgPool) {
+        let updates = [
+            viewer("n", "u"),
+            off(viewer("n", "u")),
+            parent("n", "p"),
+            share_off("n"),
+            tenant_rel("member", "m"),
+            off(tenant_rel("content_viewer", "m")),
+            tenant_rel("members_can_share", "m"),
+        ];
+        for u in updates {
+            let sql = format!(
+                "select {KEY_NAME} from \
+                 (select coalesce($1::jsonb -> 'Touch', $1::jsonb -> 'Delete') as r) x"
+            );
+            let name: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(serde_json::to_value(&u).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(name, key_name(&u));
+        }
+    }
+
+    /// Kimi's TREE1-RELIABILITY-2: a try of an old row reads the newest later row about the same
+    /// thing, not the backlog of the tenant. Another transaction has a lock on a row of
     /// the backlog here, so a pass that reads it does nothing.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_late_try_reads_only_the_later_rows_it_needs(pool: PgPool) {
@@ -2114,7 +2198,8 @@ mod tests {
         let late = [viewer("late", "u"), viewer("late", "v")];
         put(&pool, t, &late).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
-        let other = put(&pool, t, &[viewer("other", "u"), viewer("late", "w")]).await;
+        let other = [viewer("other", "u"), viewer("late", "w"), late[0].clone()];
+        let other = put(&pool, t, &other).await;
         put(&pool, t, &[off(viewer("late", "u"))]).await;
         authz.heal();
         all_due(&pool, t).await;
