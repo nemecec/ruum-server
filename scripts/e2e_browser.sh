@@ -208,10 +208,21 @@ echo "   web UI on $WEB_URL"
 # ------------------------------------------------------------------ tests
 say "playwright test $*"
 set +e
-(cd web && RUUM_E2E_WORK="$WORK" RUUM_E2E_WEB_URL="$WEB_URL" RUUM_E2E_SERVER_URL="$SERVER_URL" \
-  RUUM_E2E_SEED="$WORK/seed.env" RUUM_E2E_GATEWAY_PORT="$GATEWAY_PORT" \
-  RUUM_E2E_DATABASE_URL="$DATABASE_URL" npx playwright test "$@")
+specs() {
+  (cd web && RUUM_E2E_WORK="$WORK" RUUM_E2E_WEB_URL="$WEB_URL" RUUM_E2E_SERVER_URL="$SERVER_URL" \
+    RUUM_E2E_SEED="$WORK/seed.env" RUUM_E2E_GATEWAY_PORT="$GATEWAY_PORT" \
+    RUUM_E2E_DATABASE_URL="$DATABASE_URL" npx playwright test "$@")
+}
+specs "$@"
 status=$?
+# Backlog T-362: only on the build server, only once, and only when each failed test's trace shows
+# that another agent's container changed the host's network under Chromium.
+if [[ $status -ne 0 && -n "${BUILDBOX_NAME:-}" ]] && scripts/e2e_network_changed.py "$WORK/results"; then
+  say "the network of the host changed under the failed tests (net::ERR_NETWORK_CHANGED): once more"
+  cp -a "$WORK/results" "$WORK/results-network-changed"
+  specs "$@" --last-failed
+  status=$?
+fi
 set -e
 
 say "result"

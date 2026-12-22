@@ -371,6 +371,7 @@ impl Run {
         c.runtime = runtime_kind();
         c.extra_labels
             .insert(LABEL_KEY.to_owned(), self.label.clone());
+        c.extra_labels.extend(common::run_label());
         c.stop_timeout = Duration::from_secs(5);
         c
     }
@@ -1747,7 +1748,7 @@ async fn network(c: &Ctx, r: &mut Report, app: Option<&App>) {
     );
     for (name, cont, port) in [
         ("OpenBao (ruum-openbao-1)", "ruum-openbao-1", 8200u16),
-        ("NATS (ruum-nats-1)", "ruum-nats-1", 4222),
+        ("Mailpit SMTP (ruum-mailpit-1)", "ruum-mailpit-1", 1025),
         ("Garage S3 (ruum-garage-1)", "ruum-garage-1", 3900),
         ("stack Postgres (ruum-postgres-1)", "ruum-postgres-1", 5432),
     ] {

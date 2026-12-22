@@ -49,7 +49,7 @@ pub fn supervisor_bin() -> Option<PathBuf> {
             let from = format!("{id}:/ruum-supervisor");
             let to = bin.display().to_string();
             let copied = docker(&["cp", &from, &to]);
-            let _ = docker(&["rm", &id]);
+            let _ = docker(&["rm", "-v", &id]);
             let _ = docker(&["rmi", &tag]);
             copied.map(|_| ())
         })();
@@ -114,10 +114,30 @@ pub fn engine_or_skip(test: &str) -> bool {
     }
 }
 
-/// Removes every container and network of the tests.
+/// The label of the build server's run (`scripts/buildbox/run.sh`, card OPS-10), when there is one:
+/// `BUILDBOX_RUN`. `run.sh` puts it on what the docker command line makes; what the driver makes
+/// over the engine's API needs it from here. `scripts/buildbox/sweep.sh` removes what an ended run
+/// left behind by this label.
+pub fn run_label() -> Option<(String, String)> {
+    std::env::var("BUILDBOX_RUN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| ("ruum.buildbox.run".to_owned(), v))
+}
+
+/// Removes every container and network of the tests; on the build server only those of this run,
+/// because another agent's tests carry the same [`LABEL`] at the same time.
 pub fn cleanup() {
-    let filter = format!("label={LABEL}");
-    if let Ok(ids) = docker(&["ps", "-aq", "--filter", &filter])
+    let mut filters = vec!["--filter".to_owned(), format!("label={LABEL}")];
+    if let Some((k, v)) = run_label() {
+        filters.extend(["--filter".to_owned(), format!("label={k}={v}")]);
+    }
+    let list = |what: &[&str]| {
+        let mut args = what.to_vec();
+        args.extend(filters.iter().map(String::as_str));
+        docker(&args)
+    };
+    if let Ok(ids) = list(&["ps", "-aq"])
         && !ids.is_empty()
     {
         let mut args = vec!["rm", "-f", "-v"];
@@ -125,7 +145,7 @@ pub fn cleanup() {
         let _ = docker(&args);
     }
     // The driver's own containers carry the label too (extra_labels).
-    if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &filter])
+    if let Ok(ids) = list(&["network", "ls", "-q"])
         && !ids.is_empty()
     {
         for id in ids.lines() {
@@ -155,9 +175,28 @@ pub struct Egress {
     pub dir: PathBuf,
 }
 
+/// Removes the images that the engine pulled from the test registry `registry` (`127.0.0.1:<port>`):
+/// the port is gone with the run, so nothing uses them again. Each run left some 20 behind.
+fn remove_pulled_images(registry: &str) {
+    let filter = format!("reference={registry}/*/*/*");
+    if let Ok(refs) = docker(&[
+        "images",
+        "--digests",
+        "--filter",
+        &filter,
+        "--format",
+        "{{.Repository}}@{{.Digest}}",
+    ]) {
+        for r in refs.lines().filter(|l| l.contains("@sha256:")) {
+            let _ = docker(&["rmi", r]);
+        }
+    }
+}
+
 impl Drop for Harness {
     fn drop(&mut self) {
         cleanup();
+        remove_pulled_images(&self.registry);
         let _ = std::fs::remove_dir_all(&self.state_dir);
         if let Some(e) = &self.egress {
             let _ = std::fs::remove_dir_all(&e.dir);
@@ -371,7 +410,7 @@ impl Harness {
                 .map_err(|e| e.to_string())?,
         );
         if let Some(s) = self.shared.get_mut(&Route::EgressProxy) {
-            let _ = docker(&["rm", "-f", &s.container]);
+            let _ = docker(&["rm", "-f", "-v", &s.container]);
             s.container = name.clone();
         }
         self.egress = Some(Egress {
@@ -390,6 +429,7 @@ impl Harness {
         c.routes = self.shared.iter().map(|(r, s)| (*r, s.clone())).collect();
         c.extra_labels
             .insert(LABEL_KEY.to_owned(), LABEL_VALUE.to_owned());
+        c.extra_labels.extend(run_label());
         c.stop_timeout = std::time::Duration::from_secs(5);
         c.supervisor = supervisor_bin();
         c

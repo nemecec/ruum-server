@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Removes from Docker on the build server what ended test runs left behind (card OPS-10). On
+# 2026-12-22 such leftovers had filled the disk: 184 volumes with 92 GB, and 1500 images.
+#
+#   scripts/buildbox/sweep.sh [--dry-run] [--all]    on the server
+#   sweep.sh --run <run id>                            run.sh, when the command of that run ended
+#
+# run.sh calls it at the start and the end of each run and at --stop; setup.sh calls it with
+# --all, which adds the slower parts. It removes only what is provably over:
+#   - containers (with their anonymous volumes), networks and volumes with the label
+#     ruum.buildbox.run of a run that is not alive (runid.sh). run.sh gives that label to all
+#     that a run's command makes. A run that is alive is never touched, whatever its age;
+#   - anonymous volumes that no container has, older than SWEEP_VOLUME_HOURS (default 6,
+#     provisional): Docker made them for a container that is gone, and nothing can name them;
+#   - with --all: images that a test suite made (label ruum.test) and pushed to its own registry on
+#     127.0.0.1:<port>, when no container publishes that port any more. `docker rmi` without
+#     force: an image in use stays;
+#   - with --all: build cache that nobody used for a week (it is only a cache).
+# It never removes the Postgres, SpiceDB and data cluster of a key (label ruum.buildbox=agent):
+# `run.sh <key> --stop` does that. Test containers without a run label (made by hand, or before
+# this card) stay, and --all lists them: nothing proves that they are over.
+#
+# Exit 0; 1 when something could not be removed or read; 64 on a wrong argument.
+set -uo pipefail
+if ! declare -F run_live >/dev/null; then # run.sh puts runid.sh in front of this file
+  # shellcheck source=runid.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/runid.sh"
+fi
+dry="" all="" only=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --all) all=1 ;;
+    --run) only="${2:-}"; [[ "$only" =~ $RUN_ID_RE ]] || { echo "sweep: --run needs a run ID" >&2; exit 64; }; shift ;;
+    *) echo "sweep: unknown argument $1" >&2; exit 64 ;;
+  esac
+  shift
+done
+hours="${SWEEP_VOLUME_HOURS:-6}"
+[[ "$hours" =~ ^[0-9]{1,4}$ ]] || { echo "sweep: SWEEP_VOLUME_HOURS must be a number" >&2; exit 64; }
+failed=0
+say() { printf 'sweep: %s\n' "$*" >&2; }
+gone() { # gone WHAT COMMAND...
+  local what="$1"
+  shift
+  if [[ -n "$dry" ]]; then say "would remove $what"; return; fi
+  if "$@" >/dev/null 2>&1; then say "removed $what"; else say "could not remove $what"; failed=1; fi
+}
+# over ID: whether the run is over. With --run only that run, which its own caller has ended.
+over() {
+  if [[ -n "$only" ]]; then [[ "$1" == "$only" ]]; else ! run_live "$1"; fi
+}
+read_list() { # read_list COMMAND...: $LIST; a failed read is an error, never an empty list.
+  LIST="$("$@" 2>/dev/null)" || { say "cannot read: ${*:1:3}"; failed=1; LIST=""; return 1; }
+}
+
+# One sweep at a time; a second one has nothing to add.
+if [[ -z "$only" ]]; then
+  mkdir -p "$HOME/w"
+  exec 8>"$HOME/w/.sweep.lock"
+  flock -n 8 || { say "another sweep runs"; exit 0; }
+fi
+
+# Containers. A container inherits the labels of its image, and `docker commit` copies a
+# container's labels into an image: a label that the image has too says nothing about the run,
+# but for what the Docker driver made (ruum.managed), which always sets the label itself.
+if read_list docker ps -a --no-trunc --filter "label=$RUN_LABEL" --format '{{.ID}}'; then
+  for id in $LIST; do
+    info="$(docker inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}} {{.Image}} {{.Name}} agent={{index .Config.Labels \"ruum.buildbox\"}} managed={{index .Config.Labels \"ruum.managed\"}}" "$id" 2>/dev/null)" || continue
+    read -r run image name agent managed <<<"$info"
+    [[ "$agent" != agent=agent ]] || continue
+    over "$run" || continue
+    inherited="$(docker image inspect -f "{{index .Config.Labels \"$RUN_LABEL\"}}" "$image" 2>/dev/null)" || inherited=""
+    [[ "$inherited" != "$run" || "$managed" != managed= ]] || continue
+    gone "container ${name#/} of the ended run $run" docker rm -f -v "$id"
+  done
+fi
+if read_list docker network ls --no-trunc --filter "label=$RUN_LABEL" --format "{{.ID}} {{.Label \"$RUN_LABEL\"}} {{.Name}}"; then
+  while read -r id run name; do
+    [[ -n "$id" ]] && over "$run" && gone "network $name of the ended run $run" docker network rm "$id"
+  done <<<"$LIST"
+fi
+if read_list docker volume ls --filter "label=$RUN_LABEL" --format "{{.Name}} {{.Label \"$RUN_LABEL\"}}"; then
+  while read -r name run; do
+    [[ -n "$name" ]] && over "$run" && gone "volume $name of the ended run $run" docker volume rm "$name"
+  done <<<"$LIST"
+fi
+[[ -z "$only" ]] || exit "$failed"
+
+# Anonymous volumes without a container.
+now="$(date +%s)"
+if read_list docker volume ls -q --filter dangling=true --filter label=com.docker.volume.anonymous; then
+  for v in $LIST; do
+    [[ "$v" =~ ^[0-9a-f]{64}$ ]] || continue
+    made="$(docker volume inspect -f '{{.CreatedAt}}' "$v" 2>/dev/null)" || continue
+    made="$(date -d "$made" +%s 2>/dev/null)" || continue
+    ((now - made >= hours * 3600)) || continue
+    gone "anonymous volume ${v:0:12} without a container" docker volume rm "$v"
+  done
+fi
+
+# Images of test registries that are gone. The images first, then the ports in use: an image exists
+# only after its registry runs, so a registry that started in between is in the second list.
+if [[ -n "$all" ]] && read_list docker images --digests --filter label=ruum.test --format '{{.Repository}} {{.Tag}} {{.Digest}}'; then
+  images="$(grep -E '^127\.0\.0\.1:[0-9]+/' <<<"$LIST" || true)"
+  ports=" "
+  readable=1
+  if [[ -n "$images" ]] && read_list docker ps -aq --no-trunc; then
+    for id in $LIST; do
+      if p="$(docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}' "$id" 2>/dev/null)"; then
+        ports+="$p "
+      elif docker inspect "$id" >/dev/null 2>&1 || ! docker version >/dev/null 2>&1; then
+        readable=0 # the container is there, or the engine does not answer: the ports are not known
+      fi
+    done
+    n=0
+    [[ $readable == 1 ]] || { say "cannot read the ports in use: the images stay"; failed=1; images=""; }
+    while read -r repo tag digest; do
+      [[ "$repo" =~ ^127\.0\.0\.1:([0-9]+)/ ]] || continue
+      [[ "$ports" != *" ${BASH_REMATCH[1]} "* ]] || continue
+      ref="$repo:$tag"
+      [[ "$tag" != "<none>" ]] || ref="$repo@$digest"
+      if [[ -n "$dry" ]] || docker rmi "$ref" >/dev/null 2>&1; then n=$((n + 1)); fi
+    done <<<"$images"
+    if [[ $n != 0 && -n "$dry" ]]; then say "would remove $n images of test registries that are gone"
+    elif [[ $n != 0 ]]; then say "removed $n images of test registries that are gone"; fi
+  fi
+fi
+
+if [[ -n "$all" ]]; then
+  if [[ -n "$dry" ]]; then say "would prune build cache unused for a week"
+  elif out="$(docker builder prune -f --filter until=168h 2>/dev/null | tail -n 1)"; then say "build cache unused for a week: ${out:-nothing}"
+  else say "could not prune the build cache"; failed=1; fi
+fi
+
+if [[ -n "$all" ]] && read_list docker ps -a --filter label=ruum.test --format "{{.Names}} {{.Label \"$RUN_LABEL\"}}"; then
+  unowned="$(awk 'NF == 1 { print $1 }' <<<"$LIST")"
+  [[ -z "$unowned" ]] || say "test containers without a run label stay (look, then docker rm -f -v <name>): ${unowned//$'\n'/ }"
+fi
+exit "$failed"

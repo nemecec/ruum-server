@@ -395,6 +395,12 @@ jobs:
         run: shellcheck -x -S warning deploy/staging/*.sh deploy/staging/ops/*.sh deploy/staging/k8s/*.sh deploy/staging/tests/*.sh
       - name: Staging tests
         run: deploy/staging/tests/run.sh
+      # Card OPS-10: the build server's scripts (runs that survive a dropped connection, one run per
+      # name, the sweep that removes only what an ended run left), offline with a fake ssh and docker.
+      - name: Build server scripts
+        run: |
+          shellcheck -x -S warning scripts/gen-all.sh scripts/buildbox/*.sh scripts/buildbox/tests/*.sh
+          scripts/buildbox/tests/run.sh
       # Card OPS-7: every file that the Rust images' code reads with include_str!/include_bytes!
       # is copied by their Dockerfiles' build stages (run 27's main did not build its images),
       # and the tests of that check.

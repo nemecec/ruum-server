@@ -9,7 +9,9 @@
 # (fast-forward only), starts the dev stack there (scripts/dev.sh up), installs sqlx-cli (for the
 # migration check of CI), the PostgreSQL 17 client (pg_dump for the export of the Postgres
 # engine), the web dependencies of the base copy and Playwright's Chromium with its
-# OS packages (for scripts/e2e_browser.sh), makes ~/w and ~/targets, and prints a short status.
+# OS packages (for scripts/e2e_browser.sh), installs the pinned helm of deploy/staging into
+# ~/.local/bin (for the chart tests, backlog B-65), removes what ended test runs left in Docker
+# (sweep.sh --all: provable leftovers only, and old build cache), makes ~/w and ~/targets, and prints a short status.
 #
 # --fresh-platform-db: before the start, give the shared stack a new, empty platform Postgres
 # volume (ruum_postgres: the databases ruum, zitadel and spicedb), with a new Zitadel instance and
@@ -164,7 +166,16 @@ main() {
   install_pg_client
   install_browser
 
+  if [[ -x "$BASE/deploy/staging/setup.sh" ]]; then
+    "$BASE/deploy/staging/setup.sh" helm || log "warning: helm is not installed (deploy/staging/setup.sh helm)"
+  fi
+
   mkdir -p "$HOME/w" "$HOME/targets"
+  # Leftovers of ended test runs (card OPS-10).
+  if [[ -f "$BASE/scripts/buildbox/sweep.sh" ]]; then
+    log "leftovers of ended test runs (scripts/buildbox/sweep.sh --all)"
+    bash "$BASE/scripts/buildbox/sweep.sh" --all || log "warning: the sweep could not remove everything"
+  fi
   # The images of the per-agent SpiceDB (scripts/buildbox/run.sh) come from the compose file.
   docker pull -q "$(awk '/image: authzed\/spicedb:/ {print $2; exit}' "$BASE/deploy/dev/docker-compose.yml")" >/dev/null
 
@@ -175,8 +186,12 @@ main() {
   echo "disk:       $(df -h --output=avail / | tail -1 | tr -d ' ') free of $(df -h --output=size / | tail -1 | tr -d ' ')"
   echo "stack:"
   docker compose -p ruum ps --format '{{.Service}}\t{{.Status}}' | sed 's/^/  /'
-  echo "agents:"
-  docker ps -a --filter label=ruum.buildbox=agent --format '{{.Names}}\t{{.Status}}' | sed 's/^/  /'
+  # A key that nobody stops keeps its containers and its target (backlog B-18): run.sh <key> --stop.
+  echo "agents (with the time of the last run; stop the forgotten ones):"
+  docker ps -a --filter label=ruum.buildbox=agent --format '{{.Label "ruum.buildbox.name"}}\t{{.Names}}\t{{.Status}}' | sort |
+    while IFS=$'\t' read -r key rest; do
+      printf '  %s\tlast run %s\n' "$rest" "$(date -r "$HOME/w/.$key.run" '+%F %H:%M' 2>/dev/null || echo unknown)"
+    done
   du -sh "$HOME"/targets/* 2>/dev/null | sed 's/^/  /' || true
 }
 

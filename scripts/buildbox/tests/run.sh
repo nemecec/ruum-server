@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Tests of run.sh, sweep.sh and check.sh (card OPS-10). Linux only (the server part needs /proc,
+# setsid, flock and GNU tools): CI's job "staging", or on the build server
+#
+#   scripts/buildbox/run.sh <name> <worktree> -- scripts/buildbox/tests/run.sh
+#
+# Offline: a fake `ssh` runs the server part here, in a folder that stands for the server's home; a
+# fake docker keeps containers, networks, volumes and images in files. The fake ssh can drop a
+# connection. Exit 1 on any failure.
+set -uo pipefail
+[[ "$(uname -s)" == Linux ]] || { echo "buildbox tests: Linux only" >&2; exit 2; }
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+unset BUILDBOX_RUN BUILDBOX_NAME
+KEYS="t$$" # the keys of this test; TMPDIR of a run is /tmp/ruum-bb-<key>
+finish() {
+  local f
+  for f in "$TMP"/home/w/.*.pid; do [[ ! -s "$f" ]] || kill -KILL -- "-$(cat "$f")" 2>/dev/null; done
+  rm -rf "$TMP" /tmp/ruum-bb-"$KEYS"*
+}
+trap finish EXIT
+failed=0
+ok() { printf 'ok   buildbox: %s\n' "$*"; }
+bad() { printf 'FAIL buildbox: %s\n' "$*"; failed=1; }
+is() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3 (got '$1', want '$2')"; }
+has() { [[ "$1" == *"$2"* ]] && ok "$3" || { bad "$3 (no '$2')"; sed 's/^/     /' <<<"$1" | tail -8; }; }
+
+export FAKE="$TMP/fake" BOXHOME="$TMP/home"
+mkdir -p "$TMP/bin" "$FAKE" "$BOXHOME/.cargo" "$BOXHOME/ruum-server/scripts" "$BOXHOME/ruum-server/deploy/dev"
+: >"$BOXHOME/.cargo/env"
+# The fake docker must win over the paths that the server part puts first: its label wrapper calls
+# /usr/bin/docker by its full name, so the tests put the fake's path there.
+cat >"$TMP/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+# One file per object: $FAKE/<kind>.<id> with lines key=value.
+get() { sed -n "s/^$2=//p" "$FAKE/$1" 2>/dev/null | head -1; }
+echo "docker $*" >>"$FAKE/calls"
+[[ -z "${FAKE_DOCKER_FAIL:-}" && ! -e "$FAKE/fail" ]] || { [[ "$*" != $(cat "$FAKE/fail")* ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; }
+[[ ! -e "$FAKE/slow" || "$1" != inspect ]] || { touch "$FAKE/slow-now"; sleep 0.7; }
+objects() { local f; for f in "$FAKE/$1".*; do [[ -e "$f" ]] && echo "${f##*/"$1".}"; done; }
+case "$1 ${2:-}" in
+  "run "*)
+    run="" name="" ; for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
+    while [[ $# -gt 0 ]]; do [[ "$1" != --name ]] || name="$2"; shift; done
+    [[ -z "$name" ]] || printf 'run=%s\nname=%s\nimage=plain\n' "$run" "$name" >"$FAKE/container.$name"
+    echo "$name" ;;
+  "network create") for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
+    printf 'run=%s\n' "${run:-}" >"$FAKE/network.${!#}" ;;
+  "volume create") for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
+    printf 'run=%s\n' "${run:-}" >"$FAKE/volume.${!#}" ;;
+  "ps "*)
+    case "$*" in
+      *label=ruum.buildbox.run*) for c in $(objects container); do [[ -z "$(get "container.$c" run)" ]] || echo "$c"; done ;;
+      *label=ruum.test*) for c in $(objects container); do [[ -z "$(get "container.$c" test)" ]] || echo "$c $(get "container.$c" run)"; done ;;
+      *) objects container ;;
+    esac ;;
+  "network ls") for n in $(objects network); do [[ -z "$(get "network.$n" run)" ]] || echo "$n $(get "network.$n" run) $n"; done ;;
+  "volume ls")
+    case "$*" in
+      *dangling*) for v in $(objects anon); do echo "$v"; done ;;
+      *) for v in $(objects volume); do [[ -z "$(get "volume.$v" run)" ]] || echo "$v $(get "volume.$v" run)"; done ;;
+    esac ;;
+  "volume inspect") get "anon.${!#}" made ;;
+  "volume rm") rm "$FAKE/anon.$3" 2>/dev/null || rm "$FAKE/volume.$3" ;;
+  "network rm") rm "$FAKE/network.$3" ;;
+  "image inspect") get "image.${!#}" run; exit 0 ;;
+  "images "*) cat "$FAKE/imagelist" 2>/dev/null ;;
+  "rmi "*) grep -vF "${2%%[:@]sha*}" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist" ;;
+  "rm -f")
+    shift 2; [[ "$1" != -v ]] || shift
+    for c in "$@"; do rm -f "$FAKE/container.$c"; done ;;
+  "builder prune") echo "Total: 0B" ;;
+  "inspect "*)
+    c="${!#}"
+    case "$*" in
+      *HostPort*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" port) " ;;
+      *ruum.buildbox.run*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" run) $(get "container.$c" image) /$c agent=$(get "container.$c" agent) managed=$(get "container.$c" managed)" ;;
+      *) echo "true x" ;; # the agent's containers run already
+    esac ;;
+  "port "*) echo "127.0.0.1:1" ;;
+  "version "*) echo 1 ;;
+  *) : ;;
+esac
+FAKE
+cat >"$TMP/bin/ssh" <<'FAKE'
+#!/usr/bin/env bash
+# ssh [options] host command...: runs the command in $BOXHOME. $FAKE/drop holds numbers of
+# seconds, one per connection of the action `follow`: the connection drops after that time.
+log=/dev/null stdin=1
+while [[ "${1:-}" == -* ]]; do
+  case "$1" in -i | -o | -l) shift 2 ;; -E) log="$2"; shift 2 ;; -n) stdin=""; shift ;; *) shift ;; esac
+done
+shift
+[[ ! -e "$FAKE/down" ]] || { echo "ssh: connect to host: Operation timed out" >>"$log"; exit 255; }
+[[ -n "$stdin" ]] || exec </dev/null
+cd "$BOXHOME" || exit 255
+run() { exec env HOME="$BOXHOME" PATH="$FAKE_PATH" bash -c "$*"; }
+if [[ "$*" == *"buildbox follow "* && -s "$FAKE/drop" ]]; then
+  after="$(head -n 1 "$FAKE/drop")"; sed -i 1d "$FAKE/drop"
+  (run "$@") &
+  pid=$!
+  sleep "$after"
+  pkill -P "$pid"; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  echo dropped >>"$FAKE/dropped"; echo "client_loop: send disconnect: Broken pipe" >>"$log"
+  exit 255
+fi
+run "$@"
+FAKE
+chmod +x "$TMP/bin/docker" "$TMP/bin/ssh"
+export FAKE_PATH="$TMP/bin:$PATH"
+printf '#!/usr/bin/env bash\necho "export SPICEDB_PRESHARED_KEY=x"\n' >"$BOXHOME/ruum-server/scripts/dev.sh"
+chmod +x "$BOXHOME/ruum-server/scripts/dev.sh"
+: >"$BOXHOME/ruum-server/deploy/dev/.env"
+printf 'services:\n  spicedb:\n    image: authzed/spicedb:x\n' >"$BOXHOME/ruum-server/deploy/dev/docker-compose.yml"
+
+# A copy of the scripts whose /usr/bin/docker is the fake, and a small worktree.
+mkdir -p "$TMP/box" "$TMP/tree/dir"
+cp "$HERE"/*.sh "$TMP/box/"
+sed -i "s#/usr/bin/docker#$TMP/bin/docker#g" "$TMP/box/run.sh"
+git -C "$TMP/tree" init -q
+echo one >"$TMP/tree/file"; echo two >"$TMP/tree/dir/other"
+box() { env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null BUILDBOX_RECONNECT_PAUSE=0 ${BOXENV[@]+"${BOXENV[@]}"} bash "$TMP/box/run.sh" "$@"; }
+BOXENV=()
+K="$KEYS"
+until_file() { for _ in $(seq 1 100); do [[ -e "$1" ]] && return 0; sleep 0.1; done; return 1; }
+
+echo "== run.sh: output, status, files"
+rc=0
+box "$K" "$TMP/tree" -- bash -c 'cat file; echo problem >&2; cat; exit 7' >"$TMP/o" 2>"$TMP/e" || rc=$?
+is "$rc" 7 "the exit status is the command's"
+is "$(cat "$TMP/o")" one "standard output holds only the command's, and the command gets no stdin"
+grep -qx problem "$TMP/e" && ok "standard error comes back apart" || bad "no standard error: $(cat "$TMP/e")"
+is "$(box "$K" --fetch dir/other 2>/dev/null)" two "--fetch prints a file of the worktree"
+box "$K" --fetch ../../.cargo/env >/dev/null 2>&1 && bad "--fetch leaves the worktree" || ok "--fetch refuses a path out of the worktree"
+rc=0; box "$K" "$TMP/tree" -- sh -c 'exit 255' >/dev/null 2>&1 || rc=$?
+is "$rc" 255 "a command that exits 255 is not a dropped connection"
+
+echo "== run.sh: the connection drops (backlog B-70)"
+printf '1\n0.7\n' >"$FAKE/drop"; : >"$FAKE/dropped"
+rc=0
+box "$K" "$TMP/tree" -- bash -c 'for i in 1 2 3 4 5 6; do echo "line $i"; echo "err $i" >&2; sleep 0.5; done; exit 3' >"$TMP/o" 2>"$TMP/e" || rc=$?
+is "$rc" 3 "the status comes back after two dropped connections"
+is "$(grep -c . "$FAKE/dropped")" 2 "control: two connections dropped"
+is "$(cat "$TMP/o")" "$(printf 'line %s\n' 1 2 3 4 5 6)" "every output line comes once, in order"
+is "$(grep '^err' "$TMP/e")" "$(printf 'err %s\n' 1 2 3 4 5 6)" "every line of standard error comes once, in order"
+rc=0; out="$(box "$K" --attach 2>/dev/null)" || rc=$?
+is "$rc:$(wc -l <<<"$out" | tr -d ' ')" 3:6 "--attach shows the whole output and the status after the end"
+BOXENV=(BUILDBOX_RECONNECT_SECONDS=0)
+echo 0.5 >"$FAKE/drop"
+rc=0; out="$(box "$K" "$TMP/tree" -- bash -c 'sleep 2; echo later >"$HOME/went-on"; exit 4' 2>&1)" || rc=$?
+is "$rc" 255 "without a connection for too long, run.sh gives up with 255"
+has "$out" "--attach" "... and says how to see the result"
+BOXENV=()
+rc=0; box "$K" --attach >/dev/null 2>&1 || rc=$?
+is "$rc:$(cat "$BOXHOME/went-on" 2>/dev/null)" 4:later "the command went on, and --attach gives its status"
+
+echo "== run.sh: one run per name (backlog B-64)"
+box "$K" "$TMP/tree" --detach -- bash -c 'cat file; until [[ -e "$HOME/go" ]]; do sleep 0.1; done; cat file' >/dev/null 2>&1
+is "$?" 0 "--detach returns while the command runs"
+has "$(box "$K" --status 2>&1)" running "--status says that it runs"
+echo changed >"$TMP/tree/file"
+rc=0; out="$(box "$K" "$TMP/tree" -- true 2>&1)" || rc=$?
+is "$rc" 75 "a second call on a live name is refused"
+has "$out" "its command still runs" "... and says why"
+is "$(cat "$BOXHOME/w/$K/file")" one "the refused call copied nothing under the running command"
+touch "$BOXHOME/go"
+is "$(box "$K" --attach 2>/dev/null)" $'one\none' "--attach follows a detached command to its end"
+echo "other $(date +%s)" >"$BOXHOME/w/.$K.claim"
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" 75:one "a call while another one prepares is refused before the sync"
+echo "other $(($(date +%s) - 1000))" >"$BOXHOME/w/.$K.claim"
+is "$(box "$K" "$TMP/tree" -- cat file 2>/dev/null)" changed "the claim of a call that died does not block the name for ever"
+echo 999999999 >"$BOXHOME/w/.$K.pid"
+box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID file without a process does not block the name" || bad "a stale PID file blocks the name"
+echo "$K.$(cut -c1-8 /proc/sys/kernel/random/boot_id).$$.1" >"$BOXHOME/w/.$K.run"; echo $$ >"$BOXHOME/w/.$K.pid"
+box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID that another process has now does not block the name" || bad "a reused PID blocks the name"
+
+echo "== run.sh: signals"
+rm -f "$TMP/client.out"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60; touch "$HOME/finished"' >"$TMP/client.out" 2>&1 &
+client=$!
+until_file "$BOXHOME/started" || bad "the command did not start: $(cat "$TMP/client.out")"
+leader="$(cat "$BOXHOME/w/.$K.pid" || echo 999999999)"
+kill -TERM "$client"; rc=0; wait "$client" || rc=$?
+is "$rc" 130 "SIGTERM ends run.sh"
+for _ in $(seq 1 50); do kill -0 -- "-$leader" 2>/dev/null || break; sleep 0.1; done
+kill -0 -- "-$leader" 2>/dev/null && bad "SIGTERM left the command running" || ok "SIGTERM stops the command on the server"
+
+# Interrupted while the server still prepares: the command never starts.
+printf 'sleep 2\n' >"$FAKE/slow"
+rm -f "$BOXHOME/started"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60' >"$TMP/client.out" 2>&1 &
+client=$!
+until_file "$FAKE/slow-now"
+pkill -KILL -P "$client" 2>/dev/null; kill -TERM "$client" 2>/dev/null; wait "$client" 2>/dev/null
+rm -f "$FAKE/slow"
+sleep 3
+[[ ! -e "$BOXHOME/started" ]] && ok "a call that ends while the server prepares starts nothing later" || bad "the command started after its caller was gone"
+box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "... and the name is free again" || bad "the name is still taken"
+
+echo "== what a run leaves in Docker"
+rm -f "$FAKE"/container.* "$FAKE"/network.* "$FAKE"/volume.*
+printf 'run=\nname=pg-other\nagent=agent\n' >"$FAKE/container.pg-other"
+box "$K" "$TMP/tree" -- bash -c 'docker run -d --name leak image; docker network create leaknet; docker volume create leakvol; docker ps -a --format x' >"$TMP/o" 2>"$TMP/e"
+grep -q "leak" "$FAKE/calls" && grep -qE 'docker run --label ruum.buildbox.run='"$K"'\.[0-9a-f]{8}\.[0-9]+\.[0-9]+ -d --name leak image' "$FAKE/calls" && ok "what the command makes carries the run's ID" || bad "no label: $(grep leak "$FAKE/calls")"
+is "$(find "$FAKE" -name "*.leak*")" "" "its container, network and volume are gone after the run"
+grep -q 'rm -f -v leak' "$FAKE/calls" && ok "the container goes with its anonymous volumes" || bad "removed without -v"
+has "$(cat "$TMP/e")" "removed container leak of the ended run" "the run says what it left"
+[[ -e "$FAKE/container.pg-other" ]] && ok "another key's Postgres stays" || bad "another key's Postgres is gone"
+box "$K" "$TMP/tree" -- bash -c 'docker run -d --name kept image; sleep 30 >/dev/null 2>&1 &' >/dev/null 2>"$TMP/e"
+[[ -e "$FAKE/container.kept" ]] && ok "a process that the command left running keeps its container" || bad "the container of a live process is gone"
+leader="$(cut -d. -f3 "$BOXHOME/w/.$K.run" 2>/dev/null)"
+[[ -z "$leader" ]] || kill -KILL -- "-$leader" 2>/dev/null
+sleep 0.3
+
+echo "== sweep.sh"
+sweep() { env HOME="$BOXHOME" PATH="$FAKE_PATH" bash "$TMP/box/sweep.sh" "$@" 2>&1; }
+boot="$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
+startof() { local s; read -r s <"/proc/$1/stat"; s="${s##*) }"; awk '{ print $20 }' <<<"$s"; }
+reset() { rm -f "$FAKE"/container.* "$FAKE"/network.* "$FAKE"/volume.* "$FAKE"/anon.* "$FAKE"/image.* "$FAKE/imagelist" "$FAKE/fail"; }
+con() { printf 'name=%s\nrun=%s\nimage=%s\nagent=%s\nmanaged=%s\ntest=%s\nport=%s\n' "$1" "$2" "${3:-plain}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" >"$FAKE/container.$1"; }
+there() { [[ -e "$FAKE/$1" ]] && ok "$2" || bad "$2 (it is gone)"; }
+away() { [[ ! -e "$FAKE/$1" ]] && ok "$2" || bad "$2 (it is still there)"; }
+reset
+sleep 60 & live=$!
+setsid bash -c 'sleep 60 & echo $! >"$0"; echo $$ >"$0.leader"' "$TMP/orphan" # the leader ends, its child stays in the group
+until_file "$TMP/orphan.leader"
+con live "k.$boot.$live.$(startof "$live")"
+con group "k.$boot.$(cat "$TMP/orphan.leader").1"
+con reused "k.$boot.$live.1"
+con ended "k.$boot.999999999.5"
+con boot "k.00000000.$live.$(startof "$live")"
+con odd "something else"
+con agent "k.$boot.999999999.5" plain agent
+con inherited "k.$boot.999999999.5" img; printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/image.img"
+con driver "k.$boot.999999999.5" img "" ruum-runtime
+con unowned "" plain "" "" r2b-1
+printf 'run=k.%s.%s.%s\n' "$boot" "$live" "$(startof "$live")" >"$FAKE/network.livenet"
+printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/network.endednet"
+a1="$(printf 'a%.0s' $(seq 64))" a2="$(printf 'b%.0s' $(seq 64))"
+printf 'made=%s\n' "$(date -d '7 hours ago' +%FT%TZ -u)" >"$FAKE/anon.$a1"
+printf 'made=%s\n' "$(date -d '1 hour ago' +%FT%TZ -u)" >"$FAKE/anon.$a2"
+printf '127.0.0.1:4001/ruum/a/b <none> sha256:1\n127.0.0.1:4002/ruum/a/b <none> sha256:2\nghcr.io/x latest sha256:3\n' >"$FAKE/imagelist"
+con registry "" plain "" "" "" 4001
+before="$(ls "$FAKE"; cat "$FAKE/imagelist")"
+out="$(sweep --dry-run --all)"
+is "$(ls "$FAKE"; cat "$FAKE/imagelist")" "$before" "--dry-run removes nothing"
+has "$out" "would remove container ended" "--dry-run names what it would remove"
+out="$(sweep)"
+there container.live "a live run's container stays, whatever its age"
+there container.group "a run whose leader ended but whose group lives keeps its container"
+away container.reused "a PID that another process has now does not keep a leftover"
+away container.ended "an ended run's container goes"
+away container.boot "a run before the restart of the server is over"
+there container.odd "an ID that cannot be read proves nothing"
+there container.agent "the containers of a key stay"
+there container.inherited "a label from the image proves nothing"
+away container.driver "... but the Docker driver sets the label itself"
+there container.unowned "a test container without a run label stays"
+there network.livenet "a live run's network stays"
+away network.endednet "an ended run's network goes"
+away "anon.$a1" "an old anonymous volume without a container goes"
+there "anon.$a2" "a young one stays"
+grep -q ':4002/' "$FAKE/imagelist" && ok "without --all no image is touched" || bad "an image went without --all"
+out="$(sweep --all)"
+is "$(cut -d' ' -f1 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/b ghcr.io/x " "--all: only the image of the registry that is gone goes"
+has "$out" "unowned" "--all lists the test containers without a run label"
+con ended "k.$boot.999999999.5"
+echo "ps -a" >"$FAKE/fail"
+rc=0; sweep >/dev/null || rc=$?
+is "$rc" 1 "an engine that does not answer is an error, not an empty list"
+rm -f "$FAKE/fail"
+sweep --run "k.$boot.999999999.5" >/dev/null
+away container.ended "--run removes what that run left"
+con other "k.$boot.999999998.5"
+sweep --run "k.$boot.999999999.5" >/dev/null
+there container.other "--run touches no other run"
+rc=0; sweep --run nonsense >/dev/null || rc=$?
+is "$rc" 64 "--run refuses what is no run ID"
+kill "$live" "$(cat "$TMP/orphan")" 2>/dev/null
+
+echo "== run.sh --stop"
+mkdir -p "$BOXHOME/targets/$K" "$BOXHOME/targets/$K-mut7" "$BOXHOME/targets/$K-mut.work" "$BOXHOME/targets/$K-mutual" "$BOXHOME/w/$K-mutual" "$BOXHOME/targets/${K}b"
+box "$K" --stop >/dev/null 2>&1
+is "$(LC_ALL=C ls "$BOXHOME/targets" | tr '\n' ' ')" "$K-mutual ${K}b " "--stop removes the key's target and mutation copies, and no other key's (B-7)"
+[[ -z "$(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*" ! -name '*.lock')" && ! -e "/tmp/ruum-bb-$K" && ! -e "$BOXHOME/w/$K" ]] && ok "--stop removes the key's folders, logs and TMPDIR" || bad "--stop leaves $(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*")"
+box "$K" "$TMP/tree" --reset-db -- true >/dev/null 2>&1
+grep -q "rm -f -v spicedb-$K pg-$K pgdata-$K" "$FAKE/calls" && ok "--reset-db starts with new databases (B-26)" || bad "--reset-db kept the databases"
+
+echo "== check.sh: places for full checks (backlog B-6)"
+sed -n '/^full_check_place() {$/,/^}$/p' "$HERE/check.sh" >"$TMP/place.sh"
+place() { env HOME="$BOXHOME" BUILDBOX_NAME=x FULL_CHECKS="$1" FULL_CHECK_POLL=0.1 bash -c '. "$0"; full_check_place; '"$2" "$TMP/place.sh"; }
+place 1 'touch "$HOME/first"; until [[ -e "$HOME/end" ]]; do sleep 0.1; done' >/dev/null &
+until_file "$BOXHOME/first"
+has "$(place 2 true)" "PLACE 2 of 2" "a second check takes the second place"
+place 1 'touch "$HOME/second"' >"$TMP/o" &
+sleep 0.6
+[[ ! -e "$BOXHOME/second" ]] && grep -q WAIT "$TMP/o" && ok "one check too many waits and says so" || bad "no wait: $(cat "$TMP/o")"
+touch "$BOXHOME/end"
+until_file "$BOXHOME/second" && ok "... and goes on when a place is free" || bad "it waits for ever"
+wait
+
+echo "== e2e_network_changed.py (backlog T-362)"
+NC="$HERE/../e2e_network_changed.py"
+results() { # results FOLDER FAILED-TESTS TRACE-TEXT...: one trace per text
+  local d="$TMP/$1" n="$2" i=0 t; shift 2
+  mkdir -p "$d"
+  python3 -c 'import json,sys; print(json.dumps({"status": "failed", "failedTests": ["t"] * int(sys.argv[1])}))' "$n" >"$d/.last-run.json"
+  for t in "$@"; do i=$((i + 1)); mkdir -p "$d/t$i"; python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED).writestr("0-trace.network", sys.argv[2])' "$d/t$i/trace.zip" "$t"; done
+}
+nc() { python3 "$NC" "$TMP/$1" 2>/dev/null; }
+N='{"error":"net::ERR_NETWORK_CHANGED"}'
+results nc1 1 "$N"; nc nc1 && ok "a failed test whose trace has the error runs again" || bad "nc1"
+results nc2 2 "$N" '{"error":"none"}'; nc nc2 && bad "a real failure next to it runs again" || ok "one real failure among them: nothing runs again"
+results nc3 2 "$N"; nc nc3 && bad "a failure without a trace runs again" || ok "a failed test without a trace is a real failure"
+results nc4 4 "$N" "$N" "$N" "$N"; nc nc4 && bad "four failures run again" || ok "more than three failures are not explained away"
+results nc5 1 "$N"; echo broken >"$TMP/nc5/t1/trace.zip"; nc nc5 && bad "a broken trace runs again" || ok "a trace that cannot be read is a real failure"
+
+[[ $failed == 0 ]] && echo "buildbox: all passed"
+exit "$failed"

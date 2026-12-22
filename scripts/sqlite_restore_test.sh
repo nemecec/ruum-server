@@ -100,7 +100,7 @@ cleanup() {
     log "litestream log (last 30 lines):"
     docker logs --tail 30 "$NAME" 2>&1 | sed 's/^/    /' >&2
   fi
-  docker rm -f "$NAME" >/dev/null 2>&1
+  docker rm -f -v "$NAME" >/dev/null 2>&1
   # The containers write as root; remove the files with the same image.
   docker run --rm -v "$WORK:/w" --entrypoint rm "$IMAGE" -rf /w/data /w/out >/dev/null 2>&1
   rm -rf "$WORK"
@@ -164,7 +164,7 @@ if ! garage bucket info "$BUCKET" >/dev/null 2>&1; then
 fi
 garage bucket allow --read --write "$BUCKET" --key "$AWS_ACCESS_KEY_ID" >/dev/null
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -f -v "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --label ruum.sqlite-restore-test="$KEY" --memory 256m \
   --network "$NETWORK" -v "$WORK/data:/data" -v "$CONFIG:/etc/litestream.yml:ro" \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e "LITESTREAM_S3_ENDPOINT=$INNER_ENDPOINT" \
