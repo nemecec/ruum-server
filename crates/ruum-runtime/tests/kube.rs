@@ -43,6 +43,8 @@ struct Recording {
     removals: Mutex<Vec<(String, Option<TenantId>)>>,
     /// An unregistration takes this long (milliseconds) and fails: a listener that hangs.
     hang_ms: AtomicU64,
+    /// The proxy refuses the registrations of this tenant.
+    reject: Mutex<Option<TenantId>>,
     /// A proxy started since the driver asked last.
     restarted: AtomicBool,
     hold: AtomicBool,
@@ -76,6 +78,11 @@ impl EgressRegistry for Recording {
         if self.hold.swap(false, Ordering::SeqCst) {
             self.held.notify_one();
             self.release.notified().await;
+        }
+        if *self.reject.lock().unwrap() == Some(n.identity.tenant) {
+            return Err(RuntimeError::Internal {
+                reason: "the proxy refused it".into(),
+            });
         }
         self.events
             .lock()
@@ -5192,6 +5199,36 @@ async fn a_new_proxy_gets_every_registration_at_once() {
     d.sweep().await;
     for (pod, n) in pods.iter().zip(before) {
         assert_eq!(count(pod), n + 1, "{pod}");
+    }
+}
+
+/// A registration that the proxy refuses holds up nobody else: the rest of the round goes on, so
+/// one tenant's app never lets the leases of the others run out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_registration_does_not_stop_the_others() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let mut pods = Vec::new();
+    let mut tenants = Vec::new();
+    for _ in 0..4 {
+        let id = identity();
+        let s = d.start(w.service(id, None)).await.unwrap();
+        wait_running(&d, id.tenant, s.id).await;
+        let pod = ruum_runtime::kube::pod_name(s.id, 1);
+        assert_eq!(wait_launched(&w, &pod).await, 200);
+        pods.push(pod);
+        tenants.push(id.tenant);
+    }
+    for (i, tenant) in tenants.iter().enumerate() {
+        *w.egress.reject.lock().unwrap() = Some(*tenant);
+        // Past `reregister_every`.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let before: Vec<usize> = pods.iter().map(|p| w.egress.of(p).len()).collect();
+        d.sweep().await;
+        for (k, pod) in pods.iter().enumerate() {
+            let new = w.egress.of(pod).len() - before[k];
+            assert_eq!(new, usize::from(k != i), "tenant {i} refused, pod {k}");
+        }
     }
 }
 

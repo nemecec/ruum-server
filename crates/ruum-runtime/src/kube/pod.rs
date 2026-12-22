@@ -390,7 +390,7 @@ pub(crate) fn pod_body(
     if rec.routes.contains(&Route::EgressProxy)
         && let Some(p) = cfg.routes.get(&Route::EgressProxy)
     {
-        // Without the credential, which only the launch data have (`Inner::add_proxy_env`).
+        // Without the credential, which only the launch data have (`super::add_proxy_env`).
         let proxy = format!("http://{}:{}", p.alias, p.port);
         for name in PROXY_ENV {
             env.push(json!({ "name": name, "value": proxy }));

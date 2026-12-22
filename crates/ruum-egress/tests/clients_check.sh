@@ -77,7 +77,8 @@ sed -n '/^const CHECK: &str = r#"/,/^"#;/p' "$root/crates/ruum-runtime/src/build
   sed -e '1s/^const CHECK: &str = r#"//' -e '$d' >"$tmp/app/check.js"
 chmod a+r "$tmp/app/check.js"
 docker exec -e "HTTPS_PROXY=http://ruum:$build_cred@ruum-egress:$port" "$net-build" node check.js
-check "the check build's answers" "$(paste -sd';' "$tmp/app/check.txt")" "dependency works;registry 200 -;undeclared 403 allow;metadata 403 allow;anonymous 407 credential"
+# "direct open": this Docker network has the internet, so the probe can tell open from closed.
+check "the check build's answers" "$(paste -sd';' "$tmp/app/check.txt")" "dependency works;registry 200 -;undeclared 403 allow;metadata 403 allow;anonymous 407 credential;direct open"
 
 # The app: its process has the credential, the container's own environment has not.
 app_cred="$(openssl rand -hex 32)"
