@@ -663,6 +663,36 @@ as the decider (W3B-5, a `MigrationRun` field decided elsewhere). `restoreVersio
 migration is always refused (use `publishAppDeployment` with `force`). Migration 0037
 (`app_deployments.migrations`).
 
+**A publish ends whole, a preview ends (PUBLISH-2, run 43)**: a publish and a restore of an app
+version run in a task of their own, so a closed tab or the request limit of the server (120
+seconds, `408`) ends only the wait for the answer. A server that shuts down waits for these tasks
+and for the stages of previews within its grace time. For a server that stops anyway, a release
+writes a record under the live switch before it changes the live side (`app_release_runs`,
+migration 0051) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
+start of a server) takes the live switch of each app with a record. When it gets the switch, no
+release runs, so the release was cut off: the sweeper writes the role flags and the secret options
+of the live manifest again, and gives the live grants that miss, with the rights the publisher has
+now. For an agent's publish it gives no grants and logs an error; a person then publishes the live
+version again. It never undoes a migration that the cut release committed. The stages of a preview
+run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every minute, for at most
+2 hours). The sweeper ends a preview whose lease ran out as `failed` (reason and hint
+`interrupted`, the app as actor), and its grants, files, image and secrets end like those of an
+expired one. A running preview without a lease is from the release before; it ends 2 hours after
+it was made.
+
+**Who confirms the classes of new columns (PUBLISH-2)**: the classes in the headers of the
+migrations are suggestions in every publish, also when a person deployed the preview (that person
+may publish an agent's file). A person confirms them with `classes` in `publishAppDeployment`: the
+web dialog sends the list, and a list that misses a column answers `409`, hint `classes_needed`,
+with the columns, before anything runs. A publish without `classes` (the CLI, an older client)
+leaves the columns unconfirmed, so `personal`. A column that is there already and that a migration
+only names with `IF NOT EXISTS` is not in the list, and no decision changes its class.
+
+**What an approval says (PUBLISH-2)**: `AppApproval.changes` also has `roles_changed` (the powers
+`default` and `grants_roles` of a role, before and after), `runtime` and `source` (another folder).
+The approval is bound to them. A request that was made before the server knew these keys is stale,
+and the agent asks again.
+
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`
 and then `createAppDeployment` with `source.kind: folder`. `AppDeployment.source` names the file
@@ -685,7 +715,10 @@ internal route; a visitor is a person the workspace admitted or a partner key, a
 visitors and signed-in outsiders together are one visitor; a request with a body never counts a
 gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
-`TimedOut`) and failed health checks. The `5xx` rule needs at least 5 visitors with a server error,
+`TimedOut`) and failed health checks. A pod that the cluster removes (a deletion, an eviction, a
+node drain) reads as `Killed` with any exit code, unless its container ended before the deletion.
+The `502` page of an instance that the platform stopped, or could not start, wake or read, is not
+counted: the core marks the answer (`platform_fault`, PUBLISH-2). The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the
@@ -1541,7 +1574,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   see "Step 2 cards this step waits for".
 - Migrations in `app.yaml` carry their column classes (`-- ruum:classes`); the publish approval
   lists the planned columns and unconfirmed telemetry fields in one place, and the person
-  confirms both in `decideAppApproval` (`classes`, `telemetry_fields`).
+  confirms both in `decideAppApproval` (`classes`, `telemetry_fields`). In a person's own publish
+  the classes are suggestions too, confirmed with `classes` (PUBLISH-2).
 - Step 3 builds what step 5's sessions need: previews, the check result, issues and their events,
   telemetry by API and MCP, and the `RuntimeDriver` with workload kinds `service` and `job` (step
   4's builds and step 5's session sandboxes add kinds, not a trait change).

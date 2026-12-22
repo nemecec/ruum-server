@@ -289,6 +289,11 @@ const CHANGE_KEYS: &[&str] = &[
     "bindings_removed",
     "roles_added",
     "roles_removed",
+    // The powers of roles, the runtime and the source (card PUBLISH-2, WEB-1). A request of a
+    // server before these keys has none of them, so it is stale: the person did not see them.
+    "roles_changed",
+    "runtime",
+    "source",
     "secrets_missing",
     "migrations",
     "planned_columns",
@@ -300,6 +305,40 @@ const CHANGE_KEYS: &[&str] = &[
 
 fn same_changes(a: &Value, b: &Value) -> bool {
     CHANGE_KEYS.iter().all(|k| a.get(k) == b.get(k))
+}
+
+/// The roles whose powers the publish changes, by name: `default` (everybody with `view` and no
+/// other role gets it) and `grants_roles` (its holders give and take away app roles), before and
+/// after. A new role is here when it comes with a power; a removed one is in `roles_removed`.
+fn roles_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let powers = |m: Option<&Value>, role: &str| {
+        let spec = m.and_then(|m| m.get("roles")).and_then(|r| r.get(role));
+        let on = |k: &str| spec.and_then(|s| s.get(k)).and_then(Value::as_bool) == Some(true);
+        (on("default"), on("grants_roles"))
+    };
+    new.get("roles")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|roles| roles.keys())
+        .filter_map(|role| {
+            let (was, now) = (powers(live, role), powers(Some(new), role));
+            (was != now).then(|| {
+                json!({
+                    "role": role,
+                    "default": { "from": was.0, "to": now.0 },
+                    "grants_roles": { "from": was.1, "to": now.1 },
+                })
+            })
+        })
+        .collect()
+}
+
+/// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
+fn changed_pair(from: Option<&Value>, to: Option<&Value>) -> Value {
+    match (from, to) {
+        (Some(a), Some(b)) if a != b => json!({ "from": a, "to": b }),
+        _ => Value::Null,
+    }
 }
 
 /// Step 2 of the use (module docs): the approval of `actor`'s publish of `deployment` at `at`.
@@ -453,7 +492,8 @@ pub struct ApprovedMigration {
 /// What an approved publish hands over to card W-3a-m ([`AppService::approved_migrations`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedMigrations {
-    pub approval_id: Uuid,
+    /// `None` for the classes a person confirms with their own publish (card PUBLISH-2).
+    pub approval_id: Option<Uuid>,
     /// The person who decided: the classes are confirmed as theirs, and the migrations run as
     /// covered by their decision.
     pub decided_by: UserId,
@@ -498,20 +538,81 @@ fn column_key(db: Uuid, schema: &str, table: &str, column: &str) -> (Uuid, Strin
     (db, schema.into(), table.into(), column.into())
 }
 
-/// The planned columns of `changes` by key.
-fn planned_keys(changes: &Value) -> Vec<(Uuid, String, String, String)> {
+/// The planned columns of `changes`.
+fn planned_items(changes: &Value) -> &[Value] {
     changes
         .get("planned_columns")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
-        .iter()
-        .filter_map(|c| {
-            let s = |k: &str| c.get(k).and_then(Value::as_str);
-            let db = s("database_id")?.parse::<Uuid>().ok()?;
-            Some(column_key(db, s("schema")?, s("table")?, s("column")?))
-        })
-        .collect()
+}
+
+/// The key of a planned column as an approval lists it.
+fn planned_key(c: &Value) -> Option<(Uuid, String, String, String)> {
+    let s = |k: &str| c.get(k).and_then(Value::as_str);
+    let db = s("database_id")?.parse::<Uuid>().ok()?;
+    Some(column_key(db, s("schema")?, s("table")?, s("column")?))
+}
+
+/// `422` unless each class names another one of the `planned` columns.
+fn check_classes(planned: &[Value], classes: &[ClassItem]) -> Result<()> {
+    let keys: Vec<_> = planned.iter().filter_map(planned_key).collect();
+    let mut seen = Vec::with_capacity(classes.len());
+    for (i, c) in classes.iter().enumerate() {
+        let key = column_key(c.database_id, &c.schema, &c.table, &c.column);
+        if !keys.contains(&key) {
+            return Err(invalid(
+                "a class names a column that the publish does not plan",
+                &format!("/classes/{i}"),
+            ));
+        }
+        if seen.contains(&key) {
+            return Err(invalid("a column is named twice", &format!("/classes/{i}")));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// The classes that the person `user` confirms with their own publish of `planned` columns
+/// (card PUBLISH-2, DATABASES-1). Every planned column needs one: else `409 conflict`, hint
+/// `classes_needed`, with the columns in `details.planned_columns`, and nothing runs.
+pub(super) fn confirmed_by_publisher(
+    user: UserId,
+    planned: &[Value],
+    classes: &[ClassItem],
+) -> Result<ApprovedMigrations> {
+    if classes.len() > DECISION_ITEMS_MAX {
+        return Err(invalid("at most 2000 classes", "/classes"));
+    }
+    check_classes(planned, classes)?;
+    // Every class names another planned column, so equal counts cover them all.
+    if classes.len() < planned.len() {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "this publish makes or changes table columns; choose who may see each of them",
+            )
+            .with_hint("classes_needed")
+            .with_details(json!({ "planned_columns": planned })),
+        ));
+    }
+    let mut out: BTreeMap<Uuid, (usize, ApprovedDatabase)> = BTreeMap::new();
+    for c in classes {
+        database_entry(&mut out, c.database_id)
+            .classes
+            .push(DecidedClass {
+                schema: c.schema.clone(),
+                table: c.table.clone(),
+                column: c.column.clone(),
+                class: c.class,
+            });
+    }
+    Ok(ApprovedMigrations {
+        approval_id: None,
+        decided_by: user,
+        databases: out.into_values().map(|(_, d)| d).collect(),
+    })
 }
 
 /// A rewrite of a `confirmAppTelemetryFields` refusal: its pointers name `/fields`, the
@@ -690,15 +791,24 @@ impl AppService {
     ) -> Result<Requested> {
         let tenant = ctx.tenant;
         let manifest = dep.manifest.clone().unwrap_or(Value::Null);
-        let live_manifest = match app.live_deployment_id {
-            Some(live) => self
-                .deps
-                .store
-                .get_deployment(tenant, app.node_id, live)
-                .await?
-                .and_then(|d| d.manifest),
+        let live = match app.live_deployment_id {
+            Some(live) => {
+                self.deps
+                    .store
+                    .get_deployment(tenant, app.node_id, live)
+                    .await?
+            }
             None => None,
         };
+        // The folder the code comes from (a file upload is a new node each time and says nothing).
+        let folder = |d: &DeploymentRow| {
+            d.source
+                .node_id
+                .filter(|_| d.source.kind == "folder")
+                .map(|n| json!(n))
+        };
+        let live_source = live.as_ref().and_then(folder);
+        let live_manifest = live.and_then(|d| d.manifest);
         let roles = |m: Option<&Value>| -> Vec<String> {
             m.and_then(|m| m.get("roles"))
                 .and_then(Value::as_object)
@@ -779,6 +889,12 @@ impl AppService {
             "bindings_removed": bindings_removed,
             "roles_added": new_roles.iter().filter(|r| !old_roles.contains(r)).collect::<Vec<_>>(),
             "roles_removed": old_roles.iter().filter(|r| !new_roles.contains(r)).collect::<Vec<_>>(),
+            "roles_changed": roles_changed(&manifest, live_manifest.as_ref()),
+            "runtime": changed_pair(
+                live_manifest.as_ref().and_then(|m| m.get("runtime")),
+                manifest.get("runtime"),
+            ),
+            "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
             "secrets_missing": [],
             "migrations": migrations_json,
             "planned_columns": planned_columns_json,
@@ -854,6 +970,7 @@ impl AppService {
                 migrations: approved_migs.as_ref(),
             }),
             force,
+            None,
         )
         .await
     }
@@ -1026,21 +1143,7 @@ impl AppService {
         authz::require(&*d.authz, &*d.nodes, ctx, app, Role::Edit).await?;
         // The classes against the request's planned columns, only for a caller who may decide
         // (no oracle of planned columns for others; Kimi W-3b, 4).
-        let planned = planned_keys(&a.changes);
-        let mut seen = Vec::with_capacity(classes.len());
-        for (i, c) in classes.iter().enumerate() {
-            let key = column_key(c.database_id, &c.schema, &c.table, &c.column);
-            if !planned.contains(&key) {
-                return Err(invalid(
-                    "a class names a column that the publish does not plan",
-                    &format!("/classes/{i}"),
-                ));
-            }
-            if seen.contains(&key) {
-                return Err(invalid("a column is named twice", &format!("/classes/{i}")));
-            }
-            seen.push(key);
-        }
+        check_classes(planned_items(&a.changes), &classes)?;
         if approve {
             let mut databases = listed_databases(&a.changes)?;
             for c in &classes {
@@ -1208,7 +1311,7 @@ impl AppService {
             .map(UserId)
             .ok_or_else(|| Error::Internal(format!("approval {} has no decided_by", a.id)))?;
         Ok(ApprovedMigrations {
-            approval_id: a.id,
+            approval_id: Some(a.id),
             decided_by,
             databases: list.into_iter().map(|(_, d)| d).collect(),
         })

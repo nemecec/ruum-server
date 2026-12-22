@@ -794,6 +794,10 @@ async fn forward_sandbox(
                 gw.metrics.record_gateway_5xx(site, from.visitor);
                 return pages::crashed(site.look());
             }
+            // Not the app's doing (card PUBLISH-2, RELIABILITY-6): a drained node or a runtime
+            // that does not answer never counts towards the rollback of a good release.
+            Route::PlatformFault { crashed: true } => return pages::crashed(site.look()),
+            Route::PlatformFault { crashed: false } => return pages::not_running(site.look()),
             Route::OverLimit => return pages::over_limit(site.look()),
             Route::Unavailable => return pages::unavailable(site.look()),
         };

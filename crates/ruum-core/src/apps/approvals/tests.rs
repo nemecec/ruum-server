@@ -271,7 +271,7 @@ impl World {
                 dep,
                 PublishDeployment {
                     approval_id: approval,
-                    force: false,
+                    ..Default::default()
                 },
                 URL,
             )
@@ -1477,7 +1477,7 @@ async fn the_decider_needs_manage_on_every_listed_database_and_the_publish_gets_
             .approved_migrations(&agent, app, only_mine)
             .await
             .unwrap();
-    assert_eq!(got.approval_id, only_mine);
+    assert_eq!(got.approval_id, Some(only_mine));
     assert_eq!(got.decided_by, w.editor);
     assert_eq!(
         got.databases,
@@ -1939,4 +1939,167 @@ async fn a_path_that_moves_during_an_approved_rollback_stops_the_release() {
     assert_eq!(after[0].id, before[0].id);
     assert_ne!(after[0].target_node_id, b);
     assert_eq!(w.row(app, id).await.status, "used");
+}
+
+// ------------------------------------------------------------------ card PUBLISH-2
+
+const V1: &[u8] = b"runtime: static\nroles:\n  member:\n    description: Can use it\n    default: true\n  admin:\n    description: Runs it\n    grants_roles: true\n";
+const V2: &[u8] = b"runtime: static\nroles:\n  member:\n    description: Can use it\n  admin:\n    description: Runs it\n    default: true\n    grants_roles: true\n";
+
+/// WEB-1: the request names a role that gets a new power, although no role is added or removed,
+/// and another source folder; and it is stale once the live side of the power changed.
+#[tokio::test]
+async fn a_request_names_the_new_powers_of_a_role_and_binds_them() {
+    let w = world().await;
+    let app = w.app("Powers").await;
+    let v1 = w
+        .site("powers v1", &[("app.yaml", V1), ("index.html", INDEX)])
+        .await;
+    let v2 = w
+        .site("powers v2", &[("app.yaml", V2), ("index.html", INDEX)])
+        .await;
+    let first = w.preview(&w.o(), app, v1).await;
+    w.publish(&w.o(), app, first, None).await.unwrap();
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, v2).await;
+    let id = w.ask(&agent, app, dep).await;
+    let changes = w.row(app, id).await.changes;
+    assert_eq!(changes["roles_added"], json!([]));
+    assert_eq!(changes["roles_removed"], json!([]));
+    assert_eq!(
+        changes["roles_changed"],
+        json!([
+            { "role": "admin", "default": { "from": false, "to": true },
+              "grants_roles": { "from": true, "to": true } },
+            { "role": "member", "default": { "from": true, "to": false },
+              "grants_roles": { "from": false, "to": false } },
+        ])
+    );
+    assert_eq!(changes["runtime"], Value::Null);
+    assert_eq!(changes["source"], json!({ "from": v1, "to": v2 }));
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // The live version gets these powers meanwhile: the person approved another change.
+    let same = w.preview(&w.o(), app, v2).await;
+    w.publish(&w.o(), app, same, None).await.unwrap();
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
+}
+
+/// The pure rules: a new role shows its powers, the runtime shows only against a live version,
+/// and a request of a server before these keys is stale.
+#[test]
+fn powers_and_the_runtime_are_compared() {
+    let live = json!({ "runtime": "static", "roles": { "member": { "default": true } } });
+    let next = json!({ "runtime": "node22", "roles": {
+        "member": { "default": true }, "boss": { "grants_roles": true }, "plain": {} } });
+    let changed = roles_changed(&next, Some(&live));
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0]["role"], "boss");
+    assert_eq!(
+        changed_pair(live.get("runtime"), next.get("runtime")),
+        json!({ "from": "static", "to": "node22" })
+    );
+    assert_eq!(changed_pair(None, next.get("runtime")), Value::Null);
+    let old = json!({ "roles_added": [] });
+    let new = json!({ "roles_added": [], "roles_changed": [], "runtime": null, "source": null });
+    assert!(!same_changes(&old, &new));
+    assert!(same_changes(&new, &new));
+}
+
+/// Blocks the live change until it is opened.
+struct Held {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl LiveReleaseHook for Held {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        self.entered.notify_one();
+        self.open.notified().await;
+        Ok(())
+    }
+}
+
+/// RELIABILITY-1: an agent whose connection closes after its approval was taken still gets its
+/// release; before, the approval was used and nothing was live.
+#[tokio::test]
+async fn an_approved_publish_goes_on_when_its_caller_is_gone() {
+    let w = world().await;
+    let hook = Arc::new(Held {
+        entered: tokio::sync::Notify::new(),
+        open: tokio::sync::Notify::new(),
+    });
+    w.s.apps.add_live_hook(hook.clone());
+    let app = w.app("Agent gone").await;
+    let site = w
+        .site(
+            "agent gone",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    {
+        let mut publish = Box::pin(w.publish(&agent, app, dep, Some(id)));
+        tokio::select! {
+            r = &mut publish => panic!("the hook did not hold the publish: {r:?}"),
+            () = hook.entered.notified() => {}
+        }
+    }
+    assert_eq!(w.row(app, id).await.status, "used");
+    hook.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), w.s.apps.background_idle())
+        .await
+        .expect("the publish ends");
+    assert!(
+        w.live(app).await.is_some(),
+        "the approval is used and nothing is live"
+    );
+}
+
+/// Classes are a person's word: an agent's publish that carries some is refused.
+#[tokio::test]
+async fn an_agent_confirms_no_classes_with_its_publish() {
+    let w = world().await;
+    let app = w.app("Agent classes").await;
+    let site = w
+        .site(
+            "agent classes",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let e =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                dep,
+                PublishDeployment {
+                    classes: Some(Vec::new()),
+                    ..Default::default()
+                },
+                URL,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(e.http_status(), 422);
+    assert_eq!(hint(&e).as_deref(), Some("/classes"));
 }

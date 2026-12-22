@@ -420,7 +420,7 @@ pub mod gateway {
         let Some(dir) = s.services.sandboxes.clone() else {
             return Json(UpstreamAnswer::NotRunning).into_response();
         };
-        match dir.upstream(&q).await {
+        match dir.upstream_told(&q).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("upstream", e),
         }

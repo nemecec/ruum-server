@@ -20,7 +20,8 @@ function list(items: string[]): string {
   return currentIntl().formatList(items, { type: 'unit' })
 }
 
-function changeText(c: Change): string {
+/** One change in words. */
+export function changeText(c: Change): string {
   switch (c.kind) {
     case 'access.new':
       return t('apps.changes.access.new', { target: c.target, access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })

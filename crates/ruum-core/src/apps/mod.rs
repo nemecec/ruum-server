@@ -609,6 +609,8 @@ pub struct AppService {
     /// The live-switch locks of this process, one per app (Kimi W-2s run 10b, 1); the store's
     /// lock serializes the processes.
     live_locks: deployments::LiveLocks,
+    /// The publishes and the stages of previews that run in this process (card PUBLISH-2).
+    background: Arc<deployments::runs::Background>,
     /// The site locks of this process, one per tenant (backlog W2S-1); the store's lock
     /// serializes the processes.
     site_locks: static_gc::SiteLocks,
@@ -740,6 +742,7 @@ impl AppService {
                 deployments::DEPLOY_SLOT_WAIT,
             ),
             live_locks: deployments::LiveLocks::default(),
+            background: Default::default(),
             site_locks: static_gc::SiteLocks::default(),
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),

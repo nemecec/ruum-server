@@ -853,6 +853,71 @@ async fn a_failed_migration_confirms_no_class_of_the_decision() {
     );
 }
 
+/// DATABASES-3: an approval gives a class only to columns that the approved run made. Here the
+/// table appears between the request and the run, so the approved `create table if not exists` does
+/// nothing, and the class that a person gave the column stays. A new request on the table that is
+/// there plans no column at all.
+#[tokio::test]
+async fn an_approval_never_relabels_a_column_that_was_there() {
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    for class in [DataClass::Personal, DataClass::Secret] {
+        let node = database(&w, &format!("{class:?}"), sqlite()).await;
+        give_write_live(&w, node, &agent).await;
+        let up = "create table if not exists users (id integer primary key, email text)";
+        let r = with_classes(
+            req("0002_users", up),
+            &[("main.users.email", DataClass::Normal)],
+        );
+        let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
+        assert_eq!(pending.planned_columns.len(), 2);
+        ran(db
+            .apply_migration(
+                &a,
+                node,
+                with_classes(
+                    req(
+                        "0001_users",
+                        "create table users (id integer primary key, email text)",
+                    ),
+                    &[("main.users.email", class)],
+                ),
+                "",
+            )
+            .await
+            .unwrap());
+        decide(
+            &w,
+            node,
+            pending.id,
+            vec![("main", "users", "email", DataClass::Normal)],
+        )
+        .await;
+        let mut with_id = r;
+        with_id.approval_id = Some(pending.id);
+        ran(db.apply_migration(&ac, node, with_id, "").await.unwrap());
+        let email = column(&w, node, "users", "email").await.unwrap();
+        assert_eq!(
+            email.confirmed.map(|c| c.class),
+            Some(class),
+            "an approval relabelled a column that it did not make"
+        );
+        let again = approval(
+            db.apply_migration(&ac, node, req("0003_users", up), "")
+                .await
+                .unwrap(),
+        );
+        assert!(
+            again.planned_columns.is_empty(),
+            "{:?}",
+            again.planned_columns
+        );
+    }
+}
+
 /// A rename of a confirmed `normal` column brings it back to unconfirmed (`personal`).
 #[tokio::test]
 async fn a_rename_returns_a_column_to_unconfirmed() {

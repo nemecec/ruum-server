@@ -4241,8 +4241,138 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
     release_starts_are_records_of_their_tenant(h).await;
+    previews_without_a_runner_end_once(h).await;
+    release_runs_are_records_of_their_app(h).await;
     image_heals_begin_once_within_their_bound(h).await;
     only_live_deployments_have_jobs(h).await;
+}
+
+/// Card PUBLISH-2 (RELIABILITY-3): a running preview is stale without a lease (and older than the
+/// bound), with a lease that ran out, or past its end; only such a preview is interrupted, once, in
+/// its own tenant.
+pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
+    use std::time::Duration as D;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let (ca, cb) = (ctx(a, ua), ctx(b, ub));
+    s.insert_app(&ca, app(n, &unique("interrupted")))
+        .await
+        .unwrap()
+        .unwrap();
+    let hour = D::from_secs(3600);
+    let stages = serde_json::json!([{ "name": "image", "state": "failed" }]);
+    let stale = |unleased: D, id: Uuid| async move {
+        s.stale_previews(unleased, 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+    };
+    let running = || deployment(n, Environment::Preview, DeploymentState::Running);
+    let p = s.insert_deployment(&ca, running()).await.unwrap().id;
+    // No lease (a server of the release before): by its age.
+    assert_eq!(stale(hour, p).await, None);
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert_eq!(stale(D::ZERO, p).await.unwrap().app_node_id, n);
+    // A lease holds, whatever the age; another tenant cannot give one.
+    assert!(!s.renew_preview_run(b, p, hour).await.unwrap());
+    assert!(s.renew_preview_run(a, p, hour).await.unwrap());
+    assert_eq!(stale(D::ZERO, p).await, None);
+    assert!(
+        !s.interrupt_preview(&ca, p, &stages, "image", D::ZERO)
+            .await
+            .unwrap(),
+        "its runner has the lease"
+    );
+    // It ran out.
+    assert!(s.renew_preview_run(a, p, D::ZERO).await.unwrap());
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert!(stale(hour, p).await.is_some());
+    assert!(
+        !s.interrupt_preview(&cb, p, &stages, "image", hour)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.interrupt_preview(&ca, p, &stages, "image", hour)
+            .await
+            .unwrap()
+    );
+    let row = s.get_deployment(a, n, p).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.stages),
+        (DeploymentState::Failed, stages.clone())
+    );
+    assert!(
+        !s.interrupt_preview(&ca, p, &stages, "image", hour)
+            .await
+            .unwrap(),
+        "once"
+    );
+    assert!(!s.renew_preview_run(a, p, hour).await.unwrap());
+    // A late failure of the runner changes nothing.
+    assert!(
+        s.fail_deployment(&ca, p, &serde_json::json!([]), None, "image", "late")
+            .await
+            .is_err()
+    );
+    // Past its end, also with a lease (stages that never stop).
+    let mut old = running();
+    old.expires_at = Some(crate::now() - time::Duration::minutes(1));
+    let old = s.insert_deployment(&ca, old).await.unwrap().id;
+    assert!(s.renew_preview_run(a, old, hour).await.unwrap());
+    assert!(stale(hour, old).await.is_some());
+    // A ready preview has no runner and needs none.
+    let ready = deployment(n, Environment::Preview, DeploymentState::Ready);
+    let ready = s.insert_deployment(&ca, ready).await.unwrap().id;
+    assert!(!s.renew_preview_run(a, ready, hour).await.unwrap());
+    assert_eq!(stale(D::ZERO, ready).await, None);
+}
+
+/// Card PUBLISH-2 (RELIABILITY-1): the record of a release that changes the live side: who
+/// published, ended alone or with every record of its app, and only in its tenant.
+pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let ca = ctx(a, ua);
+    s.insert_app(&ca, app(n, &unique("release-run")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mine = || async {
+        let mut ids: Vec<Uuid> = s
+            .release_runs(10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.tenant_id == a)
+            .map(|r| r.deployment_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let (d1, d2, d3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    for d in [d1, d2, d3] {
+        s.begin_release_run(&ca, n, d).await.unwrap();
+    }
+    assert_eq!(mine().await, [d1, d2, d3]);
+    let r = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_eq!((r.app_node_id, r.actor), (n, Actor::user(ua)));
+    assert_eq!(s.release_run(b, d1).await.unwrap(), None);
+    s.end_release_run(b, n, None).await.unwrap();
+    assert_eq!(mine().await.len(), 3, "another tenant ends nothing");
+    s.end_release_run(a, n, Some(d2)).await.unwrap();
+    assert_eq!(mine().await, [d1, d3]);
+    s.end_release_run(a, n, None).await.unwrap();
+    assert!(mine().await.is_empty());
+    // A purge takes them along.
+    s.begin_release_run(&ca, n, d1).await.unwrap();
+    s.remove_app(a, n).await.unwrap();
+    assert!(mine().await.is_empty());
 }
 
 /// Card RT-SEC (backlog T-307): the start before a release is a record of its tenant and app

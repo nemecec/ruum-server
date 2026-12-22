@@ -210,6 +210,33 @@ fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
     })
 }
 
+/// The rule of [`AppStore::stale_previews`]; `$1` is the age in seconds after which a preview
+/// without a lease counts.
+const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'running') \
+     and (expires_at <= now() or run_lease_until < now() \
+      or (run_lease_until is null and created_at < now() - make_interval(secs => $1)))";
+
+const RELEASE_RUN_COLUMNS: &str =
+    "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, started_at";
+
+fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
+    Ok(ReleaseRun {
+        tenant_id: r.try_get("tenant_id")?,
+        app_node_id: r.try_get("app_node_id")?,
+        deployment_id: r.try_get("deployment_id")?,
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: r.try_get("actor_kind")?,
+                id: crate::ids::PrincipalId(r.try_get("actor_id")?),
+            },
+            on_behalf_of: r
+                .try_get::<Option<Uuid>, _>("actor_obo")?
+                .map(crate::ids::UserId),
+        },
+        started_at: r.try_get("started_at")?,
+    })
+}
+
 async fn read_tenant(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
@@ -2189,7 +2216,8 @@ impl AppStore for PgAppStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let row = sqlx::query(
             "update app_deployments set state = 'failed', stages = $3, check_result = $4 \
-             where tenant_id = $1 and id = $2 returning app_node_id, environment::text as env",
+             where tenant_id = $1 and id = $2 and state in ('pending', 'running') \
+             returning app_node_id, environment::text as env",
         )
         .bind(tenant)
         .bind(id)
@@ -2766,6 +2794,160 @@ impl AppStore for PgAppStore {
                 })
             })
             .collect()
+    }
+
+    async fn renew_preview_run(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_deployments \
+             set run_lease_until = clock_timestamp() + make_interval(secs => $3) \
+             where tenant_id = $1 and id = $2 and environment = 'preview' \
+             and state in ('pending', 'running')",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(interval_secs(lease))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn stale_previews(
+        &self,
+        unleased: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<StalePreview>> {
+        // Reads the partial index of the open previews (migration 0024). The clock is the
+        // database's, as for the leases.
+        let mut tx = begin_system(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select tenant_id, app_node_id, id, stages from app_deployments \
+             where {STALE_PREVIEW} order by created_at limit $2"
+        )))
+        .bind(interval_secs(unleased))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(StalePreview {
+                    tenant_id: r.try_get("tenant_id")?,
+                    app_node_id: r.try_get("app_node_id")?,
+                    id: r.try_get("id")?,
+                    stages: r.try_get("stages")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn interrupt_preview(
+        &self,
+        ctx: &Context,
+        id: Uuid,
+        stages: &Value,
+        stage: &str,
+        unleased: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let app: Option<NodeId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "update app_deployments set state = 'failed', stages = $4 \
+             where tenant_id = $2 and id = $3 and {STALE_PREVIEW} returning app_node_id"
+        )))
+        .bind(interval_secs(unleased))
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(stages)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(app) = app else {
+            return Ok(false);
+        };
+        append_all(
+            &mut tx,
+            ctx,
+            app,
+            vec![(
+                EventType::AppDeploymentFailed,
+                deployment_failed_data(id, Environment::Preview, stage, super::INTERRUPTED),
+            )],
+            crate::now(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn begin_release_run(&self, ctx: &Context, app: NodeId, deployment: Uuid) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        sqlx::query(
+            "insert into app_release_runs \
+             (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo) \
+             values ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(ctx.tenant)
+        .bind(deployment)
+        .bind(app)
+        .bind(ctx.actor.actor.kind)
+        .bind(ctx.actor.actor.id.0)
+        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn end_release_run(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Option<Uuid>,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "delete from app_release_runs where tenant_id = $1 and app_node_id = $2 \
+             and ($3::uuid is null or deployment_id = $3)",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(deployment)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {RELEASE_RUN_COLUMNS} from app_release_runs \
+             where tenant_id = $1 and deployment_id = $2"
+        )))
+        .bind(tenant)
+        .bind(deployment)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(release_run_row).transpose()
+    }
+
+    async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>> {
+        let mut tx = begin_system(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {RELEASE_RUN_COLUMNS} from app_release_runs \
+             order by started_at, deployment_id limit $1"
+        )))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(release_run_row).collect()
     }
 
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {

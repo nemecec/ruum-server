@@ -755,13 +755,13 @@ impl AppService {
     /// flags of a manifest that never went live, which could open the app to the holders of a
     /// role that is not live. Writes the flags of the real live manifest again, up to three
     /// times (Kimi W-2s run 10b, 1); the caller holds the live switch of the app, so no other
-    /// switch writes flags in between. A last failure is logged; the caller returns its own
-    /// error.
-    pub(crate) async fn repair_after_failed_switch(&self, tenant: TenantId, app: NodeId) {
+    /// switch writes flags in between. A last failure is logged and answers false; the caller
+    /// returns its own error.
+    pub(crate) async fn repair_after_failed_switch(&self, tenant: TenantId, app: NodeId) -> bool {
         const TRIES: u32 = 3;
         for attempt in 1..=TRIES {
             match self.sync_active_roles(tenant, app).await {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(e) if attempt == TRIES => {
                     tracing::error!(
                         tenant = %tenant, app = %app, error = %e,
@@ -778,6 +778,7 @@ impl AppService {
                 }
             }
         }
+        false
     }
 
     /// The roles of the live manifest of `app` (empty without a live deployment).

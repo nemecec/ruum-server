@@ -678,6 +678,29 @@ pub struct ExpiredPreview {
     pub id: Uuid,
 }
 
+/// A preview whose stages have no runner any more ([`AppStore::stale_previews`]), with its
+/// stages as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StalePreview {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub id: Uuid,
+    pub stages: Value,
+}
+
+/// A publish or a rollback that is changing the live side of an app, or that a stopped server
+/// left half way (card PUBLISH-2, `app_release_runs`; [`AppStore::begin_release_run`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRun {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    /// The new live deployment. It has a row only once the release committed.
+    pub deployment_id: Uuid,
+    /// Who published.
+    pub actor: Actor,
+    pub started_at: OffsetDateTime,
+}
+
 /// A deployment as the garbage collection of static sites sees it
 /// ([`AppStore::static_deployments`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1028,6 +1051,10 @@ pub fn binding_revoked_data(b: &BindingRow, reason: RevokeReason) -> Value {
         "reason": reason.as_str(),
     })
 }
+
+/// The `reason` of `app.deployment_failed` for a preview whose server stopped
+/// ([`AppStore::interrupt_preview`]).
+pub const INTERRUPTED: &str = "interrupted";
 
 /// The encoding of a release version (decision 0006-2).
 pub const RELEASE_ENCODING: &str = "app_release_v1";
@@ -1687,7 +1714,8 @@ pub trait AppStore: Send + Sync {
     ) -> Result<DeploymentState>;
 
     /// A deployment whose stage `stage` failed: state `failed`, its stages and check result, and
-    /// `app.deployment_failed` (reason a snake_case code), in one unit.
+    /// `app.deployment_failed` (reason a snake_case code), in one unit. `not_found` when the
+    /// deployment does not run any more: a late run never changes a deployment that ended.
     async fn fail_deployment(
         &self,
         ctx: &Context,
@@ -1804,6 +1832,57 @@ pub trait AppStore: Send + Sync {
     /// tenant call.
     async fn expire_previews(&self, now: OffsetDateTime, limit: u32)
     -> Result<Vec<ExpiredPreview>>;
+
+    /// The server that runs the stages of a preview says that it still does: its lease runs
+    /// for `lease` from now (card PUBLISH-2). False when the preview does not run any more.
+    async fn renew_preview_run(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// The previews of every tenant whose stages have no runner any more, at most `limit`: they
+    /// are `pending` or `running`, and their lease ran out, or they have none (a server of the
+    /// release before leases made them) and are older than `unleased`, or they are past their
+    /// `expires_at`. A platform job (the sweeper), not a tenant call.
+    async fn stale_previews(
+        &self,
+        unleased: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<StalePreview>>;
+
+    /// [`Self::fail_deployment`] of a preview that is still stale ([`Self::stale_previews`] with
+    /// the same `unleased`), checked in the write itself. False, and nothing written, when it
+    /// is not: its runner renewed the lease, or it ended.
+    async fn interrupt_preview(
+        &self,
+        ctx: &Context,
+        id: Uuid,
+        stages: &Value,
+        stage: &str,
+        unleased: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// Records that a release of `app` (the new live deployment `deployment`, the actor of
+    /// `ctx`) begins to change its live side (card PUBLISH-2). The caller holds the live switch.
+    async fn begin_release_run(&self, ctx: &Context, app: NodeId, deployment: Uuid) -> Result<()>;
+
+    /// Ends the record of `deployment`; with `None` every record of `app` (its live side follows
+    /// the live manifest now, whatever an earlier release left).
+    async fn end_release_run(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Option<Uuid>,
+    ) -> Result<()>;
+
+    /// The record of `deployment`, if it is still there.
+    async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>>;
+
+    /// The records of every tenant, oldest first, at most `limit`: releases that run now and the
+    /// ones a stopped server left. A platform job (the sweeper), not a tenant call.
+    async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>>;
 
     /// Every deployment of the tenant, with whether its static site is still reachable (see
     /// [`StaticDeployment::reachable`]). For the garbage collection of static sites (backlog
