@@ -1009,3 +1009,121 @@ async fn a_held_call_goes_on_across_core_replicas() {
         "the held call on a with its last mark",
     );
 }
+
+/// Card SBX-2 (finding S-6): a held call connects only to an address that the core gave a moment
+/// ago. The called app's sandbox runs at an address that does not listen; it ends, the app runs
+/// again at another address, and the old address goes to a sandbox of another tenant that
+/// listens. The call reaches the app's new address and never the stranger, which would get its
+/// body and its `Ruum-User`. One audit record and one row, as for any call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_never_connects_to_an_address_that_moved() {
+    let c = cold_world(Caps::default()).await;
+    let (sa, sb, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    // Bound, so no other server of the tests gets the port, but it refuses connections until it
+    // listens.
+    let old = tokio::net::TcpSocket::new_v4().unwrap();
+    old.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let old_port = old.local_addr().unwrap().port();
+    *c.ports.run.lock().unwrap() = Some((old_port, tokio::spawn(async {})));
+    let moved = async {
+        // Held at the old address.
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.rt.limiter.held_calls() < 1 {
+            assert!(Instant::now() < end, "the call was not held");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (new, port) = accepting(c.ports.hits.clone()).await;
+        *c.ports.run.lock().unwrap() = Some((port, new));
+        // Past the time for which an answer of the core counts, the stranger listens.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let strangers = Arc::new(AtomicUsize::new(0));
+        let l = old.listen(16).unwrap();
+        let n = strangers.clone();
+        let task = tokio::spawn(async move {
+            while l.accept().await.is_ok() {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        task.abort();
+        strangers.load(Ordering::SeqCst)
+    };
+    let (r, strangers) = tokio::join!(w.send(call(w, &sa, "/moved")), moved);
+    let r = r.unwrap();
+    assert_eq!(
+        strangers, 0,
+        "a call went to the address of another sandbox"
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(c.ports.hits(), 1);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert_eq!(call_rows(w, &sb, &sa).await, vec![Some(200)]);
+    assert_eq!(targeting(&hops(w, &sa, None).await, sb.app).len(), 1);
+}
+
+/// Card SBX-2 (finding S-6): also the first connection of a call. The core gives the address
+/// before the gateway reads the caller's body, and the caller decides how long that takes: here
+/// the app's address moves meanwhile, and the old one listens as another sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_with_a_slow_body_never_connects_to_an_address_that_moved() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let c = cold_world(Caps::default()).await;
+    let (sa, _, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    let strangers = Arc::new(AtomicUsize::new(0));
+    let (old, old_port) = accepting(strangers.clone()).await;
+    *c.ports.run.lock().unwrap() = Some((old_port, tokio::spawn(async {})));
+    let token = w.token_for(&sa, sa.live, Env::Live);
+    let from = w.source_for(&token).expect("the caller's sandbox address");
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(std::net::SocketAddr::new(from, 0)).unwrap();
+    let mut s = socket.connect(w.runtime).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /slow HTTP/1.1\r\nhost: orders.api.{INTERNAL_HOST}\r\nauthorization: Bearer {token}\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\nab"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (new, port) = accepting(c.ports.hits.clone()).await;
+    *c.ports.run.lock().unwrap() = Some((port, new));
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    s.write_all(b"cd").await.unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).await.unwrap();
+    old.abort();
+    assert_eq!(
+        strangers.load(Ordering::SeqCst),
+        0,
+        "a call went to the address of another sandbox"
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(c.ports.hits(), 1);
+}
+
+/// A server on a port of its own that answers each request `200 ok`, counting the connections in
+/// `hits`; its task and its port.
+async fn accepting(hits: Arc<AtomicUsize>) -> (tokio::task::JoinHandle<()>, u16) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    (task, port)
+}

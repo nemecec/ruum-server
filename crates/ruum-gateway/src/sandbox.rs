@@ -30,9 +30,11 @@
 //! - **Ready means it takes a connection** (kimi-run12-g1b 2). A runtime reports an instance
 //!   as running when its process runs, which can be before the app listens on its port. So
 //!   before the gateway uses an address that the core answered, it connects to it (TCP, then
-//!   closed), with a short backoff, until the hold limit. Until it takes a connection the
-//!   request is held as for `starting`; at the limit the visitor gets the `503` page. The check
-//!   runs once per question to the core (single flight), not once per request.
+//!   closed), with a short backoff, for at most [`PROBE_ONE_ADDRESS`]. Until it takes a
+//!   connection the request is held as for `starting`; at the hold limit the visitor gets the
+//!   `503` page. The check runs once per question to the core (single flight), not once per
+//!   request. After each [`PROBE_ONE_ADDRESS`] the core is asked again: when the sandbox ended,
+//!   its address may be another tenant's by then (card SBX-2, finding S-6).
 //! - **A short cache of ready answers** ([`READY_TTL`]), so a busy app does not cost one core
 //!   question per request. A request that cannot connect to a cached address forgets it
 //!   ([`SandboxHold::forget`]): the instance may have scaled to zero. Each new entry first drops
@@ -58,6 +60,9 @@ pub const READY_MAX: usize = 4096;
 const PROBE_FIRST_STEP: Duration = Duration::from_millis(10);
 /// The longest one connection check of a new address may take.
 const PROBE_CONNECT: Duration = Duration::from_secs(1);
+/// How long one address is tried before the core is asked again whose it is (see the module
+/// docs; the runtime API's `ADDRESS_FRESH` for held app-to-app calls).
+pub const PROBE_ONE_ADDRESS: Duration = Duration::from_secs(1);
 
 /// The question the gateway asks the core about sandboxes.
 #[async_trait]
@@ -412,7 +417,8 @@ impl SandboxHold {
         let inner = self.inner.clone();
         let asked = self.asked.clone();
         let query = q.clone();
-        let (limit, max_step) = (self.config.hold, self.config.retry);
+        let limit = self.config.hold.min(PROBE_ONE_ADDRESS);
+        let max_step = self.config.retry;
         let task = tokio::spawn(async move {
             let mut r = inner.upstream(&query).await.map_err(|e| e.to_string());
             // A running instance whose app does not listen yet is still starting (see the
@@ -824,6 +830,42 @@ mod tests {
 
     /// An address that never takes a connection is held to the limit and gets the starting
     /// page, not the address.
+    /// Card SBX-2 (S-6): while an address takes no connection, the core is asked again after
+    /// [`PROBE_ONE_ADDRESS`]. When the sandbox ended meanwhile and its address went to another
+    /// one that listens, the request goes to the app's new address, never to the old one.
+    #[tokio::test]
+    async fn an_address_is_not_probed_for_long_without_asking_whose_it_is() {
+        struct Moves {
+            asks: AtomicUsize,
+            urls: [String; 2],
+        }
+        #[async_trait]
+        impl Sandboxes for Moves {
+            async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+                let n = self.asks.fetch_add(1, Ordering::SeqCst);
+                Ok(UpstreamAnswer::Ready {
+                    url: self.urls[n.min(1)].clone(),
+                })
+            }
+        }
+        // The old address listens again after 2.5 s: by then it is another tenant's.
+        let old = listening_after(Duration::from_millis(2500));
+        let new = listening().await;
+        let core = Arc::new(Moves {
+            asks: AtomicUsize::new(0),
+            urls: [old, new.clone()],
+        });
+        let hold = SandboxHold::new(core.clone(), HoldConfig::default());
+        let t = Instant::now();
+        assert_eq!(hold.route(&q()).await, Route::Ready(new));
+        assert!(
+            t.elapsed() < Duration::from_millis(2400),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(core.asks.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn an_address_that_never_listens_is_still_starting_at_the_limit() {
         let url = listening_after(Duration::from_secs(3600));
