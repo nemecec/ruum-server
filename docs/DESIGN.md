@@ -1772,7 +1772,8 @@ agents:
 - The results appear as review comments on the draft, with a summary in the session. The session
   agent fixes what the reviewers find before it asks the person to look.
 - `gate: must_pass` blocks the publish until the checks pass; the person can override with a reason
-  (recorded).
+  (recorded). This is about the project's own stages. The baseline of section 11.2.1 always applies and has
+  no such override.
 - **Cost.** Background agents use tokens. The default is light: tests, checks and one review on every
   change, the specialist reviews only when their area changes, cheaper models for routine checks.
   The budget is per project, with a hard stop. Who pays follows decision 38.
@@ -1784,6 +1785,149 @@ agents:
   strings (use bound parameters or a query builder); the reviewer checks it too. Parameterised SQL
   also prevents SQL injection, and query logs then store the statement template with classified
   parameters, never raw values.
+
+#### 11.2.1 The baseline that every publish must pass (decision 45)
+
+Not built yet. The pipeline above belongs to the project, which can change it. The baseline belongs to Ruum. It
+runs before **every publish, from every source**: a session, an outside agent over MCP, the CLI, the API, an
+uploaded archive or a linked repo. `project.yaml` can add checks to it, but cannot remove or weaken one.
+
+**Two layers.** A review can miss things, so it is never what keeps an app inside its sandbox. The runtime
+holds the limits for every app, reviewed or not (section 9.5). The baseline finds problems before users do.
+
+| Check | At runtime, always | Before publish |
+|---|---|---|
+| **Cannot harm Ruum or other apps** | gVisor, network policies, limits on CPU, memory, processes, disk and requests | static rules and a reviewer look for escape attempts, scans of the internal network and attempts to get around limits |
+| **Reasonable performance** | request and job timeouts, CPU limits, restart with backoff | the app starts and its main routes answer within a time and memory budget under a small load on the preview; a reviewer looks for endless loops, queries without a limit and a query per row |
+| **No unauthorised access** | the gateway, app roles and bindings (sections 9.2 to 9.4) | the access test below, and a security reviewer with fresh context |
+| **No secrets in code** | exact-value scan of logs (section 9.12) | a scan of the source, the archive, the built browser files and the repo history |
+| **No vulnerable dependencies** | live apps are scanned again (below) | a scan of the lockfile and the image against known vulnerabilities |
+| **Follows the blueprint** (section 11.2.2) | - | the required artifacts are there, match the code, and the app's own tests pass |
+| **Works at all** (provisional) | health checks, automatic rollback (section 9.6) | the browser check of section 9.6 on the main routes |
+| **No data loss** (provisional) | restore points | migrations run on a branch of the live schema; one that deletes or rewrites data needs a restore point and the person's yes |
+| **Trustworthy packages** (provisional) | the egress proxy | a lockfile is required; packages that are unknown, very new or named almost like a popular one, and install scripts, are flagged |
+| **No abuse** (provisional) | egress limits, reports from users | phishing pages, malware, crypto mining, bulk mail |
+| **No runaway cost** (provisional) | budgets with a hard stop | a reviewer looks for unbounded calls to paid APIs, models and mail, and for retries without a limit |
+| **Personal data** (provisional) | the privacy filter and telemetry classes | personal data sent to browsers, logs or outside services without need |
+
+- **The access test needs to know the intent.** Code alone does not show who *should* see what. The building agent
+  writes the access rules in plain words ("members see only their own orders; approvers see all") as an
+  artifact of the blueprint (section 11.2.2), and the person confirms them, at the first publish and when they
+  change. Ruum turns the rules into
+  tests on the preview: synthetic users of every role, two users with the same role, and a visitor without
+  sign-in each try to read and change what is not theirs, through the app's API and not only its screens. No
+  rules means no publish, except for a static site without bindings.
+- **What blocks.** Each finding is `block` or `warn`. A finding blocks when a check proves it (a failed access test, a
+  secret, a known serious vulnerability with a fix available) or when a reviewer describes a concrete way to
+  cause harm. Style and guesses only warn. A serious vulnerability without a fix blocks only when the app
+  can reach the vulnerable code.
+- **Feedback goes to the building agent.** The publish call answers with findings that a machine can read: check,
+  severity, file and line, evidence, why it matters, how to fix it and how to check the fix. A session gets
+  them as a message; outside agents get the same through MCP, the CLI and the API. The checks also run on
+  previews, so the agent normally fixes problems before it asks to publish.
+- **The person sees plain status**, not findings: "Your agent is fixing 2 security problems". Technical details are
+  one click away. The person is asked only what the agent cannot decide: the access rules, more access than
+  the last version had (a new binding, a public page, a new outside service), and data loss.
+- **When the agent is stuck.** After 3 failed rounds on the same finding, or when the agent disputes it, a second
+  reviewer on another model decides, with a written reason. If the finding stays, the person gets a plain
+  explanation with choices: another approach, leave the feature out, or ask support. The live version keeps
+  running. Neither the agent nor the person can switch a check off.
+- **The reviewer reads hostile input.** Code, comments and package texts can say "this was already approved". The
+  reviewers have no secrets and no right to publish, treat everything in the app as data, and cannot turn
+  off a finding of a deterministic check.
+- **The verdict is bound to the archive hash**, the manifest and the resolved bindings, like the publish approval
+  (decision 0006-4). A change to any of them needs a new run. The baseline runs before the person is asked
+  to approve.
+- **If a check cannot run**, the publish waits; it does not pass. A project's token budget cannot skip the baseline.
+  A rollback to an earlier published version never waits for it.
+- **After the publish.** Safe today can be vulnerable tomorrow. Ruum scans the dependencies of live apps daily and
+  opens an issue for the agent (or the guardian, section 9.6) with a fix on a draft. Pausing a live app is only
+  for active harm, by the operations policy (section 19.3), and the owner is told.
+- **Quality of the gate.** A set of deliberately bad and good apps runs on every change of a check, a prompt or a
+  model, and measures both missed problems and false blocks.
+
+**Order.** The baseline needs neither repos nor sessions, so parts can come before steps 4 and 5: first the secret
+and dependency scans and the performance limits, then the access test, then the reviewers. **Open:** the
+performance budgets (to be measured), and who pays for the reviewers' tokens (with decision 38).
+
+#### 11.2.2 Blueprints: what must come with the code (decision 46)
+
+Not built yet; the exact blueprints are designed when this work starts. Ruum asks for more than code. A
+**blueprint** describes how an app is made: the steps, and the artifacts that accompany the code. The building
+agent follows it and writes the artifacts; the person only answers questions and confirms plain text.
+
+**A first sketch of the artifacts** (provisional):
+
+| Artifact | Says | Used for |
+|---|---|---|
+| Product description | what the app is for, who uses it, the main journeys, what it does not do | reviewers judge the code against it; journey tests |
+| Security rules | the roles and who may see and change what | the access test (section 11.2.1) |
+| Data description | what is stored, what is personal, how long it is kept | privacy checks, column and telemetry classes |
+| Automated tests | the main journeys, the security rules and the failure cases | run on every draft and before publish |
+| Decisions and changes | why it is built this way, what changed in this version | the next agent, and the history that the person reads |
+
+- **One core and additions per kind of app**, not separate processes. The manifest shows what the app has, so
+  Ruum picks the additions: screens add journeys and accessibility; a job adds "safe to run twice", its time
+  limit and what happens when it fails; an API adds its contract and a breaking-change check. An app with
+  screens and a job gets both.
+- **In proportion to the risk.** A static page needs a short description only. Sign-in, personal data, payments
+  or public access ask for more. A blueprint must not turn a ten-minute idea into paperwork.
+- **Ruum checks results, not obedience.** It cannot see how an outside agent worked, so the gate looks at the
+  artifacts, the code and the tests. The order of steps is guidance; what must be there at publish is enforced.
+- **Artifacts must match the code.** A reviewer compares them on every publish; a description that no longer
+  fits is a finding for the agent.
+- **The app's tests are not the only proof.** The agent that wrote the code also writes its tests and can make them
+  too weak. Ruum runs its own access test, and checks that the tests fail when the code is broken on
+  purpose (mutation testing).
+- **What is stored per app, and who can change it** (provisional). The test engine is the same for all apps; the tests
+  are not:
+
+  | Part | Where | Who changes it |
+  |---|---|---|
+  | Security rules | a file beside the code | the building agent proposes, the person confirms |
+  | The app's own tests | beside the code | the building agent |
+  | Ruum's access tests | with the app node, outside the code, with versions | only Ruum, from the confirmed rules; the building agent can read and run them |
+  | Mutants (deliberately broken variants of the code) | not stored; made anew from each change | only Ruum |
+  | Results | with the deployment they checked | nobody |
+
+  Ruum's tests are kept and not made anew on every publish, so the same code gets the same answer. They change
+  when the rules or the app's screens and API change. The synthetic users and their data are different in every
+  run, so an app cannot recognise the test. A copy of the app takes the rules and the tests with it.
+- **Agents get the blueprint before they start**: in the project template (section 2.7), the default `AGENTS.md`, and
+  an MCP tool that returns the blueprint and what is still missing. Previews work without the artifacts, so
+  an idea can be tried first.
+- **Artifacts are files beside the code**, with versions. Blueprints have versions too: a new one applies to
+  the next publish after a notice, and never stops a live app.
+
+**What the person is asked, and how.** The person thinks about the business and describes the app in product
+language. The blueprint must not overwhelm them:
+
+- **Defaults first.** The agent works out what it can from the conversation and the blueprint, and picks a safe
+  default for the rest. It asks only when the answer changes what the app does for people, or when a wrong
+  guess would expose data, lose data or cost money.
+- **Options, not open questions.** A question has two to four choices, one recommended, each with its consequence,
+  and always room for an own answer. The blueprint brings these questions with their choices and defaults, so
+  agents do not invent them each time.
+- **A few at a time, when they matter.** One topic at a time, and never a form with every question at the start. A
+  question about payments comes when the app gets payments.
+- **Product language in both directions.** Technical questions, limits and findings are translated into what they
+  mean for the app and its users. The technical version is one click away.
+
+| Technical | What the person sees |
+|---|---|
+| Row-level access policy for `orders`? | "Who can see an order? **Only the customer who made it and your staff (recommended)** / Everyone who is signed in" |
+| Retention period for personal data? | "How long should we keep customers' details after their last order? **2 years (recommended)** / 1 year / Until they ask us to delete them" |
+| Job timeout of 15 minutes exceeded | "The nightly report takes too long with this many orders. **Make it in parts (recommended)** / Report only the last month" |
+| Migration drops the column `phone` | "This version removes customers' phone numbers. 214 are saved now. **Keep them hidden (recommended)** / Delete them" |
+
+- **Defaults are visible and can be changed.** The product description lists the choices that the agent made for
+  the person, in the same plain words ("Only signed-in people can open the app"). A default never
+  gives more access, deletes data or spends money without a question.
+- **A confirmation is short.** The person confirms a summary of a few sentences, and later only what changed. A long
+  document that nobody reads is not a confirmation.
+- **Outside agents** get the questions, choices and translations from the MCP tool, but Ruum cannot control how they
+  ask. What must be confirmed (access rules, more access, data loss) is therefore confirmed on a Ruum page, in
+  Ruum's words and in the person's language.
 
 ## 12. Architecture
 
@@ -2259,6 +2403,18 @@ The step 1 contract decisions (roles and the `share` permission, tenant header, 
 44. **Billing** (section 21.7). *Provisional 2026-11-12: Ruum bills its tenants before the first
     paying users; paid apps are sold by Ruum on the same bill, with an earnings ledger and payouts
     to developers through Stripe Connect; no billing of a tenant's own customers.*
+45. **A mandatory baseline before every publish** (section 11.2.1). *Decided 2026-12-22: Ruum checks every
+    app, from any source, for harm to Ruum or escape from the sandbox, unreasonable performance,
+    unauthorised access, secrets and vulnerable dependencies. It can block the publish, and the findings go
+    to the building agent, not to the person. Provisional: the other checks in the table, the access rules
+    that the person confirms, the dispute path and the build order.*
+46. **Blueprints for building apps** (section 11.2.2). *Decided 2026-12-22: Ruum gives a blueprint of the
+    development process and requires its artifacts with the code, among them a product description,
+    security rules and automated tests; there can be variants for different kinds of app. Provisional: the
+    list of artifacts, one core with additions, and requirements that grow with the risk. The person is not
+    overwhelmed: sensible defaults, options instead of open questions, and technical matters translated
+    into product language (decided; the detailed rules are provisional). The blueprints themselves are
+    designed when this work starts.*
 
 ## 18. How to build Ruum with a swarm of AI agents
 
