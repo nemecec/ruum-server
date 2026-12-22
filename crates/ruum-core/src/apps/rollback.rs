@@ -82,7 +82,7 @@ use crate::ids::{NodeId, PrincipalId, TenantId};
 use crate::issues::{IssueSource, PlatformIssue};
 use crate::runtime::{
     Environment as RuntimeEnv, ExitReason, ExitStatus, Health, InstanceId, InstanceState,
-    WorkloadIdentity,
+    InstanceStatus, WorkloadIdentity,
 };
 use crate::services::Services;
 use serde_json::{Map, Value};
@@ -502,21 +502,13 @@ async fn live_instance(services: &Services, watch: &RollbackWatch) -> Result<Opt
     Ok(ids.pop())
 }
 
-/// Checks runtime crashes (exits the app caused, [`is_app_crash`]) and failed health checks
-/// (`Health::Unhealthy`) directly from the authoritative [`crate::runtime::RuntimeDriver`].
-/// A failed read is an error: the watch is tried again and never passes without a reading.
-async fn check_runtime_signals(
+/// The driver's status of the instance `id` when it is one of the watched live deployment;
+/// `None` when the driver does not know it (any more), or it is another deployment's.
+async fn watched_status(
     services: &Services,
     watch: &RollbackWatch,
-    live_dep: &DeploymentRow,
-    cfg: &AutoRollbackConfig,
-) -> Result<Option<RollbackTrigger>> {
-    if !super::sandboxes::is_sandbox(live_dep.manifest.as_ref()) {
-        return Ok(None);
-    }
-    let Some(id) = live_instance(services, watch).await? else {
-        return Ok(None);
-    };
+    id: InstanceId,
+) -> Result<Option<InstanceStatus>> {
     let st = match services
         .apps
         .deps()
@@ -529,31 +521,85 @@ async fn check_runtime_signals(
         Err(crate::runtime::RuntimeError::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(runtime_unreadable(e.code())),
     };
-    if st.identity.tenant != watch.tenant_id
-        || st.identity.app != watch.app_node_id
-        || st.identity.deployment != watch.deployment_id
-        || st.identity.environment != RuntimeEnv::Live
-    {
+    let ours = st.identity.tenant == watch.tenant_id
+        && st.identity.app == watch.app_node_id
+        && st.identity.deployment == watch.deployment_id
+        && st.identity.environment == RuntimeEnv::Live;
+    Ok(ours.then_some(st))
+}
+
+/// Counts the crash of `instance` for `watch`, once per instance; the crashes so far.
+async fn count_crash(
+    services: &Services,
+    watch: &mut RollbackWatch,
+    instance: Uuid,
+) -> Result<i32> {
+    let crashes = if watch.last_crashed_instance == Some(instance) {
+        watch.crash_count.max(1)
+    } else {
+        watch.crash_count.saturating_add(1)
+    };
+    services
+        .apps
+        .store()
+        .update_rollback_watch_signals(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            crashes,
+            watch.unhealthy_count,
+            Some(instance),
+        )
+        .await?;
+    watch.crash_count = crashes;
+    watch.last_crashed_instance = Some(instance);
+    Ok(crashes)
+}
+
+/// Checks runtime crashes (exits the app caused, [`is_app_crash`]) and failed health checks
+/// (`Health::Unhealthy`) directly from the authoritative [`crate::runtime::RuntimeDriver`].
+/// A failed read is an error: the watch is tried again and never passes without a reading.
+async fn check_runtime_signals(
+    services: &Services,
+    watch: &RollbackWatch,
+    live_dep: &DeploymentRow,
+    cfg: &AutoRollbackConfig,
+) -> Result<Option<RollbackTrigger>> {
+    if !super::sandboxes::is_sandbox(live_dep.manifest.as_ref()) {
         return Ok(None);
     }
     let store = services.apps.store();
+    let live = live_instance(services, watch).await?;
+    let mut watch = watch.clone();
+    // A crashed instance is replaced at the next request (card SANDBOX-2), so the slot does not
+    // name it any more when the watcher looks: the slot keeps the last one, and the driver
+    // still knows how it ended. Only a crash since the publish counts. An instance of the slot
+    // that this watch counted already is newer than that one.
+    if let Some((id, at)) = store
+        .last_sandbox_crash(watch.tenant_id, watch.deployment_id, Environment::Live)
+        .await?
+        && at >= watch.published_at
+        && live.map(|l| l.0) != Some(id)
+        && (watch.last_crashed_instance.is_none()
+            || watch.last_crashed_instance != live.map(|l| l.0))
+        && let Some(st) = watched_status(services, &watch, InstanceId(id)).await?
+        && let InstanceState::Exited(exit) = st.state
+        && is_app_crash(exit)
+    {
+        let crashes = count_crash(services, &mut watch, id).await?;
+        if crashes >= cfg.crash_threshold.max(1) {
+            return Ok(Some(RollbackTrigger::CrashLoop { exit, crashes }));
+        }
+    }
+    let Some(id) = live else {
+        return Ok(None);
+    };
+    let Some(st) = watched_status(services, &watch, id).await? else {
+        return Ok(None);
+    };
     match st.state {
         InstanceState::Exited(exit) if is_app_crash(exit) => {
-            let crashes = if watch.last_crashed_instance == Some(id.0) {
-                watch.crash_count.max(1)
-            } else {
-                watch.crash_count.saturating_add(1)
-            };
-            store
-                .update_rollback_watch_signals(
-                    watch.tenant_id,
-                    watch.deployment_id,
-                    watch.claim_token,
-                    crashes,
-                    watch.unhealthy_count,
-                    Some(id.0),
-                )
-                .await?;
+            let crashes = count_crash(services, &mut watch, id.0).await?;
             if crashes >= cfg.crash_threshold.max(1) {
                 return Ok(Some(RollbackTrigger::CrashLoop { exit, crashes }));
             }

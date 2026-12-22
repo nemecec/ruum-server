@@ -2395,6 +2395,190 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
     assert_eq!(s.sandbox_slot(a, d, env).await.unwrap(), None);
 }
 
+/// Card SANDBOX-2 (RUNTIME-2): the restarts of a slot whose instance ended by itself. The first
+/// crash is replaced at once, the next one after the policy's wait; an end that the platform
+/// caused does not wait for the crashes before it and counts none; asked again for the same
+/// instance the answer stays; the state survives every other change of the slot, stays in its
+/// tenant and goes with the deployment.
+pub(crate) async fn sandbox_restarts_back_off(h: &dyn Harness) {
+    use std::time::Duration;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let ca = ctx(a, ua);
+    s.insert_app(&ca, app(n, &unique("restarts")))
+        .await
+        .unwrap()
+        .unwrap();
+    let d = s
+        .insert_deployment(
+            &ca,
+            deployment(n, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    let env = Environment::Preview;
+    let hour = Duration::from_secs(3600);
+    // Waits that never pass in this test, and waits that always have.
+    let slow = RestartPolicy {
+        crash: [hour; 4],
+        platform: hour,
+        quiet: hour * 2,
+    };
+    let fast = RestartPolicy {
+        crash: [Duration::ZERO; 4],
+        platform: Duration::ZERO,
+        quiet: hour,
+    };
+    // Replaces the slot's instance as the directory does; the new one.
+    let replace = |old: Option<Uuid>| {
+        let s = h.store();
+        async move {
+            let c = SlotClaim {
+                pending: Uuid::now_v7(),
+                token: Uuid::now_v7(),
+                lease: Duration::from_secs(60),
+                replaces: old,
+                abandoned: None,
+            };
+            assert_eq!(s.claim_sandbox_slot(a, d, env, c).await.unwrap(), None);
+            assert!(
+                s.end_sandbox_start(a, d, env, c.token, Some(c.pending), None)
+                    .await
+                    .unwrap()
+            );
+            c.pending
+        }
+    };
+    // No slot: nothing to wait for.
+    assert!(
+        s.admit_sandbox_restart(a, d, env, Uuid::now_v7(), true, slow)
+            .await
+            .unwrap()
+    );
+    let first = replace(None).await;
+    assert_eq!(s.last_sandbox_crash(a, d, env).await.unwrap(), None);
+    // The first crash is replaced at once, and the answer stays for that instance.
+    for _ in 0..2 {
+        assert!(
+            s.admit_sandbox_restart(a, d, env, first, true, slow)
+                .await
+                .unwrap()
+        );
+    }
+    let crash = s.last_sandbox_crash(a, d, env).await.unwrap();
+    assert_eq!(crash.map(|c| c.0), Some(first));
+    // The next instance crashes: not yet.
+    let second = replace(Some(first)).await;
+    assert!(
+        !s.admit_sandbox_restart(a, d, env, second, true, slow)
+            .await
+            .unwrap(),
+        "the second crash waits"
+    );
+    assert!(
+        !s.admit_sandbox_restart(a, d, env, second, false, slow)
+            .await
+            .unwrap(),
+        "a platform end waits its own short time"
+    );
+    assert_eq!(
+        s.last_sandbox_crash(a, d, env).await.unwrap().map(|c| c.0),
+        Some(first),
+        "a refused restart records nothing"
+    );
+    // Another tenant reads and changes nothing.
+    assert_eq!(s.last_sandbox_crash(b, d, env).await.unwrap(), None);
+    s.admit_sandbox_restart(b, d, env, second, true, fast)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.last_sandbox_crash(a, d, env).await.unwrap().map(|c| c.0),
+        Some(first)
+    );
+    // An instance the slot does not name (any more): the claim decides.
+    assert!(
+        s.admit_sandbox_restart(a, d, env, first, true, slow)
+            .await
+            .unwrap()
+    );
+    // An end that the platform caused goes on past the crash's wait and is no crash.
+    let platform = RestartPolicy {
+        platform: Duration::ZERO,
+        ..slow
+    };
+    assert!(
+        s.admit_sandbox_restart(a, d, env, second, false, platform)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.last_sandbox_crash(a, d, env).await.unwrap().map(|c| c.0),
+        Some(first)
+    );
+    let third = replace(Some(second)).await;
+    // The count of crashes in a row is still one: the wait after it holds.
+    assert!(
+        !s.admit_sandbox_restart(a, d, env, third, true, slow)
+            .await
+            .unwrap()
+    );
+    // A cleared slot and a registration keep the state.
+    assert!(s.clear_sandbox_instance(a, d, env, third).await.unwrap());
+    let put = Uuid::now_v7();
+    s.put_sandbox_instance(a, d, env, put, None).await.unwrap();
+    assert!(
+        !s.admit_sandbox_restart(a, d, env, put, true, slow)
+            .await
+            .unwrap()
+    );
+    // Two at once for one crash: both may go on, and it counts once.
+    let (x, y) = tokio::join!(
+        s.admit_sandbox_restart(a, d, env, put, true, fast),
+        s.admit_sandbox_restart(a, d, env, put, true, fast)
+    );
+    assert!(x.unwrap() && y.unwrap());
+    let last = replace(Some(put)).await;
+    let after_two = RestartPolicy {
+        crash: [Duration::ZERO, hour, Duration::ZERO, Duration::ZERO],
+        ..fast
+    };
+    assert!(
+        !s.admit_sandbox_restart(a, d, env, last, true, after_two)
+            .await
+            .unwrap(),
+        "two crashes in a row, not three"
+    );
+    s.remove_app(a, n).await.unwrap();
+    assert_eq!(s.last_sandbox_crash(a, d, env).await.unwrap(), None);
+}
+
+/// The steps of [`RestartPolicy`] with its default numbers.
+#[test]
+fn the_restart_backoff_follows_its_steps() {
+    use std::time::Duration;
+    let p = RestartPolicy::default();
+    let s = Duration::from_secs;
+    assert_eq!(p.step(None, true), Some(1), "the first crash: at once");
+    assert_eq!(p.step(None, false), Some(0));
+    for (crashes, wait) in [(1, 10), (2, 30), (3, 120), (4, 300), (9, 300)] {
+        assert_eq!(
+            p.step(Some((crashes, s(wait - 1))), true),
+            None,
+            "{crashes}"
+        );
+        assert_eq!(p.step(Some((crashes, s(wait))), true), Some(crashes + 1));
+    }
+    // A platform end waits only its own time and keeps the count; quiet time clears it.
+    assert_eq!(p.step(Some((4, s(4))), false), None);
+    assert_eq!(p.step(Some((4, s(5))), false), Some(4));
+    assert_eq!(p.step(Some((0, s(0))), true), Some(1));
+    assert_eq!(p.step(Some((4, s(600))), true), Some(1));
+    assert_eq!(p.step(Some((4, s(600))), false), Some(0));
+}
+
 /// Card LIM-1: the workspace limits. A sandbox slot counts while its `active_until` runs or a
 /// start holds a live lease; an admission under the limit counts the slot, one at the limit
 /// changes nothing; the slot's own key never counts against itself; idle, a start that made
@@ -4230,6 +4414,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     image_digests_are_set_once_by_their_tenant(h).await;
     image_deployments_say_what_must_stay(h).await;
     sandbox_slots_follow_their_rules(h).await;
+    sandbox_restarts_back_off(h).await;
     workspace_limits_count_only_their_tenant(h).await;
     sandbox_claims_take_their_place_with_the_claim(h).await;
     former_addresses_stay_in_their_tenant(h).await;
@@ -7207,6 +7392,7 @@ pub(crate) mod tests {
             "typed_nodes",
             "versions",
             "nodes",
+            "sandbox_slots",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "alter table {table} no force row level security"
@@ -7220,6 +7406,7 @@ pub(crate) mod tests {
             pool,
         };
         apps_stay_in_their_tenant(&h).await;
+        sandbox_restarts_back_off(&h).await;
         used_slugs_are_never_given_again(&h).await;
         former_addresses_stay_in_their_tenant(&h).await;
         deployments_stay_in_their_tenant(&h).await;

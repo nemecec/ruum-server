@@ -234,6 +234,14 @@ pub struct Fake {
     /// I620-16).
     #[allow(clippy::type_complexity)]
     pub edit_created_config_map_once: Mutex<Option<Box<dyn FnOnce(&mut Value) + Send>>>,
+    /// The next ConfigMap update that changes the record's sealed part waits (after
+    /// [`Fake::put_held`]) until [`Fake::put_release`], then answers this status and writes
+    /// nothing: a slow API server under a launch whose caller goes away (card SANDBOX-2).
+    pub hold_config_map_put_once: Mutex<Option<u16>>,
+    pub put_held: Notify,
+    pub put_release: Notify,
+    /// Every log request answers "waiting to start" (a pod that waits long for its node).
+    pub log_never_ready: AtomicBool,
     /// Told when the held read has its answer (from before any later write).
     pub get_held: Notify,
     /// Lets the held read answer.
@@ -405,6 +413,10 @@ impl Fake {
             fail_config_map_put_once: Mutex::new(None),
             fail_pod_deletes: Mutex::new(0),
             edit_created_config_map_once: Mutex::new(None),
+            hold_config_map_put_once: Mutex::new(None),
+            put_held: Notify::new(),
+            put_release: Notify::new(),
+            log_never_ready: AtomicBool::new(false),
             get_held: Notify::new(),
             get_release: Notify::new(),
         });
@@ -1206,6 +1218,19 @@ async fn object_put(
             "the fake refused this update",
         );
     }
+    let held = if reseals {
+        f.hold_config_map_put_once.lock().unwrap().take()
+    } else {
+        None
+    };
+    if let Some(code) = held {
+        f.put_held.notify_one();
+        f.put_release.notified().await;
+        return status(
+            StatusCode::from_u16(code).unwrap(),
+            "the fake refused this update, late",
+        );
+    }
     let mut o = f.objs.lock().unwrap();
     let Some(cur) = o.cms.get(&key) else {
         return status(StatusCode::NOT_FOUND, "NotFound");
@@ -1403,7 +1428,7 @@ async fn pod_log(
             "container \"app\" in pod is waiting to start: ContainerCreating",
         );
     }
-    if !started {
+    if !started || f.log_never_ready.load(Ordering::SeqCst) {
         return status(
             StatusCode::BAD_REQUEST,
             "container \"app\" in pod is waiting to start: ContainerCreating",

@@ -251,7 +251,17 @@ pub(crate) fn read_record(cm: &Value) -> Option<(Record, String)> {
 /// The SHA-256 (hex) of a record's fixed fields: what the record says the instance is, which no
 /// state change alters. The sealed part carries it, so a record whose fixed fields were changed
 /// (by a writer without the record key) is refused (`docs/STEP3.md` "The sandbox supervisor").
+///
+/// **These bytes never change** (RUNTIME-7): every seal of a running or sleeping instance holds
+/// their digest, so another form ends every sandbox about a minute after a release. A new field
+/// of [`Limits`], [`Route`], [`KindRec`], [`EnvRec`] or [`WorkloadIdentity`] must not be written
+/// here for the records that exist; the golden test holds the form.
 pub(crate) fn fixed_digest(rec: &Record) -> String {
+    hex::encode(Sha256::digest(fixed_bytes(rec)))
+}
+
+/// The bytes of [`fixed_digest`].
+fn fixed_bytes(rec: &Record) -> Vec<u8> {
     #[derive(Serialize)]
     struct Fixed<'a> {
         v: u32,
@@ -277,7 +287,7 @@ pub(crate) fn fixed_digest(rec: &Record) -> String {
         env: &rec.env,
         started_at_ms: rec.started_at_ms,
     };
-    hex::encode(Sha256::digest(serde_json::to_vec(&f).unwrap_or_default()))
+    serde_json::to_vec(&f).unwrap_or_default()
 }
 
 /// Whether an environment name picks what a program runs or loads (`PATH` and the dynamic
@@ -1312,6 +1322,41 @@ mod tests {
         assert!(overhead_refused(&bad));
         bad.runtime_class_overhead = BTreeMap::from([("memory".into(), "lots".into())]);
         assert!(overhead_refused(&bad));
+    }
+
+    /// RUNTIME-7 (card SANDBOX-2): the form of the fixed fields and its digest, as text. When this
+    /// test fails, a type changed its form and every seal that exists would stop to match: every
+    /// running sandbox would end and every sleeping one could not wake. Do not write a new value
+    /// here; keep the old form for the records that have it.
+    #[test]
+    fn the_fixed_fields_keep_their_form() {
+        let rec: Record = serde_json::from_value(json!({
+            "v": 1, "instance": "0190f0f0-0000-7000-8000-00000000c0de",
+            "identity": {
+                "tenant": "0190f0f0-0000-7000-8000-000000000001",
+                "app": "0190f0f0-0000-7000-8000-000000000002",
+                "deployment": "0190f0f0-0000-7000-8000-000000000003",
+                "environment": "live",
+            },
+            "kind": { "kind": "service", "port": 8080,
+                "health": { "path": "/healthz", "interval_ms": 5000, "failure_threshold": 3 },
+                "idle_timeout_ms": 900000 },
+            "routes": ["internal_gateway", "egress_proxy"],
+            "limits": { "cpu_millis": 250, "memory_bytes": 268435456, "disk_bytes": 67108864 },
+            "image": "r/ruum/t/a@sha256:00", "command": ["node", "server.js"],
+            "env": [{ "name": "MODE", "value": "x" }, { "name": "API_KEY" }],
+            "started_at_ms": 1, "state": { "state": "running" }, "run": 4,
+            "run_started_ms": 2, "last_touch_ms": 3,
+        }))
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(fixed_bytes(&rec)).unwrap(),
+            r#"{"v":1,"instance":"0190f0f0-0000-7000-8000-00000000c0de","identity":{"tenant":"0190f0f0-0000-7000-8000-000000000001","app":"0190f0f0-0000-7000-8000-000000000002","deployment":"0190f0f0-0000-7000-8000-000000000003","environment":"live"},"kind":{"kind":"service","port":8080,"health":{"path":"/healthz","interval_ms":5000,"failure_threshold":3},"idle_timeout_ms":900000},"routes":["internal_gateway","egress_proxy"],"limits":{"cpu_millis":250,"memory_bytes":268435456,"disk_bytes":67108864},"image":"r/ruum/t/a@sha256:00","command":["node","server.js"],"env":[{"name":"MODE","value":"x"},{"name":"API_KEY","value":null}],"started_at_ms":1}"#
+        );
+        assert_eq!(
+            fixed_digest(&rec),
+            "041663c72755b6e536c887e3940aaf2fbf95df168b69b721b525725c3d6a5b4b"
+        );
     }
 
     /// The pod holds no secret value, takes values from no Secret, and the digest of the fixed
