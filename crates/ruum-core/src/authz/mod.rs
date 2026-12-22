@@ -19,6 +19,7 @@
 pub mod memory;
 pub mod outbox;
 pub mod schema;
+pub mod schema_version;
 pub mod spicedb;
 pub mod tuples;
 

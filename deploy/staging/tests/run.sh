@@ -77,6 +77,8 @@
 #   (tests/first-sandbox.sh);
 # - (card I6-15) ops/one-pod-check.sh: one pod per app deployment and environment, ending pods
 #   not counted, a failed read fails closed, with a fake kubectl (tests/one-pod.sh);
+# - (card OPS-9) a changed Secret or CA restarts what reads it, the alarm before the Postgres CA
+#   ends, the renewal of Zitadel's token, the restore test, pinned actions (tests/ops9.sh);
 # - (card RT-DEPLOY) ops/runtime-api-check.sh: the sandbox found by the app's identity only, the
 #   copied-token check with its pipe status and log line, the binding check with forged Hosts,
 #   with a fake kubectl and curl (tests/runtime-api-check.sh);
@@ -185,6 +187,24 @@ expect 0 "accepts replacing the firewall with --allow-replace" bash "$cp" "$TMP/
 expect 3 "refuses replacing a server" bash "$cp" "$(mutate srvrep '(.resource_changes[] | select(.address == "hcloud_server.node[\"stg-1\"]") | .change) |= (.actions = ["create","delete"] | .before = (.after + {"id":"111"}))')"
 expect 3 "refuses deleting a server" bash "$cp" "$(mutate srvdel '(.resource_changes[] | select(.address == "hcloud_server.node[\"stg-3\"]") | .change) |= (.actions = ["delete"] | .before = (.after + {"id":"113"}) | .after = null)')"
 expect 0 "accepts deleting a server with --allow-delete (the destroy plan)" bash "$cp" "$TMP/srvdel.json" --allow-delete
+# Card OPS-9 (OPS-5): no resource that holds data or keys goes in a normal plan, whatever its type.
+gone() { # gone <type>: the changes of the type become deletes
+  printf '(.resource_changes[] | select(.type == "%s") | .change) |= (.actions = ["delete"] | .before = .after | .after = null)' "$1"
+}
+swapped() { # swapped <type>: they become replaces
+  printf '(.resource_changes[] | select(.type == "%s") | .change) |= (.actions = ["delete","create"] | .before = .after)' "$1"
+}
+for t in minio_s3_bucket talos_machine_secrets terraform_data hcloud_network hcloud_load_balancer hcloud_primary_ip; do
+  expect 3 "refuses deleting $t" bash "$cp" "$(mutate "del-$t" "$(gone "$t")")"
+  grep -qF 'only the destroy plan deletes it' "$TMP/out" || bad "deleting $t: refused for another reason"
+  expect 0 "accepts deleting $t with --allow-delete (the destroy plan)" bash "$cp" "$TMP/del-$t.json" --allow-delete
+  expect 3 "refuses replacing $t" bash "$cp" "$(mutate "rep-$t" "$(swapped "$t")")"
+done
+for t in minio_s3_bucket talos_machine_secrets terraform_data; do
+  expect 3 "refuses replacing $t also with --allow-replace" bash "$cp" "$TMP/rep-$t.json" --allow-replace
+  grep -qF 'no option lets this through' "$TMP/out" || bad "replacing $t with --allow-replace: refused for another reason"
+done
+expect 0 "accepts replacing the load balancer service (it holds nothing)" bash "$cp" "$(mutate rep-lbs "$(swapped hcloud_load_balancer_service)")"
 ATT='{"address":"hcloud_firewall_attachment.x","mode":"managed","type":"hcloud_firewall_attachment","change":{"actions":["create"],"before":null,"after":ATTAFTER,"after_unknown":{"id":true,"firewall_id":true}}}'
 expect 3 "refuses a firewall attachment to the build server" bash "$cp" "$(mutate attbb ".resource_changes += [${ATT/ATTAFTER/{\"server_ids\":[99999],\"label_selectors\":null}}]")"
 expect 3 "refuses a firewall attachment to a server outside the plan" bash "$cp" "$(mutate attout ".resource_changes += [${ATT/ATTAFTER/{\"server_ids\":[4242],\"label_selectors\":null}}]")"
@@ -1114,7 +1134,7 @@ FK
   # before the card), restarts a running registry then, and gives only the server its password.
   grep -qF 'htpasswd -nbB -C 10 ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD"' "$STG/k8s/apply.sh" &&
     grep -qF "! grep -q '^ruum-sweep:' <<<\"\$htpasswd_now\"" "$STG/k8s/apply.sh" &&
-    grep -qF 'rollout restart deployment/ruum-registry' "$STG/k8s/apply.sh" &&
+    grep -qF 'RUUM_SECRET_READERS=(ruum-registry/ruum-registry ' "$STG/ops/secret-readers.sh" &&
     grep -qF "printf 'sweep-password=%s\\n' \"\$STG_REGISTRY_SWEEP_PASSWORD\" | secret ruum ruum-registry-sweep" "$STG/k8s/apply.sh" &&
     ok "apply.sh makes the sweep user of the registry and its Secret ruum/ruum-registry-sweep (REG-CAP)" ||
     bad "apply.sh does not make the sweep user of the registry (REG-CAP)"
@@ -3240,6 +3260,9 @@ grep -qF '/netpol-isolation.sh"' "$STG/ops/netpol-probe.sh" && grep -qxF '      
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"
 bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh failed (above)"
+# Card OPS-9: restarts after a changed Secret or CA, Zitadel's token, the restore test, the workflows.
+echo "== card OPS-9"
+bash "$HERE/ops9.sh" || bad "ops9: tests/ops9.sh failed (above)"
 # Card I6-15: one pod per app deployment across the server replicas (ops/one-pod-check.sh).
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"

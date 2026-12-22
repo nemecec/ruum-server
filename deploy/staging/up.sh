@@ -145,7 +145,7 @@ if [[ "$access" == create || "$access" == bootstrap || "$access" == setup ]]; th
 fi
 stg_log "admin tunnel over the build server (the Talos resources of OpenTofu and the kubeconfig use it)"
 stg_tunnel_up
-stg_log "apply: snapshot, OpenTofu (exact reviewed plan), user_data check, talosconfig"
+stg_log "apply: snapshot, OpenTofu (a new plan, checked by check-plan.sh, then exactly that plan), user_data check, talosconfig"
 stg_secret_stream "${STG_NAMES_TOFU[@]}" | stg_run rw apply
 stg_audit apply "tofu ok"
 if [[ "$STG_TUNNEL_NO_KUBE_CHECK" == 1 ]]; then

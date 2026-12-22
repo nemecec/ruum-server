@@ -66,6 +66,9 @@ kubectl "${kc[@]}" get svc -A --no-headers 2>&1 | awk '$3 != "ClusterIP"' | sed 
 echo "== CNPG"
 kubectl "${kc[@]}" -n data get cluster pg -o jsonpath='  phase: {.status.phase}; primary: {.status.currentPrimary}; last backup: {.status.lastSuccessfulBackup}{"\n"}' 2>&1
 kubectl "${kc[@]}" -n data get backups --sort-by=.metadata.creationTimestamp 2>&1 | tail -3 | sed 's/^/  /'
+# Card OPS-9: only a run of ops/restore-test.sh that passed every check writes this record.
+tested="$(kubectl "${kc[@]}" -n data get configmap restore-test -o jsonpath='{.data.passed} ({.data.generation})' 2>/dev/null | ruum_printable)" || tested=""
+echo "  restore test: ${tested:-NOT TESTED (no passed run on record; ops/restore-test.sh)}"
 echo "== Deployed commit"
 kubectl "${kc[@]}" -n ruum get configmap ruum-release -o jsonpath='  {.data.commit}{"\n"}' 2>&1
 echo "== Deploy controller (backlog O-34) and the last release requests"
@@ -97,6 +100,19 @@ if [[ "${1:-}" == --checks ]]; then
     fi
   else
     echo "  SKIP: no admin kubeconfig (the deployer may not exec into pods)"
+  fi
+  # Card OPS-9: before the Zitadel check, whose exit status is this script's (keep it last).
+  echo "== The Postgres CA and the Secrets that running pods read"
+  if [[ -s "${KUBECONFIG_FILE:-}" ]]; then
+    k() { kubectl "${kc[@]}" "$@"; }
+    # shellcheck source=secret-readers.sh
+    . "$HERE/secret-readers.sh"
+    # A check that crashed prints no FAIL, so its missing end is one (release.sh looks for FAIL).
+    checks="$({ ruum_check_pg_ca; ruum_check_secret_readers; echo end; } 2>&1 | ruum_printable)"
+    sed -e '/^end$/d' -e 's/^/  /' <<<"$checks"
+    [[ "$(tail -n 1 <<<"$checks")" == end ]] || echo "  FAIL: the checks of the CA and the Secrets did not finish"
+  else
+    echo "  SKIP: no admin kubeconfig (the deployer may not read Secrets)"
   fi
   echo "== Zitadel drift"
   bash "$HERE/zitadel-bootstrap.sh" check 2>&1 | sed 's/^/  /'

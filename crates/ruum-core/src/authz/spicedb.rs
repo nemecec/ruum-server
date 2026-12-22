@@ -114,7 +114,7 @@ fn has_permission(v: &Value) -> Result<bool> {
 }
 
 impl SpiceDbAuthz {
-    /// A client. It does not talk to SpiceDB yet; call [`SpiceDbAuthz::write_schema`] at start.
+    /// A client. It does not talk to SpiceDB yet.
     pub fn new(config: SpiceDbConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -128,8 +128,10 @@ impl SpiceDbAuthz {
         })
     }
 
-    /// A client that has written the contract schema (`contracts/authz/schema.zed`). The server
-    /// calls this at start.
+    /// A client that has written the contract schema (`contracts/authz/schema.zed`), whatever
+    /// SpiceDB held before: for the tests. The server writes it through
+    /// [`super::schema_version::write_unless_newer`], so an older release never replaces a newer
+    /// schema (card OPS-9).
     pub async fn connect(config: SpiceDbConfig) -> Result<Self> {
         let s = Self::new(config)?;
         s.write_schema(CONTRACT_SCHEMA).await?;

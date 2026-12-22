@@ -21,7 +21,8 @@ A breaking API change fails `contracts`. A contract pull request that a person a
 label `contract-change`; then the diff step is skipped (design section 18.1).
 
 `.github/workflows/nightly.yml` runs the mutation check (with a Postgres service), a progress run of the suites with
-`RUUM_REQUIRE_IMPLEMENTED=1`, and placeholders for the staging e2e suite and the restore test.
+`RUUM_REQUIRE_IMPLEMENTED=1`, and a placeholder for the staging e2e suite. The restore test of the backups runs from the Mac
+(`deploy/staging/ops/restore-test.sh`); `status.sh` shows its last passed run, or `NOT TESTED`.
 
 ## Run the checks on your machine
 

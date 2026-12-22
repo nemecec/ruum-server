@@ -168,7 +168,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `deploy/staging/tool.sh COMMAND...` | One command in the tools container (kubectl, talosctl, helm, the `ops/` scripts below). `--port N` publishes a port on `127.0.0.1` of the Mac. |
 | `deploy/staging/tools-image.sh [build \| clean]` | Builds or removes the tools image (the steps build it when it is missing). |
 | `tool.sh bash deploy/staging/ops/upgrade-talos.sh [--check]`, `... ops/upgrade-k8s.sh` | Upgrades, one node at a time, after a version or schematic change in `versions.env`; `--check` only reports each node's version, schematic and extensions. |
-| `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster. |
+| `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster: a marker of this run, the migrations, exact row counts, the content of the journal, and five chunks of the blob copy are compared with the live data ("Restore test"). `status.sh` shows its last passed run, or `NOT TESTED`. |
 | `tool.sh bash deploy/staging/ops/check-capacity.sh` | The N-1 sizing rule (below). |
 | `ops/check-backup.sh` | Bring-up check (`up.sh --apply` runs it after the platform): a forced WAL switch is archived into the COMPLIANCE-locked bucket and an on-demand base backup completes (code review F-7). |
 
@@ -238,6 +238,49 @@ the whole cluster can read Zitadel's data.
 
 Backups: HTTPS in transit. At rest, CNPG backups have only Scaleway's provider-side encryption;
 the blob copy is encrypted by rclone crypt with a key that lives off the cluster.
+
+### Changing a secret
+
+Change the value in `secrets.env`, then run the platform step (`secrets-push.sh platform`). After it
+wrote every Secret, `k8s/apply.sh` restarts the deployments whose Secrets changed, one after the
+other, and waits for each (`ops/secret-readers.sh`, card OPS-9). Each Deployment records the Secret
+versions that its pods started with (the annotation `ruum.space/read-secrets`; versions, no values).
+`status.sh --checks` prints FAIL when a Secret is newer than the pods that read it, and a NOTE for a
+Deployment that is newer than the last platform step (it has no record yet).
+
+| Secret | What to know |
+|---|---|
+| Database passwords (`STG_PG_*`) | CNPG changes the role at once; new connections of the old pods fail until their restart, a few minutes |
+| `STG_SPICEDB_PRESHARED_KEY` | SpiceDB restarts right before ruum-server; permission checks fail in between |
+| `STG_GATEWAY_TOKEN_KEY`, `STG_RUUM_WORKLOAD_TOKEN_KEY` | rotated with an overlap (card RT-SEC) |
+| Registry passwords (`STG_REGISTRY_*`) | delete the Secret `ruum-registry/ruum-registry-auth` first. The pull password is also in the nodes' Talos configuration: run `up.sh --apply` too |
+| `STG_NATS_RUUM_PASSWORD` | not restarted by the step, and nothing uses NATS yet: `tool.sh kubectl -n nats rollout restart statefulset/nats` |
+| Google, Microsoft | `ops/zitadel-bootstrap.sh apply` (through `up.sh --apply`); a refused update stops it |
+| **Never**: `STG_RUUM_LOCAL_KEK`, `STG_ZITADEL_MASTERKEY`, `STG_RCLONE_CRYPT_PASSWORD`, `STG_RCLONE_CRYPT_SALT` | what they encrypt becomes unreadable |
+
+### The Postgres CA
+
+The CNPG operator makes the CA of the database (`data/pg-ca`) for 90 days and renews it 30 days before
+its end (`k8s/values/cnpg.yaml`). The platform step copies it to `authz`, `auth` and `ruum` and restarts
+its readers: SpiceDB and Zitadel read it only at their start. So one platform step must run in the
+30 days before the end. `status.sh --checks` prints FAIL 14 days before it, and when a copy differs.
+To repair: run the platform step. If `data/pg-ca` itself was not renewed, look at the operator's log
+(`tool.sh kubectl -n cnpg-system logs -l app.kubernetes.io/name=cloudnative-pg`).
+
+### Zitadel's administrator
+
+The machine user `iam-admin` is the only administrator. Its token (`auth/iam-admin-pat`) lasts 90 days.
+Each platform step renews it when less than 45 days are left (`ops/zitadel-bootstrap.sh renew-if-due`);
+`status.sh --checks` prints FAIL below 30 days. By hand: `deploy/staging/tool.sh bash
+deploy/staging/ops/zitadel-bootstrap.sh renew`. After its end no renewal is possible. The machine key
+that Zitadel made with the first token is not used and ends by itself.
+
+### Restore test
+
+Run it monthly and before the first real user. It writes one marker row into the live database (the
+schema `ruum_ops`), and deletes its temporary cluster `data/pg-restore` at the end. Every difference and
+every check that could not run is a failure. It does not restore files: no script copies
+`ruum-staging-blobs-copy` back into a bucket yet.
 
 ## Email
 
