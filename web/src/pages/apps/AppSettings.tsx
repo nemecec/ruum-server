@@ -368,7 +368,8 @@ function granteeName(g: RoleGrant, space: string): string {
     case 'user':
       return g.grantee.display_name || g.grantee.email || t('apps.roles.someone')
     case 'email':
-      return g.grantee.email
+      // The server leaves the address out for a caller who may not see it.
+      return g.grantee.email || t('apps.roles.someone')
     case 'tenant_members':
       return t('apps.roles.everyone', { space })
   }
@@ -489,13 +490,18 @@ function RolesCard({ app }: { app: App }) {
                                       try {
                                         await removeRoleGrant(app.node.id, g.id)
                                         const whoText = granteeName(g, tenant.name)
-                                        toast(t('apps.roles.removed', { role: r.name, who: whoText }), {
-                                          undo: async () => {
-                                            await addRoleGrant(app.node.id, r.name, g.grantee)
-                                            roles.reload()
-                                            return t('apps.roles.given', { role: r.name, who: whoText })
-                                          },
-                                        })
+                                        const back = g.grantee
+                                        // Without the address (the server hides it from some callers) there is
+                                        // nobody to give the role back to.
+                                        const undo =
+                                          back.type === 'email' && !back.email
+                                            ? undefined
+                                            : async () => {
+                                                await addRoleGrant(app.node.id, r.name, back as Schemas['Grantee'])
+                                                roles.reload()
+                                                return t('apps.roles.given', { role: r.name, who: whoText })
+                                              }
+                                        toast(t('apps.roles.removed', { role: r.name, who: whoText }), undo && { undo })
                                         roles.reload()
                                       } catch (err) {
                                         setError(err)

@@ -226,6 +226,8 @@ assertions:
     - node:signed_in_db#read_public_schema@user:stranger
     # An app that anyone signed in may use (card PRIV-1): public_user gives use only.
     - node:open_app#use@user:stranger
+    # Every way to see a node but its own `viewer` relation (card PRIV-1).
+    - node:signed_in_item#view_above@user:mari
   assertFalse:
     - node:projects#view@user:jaan
     - node:plan#manage@user:jaan
@@ -321,6 +323,7 @@ assertions:
     - node:projects#view@anonymous:any
     - node:projects#view@user:stranger
     - node:signed_in_item#view@anonymous:any
+    - node:signed_in_item#view_above@user:stranger
     - node:private_sibling#view@anonymous:any
     - node:private_sibling#view@user:stranger
     # public_user (card PRIV-1) never grants view, and never flows to another node.

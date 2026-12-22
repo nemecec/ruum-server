@@ -219,6 +219,7 @@ pub async fn run_all(engine: &dyn DatabaseEngine) {
     drop_database(engine).await;
     isolation(engine).await;
     catalog(engine).await;
+    view_definitions(engine).await;
     read_only_query(engine).await;
     write(engine).await;
     timeout(engine).await;
@@ -394,6 +395,56 @@ pub async fn isolation(engine: &dyn DatabaseEngine) {
     }
     assert_eq!(engine.catalog(f.db()).await.unwrap(), before);
     assert_eq!(f.user_names(f.db()).await, ["Ann", "Bob", "Cid"]);
+}
+
+/// The definitions of the named views and of what they read, never more than the limits.
+pub async fn view_definitions(engine: &dyn DatabaseEngine) {
+    let f = Fixture::new(engine).await;
+    let long = "x".repeat(20_000);
+    f.migrate(&format!(
+        "CREATE TABLE teams (id integer PRIMARY KEY, name text NOT NULL);
+         CREATE VIEW base AS SELECT id, name FROM teams;
+         CREATE VIEW middle AS SELECT id, name AS label FROM base;
+         CREATE VIEW top AS SELECT label FROM middle;
+         CREATE VIEW alone AS SELECT id FROM teams;
+         CREATE VIEW large AS SELECT id FROM teams WHERE name <> '{long}';"
+    ))
+    .await
+    .expect("migration");
+    let limits = ViewLimits {
+        views: 3,
+        bytes: 10_000,
+    };
+    let read = async |names: &[&str], limits: ViewLimits| {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        let mut views = engine
+            .view_definitions(f.db(), &names, limits)
+            .await
+            .expect("view_definitions");
+        views.sort_by(|a, b| a.name.cmp(&b.name));
+        views
+    };
+    let names = |v: &[ViewDefinition]| v.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
+    let unread = |n: &str| vec![ViewDefinition::unread(n.to_string())];
+
+    let views = read(&["top", "teams", "missing"], limits).await;
+    assert_eq!(names(&views), ["base", "middle", "top"], "and no other");
+    assert_eq!(views[1].columns, ["id", "label"]);
+    assert!(views.iter().all(|v| v.sql.contains("SELECT")));
+    assert!(read(&["teams"], limits).await.is_empty(), "no view");
+    assert!(read(&[], limits).await.is_empty());
+
+    // Over a limit: the named views only, and nothing of them.
+    let two = ViewLimits { views: 2, ..limits };
+    assert_eq!(read(&["top"], two).await, unread("top"));
+    assert_eq!(read(&["large"], limits).await, unread("large"));
+    let small = ViewLimits {
+        bytes: 60,
+        ..limits
+    };
+    assert_eq!(read(&["top"], small).await, unread("top"));
+    // A large view that is not asked for costs nothing.
+    assert_eq!(names(&read(&["alone"], limits).await), ["alone"]);
 }
 
 /// The catalog shows tables, views, columns, keys; no Ruum object.

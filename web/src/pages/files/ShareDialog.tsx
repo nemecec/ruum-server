@@ -64,7 +64,7 @@ function rememberGrantEmail(grantId: string, email: string) {
 }
 
 /** The name of a grantee, never an ID. */
-function granteeName(g: Schemas['Grantee'], names: Names, spaceName: string, grantId?: string): string {
+function granteeName(g: Schemas['ShownGrantee'], names: Names, spaceName: string, grantId?: string): string {
   switch (g.type) {
     case 'user': {
       const person = names.person(g.id)
@@ -79,7 +79,7 @@ function granteeName(g: Schemas['Grantee'], names: Names, spaceName: string, gra
 }
 
 /** The second line of a grantee: the email under a name, or "Invited, not joined yet". */
-function granteeDetail(g: Schemas['Grantee'], names: Names, grantId: string): string | null {
+function granteeDetail(g: Schemas['ShownGrantee'], names: Names, grantId: string): string | null {
   if (g.type === 'email') return t('share.invitedNotJoined')
   if (g.type === 'user') {
     const email = g.email ?? names.person(g.id)?.email ?? grantEmails()[grantId]

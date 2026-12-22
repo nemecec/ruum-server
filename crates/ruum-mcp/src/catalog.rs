@@ -140,6 +140,51 @@ impl Catalog {
 mod tests {
     use super::Catalog;
 
+    /// The two directions of a grantee by email (review of PRIV-1): a request needs the address, an
+    /// answer may leave it out.
+    #[test]
+    fn a_grantee_by_email_needs_the_address_in_requests_only() {
+        /// The variants of a grantee by email anywhere in a schema.
+        fn by_email<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+            if v["properties"]["type"]["const"] == "email" {
+                out.push(v);
+            }
+            match v {
+                serde_json::Value::Object(o) => o.values().for_each(|v| by_email(v, out)),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| by_email(v, out)),
+                _ => {}
+            }
+        }
+        let c: serde_json::Value = serde_json::from_str(super::TOOLS_JSON).unwrap();
+        for name in [
+            "add_grant",
+            "add_app_role_grant",
+            "create_project_from_template",
+        ] {
+            let tools = c["tools"].as_array().unwrap();
+            let tool = tools.iter().find(|t| t["name"] == name).expect(name);
+            let mut found = Vec::new();
+            by_email(&tool["input_schema"], &mut found);
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(
+                found[0]["required"],
+                serde_json::json!(["type", "email"]),
+                "{name}"
+            );
+        }
+        let contract = include_str!("../../../contracts/openapi.yaml");
+        let schema = |name: &str| {
+            let start = contract
+                .find(&format!("\n    {name}:\n"))
+                .unwrap_or_else(|| panic!("no schema {name}"));
+            contract[start..].chars().take(900).collect::<String>()
+        };
+        assert!(schema("ShownGranteeEmail").contains("      required: [type]\n"));
+        for answer in ["Grant", "AppRoleGrant"] {
+            assert!(schema(answer).contains("schemas/ShownGrantee'"), "{answer}");
+        }
+    }
+
     /// A tool of a planned operation is in the catalog file but never offered or callable.
     #[test]
     fn planned_tools_are_not_offered() {

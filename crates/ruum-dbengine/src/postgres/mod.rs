@@ -524,14 +524,19 @@ impl DatabaseEngine for PostgresEngine {
         out
     }
 
-    async fn view_definitions(&self, db: &DatabaseRef) -> Result<Vec<ViewDefinition>, EngineError> {
+    async fn view_definitions(
+        &self,
+        db: &DatabaseRef,
+        names: &[String],
+        limits: ViewLimits,
+    ) -> Result<Vec<ViewDefinition>, EngineError> {
         let state = self.resolve(db).await?;
         let _gate = self.enter(&state).await?;
         let mut conn = self.dbhost(&state.name).await?;
         // A transaction: the search path that writes the relations of `public` without their schema
         // is local to one.
         let out = match sqlx::Connection::begin(&mut conn).await {
-            Ok(mut tx) => lens::view_columns_and_definitions(&mut tx).await,
+            Ok(mut tx) => lens::view_columns_and_definitions(&mut tx, names, limits).await,
             Err(e) => Err(internal("open a transaction", e)),
         };
         let _ = sqlx::Connection::close(conn).await;

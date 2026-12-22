@@ -1091,7 +1091,12 @@ move of each open `signed_in` publication into `authz_outbox`; (3) a later one m
 wrote during the rollout of release 2, then drops `user:*` from `viewer`, and `own_view` becomes
 `view`. Never write the tuple earlier: a server writes its schema at start, and SpiceDB refuses a
 schema without a relation that still has tuples, so a rollback could not start.
-In `listGrants`, `updateGrant`, `listAppRoleGrants` and the feed, the address of a pending email
+The permission `node#view_above` (every way to `view` but the node's own `viewer` relation) serves
+`own_view` until step 3; it has no tuples, so a rollback is not affected. While both releases run, an old
+server that restarts writes a schema without it, and list and node reads of the new servers fail
+(closed) on published apps until a new server starts. `own_view` makes a bounded number of calls, whatever the
+number of nodes or grants.
+In `listGrants`, `updateGrant`, `listAppRoleGrants`, `listAgentActivity` and the feed, the address of a pending email
 grantee shows only to those who see the email of a user grantee (a member who may share the node; for
 role grants, who may change them); others get `{ "type": "email" }`. `project.publication_changed` was written in the release that adds it, without the
 read-only release of design 12.7 (backlog P-190). Migration 0039 (`project_publications` app
