@@ -4529,6 +4529,14 @@ impl RuntimeDriver for KubeDriver {
             {
                 return Err(e);
             }
+            // A record of the release before card SBX-2. Before the pod is made from it (the
+            // integration of run 42): else the pod keeps `PATH` and `LD_*` for its probe. In
+            // memory only until the record is written below.
+            let moved = match inner.move_loader_env(&mut rec, &rv).await {
+                Ok(m) => m,
+                Err(None) => continue,
+                Err(Some(e)) => return Err(e),
+            };
             // The new run's pod, also before anything changes (card SANDBOX-2, RUNTIME-2): a
             // shared service that does not resolve now leaves the instance scaled to zero, and
             // the next request wakes it.
@@ -4548,12 +4556,6 @@ impl RuntimeDriver for KubeDriver {
                 }
                 rec.registered = None;
             }
-            // A record of the release before card SBX-2.
-            let moved = match inner.move_loader_env(&mut rec, &rv).await {
-                Ok(m) => m,
-                Err(None) => continue,
-                Err(Some(e)) => return Err(e),
-            };
             let now = pod::now_ms();
             rec.state = InstanceState::Starting;
             rec.run += 1;
