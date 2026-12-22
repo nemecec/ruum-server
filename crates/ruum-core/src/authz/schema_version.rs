@@ -4,7 +4,7 @@
 //! A schema write replaces the whole schema, and every server start writes the one compiled into
 //! it. In a rollout or after a rollback, servers of two releases start next to each other. So the
 //! schema has a number ([`CONTRACT_SCHEMA_VERSION`]), Postgres holds the highest one that a server
-//! wrote (`authz_schema_version`, migration 0054), and [`write_unless_newer`] writes only when no
+//! wrote (`authz_schema_version`, migration 0072), and [`write_unless_newer`] writes only when no
 //! newer one was written before. A server of the older release runs on the newer schema: a schema
 //! change adds first, and removes a release later.
 
@@ -16,7 +16,7 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 /// The number of the contract schema ([`super::schema::CONTRACT_SCHEMA`]). Every change of a
 /// definition, relation or permission in `contracts/authz/schema.zed` raises it by one and adds
 /// its digest to the test `every_schema_change_has_a_new_number`.
-pub const CONTRACT_SCHEMA_VERSION: i64 = 1;
+pub const CONTRACT_SCHEMA_VERSION: i64 = 2;
 
 /// The key of the advisory lock around the comparison and the write ("ruum-zed" in ASCII).
 const LOCK_KEY: i64 = 0x7275_756d_2d7a_6564;
@@ -247,10 +247,17 @@ mod tests {
     /// leaves comments and white space out. Never change a line of the list: add one.
     #[test]
     fn every_schema_change_has_a_new_number() {
-        let digests = [(
-            1,
-            "3b6f98f91bd14f0041e08169d7fc475c063bd29004eb0d25d9f11091ae8e2520",
-        )];
+        let digests = [
+            (
+                1,
+                "3b6f98f91bd14f0041e08169d7fc475c063bd29004eb0d25d9f11091ae8e2520",
+            ),
+            // PRIV-1 (run 42): the relation `public_user`.
+            (
+                2,
+                "a72c9adab23374f2f8c234021f2c95da4c5d2575ab7349a3ab035cfc4063537c",
+            ),
+        ];
         let text = CONTRACT_SCHEMA
             .lines()
             .flat_map(|l| l.split("//").next().unwrap_or("").split_whitespace())

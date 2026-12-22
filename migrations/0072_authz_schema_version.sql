@@ -11,7 +11,7 @@
 -- `tenant_id` (as `oauth_clients`); only system code reads or writes it.
 --
 -- Expand only (design 12.7, decision 42): a new table. The previous release does not read it and
--- still writes its own schema at each start; both releases have the same schema (number 1), so
+-- still writes its own schema at each start; both releases have the same schema (number 2), so
 -- the protection counts from the release after this one.
 create table authz_schema_version (
     one_row     boolean primary key default true check (one_row),
