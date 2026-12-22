@@ -82,10 +82,6 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The most nodes that `AppService::guest_has_own_view` reads (its parents and the folders of
-/// member links to them); a larger graph answers "no own view" (fail closed).
-const MAX_OWN_VIEW_NODES: usize = 256;
-
 // ---------------------------------------------------------------------------- manifest roles
 
 /// One role of a manifest (`roles` of `app.yaml`).
@@ -876,6 +872,25 @@ impl AppService {
         self.roles().list(ctx.tenant, app, role, page).await
     }
 
+    /// Whether the caller sees the address of a pending email grantee in `listAppRoleGrants`: a
+    /// member, admin or owner (as [`crate::sharing::rules::may_see_grantee_emails`]) who may change
+    /// the role grants of the app, through `share` or the `grants_roles` role.
+    pub async fn may_see_role_grantee_emails(&self, ctx: &Context, app: NodeId) -> Result<bool> {
+        let Some(user) = ctx.actor.effective_user() else {
+            return Ok(false);
+        };
+        let role = self.deps().tenants.role_of(ctx.tenant, user).await?;
+        if role.is_none_or(|r| r < MemberRole::Member) {
+            return Ok(false);
+        }
+        let live = self.live_roles(ctx.tenant, app).await?;
+        match self.require_grant_right(ctx, app, &live).await {
+            Ok(()) => Ok(true),
+            Err(Error::Api(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether the caller may change the grants of `app` (the module docs): `share` on the app
     /// node (after an agent's scope), or the `has` of the live `grants_roles` role. Answers
     /// `404` for an app the caller cannot see and holds no such role in, `403` otherwise.
@@ -1064,65 +1079,6 @@ impl AppService {
         Ok(approved.then(|| role.to_string()))
     }
 
-    /// Whether a guest has their own `view` on `app`, not only the `node:<app>#viewer@user:*` of a
-    /// `signed_in` publication (card PUBROLE-1, Kimi's review finding 1). Without `user:*` in the
-    /// graph, `view` answers it. With `user:*`, the graph cannot tell the two apart, so this asks
-    /// for `view` without the wildcards: `comment` or more on the app, or a grant (`viewer` or
-    /// higher) to the guest, or to a subject set that holds the guest, on a node from which `view`
-    /// reaches the app through `parent` and `collection` (member links). A member link is a share
-    /// made by a person with `share` (design 2.3), so it is the guest's own access here as it is
-    /// without `user:*` (Kimi's re-reviews: the same guest gets the same role with or without a
-    /// publication). Wildcards (`user:*`, `anonymous:*`) and share links never match a guest.
-    /// Guests are never team members, so the team root gives them nothing. A graph larger than
-    /// `MAX_OWN_VIEW_NODES` nodes answers `false` (fail closed: no default role).
-    async fn guest_has_own_view(&self, app: NodeId, subject: &SubjectRef) -> Result<bool> {
-        let authz = &self.deps().authz;
-        let node = ObjectRef::node(app);
-        if !authz.check(subject, "view", &node, None).await? {
-            return Ok(false);
-        }
-        // A probe for `user:*`: the nil user never holds a grant of its own (user ids are
-        // UUIDv7), so its `view` comes only from a wildcard.
-        let open_to_all = authz
-            .check(&SubjectRef::user(UserId(Uuid::nil())), "view", &node, None)
-            .await?;
-        if !open_to_all || authz.check(subject, "comment", &node, None).await? {
-            return Ok(true);
-        }
-        // Walk the nodes whose `view` flows to the app: parents and member-link folders.
-        let mut seen = BTreeSet::from([node.object_id.clone()]);
-        let mut queue = std::collections::VecDeque::from([node]);
-        while let Some(current) = queue.pop_front() {
-            for r in authz.read(&current).await? {
-                match r.relation.as_str() {
-                    "viewer" | "commenter" | "editor" | "manager" => {
-                        if r.subject == *subject {
-                            return Ok(true);
-                        }
-                        // A subject set (`group#member`, `tenant#member`, ...) that holds the
-                        // guest. A wildcard has no relation and never equals the guest.
-                        if let Some(rel) = r.subject.relation.as_deref()
-                            && authz.check(subject, rel, &r.subject.object, None).await?
-                        {
-                            return Ok(true);
-                        }
-                    }
-                    "parent" | "collection"
-                        if r.subject.object.object_type == "node"
-                            && seen.insert(r.subject.object.object_id.clone()) =>
-                    {
-                        if seen.len() > MAX_OWN_VIEW_NODES {
-                            return Ok(false);
-                        }
-                        queue.push_back(r.subject.object.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// The roles of a visitor of `app` for the user token (the plan's seam 3; decision 0010):
     /// - For members and guests with their own access to the app: the active roles that `user`
     ///   holds (`has`), or the `default` role when the person has their own `view` on the app node
@@ -1171,7 +1127,7 @@ impl AppService {
                     .check(&subject, "view", &ObjectRef::node(app), None)
                     .await?
             }
-            Some(MemberRole::Guest) => self.guest_has_own_view(app, &subject).await?,
+            Some(MemberRole::Guest) => authz::own_view(&*d.authz, &subject, app).await?,
             None => false,
         };
         if has_own_view {
@@ -1295,7 +1251,7 @@ impl AppService {
             // As [`Self::effective_roles`]: a guest needs their own `view`, not only the `user:*`
             // of a `signed_in` publication (Kimi's re-check of PUBROLE-1).
             let own_view = if m.role == MemberRole::Guest {
-                self.guest_has_own_view(app, &subject).await?
+                authz::own_view(&*d.authz, &subject, app).await?
             } else {
                 d.authz.check(&subject, "view", &node, None).await?
             };

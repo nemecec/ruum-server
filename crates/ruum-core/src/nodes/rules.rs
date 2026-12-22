@@ -184,7 +184,7 @@ pub async fn caller_view(
     let subject = authz::subject_of(ctx);
     let objects: Vec<ObjectRef> = ids.iter().map(|n| ObjectRef::node(*n)).collect();
     let mut by_role = Vec::new();
-    for role in [Role::Manage, Role::Edit, Role::Comment, Role::View] {
+    for role in [Role::Manage, Role::Edit, Role::Comment] {
         by_role.push((
             role,
             authz
@@ -192,6 +192,11 @@ pub async fn caller_view(
                 .await?,
         ));
     }
+    // `view` of the caller's own, never the `user:*` of a publication (card PRIV-1).
+    by_role.push((
+        Role::View,
+        authz::own_view_bulk(authz, &subject, &objects).await?,
+    ));
     let share = authz.check_bulk(&subject, "share", &objects).await?;
     let anyone = SubjectRef::user(UserId(Uuid::nil()));
     let cannot = authz

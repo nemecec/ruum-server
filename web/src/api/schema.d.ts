@@ -4606,7 +4606,8 @@ export interface paths {
          *     gets the request on the receipt link (and by email when they left one) and decides per
          *     field. Fields the reporter refused cannot be asked again (`409 conflict`); possible only
          *     while the encrypted raw copy exists (the report holds it until the issue closes, at most
-         *     30 days; else `409 conflict`, hint `raw_copy_gone`). Needs `edit` on the issue. Users only
+         *     30 days; else `409 conflict`, hint `raw_copy_gone`). Needs `edit` on the issue and `edit`
+         *     on the issue's app, as `listIssueEvents` (`403 permission_denied`). Users only
          *     in step 3 (an agent asks through its person later, open question). Writes
          *     `issue.reveal_requested`.
          */
@@ -5914,8 +5915,11 @@ export interface components {
              * @enum {string}
              */
             type: "email";
-            /** Format: email */
-            email: string;
+            /**
+             * Format: email
+             * @description Required in requests (`422 validation_failed` without it). In answers that list or change grants, and in the changes feed, it is there only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ "type": "email" }`: somebody is invited, not who.
+             */
+            email?: string;
         };
         /** @description Everybody in the tenant of the node (`tenant#member`): owners, admins and members, with any content role (decision 0003-1). Not guests. */
         GranteeTenantMembers: {
@@ -7510,7 +7514,8 @@ export interface components {
             /**
              * @description Values of `personal` fields the reporter chose to include or later allowed, decrypted
              *     only into this issue (design 9.7). People with `edit` see the values; agents with `edit`
-             *     see the keyed pseudonyms unless the consent text says otherwise.
+             *     see the keyed pseudonyms unless the consent text says otherwise. Both need `edit` on the
+             *     issue's app too, as for `listIssueEvents`; without it the list is empty.
              */
             revealed?: {
                 field: string;

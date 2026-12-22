@@ -328,3 +328,135 @@ fn relationships_round_trip_as_text() {
     }
     assert!("node:a@user:b".parse::<Relationship>().is_err());
 }
+
+/// Card PRIV-1 (finding PV-1): `viewer@user:*` of a `signed_in` publication opens an app to use, not
+/// to see. Only a right of the person's own shows the node, in every form a right can have.
+#[tokio::test]
+async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
+    let w = world(true).await;
+    let app = NodeId::new();
+    w.nodes.add(app, w.private);
+    let object = ObjectRef::node(app);
+    w.authz
+        .write(vec![
+            RelationshipUpdate::Touch(tuples::node_parent(app, w.private)),
+            RelationshipUpdate::Touch(tuples::public_viewer(app, SubjectRef::any_user())),
+        ])
+        .await
+        .unwrap();
+    let use_of = |u: UserId| {
+        let (w, object) = (&w, object.clone());
+        async move {
+            w.authz
+                .check(&SubjectRef::user(u), "use", &object, None)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(use_of(w.guest).await, "the publication lets a guest use it");
+    let ctx = user_ctx(&w, w.guest);
+    let hidden = require(&w.authz, &w.nodes, &ctx, app, Role::View).await;
+    assert!(matches!(hidden, Err(Error::Api(a)) if a.code == ErrorCode::NotFound));
+    // Also not told apart from a missing node when more is asked.
+    let hidden = require(&w.authz, &w.nodes, &ctx, app, Role::Edit).await;
+    assert!(matches!(hidden, Err(Error::Api(a)) if a.code == ErrorCode::NotFound));
+    assert_eq!(role_on(&w.authz, &w.nodes, &ctx, app).await.unwrap(), None);
+    let agent = agent_ctx(&w, w.guest, None, Role::Manage);
+    assert_eq!(
+        role_on(&w.authz, &w.nodes, &agent, app).await.unwrap(),
+        None
+    );
+
+    // Members see it through the team root, whatever their content role is.
+    let viewer = UserId::new();
+    w.authz
+        .write(vec![
+            RelationshipUpdate::Touch(tuples::tenant_role(w.tenant, "member", viewer)),
+            RelationshipUpdate::Touch(tuples::tenant_role(w.tenant, "content_viewer", viewer)),
+        ])
+        .await
+        .unwrap();
+    for (who, role) in [
+        (w.owner, Role::Manage),
+        (w.member, Role::Manage),
+        (viewer, Role::View),
+    ] {
+        let ctx = user_ctx(&w, who);
+        assert_eq!(
+            role_on(&w.authz, &w.nodes, &ctx, app).await.unwrap(),
+            Some(role)
+        );
+    }
+
+    // A right of their own: a direct grant, a group, a grant on the parent, a member link.
+    let [direct, grouped, above, linked, stranger] = std::array::from_fn(|_| UserId::new());
+    let folder = NodeId::new();
+    let touch = |r: &str| RelationshipUpdate::Touch(r.parse().unwrap());
+    w.authz
+        .write(vec![
+            touch(&format!("node:{app}#viewer@user:{direct}")),
+            touch(&format!("group:friends#member@user:{grouped}")),
+            touch(&format!("node:{app}#viewer@group:friends#member")),
+            touch(&format!("node:{}#viewer@user:{above}", w.private)),
+            touch(&format!("node:{app}#collection@node:{folder}")),
+            touch(&format!("node:{folder}#viewer@user:{linked}")),
+        ])
+        .await
+        .unwrap();
+    let nodes = [object.clone(), ObjectRef::node(w.plan)];
+    for (who, sees) in [
+        (direct, true),
+        (grouped, true),
+        (above, true),
+        (linked, true),
+        (stranger, false),
+        (w.guest, false),
+        (w.guest_view, false),
+    ] {
+        let subject = SubjectRef::user(who);
+        assert_eq!(own_view(&w.authz, &subject, app).await.unwrap(), sees);
+        let bulk = own_view_bulk(&w.authz, &subject, &nodes).await.unwrap();
+        assert_eq!(bulk, [sees, who == w.guest_view], "bulk and single agree");
+    }
+
+    // A wildcard above the app (which no code writes) gives nobody a right of their own.
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(tuples::public_viewer(
+            w.private,
+            SubjectRef::any_user(),
+        ))])
+        .await
+        .unwrap();
+    let subject = SubjectRef::user(w.guest);
+    assert!(!own_view(&w.authz, &subject, app).await.unwrap());
+}
+
+/// Card PRIV-1: `public_user` (the relation that replaces the wildcard one release later) gives
+/// `use` and nothing else, so this release already serves an app that the next one published.
+#[tokio::test]
+async fn public_user_gives_use_and_never_view() {
+    let w = world(true).await;
+    let object = ObjectRef::node(w.plan);
+    let r: Relationship = format!("node:{}#public_user@user:*", w.plan)
+        .parse()
+        .unwrap();
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(r)])
+        .await
+        .unwrap();
+    let guest = SubjectRef::user(w.guest);
+    let has = |p: &'static str| {
+        let (w, guest, object) = (&w, guest.clone(), object.clone());
+        async move { w.authz.check(&guest, p, &object, None).await.unwrap() }
+    };
+    assert!(has("use").await);
+    for p in [
+        "view",
+        "comment",
+        "edit",
+        "open_preview",
+        "read_public_schema",
+    ] {
+        assert!(!has(p).await, "{p}");
+    }
+}

@@ -8,7 +8,7 @@ use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{GrantId, NodeId};
 use crate::nodes::NodeStore;
 use crate::paging::Cursor;
-use crate::tenants::TenantPolicy;
+use crate::tenants::{MemberRole, TenantPolicy, TenantStore};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -388,6 +388,41 @@ pub fn grant_added_data(grant: GrantId, grantee: &Grantee, role: Role) -> serde_
         data["may_add_guest"] = serde_json::Value::Bool(true);
     }
     data
+}
+
+/// Whether the caller may see the emails of grantees on `node` (decision 0003-5): the caller (or
+/// the agent's user) is a member, admin or owner, who may list the members' emails anyway, and may
+/// share the node. Guests never see emails, so a grant list is no lookup from user to email for
+/// them. The rule holds for the email of a bound user and for the address of an invitation that is
+/// still pending ([`hide_pending_email`]; card PRIV-1, finding PV-1).
+pub async fn may_see_grantee_emails(
+    authz: &dyn Authz,
+    nodes: &dyn NodeStore,
+    tenants: &dyn TenantStore,
+    ctx: &Context,
+    node: NodeId,
+) -> Result<bool> {
+    let Some(user) = ctx.actor.effective_user() else {
+        return Ok(false);
+    };
+    let role = tenants.role_of(ctx.tenant, user).await?;
+    if role.is_none_or(|r| r < MemberRole::Member) {
+        return Ok(false);
+    }
+    authz::can_share(authz, nodes, ctx, node).await
+}
+
+/// Takes the address out of the `grantee` of `holder` (a grant, an app role grant, or the `data`
+/// of their journal entries): an email grantee becomes `{ "type": "email" }`. Every answer to a
+/// caller without [`may_see_grantee_emails`] goes through here.
+pub fn hide_pending_email(holder: &mut serde_json::Value) {
+    if let Some(grantee) = holder
+        .get_mut("grantee")
+        .and_then(serde_json::Value::as_object_mut)
+        && grantee.get("type").and_then(serde_json::Value::as_str) == Some("email")
+    {
+        grantee.remove("email");
+    }
 }
 
 #[cfg(test)]

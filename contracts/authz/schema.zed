@@ -149,6 +149,9 @@ definition node {
     // `user:*` is for public files and apps; not used in step 1 (decision 9). Step 3: `user:*`
     // is "anyone signed in to Ruum" and `anonymous:*` is "anyone" for the items of a public
     // project (design 9.9; written only by updateProjectPublication, never on a folder).
+    // `view` in this graph therefore holds for every user on an app published `signed_in`. The
+    // core never takes that for a person's own right to see the node: it asks
+    // `ruum_core::authz::own_view` (card PRIV-1; `public_user` below replaces the wildcard).
     relation viewer: user | group#member | app | tenant#member | user:* | anonymous:*
 
     // Share links, one relation per link role. Kept apart from the grants to people so that a
@@ -266,8 +269,20 @@ definition node {
     // A grant of any active app role lets its holder use the app (design 9.3).
     relation active_role: app_role#has
 
+    // "Anyone signed in to Ruum" may OPEN this app (an app item of a project published with
+    // audience `signed_in`; card PRIV-1, finding PV-1). Like `public_schema_reader` it is
+    // deliberately NON-INHERITING and NEVER part of `view`: a publication lets people use the
+    // app, it does not show them the node, its grants, its role grants or its changes.
+    // Expand step (design 12.7): this release reads the relation and writes no such tuple. It
+    // still writes `viewer@user:*`, and the core takes that wildcard out of `view`
+    // (`ruum_core::authz::own_view`). The next release writes `public_user` and moves the
+    // tuples; a later one drops `user:*` from `viewer`. The order matters: a server writes its
+    // schema at start, and SpiceDB refuses a schema without a relation that still has tuples,
+    // so a tuple written now would stop the previous release from starting after a rollback.
+    relation public_user: user:*
+
     // The gateway's check before a request reaches the app (design 9.2).
-    permission use = view + active_role
+    permission use = view + active_role + public_user
     // Opening a preview (decision 0006, review RC-7). The gateway checks this permission, never
     // `edit` directly, so step 5 (commenters annotate a shared preview) widens one line here.
     permission open_preview = edit
