@@ -3,7 +3,7 @@
 
 use super::echo::cookie_pairs;
 use super::{
-    Access, AgentAudience, Ctx, Echo, Env, Fail, GatewayCase, Relation, Req,
+    Access, AgentAudience, Ctx, Echo, Env, Fail, GatewayCase, Jar, Relation, Req,
     check_security_headers, echoed, echoed_header, echoed_headers, expect_refusal, files,
     frame_ancestors, is_echo, page, scene,
 };
@@ -192,6 +192,86 @@ pub fn cases() -> Vec<GatewayCase> {
                     echoed_header(&v, "authorization") == vec!["Basic YXBwOnQ2b3du".to_string()],
                     "{label}: the app's own Authorization did not pass unchanged"
                 );
+                Ok(())
+            }
+        ),
+        case!(
+            "platform_secrets_never_reach_a_public_app",
+            "A platform secret in Authorization (an agent key, an app password, a refresh token \
+             and every other kind) gets 401 on an approved public app, for an anonymous and a \
+             signed-in visitor, as a bearer value, under another scheme, and as the user or the \
+             password of Basic; the app sees nothing",
+            "gateway.openapi.yaml \"The check of every request\" 3; STEP3 \"How an app runs\" \
+             rule 3; card GW-2",
+            [],
+            |cx| {
+                use base64::Engine as _;
+                let w = &cx.world;
+                let tenant = w.seed_tenant("acme").await?;
+                w.set_public_approval(&tenant, true).await?;
+                let user = w.seed_user(&tenant, "mari").await?;
+                let app = w.seed_app(&tenant, "garden", Access::Public).await?;
+                let live = w
+                    .seed_deployment(
+                        &app,
+                        Env::Live,
+                        &files(&[("index.html", &page("pub"))]),
+                        None,
+                    )
+                    .await?;
+                w.set_live(&app, &live).await?;
+                let echo = Echo::start().await;
+                w.set_upstream(&live, &echo.url).await?;
+                let host = cx.live_host(&app);
+                let (jar, _) = cx.sign_in(&user, &host).await?;
+                // Every kind, written out: a prefix that leaves the core's list fails here.
+                for prefix in [
+                    "ruum_agent_",
+                    "ruum_app_",
+                    "ruum_appkey_",
+                    "ruum_client_",
+                    "ruum_inv_",
+                    "ruum_link_",
+                    "ruum_rcpt_",
+                    "ruum_rt_",
+                ] {
+                    let secret = format!("{prefix}{}", "t6secret".repeat(6));
+                    cx.secret(&secret);
+                    let basic = |pair: String| {
+                        let b = base64::engine::general_purpose::STANDARD.encode(pair);
+                        cx.secret(&b);
+                        format!("Basic {b}")
+                    };
+                    for (form, value) in [
+                        ("bearer", format!("Bearer {secret}")),
+                        ("another scheme", format!("Token {secret}")),
+                        ("no scheme", secret.clone()),
+                        ("basic user", basic(format!("{secret}:"))),
+                        (
+                            "basic password",
+                            basic(format!("mari@example.com:{secret}")),
+                        ),
+                    ] {
+                        for (who, jar) in
+                            [("anonymous", Jar::default()), ("signed in", jar.clone())]
+                        {
+                            let label = format!("{prefix} as {form}, {who}");
+                            let req = Req::get(&host, "/api").header("Authorization", &value);
+                            let resp = cx.send_jar(&mut jar.clone(), req).await?;
+                            expect_refusal(&label, &resp, &[401])?;
+                        }
+                    }
+                }
+                gw_check!(
+                    echo.hits() == 0,
+                    "the app got {} requests with a platform secret",
+                    echo.hits()
+                );
+                // Positive control: the app's own value passes on the same host.
+                let req = Req::get(&host, "/api").header("Authorization", "Basic YXBwOnQ2b3du");
+                let label = req.label();
+                let resp = cx.send(req).await?;
+                echoed(&label, &resp)?;
                 Ok(())
             }
         ),
