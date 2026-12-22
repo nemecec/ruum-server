@@ -94,10 +94,42 @@ pub const BACKGROUND_SHARE: u32 = 5;
 /// How long after a failed rebuild of a deployment the next one may begin.
 pub const HEAL_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// How long a rebuild holds its claim without a renewal ([`AppService::hold_claim`] renews it
-/// while the rebuild runs, however long a push takes); after it another server may take over a
-/// crashed server's rebuild, and the purge of the app no longer waits for it.
-pub const HEAL_LEASE: Duration = Duration::from_secs(15 * 60);
+/// How long a request to the registry that a dropped rebuild had sent can still commit: more
+/// than the builder's bound of one registry request (5 minutes, `ruum_runtime::builder`).
+pub const PUSH_SETTLE: Duration = Duration::from_secs(6 * 60);
+
+/// How long a rebuild holds its claim without a renewal ([`hold`] renews it while the rebuild
+/// runs, however long a push takes); after it another server may take over a crashed server's
+/// rebuild, and the purge of the app no longer waits for it. Its last third is
+/// [`PUSH_SETTLE`].
+pub const HEAL_LEASE: Duration = Duration::from_secs(3 * PUSH_SETTLE.as_secs());
+
+/// Calls `renew` every fifth of `lease` and returns when the claim is lost: `renew` says so (it
+/// ran out, was taken over, or the app or the tenant is gone with its rows), or no renewal
+/// succeeded for two thirds of `lease`, however the calls fail or stall. The answer is the end of
+/// the last claim that was held, never later than the store's own: until then the caller drains
+/// (what it had sent to the registry may still commit).
+async fn hold<F, Fut>(lease: Duration, renew: F) -> tokio::time::Instant
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    use tokio::time::Instant;
+    let mut renewed = Instant::now();
+    loop {
+        let give_up = renewed + lease * 2 / 3;
+        tokio::time::sleep_until(give_up.min(Instant::now() + lease / 5)).await;
+        let asked = Instant::now();
+        if asked >= give_up {
+            return renewed + lease;
+        }
+        match tokio::time::timeout_at(give_up, renew()).await {
+            Ok(Ok(true)) => renewed = asked,
+            Ok(Ok(false)) | Err(_) => return renewed + lease,
+            Ok(Err(_)) => {}
+        }
+    }
+}
 
 /// The bounds of every rebuild ([`AppStore::begin_image_heal`]).
 pub fn heal_bound() -> HealBound {
@@ -294,7 +326,7 @@ impl AppService {
                 };
                 let row = row.clone();
                 tokio::spawn(async move {
-                    let _ = me.run_heal(row, heal).await;
+                    let _ = me.run_heal(row, heal, HEAL_LEASE).await;
                 });
                 HealAnswer::Rebuilding
             }
@@ -310,7 +342,7 @@ impl AppService {
         trigger: HealTrigger,
     ) -> std::result::Result<HealOutcome, HealAnswer> {
         let heal = self.begin_heal(row, trigger).await?;
-        Ok(self.run_heal(row.clone(), heal).await)
+        Ok(self.run_heal(row.clone(), heal, HEAL_LEASE).await)
     }
 
     /// The live deployment of `app` (the operator's command and the staging check).
@@ -459,7 +491,12 @@ impl AppService {
 
     /// Runs a claimed rebuild to its end, records the end and tells the owner when a person
     /// must act.
-    async fn run_heal(&self, row: DeploymentRow, heal: ImageHeal) -> HealOutcome {
+    pub(super) async fn run_heal(
+        &self,
+        row: DeploymentRow,
+        heal: ImageHeal,
+        lease: Duration,
+    ) -> HealOutcome {
         let key = (row.tenant_id, row.id);
         self.heals
             .running
@@ -481,9 +518,12 @@ impl AppService {
         // claim can run out and a purge or a takeover goes on without it.
         let outcome = tokio::select! {
             o = self.rebuild(&row, &heal) => o,
-            () = self.hold_claim(&heal, HEAL_LEASE) => HealOutcome::Failed {
-                reason: "claim_lost",
-            },
+            held_until = self.hold_claim(&heal, lease) => {
+                // What it had sent may still commit: the claim stays (a purge waits) until it
+                // runs out by itself, and only then this looks for an image left behind.
+                tokio::time::sleep_until(held_until).await;
+                HealOutcome::Failed { reason: "claim_lost" }
+            }
         };
         if !matches!(outcome, HealOutcome::Done { .. }) {
             self.drop_image_of_gone_release(&row).await;
@@ -515,30 +555,26 @@ impl AppService {
         outcome
     }
 
-    /// Renews the claim of `heal` while the rebuild runs. Returns when the claim is lost: the
-    /// store says so (it ran out, was taken over, or the app or the tenant is gone with its
-    /// rows), or no renewal succeeded for two thirds of `lease`. The last third is the time in
-    /// which a request the dropped rebuild had sent can still reach the registry.
-    pub(super) async fn hold_claim(&self, heal: &ImageHeal, lease: Duration) {
-        let mut renewed = tokio::time::Instant::now();
-        loop {
-            tokio::time::sleep(lease / 5).await;
-            let asked = tokio::time::Instant::now();
-            let renewal =
-                self.deps
-                    .store
-                    .renew_image_heal(heal.tenant_id, heal.id, heal.claim_token, lease);
-            // Every renewal ends at the deadline: a stalled store never keeps the work going.
-            match tokio::time::timeout_at(renewed + lease * 2 / 3, renewal).await {
-                Ok(Ok(true)) => renewed = asked,
-                Ok(Ok(false)) | Err(_) => return,
-                Ok(Err(e)) => {
-                    tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id,
-                        heal = %heal.id, error = %e,
-                        "the claim of a rebuild of a lost app image could not be renewed");
-                }
+    /// Renews the claim of `heal` while the rebuild runs ([`hold`]).
+    pub(super) async fn hold_claim(
+        &self,
+        heal: &ImageHeal,
+        lease: Duration,
+    ) -> tokio::time::Instant {
+        hold(lease, || async {
+            let renewed = self
+                .deps
+                .store
+                .renew_image_heal(heal.tenant_id, heal.id, heal.claim_token, lease)
+                .await;
+            if let Err(e) = &renewed {
+                tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id,
+                    heal = %heal.id, error = %e,
+                    "the claim of a rebuild of a lost app image could not be renewed");
             }
-        }
+            renewed
+        })
+        .await
     }
 
     /// Deletes what a rebuild that did not end well may have pushed for a release that is gone
@@ -843,8 +879,16 @@ impl AppService {
         };
         let lost = slot.lost();
         let built = tokio::select! {
-            b = self.node22_build(identity, archive) => b,
-            () = lost => return HealOutcome::Failed { reason: "build_slot_lost" },
+            b = self.node22_build(identity, archive) => Some(b),
+            () = lost => None,
+        };
+        let Some(built) = built else {
+            // The build was dropped, maybe in its push: the claim is held (and renewed) until
+            // that has settled.
+            tokio::time::sleep(PUSH_SETTLE).await;
+            return HealOutcome::Failed {
+                reason: "build_slot_lost",
+            };
         };
         drop(place);
         drop(slot);
@@ -979,4 +1023,55 @@ pub async fn file_loss_issue(
         )
         .await?;
     Ok(Some(written.value.node.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The claim is given up at two thirds of the lease whatever the renewals do, so the last
+    /// third is always left for a push that was sent (Kimi re-check 2 of APP-HEAL).
+    #[tokio::test]
+    async fn a_claim_is_given_up_in_time() {
+        assert!(HEAL_LEASE / 3 >= PUSH_SETTLE);
+        let lease = Duration::from_millis(1500);
+        // The time it took, and the time from its begin to the end of the last held claim, are
+        // the wanted ones: never early, and late by less than the next tick (a busy machine).
+        let near = |got: Duration, want: Duration| {
+            assert!(got >= want, "{got:?} is before {want:?}");
+            assert!(got < want + lease / 6, "{got:?} is long after {want:?}");
+        };
+        // Every renewal fails at once.
+        let begun = tokio::time::Instant::now();
+        let end = hold(lease, || async { Err(Error::Internal("down".into())) }).await;
+        near(begun.elapsed(), lease * 2 / 3);
+        near(end - begun, lease);
+        // Every renewal stalls.
+        let begun = tokio::time::Instant::now();
+        let end = hold(lease, std::future::pending::<Result<bool>>).await;
+        near(begun.elapsed(), lease * 2 / 3);
+        near(end - begun, lease);
+        // Two renewals, then errors: two thirds of a lease after the second one.
+        let begun = tokio::time::Instant::now();
+        let calls = AtomicU32::new(0);
+        let end = hold(lease, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Ok(true)
+                } else {
+                    Err(Error::Internal("down".into()))
+                }
+            }
+        })
+        .await;
+        near(begun.elapsed(), lease * 2 / 5 + lease * 2 / 3);
+        near(end - begun, lease * 2 / 5 + lease);
+        // The store says the claim is lost: at once.
+        let begun = tokio::time::Instant::now();
+        let end = hold(lease, || async { Ok(false) }).await;
+        near(begun.elapsed(), lease / 5);
+        near(end - begun, lease);
+    }
 }
