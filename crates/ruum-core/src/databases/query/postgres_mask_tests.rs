@@ -2168,3 +2168,152 @@ async fn free_form_catalog_text_needs_manage() {
     );
     pg.drop().await;
 }
+
+/// Card CORE-3, backlog T-258 (3), through `query_public`: the rows of a public answer do not
+/// come in the order of a hidden value. The visitor reads `id` only, and the best index for the
+/// condition has the rows in the order of `email`. First on the listed table itself, then on a
+/// listed view whose own columns are all normal: there only the unlisted table behind the view
+/// has the hidden column, which is why any table of the database counts. The engine's plain
+/// `execute` is the control: it does give the order of the emails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
+    use crate::apps::store::ApprovalChange;
+    use crate::publication::{
+        Audience, ItemKind, PublicationItem, UpdatePublicationRequest as Publish,
+    };
+    let Some(mut pg) = setup().await else { return };
+    // The publication service of the databases on the Postgres engine.
+    crate::publication::install_memory(&mut pg.w.s, &pg.w.handles);
+    let a = pg.alice();
+    for s in [
+        "create table members (id integer primary key, email text, plan text)",
+        "create view rare_members as select id from members where plan = 'rare'",
+        "create index members_plan_email on members (plan, email) include (id)",
+    ] {
+        pg.ok(&a, write(s)).await;
+    }
+    // The later a row, the lower its email; five rows of the plan `rare`.
+    as_owner(
+        &pg,
+        "insert into members select i, 'u' || (90000 - i) || '@example.test', \
+         case when i % 1000 = 0 then 'rare' else 'free' end from generate_series(1001, 6000) i",
+    )
+    .await;
+    as_owner(&pg, "analyze members").await;
+    pg.confirm(&[
+        ("members", "id", DataClass::Normal),
+        ("members", "email", DataClass::Personal),
+        ("members", "plan", DataClass::Normal),
+        ("rare_members", "id", DataClass::Normal),
+    ])
+    .await;
+    pg.w.s
+        .apps
+        .set_tenant_approval(
+            pg.w.team.id,
+            ApprovalChange {
+                public_apps: Some(true),
+                custom_domains: None,
+                by: "admin@ruum.test".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let d = pg.w.s.databases.deps();
+    let row = d.store.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
+    let key = d
+        .queries
+        .keys
+        .engine_key(pg.w.team.id, row.key_node_id)
+        .await
+        .unwrap();
+    let reader = RoleRef::new(row.database_ref(), RoleKind::MaskedRead).unwrap();
+    let by_email = [6000, 5000, 4000, 3000, 2000];
+    let by_row = [2000, 3000, 4000, 5000, 6000];
+    for (listed, text) in [
+        (
+            "public.members",
+            "select id from members where plan = 'rare'",
+        ),
+        ("public.rare_members", "select id from rare_members"),
+    ] {
+        let leaked = d
+            .engines
+            .postgres
+            .as_ref()
+            .unwrap()
+            .execute(
+                &reader,
+                &key,
+                &StatementRequest {
+                    sql: text.into(),
+                    params: vec![],
+                    mode: StatementMode::Read,
+                    timeout: Duration::from_secs(10),
+                    max_rows: 100,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        let leaked: Vec<i64> = leaked
+            .rows
+            .iter()
+            .map(|r| match &r[0] {
+                ruum_dbengine::Value::Int(i) => *i,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(leaked, by_email, "control: the leak without the rule");
+
+        pg.w.s
+            .publications
+            .update(
+                &a,
+                pg.w.folder,
+                Publish {
+                    audience: Audience::Public,
+                    items: vec![PublicationItem {
+                        node_id: pg.db,
+                        kind: ItemKind::Database,
+                        public_schema: Some(vec![listed.into()]),
+                    }],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // All rows, then a cap: it keeps the first rows of the table, not the lowest emails.
+        for max_rows in [5, 2] {
+            let answer = query_public(
+                &pg.w.s,
+                pg.w.team.id,
+                pg.db,
+                None,
+                PublicQueryRequest {
+                    sql: text.into(),
+                    params: vec![],
+                    max_rows: Some(max_rows),
+                    timeout_ms: None,
+                },
+                &PublicQueryConfig::default(),
+                &PublicQueryCache::new(),
+            )
+            .await
+            .unwrap();
+            let ids: Vec<i64> = answer
+                .result
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                by_row[..max_rows as usize],
+                "{listed}, {max_rows} rows"
+            );
+        }
+    }
+    pg.drop().await;
+}

@@ -47,6 +47,8 @@ pub(crate) mod copy_limits_tests;
 mod conformance;
 
 #[cfg(test)]
+mod purge_index_tests;
+#[cfg(test)]
 mod statement_times_tests;
 
 use crate::actor::{Actor, Context};

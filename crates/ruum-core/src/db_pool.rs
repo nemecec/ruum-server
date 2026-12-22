@@ -60,12 +60,22 @@ use std::time::Duration;
 /// The longest statement on a connection of the core pool.
 ///
 /// Measured on the build server (2026-12-22, `nodes::statement_times_tests`: one space with
-/// 200,000 files and 600,000 versions, a million idempotency keys): the longest statement that
-/// ended by itself was the trash of a folder with all 200,000 files, 9.0 s; then its purge (4.0
-/// s for one step), the identity sweep (2.5 s), a search in the folder (1.2 s), the usage (0.3 s).
-/// The limit is 13 times the longest, for slower disks and larger spaces, and it equals the time
-/// that a request has (`RUUM_REQUEST_TIMEOUT_SECONDS`, 120 s): no request loses a statement that
-/// could still have answered it.
+/// 200,000 files and 600,000 versions, a million idempotency keys, an unoptimised build of the
+/// core): the longest are two steps of the purge of a folder with all 200,000 files, the delete
+/// of the nodes (50 s) and of the versions (45 s); then the trash of that folder (9.1 s) and the
+/// identity sweep (2.0 s). The limit equals the time that a request has
+/// (`RUUM_REQUEST_TIMEOUT_SECONDS`, 120 s): no request loses a statement that could still have
+/// answered it.
+///
+/// Two things do not fit, and did not fit in a request before this limit:
+///
+/// - **A search inside a folder of 200,000 files** (`search/postgres.rs`, `within`): its time grows
+///   with the square of the size once Postgres takes the generic plan. It ran for over 3 minutes
+///   without a limit; now it ends here. With 20,000 files the whole search takes 1.8 s.
+/// - **The whole purge of a very large folder**: 270 s for 200,000 files, 11 s for 20,000. No
+///   statement of it is cut, but the request ends first; then the purge is rolled back and the
+///   content stays in the trash. Before migrations 0055 to 0057 the delete of the versions alone
+///   took 64 s for 10,000 files and 273 s for 20,000 (a scan of the table for each deleted row).
 pub const CORE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest wait for a lock on a connection of the core pool.
 ///
