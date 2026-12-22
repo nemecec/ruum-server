@@ -101,10 +101,34 @@ async fn until_open(w: &World, want: usize) {
     }
 }
 
+/// How long a new connection waits for the place of one that ended. The gateway frees a place a
+/// moment after its client has the answer, so with one place left the next connection can come too
+/// early and is closed. Far below [`T`], after which the unfinished bodies would end by themselves:
+/// a gateway whose places are all taken by them still fails the test.
+const FREED: Duration = Duration::from_secs(5);
+
 async fn send(w: &World, req: Req, addr: &str) -> Resp {
-    gateway::http::send(w.gateway, &req.header("X-Forwarded-For", addr), T)
-        .await
-        .expect("the gateway answers")
+    let req = req.header("X-Forwarded-For", addr);
+    let end = Instant::now() + FREED;
+    loop {
+        match gateway::http::send(w.gateway, &req, T).await {
+            Ok(answer) => return answer,
+            Err(e) if Instant::now() > end => panic!("the gateway does not answer: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// The answer to an unfinished body that the gateway refuses at once.
+async fn refused(w: &World, host: &str, path: &str) -> String {
+    let end = Instant::now() + FREED;
+    loop {
+        let answer = rest(&mut start(w, host, path, ONE).await).await;
+        if !answer.is_empty() || Instant::now() > end {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A whole telemetry batch without events.
@@ -176,7 +200,7 @@ async fn one_address_cannot_take_the_connections_of_every_tenant() {
         until_open(&w, before + 2).await;
         // The refusal comes before the body ends, and closes the connection.
         for _ in 0..4 {
-            let answer = rest(&mut start(&w, host, path, ONE).await).await;
+            let answer = refused(&w, host, path).await;
             assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
             assert!(answer.contains("retry-after: 5"), "{answer}");
         }
@@ -190,7 +214,7 @@ async fn one_address_cannot_take_the_connections_of_every_tenant() {
     assert_eq!(batch(&w, &host, "203.0.113.8").await, 202);
     assert_eq!(session(&w, "203.0.113.8").await.status, 400);
     // Reports have places of their own; without a session the body is not read.
-    let answer = rest(&mut start(&w, PLATFORM_HOST, REPORTS, ONE).await).await;
+    let answer = refused(&w, PLATFORM_HOST, REPORTS).await;
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
     // A client that goes away frees its places.
     drop(stuck);
