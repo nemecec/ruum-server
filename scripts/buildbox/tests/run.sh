@@ -35,6 +35,7 @@ cat >"$TMP/bin/docker" <<'FAKE'
 # One file per object: $FAKE/<kind>.<id> with lines key=value.
 get() { sed -n "s/^$2=//p" "$FAKE/$1" 2>/dev/null | head -1; }
 echo "docker $*" >>"$FAKE/calls"
+[[ ! -e "$FAKE/slowdocker" ]] || sleep 1
 [[ -z "${FAKE_DOCKER_FAIL:-}" && ! -e "$FAKE/fail" ]] || { [[ "$*" != $(cat "$FAKE/fail")* ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; }
 [[ ! -e "$FAKE/slow" || "$1" != inspect ]] || { touch "$FAKE/slow-now"; sleep 0.7; }
 objects() { local f; for f in "$FAKE/$1".*; do [[ -e "$f" ]] && echo "${f##*/"$1".}"; done; }
@@ -366,8 +367,10 @@ for _ in $(seq 1 100); do [[ -e "$FAKE/container.hidden" ]] || break; sleep 0.1;
 [[ ! -e "$FAKE/container.hidden" ]] && ok "the run removes its things when its last process ends by itself" || bad "the container stays after the last process"
 sleep 0.5
 # A hidden process that ignores SIGTERM.
-box "$K" "$TMP/tree" -- bash -c 'setsid env -u BUILDBOX_RUN bash -c "trap : TERM; echo \$\$ >\"\$HOME/stubborn\"; while :; do sleep 1; done" >/dev/null 2>&1 & until [[ -s "$HOME/stubborn" ]]; do sleep 0.1; done' >/dev/null 2>&1
-box "$K" --kill >/dev/null 2>&1
+box "$K" "$TMP/tree" -- bash -c 'docker run -d --name stubborn image; setsid env -u BUILDBOX_RUN bash -c "trap : TERM; echo \$\$ >\"\$HOME/stubborn\"; while :; do sleep 1; done" >/dev/null 2>&1 & until [[ -s "$HOME/stubborn" ]]; do sleep 0.1; done' >/dev/null 2>&1
+[[ -e "$FAKE/container.stubborn" ]] || bad "control: no container"
+touch "$FAKE/slowdocker"; box "$K" --kill >/dev/null 2>&1; rm "$FAKE/slowdocker"
+[[ ! -e "$FAKE/container.stubborn" ]] && ok "--kill removes the run's things, also when it ended the leader's sweep" || bad "the container stays after --kill"
 kill -0 "$(cat "$BOXHOME/stubborn")" 2>/dev/null && bad "--kill left a process that ignores SIGTERM" || ok "--kill ends a hidden process that ignores SIGTERM"
 rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 0 "... and the name is free"
