@@ -272,6 +272,50 @@ pub async fn latest_cursor(journal: &dyn Journal, ctx: &Context) -> Result<Lates
 }
 
 /// Memoized answers of [`FeedAccess`] for one call.
+/// `entry` without the address of an email grantee, unless the caller may see the emails on its
+/// node. `known` keeps the answers per node.
+async fn shown_entry(
+    access: &dyn FeedAccess,
+    known: &mut HashMap<NodeId, bool>,
+    mut entry: JournalEntry,
+) -> Result<JournalEntry> {
+    if entry.data["grantee"]["type"].as_str() != Some("email") {
+        return Ok(entry);
+    }
+    let allowed = match entry.node_id {
+        None => false,
+        Some(node) => match known.get(&node) {
+            Some(v) => *v,
+            None => {
+                let v = access.may_see_emails(node).await?;
+                known.insert(node, v);
+                v
+            }
+        },
+    };
+    if !allowed {
+        crate::sharing::rules::hide_pending_email(&mut entry.data);
+    }
+    Ok(entry)
+}
+
+/// The journal entries of another answer than the feed (`listAgentActivity`) as the caller gets
+/// them: the rule of the feed for the address of an email grantee (review of PRIV-1). The journal
+/// keeps the address, because the undo of a removed grant needs it.
+pub async fn entries_for_caller(
+    services: &Services,
+    ctx: &Context,
+    entries: Vec<JournalEntry>,
+) -> Result<Vec<JournalEntry>> {
+    let access = ServicesAccess { services, ctx };
+    let mut known = HashMap::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        out.push(shown_entry(&access, &mut known, entry).await?);
+    }
+    Ok(out)
+}
+
 struct Memo<'a> {
     access: &'a dyn FeedAccess,
     journal: &'a dyn Journal,
@@ -317,25 +361,8 @@ impl Memo<'_> {
 
     /// The entry as the caller gets it: the address of an email grantee only for those who may
     /// see it ([`FeedAccess::may_see_emails`]).
-    async fn shown(&mut self, mut entry: JournalEntry) -> Result<JournalEntry> {
-        if entry.data["grantee"]["type"].as_str() != Some("email") {
-            return Ok(entry);
-        }
-        let allowed = match entry.node_id {
-            None => false,
-            Some(node) => match self.emails.get(&node) {
-                Some(v) => *v,
-                None => {
-                    let v = self.access.may_see_emails(node).await?;
-                    self.emails.insert(node, v);
-                    v
-                }
-            },
-        };
-        if !allowed {
-            crate::sharing::rules::hide_pending_email(&mut entry.data);
-        }
-        Ok(entry)
+    async fn shown(&mut self, entry: JournalEntry) -> Result<JournalEntry> {
+        shown_entry(self.access, &mut self.emails, entry).await
     }
 
     async fn can_view_opt(&mut self, node: Option<NodeId>) -> Result<bool> {

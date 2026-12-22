@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::role::RoleKind;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use std::sync::Arc;
 use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
@@ -400,28 +400,98 @@ pub(crate) fn catalog(conn: &Connection) -> Result<Catalog, EngineError> {
     Ok(Catalog { tables })
 }
 
-/// The views of `main` with their columns and `CREATE VIEW` statements, without the Ruum objects.
-pub(crate) fn view_definitions(conn: &Connection) -> Result<Vec<ViewDefinition>, EngineError> {
+/// The most views of a SQLite database whose names [`view_definitions`] looks for.
+const VIEW_NAMES: usize = 1000;
+
+/// The views `names` of `main` and the views that they read, with their columns and `CREATE VIEW`
+/// statements, without the Ruum objects ([`crate::DatabaseEngine::view_definitions`]).
+///
+/// SQLite keeps no list of what a view reads, so a view counts as read when its name is anywhere in
+/// the text (more than needed, never less).
+pub(crate) fn view_definitions(
+    conn: &Connection,
+    names: &[String],
+    limits: ViewLimits,
+) -> Result<Vec<ViewDefinition>, EngineError> {
+    let mut wanted: Vec<String> = Vec::new();
+    for name in names {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT name FROM main.sqlite_schema \
+                 WHERE type = 'view' AND name = ?1 COLLATE NOCASE",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some(n) = found
+            && !is_ruum_name(&n)
+            && !wanted.contains(&n)
+        {
+            wanted.push(n);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unread = || wanted.iter().cloned().map(ViewDefinition::unread).collect();
     let mut stmt = conn
-        .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'view' ORDER BY name")
+        .prepare("SELECT name FROM main.sqlite_schema WHERE type = 'view' LIMIT ?1")
         .map_err(internal)?;
-    let views: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    let mut others: Vec<String> = stmt
+        .query_map([VIEW_NAMES as i64 + 1], |r| r.get(0))
         .map_err(internal)?
         .collect::<Result<_, _>>()
         .map_err(internal)?;
-    views
-        .into_iter()
-        .filter(|(n, _)| !is_ruum_name(n))
-        .map(|(name, sql)| {
-            let columns = table(conn, &name, "view")?.columns;
-            Ok(ViewDefinition {
-                columns: columns.into_iter().map(|c| c.name).collect(),
-                name,
-                sql,
-            })
-        })
-        .collect()
+    if others.len() > VIEW_NAMES {
+        return Ok(unread());
+    }
+    others.retain(|n| !is_ruum_name(n) && !wanted.contains(n));
+    let mut queue = wanted.clone();
+    let mut out: Vec<ViewDefinition> = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(name) = queue.pop() {
+        // The length first: a text over the limit is never copied out of the database.
+        let length: i64 = conn
+            .query_row(
+                "SELECT length(CAST(sql AS BLOB)) FROM main.sqlite_schema \
+                 WHERE type = 'view' AND name = ?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        if out.len() >= limits.views || bytes.saturating_add(length) > limits.bytes {
+            return Ok(unread());
+        }
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type = 'view' AND name = ?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let columns = table(conn, &name, "view")?.columns;
+        let text = sql.to_ascii_lowercase();
+        let read = |n: &String| {
+            // A quote in a name is written twice in the text; such a view is always read.
+            n.contains(['"', '`', '\'', ']']) || text.contains(&n.to_ascii_lowercase())
+        };
+        let (more, rest) = others.into_iter().partition(read);
+        others = rest;
+        queue.extend::<Vec<String>>(more);
+        let view = ViewDefinition {
+            columns: columns.into_iter().map(|c| c.name).collect(),
+            name,
+            sql,
+        };
+        bytes = bytes.saturating_add(view.bytes());
+        if bytes > limits.bytes {
+            return Ok(unread());
+        }
+        out.push(view);
+    }
+    Ok(out)
 }
 
 fn table(conn: &Connection, name: &str, kind: &str) -> Result<CatalogTable, EngineError> {

@@ -72,7 +72,7 @@
 //! of an agent never run at once (contract: `202` with an approval, card A-2).
 
 use super::own_schema;
-use ruum_dbengine::{DataClass, EngineKind, ViewDefinition};
+use ruum_dbengine::{DataClass, EngineKind, ViewDefinition, ViewLimits};
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -280,7 +280,7 @@ impl ClassMap {
     ///
     /// Read from the text of the definition, fail closed: in a view that names a restricted column,
     /// a column whose item cannot be read is restricted, and every column is when the view has a
-    /// subquery, a `WITH` or a set operation. A view that only filters by a restricted column keeps
+    /// subquery, a `WITH`, a set operation or a function with an alias in its `FROM`. A view that only filters by a restricted column keeps
     /// its plain columns. More views, or more text, than one check may read: every column of the
     /// views in `tables` is restricted. Only the public path uses this; a materialized view holds
     /// stored values, and the class that a person gave its columns stands.
@@ -294,7 +294,16 @@ impl ClassMap {
             EngineKind::Postgres => a == b,
             EngineKind::Sqlite => a.eq_ignore_ascii_case(b),
         };
-        let index = |name: &str| views.iter().position(|v| same(&v.name, name));
+        let key = |name: &str| match engine {
+            EngineKind::Postgres => name.to_string(),
+            EngineKind::Sqlite => name.to_ascii_lowercase(),
+        };
+        let by_name: HashMap<String, usize> = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (key(&v.name), i))
+            .collect();
+        let index = |name: &str| by_name.get(&key(name)).copied();
         // The views to read, inner ones first (a view cannot read itself in either engine).
         let mut order: Vec<usize> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
@@ -312,8 +321,8 @@ impl ClassMap {
             if !seen.insert(i) {
                 continue;
             }
-            bytes = bytes.saturating_add(views[i].sql.len());
-            if seen.len() > MAX_VIEWS_READ || bytes > MAX_VIEW_BYTES_READ {
+            bytes = bytes.saturating_add(views[i].bytes());
+            if seen.len() > VIEW_LIMITS.views || bytes > VIEW_LIMITS.bytes {
                 for v in views
                     .iter()
                     .filter(|v| tables.iter().any(|t| same(t, &v.name)))
@@ -324,6 +333,7 @@ impl ClassMap {
             }
             stack.push((i, true));
             for t in tokens(engine, &views[i].sql).unwrap_or_default() {
+                // An unquoted name in Postgres is written in lower case already.
                 if let T::Word(_, name) | T::Quoted(name) = &t
                     && let Some(inner) = index(name)
                 {
@@ -358,6 +368,19 @@ impl ClassMap {
     }
 
     fn restrict_columns(&mut self, view: &ViewDefinition, class: impl Fn(usize) -> DataClass) {
+        if view.sql.is_empty() {
+            // The engine did not read it ([`ViewDefinition::unread`]): every column that the
+            // server knows of the view.
+            let known: Vec<(String, String)> = self
+                .tables
+                .iter()
+                .filter(|(t, _)| t.eq_ignore_ascii_case(&view.name))
+                .flat_map(|(t, cols)| cols.keys().map(|c| (t.clone(), c.clone())))
+                .collect();
+            for (table, column) in known {
+                self.add(&table, &column, DataClass::Personal);
+            }
+        }
         for (i, column) in view.columns.iter().enumerate() {
             // `normal` never loosens a class (`add` keeps the stricter one), but it would make a
             // column that the store does not have yet `normal`.
@@ -484,6 +507,24 @@ struct Name {
 }
 
 impl Name {
+    /// Whether two names of one statement are the same: SQLite compares without case, Postgres
+    /// folds an unquoted name to lower case and compares exactly, so `"P"` is neither `"p"` nor
+    /// `P`, and `"p"` is `P` (Kimi's second review of PRIV-1, finding 3).
+    fn same(&self, other: &Name) -> bool {
+        let folded = |n: &Name| {
+            if n.quoted {
+                n.text.clone()
+            } else {
+                n.text.to_ascii_lowercase()
+            }
+        };
+        if self.fold {
+            self.text.eq_ignore_ascii_case(&other.text)
+        } else {
+            folded(self) == folded(other)
+        }
+    }
+
     /// SQLite compares names without case. Postgres folds an unquoted name to lower case
     /// (ASCII only in UTF-8) and compares exactly, so an unquoted `people` never means a quoted
     /// table `"PEOPLE"` (Kimi re-check 7 of V-1b: a case-insensitive match picked whichever of
@@ -554,6 +595,8 @@ pub struct Footprint {
     star: bool,
     /// A view definition ([`Footprint::of_view`]).
     view: bool,
+    /// The tables that a view definition reads under their own name (`FROM people`).
+    bare_tables: Vec<Name>,
     /// The tables that a view definition reads. Such a name in an expression can be the whole row,
     /// also when a column has the name too.
     row_tables: HashSet<String>,
@@ -889,10 +932,12 @@ fn skip_group(ts: &[T], i: usize) -> usize {
     ts.len()
 }
 
-/// The most views, and the most text of definitions, that [`ClassMap::restrict_views`] reads for
-/// one public query.
-const MAX_VIEWS_READ: usize = 64;
-const MAX_VIEW_BYTES_READ: usize = 256 * 1024;
+/// The most views, and the most text of definitions, that one public query reads: the engine sends
+/// no more, and [`ClassMap::restrict_views`] checks no more.
+pub const VIEW_LIMITS: ViewLimits = ViewLimits {
+    views: 64,
+    bytes: 256 * 1024,
+};
 
 /// Words that a stored view definition writes without a quote and that are no column: the later
 /// words of a type name (`character varying`, `timestamp without time zone`) and the fields of
@@ -937,7 +982,9 @@ impl Footprint {
             // `CREATE VIEW v (a, b) AS`: the columns have names of their own.
             renames = ts.drain(..body).any(|t| t == T::LParen);
         }
-        if ts.is_empty() {
+        // SQLite takes `people.'email'` for a column; the reader sees a literal.
+        let literal_name = ts.windows(2).any(|w| w == [T::Period, T::Lit]);
+        if ts.is_empty() || literal_name {
             // Not readable: every column counts as restricted.
             return Footprint {
                 fold,
@@ -951,7 +998,8 @@ impl Footprint {
         let mut f = Footprint {
             fold,
             view: true,
-            derived: ts.iter().filter(|t| t.is_kw("SELECT")).count() != 1,
+            derived: ts.iter().filter(|t| t.is_kw("SELECT")).count() != 1
+                || function_in_from(&ts, fold),
             ..Footprint::default()
         };
         f.read_names(&ts, tables);
@@ -983,12 +1031,8 @@ impl Footprint {
     fn reads_restricted(&self, tables: &ClassMap) -> bool {
         let only_derived = |q: &Name| {
             tables.table_name(q).is_none()
-                && self.aliases.iter().any(|(a, _)| q.matches(&a.text))
-                && self
-                    .aliases
-                    .iter()
-                    .filter(|(a, _)| a.text.eq_ignore_ascii_case(&q.text))
-                    .all(|(_, table)| table.is_none())
+                && self.is_alias(q)
+                && self.aliased(q).all(|table| table.is_none())
         };
         self.all.refs.iter().any(|r| match r {
             Ref::Column(Some(q), _) if only_derived(q) => false,
@@ -1077,6 +1121,13 @@ impl Footprint {
                     self.alias_lists.push((alias.clone(), name.clone(), cols));
                 }
                 self.aliases.push((alias, Some(name)));
+            } else if self.view
+                && prev.is_some_and(|p| {
+                    matches!(p, T::Comma | T::LParen)
+                        || p.kw().is_some_and(|k| TABLE_POSITION.contains(&k))
+                })
+            {
+                self.bare_tables.push(name);
             }
         }
         // Aliases of subqueries: `) a`, `) AS a`.
@@ -1089,9 +1140,10 @@ impl Footprint {
             if had_as {
                 j += 1;
             }
-            // `CAST(x AS t)` is `)` after; `(...) AS (` is a CTE body.
+            // `CAST(x AS t)` is `)` after; `(...) AS (` is a CTE body. In a view, `f(x) t(a)` in the
+            // `FROM` names the result of a function ([`function_in_from`]).
             if let Some(alias) = ts.get(j).and_then(|t| alias_name(t, fold))
-                && !matches!(ts.get(j + 1), Some(T::LParen))
+                && (self.view || !matches!(ts.get(j + 1), Some(T::LParen)))
             {
                 self.aliases.push((alias, None));
             }
@@ -1121,14 +1173,8 @@ impl Footprint {
     ) -> Option<String> {
         self.alias_lists.iter().find_map(|(alias, table, cols)| {
             let hit = match qualifier {
-                Some(q) => {
-                    q.text.eq_ignore_ascii_case(&alias.text)
-                        && (q.quoted == alias.quoted || self.fold)
-                }
-                None => cols.iter().any(|c| {
-                    c.text.eq_ignore_ascii_case(&column.text)
-                        && (c.quoted == column.quoted || self.fold)
-                }),
+                Some(q) => q.same(alias),
+                None => cols.iter().any(|c| c.same(column)),
             };
             if hit { tables.table_name(table) } else { None }
         })
@@ -1137,9 +1183,19 @@ impl Footprint {
     fn alias(&self, name: &Name) -> Option<&Option<Name>> {
         self.aliases
             .iter()
-            .find(|(a, _)| {
-                a.text.eq_ignore_ascii_case(&name.text) && (a.quoted == name.quoted || self.fold)
-            })
+            .find(|(a, _)| a.same(name))
+            .map(|(_, t)| t)
+    }
+
+    fn is_alias(&self, name: &Name) -> bool {
+        self.aliased(name).next().is_some()
+    }
+
+    /// What the aliases with this name stand for: more than one when a subquery uses the name again.
+    fn aliased<'a>(&'a self, name: &'a Name) -> impl Iterator<Item = &'a Option<Name>> {
+        self.aliases
+            .iter()
+            .filter(|(a, _)| a.same(name))
             .map(|(_, t)| t)
     }
 
@@ -1370,6 +1426,33 @@ impl Footprint {
 
     /// The class of one reference.
     fn class_of(&self, r: &Ref, tables: &ClassMap) -> DataClass {
+        // The server does not follow the scopes of a view, so a name that stands for more than one
+        // relation there counts as the strictest of them.
+        if self.view
+            && let Ref::Column(Some(q), _) | Ref::Whole(Some(q)) = r
+            && let targets = self
+                .aliased(q)
+                .map(Option::as_ref)
+                .chain(self.bare_tables.iter().filter(|t| t.same(q)).map(Some))
+                .collect::<Vec<_>>()
+            && targets.len() > 1
+        {
+            let one = |target: Option<&Name>| {
+                let table = target.and_then(|n| tables.table_name(n));
+                match (table, r) {
+                    (Some(t), Ref::Column(_, c)) => tables
+                        .column_names(&t)
+                        .find(|(col, _)| c.matches(col))
+                        .map_or(DataClass::Personal, |(_, class)| class),
+                    (Some(t), Ref::Whole(_)) => tables.whole_table(&t),
+                    (None, _) => DataClass::Personal,
+                }
+            };
+            return targets
+                .into_iter()
+                .map(one)
+                .fold(DataClass::Normal, stricter);
+        }
         let resolve_table = |q: &Name| -> Option<Option<String>> {
             // Some(Some(table)): a table; Some(None): a subquery or CTE; None: unknown.
             if let Some(t) = self.alias(q) {
@@ -1618,6 +1701,38 @@ fn in_expression(ts: &[T], i: usize) -> bool {
         }
         Some(_) => true,
     }
+}
+
+/// Whether the `FROM` of a view with one `SELECT` gives a name to something in parentheses: a
+/// function (`f(p.email) t(label)`, `... WITH ORDINALITY AS t(label, n)`) or a join. The name can be
+/// that of a real table, and its columns hold what the function made of its arguments (review of
+/// PRIV-1).
+fn function_in_from(ts: &[T], fold: bool) -> bool {
+    const AFTER_FROM: &[&str] = &[
+        "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR",
+    ];
+    let depth = depths(ts);
+    let Some(from) = (0..ts.len()).find(|&i| depth[i] == 0 && ts[i].is_kw("FROM")) else {
+        return false;
+    };
+    let end = (from..ts.len())
+        .find(|&i| depth[i] == 0 && ts[i].kw().is_some_and(|k| AFTER_FROM.contains(&k)))
+        .unwrap_or(ts.len());
+    (from..end).any(|i| {
+        let mut j = i + 1;
+        if ts[i] != T::RParen {
+            return false;
+        }
+        if ts.get(j).is_some_and(|t| t.is_kw("WITH"))
+            && ts.get(j + 1).is_some_and(|t| t.is_kw("ORDINALITY"))
+        {
+            j += 2;
+        }
+        if ts.get(j).is_some_and(|t| t.is_kw("AS")) {
+            j += 1;
+        }
+        j < end && alias_name(&ts[j], fold).is_some()
+    })
 }
 
 /// A word that can be an alias.

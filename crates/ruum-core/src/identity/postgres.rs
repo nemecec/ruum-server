@@ -1301,6 +1301,18 @@ mod apply_tests {
         async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {
             self.inner.read(object).await
         }
+        async fn find(
+            &self,
+            object_type: &str,
+            object_id: Option<&str>,
+            relation: &str,
+            subject: &SubjectRef,
+            limit: u32,
+        ) -> Result<Vec<Relationship>> {
+            self.inner
+                .find(object_type, object_id, relation, subject, limit)
+                .await
+        }
     }
 
     async fn tenant_tx(pool: &PgPool, t: TenantId) -> Transaction<'static, Postgres> {

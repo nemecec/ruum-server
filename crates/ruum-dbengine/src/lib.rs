@@ -73,10 +73,20 @@ pub trait DatabaseEngine: Send + Sync {
     /// The schema of the database, without the Ruum objects.
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError>;
 
-    /// The definitions of the views in the database's own schema. The query layer reads from them
-    /// which view columns are computed from a restricted column, so that a published view shows no
-    /// pseudonym to the public (card PRIV-1). Not the materialized views: they hold stored values.
-    async fn view_definitions(&self, db: &DatabaseRef) -> Result<Vec<ViewDefinition>, EngineError>;
+    /// The definitions of the views `names` in the database's own schema, and of every view that
+    /// they read, directly or through another view. The query layer reads from them which view
+    /// columns are computed from a restricted column, so that a published view shows no pseudonym
+    /// to the public (card PRIV-1). Not the materialized views: they hold stored values.
+    ///
+    /// A name that is no view is left out. More than `limits`: only the views of `names`, each
+    /// without its text and columns ([`ViewDefinition::unread`]), so the core never receives more
+    /// than the limits (Kimi's second review of PRIV-1, finding 1).
+    async fn view_definitions(
+        &self,
+        db: &DatabaseRef,
+        names: &[String],
+        limits: ViewLimits,
+    ) -> Result<Vec<ViewDefinition>, EngineError>;
 
     /// Whether a masked session (a kind whose lens hides a value: `masked_write`, `write`) may
     /// not write here: the database holds tenant code (functions, triggers, rules, policies,

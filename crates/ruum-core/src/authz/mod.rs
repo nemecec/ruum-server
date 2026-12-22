@@ -35,6 +35,7 @@ use crate::ids::{NodeId, TenantId, UserId};
 use crate::nodes::NodeStore;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use time::OffsetDateTime;
 
 /// The roles of section 3.2 (the Google Drive model), from lowest to highest. A higher role
@@ -267,6 +268,17 @@ pub trait Authz: Send + Sync {
 
     /// The relationships whose object matches. Used to list grants.
     async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>>;
+
+    /// At most `limit` relationships of exactly this subject under `relation`, on one object of
+    /// `object_type` or on any of them. A wildcard or a set that holds the subject does not match.
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>>;
 }
 
 /// The graph subject whose rights apply to the request: `user:<id>` for a user and for an agent
@@ -350,6 +362,12 @@ pub fn nobody() -> SubjectRef {
     SubjectRef::user(UserId(uuid::Uuid::nil()))
 }
 
+/// The most tuples that one [`Authz::find`] of [`own_view_bulk`] asks for.
+const VIEWER_ROWS: u32 = 1000;
+/// The most [`Authz::find`] calls of one [`own_view_bulk`]. A guest in no group needs six at
+/// most.
+const VIEWER_READS: usize = 64;
+
 /// Whether `subject` may see `node` by a right of its own (card PRIV-1, finding PV-1).
 ///
 /// A project published for "anyone signed in" writes `node:<app>#viewer@user:*`, so the graph's
@@ -357,28 +375,23 @@ pub fn nobody() -> SubjectRef {
 /// show them the node: its grants, its role grants, its journal entries, its names. So every
 /// answer of the core to "may the caller see this node" comes from here or from
 /// [`own_view_bulk`], never from a plain `view` check of a user.
-///
-/// Without a wildcard, `view` is the answer. With one ([`nobody`] has `view` too), the subject
-/// needs a right that does not come from it: `comment` or more on the node, the team's content
-/// role, a grant to the subject or to a subject set that holds it, or its own `view` of the parent
-/// or of a folder with a member link to the node. Such a folder never holds a wildcard (a
-/// publication writes them on items without children only); one that does counts for nobody
-/// (fail closed). Share links and apps are not users, so no wildcard reaches them.
 pub async fn own_view(authz: &dyn Authz, subject: &SubjectRef, node: NodeId) -> Result<bool> {
-    let object = ObjectRef::node(node);
-    if !authz.check(subject, "view", &object, None).await? {
-        return Ok(false);
-    }
-    if subject.object.object_type != "user"
-        || !authz.check(&nobody(), "view", &object, None).await?
-    {
-        return Ok(true);
-    }
-    view_without_wildcard(authz, subject, &object).await
+    let sees = own_view_bulk(authz, subject, &[ObjectRef::node(node)]).await?;
+    Ok(sees == [true])
 }
 
-/// [`own_view`] of many nodes, for lists and search results: one bulk check more than a plain
-/// `view`, and the closer look only at nodes that a wildcard opens.
+/// [`own_view`] of many nodes, for lists and search results.
+///
+/// Without a wildcard, `view` is the answer. With one ([`nobody`] has `view` too), the subject
+/// needs a right that does not come from it: `view_above` (`comment` or more, the team's content
+/// role, `view` of the parent or of a folder with a member link to the node), or a `viewer` tuple
+/// that names the subject or a set that holds it. A folder above never holds a wildcard (a
+/// publication writes them on items without children only); where one does, only `comment` or a
+/// tuple on the node itself counts (fail closed). Share links and apps are not users, so no
+/// wildcard reaches them.
+///
+/// The number of calls does not grow with the nodes or with the grants on them: at most five bulk
+/// checks and [`VIEWER_READS`] reads of [`VIEWER_ROWS`] tuples (Kimi's second review of PRIV-1).
 pub async fn own_view_bulk(
     authz: &dyn Authz,
     subject: &SubjectRef,
@@ -388,53 +401,115 @@ pub async fn own_view_bulk(
     if subject.object.object_type != "user" {
         return Ok(sees);
     }
-    let at: Vec<usize> = (0..nodes.len()).filter(|i| sees[*i]).collect();
-    if at.is_empty() {
-        return Ok(sees);
-    }
-    let seen: Vec<ObjectRef> = at.iter().map(|i| nodes[*i].clone()).collect();
-    let open = authz.check_bulk(&nobody(), "view", &seen).await?;
-    for ((i, object), open) in at.into_iter().zip(&seen).zip(open) {
-        if open {
-            sees[i] = view_without_wildcard(authz, subject, object).await?;
+    let seen: Vec<usize> = (0..nodes.len()).filter(|i| sees[*i]).collect();
+    let open = having(authz, &nobody(), "view", nodes, &seen).await?;
+    let above = having(authz, subject, "view_above", nodes, &open).await?;
+    let open_above = having(authz, &nobody(), "view_above", nodes, &above).await?;
+    let comments = having(authz, subject, "comment", nodes, &open_above).await?;
+    let mut left = Vec::new();
+    for i in open {
+        let own = above.contains(&i) && (!open_above.contains(&i) || comments.contains(&i));
+        if !own {
+            sees[i] = false;
+            left.push(i);
         }
+    }
+    for i in named_viewers(authz, subject, nodes, left).await? {
+        sees[i] = true;
     }
     Ok(sees)
 }
 
-/// The part of [`own_view`] for a node whose `view` a wildcard gives to every user.
-async fn view_without_wildcard(
+/// The places of `at` (in `nodes`) where `subject` has `permission`. No places: no call.
+async fn having(
     authz: &dyn Authz,
     subject: &SubjectRef,
-    node: &ObjectRef,
-) -> Result<bool> {
-    if authz.check(subject, "comment", node, None).await? {
-        return Ok(true);
+    permission: &str,
+    nodes: &[ObjectRef],
+    at: &[usize],
+) -> Result<Vec<usize>> {
+    if at.is_empty() {
+        return Ok(Vec::new());
     }
-    for r in authz.read(node).await? {
-        let from = &r.subject.object;
-        let own = match r.relation.as_str() {
-            // The grant itself, or a subject set (`group#member`, `tenant#member`) that holds the
-            // subject. A wildcard has no relation and never equals a real subject.
-            "viewer" => {
-                r.subject == *subject
-                    || match r.subject.relation.as_deref() {
-                        Some(rel) => authz.check(subject, rel, from, None).await?,
-                        None => false,
-                    }
+    let objects: Vec<ObjectRef> = at.iter().map(|i| nodes[*i].clone()).collect();
+    let has = authz.check_bulk(subject, permission, &objects).await?;
+    let has = at.iter().zip(has).filter(|(_, has)| *has);
+    Ok(has.map(|(i, _)| *i).collect())
+}
+
+/// The places of `left` whose node has a `viewer` tuple for `subject`, or for a group or a tenant
+/// that holds it. Reads by subject, so a node with many grants costs nothing. A node that the
+/// bounded reads did not find stays hidden.
+async fn named_viewers(
+    authz: &dyn Authz,
+    subject: &SubjectRef,
+    nodes: &[ObjectRef],
+    mut left: Vec<usize>,
+) -> Result<Vec<usize>> {
+    let mut found = Vec::new();
+    let mut reads = VIEWER_READS;
+    let mut holders = vec![subject.clone()];
+    let mut next = 0;
+    while next < holders.len() && !left.is_empty() {
+        let holder = holders[next].clone();
+        next += 1;
+        // One node: ask for its tuple. Many: the nodes that name the holder, and one by one only
+        // when that list is cut.
+        let mut named = HashSet::new();
+        let mut cut = left.len() == 1;
+        if !cut && take(&mut reads) {
+            let tuples = authz
+                .find("node", None, "viewer", &holder, VIEWER_ROWS)
+                .await?;
+            cut = tuples.len() >= VIEWER_ROWS as usize;
+            named.extend(tuples.into_iter().map(|r| r.object));
+        }
+        if cut {
+            for i in &left {
+                let object = &nodes[*i];
+                if !named.contains(object) && take(&mut reads) {
+                    let id = Some(object.object_id.as_str());
+                    let tuples = authz.find("node", id, "viewer", &holder, 1).await?;
+                    named.extend(tuples.into_iter().map(|r| r.object));
+                }
             }
-            "team" => authz.check(subject, "team_viewer", from, None).await?,
-            "parent" | "collection" => {
-                authz.check(subject, "view", from, None).await?
-                    && !authz.check(&nobody(), "view", from, None).await?
+        }
+        let (hit, rest) = left.into_iter().partition(|i| named.contains(&nodes[*i]));
+        found.extend::<Vec<usize>>(hit);
+        left = rest;
+        // The sets that hold the holder: groups (also in groups) and tenants.
+        for set in ["group", "tenant"] {
+            if left.is_empty() || !take(&mut reads) {
+                break;
             }
-            _ => false,
-        };
-        if own {
-            return Ok(true);
+            for r in authz
+                .find(set, None, "member", &holder, VIEWER_ROWS)
+                .await?
+            {
+                let holder = SubjectRef {
+                    object: r.object,
+                    relation: Some("member".to_string()),
+                };
+                if holders.len() < VIEWER_READS && !holders.contains(&holder) {
+                    holders.push(holder);
+                }
+            }
         }
     }
-    Ok(false)
+    if reads == 0 && !left.is_empty() {
+        tracing::warn!(
+            nodes = left.len(),
+            "own view: the read limit was reached; the nodes that were not checked stay hidden"
+        );
+    }
+    Ok(found)
+}
+
+/// Takes one from a budget; `false` when nothing is left.
+fn take(budget: &mut usize) -> bool {
+    let left = *budget > 0;
+    *budget = budget.saturating_sub(1);
+    left
 }
 
 /// The highest role that `subject` has on `node` in the graph, without any scope. Asks from the

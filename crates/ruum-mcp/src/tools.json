@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "86a642c3cd0f224d1800778193ffa9a1893e7cd9f7277b891aea1add6bb4d829",
+ "openapi_sha256": "e651243339b36ac63c9d338cffdf1649b68654ab778f92fa516c186268016e60",
  "tools_sha256": "4e716527014b12d7bc05fdbdfedc8fd33554d6e10ca4cd69f2191085d5936865",
  "tools": [
   {
@@ -1915,7 +1915,8 @@
           "type": "object",
           "description": "A person by email. A grant stays an email grant until the person proves the address: a sign-in or a web session with that verified email binds it, and a person who is not in the tenant then becomes a guest while the tenant allows guests (see `addGrant`).",
           "required": [
-           "type"
+           "type",
+           "email"
           ],
           "properties": {
            "type": {
@@ -1924,8 +1925,7 @@
            },
            "email": {
             "type": "string",
-            "format": "email",
-            "description": "Required in requests (`422 validation_failed` without it). In answers that list or change grants, and in the changes feed, it is there only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ \"type\": \"email\" }`: somebody is invited, not who."
+            "format": "email"
            }
           }
          },
@@ -4892,7 +4892,8 @@
           "type": "object",
           "description": "A person by email. A grant stays an email grant until the person proves the address: a sign-in or a web session with that verified email binds it, and a person who is not in the tenant then becomes a guest while the tenant allows guests (see `addGrant`).",
           "required": [
-           "type"
+           "type",
+           "email"
           ],
           "properties": {
            "type": {
@@ -4901,8 +4902,7 @@
            },
            "email": {
             "type": "string",
-            "format": "email",
-            "description": "Required in requests (`422 validation_failed` without it). In answers that list or change grants, and in the changes feed, it is there only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ \"type\": \"email\" }`: somebody is invited, not who."
+            "format": "email"
            }
           }
          },
@@ -6166,7 +6166,8 @@
             "type": "object",
             "description": "A person by email. A grant stays an email grant until the person proves the address: a sign-in or a web session with that verified email binds it, and a person who is not in the tenant then becomes a guest while the tenant allows guests (see `addGrant`).",
             "required": [
-             "type"
+             "type",
+             "email"
             ],
             "properties": {
              "type": {
@@ -6175,8 +6176,7 @@
              },
              "email": {
               "type": "string",
-              "format": "email",
-              "description": "Required in requests (`422 validation_failed` without it). In answers that list or change grants, and in the changes feed, it is there only for callers who may see the email of a `GranteeUser` (a member, admin or owner who may share the node; for an app role, one who may change the role grants). Everybody else gets `{ \"type\": \"email\" }`: somebody is invited, not who."
+              "format": "email"
              }
             }
            },

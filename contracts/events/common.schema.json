@@ -96,7 +96,7 @@
         },
         {
           "type": "object",
-          "description": "The journal keeps the address. The changes feed leaves `email` out for a caller who may not see the emails of the grantees on the node (card PRIV-1).",
+          "description": "The journal keeps the address. The changes feed and `listAgentActivity` leave `email` out for a caller who may not see the emails of the grantees on the node (card PRIV-1).",
           "required": [
             "type"
           ],

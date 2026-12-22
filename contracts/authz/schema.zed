@@ -182,6 +182,12 @@ definition node {
     // Read, download, list.
     permission view = comment + viewer + link_viewer + team->team_viewer + parent->view + collection->view
 
+    // `view` without what the node's own `viewer` relation gives (card PRIV-1). Only for
+    // `ruum_core::authz::own_view_bulk`: on an app that is published `signed_in`, `viewer` holds
+    // `user:*`, so the core asks this for all other ways to see the node, and reads the `viewer`
+    // tuples of the person apart. It goes when `user:*` leaves `viewer`.
+    permission view_above = comment + team->team_viewer + parent->view + collection->view
+
     // The `manage` that always shares: ownership, manager grants, and team members with
     // `manage` while the policy `members_can_share` is true.
     permission sharing_manager = owner + manager + team->sharing_member + parent->sharing_manager
