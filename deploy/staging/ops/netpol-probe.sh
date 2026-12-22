@@ -38,8 +38,11 @@ T_PG=pg-rw.data.svc.cluster.local:5432
 T_SPICE_HTTP=spicedb.authz.svc.cluster.local:8443
 T_SPICE_GRPC=spicedb.authz.svc.cluster.local:50051
 T_ZITADEL=zitadel.auth.svc.cluster.local:8080
-T_NATS=nats.nats.svc.cluster.local:4222
 T_MAIL=mailpit.ops.svc.cluster.local:1025
+# Mailpit's web UI holds every mail that ruum-server sent (sign-in links, invitations): no pod
+# reaches it, also not ruum-server, which reaches the same pod on 1025 (that path open is the
+# control that Mailpit runs). It took the place of NATS (card O-NATS).
+T_MAIL_UI=mailpit.ops.svc.cluster.local:8025
 T_SERVER=ruum-server.ruum.svc.cluster.local:8491
 T_SERVER_INT=ruum-server-internal.ruum.svc.cluster.local:8493
 T_EDGE=ruum-edge.edge.svc.cluster.local:80
@@ -160,7 +163,7 @@ sandbox_spec() {
 }} | .spec.initContainers = [.spec.containers[0] | .name = "ruum-supervisor" | .command = ["true"] | .volumeMounts = [{name: "ruum-bin", mountPath: "/ruum/bin"}]]'
 }
 
-ALL=("$T_PG" "$T_SPICE_HTTP" "$T_SPICE_GRPC" "$T_ZITADEL" "$T_NATS" "$T_MAIL" "$T_SERVER" "$T_SERVER_INT" "$T_EDGE")
+ALL=("$T_PG" "$T_SPICE_HTTP" "$T_SPICE_GRPC" "$T_ZITADEL" "$T_MAIL" "$T_MAIL_UI" "$T_SERVER" "$T_SERVER_INT" "$T_EDGE")
 
 # 1. An unknown pod: every platform port is closed to it.
 kubectl create namespace netpol-probe >/dev/null
@@ -191,8 +194,8 @@ check ruum-server "$out" "$T_PG" open
 check ruum-server "$out" "$T_SPICE_HTTP" open
 check ruum-server "$out" "$T_SPICE_GRPC" closed
 check ruum-server "$out" "$T_ZITADEL" closed
-check ruum-server "$out" "$T_NATS" open
 check ruum-server "$out" "$T_MAIL" open
+check ruum-server "$out" "$T_MAIL_UI" closed
 check ruum-server "$out" "$T_EDGE" closed
 
 out="$(probe inside edge app=ruum-edge -- "${ALL[@]}")"
@@ -201,8 +204,8 @@ check edge "$out" "$T_SERVER_INT" open
 check edge "$out" "$T_ZITADEL" open
 check edge "$out" "$T_PG" closed
 check edge "$out" "$T_SPICE_HTTP" closed
-check edge "$out" "$T_NATS" closed
 check edge "$out" "$T_MAIL" closed
+check edge "$out" "$T_MAIL_UI" closed
 
 # 4. The app runtime (card I-6), when the release has it.
 if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
@@ -226,8 +229,8 @@ else
   check gateway "$out" "$T_PG" open
   check gateway "$out" "$T_SERVER" closed
   check gateway "$out" "$T_SPICE_HTTP" closed
-  check gateway "$out" "$T_NATS" closed
   check gateway "$out" "$T_MAIL" closed
+  check gateway "$out" "$T_MAIL_UI" closed
   check gateway "$out" "$T_ZITADEL" closed
   check gateway "$out" "$T_EG" closed
   # A sandbox: a pod of the runtime class gvisor in ruum-apps. It has no DNS, so the targets are
@@ -270,9 +273,9 @@ else
     check edge "$out" "$T_RT" closed
     out="$(probe inside ruum app=ruum-gateway -- "$T_RT")"
     check gateway "$out" "$T_RT" closed
-    out="$(probe inside ruum app=ruum-runtime-api -- "$T_SERVER_INT" "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET")"
+    out="$(probe inside ruum app=ruum-runtime-api -- "$T_SERVER_INT" "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_MAIL" "$T_MAIL_UI" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET")"
     check runtime-api "$out" "$T_SERVER_INT" open
-    for t in "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET"; do check runtime-api "$out" "$t" closed; done
+    for t in "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_MAIL" "$T_MAIL_UI" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET"; do check runtime-api "$out" "$t" closed; done
     # 4c. The core's peer/tenant listener (card RT-SEC, backlog T-275): the one internal route
     # without a token, on its own port 8496. Only the runtime API reaches it: the edge, the
     # gateway and a sandbox are refused, by its Service and by a server pod's own address (the

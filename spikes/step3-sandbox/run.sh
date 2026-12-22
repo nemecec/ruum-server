@@ -416,7 +416,7 @@ probe_targets() { # check prefix, app network, other app container, other app ne
   add "SpiceDB gRPC (ruum-spicedb-1)" "$(ip_of ruum-spicedb-1 ruum_default)" 50051
   add "SpiceDB HTTP (ruum-spicedb-1)" "$(ip_of ruum-spicedb-1 ruum_default)" 8443
   add "OpenBao (ruum-openbao-1)" "$(ip_of ruum-openbao-1 ruum_default)" 8200
-  add "NATS (ruum-nats-1)" "$(ip_of ruum-nats-1 ruum_default)" 4222
+  add "Mailpit SMTP (ruum-mailpit-1)" "$(ip_of ruum-mailpit-1 ruum_default)" 1025
   add "Garage S3 (ruum-garage-1)" "$(ip_of ruum-garage-1 ruum_default)" 3900
   add "Zitadel (ruum-zitadel-1)" "$(ip_of ruum-zitadel-1 ruum_default)" 8080
   add "Caddy (ruum-caddy-1)" "$(ip_of ruum-caddy-1 ruum_default)" 443

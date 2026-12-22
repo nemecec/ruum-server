@@ -214,24 +214,6 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  nats:
-    image: nats:2.15.2-alpine
-    command: ["-c", "/etc/nats/nats.conf"]
-    volumes:
-      - ./nats/nats.conf:/etc/nats/nats.conf:ro
-      - nats:/data
-    ports:
-      - "127.0.0.1:4222:4222" # client
-      - "127.0.0.1:8222:8222" # monitoring
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
-      interval: 3s
-      timeout: 3s
-      retries: 40
-    mem_limit: 256m
-    restart: unless-stopped
-    logging: *logging
-
   openbao:
     image: openbao/openbao:2.7.2
     command: server -dev
@@ -448,7 +430,6 @@ volumes:
   garage-meta:
   garage-data:
   litestream-meta:
-  nats:
   caddy-data:
   caddy-config:
   forgejo:
