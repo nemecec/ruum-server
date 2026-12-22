@@ -624,8 +624,11 @@ pub async fn send(
     let (tenant, app) = (site.resolved.tenant_id, site.resolved.app_id);
     let slot = if out.upgrade.is_some() {
         let Some(slot) = gw.sandboxes.open_socket(tenant, app, from.key) else {
-            tracing::warn!(target: "ruum::gateway", "the WebSocket share of an app is full");
-            return Sent::Answer(pages::unavailable(site.look()));
+            static WARNING: Warning = Warning::new();
+            if let Some(more) = WARNING.due() {
+                tracing::warn!(target: "ruum::gateway", more, "the WebSocket share of an app is full");
+            }
+            return Sent::Answer(pages::busy(site.look()));
         };
         Arc::new(slot)
     } else {

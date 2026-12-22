@@ -35,6 +35,7 @@ fn wide() -> Share {
         per_tenant: 100,
         global: 100,
         time: T,
+        bytes: usize::MAX,
     }
 }
 
