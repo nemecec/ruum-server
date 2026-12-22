@@ -367,7 +367,8 @@ secret.
        supervisor's next ask gets the launch. A launch runs in a task of its own, so this also
        holds when its caller goes away (card SANDBOX-2, RUNTIME-3), and the time limits fit into
        each other (provisional): the claim within 12 s of the request, the write within 18 s, the
-       listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s.
+       listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s. At most
+       1024 launches are in work at once per replica (`429` above that).
        A claim whose write may have gone through (a timeout, a cut answer, `500`, `502`, `504`)
        or whose answer was lost is kept and not answered again: the run ends as exited
        (exit 125), as for any failed launch. A second launch would cost more than one run. A record's ledger rows go only when the record is
@@ -699,7 +700,8 @@ sandbox directory restarts an app. The state is in the shared slot (`sandbox_slo
   the first one again.
 - After an **end that the platform caused** (`Killed`: a lost or drained node, a deleted pod, a
   launch or wake that failed) the next restart waits at most 5 s after the last one. The answer
-  is `starting`, and it is no crash. A service that ends while its pod is being deleted counts
+  is `starting`, and it is no crash. After a start that failed, a replica starts nothing for that
+  deployment for the same 5 s (this wait is per replica, not in the slot). A service that ends while its pod is being deleted counts
   here, whatever its exit code. An eviction by the kubelet (node pressure, or an app that fills
   its `/tmp`) counts as a crash when the container shows an exit code: the two look the same.
 - A pod that is still being deleted 60 s after it should have gone (its node does not answer)
