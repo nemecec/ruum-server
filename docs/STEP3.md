@@ -1418,8 +1418,10 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   swept, so for it the start and the rollback are the triggers.
 - **Bounds and audit.** Table `app_image_heals` (migration 0047): one row per rebuild (trigger,
   lost and new digest, end, reason, the issue), the actor is the app. At most one rebuild of a
-  deployment runs (a claim of 15 minutes, renewed while it runs; a rebuild that loses it stops, and a
-  crashed server's rebuild is taken over and recorded `abandoned`), at most 10 per tenant per 24 hours (5 of them for the sweep and releases, so a
+  deployment runs (a claim of 18 minutes, renewed while it runs; a rebuild that loses it stops
+  at once and ends at least 6 minutes later, when no push it sent can still commit; a crashed
+  server's rebuild is taken over and recorded `abandoned`), at most 10 per tenant per 24 hours
+  (5 of them for the sweep and releases, so a
   visitor of the live app always finds room), 30 minutes after a failed rebuild of the same
   deployment, under the tenant's advisory lock. Each rebuild holds a build slot of the
   workspace, a push place of the server and checks the tenant's image quota (REG-CAP). The

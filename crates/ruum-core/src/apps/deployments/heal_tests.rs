@@ -487,3 +487,75 @@ async fn a_rebuild_holds_its_claim_and_stops_without_it() {
         .expect("the rebuild is told to stop")
         .unwrap();
 }
+
+/// A rebuild that lost its claim drains before it ends: an image that its dropped push still
+/// commits after the app was purged is found and deleted (Kimi re-check 2 of APP-HEAL).
+#[tokio::test]
+async fn a_rebuild_without_its_claim_drains_its_push() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let lost = lose(&registry, &live).await;
+    let store = w.s.apps.store();
+    // The rebuild waits for a build slot: previews of another app hold them all.
+    let other = w.app("Other").await;
+    let slots = w.s.apps.deps.config.limits.builds;
+    for n in 0..slots {
+        let p = w.server_preview(other, &format!("holds {n}")).await;
+        let claimed = store
+            .claim_build_slot(t, p.id, Uuid::now_v7(), Duration::from_secs(600), slots)
+            .await
+            .unwrap();
+        assert_eq!(claimed, crate::apps::store::Admission::Admitted);
+    }
+    let lease = Duration::from_secs(4);
+    let bound = crate::apps::store::HealBound {
+        lease,
+        ..crate::apps::image_heal::heal_bound()
+    };
+    let HealBegin::Started(heal) = store
+        .begin_image_heal(t, app, live.id, HealTrigger::Start, lost.as_str(), bound, 1)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    let running = {
+        let (apps, row) = (w.s.apps.clone(), live.clone());
+        tokio::spawn(async move { apps.run_heal(row, heal, lease).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The purge takes the rows (and the claim with them); the push commits after the loss.
+    store.remove_app(t, app).await.unwrap();
+    tokio::time::sleep(lease / 2).await;
+    assert!(!running.is_finished(), "it drains");
+    let late = OciDigest::of(b"a push that commits late");
+    registry.push(
+        &WorkloadIdentity {
+            tenant: t,
+            app,
+            deployment: live.id,
+            environment: crate::runtime::Environment::Live,
+        },
+        &late,
+    );
+    let outcome = tokio::time::timeout(lease * 2, running)
+        .await
+        .expect("it ends")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        HealOutcome::Failed {
+            reason: "claim_lost"
+        }
+    );
+    assert!(
+        !ImageRegistry::contains(&*registry, ImageRepo { tenant: t, app }, &late)
+            .await
+            .unwrap(),
+        "the late image of a purged app is deleted"
+    );
+}
