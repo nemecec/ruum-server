@@ -82,7 +82,7 @@ if [[ ! "$pod" =~ ^ruum-server-[a-z0-9-]+$ ]]; then
 fi
 since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if kubectl -n "$SERVER_NS" exec "$pod" -c server -- \
-  ruum-server image-heal "$tenant" "$app" --drop-for-check "$host" >"$TMP/drop" 2>&1 &&
+  /app/ruum-server image-heal "$tenant" "$app" --drop-for-check "$host" >"$TMP/drop" 2>&1 &&
   dropped="$(sed -nE 's/^deleted the live image (sha256:[0-9a-f]{64}) of deployment ([0-9a-f-]{36}) .*/\1 \2/p' "$TMP/drop" | head -n 1)" &&
   [[ -n "$dropped" ]]; then
   digest="${dropped% *}" deployment="${dropped#* }"
@@ -91,7 +91,7 @@ else
   bad "drop: ruum-server image-heal --drop-for-check failed: $(tail -n 3 "$TMP/drop" | tr '\n' ' ')"
   # The image may be gone although the command failed: never leave the app without it.
   if kubectl -n "$SERVER_NS" exec "$pod" -c server -- \
-    ruum-server image-heal "$tenant" "$app" >"$TMP/heal" 2>&1; then
+    /app/ruum-server image-heal "$tenant" "$app" >"$TMP/heal" 2>&1; then
     echo "recovery: $(tail -n 1 "$TMP/heal")"
   else
     bad "recovery: ruum-server image-heal $tenant $app failed, the app may be down: $(tail -n 3 "$TMP/heal" | tr '\n' ' ')"

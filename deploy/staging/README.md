@@ -1027,7 +1027,7 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   missing from the registry, the platform rebuilds it from the version's stored source on the
   next request (the gateway shows its starting page meanwhile), at the next sweep, or before a
   rollback; the owner gets an issue only when the source is gone too or the build fails. An
-  operator can ask at once: `ruum-server image-heal <tenant> <app>` in a server pod. The check
+  operator can ask at once: `/app/ruum-server image-heal <tenant> <app>` in a server pod. The check
   of a release with the card: `deploy/staging/tool.sh bash deploy/staging/ops/image-heal-check.sh
   --tenant <uuid> --app <uuid> --host <node22-smoke host> --body ruum-node22-smoke` (it deletes
   the smoke app's live image and waits until the app serves again; `docs/STEP3.md` "Lost app

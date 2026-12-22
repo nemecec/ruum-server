@@ -27,12 +27,12 @@ cat >"$TMP/bin/kubectl" <<FAKE
 case " \$* " in
   *" get pods "*"jsonpath={.items[0]"*) echo ruum-server-abc-1 ;;
   *" get pods "*) echo "ruum-server-abc-1 ruum-server-abc-2" ;;
-  *" exec "*" image-heal $T $A --drop-for-check $H "*)
+  *" exec "*" -- /app/ruum-server image-heal $T $A --drop-for-check $H "*)
     [[ "\$(cat "$TMP/drop")" != fail ]] || { echo "error: no image registry" >&2; exit 1; }
     : >"$TMP/dropped"
     [[ "\$(cat "$TMP/drop")" == ok ]] || { echo "error: the image $OLD is deleted, but not every instance stopped" >&2; exit 1; }
     echo "deleted the live image $OLD of deployment $D and stopped its instances; the next request rebuilds it" ;;
-  *" exec "*" image-heal $T $A "*)
+  *" exec "*" -- /app/ruum-server image-heal $T $A "*)
     : >"$TMP/healed"
     if [[ -e "$TMP/dropped" ]]; then echo "rebuilt: the live deployment now names sha256:b"; else echo "the live image is in the registry: nothing to rebuild"; fi ;;
   *" logs "*) cat "$TMP/log" ;;
