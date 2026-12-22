@@ -236,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
     wiring::check_object_storage().await?;
     // The delivery worker and the reconciler of typed nodes (card D-1).
     wiring::start_typed_node_tasks(&services);
+    wiring::start_job_records_task(&services);
     // The scheduled catalog sync of the column classes (card K-1).
     tokio::spawn(ruum_core::databases::classes::run_scheduled_sync(
         services.databases.clone(),

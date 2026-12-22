@@ -66,7 +66,7 @@ use cron::Cron;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{DueJob, JobKey, JobRecord, JobStore, Marked, NewRun, OpenRun, SyncJob};
+use store::{DueJob, JobKey, JobRecord, JobStore, Marked, NewRun, OpenRun, PendingRecord, SyncJob};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use wire::*;
@@ -110,9 +110,22 @@ const DISCOVER: u32 = 1000;
 const SYNCS: usize = 50;
 /// The runs that ran out, and the due times skipped because a run goes on.
 const SETTLES: u32 = 200;
-/// The records written into the logs, in all and of one tenant.
-const RECORDS: u32 = 200;
-const RECORDS_PER_TENANT: u32 = 20;
+/// How long the upkeep may take.
+const UPKEEP_LIMIT: Duration = Duration::from_secs(5);
+/// How long after its begin a round still claims, and how long one claim may take: with these the
+/// answer comes before the runtime API stops waiting for it (20 s).
+const CLAIMS_LIMIT: Duration = Duration::from_secs(10);
+const CLAIM_ONE_LIMIT: Duration = Duration::from_secs(5);
+
+// The writing of records into the logs ([`JobService::publish_forever`]).
+/// How many are taken at a time, in all and of one tenant.
+const RECORDS: u32 = 64;
+const RECORDS_PER_TENANT: u32 = 4;
+/// How many are written at the same time, and how long one may take.
+const RECORD_WRITES: usize = 16;
+const RECORD_LIMIT: Duration = Duration::from_secs(5);
+/// How often the records are looked at when nothing tells of a new one.
+const PUBLISH_EVERY: Duration = Duration::from_secs(5);
 
 // The run's lease outlives the longest run, and a claim outlives the wake.
 const _: () = assert!(CLAIM_LEASE.as_secs() > WAKE_LIMIT.as_secs() + 30);
@@ -234,8 +247,34 @@ pub mod wire {
 pub struct AppJobs {
     pub store: Arc<dyn JobStore>,
     token: SecretValue,
-    /// Where this process goes on looking for new deployments.
-    cursor: Mutex<Option<(TenantId, NodeId)>>,
+    /// Where this process goes on: looking for new deployments, reading the queue, and writing
+    /// records.
+    discovered: Cursor<(TenantId, NodeId)>,
+    claimed: Cursor<TenantId>,
+    published: Cursor<TenantId>,
+    /// There are new records.
+    records: tokio::sync::Notify,
+}
+
+/// A place in a list that is walked in rounds.
+struct Cursor<T>(Mutex<Option<T>>);
+
+impl<T: Copy + PartialEq> Cursor<T> {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self) -> Option<T> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Moves on from `from` to `to`; a round that is slower than another one moves nothing.
+    fn advance(&self, from: Option<T>, to: Option<T>) {
+        let mut at = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *at == from {
+            *at = to;
+        }
+    }
 }
 
 impl AppJobs {
@@ -244,7 +283,10 @@ impl AppJobs {
         (token.expose().len() >= MIN_TOKEN_BYTES).then(|| Self {
             store,
             token,
-            cursor: Mutex::default(),
+            discovered: Cursor::new(),
+            claimed: Cursor::new(),
+            published: Cursor::new(),
+            records: tokio::sync::Notify::new(),
         })
     }
 
@@ -407,15 +449,18 @@ impl JobService {
     }
 
     fn store(&self) -> Result<&Arc<dyn JobStore>> {
-        match &self.s.app_jobs {
-            Some(j) => Ok(&j.store),
-            None => Err(Error::Internal("scheduled jobs are off".into())),
-        }
+        Ok(&self.jobs()?.store)
+    }
+
+    fn jobs(&self) -> Result<&Arc<AppJobs>> {
+        let off = || Error::Internal("scheduled jobs are off".into());
+        self.s.app_jobs.as_ref().ok_or_else(off)
     }
 
     /// `POST /jobs/claim`: one round. The upkeep of the queue first (each part bounded, and one
     /// that fails never stops the others): the rows of new live deployments, the runs that ran
-    /// out, the due times to skip. Then at most `limit` claims, and the pending records.
+    /// out, the due times to skip. Then at most `limit` claims. It ends in time for the runtime
+    /// API to get the claims, however slow the database is.
     pub async fn claim(&self, limit: u32) -> Result<Vec<JobRun>> {
         let now = self.store()?.now().await?;
         self.claim_at(limit, now).await
@@ -423,32 +468,46 @@ impl JobService {
 
     /// [`Self::claim`] at `now` (tests).
     pub async fn claim_at(&self, limit: u32, now: OffsetDateTime) -> Result<Vec<JobRun>> {
-        let store = self.store()?;
-        warn_on("the new deployments with jobs", self.discover().await);
-        warn_on("the runs that ran out", self.settle(now).await);
-        warn_on("the due times to skip", self.skip(now).await);
-        let mut runs = Vec::new();
+        let jobs = self.jobs()?;
+        let begun = tokio::time::Instant::now();
+        let upkeep = async {
+            warn_on("the runs that ran out", self.settle(now).await);
+            warn_on("the due times to skip", self.skip(now).await);
+            warn_on("the new deployments with jobs", self.discover().await);
+        };
+        if tokio::time::timeout(UPKEEP_LIMIT, upkeep).await.is_err() {
+            tracing::warn!(target: "ruum::jobs", "the upkeep of the due jobs was cut short");
+        }
         let limit = limit.min(MAX_CLAIM);
+        let mut runs = Vec::new();
         if limit > 0 {
-            for due in store.due(now, TENANT_RUNS, limit).await? {
-                match self.claim_one(&due, now).await {
-                    Ok(Some(run)) => runs.push(run),
-                    Ok(None) => {}
-                    Err(e) => warn_job(&due.key, &e, "a due job could not be claimed"),
+            let after = jobs.claimed.get();
+            let (due, next) = jobs.store.due(now, TENANT_RUNS, limit, after).await?;
+            jobs.claimed.advance(after, next);
+            for due in due {
+                if begun.elapsed() > CLAIMS_LIMIT {
+                    break;
+                }
+                let claim = tokio::time::timeout(CLAIM_ONE_LIMIT, self.claim_one(&due, now));
+                match claim.await {
+                    Ok(Ok(Some(run))) => runs.push(run),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => warn_job(&due.key, &e, "a due job could not be claimed"),
+                    Err(_) => tracing::warn!(
+                        target: "ruum::jobs", tenant = %due.key.tenant, app = %due.key.app,
+                        "the claim of a due job took too long"
+                    ),
                 }
             }
         }
-        warn_on("the records of jobs", self.publish().await);
+        jobs.records.notify_one();
         Ok(runs)
     }
 
     /// Makes the rows of live deployments that have none, at most [`SYNCS`].
     async fn discover(&self) -> Result<()> {
-        let Some(jobs) = &self.s.app_jobs else {
-            return Ok(());
-        };
-        let cursor = || jobs.cursor.lock().unwrap_or_else(|e| e.into_inner());
-        let after = *cursor();
+        let jobs = self.jobs()?;
+        let after = jobs.discovered.get();
         let page = self.s.apps.store().live_job_apps(after, DISCOVER).await?;
         let all: Vec<_> = page
             .iter()
@@ -475,7 +534,7 @@ impl JobService {
                 );
             }
         }
-        *cursor() = next;
+        jobs.discovered.advance(after, next);
         Ok(())
     }
 
@@ -746,30 +805,64 @@ impl JobService {
             RunEnd::NotStarted { reason } => record.reason = Some(reason.as_str().into()),
         }
         let recorded = store.finish(&key, open.id, &record).await?;
-        // At once when it works; else a later round writes it.
-        warn_on("the records of jobs", self.publish().await);
+        self.jobs()?.records.notify_one();
         Ok(DoneAnswer { recorded })
     }
 
-    /// Writes pending records into the logs of their apps.
-    async fn publish(&self) -> Result<()> {
-        let store = self.store()?;
-        for p in store.take_records(RECORDS_PER_TENANT, RECORDS).await? {
-            let source = SourceIdentity {
-                tenant: p.tenant,
-                app: p.app,
-                deployment: p.record.deployment,
-                environment: crate::runtime::Environment::Live,
+    /// Writes records into the logs until the process ends: a task of its own (the server starts
+    /// one per process), so slow logs never hold up a claim or the end of a run.
+    pub async fn publish_forever(self) {
+        loop {
+            let more = match self.publish().await {
+                Ok(n) => n >= RECORDS as usize,
+                Err(e) => {
+                    warn_on("the records of jobs", Err(e));
+                    false
+                }
             };
-            match self.s.telemetry.record_job(source, &p.record, p.at).await {
-                Ok(()) => store.drop_record(p.tenant, p.id).await?,
-                Err(e) => tracing::warn!(
-                    target: "ruum::jobs", tenant = %p.tenant, app = %p.app, job = %p.record.job,
-                    error = %e, "the record of a job was not written; it is tried again"
-                ),
+            let Ok(jobs) = self.jobs() else { return };
+            if !more {
+                let _ = tokio::time::timeout(PUBLISH_EVERY, jobs.records.notified()).await;
             }
         }
-        Ok(())
+    }
+
+    /// Writes one batch of pending records into the logs of their apps, a few of each tenant and
+    /// several at a time. How many it took.
+    pub async fn publish(&self) -> Result<usize> {
+        use futures::StreamExt;
+        let jobs = self.jobs()?;
+        let after = jobs.published.get();
+        let taken = jobs.store.take_records(RECORDS_PER_TENANT, RECORDS, after);
+        let (records, next) = taken.await?;
+        jobs.published.advance(after, next);
+        let n = records.len();
+        futures::stream::iter(records)
+            .for_each_concurrent(RECORD_WRITES, |p| async move {
+                let write = tokio::time::timeout(RECORD_LIMIT, self.write(&p));
+                let failed = match write.await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "it took too long".to_owned(),
+                };
+                tracing::warn!(
+                    target: "ruum::jobs", tenant = %p.tenant, app = %p.app, job = %p.record.job,
+                    error = failed, "the record of a job was not written; it is tried again"
+                );
+            })
+            .await;
+        Ok(n)
+    }
+
+    async fn write(&self, p: &PendingRecord) -> Result<()> {
+        let source = SourceIdentity {
+            tenant: p.tenant,
+            app: p.app,
+            deployment: p.record.deployment,
+            environment: crate::runtime::Environment::Live,
+        };
+        self.s.telemetry.record_job(source, &p.record, p.at).await?;
+        self.store()?.drop_record(p.tenant, p.id).await
     }
 }
 

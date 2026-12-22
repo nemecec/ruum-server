@@ -42,8 +42,12 @@ create table app_jobs (
     check (next_due is not null or run_id is not null)
 );
 
--- The queue, over all tenants.
-create index app_jobs_due_idx on app_jobs (next_due) where next_due is not null;
+-- The queue: walked tenant by tenant, and each tenant's oldest due times first.
+create index app_jobs_due_idx on app_jobs (tenant_id, next_due)
+    where next_due is not null and run_id is null;
+-- The due times to skip: jobs with a run.
+create index app_jobs_busy_idx on app_jobs (next_due)
+    where next_due is not null and run_id is not null;
 -- The runs that go on: their count per tenant, and the ones that ran out.
 create index app_jobs_running_idx on app_jobs (tenant_id, lease_until) where run_id is not null;
 create index app_jobs_lease_idx on app_jobs (lease_until) where run_id is not null;
@@ -66,7 +70,7 @@ create table app_job_records (
     primary key (tenant_id, id),
     foreign key (tenant_id, app_node_id) references apps (tenant_id, node_id) on delete cascade
 );
-create index app_job_records_next_idx on app_job_records (next_try);
+create index app_job_records_next_idx on app_job_records (tenant_id, next_try);
 create index app_job_records_created_idx on app_job_records (created_at);
 create index app_job_records_app_idx on app_job_records (tenant_id, app_node_id);
 

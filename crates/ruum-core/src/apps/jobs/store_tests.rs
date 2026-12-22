@@ -65,7 +65,7 @@ impl Pair {
     /// The outcomes of the pending records, which are then written.
     async fn records(&self) -> Vec<(String, OffsetDateTime)> {
         let mut out = Vec::new();
-        for p in self.b.take_records(100, 100).await.unwrap() {
+        for p in self.b.take_records(100, 100, None).await.unwrap().0 {
             assert_eq!(p.record.run.is_none(), p.record.outcome == "skipped");
             out.push((p.record.outcome, p.record.slot));
             self.b.drop_record(p.tenant, p.id).await.unwrap();
@@ -130,8 +130,8 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert_eq!(b.synced(&live[1..]).await.unwrap(), HashSet::new());
 
     // Due from its time on.
-    assert_eq!(a.due(T0 - FIVE, 2, 10).await.unwrap(), vec![]);
-    let due = a.due(T0, 2, 10).await.unwrap();
+    assert_eq!(a.due(T0 - FIVE, 2, 10, None).await.unwrap().0, vec![]);
+    let due = a.due(T0, 2, 10, None).await.unwrap().0;
     assert_eq!(due.len(), 1);
     assert_eq!((&due[0].key, due[0].next_due), (&key, T0));
     assert_eq!(due[0].deployment, first);
@@ -181,7 +181,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
 
     // While it goes on, the next due time is skipped, once.
     let t1 = T0 + FIVE;
-    assert_eq!(b.due(t1, 2, 10).await.unwrap(), vec![]);
+    assert_eq!(b.due(t1, 2, 10, None).await.unwrap().0, vec![]);
     let busy = b.due_running(t1, 10).await.unwrap();
     assert_eq!((busy.len(), busy[0].next_due), (1, t1));
     assert!(!a.claim(&new_run(&busy[0], LONG)).await.unwrap());
@@ -202,15 +202,15 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert!(!b.expire(&key, &open, t1, Some(&end)).await.unwrap());
     assert!(b.finish(&key, run, &end).await.unwrap());
     assert!(!a.finish(&key, run, &end).await.unwrap());
-    let kept = a.take_records(1, 10).await.unwrap();
+    let kept = a.take_records(1, 10, None).await.unwrap().0;
     assert_eq!(kept.len(), 1, "one of each tenant");
     assert_eq!((kept[0].tenant, kept[0].app), (t, apps[0]));
     a.drop_record(other, kept[0].id).await.unwrap();
     a.drop_record(t, kept[0].id).await.unwrap();
-    let left = b.take_records(10, 10).await.unwrap();
+    let left = b.take_records(10, 10, None).await.unwrap().0;
     assert_eq!(left.len(), 1);
     assert_eq!(
-        b.take_records(10, 10).await.unwrap(),
+        b.take_records(10, 10, None).await.unwrap().0,
         vec![],
         "taken: later again"
     );
@@ -220,7 +220,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert_eq!(both, [end, skipped]);
 
     // A claim runs out before the start: no start any more, and the due time is free again.
-    let due = b.due(t2, 2, 10).await.unwrap().remove(0);
+    let due = b.due(t2, 2, 10, None).await.unwrap().0.remove(0);
     assert_eq!(due.next_due, t2);
     let lapsed = new_run(&due, SHORT);
     assert!(a.claim(&lapsed).await.unwrap());
@@ -238,7 +238,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert!(!b.expire(&key, &gone[0].1, t2 + FIVE, None).await.unwrap());
     assert!(b.expire(&key, &gone[0].1, t2, None).await.unwrap());
     assert!(!a.expire(&key, &gone[0].1, t2, None).await.unwrap());
-    let again = new_run(&a.due(t2, 2, 10).await.unwrap()[0], LONG);
+    let again = new_run(&a.due(t2, 2, 10, None).await.unwrap().0[0], LONG);
     assert_eq!(again.slot, t2);
     assert!(a.claim(&again).await.unwrap());
 
@@ -258,7 +258,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     let r = record("nightly", Some(lost.id), t2, "lost");
     assert!(a.expire(&key, &lost, t2, Some(&r)).await.unwrap());
     assert_eq!(h.records().await, [("lost".to_owned(), t2)]);
-    assert_eq!(a.due(t2 + FIVE * 10, 2, 10).await.unwrap(), vec![]);
+    assert_eq!(a.due(t2 + FIVE * 10, 2, 10, None).await.unwrap().0, vec![]);
 
     // A release keeps the due time of an unchanged schedule, and an old one writes nothing.
     let old = h
@@ -276,9 +276,10 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         a.sync(t, apps[0], old, &[]).await.unwrap();
     }
     let mut dues: Vec<_> = a
-        .due(t2, 9, 10)
+        .due(t2, 9, 10, None)
         .await
         .unwrap()
+        .0
         .into_iter()
         .map(|d| (d.key.job, d.next_due, d.deployment))
         .collect();
@@ -292,15 +293,15 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     h.release(t, apps[2], &["c"], T0).await;
     h.release(other, others, &["z"], T0 + FIVE).await;
     let names = |d: &[DueJob]| d.iter().map(|d| d.key.job.clone()).collect::<Vec<_>>();
-    let all = a.due(t2, 2, 10).await.unwrap();
+    let all = a.due(t2, 2, 10, None).await.unwrap().0;
     assert_eq!(all.len(), 3);
-    assert_eq!(names(&a.due(t2, 2, 2).await.unwrap())[1], "z");
-    assert_eq!(a.due(t2, 9, 10).await.unwrap().len(), 4);
-    let mine: Vec<DueJob> = a.due(t2, 9, 10).await.unwrap();
+    assert_eq!(names(&a.due(t2, 2, 2, None).await.unwrap().0)[1], "z");
+    assert_eq!(a.due(t2, 9, 10, None).await.unwrap().0.len(), 4);
+    let mine: Vec<DueJob> = a.due(t2, 9, 10, None).await.unwrap().0;
     let mine: Vec<&DueJob> = mine.iter().filter(|d| d.key.tenant == t).collect();
     let (one, two) = (new_run(mine[0], LONG), new_run(mine[1], SHORT));
     assert!(a.claim(&one).await.unwrap() && b.claim(&two).await.unwrap());
-    assert_eq!(names(&a.due(t2, 2, 10).await.unwrap()), ["z"]);
+    assert_eq!(names(&a.due(t2, 2, 10, None).await.unwrap().0), ["z"]);
     let third = new_run(mine[2], LONG);
     assert!(
         !a.claim(&third).await.unwrap(),
@@ -363,7 +364,7 @@ async fn postgres_starts_only_a_run_that_still_serves(pool: sqlx::PgPool) {
     ] {
         let app = pg_app(&pool, t, u).await;
         h.release(t, app, &["j"], T0).await;
-        let due = h.a.due(T0, 9, 10).await.unwrap();
+        let due = h.a.due(T0, 9, 10, None).await.unwrap().0;
         let due = due.iter().find(|d| d.key.app == app).unwrap();
         let run = NewRun {
             tenant_runs: 9,
@@ -397,11 +398,25 @@ async fn postgres_takes_the_longest_schedule(pool: sqlx::PgPool) {
     schedule.truncate(max);
     let jobs = [sync_job("j", &schedule, T0)];
     h.a.sync(t, app, deployment, &jobs).await.unwrap();
-    assert_eq!(h.a.due(T0, 9, 10).await.unwrap()[0].schedule, schedule);
+    assert_eq!(
+        h.a.due(T0, 9, 10, None).await.unwrap().0[0].schedule,
+        schedule
+    );
 }
 
-/// Kimi review of R-5, finding 2: what a round costs does not grow with the jobs that are not
-/// due: the queue is read by a range of its index.
+/// A plan by the index `index` in which no step reads more than a few rows.
+fn small(plan: &str, index: &str) {
+    assert!(plan.contains(index), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    for rows in plan.split("actual ").skip(1) {
+        let rows = rows.split("rows=").nth(1).unwrap();
+        let end = rows.find([' ', '.', ')']).unwrap();
+        assert!(rows[..end].parse::<u64>().unwrap() < 50, "{plan}");
+    }
+}
+
+/// Kimi reviews of R-5: what a round costs does not grow with the queue, due or not, nor with the
+/// records that wait: both are walked by their index.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_reads_the_queue_by_its_index(pool: sqlx::PgPool) {
     let (t, u) = pg_tenant(&pool).await;
@@ -417,17 +432,121 @@ async fn postgres_reads_the_queue_by_its_index(pool: sqlx::PgPool) {
     ] {
         sqlx::query(sql).execute(&mut *tx).await.unwrap();
     }
-    let plan: Vec<String> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("explain (analyze) {DUE_SQL}")))
-            .bind(T0)
-            .bind(5i64)
-            .bind(64i64)
-            .fetch_all(&mut *tx)
+    // Not due, then all due: the walk reads a few rows of the tenant either way.
+    for now in [T0, datetime!(2040-01-01 0:00 UTC)] {
+        let plan: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("explain (analyze) {DUE_SQL}")))
+                .bind(now)
+                .bind(5i64)
+                .bind(None::<Uuid>)
+                .bind(500i32)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        small(&plan.join("\n"), "app_jobs_due_idx");
+    }
+    // A large backlog of records too.
+    for sql in [
+        "insert into app_job_records (tenant_id, id, app_node_id, deployment_id, job, due, \
+                outcome) \
+         select a.tenant_id, gen_random_uuid(), a.node_id, a.node_id, 'j', now(), 'missed' \
+         from apps a, generate_series(1, 20000) i",
+        "analyze app_job_records",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "explain (analyze) {RECORDS_SQL}"
+    )))
+    .bind(5i64)
+    .bind(None::<Uuid>)
+    .bind(500i32)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    small(&plan.join("\n"), "app_job_records_next_idx");
+    let _ = app;
+}
+
+/// Kimi re-check of R-5, finding 1: many tenants are walked in rounds, and none is left out.
+#[tokio::test]
+async fn every_tenant_gets_its_turn() {
+    let s = MemoryJobStore::default();
+    let mut want = Vec::new();
+    for _ in 0..10 {
+        let (t, app) = (TenantId(Uuid::now_v7()), NodeId(Uuid::now_v7()));
+        let jobs = ["a", "b", "c"].map(|j| sync_job(j, S, T0));
+        s.sync(t, app, Uuid::now_v7(), &jobs).await.unwrap();
+        want.push(t);
+    }
+    let mut got = Vec::new();
+    let mut after = None;
+    for _ in 0..4 {
+        let (due, next) = s.due(T0, 5, 3, after).await.unwrap();
+        got.extend(due.into_iter().map(|d| d.key.tenant));
+        after = next;
+    }
+    // 3 + 3 + 3 tenants, then the last one with its three jobs, and from the start again.
+    want.extend([want[9]; 2]);
+    assert_eq!(got, want);
+    assert_eq!(after, None);
+}
+
+/// Kimi re-check of R-5, finding 3: the changes that keep a record wait for the purge of the app at
+/// the app's row, before they lock the job's row, so the two never wait for each other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_purge_and_the_end_of_a_run_do_not_deadlock(pool: sqlx::PgPool) {
+    let h = pg(&pool);
+    let (t, u) = pg_tenant(&pool).await;
+    for change in ["finish", "expire", "advance", "claim"] {
+        let app = pg_app(&pool, t, u).await;
+        h.release(t, app, &["j"], T0).await;
+        let due = h.a.due(T0, 9, 10, None).await.unwrap().0;
+        let due = due.into_iter().find(|d| d.key.app == app).unwrap();
+        let mut run = new_run(&due, SHORT);
+        (run.tenant_runs, run.record) = (99, Some(record("j", None, T0, "missed")));
+        if change == "finish" || change == "expire" {
+            assert!(h.a.claim(&run).await.unwrap());
+            ran_out().await;
+        }
+        let open = h.a.run(&due.key, run.run).await.unwrap();
+
+        // The purge holds the app's row.
+        let mut purge = pool.begin().await.unwrap();
+        for sql in [
+            "set local ruum.system = 'on'",
+            "set local lock_timeout = '300ms'",
+        ] {
+            sqlx::query(sql).execute(&mut *purge).await.unwrap();
+        }
+        let lock = "select 1 from apps where tenant_id = $1 and node_id = $2 for update";
+        sqlx::query(lock)
+            .bind(t)
+            .bind(app)
+            .execute(&mut *purge)
             .await
             .unwrap();
-    let plan = plan.join("\n");
-    assert!(plan.contains("app_jobs_due_idx"), "{plan}");
-    assert!(!plan.contains("Seq Scan"), "{plan}");
-    assert!(!plan.contains("rows=20000"), "{plan}");
-    let _ = app;
+        let s = h.b.clone();
+        let task = tokio::spawn(async move {
+            let r = record("j", Some(run.run), T0, "lost");
+            match change {
+                "finish" => s.finish(&due.key, run.run, &r).await,
+                "expire" => s.expire(&due.key, &open.unwrap(), T0, Some(&r)).await,
+                "advance" => s.advance(&due, T0 + FIVE, false, Some(&r)).await,
+                _ => s.claim(&run).await,
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "{change} waits for the app's row");
+        // The purge gets the job's row at once.
+        let delete = "delete from app_jobs where tenant_id = $1 and app_node_id = $2";
+        let done = sqlx::query(delete)
+            .bind(t)
+            .bind(app)
+            .execute(&mut *purge)
+            .await;
+        assert_eq!(done.unwrap().rows_affected(), 1, "{change}");
+        purge.commit().await.unwrap();
+        assert!(!task.await.unwrap().unwrap(), "{change}: the job is gone");
+    }
 }

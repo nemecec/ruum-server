@@ -1361,6 +1361,9 @@ impl AppStore for PgAppStore {
         limit: u32,
     ) -> Result<Vec<LiveJobs>> {
         let mut tx = begin_system(&self.pool).await?;
+        sqlx::query("set local statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
         // The partial index of migration 0053 has exactly these rows.
         let rows = sqlx::query(
             "select d.tenant_id, d.app_node_id, d.id \

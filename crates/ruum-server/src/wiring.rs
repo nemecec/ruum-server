@@ -1035,6 +1035,15 @@ const DELIVERY_EVERY: Duration = Duration::from_secs(5);
 /// How often the reconciler runs a round.
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 
+/// Starts the task that writes the records of scheduled jobs into the apps' logs (card R-5), when
+/// jobs are on.
+pub fn start_job_records_task(services: &Services) {
+    if services.app_jobs.is_some() {
+        let jobs = ruum_core::apps::jobs::JobService::new(services);
+        tokio::spawn(jobs.publish_forever());
+    }
+}
+
 /// Starts the delivery worker and the reconciler of typed nodes as tasks. Each round runs in a
 /// task of its own, so a panic in a provider ends the round, not the loop (re-review-P-2 F-2).
 pub fn start_typed_node_tasks(services: &Services) {

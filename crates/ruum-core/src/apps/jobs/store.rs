@@ -5,13 +5,18 @@
 //!
 //! The database clock decides every lease. A call for one app names its tenant and filters by
 //! it. The scheduler's own reads over all tenants ([`JobStore::due`], [`JobStore::due_running`],
-//! [`JobStore::expired`], [`JobStore::synced`], [`JobStore::take_records`]) run as the system, are
-//! bounded, and read by an index of just the rows they look for.
+//! [`JobStore::expired`], [`JobStore::synced`], [`JobStore::take_records`]) run as the system and
+//! read by an index of just the rows they look for. Their cost is bounded however many rows are
+//! due: the queue and the records are walked tenant by tenant, at most [`TENANTS_PER_READ`] from
+//! where the last read stopped, and a few rows of each.
+//!
+//! Lock order: the `apps` row (a key share lock), then the job's row. The purge of an app takes
+//! them in the same order.
 
 use super::cron::Cron;
+use crate::db_pool::begin_tenant_with_timeout;
 use crate::error::Result;
 use crate::ids::{NodeId, TenantId};
-use crate::journal::postgres::begin_tenant;
 use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -21,8 +26,16 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The longest statement of a read over all tenants.
-const SYSTEM_STATEMENT_TIMEOUT: &str = "5s";
+/// The longest statement.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest wait for a lock: less than Postgres waits (1 s) before it looks for a deadlock and
+/// ends one of the two transactions, so it is never a release, a purge or a move to the trash
+/// that fails. Every caller here tries again.
+const LOCK_TIMEOUT: Duration = Duration::from_millis(900);
+/// The most tenants that one read of the queue or of the records looks at.
+pub const TENANTS_PER_READ: u32 = 500;
+/// The old records deleted at a time.
+const RECORD_DROPS: i64 = 500;
 /// How long a record waits for its next try after `tries` failed ones, at most an hour.
 const RECORD_RETRY_SECS: f64 = 60.0;
 /// A record that could not be written for this long is given up.
@@ -142,9 +155,16 @@ pub trait JobStore: Send + Sync {
         jobs: &[SyncJob],
     ) -> Result<()>;
 
-    /// Jobs that are due at `now` and have no run, at most `limit`: every tenant's oldest first,
-    /// then its second one, and none of a tenant beyond its `tenant_runs` runs.
-    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>>;
+    /// Jobs that are due at `now` and have no run, at most `limit`, of the tenants after `after`:
+    /// every tenant's oldest first, then its second one, and none of a tenant beyond its
+    /// `tenant_runs` runs. Also where the next read goes on (`None`: at the start).
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        tenant_runs: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<DueJob>, Option<TenantId>)>;
 
     /// Jobs that are due at `now` while they have a run, at most `limit`.
     async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>>;
@@ -188,9 +208,15 @@ pub trait JobStore: Send + Sync {
         record: Option<&JobRecord>,
     ) -> Result<bool>;
 
-    /// Takes at most `limit` records to write, a few of each tenant; one that is not
-    /// [`JobStore::drop_record`]ped comes back later. Gives up records older than a day.
-    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>>;
+    /// Takes records to write, at most `per_tenant` of each tenant after `after` and about
+    /// `limit` in all; one that is not [`JobStore::drop_record`]ped comes back later. Also where
+    /// the next read goes on. Gives up records older than a day.
+    async fn take_records(
+        &self,
+        per_tenant: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<PendingRecord>, Option<TenantId>)>;
 
     /// Deletes a record that is written.
     async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()>;
@@ -199,6 +225,24 @@ pub trait JobStore: Send + Sync {
 /// Whether the job has no due time in `(slot, now]`.
 fn newest(schedule: &str, slot: OffsetDateTime, now: OffsetDateTime) -> bool {
     Cron::parse(schedule).is_ok_and(|c| c.last_due(slot, now).is_none())
+}
+
+/// Orders the rows of the tenants that a read visited, every tenant's first before any second one,
+/// and cuts them to `limit`. The next read goes on after `visited`; when the cut left tenants
+/// without any row, after the last tenant that got one.
+fn fair<T>(
+    mut rows: Vec<(usize, TenantId, T)>,
+    limit: usize,
+    visited: Option<TenantId>,
+) -> (Vec<T>, Option<TenantId>) {
+    rows.sort_by_key(|(rank, tenant, _)| (*rank, *tenant));
+    let cut_first = rows.get(limit).is_some_and(|(rank, ..)| *rank == 0);
+    rows.truncate(limit);
+    let next = match rows.last() {
+        Some((_, tenant, _)) if cut_first => Some(*tenant),
+        _ => visited,
+    };
+    (rows.into_iter().map(|(_, _, t)| t).collect(), next)
 }
 
 // ----------------------------------------------------------------------------- in-memory store
@@ -371,20 +415,26 @@ impl JobStore for MemoryJobStore {
         Ok(())
     }
 
-    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>> {
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        tenant_runs: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<DueJob>, Option<TenantId>)> {
         let rows = self.lock();
         let mut taken: BTreeMap<TenantId, usize> = BTreeMap::new();
         let mut ranked = Vec::new();
         for d in rows.due(now, false) {
-            let n = taken.entry(d.key.tenant).or_default();
-            *n += 1;
-            if *n + rows.running(d.key.tenant) <= tenant_runs as usize {
-                ranked.push((*n, d));
+            let tenant = d.key.tenant;
+            let n = taken.entry(tenant).or_default();
+            let free = (tenant_runs as usize).saturating_sub(rows.running(tenant));
+            if after.is_none_or(|a| tenant > a) && *n < free {
+                ranked.push((*n, tenant, d));
             }
+            *n += 1;
         }
-        ranked.sort_by_key(|(rank, d)| (*rank, d.next_due));
-        ranked.truncate(limit as usize);
-        Ok(ranked.into_iter().map(|(_, d)| d).collect())
+        Ok(fair(ranked, limit as usize, None))
     }
 
     async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>> {
@@ -496,20 +546,30 @@ impl JobStore for MemoryJobStore {
         Ok(true)
     }
 
-    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>> {
+    async fn take_records(
+        &self,
+        per_tenant: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<PendingRecord>, Option<TenantId>)> {
         let mut rows = self.lock();
         let now = tokio::time::Instant::now();
-        let mut taken: BTreeMap<TenantId, u32> = BTreeMap::new();
-        let mut out = Vec::new();
-        for (r, next_try) in &mut rows.records {
+        let mut taken: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut ranked = Vec::new();
+        for (r, next_try) in &rows.records {
             let n = taken.entry(r.tenant).or_default();
-            if *next_try <= now && *n < per_tenant && out.len() < limit as usize {
+            if *next_try <= now && *n < per_tenant as usize && after.is_none_or(|a| r.tenant > a) {
+                ranked.push((*n, r.tenant, r.clone()));
                 *n += 1;
-                *next_try = now + self.record_retry;
-                out.push(r.clone());
             }
         }
-        Ok(out)
+        let (out, next) = fair(ranked, limit as usize, None);
+        for (r, next_try) in &mut rows.records {
+            if out.iter().any(|o| o.id == r.id) {
+                *next_try = now + self.record_retry;
+            }
+        }
+        Ok((out, next))
     }
 
     async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()> {
@@ -530,18 +590,73 @@ const RUN_COLUMNS: &str = "run_id, run_slot, run_deployment, started_at is not n
 const CLEAR_RUN: &str = "run_id = null, run_slot = null, run_deployment = null, \
                          started_at = null, lease_until = null, updated_at = now()";
 
-/// [`JobStore::due`]: `$1` now, `$2` the runs of a tenant, `$3` the limit.
-const DUE_SQL: &str = "with ranked as ( \
-         select tenant_id, app_node_id, job, deployment_id, schedule, next_due, \
-                row_number() over (partition by tenant_id \
-                                   order by next_due, app_node_id, job) as rank \
-         from app_jobs where next_due <= $1 and run_id is null), \
-     running as ( \
-         select tenant_id, count(*) as n from app_jobs \
-         where run_id is not null and lease_until > clock_timestamp() group by tenant_id) \
-     select r.* from ranked r left join running u on u.tenant_id = r.tenant_id \
-     where r.rank + coalesce(u.n, 0) <= $2 \
-     order by r.rank, r.next_due, r.tenant_id limit $3";
+/// [`JobStore::due`]: `$1` now, `$2` the runs of a tenant, `$3` after this tenant, `$4` the
+/// tenants to visit. `t` steps from tenant to tenant by the index. One row per due job, and one
+/// without a job for a visited tenant that has none.
+const DUE_SQL: &str = "with recursive t (tenant_id, n) as ( \
+         (select tenant_id, 1 from app_jobs \
+          where next_due is not null and run_id is null and ($3::uuid is null or tenant_id > $3) \
+          order by tenant_id limit 1) \
+         union all \
+         select (select j.tenant_id from app_jobs j \
+                 where j.next_due is not null and j.run_id is null and j.tenant_id > t.tenant_id \
+                 order by j.tenant_id limit 1), t.n + 1 \
+         from t where t.tenant_id is not null and t.n < $4) \
+     select t.tenant_id, d.app_node_id, d.job, d.deployment_id, d.schedule, d.next_due \
+     from t cross join lateral ( \
+         select count(*) as n from app_jobs r where r.tenant_id = t.tenant_id \
+           and r.run_id is not null and r.lease_until > clock_timestamp()) u \
+     left join lateral ( \
+         select * from app_jobs j where j.tenant_id = t.tenant_id and j.next_due is not null \
+           and j.next_due <= $1 and j.run_id is null \
+         order by j.next_due limit greatest($2 - u.n, 0)) d on true \
+     where t.tenant_id is not null order by t.tenant_id, d.next_due";
+
+/// [`JobStore::take_records`]: `$1` of each tenant, `$2` after this tenant, `$3` the tenants to
+/// visit (as [`DUE_SQL`]).
+const RECORDS_SQL: &str = "with recursive t (tenant_id, n) as ( \
+         (select tenant_id, 1 from app_job_records \
+          where $2::uuid is null or tenant_id > $2 order by tenant_id limit 1) \
+         union all \
+         select (select j.tenant_id from app_job_records j where j.tenant_id > t.tenant_id \
+                 order by j.tenant_id limit 1), t.n + 1 \
+         from t where t.tenant_id is not null and t.n < $3) \
+     select t.tenant_id, d.id from t left join lateral ( \
+         select id from app_job_records r where r.tenant_id = t.tenant_id \
+           and r.next_try <= clock_timestamp() order by r.next_try limit $1) d on true \
+     where t.tenant_id is not null order by t.tenant_id";
+
+/// Ranks the rows of a read tenant by tenant (they come in tenant order), without the empty rows
+/// of tenants that have nothing. Also the last tenant visited, when there may be more.
+type Visited<T> = (Vec<(usize, TenantId, T)>, Option<TenantId>);
+fn ranked<T>(rows: Vec<(TenantId, Option<T>)>) -> Visited<T> {
+    let mut out = Vec::new();
+    let (mut tenant, mut rank, mut tenants) = (None, 0, 0u32);
+    for (t, row) in rows {
+        if tenant == Some(t) {
+            rank += 1;
+        } else {
+            (tenant, rank) = (Some(t), 0);
+            tenants += 1;
+        }
+        if let Some(row) = row {
+            out.push((rank, t, row));
+        }
+    }
+    (out, tenant.filter(|_| tenants >= TENANTS_PER_READ))
+}
+
+/// Locks the app's row against its purge, before the job's row. Whether the app is there.
+async fn lock_app(tx: &mut Tx, key: &JobKey) -> Result<bool> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "select 1 from apps where tenant_id = $1 and node_id = $2 for key share",
+    )
+    .bind(key.tenant)
+    .bind(key.app)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(found.is_some())
+}
 
 fn run_of(row: &PgRow) -> Result<Option<OpenRun>> {
     let Some(id) = row.try_get::<Option<Uuid>, _>("run_id")? else {
@@ -632,14 +747,21 @@ impl PgJobStore {
         Self { pool }
     }
 
-    /// A transaction over all tenants, with a bound on each statement.
+    /// A transaction of one tenant, with a bound on each statement and lock.
+    async fn tenant(&self, tenant: TenantId) -> Result<Tx> {
+        begin_tenant_with_timeout(&self.pool, tenant, STATEMENT_TIMEOUT, LOCK_TIMEOUT).await
+    }
+
+    /// A transaction over all tenants, with the same bounds.
     async fn system(&self) -> Result<Tx> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "select set_config('ruum.system', 'on', true), \
-                    set_config('statement_timeout', $1, true)",
+                    set_config('statement_timeout', $1, true), \
+                    set_config('lock_timeout', $2, true)",
         )
-        .bind(SYSTEM_STATEMENT_TIMEOUT)
+        .bind(format!("{}ms", STATEMENT_TIMEOUT.as_millis()))
+        .bind(format!("{}ms", LOCK_TIMEOUT.as_millis()))
         .execute(&mut *tx)
         .await?;
         Ok(tx)
@@ -678,7 +800,7 @@ impl JobStore for PgJobStore {
         deployment: Uuid,
         jobs: &[SyncJob],
     ) -> Result<()> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let mut tx = self.tenant(tenant).await?;
         // The lock keeps a release out until the rows are written, so an older deployment never
         // writes over a newer one.
         let live: Option<Uuid> = sqlx::query_scalar(
@@ -735,16 +857,32 @@ impl JobStore for PgJobStore {
         Ok(())
     }
 
-    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>> {
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        tenant_runs: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<DueJob>, Option<TenantId>)> {
         let mut tx = self.system().await?;
         let rows = sqlx::query(DUE_SQL)
             .bind(now)
             .bind(i64::from(tenant_runs))
-            .bind(i64::from(limit))
+            .bind(after)
+            .bind(i32::try_from(TENANTS_PER_READ).unwrap_or(i32::MAX))
             .fetch_all(&mut *tx)
             .await?;
         tx.commit().await?;
-        rows.iter().map(due_of).collect()
+        let rows: Vec<(TenantId, Option<DueJob>)> = rows
+            .iter()
+            .map(|r| {
+                let found = r.try_get::<Option<String>, _>("job")?.is_some();
+                let due = if found { Some(due_of(r)?) } else { None };
+                Ok((r.try_get("tenant_id")?, due))
+            })
+            .collect::<Result<_>>()?;
+        let (rows, visited) = ranked(rows);
+        Ok(fair(rows, limit as usize, visited))
     }
 
     async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>> {
@@ -763,12 +901,15 @@ impl JobStore for PgJobStore {
 
     async fn claim(&self, r: &NewRun) -> Result<bool> {
         let key = &r.due.key;
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let mut tx = self.tenant(key.tenant).await?;
         // The claims of one tenant take turns, so the count of its runs is exact.
         sqlx::query("select pg_advisory_xact_lock(hashtextextended('app-jobs:' || $1::text, 0))")
             .bind(key.tenant)
             .execute(&mut *tx)
             .await?;
+        if !lock_app(&mut tx, key).await? {
+            return Ok(false);
+        }
         // The update checks the row it locks again, so of many claims of a due time one changes it.
         let done = sqlx::query(
             "update app_jobs set next_due = $7, run_id = $8, run_slot = $9, \
@@ -808,7 +949,10 @@ impl JobStore for PgJobStore {
         running: bool,
         record: Option<&JobRecord>,
     ) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, due.key.tenant).await?;
+        let mut tx = self.tenant(due.key.tenant).await?;
+        if !lock_app(&mut tx, &due.key).await? {
+            return Ok(false);
+        }
         let done = sqlx::query(
             "update app_jobs set next_due = $7, updated_at = now() \
              where tenant_id = $1 and app_node_id = $2 and job = $3 and deployment_id = $4 \
@@ -833,7 +977,7 @@ impl JobStore for PgJobStore {
     }
 
     async fn run(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let mut tx = self.tenant(key.tenant).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {RUN_COLUMNS} from app_jobs \
              where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4"
@@ -852,7 +996,7 @@ impl JobStore for PgJobStore {
     }
 
     async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked> {
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let mut tx = self.tenant(key.tenant).await?;
         // The locks order this start against a release, a move to the trash and a suspension:
         // after one of them has committed, no run of the old state starts.
         let live: Option<Uuid> = sqlx::query_scalar(
@@ -903,7 +1047,10 @@ impl JobStore for PgJobStore {
     }
 
     async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let mut tx = self.tenant(key.tenant).await?;
+        if !lock_app(&mut tx, key).await? {
+            return Ok(false);
+        }
         let open: Option<Uuid> = sqlx::query_scalar(
             "select run_id from app_jobs \
              where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 for update",
@@ -950,7 +1097,10 @@ impl JobStore for PgJobStore {
         now: OffsetDateTime,
         record: Option<&JobRecord>,
     ) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let mut tx = self.tenant(key.tenant).await?;
+        if !lock_app(&mut tx, key).await? {
+            return Ok(false);
+        }
         let row = sqlx::query(
             "select schedule, next_due is not null and deployment_id = run_deployment as same \
              from app_jobs \
@@ -990,38 +1140,58 @@ impl JobStore for PgJobStore {
         Ok(true)
     }
 
-    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>> {
+    async fn take_records(
+        &self,
+        per_tenant: u32,
+        limit: u32,
+        after: Option<TenantId>,
+    ) -> Result<(Vec<PendingRecord>, Option<TenantId>)> {
         let mut tx = self.system().await?;
         sqlx::query(
-            "delete from app_job_records \
-             where created_at < clock_timestamp() - make_interval(secs => $1)",
+            "delete from app_job_records r using ( \
+                 select tenant_id, id from app_job_records \
+                 where created_at < clock_timestamp() - make_interval(secs => $1) \
+                 order by created_at limit $2 for update skip locked) old \
+             where r.tenant_id = old.tenant_id and r.id = old.id",
         )
         .bind(RECORD_KEEP.as_secs_f64())
+        .bind(RECORD_DROPS)
         .execute(&mut *tx)
         .await?;
+        let found = sqlx::query(RECORDS_SQL)
+            .bind(i64::from(per_tenant))
+            .bind(after)
+            .bind(i32::try_from(TENANTS_PER_READ).unwrap_or(i32::MAX))
+            .fetch_all(&mut *tx)
+            .await?;
+        let found: Vec<(TenantId, Option<Uuid>)> = found
+            .iter()
+            .map(|r| Ok((r.try_get("tenant_id")?, r.try_get("id")?)))
+            .collect::<Result<_>>()?;
+        let (found, visited) = ranked(found);
+        let found = found.into_iter().map(|(n, t, id)| (n, t, (t, id)));
+        let (picked, next) = fair(found.collect(), limit as usize, visited);
+        // Another process may have taken some of them meanwhile.
         let rows = sqlx::query(
-            "with ranked as ( \
-                 select tenant_id, id, next_try, row_number() over ( \
-                        partition by tenant_id order by next_try, id) as rank \
-                 from app_job_records where next_try <= clock_timestamp()), \
-             picked as ( \
+            "with picked as ( \
                  select r.tenant_id, r.id from app_job_records r \
-                 join ranked k on k.tenant_id = r.tenant_id and k.id = r.id \
-                 where k.rank <= $1 and r.next_try <= clock_timestamp() \
-                 order by k.rank, k.next_try limit $2 for update of r skip locked) \
+                 join unnest($1::uuid[], $2::uuid[]) as p (tenant, id) \
+                      on r.tenant_id = p.tenant and r.id = p.id \
+                 where r.next_try <= clock_timestamp() for update of r skip locked) \
              update app_job_records r set tries = r.tries + 1, \
                     next_try = clock_timestamp() \
                         + make_interval(secs => least(3600, $3 * power(2, least(r.tries, 6)))) \
              from picked p where r.tenant_id = p.tenant_id and r.id = p.id \
              returning r.*",
         )
-        .bind(i64::from(per_tenant))
-        .bind(i64::from(limit))
+        .bind(picked.iter().map(|p| p.0.0).collect::<Vec<_>>())
+        .bind(picked.iter().map(|p| p.1).collect::<Vec<_>>())
         .bind(RECORD_RETRY_SECS)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter()
+        let rows: Result<Vec<PendingRecord>> = rows
+            .iter()
             .map(|r| {
                 Ok(PendingRecord {
                     id: r.try_get("id")?,
@@ -1044,11 +1214,12 @@ impl JobStore for PgJobStore {
                     },
                 })
             })
-            .collect()
+            .collect();
+        Ok((rows?, next))
     }
 
     async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let mut tx = self.tenant(tenant).await?;
         sqlx::query("delete from app_job_records where tenant_id = $1 and id = $2")
             .bind(tenant)
             .bind(id)
