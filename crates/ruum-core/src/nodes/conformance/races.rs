@@ -640,3 +640,59 @@ async fn a_move_out_goes_when_every_share_setting_is_refused(pool: PgPool) {
     assert!(!w.sees(w.guest, kept).await);
     assert!(!shares().await);
 }
+
+/// Kimi's re-check 9 of TREE1-SETTLE-1: a typed node moved twice and was purged while the engine
+/// took nothing. The first move was refused, the rest was never tried. The repair of the
+/// tombstone brings no place back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_repair_of_a_tombstone_brings_no_place_back(pool: PgPool) {
+    use crate::authz::outbox;
+    let (w, _, s) = postgres_world(&pool).await;
+    let (m, o) = (w.user(w.member), w.user(w.owner));
+    let mut places = Vec::new();
+    for name in ["P0", "P1", "P2"] {
+        places.push(make(&s, &m, folder(w.root, name)).await);
+    }
+    w.grant(places[1], Role::View, w.guest).await;
+    let app = NewTyped {
+        parent_id: places[0],
+        name: "Plants".into(),
+        node_type: "database".into(),
+        provider: "ruum.database".into(),
+        manifest: serde_json::json!({}),
+        on_conflict: OnConflict::Fail,
+    };
+    let app = s.create_typed(&m, app).await.unwrap().value.id;
+    s.trash(&m, app, None).await.unwrap();
+    s.purge(&o, app).await.unwrap();
+    // The state of the engine and the outbox as if nothing after the first place had arrived.
+    let at = |i: usize| tuples::node_parent(app, places[i]);
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(at(0))])
+        .await
+        .unwrap();
+    let step = |from: usize, to: usize| {
+        [
+            RelationshipUpdate::Delete(at(from)),
+            RelationshipUpdate::Touch(at(to)),
+        ]
+    };
+    let purge = [0, 1, 2].map(|i| RelationshipUpdate::Delete(at(i)));
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    let first = outbox::enqueue(&mut tx, w.a, &step(0, 1)).await.unwrap();
+    outbox::enqueue(&mut tx, w.a, &step(1, 2)).await.unwrap();
+    outbox::enqueue(&mut tx, w.a, &purge).await.unwrap();
+    sqlx::query("update authz_outbox set attempts = 1 where tenant_id = $1 and id = $2")
+        .bind(w.a.0)
+        .bind(first)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    repair::run(&pool, &*w.authz, true).await.unwrap();
+    outbox::apply_pending(&pool, &*w.authz, 100).await.unwrap();
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+    assert!(tuples_of(&w, app, "parent").await.is_empty());
+}

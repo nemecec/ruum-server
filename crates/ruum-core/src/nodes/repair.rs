@@ -126,8 +126,19 @@ async fn node(
         .collect();
     // The row for the outbox always names the right place, as a move does (`authz::outbox`,
     // `before_newer`). But the tombstone of a purged typed node has no tuples.
-    let mut whole = updates.clone();
-    if !purged {
+    // What waits in the outbox about other places goes as well: rows that nobody tried yet can be
+    // between an old one and this one.
+    let waiting =
+        outbox::pending_touches(&mut tx, tenant, &HashSet::from([ObjectRef::node(node)])).await?;
+    let mut whole: Vec<RelationshipUpdate> = waiting
+        .into_iter()
+        .filter(|r| r.relation == "parent" && *r != parent)
+        .map(RelationshipUpdate::Delete)
+        .chain(updates.iter().cloned())
+        .collect();
+    if purged {
+        whole.push(RelationshipUpdate::Delete(parent));
+    } else {
         if !found.contains(&parent) {
             updates.push(RelationshipUpdate::Touch(parent.clone()));
         }

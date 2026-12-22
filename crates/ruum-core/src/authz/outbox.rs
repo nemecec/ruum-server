@@ -53,11 +53,16 @@
 //!   touches that take rights away, deletes that take rights away, a step from one content role to
 //!   another, and moves. A move goes as one request with its new place. The content roles work at
 //!   the root of the tenant, and a move does not change the root. A refused `editors_share_off`
-//!   matters for a move only when its node is above or below the moved one ([`share_matters`]).
+//!   matters for a move only when its node is above or below the moved one ([`is_related`]).
 //!   Then the move also sets `editors_share_off` on the moved node until the hold ends, so the
 //!   people who edit it get no `share` from the move. When the engine refuses that as well, only
 //!   the old place goes, if no share setting goes with it. Everything else waits with a `retry_at`
 //!   of its own.
+//!
+//! - A refused *move* is a hold too: the node is still at its old place, so a grant on that place,
+//!   a share setting of the node, or a new item below the node would give more than the old and the
+//!   new state. Other moves go, if they have nothing to do with the node or its old place
+//!   ([`is_related`]); else they only leave their old place. A move waits only for older ones.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
@@ -224,11 +229,33 @@ struct Hold {
     /// The nodes that miss their `editors_share_off`: until it is there, the people who edit there
     /// can share.
     share: HashSet<ObjectRef>,
+    /// The nodes that are still at an old place in the engine, and those old places. Until they
+    /// move, what somebody gets there, or on the node, or on what comes below it, can be more
+    /// than the old and the new state give.
+    moved: HashSet<ObjectRef>,
+    left: HashSet<ObjectRef>,
 }
 
 impl Hold {
     fn add(&mut self, updates: &[RelationshipUpdate]) {
+        let new: HashSet<&ObjectRef> = updates
+            .iter()
+            .filter(|u| {
+                matches!(
+                    (Key::of(u), u),
+                    (Key::Place(_), RelationshipUpdate::Touch(_))
+                )
+            })
+            .map(|u| &u.relationship().object)
+            .collect();
         for u in updates {
+            // A delete and a touch: a move. A new node is nowhere yet, a purged one is gone.
+            if let (Key::Place(node), RelationshipUpdate::Delete(old)) = (Key::of(u), u)
+                && new.contains(&node)
+            {
+                self.moved.insert(node);
+                self.left.insert(old.subject.object.clone());
+            }
             if Stage::of(u) == Stage::TouchNarrowing {
                 if u.relationship().relation == SHARE_OFF {
                     self.share.insert(u.relationship().object.clone());
@@ -249,7 +276,7 @@ impl Hold {
     }
 
     fn any(&self) -> bool {
-        self.roles || !self.share.is_empty()
+        self.roles || !self.share.is_empty() || !self.moved.is_empty()
     }
 }
 
@@ -308,9 +335,9 @@ fn before_newer(
 }
 
 /// Moves what a row that was tried before still wants to the newest pending row about the same
-/// thing ([`before_newer`]). Of two updates of one relationship the last one counts. A row that was never tried keeps
-/// its updates and its turn: else a later row that the engine refuses would take a good
-/// revocation with it.
+/// thing ([`before_newer`]). Of two updates of one relationship the last one counts. A row that
+/// was never tried keeps its updates and its turn: else a later row that the engine refuses would
+/// take a good revocation with it.
 fn settle(pending: &mut [Pending]) -> Owners {
     let mut owners = Owners::new();
     for (i, p) in pending.iter().enumerate() {
@@ -421,6 +448,12 @@ fn is_move(unit: &Unit) -> bool {
         && !unit.updates.iter().all(touches)
 }
 
+/// Whether a `parent` unit only deletes: the node is gone.
+fn ends_places(unit: &Unit) -> bool {
+    let deletes = |u: &RelationshipUpdate| matches!(u, RelationshipUpdate::Delete(_));
+    unit.updates.iter().all(deletes)
+}
+
 /// The most updates of one move that stay in one request. More come from many moves of one node
 /// while the engine refused them.
 const LONG_MOVE: usize = 200;
@@ -487,36 +520,36 @@ async fn share_is_off(conn: &mut PgConnection, tenant: TenantId, node: &ObjectRe
     Ok(setting.flatten() == Some(false))
 }
 
-/// Whether one of the nodes `missing` is `node`, above it or below it, so whether the missing
-/// setting can say who shares there. In doubt yes.
-async fn share_matters(
+/// Whether `node` is one of `above` or below one of them, or is one of `below` or above one of
+/// them, as Postgres has the tree. In doubt yes.
+async fn is_related(
     conn: &mut PgConnection,
     tenant: TenantId,
     node: &ObjectRef,
-    missing: &HashSet<ObjectRef>,
+    above: &HashSet<ObjectRef>,
+    below: &HashSet<ObjectRef>,
 ) -> Result<bool> {
-    let id = |o: &ObjectRef| o.object_id.parse::<uuid::Uuid>();
-    let (Ok(node), Ok(missing)) = (
-        id(node),
-        missing
-            .iter()
-            .map(id)
-            .collect::<std::result::Result<Vec<_>, _>>(),
-    ) else {
+    let ids = |nodes: &HashSet<ObjectRef>| -> std::result::Result<Vec<uuid::Uuid>, _> {
+        nodes.iter().map(|o| o.object_id.parse()).collect()
+    };
+    let (Ok(node), Ok(above), Ok(below)) =
+        (node.object_id.parse::<uuid::Uuid>(), ids(above), ids(below))
+    else {
         return Ok(true);
     };
     Ok(sqlx::query_scalar(
         "with recursive up(start, id) as ( \
-             select id, id from nodes where tenant_id = $1 and (id = $2 or id = any($3)) \
+             select id, id from nodes where tenant_id = $1 and (id = $2 or id = any($4)) \
              union \
              select up.start, n.parent_id from up join nodes n on n.id = up.id \
              where n.tenant_id = $1 and n.parent_id is not null) \
          select exists (select 1 from up where (start = $2 and id = any($3)) \
-             or (id = $2 and start = any($3)))",
+             or (id = $2 and start = any($4)))",
     )
     .bind(tenant.0)
     .bind(node)
-    .bind(missing)
+    .bind(above)
+    .bind(below)
     .fetch_one(conn)
     .await?)
 }
@@ -524,41 +557,53 @@ async fn share_matters(
 /// What is left of a move, and the token of what was written. `None`: the engine refused it all.
 type Moved = std::result::Result<(ConsistencyToken, Vec<RelationshipUpdate>), String>;
 
-/// Sends the move of one node while a refused `editors_share_off` holds (see the module docs).
+/// Sends the move of one node while a refused `editors_share_off` or an older refused move holds
+/// (see the module docs).
 async fn send_move(
     conn: &mut PgConnection,
     tenant: TenantId,
     authz: &dyn Authz,
     unit: &Unit,
-    missing: &HashSet<ObjectRef>,
+    (hold, older): (&Hold, &Hold),
     newest: Option<&ConsistencyToken>,
 ) -> Result<Moved> {
     let node = unit.updates[0].relationship().object.clone();
-    if !share_matters(&mut *conn, tenant, &node, missing).await? {
+    // Below a node that is still elsewhere, or with such a node or its old place below it, the new
+    // place is not what Postgres says. Older moves only: two moves never wait for each other.
+    let below: HashSet<_> = older.moved.union(&older.left).cloned().collect();
+    let elsewhere = !older.moved.is_empty()
+        && is_related(&mut *conn, tenant, &node, &older.moved, &below).await?;
+    let missing = &hold.share;
+    let guarded =
+        !missing.is_empty() && is_related(&mut *conn, tenant, &node, missing, missing).await?;
+    if !elsewhere && !guarded {
         return match authz.write(unit.updates.clone()).await {
             Ok(t) => Ok(Ok((t, Vec::new()))),
             Err(Error::EngineRefused(m)) => Ok(Err(m)),
             Err(e) => Err(e),
         };
     }
-    let guard = Relationship {
-        object: node.clone(),
-        relation: SHARE_OFF.into(),
-        subject: SubjectRef::object(ObjectRef::new("user", "*")),
-    };
-    let mut request = unit.updates.clone();
-    request.push(RelationshipUpdate::Touch(guard.clone()));
-    let refusal = match authz.write(request).await {
-        Ok(t) => {
-            // The guard stays when Postgres has the setting on the node itself; else it goes with
-            // the rest of the row.
-            let stays = share_is_off(&mut *conn, tenant, &node).await?;
-            let end = (!stays).then_some(RelationshipUpdate::Delete(guard));
-            return Ok(Ok((t, end.into_iter().collect())));
+    let mut refusal = "waits for the move of another node that the engine refused".to_string();
+    if !elsewhere {
+        let guard = Relationship {
+            object: node.clone(),
+            relation: SHARE_OFF.into(),
+            subject: SubjectRef::object(ObjectRef::new("user", "*")),
+        };
+        let mut request = unit.updates.clone();
+        request.push(RelationshipUpdate::Touch(guard.clone()));
+        match authz.write(request).await {
+            Ok(t) => {
+                // The guard stays when Postgres has the setting on the node itself; else it goes
+                // with the rest of the row.
+                let stays = share_is_off(&mut *conn, tenant, &node).await?;
+                let end = (!stays).then_some(RelationshipUpdate::Delete(guard));
+                return Ok(Ok((t, end.into_iter().collect())));
+            }
+            Err(Error::EngineRefused(m)) => refusal = m,
+            Err(e) => return Err(e),
         }
-        Err(Error::EngineRefused(m)) => m,
-        Err(e) => return Err(e),
-    };
+    }
     // At least the old place goes, when it does not keep the editors of the node from sharing. The
     // setting is one for all users, so any user shows it.
     let anybody = SubjectRef::object(ObjectRef::new("user", uuid::Uuid::nil().to_string()));
@@ -589,14 +634,15 @@ async fn send_move(
 /// stage by stage and by halves, in the order of [`super::batch`]. With a `hold`, or from the
 /// moment that a touch that takes rights away is refused, sends only what cannot give more than
 /// anybody meant (see the module docs). Sends nothing more after `turn`, but always one request.
-/// `attempts` counts the tries before. An error means that the engine is away: nothing is known
-/// about the row, and the whole row is tried again.
+/// `older` is the part of the hold that comes from older rows. `attempts` counts the tries
+/// before. An error means that the engine is away: nothing is known about the row, and the whole
+/// row is tried again.
 async fn send(
     conn: &mut PgConnection,
     tenant: TenantId,
     authz: &dyn Authz,
     (updates, attempts): (Vec<RelationshipUpdate>, i32),
-    mut hold: Hold,
+    (mut hold, older): (Hold, Hold),
     turn: Turn,
     newest: Option<&ConsistencyToken>,
 ) -> Result<Sent> {
@@ -661,7 +707,10 @@ async fn send(
             let (go, wait): (Vec<Unit>, Vec<Unit>) =
                 part.into_iter().partition(|u| match u.stage {
                     Stage::TouchNarrowing | Stage::DeleteGranting => true,
-                    Stage::Parent => hold.share.is_empty() || is_move(u),
+                    Stage::Parent => {
+                        is_move(u)
+                            || (hold.share.is_empty() && (hold.moved.is_empty() || ends_places(u)))
+                    }
                     Stage::TouchGranting | Stage::DeleteNarrowing => false,
                 });
             sent.left.extend(flat(&wait));
@@ -682,7 +731,8 @@ async fn send(
             continue;
         }
         requests += 1;
-        let answer = if stage == Stage::Parent && !hold.share.is_empty() {
+        let one_by_one = !hold.share.is_empty() || !older.moved.is_empty();
+        let answer = if stage == Stage::Parent && one_by_one && is_move(first) {
             if part.len() > 1 {
                 // One move after the other: each has its own guard.
                 let moves = part.into_iter().enumerate().rev();
@@ -691,7 +741,7 @@ async fn send(
                 continue;
             }
             let newest = sent.token.as_ref().or(newest);
-            send_move(&mut *conn, tenant, authz, first, &hold.share, newest).await?
+            send_move(&mut *conn, tenant, authz, first, (&hold, &older), newest).await?
         } else {
             match authz.write(flat(&part)).await {
                 Ok(t) => Ok((t, Vec::new())),
@@ -989,7 +1039,7 @@ async fn apply_rows(
         // Of the older and the later rows: an older one must not give what a later one limits,
         // also when the older one is due first. [`send`] sees to the limits of the row itself.
         let (older, later) = (&pending[..i], &pending[i + 1..]);
-        let hold = Hold::of(older.iter().chain(later));
+        let hold = (Hold::of(older.iter().chain(later)), Hold::of(older));
         let p = &mut pending[i];
         let updates = (std::mem::take(&mut p.updates), p.attempts);
         let sent = send(
@@ -2100,37 +2150,105 @@ mod tests {
         assert_eq!(places[0].subject.object.object_id, "p2");
     }
 
-    /// A row that waited and is applied takes the later rows with it in the same pass: the grant
-    /// on the shared folder and the later move out of that folder are about different things.
+    /// A row that waited and is applied takes the later rows with it in the same pass, whatever
+    /// their own times are.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_late_row_takes_the_later_rows_with_it(pool: PgPool) {
         let t = tenant(&pool).await;
-        let authz = Picky::default();
-        put(&pool, t, &[parent("n", "shared")]).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
-        *authz.not.lock().unwrap() = Some(("node:".into(), Answer::Refuse));
-        let grant = put(&pool, t, &[viewer("shared", "u")]).await;
-        put(&pool, t, &[off(parent("n", "shared")), parent("n", "p2")]).await;
+        let authz = Picky::new("node:", Answer::Refuse);
+        let first = put(&pool, t, &[viewer("n1", "u")]).await;
+        put(&pool, t, &[viewer("n2", "u")]).await;
+        put(&pool, t, &[viewer("n3", "u")]).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
         authz.heal();
-        // Only the grant is due.
-        retry_in(&pool, t, grant, None).await;
-        apply_after_commit(&pool, &authz, t, &[grant]).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
-        assert!(!sees(&authz.inner, "n", "u").await);
-        // The same in one pass.
-        *authz.not.lock().unwrap() = Some(("node:".into(), Answer::Refuse));
-        let grant = put(&pool, t, &[viewer("p2", "v")]).await;
-        put(&pool, t, &[off(parent("n", "p2")), parent("n", "p3")]).await;
-        put(&pool, t, &[viewer("p3", "w")]).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
-        authz.heal();
-        retry_in(&pool, t, grant, None).await;
-        // The worker's bound is the last due row, so a new row makes the pass reach all.
+        // Only the first one is due. The worker's bound is the last due row, so a new row makes
+        // the pass reach all.
+        retry_in(&pool, t, first, None).await;
         put(&pool, t, &[viewer("other", "u")]).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 4);
-        assert!(!sees(&authz.inner, "n", "v").await);
-        assert!(sees(&authz.inner, "n", "w").await);
+    }
+
+    /// While the engine refuses a move, nobody gets anything by the old place of the node: not by
+    /// a grant on that place, not by a share setting of the node (Kimi's TREE1-MOVE-SHARE-1), and
+    /// not by what comes below the node. Revocations go.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_move_gives_nothing_at_the_old_place(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        let editor = RelationshipUpdate::Touch("node:n#editor@user:e".parse().unwrap());
+        let start = [
+            parent("n", "old"),
+            viewer("old", "u"),
+            viewer("old", "x"),
+            editor,
+            share_off("n"),
+            share_off("new"),
+            parent("m", "q"),
+        ];
+        put(&pool, t, &start).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("node:n#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("n", "old")), parent("n", "new")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        put(&pool, t, &[viewer("old", "v")]).await;
+        put(&pool, t, &[off(share_off("n"))]).await;
+        put(&pool, t, &[parent("child", "n")]).await;
+        put(&pool, t, &[off(parent("m", "q")), parent("m", "n")]).await;
+        put(&pool, t, &[off(viewer("old", "x"))]).await;
+        for _ in 0..2 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert!(
+            !sees(&authz.inner, "n", "v").await,
+            "a grant on the old place"
+        );
+        assert!(
+            !has(&authz, "node:n", "share", "e").await,
+            "the share setting"
+        );
+        assert!(!sees(&authz.inner, "child", "u").await, "a new item");
+        assert!(!sees(&authz.inner, "m", "u").await, "another move");
+        assert!(!sees(&authz.inner, "n", "x").await, "a revocation goes");
+        authz.heal();
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        assert!(!sees(&authz.inner, "m", "u").await);
+        assert!(
+            !has(&authz, "node:n", "share", "e").await,
+            "`new` has the setting"
+        );
+        assert!(has(&authz, "node:child", "edit", "e").await);
+        assert!(has(&authz, "node:m", "edit", "e").await);
+    }
+
+    /// Two moves that the engine refused, one node inside the other: they do not wait for each
+    /// other after the repair.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn two_refused_moves_do_not_wait_for_each_other(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        put(&pool, t, &[parent("f", "p"), parent("n", "f")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
+        put(&pool, t, &[off(parent("n", "f")), parent("n", "r")]).await;
+        put(&pool, t, &[viewer("q", "u")]).await;
+        for _ in 0..2 {
+            all_due(&pool, t).await;
+            assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        }
+        authz.heal();
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        assert!(sees(&authz.inner, "f", "u").await);
+        assert!(!sees(&authz.inner, "n", "u").await);
     }
 
     /// An operator makes only the refused row due: the rows behind it follow all the same.

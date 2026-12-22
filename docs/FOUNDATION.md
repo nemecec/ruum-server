@@ -110,6 +110,8 @@ How wave B uses it:
   cannot share it until the hold ends. If the engine refuses that as well, the move leaves the old
   place at once and reaches the new one after the repair; it waits only when the old place is what
   keeps those editors from sharing.
+  A refused move holds in the same way: the node is still at its old place, so grants, share
+  settings and new items wait, and a move that has to do with it only leaves its old place.
 - **Turns.** One round of the worker gives each tenant about 5 seconds, also inside a long row, then
   the next one goes. A tenant that another server works on is passed over, and
   each statement for a tenant has a time limit, so very many rows delay only their own tenant.
