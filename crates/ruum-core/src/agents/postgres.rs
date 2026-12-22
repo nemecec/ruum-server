@@ -82,6 +82,17 @@ fn key_from(r: &PgRow) -> Result<AgentKey> {
     })
 }
 
+/// An agent whose owner left stays off for good.
+fn owner_left() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::PermissionDenied,
+            "the owner left the tenant, so the agent cannot be enabled",
+        )
+        .with_hint("register a new agent"),
+    )
+}
+
 async fn agent_in(conn: &mut PgConnection, t: TenantId, id: AgentId) -> Result<Agent> {
     let r = sqlx::query(crate::sql!(
         "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2"
@@ -477,13 +488,7 @@ impl AgentStore for PgAgentStore {
             match agent.disabled_reason {
                 None => agent,
                 Some(DisabledReason::OwnerLeft) => {
-                    return Err(Error::Api(
-                        crate::error::ApiError::new(
-                            ErrorCode::PermissionDenied,
-                            "the owner left the tenant, so the agent cannot be enabled",
-                        )
-                        .with_hint("register a new agent"),
-                    ));
+                    return Err(owner_left());
                 }
                 Some(_) => {
                     // A re-enabled agent counts against the agent limit as a new one does,
@@ -492,6 +497,11 @@ impl AgentStore for PgAgentStore {
                     // The agent was read before the lock: a removal of its owner that committed
                     // meanwhile disabled it for good (AUTH-4).
                     let guest = live_agent_of_guest(&mut tx, ctx.tenant, agent.owner_id).await?;
+                    // For good also when the person is back by a new invitation.
+                    let now = agent_in(&mut tx, ctx.tenant, id).await?;
+                    if now.disabled_reason == Some(DisabledReason::OwnerLeft) {
+                        return Err(owner_left());
+                    }
                     check_agent_room(&mut tx, ctx.tenant, agent.owner_id, plan, guest).await?;
                     let r = sqlx::query(crate::sql!(
                         "update agents set disabled_at = null, disabled_reason = null, \

@@ -98,16 +98,27 @@ How wave B uses it:
   engine has SpiceDB's limits for one request, so tests see a store that breaks them.
 - **A refused row.** When the engine refuses a row (not when it is away), the row is set aside
   with what is left of it and tried again after 30 seconds, then more slowly, at most every
-  10 minutes (`authz_outbox.retry_at`). The later rows of the tenant go on. A late try never
-  brings back what a later row took away. The one exception: while a refused update would take
-  rights away by a touch (`content_*`, `editors_share_off`), later rows only take rights away.
+  10 minutes (`authz_outbox.retry_at`). The later rows of the tenant go on. The newest row owns
+  what it names: it takes over what older rows still want about the same role, place or
+  relationship. So a late try never brings back what a later row took away. When a row that
+  waited takes effect, all waiting rows of the tenant are due.
+- **The hold.** While a refused update would take rights away by a touch (`content_*`,
+  `editors_share_off`), the other rows of the tenant apply only what cannot give more than anybody
+  meant: removals, a step from one content role to another, and moves. New grants, new members and
+  "manages everything" wait. Behind a refused `editors_share_off`, a new folder or file waits too,
+  and the editors of a moved node cannot share it until the hold ends.
+- **Turns.** One round of the worker gives each tenant about 5 seconds, then the next one goes.
 - **Alerts.** The log has an error for each refusal ("the engine refused an authz outbox row") and
   one each minute while the oldest pending row is older than 5 minutes ("permission changes wait
   in the authz outbox"). After the cause is gone, `update authz_outbox set retry_at = null where
   applied_at is null` makes the rows due at once.
 - **One change of the tree at a time.** Move, trash, restore, purge and new member links take the
   tree lock of the tenant (`nodes::postgres`, "The tree lock"). A move whose node another change
-  moved meanwhile answers `409 conflict`: read the node again.
+  moved meanwhile answers `409 conflict`: read the node again. The changes of one tenant wait
+  without a database connection, at most 10 seconds for their turn and 10 for the lock, then the
+  answer is `409` with `Retry-After`.
+- **Purged typed nodes.** The hidden tombstone of a purged typed node is `404` for everybody in
+  `NodeStore`, whatever the graph says. A purge also ends the grants that still wait in the outbox.
 - **Old damage.** `ruum-server tree-repair` compares the `parent` tuples and the roles of members
   in the engine with Postgres and prints the differences. `--apply` writes them. It changes
   relationships only. Run it with the image that serves (each command writes the schema of its
