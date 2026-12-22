@@ -423,6 +423,14 @@ const SHOWN_PLATFORM_FIELDS: &[&str] = &[
     "ruum.duration_ms",
 ];
 
+/// Whether a search by words looks at a record's field: only when an answer shows its value as it
+/// is. Otherwise `q` with a call ID and a guessed subject would confirm the pair that
+/// [`log_view`] hides (Kimi review of PRIV-1, finding 1).
+pub(super) fn is_searched(a: &StoredAttribute) -> bool {
+    !classify::is_reserved(&a.key)
+        || (a.key != super::ATTR_ON_BEHALF_OF && SHOWN_PLATFORM_FIELDS.contains(&a.key.as_str()))
+}
+
 /// The value of a record's field as a log answer shows it, or `None` when it shows none
 /// ([`SHOWN_PLATFORM_FIELDS`]). A row of an earlier release holds the person's pairwise subject in
 /// `ruum.on_behalf_of`: the answer says only that there was a person.

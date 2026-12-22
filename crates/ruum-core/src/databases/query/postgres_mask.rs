@@ -561,6 +561,9 @@ pub struct Footprint {
     derived: bool,
     /// A view definition that is `select * from ...` and gives its columns no names of its own.
     star: bool,
+    /// The tables that a view definition reads ([`Footprint::of_view`] only). Such a name in an
+    /// expression can be the whole row, also when a column has the name too.
+    row_tables: HashSet<String>,
 }
 
 /// Words that are never a column or an alias in the statements of the query API.
@@ -958,6 +961,10 @@ impl Footprint {
             ..Footprint::default()
         };
         f.read_names(&ts, tables);
+        f.row_tables = (0..ts.len())
+            .filter(|&i| !in_expression(&ts, i))
+            .filter_map(|i| tables.table_name(&ts[i].name(fold)?))
+            .collect();
         f.all = f.refs_in(&ts, tables);
         f.items = f.select_list(&ts, tables);
         let no_column = |r: &Ref| {
@@ -1251,7 +1258,16 @@ impl Footprint {
                 i += 1;
                 continue;
             }
-            // A column named like a table counts as both (stricter).
+            // A column named like a table counts as both (stricter). `people::text` in a view is the
+            // row of `people`, unless `people` has a column `people` (Kimi review of PRIV-1,
+            // finding 2).
+            if in_expression(ts, i)
+                && tables
+                    .table_name(&name)
+                    .is_some_and(|t| self.row_tables.contains(&t))
+            {
+                refs.push(Ref::Whole(Some(name.clone())));
+            }
             refs.push(Ref::Column(None, name));
             i += 1;
         }
