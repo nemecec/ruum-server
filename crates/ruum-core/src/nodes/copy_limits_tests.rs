@@ -419,7 +419,7 @@ async fn a_folder_copy_with_content_and_an_app(s: Services) {
 /// databases over `pool` (the in-memory engines and authz), wired as `ruum-server` wires them:
 /// the database area builds the provider registry and gives the node store its hooks, then the
 /// apps area registers its provider.
-fn pg_services(pool: sqlx::PgPool) -> Services {
+pub(crate) fn pg_services(pool: sqlx::PgPool) -> Services {
     pg_services_with(pool, None)
 }
 
@@ -623,7 +623,45 @@ mod memory_impl {
     }
 }
 
+/// Card CORE-3, backlog T-336: a database whose first manifest version is not there yet cannot be
+/// copied, alone or in a folder: `409` with a hint, not an internal error, and nothing is made.
+async fn a_database_without_a_manifest_is_not_copied(pool: sqlx::PgPool) {
+    let s = pg_services(pool.clone());
+    let space = Space::new(&s, "early").await;
+    let folder = space.folder(&s, space.root, "Work").await;
+    let db = space.database(&s, folder, "Plants").await;
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, space.tenant)
+        .await
+        .unwrap();
+    sqlx::query("update nodes set head_version = null where tenant_id = $1 and id = $2")
+        .bind(space.tenant)
+        .bind(db)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for source in [db, folder] {
+        let e = space.copy(&s, source, "Copy").await.unwrap_err().to_api();
+        assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+        assert_eq!(e.hint.as_deref(), Some("database_not_ready"));
+        assert!(!e.message.contains("Plants"), "{e:?}");
+    }
+    assert_eq!(space.typed(&s, crate::databases::NODE_TYPE).await, 1);
+}
+
 mod postgres_impl {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_database_without_a_manifest_is_not_copied(
+        _opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        crate::identity::tests::with_detached_test_pool(
+            connect,
+            super::a_database_without_a_manifest_is_not_copied,
+        )
+        .await;
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_copy_whose_limit_lock_ended_does_not_commit(
         _opts: sqlx::postgres::PgPoolOptions,

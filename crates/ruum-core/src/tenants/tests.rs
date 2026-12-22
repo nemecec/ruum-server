@@ -2179,79 +2179,45 @@ mod limit_locks {
         }
     }
 
-    /// Kimi re-check of card PLAN-2c: a server of the release before PLAN-2 writes the plan
-    /// with its own statement and without the gate, during a rollout or after a rollback. The
-    /// database gate of migration 0044 refuses that write and changes nothing; this release's
-    /// plan change goes through, and other writes of the tenant row and an unchanged plan pass.
+    /// Card CORE-3, backlog T-332 (design 12.7): migration 0047 dropped the plan gate of
+    /// migration 0044. The previous release (3ab39b5a, run 39) still sets `ruum.plan_change` in
+    /// its plan change; that transaction works as before, and so does this release's, which no
+    /// longer sets it. The gate that stays is the one in the code (`admin::plan`).
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_server_without_the_plan_gate_changes_no_plan(pool: sqlx::PgPool) {
+    async fn the_plan_change_of_both_releases_works_without_the_plan_gate(pool: sqlx::PgPool) {
         let a = postgres(pool.clone());
         let owner = user(&a, "owner").await;
         let team = a
             .tenants
-            .create_team(&Actor::user(owner.id), "Old release".into())
+            .create_team(&Actor::user(owner.id), "Two releases".into())
             .await
             .unwrap();
         assert_eq!(team.plan, Plan::Team);
-        // One statement in a transaction that sees the row (row-level security: the system
-        // flag here; the old server ran it in the tenant's context), with the gate or not.
-        let run = |sql: &'static str, plan: Option<Plan>, gated: bool| {
-            let pool = pool.clone();
-            let id = team.id;
-            async move {
-                let mut tx = pool.begin().await.unwrap();
-                sqlx::query("select set_config('ruum.system', 'on', true)")
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-                if gated {
-                    sqlx::query("select set_config('ruum.plan_change', 'gated', true)")
-                        .execute(&mut *tx)
-                        .await
-                        .unwrap();
-                }
-                let mut q = sqlx::query(sql).bind(id);
-                if let Some(p) = plan {
-                    q = q.bind(p);
-                }
-                let r = q.execute(&mut *tx).await;
-                match r {
-                    Ok(done) => {
-                        tx.commit().await.unwrap();
-                        Ok(done.rows_affected())
-                    }
-                    Err(e) => Err(crate::error::Error::from(e)),
-                }
-            }
-        };
-        // The statement of the previous release's `set_plan_audited` (0e5bc04c).
-        const OLD: &str = "update tenants set plan = $2, updated_at = now() where id = $1";
-        let e = run(OLD, Some(Plan::Free), false).await.unwrap_err();
-        assert_eq!(
-            crate::identity::postgres::db_code(&e).as_deref(),
-            Some("42501"),
-            "{e:?}"
-        );
-        assert_eq!(a.tenants.find(team.id).await.unwrap().plan, Plan::Team);
-        // The same plan again and other columns: no change of the plan, no refusal.
-        assert_eq!(run(OLD, Some(Plan::Team), false).await.unwrap(), 1);
-        assert_eq!(
-            run(
-                "update tenants set updated_at = now() where id = $1",
-                None,
-                false
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        // The gate is per transaction: set in one, it does not open the next.
-        run("select $1::uuid", None, true).await.unwrap();
-        assert!(run(OLD, Some(Plan::Free), false).await.is_err());
-        // With the gate the same statement goes through (as this release's change does).
-        assert_eq!(run(OLD, Some(Plan::Personal), true).await.unwrap(), 1);
+        let left: i64 = sqlx::query_scalar(
+            "select (select count(*) from pg_trigger where tgname = 'tenants_plan_gate') \
+             + (select count(*) from pg_proc where proname = 'ruum_tenant_plan_gate')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "the trigger and its function are gone");
+        // The statements of 3ab39b5a's `set_plan_audited`, in the tenant's transaction.
+        let mut tx = pool.begin().await.unwrap();
+        for sql in [
+            "select set_config('ruum.tenant_id', $1::text, true)",
+            "select 1 from tenants where id = $1::uuid for no key update",
+            "select set_config('ruum.plan_change', 'gated', true) where $1::text is not null",
+            "update tenants set plan = 'personal', updated_at = now() where id = $1::uuid",
+        ] {
+            sqlx::query(sql)
+                .bind(team.id.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        tx.commit().await.unwrap();
         assert_eq!(a.tenants.find(team.id).await.unwrap().plan, Plan::Personal);
-        // And this release's plan change sets the gate in its own transaction.
+        // This release.
         let hold = a.tenants.hold_limits(team.id).await.unwrap();
         a.tenants
             .set_plan_audited(

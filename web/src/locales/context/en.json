@@ -5909,6 +5909,11 @@
       "tone": "calm",
       "maxLength": 25
     },
+    "members.toGuest.agents": {
+      "description": "Space settings, Members tab. Warning after the admin tried to make a member a guest: the person ({name}) has more active agents ({used}) than one guest can have ({max}). An admin pauses agents on the page Agents. Nothing was changed.",
+      "tone": "calm",
+      "maxLength": 200
+    },
     "members.toGuest.message": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Body: {name} loses access to everything not shared directly. {role} is the old inline role.",
       "tone": "calm",
@@ -6188,6 +6193,11 @@
       "description": "Ruum admin console, plan dialog. Submit button after the list of lower limits is shown: confirms the smaller plan.",
       "tone": "neutral",
       "maxLength": 20
+    },
+    "platform.plan.downgradesPaused": {
+      "description": "Ruum admin console, plan dialog. Warning when the server refuses every plan change with a lower limit, because an update of the servers is running (hint plan_downgrades_paused). Nothing was changed.",
+      "tone": "calm",
+      "maxLength": 160
     },
     "platform.plan.intro": {
       "description": "Ruum admin console, plan dialog. First line; {plan} is the plan name (Free, Personal, Team).",

@@ -106,6 +106,21 @@ pub trait DatabaseEngine: Send + Sync {
         request: &StatementRequest,
     ) -> Result<StatementOutcome, EngineError>;
 
+    /// [`DatabaseEngine::execute`] for a reader who must not learn a hidden value from the order
+    /// of the rows (backlog T-258): the engine reads no table in the order of an index. Without
+    /// it, a scan of an index on a hidden column gives the rows in the order of that column,
+    /// also when the statement never names it, and a row cap then keeps the lowest values.
+    /// Sorting that the statement asks for still works. The default is a plain `execute`: an
+    /// engine without planner options (the memory engine, for tests only) has no such promise.
+    async fn execute_without_index_order(
+        &self,
+        role: &RoleRef,
+        key: &PseudonymKey,
+        request: &StatementRequest,
+    ) -> Result<StatementOutcome, EngineError> {
+        self.execute(role, key, request).await
+    }
+
     /// Applies a migration: drops the lens views, runs `up` in an `owner` session in one
     /// transaction (rolled back on any failure, and always for a dry run), then reads the
     /// catalog, calls `sync` and rebuilds the lens views from its answer, also after a failed

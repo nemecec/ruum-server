@@ -279,6 +279,13 @@ impl Error {
     pub fn to_api(&self) -> ApiError {
         match self {
             Error::Api(e) => e.clone(),
+            // Postgres ended the statement or the lock wait at the limit of the core pool
+            // (`crate::db_pool`): the transaction is rolled back, never half done.
+            Error::Database(e) if crate::db_pool::is_timeout_error(e) => {
+                ApiError::new(ErrorCode::Unavailable, "the server did not finish in time")
+                    .with_hint("retry in a moment")
+                    .with_retry_after(5)
+            }
             Error::Database(_) | Error::ObjectStore(_) | Error::Internal(_) => {
                 ApiError::new(ErrorCode::Internal, "an internal error occurred")
                     .with_hint("retry later; if it happens again, report the request ID")

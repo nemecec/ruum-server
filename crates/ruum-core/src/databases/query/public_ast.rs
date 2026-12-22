@@ -9,7 +9,8 @@
 //! - [`check_public_structure`]: verifies that the input is a single read-only `SELECT` query
 //!   referencing only unqualified tables/views in `allowed_tables` (within [`PUBLIC_MAX_TABLES`]),
 //!   with no `WITH`, `LATERAL`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING SETS`, locking clauses,
-//!   table-valued functions, system catalogs, metadata probing functions or forbidden identifiers.
+//!   table-valued functions, system catalogs, metadata probing functions or forbidden identifiers,
+//!   and with no function outside the allow-list of the engine ([`super::public_functions`]).
 //! - [`check_public_hidden_columns`]: performs scoped column-class resolution over the same AST,
 //!   ensuring that `personal`, `secret` and unconfirmed columns appear ONLY as plain column
 //!   projections of the top-level `SELECT` list (never in `WHERE`, `JOIN ON`, `USING`, `GROUP BY`,
@@ -20,6 +21,7 @@
 
 use super::postgres_mask::{ClassMap, stricter};
 use super::public::PUBLIC_MAX_TABLES;
+use super::public_functions;
 use super::rules::{
     HINT_HIDDEN_COLUMN_NOT_QUERYABLE, HINT_PUBLIC_QUERY_NOT_ALLOWED,
     HINT_TABLE_NOT_IN_PUBLIC_SCHEMA, PUBLIC_FORBIDDEN_NAMES, PUBLIC_XML_PREFIXES, Refusal,
@@ -1463,6 +1465,14 @@ impl<'a> Validator<'a> {
                 "ROLLUP, CUBE and GROUPING SETS are not allowed in a public database query",
             ));
         }
+        // Only the functions on the list run (card CORE-3, T-258), also as an aggregate or a
+        // window function. The name goes back as typed: it comes from the caller's statement.
+        if !public_functions::is_allowed(self.engine, &norm_ident(self.engine, fn_ident)) {
+            return Err(query_not_allowed(format!(
+                "the function {} is not available in a public database query",
+                fn_ident.value
+            )));
+        }
         if !matches!(func.parameters, FunctionArguments::None) {
             return Err(query_not_allowed(
                 "parametric function calls are not allowed on a public database",
@@ -1952,6 +1962,88 @@ mod tests {
             check_public_structure(EngineKind::Postgres, "select id from \"PLANTS\"", &allowed)
                 .is_err()
         );
+    }
+
+    /// Card CORE-3, T-258: a public query calls only the functions on the engine's list; every
+    /// other name is refused on both engines, wherever the call stands.
+    #[test]
+    fn only_listed_functions_run_on_postgres_and_sqlite() {
+        let allowed = allowed_public();
+        let check = |engine, sql: &str| check_public_structure(engine, sql, &allowed);
+        let (pg, lite) = (EngineKind::Postgres, EngineKind::Sqlite);
+        for sql in [
+            "select count(*), max(id), LOWER(min(latin_name)) from plants",
+            "select coalesce(latin_name, ''), nullif(id, 0), round(id) from plants",
+            "select row_number() over (order by id) from plants",
+            "select id from plants where upper(substr(latin_name, 1, 1)) = 'A' order by lower(latin_name)",
+        ] {
+            for engine in [pg, lite] {
+                assert!(
+                    check(engine, sql).is_ok(),
+                    "expected allowed on {engine:?}: {sql}"
+                );
+            }
+        }
+        // One engine's function is not the other's.
+        for (sql, on) in [
+            ("select date_trunc('month', created_at) from plants", pg),
+            ("select \"lower\"(latin_name) from plants", pg),
+            ("select to_tsvector('simple', latin_name) from plants", pg),
+            ("select st_x(st_point(1, 2)) from plants", pg),
+            ("select strftime('%Y', created_at) from plants", lite),
+            ("select ifnull(latin_name, '') from plants", lite),
+        ] {
+            assert!(check(on, sql).is_ok(), "expected allowed on {on:?}: {sql}");
+        }
+        for (sql, on) in [
+            ("select date_trunc('month', created_at) from plants", lite),
+            ("select strftime('%Y', created_at) from plants", pg),
+            // Quoted names keep their case on Postgres.
+            ("select \"LOWER\"(latin_name) from plants", pg),
+        ] {
+            assert!(check(on, sql).is_err(), "expected refused on {on:?}: {sql}");
+        }
+        // Names that no deny-list had: state, files, memory, row sources, extensions, unknown.
+        for call in [
+            "repeat('x', 1000000000)",
+            "lpad('x', 1000000000)",
+            "format('%1000000000s', 'x')",
+            "printf('%1000000000d', 1)",
+            "zeroblob(1000000000)",
+            "randomblob(16)",
+            "load_extension('x')",
+            "readfile('/etc/passwd')",
+            "last_insert_rowid()",
+            "total_changes()",
+            "changes()",
+            "fts3_tokenizer('simple')",
+            "generate_series(1, 1000000000)",
+            "unnest(string_to_array('a,b', ','))",
+            "nextval('s')",
+            "currval('s')",
+            "set_config('a', 'b', true)",
+            "setseed(0.5)",
+            "lo_import('/etc/passwd')",
+            "dblink('x', 'y')",
+            "query_to_json('select 1')",
+            "st_estimatedextent('people', 'geom')",
+            "postgis_full_version()",
+            "a_function_of_the_tenant(id)",
+        ] {
+            for sql in [
+                format!("select {call} from plants"),
+                format!("select id from plants where {call} is not null"),
+                format!("select id from plants order by {call}"),
+                format!("select coalesce({call}, null) from plants"),
+                format!("select id from plants where id in (select {call} from species)"),
+                format!("select {call} over () from plants"),
+            ] {
+                for engine in [pg, lite] {
+                    let r = check(engine, &sql);
+                    assert!(r.is_err(), "expected refused on {engine:?}: {sql}");
+                }
+            }
+        }
     }
 
     /// T-249: scoped AST hidden-column checks work identically on SQLite (which has no engine

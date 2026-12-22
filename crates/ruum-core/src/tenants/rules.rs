@@ -117,6 +117,34 @@ pub fn check_member_limit(limit: Option<u32>, members: u32) -> Result<()> {
     }
 }
 
+/// The hint of [`check_guest_agents`].
+pub const GUEST_AGENTS_OVER_LIMIT: &str = "guest_agents_over_limit";
+
+/// Checks that a member who becomes a guest keeps no more live agents than a guest may own
+/// ([`crate::agents::guest_agent_limit`]; card CORE-3, backlog T-333): `409 conflict` with the
+/// hint [`GUEST_AGENTS_OVER_LIMIT`] and the count in `details.over`, in the form of the plan
+/// change (`admin::plan`). Nothing changes: which agents stop is a choice of people, so the
+/// server never disables some of them by itself.
+pub fn check_guest_agents(plan: super::Plan, live: u32) -> Result<()> {
+    let max = crate::agents::guest_agent_limit(plan);
+    if live <= max {
+        return Ok(());
+    }
+    Err(Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "the member has {live} active agents and a guest can have {max}; disable some \
+                 of them first"
+            ),
+        )
+        .with_hint(GUEST_AGENTS_OVER_LIMIT)
+        .with_details(serde_json::json!({
+            "over": [{ "limit": "guest_agents", "used": live, "max": max }]
+        })),
+    ))
+}
+
 /// Applies a policy change.
 pub fn apply_policy(policy: &TenantPolicy, change: &TenantPolicyChange) -> Result<TenantPolicy> {
     let mut p = policy.clone();

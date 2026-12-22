@@ -97,7 +97,10 @@ async fn main() -> anyhow::Result<()> {
     let pool = if let Some(url) = &config.database_url {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(config.db_max_connections)
-            .connect(url)
+            // The limits of every statement, lock wait and idle transaction (card CORE-3).
+            .connect_with(ruum_core::db_pool::core_options(
+                url.parse().context("read DATABASE_URL")?,
+            ))
             .await
             .context("connect to DATABASE_URL")?;
         let migrator = migrate::load(&config.migrations_dir).await?;

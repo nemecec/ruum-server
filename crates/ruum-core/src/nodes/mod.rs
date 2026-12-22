@@ -41,10 +41,13 @@ pub mod rules;
 pub mod typed;
 
 #[cfg(test)]
-mod copy_limits_tests;
+pub(crate) mod copy_limits_tests;
 
 #[cfg(test)]
 mod conformance;
+
+#[cfg(test)]
+mod statement_times_tests;
 
 use crate::actor::{Actor, Context};
 use crate::authz::Role;

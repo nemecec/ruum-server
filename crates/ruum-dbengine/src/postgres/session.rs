@@ -146,11 +146,21 @@ fn refuse_transaction_control(engine: &PostgresEngine, stmt: &str) -> Result<(),
     Ok(())
 }
 
-/// `execute`: one untrusted statement of the query API.
+/// Turns off the two plans that read a table in the order of an index, for the open transaction
+/// ([`crate::DatabaseEngine::execute_without_index_order`]). A condition on an indexed column
+/// still uses its index through a bitmap scan, which reads the rows in their order in the table.
+/// The kinds that this serves cannot change a setting back (`set_config` is revoked, `SET` is
+/// refused).
+const NO_INDEX_ORDER: &str =
+    "set local enable_indexscan = off; set local enable_indexonlyscan = off";
+
+/// `execute`: one untrusted statement of the query API; `index_order` false adds
+/// [`NO_INDEX_ORDER`].
 pub(crate) async fn execute(
     engine: &PostgresEngine,
     role: &RoleRef,
     request: &StatementRequest,
+    index_order: bool,
 ) -> Result<StatementOutcome, EngineError> {
     // The platform never runs a statement as an app kind (card D-5).
     role.require_platform()?;
@@ -192,6 +202,10 @@ pub(crate) async fn execute(
                 return Err(e);
             }
         };
+    if !index_order && let Err(e) = sqlx::raw_sql(NO_INDEX_ORDER).execute(lease.conn()).await {
+        lease.close().await;
+        return Err(internal("turn off the index order", e));
+    }
     call_hook(
         engine,
         &state,

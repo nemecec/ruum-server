@@ -102,6 +102,7 @@ pub async fn begin_tenant(
         .bind(tenant.0.to_string())
         .execute(&mut *tx)
         .await?;
+    crate::db_pool::apply_maintenance_timeout(&mut tx).await?;
     Ok(tx)
 }
 

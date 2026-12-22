@@ -589,10 +589,22 @@ async fn query_public_authorized_here(
         max_bytes: Some(max_bytes),
     };
     let started = Instant::now();
-    let out = engine_impl
-        .execute(&role, &key, &request)
-        .await
-        .map_err(|e| engine_problem(e, false))?;
+    // The order of the rows must not tell a hidden value (backlog T-258, part 3): when the
+    // database has a hidden column, the engine reads no table in the order of an index. Any
+    // table counts, not only those of the query: a listed view can read a table that it does not
+    // name here. A database with only normal columns keeps its index order (and its speed).
+    let hides = classes
+        .table_names()
+        .chain(ast_outcome.referenced_tables.iter().map(String::as_str))
+        .any(|t| classes.strictest_table_class(t) != ruum_dbengine::DataClass::Normal);
+    let ran = if hides {
+        engine_impl
+            .execute_without_index_order(&role, &key, &request)
+            .await
+    } else {
+        engine_impl.execute(&role, &key, &request).await
+    };
+    let out = ran.map_err(|e| engine_problem(e, false))?;
     let elapsed = started.elapsed();
 
     // Defense in depth: refuse if any result column came from a schema outside the database's
