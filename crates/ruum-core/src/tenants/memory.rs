@@ -2,8 +2,9 @@
 //! and agent stores ([`MemoryArea`]).
 
 use super::rules::{
-    accepted_content_role, accepted_role, apply_policy, caller_user, check_member_limit,
-    check_removal, check_role_change, content_role_after, invitation_content_role, require_role,
+    accepted_content_role, accepted_role, apply_policy, caller_user, check_guest_agents,
+    check_member_limit, check_removal, check_role_change, content_role_after,
+    invitation_content_role, require_role,
 };
 use super::*;
 use crate::actor::{PrincipalKind, require_user_actor};
@@ -445,6 +446,22 @@ impl TenantStore for MemoryTenantStore {
                     .ok_or_else(|| Error::not_found("tenant"))?;
                 let members = st.member_count(ctx.tenant);
                 check_member_limit(tenant_limits(t.plan, members).members, members)?;
+            }
+            if old != MemberRole::Guest && role == MemberRole::Guest {
+                // As the Postgres store: the person's agents move to the guest's limit (T-333).
+                let plan = st
+                    .tenants
+                    .get(&ctx.tenant)
+                    .map(|t| t.plan)
+                    .ok_or_else(|| Error::not_found("tenant"))?;
+                let live = st
+                    .agents
+                    .values()
+                    .filter(|a| {
+                        a.tenant_id == ctx.tenant && a.owner_id == user && a.disabled_at.is_none()
+                    })
+                    .count();
+                check_guest_agents(plan, u32::try_from(live).unwrap_or(u32::MAX))?;
             }
             let (old, new) = ((old, old_content), (role, content));
             if old != new

@@ -3,8 +3,9 @@
 //! `share_index`, `agents`, `agent_oauth_grants` and `app_passwords` in the same transaction).
 
 use super::rules::{
-    accepted_content_role, accepted_role, apply_policy, caller_user, check_member_limit,
-    check_removal, check_role_change, content_role_after, invitation_content_role, require_role,
+    accepted_content_role, accepted_role, apply_policy, caller_user, check_guest_agents,
+    check_member_limit, check_removal, check_role_change, content_role_after,
+    invitation_content_role, require_role,
 };
 use super::*;
 use crate::actor::{PrincipalKind, require_user_actor};
@@ -928,6 +929,19 @@ impl TenantStore for PgTenantStore {
             let members = member_count(&mut tx, ctx.tenant).await?;
             check_member_limit(tenant_limits(plan, members).members, members)?;
         }
+        if old != MemberRole::Guest && role == MemberRole::Guest {
+            // The person's agents move from the tenant's limit to the guest's own (T-333). The
+            // limit lock is held: a registration and a re-enable wait for this change.
+            let live: i64 = sqlx::query_scalar(
+                "select count(*) from agents where tenant_id = $1 and owner_id = $2 \
+                 and disabled_at is null",
+            )
+            .bind(ctx.tenant)
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+            check_guest_agents(plan, u32::try_from(live).unwrap_or(u32::MAX))?;
+        }
         let mut outbox = None;
         let (old, new) = ((old, old_content), (role, content));
         if old != new {
@@ -1679,12 +1693,6 @@ impl TenantStore for PgTenantStore {
             Some(p) if p != expected => return Err(plan_changed()),
             Some(_) => {}
         }
-        // The database gate of migration 0044 (`tenants_plan_gate`): only a plan change that
-        // passed the gate of `admin::plan` (`RUUM_PLAN_DOWNGRADES`) writes the plan, and a server
-        // of the release before card PLAN-2 never sets this, so it changes no plan.
-        sqlx::query("select set_config('ruum.plan_change', 'gated', true)")
-            .execute(&mut tx)
-            .await?;
         sqlx::query("update tenants set plan = $2, updated_at = now() where id = $1")
             .bind(ctx.tenant)
             .bind(plan)

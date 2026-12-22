@@ -123,19 +123,22 @@ impl std::fmt::Debug for LimitHold {
 }
 
 /// Runs `sql` (a row lock of the tenant row, `$1` the tenant) with a `lock_timeout` of
-/// [`LIMIT_LOCK_WAIT`] when the transaction has none (a shorter one, as on the public query path,
-/// stays), and puts the transaction's setting back after it, so the rest of the caller's
-/// transaction waits as before. `404` when the tenant has no row. Returns the row.
+/// [`LIMIT_LOCK_WAIT`] when the transaction has none or a longer one (the core pool's; a shorter
+/// one, as on the public query path, stays), and puts the transaction's setting back after it,
+/// so the rest of the caller's transaction waits as before. `404` when the tenant has no row. Returns the row.
 async fn lock_row(
     conn: &mut PgConnection,
     tenant: TenantId,
     sql: &'static str,
 ) -> Result<sqlx::postgres::PgRow> {
-    let before: String = sqlx::query_scalar("select current_setting('lock_timeout')")
-        .fetch_one(&mut *conn)
-        .await?;
-    let unbounded = before == "0";
-    if unbounded {
+    // In milliseconds, whatever unit the setting shows (`200ms`, `1min`); 0 is no limit.
+    let before: i64 = sqlx::query_scalar(
+        "select (extract(epoch from current_setting('lock_timeout')::interval) * 1000)::bigint",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let longer = before == 0 || u128::from(before.unsigned_abs()) > LIMIT_LOCK_WAIT.as_millis();
+    if longer {
         sqlx::query("select set_config('lock_timeout', $1, true)")
             .bind(format!("{}ms", LIMIT_LOCK_WAIT.as_millis()))
             .execute(&mut *conn)
@@ -155,8 +158,9 @@ async fn lock_row(
         }
         Err(e) => return Err(e.into()),
     };
-    if unbounded {
-        sqlx::query("select set_config('lock_timeout', '0', true)")
+    if longer {
+        sqlx::query("select set_config('lock_timeout', $1, true)")
+            .bind(format!("{before}ms"))
             .execute(&mut *conn)
             .await?;
     }

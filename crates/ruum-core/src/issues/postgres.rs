@@ -294,7 +294,7 @@ impl IssueStore for PgIssueStore {
                     .max_connections(ADMISSION_CONNECTIONS)
                     .min_connections(0)
                     .idle_timeout(std::time::Duration::from_secs(60))
-                    .connect_lazy_with((*self.pool.connect_options()).clone())
+                    .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
             });
             let mut tx = pool.begin().await?;
             sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1595,13 +1595,29 @@ mod tests {
             .unwrap();
         assert!(queued);
 
-        // Outbox worker sends the email through the mailer.
-        let mailer = MemoryMailer::default();
-        let round = outbox::run_once(&pool, &mailer, "https://ruum.localhost")
+        // Outbox worker sends the email through the mailer. The mail server takes longer than the
+        // idle limit of the pool: the row lock holds, so the mail counts as sent and never goes
+        // out again (card CORE-3).
+        let idle = "200ms";
+        let short = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                (*pool.connect_options())
+                    .clone()
+                    .options([("idle_in_transaction_session_timeout", idle)]),
+            )
+            .await
+            .unwrap();
+        let mailer = SlowMailer::default();
+        let round = outbox::run_once(&short, &mailer, "https://ruum.localhost")
             .await
             .unwrap();
         assert_eq!(round.sent, 1);
-        let sent = mailer.sent();
+        let again = outbox::run_once(&pool, &mailer, "https://ruum.localhost")
+            .await
+            .unwrap();
+        assert_eq!(again, outbox::Round::default());
+        let sent = mailer.0.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].to, "pg-reporter@example.test");
         assert!(sent[0].body.contains("Shop"));
@@ -1990,6 +2006,18 @@ mod tests {
         // The old row is given up and its payload deleted.
         let (_, given_up, dropped, payload_gone, _) = get(old);
         assert!(given_up && !dropped && payload_gone);
+    }
+
+    /// A mail server that takes a second for each mail.
+    #[derive(Default)]
+    struct SlowMailer(MemoryMailer);
+
+    #[async_trait]
+    impl crate::tenants::mail::Mailer for SlowMailer {
+        async fn send(&self, mail: crate::tenants::mail::Mail) -> Result<()> {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            self.0.send(mail).await
+        }
     }
 
     /// Runs the statements in one transaction as the system.

@@ -699,6 +699,9 @@ impl PgNodeStore {
         trashed_by: Option<Actor>,
     ) -> Result<ChangeInfo> {
         let mut t = self.begin(ctx).await?;
+        // The relationships of every node are read from the engine below, one by one, while the
+        // root is locked: minutes for a very large folder.
+        crate::db_pool::hold_while_idle(&mut t.tx).await?;
         let root = load(&mut t.tx, ctx.tenant, id, true).await?;
         if root.trash_root != Some(id) {
             return Err(rules::conflict(

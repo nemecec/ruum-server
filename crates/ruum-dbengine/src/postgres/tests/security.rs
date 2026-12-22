@@ -1765,3 +1765,88 @@ async fn errors_from_inside_a_routine_are_marked() {
         );
     }
 }
+
+/// Card CORE-3, backlog T-258 (3): a statement that never names a hidden column can still get
+/// its rows in the order of that column, from an index that has it. `execute` shows the leak
+/// (the reason for this rule); `execute_without_index_order` reads the rows in the order of the
+/// table, also under a row cap and for an aggregate that keeps its input order, and the setting
+/// ends with the transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_index_order_the_rows_do_not_tell_a_hidden_value() {
+    let Some(engine) = engine().await else { return };
+    let f = users_with_classes(&engine).await;
+    // The later a row, the lower its email; five rows of the plan `rare`.
+    for sql in [
+        "INSERT INTO users (id, email, plan) SELECT i, 'u' || (90000 - i) || '@example.com', \
+         CASE WHEN i % 1000 = 0 THEN 'rare' ELSE 'free' END FROM generate_series(1001, 6000) i",
+        "ANALYZE users",
+    ] {
+        f.run(RoleKind::Owner, StatementMode::Write, sql, vec![])
+            .await
+            .unwrap();
+    }
+    f.migrate("CREATE INDEX users_plan_email ON users (plan, email) INCLUDE (id);")
+        .await
+        .unwrap();
+    let role = RoleRef::new(f.db().clone(), RoleKind::MaskedRead).unwrap();
+    let ids = |out: StatementOutcome| -> Vec<i64> {
+        out.rows
+            .iter()
+            .map(|r| match &r[0] {
+                Value::Int(i) => *i,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let rare = request(
+        "SELECT id FROM users WHERE plan = 'rare'",
+        StatementMode::Read,
+    );
+    let by_email = vec![6000, 5000, 4000, 3000, 2000];
+    let by_row = vec![2000, 3000, 4000, 5000, 6000];
+    let leaked = engine.execute(&role, &f.key, &rare).await.unwrap();
+    assert_eq!(ids(leaked), by_email, "the leak that the rule closes");
+    let safe = engine
+        .execute_without_index_order(&role, &f.key, &rare)
+        .await
+        .unwrap();
+    assert_eq!(ids(safe), by_row);
+    // Under a cap, the first rows of the table, not the lowest emails.
+    let capped = request(
+        "SELECT id FROM users WHERE plan = 'rare' LIMIT 2",
+        StatementMode::Read,
+    );
+    let safe = engine
+        .execute_without_index_order(&role, &f.key, &capped)
+        .await
+        .unwrap();
+    assert_eq!(ids(safe), by_row[..2]);
+    let joined = request(
+        "SELECT string_agg(id::text, ',') FROM users WHERE plan = 'rare'",
+        StatementMode::Read,
+    );
+    let safe = engine
+        .execute_without_index_order(&role, &f.key, &joined)
+        .await
+        .unwrap();
+    assert_eq!(
+        safe.rows[0][0],
+        Value::Text("2000,3000,4000,5000,6000".into())
+    );
+    // An order that the statement asks for works, and the next request has the planner's defaults.
+    let sorted = request(
+        "SELECT id FROM users WHERE plan = 'rare' ORDER BY id DESC",
+        StatementMode::Read,
+    );
+    let safe = engine
+        .execute_without_index_order(&role, &f.key, &sorted)
+        .await
+        .unwrap();
+    assert_eq!(ids(safe), by_email);
+    let after = engine.execute(&role, &f.key, &rare).await.unwrap();
+    assert_eq!(
+        ids(after),
+        by_email,
+        "the setting ends with its transaction"
+    );
+}

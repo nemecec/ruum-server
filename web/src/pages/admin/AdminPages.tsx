@@ -108,11 +108,21 @@ export function contentRoleHelp(role: Schemas['ContentRole'], space: string): st
   return t('contentRole.help', { role, space })
 }
 
+/** The counts of a refused change to guest (`guest_agents_over_limit`): the person's agents and a guest's limit. */
+function guestAgentsOver(e: unknown): { used: number; max: number } | null {
+  if (!(e instanceof RuumApiError) || e.hint !== 'guest_agents_over_limit') return null
+  const over: unknown = e.details?.over
+  const first = Array.isArray(over) ? (over[0] as { used?: unknown; max?: unknown } | undefined) : undefined
+  return typeof first?.used === 'number' && typeof first.max === 'number' ? { used: first.used, max: first.max } : null
+}
+
 export function MembersPage() {
   const { tenant, role: myRole, isAdmin } = useTenant()
   const { me } = useSession()
   const { toast } = useToast()
   const [error, setError] = useState<unknown>()
+  // The person of the last failed change: a guest limit names them (card CORE-3, T-333).
+  const [failed, setFailed] = useState('')
   const members = usePagedApi(
     (cursor) =>
       unwrap(
@@ -139,11 +149,13 @@ export function MembersPage() {
       )
       toast(done)
     } catch (e) {
+      setFailed(m.display_name)
       setError(e)
     }
     members.reload()
   }
 
+  const agentsOver = guestAgentsOver(error)
   const changeRole = (m: Schemas['Member'], role: Schemas['MemberRole']) =>
     update(m, { role }, t('members.changed', { name: m.display_name, role: memberRoleInline[role] }))
 
@@ -154,7 +166,13 @@ export function MembersPage() {
     <section aria-labelledby="members-title">
       <h2 id="members-title">{t('admin.members')}</h2>
       {!isAdmin && <Text tone="muted">{t('members.readOnly', { space: tenant.name })}</Text>}
-      <ErrorNote error={error} />
+      {agentsOver ? (
+        <Note role="alert" tone="warning">
+          {t('members.toGuest.agents', { name: failed, ...agentsOver })}
+        </Note>
+      ) : (
+        <ErrorNote error={error} />
+      )}
       {toGuest && (
         <ConfirmDialog
           title={t('members.toGuest.title', { name: toGuest.display_name })}

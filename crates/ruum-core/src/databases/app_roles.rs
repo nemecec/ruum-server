@@ -442,7 +442,11 @@ impl AppRoleStore for PgAppRoleStore {
         .execute(&mut *tx)
         .await;
         match locked {
-            Ok(_) => Ok(TenantLock::new(tx)),
+            // Held while the engine makes the role.
+            Ok(_) => {
+                crate::db_pool::hold_while_idle(&mut tx).await?;
+                Ok(TenantLock::new(tx))
+            }
             Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("55P03") => {
                 Err(tenant_lock_busy())
             }

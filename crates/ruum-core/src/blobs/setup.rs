@@ -86,6 +86,9 @@ pub fn install_postgres(
         store.clone(),
         store.clone(),
     ));
-    tokio::spawn(store.run_maintenance(MAINTENANCE_EVERY, super::gc::DEFAULT_GRACE));
+    // Its statements read every version of a tenant (`crate::db_pool`, "Maintenance").
+    tokio::spawn(crate::db_pool::with_maintenance_timeouts(
+        store.run_maintenance(MAINTENANCE_EVERY, super::gc::DEFAULT_GRACE),
+    ));
     Ok(())
 }

@@ -107,7 +107,7 @@ impl PgAppStore {
                 .max_connections(SITE_LOCK_CONNECTIONS)
                 .min_connections(0)
                 .idle_timeout(std::time::Duration::from_secs(60))
-                .connect_lazy_with((*self.pool.connect_options()).clone())
+                .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
         })
     }
 
@@ -117,7 +117,7 @@ impl PgAppStore {
                 .max_connections(LIVE_SWITCH_CONNECTIONS)
                 .min_connections(0)
                 .idle_timeout(std::time::Duration::from_secs(60))
-                .connect_lazy_with((*self.pool.connect_options()).clone())
+                .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
         })
     }
 }

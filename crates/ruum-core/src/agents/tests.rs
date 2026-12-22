@@ -553,6 +553,101 @@ async fn a_smaller_plan_sees_each_guests_agents(a: Area) {
     );
 }
 
+/// Card CORE-3, backlog T-333: a member who becomes a guest keeps at most the agents that a
+/// guest may own. Over that count the change is `409 guest_agents_over_limit` with the numbers,
+/// and nothing changes (no role, no agent); at the limit it goes through. A guest who becomes a
+/// member is not checked against it, and neither is a change between other roles.
+async fn a_member_with_too_many_agents_does_not_become_a_guest(a: Area) {
+    let t = team(&a).await;
+    let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+    let mc = ctx(tid, t.member.id);
+    let max = guest_agent_limit(t.tenant.plan);
+    let mut ids = Vec::new();
+    for i in 0..=max {
+        let ag = a
+            .agents
+            .register(&mc, new_agent(&format!("m{i}"), None))
+            .await;
+        ids.push(ag.unwrap().id);
+    }
+    let e = a
+        .tenants
+        .set_member_role(&oc, t.member.id, MemberRole::Guest)
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert_eq!(e.hint.as_deref(), Some("guest_agents_over_limit"));
+    assert_eq!(
+        e.details.as_deref(),
+        Some(&serde_json::json!({
+            "over": [{ "limit": "guest_agents", "used": max + 1, "max": max }]
+        }))
+    );
+    let role = || async { a.tenants.role_of(tid, t.member.id).await.unwrap() };
+    assert_eq!(role().await, Some(MemberRole::Member));
+    for id in &ids {
+        assert!(a.agents.get(&mc, *id).await.unwrap().disabled_at.is_none());
+    }
+    // Other role changes do not look at the guest limit.
+    for r in [MemberRole::Admin, MemberRole::Member] {
+        a.tenants
+            .set_member_role(&oc, t.member.id, r)
+            .await
+            .unwrap();
+    }
+    // An admin turns one agent off; at the limit the change goes through.
+    a.agents.set_disabled(&oc, ids[0], true).await.unwrap();
+    a.tenants
+        .set_member_role(&oc, t.member.id, MemberRole::Guest)
+        .await
+        .unwrap();
+    assert_eq!(role().await, Some(MemberRole::Guest));
+    assert_eq!(a.tenants.most_guest_agents(tid).await.unwrap(), max);
+    // The guest cannot turn it on again: the guest limit holds from now on.
+    assert_eq!(
+        code(a.agents.set_disabled(&mc, ids[0], false).await),
+        ErrorCode::PlanLimitReached
+    );
+}
+
+/// T-333 with real concurrency: a member's registrations race the change to guest. Both take the
+/// limit lock, so the person never ends as a guest above the guest limit.
+async fn registrations_and_a_change_to_guest_never_end_over_the_limit(a: Area) {
+    for _ in 0..4 {
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let mc = ctx(tid, t.member.id);
+        let max = guest_agent_limit(t.tenant.plan);
+        for i in 1..max {
+            a.agents
+                .register(&mc, new_agent(&format!("m{i}"), None))
+                .await
+                .unwrap();
+        }
+        let tasks: Vec<_> = (0..4)
+            .map(|i| {
+                let (agents, mc) = (a.agents.clone(), mc.clone());
+                tokio::spawn(async move {
+                    let _ = agents
+                        .register(&mc, new_agent(&format!("r{i}"), None))
+                        .await;
+                })
+            })
+            .collect();
+        let changed = a
+            .tenants
+            .set_member_role(&oc, t.member.id, MemberRole::Guest)
+            .await
+            .is_ok();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let most = a.tenants.most_guest_agents(tid).await.unwrap();
+        assert!(!changed || most <= max, "a guest with {most} agents");
+    }
+}
+
 /// Kimi re-check of PLAN-2 on the run 38 main, finding 1, with real concurrency: a guest's
 /// registrations and a smaller plan race. The change reads the guests' agents under the limit
 /// lock and writes in it (as `admin::set_plan` does): either it is refused, or the guest ends
@@ -1311,6 +1406,8 @@ crate::conformance!(
     counted_agent_writes_wait_for_the_limit_lock,
     registrations_and_a_smaller_plan_never_end_over_the_limit,
     a_smaller_plan_sees_each_guests_agents,
+    a_member_with_too_many_agents_does_not_become_a_guest,
+    registrations_and_a_change_to_guest_never_end_over_the_limit,
     guest_registrations_and_a_smaller_plan_never_end_over_the_limit,
     guests_cannot_use_up_the_tenant_agent_limit,
     guests_register_no_agents_while_guests_are_off,

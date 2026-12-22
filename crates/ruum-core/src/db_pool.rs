@@ -1,5 +1,40 @@
-//! Database-level timeouts on the core Postgres pool for public queries (card PUBQ-2, backlog
-//! T-247).
+//! Database-level timeouts on the core Postgres pool (cards PUBQ-2 and CORE-3, backlog T-247
+//! and T-259).
+//!
+//! # Every connection of the core pool
+//!
+//! [`core_options`] puts three limits on each connection of the pool that `ruum-server` opens
+//! (in the start-up packet, so no statement runs without them), and the side pools of the stores
+//! inherit them with `pool.connect_options()`:
+//!
+//! | Setting | Value | What it ends |
+//! |---|---|---|
+//! | `statement_timeout` | [`CORE_STATEMENT_TIMEOUT`] | a statement that never ends |
+//! | `lock_timeout` | [`CORE_LOCK_TIMEOUT`] | a wait for a lock whose holder never ends |
+//! | `idle_in_transaction_session_timeout` | [`CORE_IDLE_TIMEOUT`] | a transaction whose holder stalls or is gone |
+//!
+//! So the final write of an automatic release, a cleanup write or a person's publish always
+//! gets an answer from Postgres, and nothing keeps an app's live switch for ever. Postgres ends
+//! the statement, never the core: a cut statement is rolled back for certain, so there is no
+//! uncertain commit. A client sees `503 unavailable` with `Retry-After`
+//! ([`crate::error::Error::to_api`]), and the log line of the request has the SQLSTATE.
+//!
+//! The values come from a measurement (`nodes::statement_times_tests`; the numbers are at the
+//! constants). What needs more gets it:
+//!
+//! - **Migrations** run without the three limits (`ruum-server migrate`, [`lift_all`]).
+//! - **Maintenance** (the identity sweep, the content maintenance of a tenant) works on whole
+//!   tables: [`MAINTENANCE_STATEMENT_TIMEOUT`], through [`with_maintenance_timeouts`].
+//! - **Holders**: a transaction that is idle on purpose because it guards work outside the
+//!   database. The lock pools of the stores use [`holder_options`]; a holder on the core pool
+//!   (a provider delivery, a mail, the database role lock of a tenant, the purge of a folder)
+//!   calls [`hold_while_idle`]. An idle limit there would free the lock while the work goes on.
+//! - **Exports and copies of databases** run on the data cluster, not here.
+//!
+//! Code with a tighter limit of its own (`tenants::hold`, the report rows, the workspace limits)
+//! sets it for its transaction, as before.
+//!
+//! # Public queries
 //!
 //! The core-pool work of `queryPublicDatabase` that a visitor can start without signing in (the
 //! publication lookup in `PgPublicationStore::published_database` and the shared rate limits of
@@ -14,14 +49,118 @@
 //! task-local scope, and `begin_tenant` inside that scope sets the same transaction-local
 //! timeouts (Kimi review of PUBQ-2, finding 2). Work moved to another task (`tokio::spawn`) leaves
 //! the scope.
-//!
-//! Timeouts for the whole core pool (every role and connection) stay open in backlog T-247: they
-//! need values chosen by measurement.
 
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::TenantId;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::time::Duration;
+
+/// The longest statement on a connection of the core pool.
+///
+/// Measured on the build server (2026-12-22, `nodes::statement_times_tests`: one space with
+/// 200,000 files and 600,000 versions, a million idempotency keys): the longest statement that
+/// ended by itself was the trash of a folder with all 200,000 files, 9.0 s; then its purge (4.0
+/// s for one step), the identity sweep (2.5 s), a search in the folder (1.2 s), the usage (0.3 s).
+/// The limit is 13 times the longest, for slower disks and larger spaces, and it equals the time
+/// that a request has (`RUUM_REQUEST_TIMEOUT_SECONDS`, 120 s): no request loses a statement that
+/// could still have answered it.
+pub const CORE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest wait for a lock on a connection of the core pool.
+///
+/// The writes of one tenant wait for each other at its journal counter. The longest holder is a
+/// copy: 17.7 s for 2,000 nodes (an unoptimised build), so about 90 s for the most nodes of one
+/// copy (10,000). Shorter than [`CORE_STATEMENT_TIMEOUT`], so a wait ends as a wait.
+pub const CORE_LOCK_TIMEOUT: Duration = Duration::from_secs(100);
+/// The longest time a transaction of the core pool may wait for its own client. The work between
+/// two statements is one call to the relationship engine (at most 10 s) or to the key service
+/// (10 s), and a few of them at most; the same value as the limit lock of a tenant
+/// (`tenants::postgres` `LIMIT_HOLD_IDLE`). What takes longer is a holder ([`hold_while_idle`]):
+/// the purge of 200,000 files was idle for more than two minutes.
+pub const CORE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest statement of a maintenance job. It reads or deletes rows of a whole space or of
+/// all spaces, has no person waiting, and starts again every hour. Measured with the data of
+/// [`CORE_STATEMENT_TIMEOUT`]: 2.5 s for the longest (a million expired idempotency keys), 2.2 s
+/// for the versions of the space. The margin is wide on purpose: a sweep that is cut deletes
+/// nothing, and the next one has more to delete.
+pub const MAINTENANCE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// `options` with the limits of the core pool (module docs). They win over the same settings in
+/// the `options` of the URL.
+pub fn core_options(options: PgConnectOptions) -> PgConnectOptions {
+    limited(
+        options,
+        CORE_STATEMENT_TIMEOUT,
+        CORE_LOCK_TIMEOUT,
+        CORE_IDLE_TIMEOUT,
+    )
+}
+
+fn limited(
+    options: PgConnectOptions,
+    statement: Duration,
+    lock: Duration,
+    idle: Duration,
+) -> PgConnectOptions {
+    options.options([
+        ("statement_timeout", pg_ms(statement)),
+        ("lock_timeout", pg_ms(lock)),
+        ("idle_in_transaction_session_timeout", pg_ms(idle)),
+    ])
+}
+
+/// The options of a pool whose transactions hold a lock while their holder works elsewhere (the
+/// live switch, the site locks, the migration locks): those of `pool` without the idle limit.
+pub fn holder_options(pool: &PgPool) -> PgConnectOptions {
+    (*pool.connect_options())
+        .clone()
+        .options([("idle_in_transaction_session_timeout", "0")])
+}
+
+/// Lifts the idle limit for the open transaction of `conn`: it guards work outside the database
+/// (module docs, "Holders"). Its statements and lock waits keep their limits.
+pub async fn hold_while_idle(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("set local idle_in_transaction_session_timeout = 0")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Lifts the three limits for the whole session of `conn`: the migration step only.
+pub async fn lift_all(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "select set_config('statement_timeout', '0', false), \
+                set_config('lock_timeout', '0', false), \
+                set_config('idle_in_transaction_session_timeout', '0', false)",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+tokio::task_local! {
+    /// The `statement_timeout` of the maintenance job that runs in this task.
+    static MAINTENANCE: Duration;
+}
+
+/// Runs a maintenance job: every transaction that it opens with `journal::postgres::begin_tenant`
+/// or marks with [`apply_maintenance_timeout`] gets [`MAINTENANCE_STATEMENT_TIMEOUT`]. Work moved
+/// to another task (`tokio::spawn`) leaves the scope.
+pub async fn with_maintenance_timeouts<F: std::future::Future>(fut: F) -> F::Output {
+    MAINTENANCE.scope(MAINTENANCE_STATEMENT_TIMEOUT, fut).await
+}
+
+/// Inside [`with_maintenance_timeouts`], gives the open transaction the longer statement limit;
+/// outside it does nothing.
+pub async fn apply_maintenance_timeout(conn: &mut PgConnection) -> Result<()> {
+    if let Ok(limit) = MAINTENANCE.try_with(|t| *t) {
+        sqlx::query("select set_config('statement_timeout', $1, true)")
+            .bind(pg_ms(limit))
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
 
 /// Per-transaction `statement_timeout` for public-query metadata and limiter calls on the core
 /// pool (matches `PUBLIC_MAX_TIMEOUT_MS` = 2 s).
@@ -137,6 +276,9 @@ pub fn map_public_timeout(err: Error) -> Error {
         _ => err,
     }
 }
+
+#[cfg(test)]
+mod core_tests;
 
 #[cfg(test)]
 mod tests {

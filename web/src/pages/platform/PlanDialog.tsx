@@ -177,6 +177,10 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
           <Note role="alert" tone="warning">
             {t('platform.plan.changed')}
           </Note>
+        ) : error instanceof RuumApiError && error.hint === 'plan_downgrades_paused' ? (
+          <Note role="alert" tone="warning">
+            {t('platform.plan.downgradesPaused')}
+          </Note>
         ) : (
           <ErrorNote error={error} />
         )}

@@ -160,6 +160,8 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         sqlx::query("set local ruum.system = 'on'")
             .execute(&mut *tx)
             .await?;
+        // The row lock guards the send below: an idle limit would let a slow mail go out twice.
+        crate::db_pool::hold_while_idle(&mut tx).await?;
         let Some(row) = sqlx::query(
             "select tenant_id, id, kind, to_email, node_id, invitation_id, payload, attempts, \
              created_at < now() - make_interval(hours => $1) as too_old \
