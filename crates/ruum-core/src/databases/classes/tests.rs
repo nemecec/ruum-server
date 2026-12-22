@@ -763,6 +763,56 @@ async fn manifest_resets_conform(store: &dyn ColumnStore, tenant: TenantId, node
     assert!(!row(&rows, &note).follows_parent);
 }
 
+/// Kimi re-check of SQL-SAFE, round 2: a class that a person writes in the manifest after a reset, or
+/// while the sync of it runs, ends the following in the next sync, before the key goes. And a table
+/// whose columns were all dropped is no new table.
+#[test]
+fn a_class_written_after_a_reset_ends_the_following() {
+    let live = |attnum| {
+        [
+            pg_col("events", "note", 10, attnum, 25),
+            child_col("events_1", "note", 20, attnum, &[10]),
+        ]
+    };
+    let note = cref("public", "events_1", "note");
+    let rows = plan(&[], &live(1), T0).rows;
+    let reset = plan_with_manifest(&rows, Some(&HashMap::new()), &live(2), T1).rows;
+    assert!(row(&reset, &note).follows_parent);
+    for class in [DataClass::Personal, DataClass::Secret] {
+        let key = data_class_key(&note);
+        let head = json!({ key.as_str(): class_name(class) });
+        let head = head.as_object().unwrap();
+        assert!(
+            stale_keys(head, &reset).is_empty(),
+            "the next sync needs it"
+        );
+        let manifest = HashMap::from([(key.clone(), class)]);
+        let mut next = plan_with_manifest(&reset, Some(&manifest), &live(2), T2).rows;
+        assert!(!row(&next, &note).follows_parent);
+        assert_eq!(stale_keys(head, &next), [key]);
+        confirm_row(
+            &mut next,
+            &cref("public", "events", "note"),
+            DataClass::Normal,
+        );
+        assert_eq!(class_in(&next, "events", "note"), DataClass::Personal);
+    }
+    let normal = json!({ "public.events_1.note": "normal" });
+    assert_eq!(stale_keys(normal.as_object().unwrap(), &reset).len(), 1);
+
+    let apart = [live(1)[0].clone(), pg_col("staff", "old", 30, 1, 25)];
+    let rows = plan(&[], &apart, T0).rows;
+    let rows = plan(&rows, &apart[..1], T1).rows;
+    let attached = [apart[0].clone(), child_col("staff", "note", 30, 2, &[10])];
+    let mut rows = plan(&rows, &attached, T2).rows;
+    confirm_row(
+        &mut rows,
+        &cref("public", "events", "note"),
+        DataClass::Normal,
+    );
+    assert_eq!(class_in(&rows, "events", "note"), DataClass::Personal);
+}
+
 /// Review of SQL-SAFE, 3: the first rows of a copy keep which columns follow; without the rows of a
 /// source (a restore) nothing follows. A first sync alone would let an attached table follow.
 #[test]

@@ -613,9 +613,13 @@ pub fn plan_with_manifest(
     // column of the same parents. A relation that was here before with other parents was attached
     // (or moved) later, and a new column under a column that the parent had before was made in the
     // child alone (detached, dropped, added, attached again): these do not follow.
-    let known: HashMap<u32, &Vec<u32>> = existing
-        .iter()
-        .filter(|r| r.is_live())
+    // A table whose columns were all dropped is known by their old rows; live rows come last, so
+    // they win.
+    let (gone, here): (Vec<&ColumnRow>, Vec<&ColumnRow>) =
+        existing.iter().partition(|r| !r.is_live());
+    let known: HashMap<u32, &Vec<u32>> = gone
+        .into_iter()
+        .chain(here)
         .filter_map(|r| r.identity.map(|i| (i.rel_oid, &r.parents)))
         .collect();
     let places: HashMap<(u32, &str), i16> = live
@@ -659,11 +663,12 @@ pub fn plan_with_manifest(
             .parents
             .iter()
             .any(|p| places.contains_key(&(*p, l.column.column.as_str())));
-        // The column that had this place or this name before, when `l` is a reset of it.
+        // The column that had this place or this name before, when `l` is a reset of it or has
+        // no confirmation yet: a class that somebody wrote only in the manifest ends it too.
         let reset_of = match m {
-            Some((j, by_identity)) => {
-                Some(&existing[*j]).filter(|old| reset_reason(old, l, *by_identity).is_some())
-            }
+            Some((j, by_identity)) => Some(&existing[*j]).filter(|old| {
+                old.confirmed.is_none() || reset_reason(old, l, *by_identity).is_some()
+            }),
             None => existing
                 .iter()
                 .find(|r| r.is_live() && r.column == l.column),
@@ -787,7 +792,9 @@ pub fn lens_spec(rows: &[ColumnRow]) -> LensSpec {
 
 /// The keys of `data_classes` that the store's rows do not back: a key that names no live
 /// column, or a live column whose confirmation was reset. The sync removes them (a new
-/// manifest version by the system).
+/// manifest version by the system). A `personal` or `secret` key of a reset column that follows its
+/// parent stays for one more sync: a person wrote it after this sync read the manifest, and the next
+/// one sees it and ends the following ([`plan_with_manifest`]).
 pub fn stale_keys(data_classes: &Map<String, Value>, rows: &[ColumnRow]) -> Vec<String> {
     let live: HashMap<String, &ColumnRow> = rows
         .iter()
@@ -798,9 +805,13 @@ pub fn stale_keys(data_classes: &Map<String, Value>, rows: &[ColumnRow]) -> Vec<
         .keys()
         .filter(|k| match live.get(k.as_str()) {
             None => true,
-            Some(r) => r
-                .unconfirmed_reason
-                .is_some_and(UnconfirmedReason::is_reset),
+            Some(r) => {
+                let written_since = r.follows_parent
+                    && data_classes[k.as_str()].as_str() != Some(class_name(DataClass::Normal));
+                r.unconfirmed_reason
+                    .is_some_and(UnconfirmedReason::is_reset)
+                    && !written_since
+            }
         })
         .cloned()
         .collect()
