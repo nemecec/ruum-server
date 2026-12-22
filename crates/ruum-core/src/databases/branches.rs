@@ -330,7 +330,7 @@ pub(super) async fn make_branch(
             )
             .await?;
         }
-        // The lens of the branch, from its manifest (the source's confirmed classes).
+        // The lens of the branch, from its manifest and the source's column rows.
         let manifest = deps
             .store
             .manifest(tenant, version)
@@ -338,8 +338,7 @@ pub(super) async fn make_branch(
             .ok_or_else(|| Error::Internal("the manifest of a branch is missing".into()))?;
         let source_rows = deps.columns.list(tenant, source).await?;
         let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
-        // A new partition that follows its parent has no key in the manifest (SQL-3).
-        sync.classes = super::classes::manifest_with_followers(&source_rows, &sync.classes);
+        sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
         let catalog = engine
             .sync_lens(&created.database, &key, &sync)
             .await

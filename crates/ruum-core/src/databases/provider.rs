@@ -567,7 +567,8 @@ impl Inner {
             )
             .await
             .map_err(engine_error)?;
-        // The lens of the copy, from the copy's manifest (the classes the copy starts with).
+        // The lens of the copy, from its manifest and the source's column rows (the classes the
+        // copy starts with).
         let rest = async {
             if let Some((catalog, columns)) = &masked_from {
                 require_same_mask_plan(
@@ -582,7 +583,9 @@ impl Inner {
                 .await?;
             }
             let manifest = self.head_manifest(tenant, target).await?;
-            let sync = super::query::interim_catalog_sync(src.engine, &manifest);
+            let source_rows = self.deps.columns.list(tenant, source).await?;
+            let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
+            sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
             engine
                 .sync_lens(&created.database, &key, &sync)
                 .await

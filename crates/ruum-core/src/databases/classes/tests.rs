@@ -447,6 +447,16 @@ fn a_new_partition_follows_the_class_of_its_parent() {
     let full = manifest_with_followers(&rows, &manifest);
     assert_eq!(full["public.events_2027_01.id"], DataClass::Normal);
     assert_eq!(full["public.events_2027_01.email"], DataClass::Personal);
+    // A branch or a copy starts with the stricter class of the store and the manifest.
+    let drifted = HashMap::from([
+        ("public.events.id".to_string(), DataClass::Normal),
+        ("public.events.email".to_string(), DataClass::Normal),
+        ("public.gone.x".to_string(), DataClass::Normal),
+    ]);
+    let start = starting_classes(&rows, &drifted);
+    assert_eq!(start["public.events.id"], DataClass::Normal);
+    assert_eq!(start["public.events.email"], DataClass::Personal);
+    assert!(!start.contains_key("public.gone.x"));
     // A class that the manifest took back holds for the whole tree.
     let taken_back = resolved_classes(&rows, Some(&HashMap::new()));
     assert!(taken_back.iter().all(|(_, k)| *k == DataClass::Personal));

@@ -326,6 +326,21 @@ pub fn manifest_with_followers(
     out
 }
 
+/// The classes that the lens of a branch or a copy starts with: those of the source's live columns
+/// ([`resolved_classes`] of the store and the manifest, the stricter of the two). The manifest
+/// alone is not enough: after a drift it can hold a weaker class than the store (Kimi review of
+/// SQL-SAFE, round 1). A column without a row in the store gets no class here, so it counts as
+/// `personal`.
+pub fn starting_classes(
+    rows: &[ColumnRow],
+    manifest: &HashMap<String, DataClass>,
+) -> HashMap<String, DataClass> {
+    resolved_classes(rows, Some(manifest))
+        .into_iter()
+        .map(|(column, class)| (data_class_key(&column), class))
+        .collect()
+}
+
 /// The `data_classes` key of a column: `<schema>.<table>.<column>`, each part quoted as in SQL
 /// when it holds a dot or a double quote (`contracts/manifests/database.schema.json`).
 pub fn data_class_key(c: &ColumnRef) -> String {
