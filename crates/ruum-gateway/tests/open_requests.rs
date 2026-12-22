@@ -366,3 +366,80 @@ async fn an_unread_static_file_keeps_its_place() {
     until("open requests", 0, open_now).await;
     assert_eq!(get(&w, &host).await.text(), "small");
 }
+
+/// One client cannot take the places of the others: an anonymous visitor counts by the address
+/// that the edge gives (IPv6 by the `/64`), whatever cookie it sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_visitor_cannot_take_all_places_of_an_app() {
+    let w = World::with(Opts {
+        hold: HoldConfig {
+            open_per_app: 4,
+            open_per_visitor: 2,
+            ..HoldConfig::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (url, _) = streaming_app().await;
+    let acme = tenant(&w, "acme").await;
+    let a = public_app(&w, &acme, "garden", &url).await;
+    let b = public_app(&w, &acme, "shed", &url).await;
+    let from = |host: &str, addr: &str| {
+        let req = Req::get(host, "/").header("X-Forwarded-For", addr);
+        let gateway = w.gateway;
+        async move { gateway::http::send(gateway, &req, T).await.unwrap() }
+    };
+    let hold_from = |addr: &str| {
+        format!("GET /hold HTTP/1.1\r\nHost: {a}\r\nX-Forwarded-For: 192.0.2.1, {addr}\r\n\r\n")
+    };
+    let _one = open(&w, hold_from("203.0.113.7"), "open").await;
+    let _two = open(&w, hold_from("203.0.113.7"), "open").await;
+    busy(&from(&a, "203.0.113.7").await);
+    // A part of the header that the client chose does not help, and another app is another count.
+    busy(&from(&a, "198.51.100.9, 203.0.113.7").await);
+    assert_eq!(from(&b, "203.0.113.7").await.text(), "app");
+    assert_eq!(from(&a, "203.0.113.8").await.text(), "app");
+    let _six = open(&w, hold_from("2001:db8:1:2::1"), "open").await;
+    until("open requests", 3, || w.gw.sandboxes.open_requests()).await;
+    let _seven = open(&w, hold_from("2001:db8:1:2:ffff::9"), "open").await;
+    busy(&from(&a, "2001:db8:1:2::3").await);
+}
+
+/// After many answers at once the gateway keeps only a few connections to the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn few_unused_connections_stay_open() {
+    const N: usize = 40;
+    let w = World::new().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let alive = Arc::new(AtomicUsize::new(0));
+    let all_here = Arc::new(tokio::sync::Barrier::new(N));
+    let count = alive.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let (count, all_here) = (count.clone(), all_here.clone());
+            tokio::spawn(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut b = [0u8; 8192];
+                let _ = s.read(&mut b).await;
+                all_here.wait().await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let acme = tenant(&w, "acme").await;
+    let app = w.seed_app(&acme, "garden", Access::Public).await.unwrap();
+    let d = w.seed_deployment(&app, Env::Live, &[], None).await.unwrap();
+    w.set_live(&app, &d).await.unwrap();
+    w.set_upstream(&d, &url).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+    let answers = futures::future::join_all((0..N).map(|_| get(&w, &host))).await;
+    assert!(answers.iter().all(|r| r.text() == "ok"));
+    let kept = ruum_gateway::connections::UNUSED_PER_ADDRESS;
+    until("kept connections", kept, || alive.load(Ordering::SeqCst)).await;
+}

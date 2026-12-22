@@ -1330,7 +1330,9 @@ mod tests {
                 assert_eq!(l.held_bytes(), memory, "chunks of {chunk}");
                 assert!(memory <= 2 * sent.len(), "chunks of {chunk}: {memory}");
             }
-            assert!(l.held_bytes() <= total + BODY_BLOCK_MAX);
+            // A body at the cap takes no more than the cap: three calls at both caps (60 MiB) fit
+            // into a tenant's budget, as before.
+            assert!(l.held_bytes() <= (total + BODY_BLOCK_MAX).min(cap));
             assert!(body.blocks.len() < 40, "{} blocks", body.blocks.len());
             assert_eq!(body.len, total);
             assert_eq!(body.into_blocks().concat(), sent);

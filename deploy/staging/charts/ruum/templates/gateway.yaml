@@ -75,6 +75,7 @@ spec:
             - { name: RUUM_GATEWAY_OPEN_GLOBAL, value: {{ int .Values.gateway.openGlobal | quote }} }
             - { name: RUUM_GATEWAY_OPEN_PER_TENANT, value: {{ int .Values.gateway.openPerTenant | quote }} }
             - { name: RUUM_GATEWAY_OPEN_PER_APP, value: {{ int .Values.gateway.openPerApp | quote }} }
+            - { name: RUUM_GATEWAY_OPEN_PER_VISITOR, value: {{ int .Values.gateway.openPerVisitor | quote }} }
             - { name: RUUM_GATEWAY_CONNECTIONS, value: {{ int .Values.gateway.connections | quote }} }
             # The gateway's credential for the core's internal browser-telemetry and report
             # routes (card REPORT-5, backlog O-65; Secret ruum-gateway-telemetry, k8s/apply.sh):
