@@ -115,7 +115,8 @@ export PATH="$HOME/.local/bin:$PATH"
 # the command left. An older run.sh writes no run ID: then the PID file decides.
 busy() {
   local pid="" run=""
-  run=$(cat "$RUNFILE" 2>/dev/null || true) pid=$(cat "$PIDFILE" 2>/dev/null || true)
+  { read -r run <"$RUNFILE"; } 2>/dev/null || true
+  { read -r pid <"$PIDFILE"; } 2>/dev/null || true
   if [[ $run =~ $RUN_ID_RE ]] && { [[ -z $pid ]] || pid_file_of_run "$PIDFILE" "$RUNFILE"; }; then run_live "$run"
   else [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; fi
 }
@@ -123,16 +124,17 @@ busy() {
 # kernel for a disk ignores SIGKILL too): then the leader stays, and with it the name and the files.
 kill_running() {
   if busy; then
-    local pid run
-    pid=$(cat "$PIDFILE" 2>/dev/null) || pid=$(cut -d. -f3 "$RUNFILE")
-    run=$(cat "$RUNFILE" 2>/dev/null || true)
-    # TERM to the group, the leader too: it stays, and writes the status. KILL only to the others:
-    # without the leader nobody would know the processes that hide from the group.
+    local pid="" run=""
+    { read -r run <"$RUNFILE"; } 2>/dev/null || true
+    { read -r pid <"$PIDFILE"; } 2>/dev/null || IFS=. read -r _ _ pid _ <<<"$run"
+    # TERM to the group, the leader too: it stays, and writes the status. KILL never to a leader
+    # that is there: it ends by itself when nothing is below it, and without it nobody would know
+    # the processes that hide from the group. Only builtins decide that: a fork can fail.
     signal_run() {
       local pids
-      pids=$(run_tree "$pid")
+      pids=$(run_tree "$pid") || true
       [[ ! $run =~ $RUN_ID_RE ]] || pids+=" $(run_pids "$run")"
-      { [[ $1 == KILL ]] && leader_live "$run"; } || kill "-$1" -- "-$pid" 2>/dev/null || true
+      [[ $1 == KILL && $run == *."$pid".* && -e /proc/$pid ]] || kill "-$1" -- "-$pid" 2>/dev/null || true
       # shellcheck disable=SC2086
       [[ -z ${pids// /} ]] || kill "-$1" $pids 2>/dev/null || true
     }
@@ -140,13 +142,7 @@ kill_running() {
     # What ignores SIGTERM gets SIGKILL after 10 s, again and again: it may start new processes.
     for _ in $(seq 1 50); do busy || break; sleep 0.2; done
     for _ in $(seq 1 100); do busy || break; signal_run KILL; sleep 0.2; done
-    # The leader ends when nothing is left and its sweep is done. It is never killed while a
-    # process is below it: a hidden one would be on the files of the next run, unseen.
-    if busy; then
-      [[ -z $(run_tree "$pid") ]] && kill -KILL -- "-$pid" 2>/dev/null || true
-      sleep 0.2
-      if busy; then echo "$name: a process does not end, not even with SIGKILL: $(run_tree "$pid" | tr '\n' ' ')($pid leads the run). The name stays taken" >&2; return 1; fi
-    fi
+    if busy; then echo "$name: a process does not end, not even with SIGKILL: $(run_tree "$pid" | tr '\n' ' ')($pid leads the run). The name stays taken" >&2; return 1; fi
   fi
   rm -f "$PIDFILE"
 }
