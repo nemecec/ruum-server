@@ -49,6 +49,9 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024;
 pub const MAX_REDACT: usize = MAX_SECRET_VALUES + MAX_KEPT_TOKENS;
 /// The largest launch answer the supervisor reads (values, tokens and the command, as JSON).
 pub const MAX_LAUNCH_BYTES: usize = 2 * 1024 * 1024;
+/// The least [`Launch::file_size_limit`]: the supervisor's own writes (the token file, at most
+/// 16 KiB) are under the same limit.
+pub const MIN_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 /// The most arguments of the app's command, and their bytes in all.
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -74,6 +77,13 @@ pub struct Launch {
     /// from the supervisor (the Docker driver keeps the engine's `pids-limit`).
     #[serde(default)]
     pub pids_limit: Option<u64>,
+    /// `RLIMIT_FSIZE` for the app (Kubernetes; card SBX-2, finding S-1): the largest file it may
+    /// write, in bytes. The kubelet mounts [`TERMINATION_LOG`] writable from the node's disk with
+    /// no size limit and does not count it as the pod's storage, so without this limit one app
+    /// can fill the node's disk. `None`: no limit from the supervisor (the Docker driver, whose
+    /// sandboxes have no writable path on a disk; a server of an earlier release).
+    #[serde(default)]
+    pub file_size_limit: Option<u64>,
     /// How often the supervisor asks for the current token (Kubernetes), in seconds.
     #[serde(default)]
     pub token_poll_secs: Option<u64>,
@@ -98,6 +108,7 @@ impl fmt::Debug for Launch {
             .field("redact", &self.redact.len())
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("pids_limit", &self.pids_limit)
+            .field("file_size_limit", &self.file_size_limit)
             .field("token_key", &self.token_key.as_ref().map(|_| "<hidden>"))
             .finish()
     }
@@ -218,6 +229,14 @@ impl Launch {
         if self.pids_limit.is_some_and(|p| p < 8) {
             return Err("a PID limit below 8 cannot run the supervisor".to_owned());
         }
+        if self
+            .file_size_limit
+            .is_some_and(|n| n < MIN_FILE_SIZE_LIMIT)
+        {
+            return Err(format!(
+                "a file size limit below {MIN_FILE_SIZE_LIMIT} bytes cannot run the supervisor"
+            ));
+        }
         Ok(())
     }
 }
@@ -249,6 +268,7 @@ mod tests {
             redact: vec!["old".into()],
             token: Some("tok".into()),
             pids_limit: None,
+            file_size_limit: None,
             token_poll_secs: None,
             token_key: Some("ab".repeat(32)),
         }
@@ -303,6 +323,11 @@ mod tests {
         l.pids_limit = Some(3);
         assert!(l.check().is_err());
         let mut l = launch();
+        l.file_size_limit = Some(MIN_FILE_SIZE_LIMIT - 1);
+        assert!(l.check().is_err(), "a file size limit under the least");
+        l.file_size_limit = Some(MIN_FILE_SIZE_LIMIT);
+        assert!(l.check().is_ok());
+        let mut l = launch();
         l.argv.push("a\0b".into());
         assert!(l.check().is_err());
         for bad in [
@@ -331,6 +356,7 @@ mod tests {
                 .collect(),
             token: Some("current-token".into()),
             pids_limit: None,
+            file_size_limit: None,
             token_poll_secs: None,
             token_key: None,
         };

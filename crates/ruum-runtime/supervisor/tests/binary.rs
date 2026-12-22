@@ -30,6 +30,7 @@ fn launch_argv(argv: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
         redact: Vec::new(),
         token: None,
         pids_limit: None,
+        file_size_limit: None,
         token_poll_secs: None,
         token_key: None,
     };
@@ -139,6 +140,24 @@ fn the_app_cannot_reach_the_supervisors_output_through_proc() {
         "{out:?}"
     );
     assert!(out.contains("environ-refused"), "{out:?}");
+}
+
+/// Card SBX-2 (S-1): the app cannot write a file past the launch's file size limit, nor raise it.
+#[test]
+fn the_file_size_limit_holds_for_the_app() {
+    let d = dir("fsize");
+    let f = d.join("out");
+    let script = "head -c 1000000 /dev/zero > \"$F\"; stat -c under=%s \"$F\"; \
+        head -c 5000000 /dev/zero > \"$F\" 2>/dev/null; stat -c over=%s \"$F\"; \
+        (ulimit -f unlimited) 2>/dev/null && echo raised || echo not-raised";
+    let mut l: Launch =
+        serde_json::from_slice(&launch_json(script, &[("F", &f.display().to_string())])).unwrap();
+    l.file_size_limit = Some(2 << 20);
+    let (code, out, err) = finish(spawn(&d, &serde_json::to_vec(&l).unwrap()));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("under=1000000"), "{out}");
+    assert!(out.contains(&format!("over={}", 2 << 20)), "{out}");
+    assert!(out.contains("not-raised"), "{out}");
 }
 
 #[test]

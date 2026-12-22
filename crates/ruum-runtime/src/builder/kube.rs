@@ -11,8 +11,8 @@
 //! 3. **the build pod** (`ruum-b-<build>` in the builds namespace, [`pod_body`]) runs the base
 //!    image `node22` by digest from the cluster registry with the hardening of a sandbox:
 //!    runtime class `gvisor`, a service account with no rights and no token, user 10001,
-//!    read-only root, `drop: [ALL]`, no privilege escalation, `RuntimeDefault` seccomp, CPU and
-//!    memory limits of the build's input (requests = limits, so Guaranteed QoS; the server's
+//!    read-only root, `drop: [ALL]`, no privilege escalation, `RuntimeDefault` seccomp, CPU,
+//!    memory and `ephemeral-storage` limits of the build's input (requests = limits, so Guaranteed QoS; the server's
 //!    `RUUM_BUILD_CPU_MILLIS` and `RUUM_BUILD_MEMORY_MIB`), two size-limited `emptyDir` folders (`/work`, `/tmp`),
 //!    no DNS (an `/etc/hosts` line for the egress proxy), `restartPolicy: Never` and
 //!    `activeDeadlineSeconds` of the build's timeout. Its only routes are the egress proxy (the
@@ -20,7 +20,8 @@
 //!    namespace allow nothing else). A pod that no node has room for (its `PodScheduled`
 //!    condition says `Unschedulable`) for [`KubeBuilderConfig::schedule_wait`] (2 minutes) fails
 //!    the build as unavailable, "not enough capacity to build", long before its deadline;
-//! 4. the pod's fixed program ([`BUILD_SCRIPT`], `node -e`) fetches the source tar from the
+//! 4. the pod's fixed program ([`BUILD_SCRIPT`], `node -e` under a file size limit,
+//!    [`KUBE_BUILD_FILE_MAX`]) fetches the source tar from the
 //!    build channel (`GET /v1/builds/<build>/source`), runs `npm ci` with the install scripts
 //!    and the manifest's `build` command (from `RUUM_BUILD_COMMAND`, never part of a script
 //!    text), and streams the output tar back (`PUT /v1/builds/<build>/output`). The channel is
@@ -80,6 +81,16 @@ pub const BUILD_UID: u32 = 10001;
 pub const LABEL_BUILD: &str = super::LABEL_BUILD;
 /// The default output cap of a Kubernetes build (64 MiB).
 pub const KUBE_OUTPUT_MAX: u64 = 64 * 1024 * 1024;
+
+/// The largest file a build may write (`RLIMIT_FSIZE`, card SBX-2, finding S-1): 512 MiB, or the
+/// build's disk limit when that is less. It bounds what an install script writes into
+/// `/dev/termination-log`, which the kubelet keeps on the node's disk without a size limit and
+/// does not count as the pod's storage. An output is at most [`KUBE_OUTPUT_MAX`], so no file a
+/// build may keep comes near it; the rest is for caches and unpacked tools.
+pub const KUBE_BUILD_FILE_MAX: u64 = 512 * 1024 * 1024;
+/// The room for a build pod's log files in its `ephemeral-storage` limit, next to its two
+/// disk-backed `emptyDir` folders.
+const LOG_ROOM: u64 = 256 * 1024 * 1024;
 
 /// The reason of a build that found no free build slot in time.
 pub const BUILD_SLOTS_BUSY: &str = "every build slot is busy; try again in a few minutes";
@@ -425,6 +436,21 @@ fn container_security() -> Value {
     })
 }
 
+/// The command of a build pod: a shell sets `RLIMIT_FSIZE` (soft and hard; `ulimit -f` counts
+/// blocks of 512 bytes) and replaces itself with the fixed `program` under Node.js, so npm, its
+/// install scripts and the build command inherit the limit and cannot raise it. No limit, no
+/// build.
+fn limited_command(program: &str, disk_bytes: u64) -> Vec<String> {
+    let blocks = KUBE_BUILD_FILE_MAX.min(disk_bytes).div_ceil(512);
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("ulimit -f {blocks} && exec node -e \"$1\""),
+        "ruum-build".to_owned(),
+        program.to_owned(),
+    ]
+}
+
 /// What a build pod is made of besides the settings.
 pub struct PodInput<'a> {
     pub identity: &'a WorkloadIdentity,
@@ -491,6 +517,9 @@ pub fn pod_body(cfg: &KubeBuilderConfig, p: &PodInput<'_>) -> Value {
     let limits = json!({
         "cpu": format!("{}m", p.limits.cpu_millis),
         "memory": p.limits.memory_bytes.to_string(),
+        // The two folders and the log files (card SBX-2): the scheduler counts them, and the
+        // kubelet evicts a pod over it.
+        "ephemeral-storage": p.limits.disk_bytes.saturating_mul(2).saturating_add(LOG_ROOM).to_string(),
     });
     let mut spec = json!({
         "runtimeClassName": cfg.runtime_class,
@@ -517,7 +546,7 @@ pub fn pod_body(cfg: &KubeBuilderConfig, p: &PodInput<'_>) -> Value {
             "name": CONTAINER,
             "image": p.image,
             "imagePullPolicy": "IfNotPresent",
-            "command": ["node", "-e", BUILD_SCRIPT],
+            "command": limited_command(BUILD_SCRIPT, p.limits.disk_bytes),
             "workingDir": "/work",
             "env": env,
             "resources": { "limits": limits, "requests": limits },

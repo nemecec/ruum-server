@@ -254,6 +254,10 @@ impl GallerySettings {
 ///   refused (fails closed);
 /// - `RUUM_KUBE_SPLIT_LOG_STREAMS` (`on` or `off`, default `off`): read standard output and
 ///   standard error apart (the API server's feature gate `PodLogsQuerySplitStreams`).
+/// - `RUUM_KUBE_EPHEMERAL_STORAGE` (`on` or `off`, default `off`; card SBX-2): the sandbox pods
+///   say `ephemeral-storage` requests and limits. Turn it on only when every server process, and
+///   the release a rollback goes to, has card SBX-2: an older one refuses such a pod its launch
+///   data and its token renewals (design 12.7).
 /// - The sandbox supervisor (backlog I6-20, S-89; `docs/STEP3.md` "The sandbox supervisor"), all
 ///   required with `kubernetes`: `RUUM_KUBE_RECORD_KEY_FILE` (64 hexadecimal characters: the
 ///   key that seals the values in the instance records), `RUUM_KUBE_SUPERVISOR_IMAGE` (the
@@ -292,6 +296,8 @@ pub struct KubeSettings {
     pub egress_control: Option<String>,
     pub egress_control_token_file: Option<PathBuf>,
     pub split_log_streams: bool,
+    /// `RUUM_KUBE_EPHEMERAL_STORAGE` (card SBX-2).
+    pub ephemeral_storage: bool,
     pub record_key_file: PathBuf,
     pub supervisor_image: String,
     pub supervisor_service: (String, u16),
@@ -565,6 +571,13 @@ impl RuntimeSettings {
                 anyhow::bail!("RUUM_KUBE_SPLIT_LOG_STREAMS must be on or off, not {other:?}")
             }
         };
+        let ephemeral_storage = match get("RUUM_KUBE_EPHEMERAL_STORAGE").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => {
+                anyhow::bail!("RUUM_KUBE_EPHEMERAL_STORAGE must be on or off, not {other:?}")
+            }
+        };
         // The sandbox supervisor (I6-20, S-89): no Kubernetes driver without it.
         let need = |name: &str| {
             get(name).with_context(|| {
@@ -646,6 +659,7 @@ impl RuntimeSettings {
             egress_control,
             egress_control_token_file,
             split_log_streams,
+            ephemeral_storage,
             record_key_file,
             supervisor_image,
             supervisor_service,
@@ -916,6 +930,7 @@ mod tests {
             assert!(runtime(&bad).is_err(), "RUUM_KUBE_INTERNAL_GATEWAY={v}");
         }
         assert!(!k.split_log_streams);
+        assert!(!k.ephemeral_storage, "off until the release after SBX-2");
         assert_eq!(k.supervisor_listen.port(), 8091);
         assert!(!k.supervisor_tls);
         assert_eq!(k.node_arch, "amd64");

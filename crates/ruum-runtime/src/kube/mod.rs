@@ -270,6 +270,11 @@ pub struct KubeConfig {
     pub supervisor_audience: String,
     /// `RLIMIT_NPROC` the supervisor sets for the app (gVisor counts per sandbox); `None`: none.
     pub pids_limit: Option<u64>,
+    /// The pods say `ephemeral-storage` requests and limits (`RUUM_KUBE_EPHEMERAL_STORAGE`, card
+    /// SBX-2; [`pod::SANDBOX_EPHEMERAL_BYTES`]). Off by default: a server of the release before
+    /// this setting refuses such a pod its launch data, so it is turned on one release later
+    /// (design 12.7). The read-back takes pods of both kinds, whatever the setting.
+    pub ephemeral_storage: bool,
     /// Node-to-node traffic is encrypted and authenticated (`RUUM_KUBE_SUPERVISOR_NETWORK=
     /// encrypted`): the launch channel may then be plain HTTP.
     pub network_encrypted: bool,
@@ -360,6 +365,7 @@ impl KubeConfig {
             sandbox_service_account: "ruum-sandbox".to_owned(),
             supervisor_audience: "ruum-supervisor".to_owned(),
             pids_limit: Some(512),
+            ephemeral_storage: false,
             network_encrypted: false,
             supervisor_tls: false,
             node_arch: "amd64".to_owned(),
@@ -542,6 +548,14 @@ impl KubeConfig {
         }
         Ok(())
     }
+}
+
+/// `RLIMIT_FSIZE` of an app (card SBX-2, S-1): its disk limit, so one file may fill `/tmp` and
+/// no file is larger.
+fn file_size_limit(limits: &ruum_core::runtime::Limits) -> u64 {
+    limits
+        .disk_bytes
+        .max(ruum_supervisor::protocol::MIN_FILE_SIZE_LIMIT)
 }
 
 /// What this process keeps of an instance it started or woke: the log ring and the redaction
@@ -3406,6 +3420,7 @@ impl Inner {
                         redact,
                         token: Some(next.token),
                         pids_limit: self.cfg.pids_limit,
+                        file_size_limit: Some(file_size_limit(&rec.limits)),
                         token_poll_secs: Some(TOKEN_POLL_SECS),
                         token_key: Some(key),
                     };
@@ -3866,6 +3881,7 @@ impl RuntimeDriver for KubeDriver {
             redact: launch_redact(&fresh),
             token: Some(token.clone()),
             pids_limit: inner.cfg.pids_limit,
+            file_size_limit: Some(file_size_limit(&spec.limits)),
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: Some("0".repeat(TOKEN_KEY_LEN)),
         }
@@ -4698,6 +4714,7 @@ mod tests {
             redact: launch_redact(s),
             token: Some(s.token.clone()),
             pids_limit: None,
+            file_size_limit: None,
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: None,
         }

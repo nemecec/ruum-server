@@ -229,8 +229,22 @@ async fn the_build_pod_is_a_restricted_gvisor_pod_with_a_fixed_environment() {
     assert_eq!(c["securityContext"]["capabilities"]["drop"][0], "ALL");
     assert_eq!(c["resources"]["limits"], c["resources"]["requests"]);
     assert_eq!(c["resources"]["limits"]["cpu"], "1000m");
-    assert_eq!(c["command"][0], "node");
-    assert_eq!(c["command"][2], BUILD_SCRIPT);
+    // Node.js with the fixed program, under the file size limit (card SBX-2: 64 MiB of disk is
+    // 131072 blocks of 512 bytes).
+    assert_eq!(
+        c["command"],
+        json!([
+            "sh",
+            "-c",
+            "ulimit -f 131072 && exec node -e \"$1\"",
+            "ruum-build",
+            BUILD_SCRIPT
+        ])
+    );
+    assert_eq!(
+        c["resources"]["limits"]["ephemeral-storage"],
+        (2 * 64 * 1024 * 1024u64 + LOG_ROOM).to_string()
+    );
     assert!(
         c["image"]
             .as_str()
