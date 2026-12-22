@@ -204,7 +204,8 @@ that is killed still leaves its containers, so:
   group is, or while a process has its ID in the environment; the ID holds the PID, its start time and the boot of the server. A run that is alive is
   never touched. `run.sh` sweeps at the start and end of each run and at `--stop`.
 - `setup.sh` runs `sweep.sh --all`: also the images of test registries that are gone, and build
-  cache unused for a week. It lists test containers without a run label; look at them and remove
+  cache unused for a week. What has no run ID (anonymous volumes, those images) goes only when it is
+  older than every run that is alive. It lists test containers without a run label; look at them and remove
   them by hand.
 - To look first: `ssh -i ~/.config/ruum/buildbox_ed25519 ruum@<ip> 'bash ~/ruum-server/scripts/buildbox/sweep.sh --dry-run --all'`.
 - A container that must outlive its command needs a process of that command that lives too, or a
