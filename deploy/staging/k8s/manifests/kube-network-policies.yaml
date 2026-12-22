@@ -1,5 +1,12 @@
 # Vendored from kubernetes-sigs/kube-network-policies v1.1.3 install.yaml (image pinned to v1.1.3).
 # Enforces NetworkPolicy next to Flannel (review 1 S-1).
+# One change from upstream: --fail-open=false (card SBX-2, finding S-4). The agent decides new
+# flows in userspace, over one queue per node, and its default lets packets pass when that queue
+# is full. Measured with this version: a sandbox with 250m CPU that sends about 6,000 datagrams a
+# second to a refused address fills it, and then connections that the policies refuse succeed. With
+# false such packets are dropped. The price: while the agent of a node starts (up to a minute),
+# new connections of the pods with a policy on that node fail; open ones go on.
+# ops/netpol-isolation.sh checks the running agents.
 ---
 kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1
@@ -76,6 +83,7 @@ spec:
         - --hostname-override=$(MY_NODE_NAME)
         - --v=2
         - --nfqueue-id=98
+        - --fail-open=false
         volumeMounts:
         - name: nri-plugin
           mountPath: /var/run/nri
