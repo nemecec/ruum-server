@@ -440,6 +440,10 @@ const SELF_TEST: &[(&str, &str)] = &[
         "with the callback of a sign-in on app A: expected the gateway's refusal [400], got 302",
     ),
     (
+        "a_posted_sign_in_code_is_never_in_an_address",
+        "the code is in the next address",
+    ),
+    (
         "hostile_framing_never_passes_the_check",
         "(absolute form, Host of app A): the request reached app B",
     ),
@@ -949,6 +953,9 @@ async fn toy_handle(
     if path == "/.ruum/v1/auth/start" {
         return toy_start(&st, &host_lc, &target, dep.env);
     }
+    if path == "/.ruum/v1/auth/callback" && parts.method == "POST" {
+        return toy_code(mode, &String::from_utf8_lossy(&body), dep.env);
+    }
     if path == "/.ruum/v1/auth/callback" {
         return toy_callback(
             mode,
@@ -1200,6 +1207,35 @@ fn toy_start(st: &Mutex<ToyState>, host: &str, target: &str, env: Env) -> Respon
     reply(302, h, vec![])
 }
 
+/// The `POST` to the callback: the right toy carries the code over in a cookie, the wrong toy in
+/// the next address.
+fn toy_code(mode: Mode, form: &str, env: Env) -> Response<Body> {
+    let form = format!("/?{form}");
+    let (Some(code), Some(state)) = (
+        gateway::query_param(&form, "code"),
+        gateway::query_param(&form, "state"),
+    ) else {
+        return reply(400, security_headers(env), b"toy: no code".to_vec());
+    };
+    let mut h = security_headers(env);
+    let path = "/.ruum/v1/auth/callback";
+    if mode == Mode::Wrong {
+        h.push((
+            "location".into(),
+            format!("{path}?code={code}&state={state}"),
+        ));
+    } else {
+        h.push(("location".into(), path.into()));
+        h.push((
+            "set-cookie".into(),
+            format!(
+                "__Host-ruum_code={code}.{state}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=60"
+            ),
+        ));
+    }
+    reply(303, h, vec![])
+}
+
 /// `/.ruum/v1/auth/callback`. The right toy checks the host of the state and the state cookie,
 /// and uses a code once; the wrong toy checks neither.
 fn toy_callback(
@@ -1212,9 +1248,13 @@ fn toy_callback(
     env: Env,
 ) -> Response<Body> {
     let refuse = || reply(400, security_headers(env), b"toy: bad callback".to_vec());
+    let posted = cookies
+        .iter()
+        .find(|(n, _)| n == "__Host-ruum_code")
+        .and_then(|(_, v)| v.split_once('.'));
     let (Some(code), Some(state)) = (
-        gateway::query_param(target, "code"),
-        gateway::query_param(target, "state"),
+        gateway::query_param(target, "code").or(posted.map(|(c, _)| c.to_string())),
+        gateway::query_param(target, "state").or(posted.map(|(_, s)| s.to_string())),
     ) else {
         return refuse();
     };
