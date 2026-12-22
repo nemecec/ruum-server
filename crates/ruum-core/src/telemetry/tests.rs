@@ -1271,7 +1271,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
         caller.0,
         "orders",
         &["orders.read".to_owned()],
-        None,
+        false,
         &[],
         "internal_gateway",
         Some(200),
@@ -1311,7 +1311,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
             caller.0,
             "orders",
             &["orders.read".to_owned()],
-            None,
+            false,
             &[],
             "gateway",
             None,
@@ -1506,3 +1506,60 @@ async fn reads_are_oldest_first_by_record_time() {
 // Card O-1b.
 mod o1b;
 mod raw;
+
+/// Card PRIV-1 (finding PV-7): the record of an app-to-app call does not say for whom, and an
+/// answer to an editor of the app does not hold the call ID, which the audit record of the hop has
+/// next to the person's name. Operators find the link in the store.
+#[tokio::test]
+async fn an_app_call_record_joins_no_person_to_a_pseudonym() {
+    let id = identity();
+    let caller = NodeId::new();
+    let call = Uuid::now_v7();
+    let svc =
+        query::TelemetryService::memory(tenant_keys(), Arc::new(MemoryUsageSink::default()), None);
+    svc.record_app_api_call(
+        id,
+        caller,
+        caller.0,
+        "orders",
+        &["orders.read".to_owned()],
+        true,
+        &[],
+        "internal_gateway",
+        Some(200),
+        Some(call),
+    )
+    .await
+    .unwrap();
+    let stored = svc
+        .store()
+        .read(id.tenant, &TelemetryFilter::app(id.app))
+        .await
+        .unwrap();
+    let mut log = stored.logs[0].clone();
+    let text = |s: &str| StoredValue::Text(s.to_owned());
+    let of = |log: &StoredLog, key: &str| {
+        let found = log.fields.iter().find(|a| a.key == key);
+        found.map(|a| a.value.clone())
+    };
+    assert_eq!(of(&log, ATTR_CALL), Some(text(&call.to_string())));
+    assert_eq!(of(&log, ATTR_ON_BEHALF_OF), Some(text(ON_BEHALF_OF_PERSON)));
+
+    // A row of the release before, with the person's pairwise subject, and a field that no answer
+    // knows yet.
+    for a in log.fields.iter_mut().filter(|a| a.key == ATTR_ON_BEHALF_OF) {
+        a.value = text("Subject_of_the_person_");
+    }
+    log.fields.push(StoredAttribute::text("ruum.later", "x"));
+    let view = query::log_view(&log);
+    assert_eq!(view.fields.get(ATTR_CALL), None);
+    assert_eq!(view.fields.get("ruum.later"), None);
+    assert_eq!(
+        view.fields.get(ATTR_ON_BEHALF_OF),
+        Some(&text(ON_BEHALF_OF_PERSON))
+    );
+    assert_eq!(view.fields.get(ATTR_API), Some(&text("orders")));
+    assert_eq!(view.fields.get(ATTR_STATUS), Some(&StoredValue::Int(200)));
+    let all = serde_json::to_string(&view).unwrap();
+    assert!(!all.contains("Subject_of") && !all.contains(&call.to_string()));
+}

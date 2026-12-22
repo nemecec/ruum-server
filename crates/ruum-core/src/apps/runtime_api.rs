@@ -1519,11 +1519,8 @@ impl RuntimeApiService {
             // One bulk check for the page (at most MAX_PAGE children). The folder passed the
             // scope of an agent above, so its children are inside the scope's subtree too.
             let objects: Vec<ObjectRef> = nodes.iter().map(|n| ObjectRef::node(n.id)).collect();
-            let seen = self
-                .s
-                .authz
-                .check_bulk(&authz::subject_of(&ctx), "view", &objects)
-                .await?;
+            let seen =
+                authz::own_view_bulk(&*self.s.authz, &authz::subject_of(&ctx), &objects).await?;
             let mut keep = seen.into_iter();
             nodes.retain(|_| keep.next().unwrap_or(false));
         }
@@ -2012,7 +2009,7 @@ impl RuntimeApiService {
                     q.caller.principal,
                     &auth.api,
                     &auth.scopes,
-                    auth.on_behalf_of.as_deref(),
+                    auth.on_behalf_of.is_some(),
                     &auth.chain,
                     VIA_INTERNAL_GATEWAY,
                     None,
@@ -2086,7 +2083,7 @@ impl RuntimeApiService {
                 q.caller.principal,
                 &t.api,
                 &t.scopes,
-                t.on_behalf_of.as_deref(),
+                t.on_behalf_of.is_some(),
                 &t.chain,
                 VIA_INTERNAL_GATEWAY,
                 Some(q.status),
@@ -2357,7 +2354,7 @@ impl RuntimeApiService {
                     bt.caller.principal,
                     &bt.api,
                     &bt.scopes,
-                    on_behalf_of.as_deref(),
+                    on_behalf_of.is_some(),
                     &bt.chain,
                     VIA_GATEWAY,
                     None,
