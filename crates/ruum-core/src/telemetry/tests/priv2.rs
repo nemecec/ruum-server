@@ -374,6 +374,7 @@ fn numbers_that_are_no_person_stay() {
         r#"{"log":"\"GET /x HTTP/1.1\" 599 1234"}"#,
         "%22GET%20/x%20HTTP/1.1%22%20599%201234",
         "\"GET /a%20b?q=c+d HTTP/1.1\" 599 1234",
+        "\"GET /a b HTTP/1.1\" 599 1234",
         "status 522 1234",
         "ports 5000-5999",
         "bytes 5000-5999/9999",
