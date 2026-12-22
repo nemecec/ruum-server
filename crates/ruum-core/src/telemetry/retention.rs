@@ -16,11 +16,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use time::{Date, Duration, OffsetDateTime};
 
+/// How long no tenant is swept after the store failed, so that a store that hangs does not hold
+/// up the worker that also runs the erasures. Provisional.
+pub const AFTER_FAILURE: Duration = Duration::minutes(10);
+
 /// Deletes old log records, once per tenant and day (UTC). A restart, and each replica, asks the
 /// store once more, which changes nothing.
 pub struct LogRetention {
     store: Arc<dyn TelemetryStore>,
-    done: Mutex<HashMap<TenantId, (Date, u32)>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    done: HashMap<TenantId, (Date, u32)>,
+    failed_at: Option<OffsetDateTime>,
 }
 
 /// The time before which a tenant on `plan` keeps no log record.
@@ -33,25 +43,34 @@ impl LogRetention {
     pub fn new(store: Arc<dyn TelemetryStore>) -> Self {
         Self {
             store,
-            done: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 
-    /// Deletes what is too old, unless this already ran today with the same limit. Whether it ran.
+    /// Deletes what is too old, unless this already ran today with the same limit or the store
+    /// failed a moment ago. Whether it ran.
     pub async fn sweep(&self, tenant: TenantId, plan: Plan, now: OffsetDateTime) -> Result<bool> {
         let today = (now.date(), AppPlanLimits::of(plan).telemetry_days);
-        let done = |d: &HashMap<_, _>| d.get(&tenant) == Some(&today);
-        if done(&self.done.lock().expect("retention lock")) {
-            return Ok(false);
+        {
+            let state = self.state.lock().expect("retention lock");
+            let waits = state.failed_at.is_some_and(|t| now - t < AFTER_FAILURE);
+            if waits || state.done.get(&tenant) == Some(&today) {
+                return Ok(false);
+            }
         }
-        self.store
-            .expire_logs(tenant, keeps_from(plan, now))
-            .await?;
-        self.done
-            .lock()
-            .expect("retention lock")
-            .insert(tenant, today);
-        Ok(true)
+        let answer = self.store.expire_logs(tenant, keeps_from(plan, now)).await;
+        let mut state = self.state.lock().expect("retention lock");
+        match answer {
+            Ok(()) => {
+                state.failed_at = None;
+                state.done.insert(tenant, today);
+                Ok(true)
+            }
+            Err(e) => {
+                state.failed_at = Some(now);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -108,6 +127,53 @@ mod tests {
         assert_eq!(left(team).await, 2);
         let tomorrow = now + Duration::days(1);
         assert!(logs.sweep(free, Plan::Free, tomorrow).await.unwrap());
+    }
+
+    /// A store that fails, then works.
+    #[derive(Default)]
+    struct Shaky(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl TelemetryStore for Shaky {
+        async fn write(&self, _: &SourceIdentity, _: ClassifiedBatch) -> Result<()> {
+            unreachable!()
+        }
+        async fn raw_record(
+            &self,
+            _: TenantId,
+            _: NodeId,
+            _: &crate::telemetry::raw_copy::RecordId,
+        ) -> Result<Option<String>> {
+            unreachable!()
+        }
+        async fn read(&self, _: TenantId, _: &TelemetryFilter) -> Result<ClassifiedBatch> {
+            unreachable!()
+        }
+        async fn expire_logs(&self, _: TenantId, _: OffsetDateTime) -> Result<()> {
+            match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Err(crate::error::Error::Internal("no store".into())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_failure_the_store_is_left_alone_and_then_asked_again() {
+        let store = Arc::new(Shaky::default());
+        let logs = LogRetention::new(store.clone());
+        let (a, b, now) = (TenantId::new(), TenantId::new(), crate::now());
+        assert!(logs.sweep(a, Plan::Free, now).await.is_err());
+        for t in [a, b] {
+            assert!(!logs.sweep(t, Plan::Free, now).await.unwrap());
+        }
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for t in [a, b] {
+            assert!(
+                logs.sweep(t, Plan::Free, now + AFTER_FAILURE)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 
     /// A daily sweep just before midnight and one just after leave nothing past the limit.

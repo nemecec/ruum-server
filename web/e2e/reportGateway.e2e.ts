@@ -143,8 +143,8 @@ test('a report through the real gateway: state cookie, Origin check, cookie clea
   expect(session?.httpOnly).toBe(true)
   expect(session?.sameSite).toBe('Strict')
   expect(session?.secure).toBe(true)
-  // The visit cookie stays on the app origin; nothing of the app origin reaches the platform's.
-  expect((await context.cookies(appOrigin)).some((c) => c.name === '__Host-ruum_visit')).toBe(true)
+  // Nothing stays on the app's origin (card CONSENT-1; noCookie.e2e.ts presses the button).
+  expect(await context.cookies(appOrigin)).toEqual([])
 
   // The code is spent, and another origin is refused before any code is looked at.
   const replay = await context.request.post(`${web}/.ruum-report/v1/session`, {

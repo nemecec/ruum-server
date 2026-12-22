@@ -1475,7 +1475,7 @@
       "maxLength": 240
     },
     "apps.privacy.raw.off": {
-      "description": "Option: no raw copy.",
+      "description": "Option of the same select: the app keeps no raw copy.",
       "tone": "calm",
       "maxLength": 30
     },

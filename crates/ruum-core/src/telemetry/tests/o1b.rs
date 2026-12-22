@@ -2237,7 +2237,7 @@ async fn loki_shows_no_expired_record() {
         store.read(t, &f).await.unwrap().logs.len()
     };
     let wait = async |t: TenantId, want: usize| {
-        for _ in 0..90 {
+        for _ in 0..600 {
             if left(t).await == want {
                 return true;
             }

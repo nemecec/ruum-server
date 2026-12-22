@@ -1368,8 +1368,9 @@ impl TelemetryStore for LgtmStore {
     }
 
     /// A deletion request of Loki (its compactor needs `retention_enabled` and
-    /// `delete_request_store`). Loki leaves the records out of every answer at once and deletes
-    /// them from its files in a later compaction.
+    /// `delete_request_store`). Loki leaves the records out of its answers about five minutes
+    /// later (measured with 3.7.10) and deletes them from its files in a compaction after
+    /// `delete_request_cancel_period`.
     async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()> {
         let res = self
             .http
