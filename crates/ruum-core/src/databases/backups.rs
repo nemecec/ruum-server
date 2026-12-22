@@ -963,7 +963,22 @@ impl DatabaseService {
                 key_node_id: row.key_node_id,
                 ..row.clone()
             };
-            if let Err(e) = self.deps.store.insert(&target, &made.roles).await {
+            // The rows of the columns come with the `databases` row: the first sync cannot see
+            // which table of the snapshot was attached later (SQL-3).
+            let inserted = async {
+                let catalog = engine
+                    .catalog(&made.database)
+                    .await
+                    .map_err(snapshot_error)?;
+                let live = classes::live_columns(&catalog, classes::user_schema(row.engine));
+                let columns = classes::first_rows(&[], &live, crate::now());
+                self.deps
+                    .store
+                    .insert_with_columns(&target, &made.roles, &columns)
+                    .await
+            }
+            .await;
+            if let Err(e) = inserted {
                 engine
                     .drop_database(&made.database)
                     .await

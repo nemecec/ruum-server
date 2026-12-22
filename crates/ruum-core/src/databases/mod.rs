@@ -412,7 +412,19 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
 
     /// Writes the `databases` row and its `database_roles` rows (the provider, when the engine
     /// made the database). `conflict` when the node has a row.
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()>;
+    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+        self.insert_with_columns(row, roles, &[]).await
+    }
+
+    /// [`DatabaseStore::insert`] with the first `database_columns` rows
+    /// ([`classes::first_rows`]) of a copy or a restore into a new database, in one transaction: a
+    /// catalog sync never sees the `databases` row without them.
+    async fn insert_with_columns(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()>;
 
     /// Writes the `databases` row of a branch (`row.branch_of` set; `branch_at` = now), its
     /// `database_roles` rows, copies of the source's applied `database_migrations` rows and
@@ -821,7 +833,13 @@ impl DatabaseStore for MemoryDatabaseStore {
             .map(|(r, _)| r.clone()))
     }
 
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+    async fn insert_with_columns(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()> {
+        // The order of the locks is that of `insert_branch`.
         let mut inner = self.lock();
         let key = (row.tenant_id, row.node_id);
         if inner.rows.contains_key(&key) {
@@ -829,6 +847,9 @@ impl DatabaseStore for MemoryDatabaseStore {
                 ErrorCode::Conflict,
                 format!("database {} has a row", row.node_id),
             ));
+        }
+        if !columns.is_empty() {
+            self.columns.put_new(row.tenant_id, row.node_id, columns)?;
         }
         inner.rows.insert(key, (row.clone(), roles.to_vec()));
         inner.nodes.entry(key).or_insert(row.engine);
@@ -1493,9 +1514,17 @@ impl DatabaseStore for PgDatabaseStore {
         row.as_ref().map(database_row).transpose()
     }
 
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+    async fn insert_with_columns(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
         insert_database_row(&mut tx, row, roles).await?;
+        for c in columns {
+            classes::postgres::insert_row(&mut tx, row.tenant_id, row.node_id, c).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

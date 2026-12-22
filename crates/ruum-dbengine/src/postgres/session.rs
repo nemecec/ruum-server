@@ -12,11 +12,13 @@
 //! The driver reads each message of the server whole, and one row can have 1 GB, so the caps of a
 //! request act too late for one large cell. While an untrusted statement runs, the connection
 //! refuses a message over [`message_limit`] by its header (deep review 1, SQL-2): a read ends as
-//! `truncated`, anything else fails with `54000`, and the connection is closed.
+//! `truncated`, anything else fails with `54000`, and the connection is closed. A row can also take
+//! much more memory than it has bytes on the wire (an array of `NULL`s), so its cells are charged
+//! to [`cell_budget`] before they are decoded; the result ends there as `truncated`.
 
 use super::errors::{self, internal};
 use super::pool::Lease;
-use super::values::{self, TypeFacts};
+use super::values::{self, CellError, TypeFacts};
 use super::{DbState, PostgresEngine, catalog, setup, split};
 use crate::error::EngineError;
 use crate::model::*;
@@ -431,6 +433,20 @@ pub(crate) fn message_limit(max_bytes: Option<u64>) -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
+/// The memory that the decoded cells of a statement may take, per byte of its byte cap, and at
+/// least (provisional, not measured: a small number takes 8 bytes of the cap and 64 in memory).
+const CELL_MEMORY_PER_BYTE: u64 = 16;
+const CELL_MEMORY_LEAST: u64 = 8 * 1024 * 1024;
+
+/// What the decoded cells of an untrusted statement may take in memory (see the module docs).
+pub(crate) fn cell_budget(max_bytes: Option<u64>) -> values::Budget {
+    let cap = max_bytes.unwrap_or(MESSAGE_LIMIT_WITHOUT_CAP);
+    values::Budget::new(
+        cap.saturating_mul(CELL_MEMORY_PER_BYTE)
+            .max(CELL_MEMORY_LEAST),
+    )
+}
+
 /// Runs the statement inside the open transaction with the message limit, and reads its result
 /// with the caps. The flag is false when a row over the message limit ended a read: the
 /// connection cannot be used any more.
@@ -493,6 +509,7 @@ async fn run_limited(
     let args = values::arguments(&request.params)?;
     let mut rows_out: Vec<Vec<Value>> = Vec::new();
     let mut bytes_out: u64 = 0;
+    let mut budget = cell_budget(request.max_bytes);
     let mut truncated = false;
     let mut rows_affected: u64 = 0;
     let mut readable = true;
@@ -526,7 +543,17 @@ async fn run_limited(
                     let mut cells = Vec::with_capacity(columns.len());
                     for (i, (_, oid, _)) in columns.iter().enumerate() {
                         let raw = row.try_get_raw(i).map_err(errors::untrusted)?;
-                        cells.push(values::cell(raw, *oid, &lookup)?);
+                        match values::cell(raw, *oid, &lookup, &mut budget) {
+                            Ok(v) => cells.push(v),
+                            Err(CellError::OverBudget) => {
+                                truncated = true;
+                                break;
+                            }
+                            Err(CellError::Engine(e)) => return Err(e),
+                        }
+                    }
+                    if truncated {
+                        continue;
                     }
                     let size: u64 = cells.iter().map(Value::size_bytes).sum();
                     if request

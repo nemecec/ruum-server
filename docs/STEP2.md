@@ -270,14 +270,19 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    unconfirmed; the engine applies this at every lens build and the query API in its class map. A
    column that is born in a child (`PARTITION OF`, `INHERITS`, a new column of the parent) follows
    the class of the parent until a person confirms it, so a new partition hides nothing. A table
-   that existed before and is attached later keeps its own classes.
+   that existed before and is attached later keeps its own classes. Two kinds of column of a child
+   are `personal` until a person confirms them: one that was dropped and added in the child alone,
+   and one that lost a confirmation as `personal` or `secret` in a reset. A copy takes from its
+   source which columns follow; in a restore into a new database none does.
    **Limits of one statement** (card SQL-SAFE; provisional numbers). While an untrusted statement
    runs, the driver refuses a server message longer than the byte cap of the request plus 1 MiB (64
    MiB for a statement of `up`) by its header, before it is in memory
    (`third_party/sqlx-postgres`): a read ends as `truncated`, a write or an error text fails with
-   `54000`. The limit also holds at `COMMIT`, where deferred triggers run. Every platform role has
-   a `temp_file_limit` per session: 256 MB for the query kinds, 8 GB for `owner`; over it the
-   statement fails with `53400`. The cluster set-up must grant `SET` on `temp_file_limit` to
+   `54000`. The limit also holds at `COMMIT`, where deferred triggers run. A small row can take much
+   memory (an array of `NULL`s, a `numeric` with 100 000 digits), so each value is charged before it
+   is decoded: 16 times the byte cap, at least 8 MiB; over it the result ends as `truncated`.
+   Every platform role has a `temp_file_limit` per session: 256 MB for the query kinds, 8 GB for
+   `owner`; over it the statement fails with `53400`. The cluster set-up must grant `SET` on `temp_file_limit` to
    `ruum_dbhost` (since card B-1d), or no role can log in. The memory of one backend of the data
    cluster has no limit yet.
 10. **Migrations and the lens views** (decision 0004-34 f). A lens view depends on the columns it

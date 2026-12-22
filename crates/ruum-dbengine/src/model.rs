@@ -443,7 +443,9 @@ pub struct StatementRequest {
     pub max_rows: u64,
     /// The most bytes of row values the result holds ([`Value::size_bytes`] of each cell; design
     /// 8.5 "row and size caps"). The engine stops reading rows at the first row that would go
-    /// over it and reports `truncated`. `None`: only `max_rows` caps the result.
+    /// over it and reports `truncated`, or at the first row whose decoded cells would take too
+    /// much memory (many `NULL`s in arrays, very long numbers). `None`: only `max_rows` caps the
+    /// result (and a high bound on the memory).
     pub max_bytes: Option<u64>,
 }
 
