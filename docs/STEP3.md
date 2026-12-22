@@ -1442,7 +1442,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   lost and new digest, end, reason, the issue), the actor is the app. At most one rebuild of a
   deployment runs (a claim of 18 minutes, renewed while it runs; a rebuild that loses it stops
   at once and ends at least 6 minutes later, when no push it sent can still commit; a crashed
-  server's rebuild is taken over and recorded `abandoned`), at most 10 per tenant per 24 hours
+  server's rebuild is taken over and recorded `abandoned`; a server that stops in a rollout
+  counts as crashed too, so its rebuild waits for the end of the claim), at most 10 per tenant per 24 hours
   (5 of them for the sweep and releases, so a visitor of the live app always finds room), 30
   minutes after a failed rebuild of the same deployment, under the tenant's advisory lock. Each
   rebuild holds a build slot of the workspace, a push place of the server and checks the
@@ -1479,8 +1480,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
 - **Staging check.** `deploy/staging/tool.sh bash deploy/staging/ops/image-heal-check.sh
   --tenant <uuid> --app <uuid> --host <host> --body ruum-node22-smoke`: it deletes the live
   image of the smoke app (`ruum-server image-heal <tenant> <app> --drop-for-check <host>`, which
-  also stops its instances, and deletes nothing when the host is not the app's or the stored
-  source is damaged) and waits until the host answers 200 with its text again (default 15
+  also stops its instances, and deletes nothing when the host is not the app's, the stored
+  source is damaged or a release of the app runs; it holds the live switch, like the sweep) and waits until the host answers 200 with its text again (default 15
   minutes), with no `502` meanwhile and an `app.image_heal_ended` line with state done for the
   deleted digest. A drop that fails after the delete makes the script ask for the rebuild
   itself.

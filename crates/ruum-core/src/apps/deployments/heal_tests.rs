@@ -816,6 +816,16 @@ async fn the_check_drops_only_an_image_that_can_come_back() {
             .is_err()
     );
     assert!(held().await, "another app's host deletes nothing");
+    // A release holds the live switch between the check of its image and the switch.
+    let release = w.s.apps.lock_live_switch(t, app).await.unwrap();
+    assert!(
+        w.s.apps
+            .drop_live_image_for_check(t, app, &host)
+            .await
+            .is_err()
+    );
+    assert!(held().await, "no image goes while a release runs");
+    drop(release);
     let dropped =
         w.s.apps
             .drop_live_image_for_check(t, app, &host)

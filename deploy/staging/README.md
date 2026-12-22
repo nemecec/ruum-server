@@ -1016,7 +1016,10 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   manifests now, also those of a deleted tenant (the periodic sweep and the command without a
   tenant never erase a tenant whose row is missing; they log an error that names it). For a deleted
   tenant a run that deleted images ends with an error on purpose: a build may still push, so run
-  it again 2 hours after the deletion; the erasure is proven when that run deletes nothing. The
+  it again 2 hours after the deletion; the erasure is proven when that run deletes nothing. A
+  server from before card APP-HEAL knows nothing of rebuilds and reports such a run as done: after a
+  rollback past that card, delete no tenant until every newer server pod has been gone for 10 minutes,
+  and prove an erasure of that time with a run of a newer server. The
   bytes of the deleted images stay on the registry volume until zot's garbage collection
   (`gcDelay` 24 h from the push, a run every `gcInterval` of 6 h): within about 30 hours. It
   cannot be forced today (`docs/STEP3.md` "App images: sweep, quota, erasure").
@@ -1261,7 +1264,9 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   an older core counts without one. In a later rollback past card RT-SEC (and the deploy after
   it), while old and new cores run side by side, a publish on the old core can fail at that start
   when a new core answers it. It fails closed: the live version stays; publish again after the
-  rollout.
+  rollout. The same holds when a deploy stops for more than 30 minutes between its migrations and
+  the new core (an index of 0049 or 0050 to repair, a dead controller): the 30 minutes start when
+  0047 is installed.
 - **Order.** `ops/deploy-chart.sh` rolls out the core first, next to the live runtime API (step
   3a; none on the first deploy, only its Service), then the new runtime API (step 3b). A rollback
   goes the other way: first the older runtime API (or none) next to the live core, then the older

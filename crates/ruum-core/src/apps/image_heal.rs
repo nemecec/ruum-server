@@ -511,7 +511,8 @@ impl AppService {
     ///
     /// Nothing is deleted unless `host` is the live host of `app` (the check asks that host, so
     /// mixed arguments would break one app and watch another), and unless this server could
-    /// rebuild the image: the builder is on and the stored source is whole. An error after the
+    /// rebuild the image: the builder is on and the stored source is whole. A release of the app
+    /// that runs now refuses it too (`409`, try again). An error after the
     /// delete says so; the caller then asks for the rebuild ([`Self::heal_live_image_now`]).
     pub async fn drop_live_image_for_check(
         &self,
@@ -534,6 +535,11 @@ impl AppService {
         let images = self
             .images()
             .ok_or_else(|| Error::Internal("no image registry (the sweep user)".into()))?;
+        // Held until this function returns, as by the sweep: a release checks its image under this
+        // lock and then switches, so no image goes in between (Kimi's final re-check of run 40).
+        let _switch = self
+            .lock_live_switch_within(tenant, app, super::image_gc::SWEEP_SWITCH_WAIT)
+            .await?;
         let row = self.live_release(tenant, app).await?;
         let digest = rebuildable(&row)
             .ok_or_else(|| Error::Internal("the live deployment has no node22 image".into()))?;
