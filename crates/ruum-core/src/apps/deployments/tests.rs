@@ -446,7 +446,7 @@ async fn a_static_preview_end_to_end() {
 #[tokio::test]
 async fn static_names_that_need_an_encoding() {
     let w = world().await;
-    let app = w.app("Pildid").await;
+    let app = w.app("Pildirakendus").await;
     let site = w
         .folder(
             "pildid",

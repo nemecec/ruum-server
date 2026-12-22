@@ -60,7 +60,7 @@ pub fn owner(path: &str) -> Owner {
 
 /// Whether a service worker whose script is at `path` could control the gateway's own paths: a
 /// script right under `/` has the whole origin as its scope, and it would see the sign-in code in
-/// the address of the callback. A script in a folder controls that folder only, because the gateway
+/// the body of the callback. A script in a folder controls that folder only, because the gateway
 /// drops an app's `Service-Worker-Allowed` ([`crate::proxy::clean_response`]). The path is the raw
 /// one: browsers do not take `%2F` for a separator here.
 pub fn worker_sees_gateway(path: &str) -> bool {

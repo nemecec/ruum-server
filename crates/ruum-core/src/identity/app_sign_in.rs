@@ -10,7 +10,8 @@
 //! 2. The platform checks that the app and the deployment exist and serve, builds the host from
 //!    its own records, and issues a one-time code ([`NewAppCode`]) to the signed-in user, bound to
 //!    the user, the platform session, the app node, the environment, the deployment of a preview
-//!    and the state. It redirects only to `https://<that host>/.ruum/v1/auth/callback`.
+//!    and the state. It sends the browser only to `https://<that host>/.ruum/v1/auth/callback`,
+//!    with the code in the body of a `POST` (card GATEWAY-3).
 //! 3. `/.ruum/v1/auth/callback`: the gateway checks its state and redeems the code through the
 //!    core's internal listener ([`super::IdentityStore::redeem_app_code`]): once, within
 //!    [`APP_CODE_SECONDS`], only for the same binding and state. The result is an app session

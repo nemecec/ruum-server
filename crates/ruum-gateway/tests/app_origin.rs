@@ -1,7 +1,7 @@
 //! What an app can and cannot do with the part of its origin that is the gateway's (card
 //! GATEWAY-3): the sign-in code, the cookies, the paths, the time of an upload, the encoded paths of
 //! static sites and the app's own report switch. The browser's part (a window and a service worker
-//! that wait for the code) is in `web/e2e/appOrigin.e2e.ts`.
+//! that wait for the code, the history) is in `web/e2e/appOrigin.e2e.ts`.
 
 mod support;
 
@@ -77,42 +77,138 @@ async fn public_sandbox(w: &World, url: &str) -> String {
 
 // ---------------------------------------------------------------------------- the sign-in code
 
+/// Posts the code and the state of a callback target, as the platform's page does (from another
+/// site, so without cookies); the cookie that the answer sets.
+async fn post_code(w: &World, host: &str, target: &str) -> String {
+    let form = target.split_once('?').unwrap().1;
+    let req = Req::post(host, "/.ruum/v1/auth/callback")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Origin", "null")
+        .body(form);
+    let r = send(w, req).await;
+    assert_eq!(r.status, 303, "{}", r.text());
+    // The next address has no code in it.
+    assert_eq!(r.header("location"), Some("/.ruum/v1/auth/callback"));
+    let raw = r.set_cookies().join("\n");
+    for rule in [
+        "__Host-ruum_code=",
+        "; HttpOnly",
+        "; Secure",
+        "; Max-Age=60",
+        "=Lax",
+    ] {
+        assert!(raw.contains(rule), "{raw}");
+    }
+    let value = cookie_value(&r, "__Host-ruum_code").unwrap();
+    format!("__Host-ruum_code={value}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_never_has_its_code_in_an_address() {
+    let w = World::new().await.unwrap();
+    let (_, _, u, host) = app_scene(&w).await;
+    let start = w
+        .gateway_get(&host, "/.ruum/v1/auth/start?return_to=/x", None)
+        .await
+        .unwrap();
+    let nonce = cookie_value(&start, "__Host-ruum_auth").unwrap();
+    // The platform's page posts the code: nothing of it is in a header.
+    let secret = w
+        .platform_session(World::user_id(&u).unwrap())
+        .await
+        .unwrap();
+    let r = w
+        .http
+        .get(start.header("location").unwrap())
+        .header("Cookie", format!("ruum_session={secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let headers = format!("{:?}", r.headers());
+    assert!(r.headers().get("location").is_none());
+    assert!(headers.contains("no-store") && headers.contains("frame-ancestors 'none'"));
+    let page = r.text().await.unwrap();
+    let action = format!("<form method=\"post\" action=\"https://{host}/.ruum/v1/auth/callback\">");
+    assert!(page.contains(&action), "{page}");
+    let value = |name: &str| {
+        let (_, rest) = page
+            .split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap();
+        rest.split_once('"').unwrap().0.to_string()
+    };
+    let (code, state) = (value("code"), value("state"));
+    assert!(!headers.contains(&code));
+
+    // The gateway keeps it in a cookie and takes it once, with the nonce of this browser.
+    let target = format!("/callback?code={code}&state={state}");
+    let cookie = post_code(&w, &host, &target).await;
+    let cookies = format!("{cookie}; __Host-ruum_auth={nonce}");
+    let callback = "/.ruum/v1/auth/callback";
+    let r = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
+    assert_eq!((r.status, r.header("location")), (302, Some("/x")));
+    assert!(has_session(&r));
+    assert_eq!(cookie_value(&r, "__Host-ruum_code").as_deref(), Some(""));
+    let r = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 400, "a replayed code");
+
+    // A body that is no code sets no cookie.
+    for body in [
+        "",
+        "code=x&state=y",
+        &format!("code={code}"),
+        &format!("code={code}&state=a%3Bb"),
+        &format!("code={code}&state={}", "s".repeat(5000)),
+    ] {
+        let r = send(&w, Req::post(&host, callback).body(body)).await;
+        assert_eq!(r.status, 400, "{body}");
+        assert!(r.set_cookies().is_empty(), "{body}");
+    }
+    assert_eq!(
+        w.gateway_get(&host, callback, None).await.unwrap().status,
+        400
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_callback_spends_its_code() {
     let w = World::new().await.unwrap();
     let (_, _, u, host) = app_scene(&w).await;
-    // The control: the code with the right nonce works, also after another flow was refused.
-    let (target, nonce) = code_for(&w, &u, &host).await;
-    let right = format!("__Host-ruum_auth={nonce}");
-    let r = w.gateway_get(&host, &target, Some(&right)).await.unwrap();
-    assert!(has_session(&r), "{}", r.text());
-    assert_eq!(r.header("cross-origin-opener-policy"), Some("same-origin"));
-
-    // The visitor's browser has no nonce, or another one, or the state is cut off. Whoever read the
-    // address of that answer cannot use the code any more, also not with the right nonce.
+    let callback = "/.ruum/v1/auth/callback";
+    // The visitor's browser has no nonce, or another one, or the state is cut off. Whoever has the
+    // code all the same cannot use it any more, also not with the right nonce.
     let other = format!("__Host-ruum_auth={}", "A".repeat(43));
-    for (cookie, state) in [(None, true), (Some(other.as_str()), true), (None, false)] {
+    for (cookie, state) in [("", true), (other.as_str(), true), ("", false)] {
         let (target, nonce) = code_for(&w, &u, &host).await;
+        let code = post_code(&w, &host, &target).await;
         let sent = if state {
-            target.clone()
+            code.clone()
         } else {
-            target.split("&state=").next().unwrap().to_string()
+            code.rsplit_once('.').unwrap().0.to_string()
         };
-        let r = w.gateway_get(&host, &sent, cookie).await.unwrap();
+        let r = w
+            .gateway_get(&host, callback, Some(&format!("{sent}; {cookie}")))
+            .await
+            .unwrap();
         assert_eq!(r.status, 400, "{cookie:?} {state}");
-        assert_eq!(r.header("cross-origin-opener-policy"), Some("same-origin"));
-        let right = format!("__Host-ruum_auth={nonce}");
-        let r = w.gateway_get(&host, &target, Some(&right)).await.unwrap();
+        let right = format!("{code}; __Host-ruum_auth={nonce}");
+        let r = w.gateway_get(&host, callback, Some(&right)).await.unwrap();
         assert_eq!(r.status, 400, "the code was not spent: {cookie:?} {state}");
         assert!(!has_session(&r));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_state_does_not_show_its_nonce_and_the_platform_cuts_the_opener_off() {
+async fn a_state_does_not_show_its_nonce() {
     use base64::Engine as _;
     let w = World::new().await.unwrap();
-    let (_, _, u, host) = app_scene(&w).await;
+    let (_, _, _, host) = app_scene(&w).await;
     let start = w
         .gateway_get(&host, "/.ruum/v1/auth/start?return_to=/", None)
         .await
@@ -132,20 +228,6 @@ async fn a_state_does_not_show_its_nonce_and_the_platform_cuts_the_opener_off() 
         assert!(!String::from_utf8_lossy(&text).contains(&nonce));
         assert!(!part.contains(&nonce));
     }
-    let secret = w
-        .platform_session(World::user_id(&u).unwrap())
-        .await
-        .unwrap();
-    let r = w
-        .http
-        .get(login.as_str())
-        .header("Cookie", format!("ruum_session={secret}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 302, "the redirect with the code");
-    assert!(r.headers()["location"].to_str().unwrap().contains("code="));
-    assert_eq!(r.headers()["cross-origin-opener-policy"], "same-origin");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -289,25 +371,26 @@ async fn static_files_with_encoded_names_are_served() {
 
 // ---------------------------------------------------------------------------- uploads
 
-/// Sends the head of an upload of `parts` bytes to `path`, then a byte each `pause`; the status of
-/// the answer and the time it took. With `stop` it sends nothing after that many bytes.
+/// Uploads `parts` pieces of `piece` bytes to `path`, one each `pause`, and nothing after the first
+/// `stop` pieces; the status and the body of the answer, and the time until its head came.
 async fn upload(
     w: &World,
     host: &str,
     path: &str,
-    parts: usize,
+    (parts, piece): (usize, usize),
     pause: Duration,
     stop: usize,
-) -> (String, Duration) {
+) -> (String, String, Duration) {
     let started = Instant::now();
     let s = TcpStream::connect(w.gateway).await.unwrap();
     let (mut read, mut write) = s.into_split();
-    let head = format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {parts}\r\n\r\n");
+    let length = parts * piece;
+    let head = format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n\r\n");
     write.write_all(head.as_bytes()).await.unwrap();
     let sender = tokio::spawn(async move {
         for _ in 0..parts.min(stop) {
             tokio::time::sleep(pause).await;
-            if write.write_all(b"x").await.is_err() {
+            if write.write_all(&vec![b'x'; piece]).await.is_err() {
                 break;
             }
         }
@@ -316,17 +399,35 @@ async fn upload(
     });
     let mut all = Vec::new();
     let mut b = [0u8; 4096];
-    while !all.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut head_at = None;
+    loop {
+        let text = String::from_utf8_lossy(&all).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let took = *head_at.get_or_insert_with(|| started.elapsed());
+            // A page of the gateway has a length; the app's answer comes in chunks.
+            let head = head.to_ascii_lowercase();
+            let length: Option<usize> = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok());
+            let whole = match length {
+                Some(n) => (body.len() >= n).then(|| body.to_string()),
+                None => body
+                    .strip_suffix("\r\n0\r\n\r\n")
+                    .and_then(|b| b.split_once("\r\n"))
+                    .map(|(_, chunk)| chunk.to_string()),
+            };
+            if let Some(whole) = whole {
+                sender.abort();
+                return (text[9..12].to_string(), whole, took);
+            }
+        }
         let n = tokio::time::timeout(T, read.read(&mut b))
             .await
             .expect("an answer")
-            .unwrap();
-        assert!(n > 0, "closed without an answer");
+            .expect("an answer");
+        assert!(n > 0, "closed without an answer: {text}");
         all.extend_from_slice(&b[..n]);
     }
-    sender.abort();
-    let text = String::from_utf8_lossy(&all).into_owned();
-    (text[9..12].to_string(), started.elapsed())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -346,29 +447,25 @@ async fn the_time_of_an_upload_is_not_the_apps_time() {
     let (url, seen) = noting_app().await;
     let host = public_sandbox(&w, &url).await;
     let all = usize::MAX;
-    // Twice the app's time, sent without a long pause.
-    let (status, took) = upload(&w, &host, "/sum", 8, ms(250), all).await;
-    assert_eq!(status, "200");
+    // Twice the app's time, sent without a long pause: the app gets it whole.
+    let (status, body, took) = upload(&w, &host, "/sum", (8, 1), ms(250), all).await;
+    assert_eq!((status.as_str(), body.as_str()), ("200", "8"));
     assert!(took >= ms(2000), "{took:?}");
     // A visitor that stops, and one that never comes to an end.
-    let (status, took) = upload(&w, &host, "/sum", 8, ms(100), 2).await;
+    let (status, _, took) = upload(&w, &host, "/sum", (8, 1), ms(100), 2).await;
     assert_eq!(status, "408");
     assert!((ms(1500)..ms(3500)).contains(&took), "{took:?}");
-    let (status, took) = upload(&w, &host, "/sum", 1000, ms(200), all).await;
+    let (status, _, took) = upload(&w, &host, "/sum", (1000, 1), ms(200), all).await;
     assert_eq!(status, "408");
     assert!((ms(4000)..ms(7000)).contains(&took), "{took:?}");
     // The app has its time after the body, and no more.
-    let (status, took) = upload(&w, &host, "/never", 4, ms(250), all).await;
+    let (status, _, took) = upload(&w, &host, "/never", (4, 1), ms(250), all).await;
     assert_eq!(status, "504");
     assert!((ms(2000)..ms(4000)).contains(&took), "{took:?}");
     // An app that takes nothing of a large body does not get the visitor's time.
-    let started = Instant::now();
-    let big = Req::post(&host, "/deaf").body(vec![b'x'; 8 << 20]);
-    let r = gateway::http::send(w.gateway, &big, T).await;
-    if let Ok(r) = r {
-        assert_eq!(r.status, 504);
-    }
-    assert!(started.elapsed() < ms(3500), "{:?}", started.elapsed());
+    let (status, _, took) = upload(&w, &host, "/deaf", (8, 1 << 20), ms(0), all).await;
+    assert_eq!(status, "504");
+    assert!((ms(1000)..ms(3500)).contains(&took), "{took:?}");
     assert_eq!(seen.lock().unwrap().len(), 5);
 }
 

@@ -11,7 +11,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header::{LOCATION, SET_COOKIE, USER_AGENT};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use ruum_core::audit::events;
@@ -222,7 +222,7 @@ fn app_login_refused() -> HttpError {
 /// environment, the deployment of a preview and the gateway's state, valid 60 seconds and usable
 /// once (`identity::app_sign_in`). The platform checks that the app and the deployment exist and
 /// serve (the live deployment, or a ready preview), builds the host from its own records, and
-/// redirects only to `https://<that host>/.ruum/v1/auth/callback`. Without a session it runs the
+/// sends the browser only to `https://<that host>/.ruum/v1/auth/callback` ([`app_code_page`]). Without a session it runs the
 /// normal sign-in first and comes back here (`return_to` is this request).
 async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiResult<Response> {
     use ruum_core::apps::store::{DeploymentState, Environment};
@@ -335,23 +335,42 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
             Error::Api(_) => app_login_refused(),
             other => HttpError(other),
         })?;
-    let location = format!("https://{host}/.ruum/v1/auth/callback?code={code}&state={app_state}");
-    let mut res = redirect(&location, &[])?;
-    res.headers_mut().insert(
-        axum::http::header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+    app_code_page(&host, &code, &app_state)
+}
+
+/// The page that sends the browser to the app origin with the code: a form that submits itself, so
+/// the code is in the body of a request and **never in an address** (card GATEWAY-3). App code runs on
+/// that origin and can read its addresses: of a window that it opened, and in the history of its
+/// own window, also when the request failed. `host`, `code` and `state` are letters, digits and
+/// `-_.` only.
+fn app_code_page(host: &str, code: &str, state: &str) -> ApiResult<Response> {
+    let nonce = ruum_core::identity::secret::random_secret("");
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Ruum</title>\
+         <form method=\"post\" action=\"https://{host}/.ruum/v1/auth/callback\">\
+         <input type=\"hidden\" name=\"code\" value=\"{code}\">\
+         <input type=\"hidden\" name=\"state\" value=\"{state}\">\
+         <noscript><button>Continue</button></noscript></form>\
+         <script nonce=\"{nonce}\">document.forms[0].submit()</script></html>"
     );
-    res.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
+    // No `form-action`: Chromium applies it to the redirects after the form too, and those go
+    // wherever the person was going.
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'"
     );
-    // The next address is on the app's origin and has the code in it. An app page that opened this
-    // sign-in in a window could read that address, so the browser cuts the window off from it here
-    // (card GATEWAY-3); the gateway also spends the code of every callback it refuses.
-    res.headers_mut().insert(
-        HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
+    let mut res = axum::response::Html(page).into_response();
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&csp).map_err(|e| Error::Internal(e.to_string()))?,
     );
+    for (name, value) in [
+        (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        (axum::http::header::CACHE_CONTROL, "no-store"),
+        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
     Ok(res)
 }
 

@@ -1,5 +1,5 @@
 //! The bodies of requests that the gateway answers itself (card GW-2, review finding 1): browser
-//! telemetry and the report origin.
+//! telemetry, the report origin, and the sign-in callback (card GATEWAY-3).
 //!
 //! These requests take no place of [`crate::sandbox::SandboxHold::open_request`]. Without limits
 //! of their own, a client that starts a body and never ends it keeps its connection for as long as
@@ -16,7 +16,7 @@
 //! - for a report **a size** ([`REPORT_BYTES`]), because the memory for a report is a multiple of
 //!   it: the parts are copied and their JSON is parsed. Over it: `413`.
 //!
-//! Telemetry, report sessions and reports have a share each, so a flood of one stops no other. A
+//! Telemetry, report sessions, reports and sign-ins have a share each, so a flood of one stops no other. A
 //! request without a body takes no place. The address is counted as [`crate::reports::address`]
 //! finds it, as a hash that lives only as long as the request.
 
@@ -36,13 +36,15 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Telemetry batches in all. `deploy/staging/tests/run.sh` reads this and the two numbers below: the
+/// Telemetry batches in all. `deploy/staging/tests/run.sh` reads this and the three numbers below: the
 /// gateway's memory limit covers them.
 pub const TELEMETRY_BODIES: usize = 128;
 /// Requests for a report session in all.
 pub const SESSION_BODIES: usize = 64;
 /// Reports in all: few, because of the memory for each (see [`REPORT_BYTES`]).
 pub const REPORT_BODIES: usize = 8;
+/// Sign-in codes in all ([`crate::session::CALLBACK_PATH`]).
+pub const SIGN_IN_BODIES: usize = 128;
 /// The most bytes of a report. The report page sends only text: a description (5000 characters), a
 /// few details and one choice per field. JSON made for it takes about 130 times its size once
 /// parsed (one-entry objects in one another), so about 17 MiB for a report of this size
@@ -72,6 +74,8 @@ pub struct OwnBodyConfig {
     pub telemetry: Share,
     pub session: Share,
     pub report: Share,
+    /// The code of a sign-in on its way to the callback (`crate::session::take_code`).
+    pub sign_in: Share,
 }
 
 impl Default for OwnBodyConfig {
@@ -98,6 +102,14 @@ impl Default for OwnBodyConfig {
                 time: Duration::from_secs(20),
                 bytes: REPORT_BYTES,
             },
+            // About 1 KiB that comes with the head of its request.
+            sign_in: Share {
+                per_address: 8,
+                per_tenant: 32,
+                global: SIGN_IN_BODIES,
+                time: Duration::from_secs(10),
+                bytes: usize::MAX,
+            },
         }
     }
 }
@@ -108,6 +120,7 @@ pub(crate) enum Kind {
     Telemetry,
     Session,
     Report,
+    SignIn,
 }
 
 impl Kind {
@@ -128,6 +141,7 @@ pub struct OwnBodies {
     telemetry: Arc<Counter>,
     session: Arc<Counter>,
     report: Arc<Counter>,
+    sign_in: Arc<Counter>,
 }
 
 /// A request that was let in: its place, and why its body was cut, if it was.
@@ -164,11 +178,11 @@ impl OwnBodies {
 
     /// Open bodies of every kind now (for tests).
     pub fn open(&self) -> usize {
-        self.telemetry.total() + self.session.total() + self.report.total()
+        self.telemetry.total() + self.session.total() + self.report.total() + self.sign_in.total()
     }
 
     /// Lets `req` in: takes its place and bounds the time and the size of its body. `None` over a
-    /// share. `app`: the tenant and the app of a telemetry batch. `arrived`: when the gateway got
+    /// share. `app`: the tenant and the app of a request on an app origin. `arrived`: when the gateway got
     /// the request's head.
     pub(crate) fn admit(
         &self,
@@ -181,6 +195,7 @@ impl OwnBodies {
             Kind::Telemetry => (&self.telemetry, self.config.telemetry),
             Kind::Session => (&self.session, self.config.session),
             Kind::Report => (&self.report, self.config.report),
+            Kind::SignIn => (&self.sign_in, self.config.sign_in),
         };
         let cut = Arc::<Cut>::default();
         if req.body().is_end_stream() {

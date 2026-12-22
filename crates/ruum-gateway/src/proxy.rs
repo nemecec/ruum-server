@@ -17,9 +17,8 @@
 //! `__Host-ruum` / `__Secure-ruum` (any case), whose name is empty (`=ruum_app=x`: a browser sends
 //! it back as `ruum_app=x`) or that has no `=`; drop hop-by-hop headers and the headers that would
 //! let app code reach into the gateway's own part of the origin (card GATEWAY-3):
-//! `Service-Worker-Allowed` (see [`crate::paths::worker_sees_gateway`]), `NEL` (its reports name the
-//! address of a failed request, so also a sign-in code), and of `Clear-Site-Data` everything but
-//! `"cache"` and `"storage"` (it would delete the gateway's cookies); add HSTS, `nosniff`,
+//! `Service-Worker-Allowed` (see [`crate::paths::worker_sees_gateway`]), and of `Clear-Site-Data`
+//! everything but `"cache"` and `"storage"` (it would delete the gateway's cookies); add HSTS, `nosniff`,
 //! `Referrer-Policy` and `frame-ancestors` ([`security_headers`]).
 //!
 //! # The proxy ([`send`], card G-1b)
@@ -290,7 +289,6 @@ fn app_clear_site_data(headers: &HeaderMap) -> Option<HeaderValue> {
 const DROPPED_RESPONSE: &[&str] = &[
     "content-length",
     "clear-site-data",
-    "nel",
     "service-worker-allowed",
 ];
 
@@ -1291,13 +1289,9 @@ mod tests {
             clean(&["\"cache\",\"cookies\"", " \"storage\" "]).as_deref(),
             Some("\"cache\", \"storage\"")
         );
-        let h = map(&[
-            ("Service-Worker-Allowed", "/"),
-            ("NEL", "{\"report_to\":\"x\",\"max_age\":9}"),
-            ("X-Keep", "1"),
-        ]);
+        let h = map(&[("Service-Worker-Allowed", "/"), ("X-Keep", "1")]);
         let out = clean_response(&h, Frame::Live, "https://ruum.localhost");
-        assert!(out.get("service-worker-allowed").is_none() && out.get("nel").is_none());
+        assert!(out.get("service-worker-allowed").is_none());
         assert_eq!(out.get("x-keep").unwrap(), "1");
     }
 

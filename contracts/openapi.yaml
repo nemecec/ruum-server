@@ -241,8 +241,10 @@ paths:
         neither `return_to` nor `idp`). The platform checks that the app and the deployment exist
         and serve (the app's live deployment, or a ready preview that has not expired), builds the
         app host from its own records (the host lookup: `<app>.<tenant>.<apps domain>` or
-        `<short_id>--<app>.<tenant>.<apps domain>`), and redirects only to
-        `https://<that host>/.ruum/v1/auth/callback?code=...&state=<app_state>`. The `code` is
+        `<short_id>--<app>.<tenant>.<apps domain>`), and sends the browser only to
+        `https://<that host>/.ruum/v1/auth/callback`: the answer is a page whose form posts `code`
+        and `state` (the `app_state`) there by itself, so the code is never in an address, which app
+        code on that origin could read (card GATEWAY-3). The `code` is
         bound to the signed-in user, the platform session, the app node, the environment (and the
         deployment of a preview) and the state; it is valid 60 seconds and usable once, and the
         gateway redeems it through the core's internal listener, never through this API. Without a
@@ -296,8 +298,14 @@ paths:
             type: string
             maxLength: 253
       responses:
+        '200':
+          description: The app audience, with a platform session. A page that posts a one-time code to the app origin's `/.ruum/v1/auth/callback`.
+          content:
+            text/html:
+              schema:
+                type: string
         '302':
-          description: Redirect to the identity provider, or (the app audience, with a platform session) to the app origin's `/.ruum/v1/auth/callback` with a one-time code.
+          description: Redirect to the identity provider.
           headers:
             Location:
               schema:
