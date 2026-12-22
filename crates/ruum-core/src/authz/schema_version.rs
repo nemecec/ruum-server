@@ -4,7 +4,7 @@
 //! A schema write replaces the whole schema, and every server start writes the one compiled into
 //! it. In a rollout or after a rollback, servers of two releases start next to each other. So the
 //! schema has a number ([`CONTRACT_SCHEMA_VERSION`]), Postgres holds the highest one that a server
-//! wrote (`authz_schema_version`, migration 0051), and [`write_unless_newer`] writes only when no
+//! wrote (`authz_schema_version`, migration 0054), and [`write_unless_newer`] writes only when no
 //! newer one was written before. A server of the older release runs on the newer schema: a schema
 //! change adds first, and removes a release later.
 
