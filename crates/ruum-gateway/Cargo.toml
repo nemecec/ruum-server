@@ -25,15 +25,22 @@ futures.workspace = true
 http.workspace = true
 # WebSockets (card G-1b): the upgrade of the visitor's connection and its Tokio adapter.
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util.workspace = true
+hyper-rustls.workspace = true
+# The proxy's client with bounded buffers (card GW-2): the features reqwest already turns on.
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 jsonwebtoken.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 sqlx.workspace = true
 time.workspace = true
 tokio.workspace = true
+# The listener of `connections` (card GW-2) calls the axum router per request; already in the tree.
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true

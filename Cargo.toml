@@ -46,6 +46,12 @@ hyper = "1"
 # The Tokio adapter of hyper's upgraded connections: the gateway joins WebSockets (card G-1b).
 # Already in the tree through axum and reqwest.
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The socket buffers of the gateway's listener (card GW-2). Already in the tree through tokio.
+socket2 = "0.6"
+# TLS of the gateway's client with bounded buffers (card GW-2), with the system's trust and the
+# aws-lc-rs provider, as reqwest has them. Both already in the tree through reqwest.
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "tls12", "aws-lc-rs"] }
+rustls-platform-verifier = "0.7.1"
 bytes = "1.12"
 futures = "0.3.34"
 async-trait = "0.1.92"
