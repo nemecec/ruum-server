@@ -212,6 +212,46 @@ AI-written code is untrusted code (design 9.5). Eight rules, each with a test:
    the changes in front of them, confirms new telemetry fields and column classes in the same
    step, and that one decision also covers the D-2 migration approvals of the publish.
 
+### Platform secrets and open requests at the gateway (card GW-2; T-5 findings S-2, S-3, S-7)
+
+**Platform secrets.** `ruum-core` has one list of the prefixes of every secret that Ruum hands out
+(`identity::secret::PLATFORM_SECRET_PREFIXES`); `random_secret` refuses an unlisted prefix in debug
+builds, so a new kind joins the list with its first test. The gateway answers `401` to an
+`Authorization` that holds one (as the bearer value, under any scheme, in the user or password of
+`Basic`), before the session and the public checks, and logs `gateway.platform_secret_refused` with
+the kind and the app, never the value. Only a partner key as the bearer value goes on, to its own
+check. Not covered: other headers, the URL and the body, and secrets without a prefix.
+
+**Open requests.** A request to an app or for a static file takes a place from the time it is sent
+until its answer's body and its own body are gone: per app (128), per tenant (256) and in all (1024;
+staging: 128, 128, 384), each gateway replica for itself. Over a share the visitor gets `503` with
+`Retry-After` and the app is not asked; this never counts for the automatic rollback. There is no
+total time limit for an answer, so an app may stream for hours; each open stream keeps one place.
+Connections have a cap in all (12288; staging 2048); one that sends nothing for 150 s (longer
+than the edge keeps an unused one) or whose visitor takes no byte for 300 s ends.
+
+The numbers come from a measurement (`crates/ruum-gateway/examples/open_requests.rs`, build server,
+2026-12-22, memory of the gateway's container for each open request):
+
+| Open request | Before | Now |
+|---|---|---|
+| Quiet stream (server-sent events) | 0.04 MiB | 0.04 MiB |
+| Answer that the visitor does not read | 7.9 MiB | 0.5 MiB |
+| Upload that the app does not read | 5.8 MiB | 0.5 MiB |
+| Both at once | not measured | 1.05 MiB |
+| Static file that the visitor does not read | 3.3 MiB | 0.5 MiB |
+| WebSocket whose visitor does not read | not measured | 0.3 MiB |
+
+Before, 64 unread answers of one app ended a gateway with staging's 256 MiB, because the kernel
+grows the buffers of each connection to megabytes. So a count alone does not help: the gateway now
+bounds the buffers of its connections (64 KiB per socket and direction, 64 KiB in hyper, which also
+bounds a request's and an answer's head), with one download still at about 450 MiB/s. Staging's
+memory limit (768 MiB) covers all places at their worst (`deploy/staging/tests/run.sh` checks the
+sum).
+
+**Held call bodies.** The internal gateway's budget of held bytes counts the memory of the bodies
+(blocks that never grow), not their length.
+
 ### The sandbox supervisor (backlog I6-20, S-89, S-91; decision 0006 I, provisional)
 
 **Why.** Two gaps of the Kubernetes driver (I6-1) have one cause: the values of a run travel
