@@ -771,7 +771,8 @@ pub fn log_trace_id(r: &StoredLog) -> Option<&str> {
 /// Whether every word of `words` is in the record (case-sensitive): in its template or free
 /// text, in a readable (`normal`) value of a field or attribute, or equal to the ID of a
 /// pseudonym the record holds (`p_...`). A hidden-value marker never matches. The identity
-/// attributes (`ruum.*`) are not searched.
+/// attributes (`ruum.*`) are not searched, and neither is a field that no answer shows
+/// (`query::is_searched`): a search must not tell what an answer hides.
 pub fn log_has_words(r: &StoredLog, words: &[String]) -> bool {
     words.iter().all(|w| {
         r.template
@@ -780,6 +781,7 @@ pub fn log_has_words(r: &StoredLog, words: &[String]) -> bool {
             || r.text.as_deref().is_some_and(|t| t.contains(w.as_str()))
             || r.fields
                 .iter()
+                .filter(|a| query::is_searched(a))
                 .chain(
                     r.attributes
                         .iter()

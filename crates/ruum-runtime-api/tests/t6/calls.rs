@@ -13,7 +13,6 @@ use ruum_core::authz::Role;
 use ruum_core::telemetry::query::LogQuery;
 use ruum_core::telemetry::{
     ATTR_ACTOR, ATTR_CALL, ATTR_STATUS, LogOrigin, StoredLog, StoredValue, TelemetryFilter,
-    TelemetryStore as _,
 };
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::decode_unverified;
