@@ -3,7 +3,7 @@
 //! `issue_receipt`).
 
 use super::reports::{FieldChoice, StoredReveal, raw_copy_gone, report_raw_copy};
-use super::service::IssueService;
+use super::service::{IssueService, app_edit_required, reads_app_records};
 use super::store::{FullReportRow, RevealDecisionWrite, RevealRequestRow};
 use super::{IssueStatus, ReportChoice, invalid_at};
 use crate::actor::{Actor, Context, require_user_actor};
@@ -369,7 +369,7 @@ impl IssueService {
     }
 
     /// `createIssueRevealRequest`: users only (`403 user_required` for agents and share links),
-    /// needs `edit` on the issue, asks the reporter to reveal named `personal` fields of the
+    /// needs `edit` on the issue and on its app, asks the reporter to reveal named `personal` fields of the
     /// attached records with a reason (1..=500 chars). Refused fields cannot be asked again
     /// (`409 conflict`); possible only while the raw copy exists (`409 conflict`, hint
     /// `raw_copy_gone`). Writes `issue.reveal_requested` and emails the reporter via the mail
@@ -393,6 +393,11 @@ impl IssueService {
             .get(ctx.tenant, issue_id)
             .await?
             .ok_or_else(super::store::not_ready)?;
+        // The answer would show values that the app recorded, so asking needs what reading the
+        // masked records needs (card PRIV-1, finding PV-5).
+        if !reads_app_records(s, ctx, issue.app_node_id).await? {
+            return Err(app_edit_required("asking the reporter for values"));
+        }
         let report = self
             .store()
             .report_full(ctx.tenant, issue_id)
