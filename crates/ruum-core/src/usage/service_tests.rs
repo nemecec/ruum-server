@@ -373,6 +373,54 @@ async fn workloads_are_charged(store: Arc<dyn UsageStore>) {
     assert_eq!(other, AppUsage::default());
 }
 
+/// A build of a live deployment is the platform's rebuild of a lost image (card APP-HEAL): the
+/// app pays, also for a release that an automatic rollback made as the app (Kimi's review of
+/// run 41, finding 2). A live build of a preview, or of another space's release, charges nobody.
+async fn a_rebuild_is_charged_to_the_app(store: Arc<dyn UsageStore>) {
+    let w = world(store);
+    let (space, other) = (w.space("healed").await, w.space("other").await);
+    let app = w.app(&space, "garden").await;
+    let mut as_app = space.ctx();
+    as_app.actor = Actor {
+        actor: PrincipalRef {
+            kind: PrincipalKind::App,
+            id: PrincipalId(app.0),
+        },
+        on_behalf_of: None,
+    };
+    let by_person = w
+        .deploy(&space.ctx(), app, Environment::Live, "node22")
+        .await;
+    let by_rollback = w.deploy(&as_app, app, Environment::Live, "node22").await;
+    let preview = w
+        .deploy(&space.ctx(), app, Environment::Preview, "node22")
+        .await;
+    let mut wrong = identity(&preview);
+    wrong.environment = runtime::Environment::Live;
+    let mut foreign = identity(&by_rollback);
+    foreign.tenant = other.tenant;
+    for (identity, secs) in [
+        (identity(&by_person), 20),
+        (identity(&by_rollback), 30),
+        (wrong, 400),
+        (foreign, 5000),
+    ] {
+        let took = Duration::from_secs(secs);
+        w.parts.meter.record(RuntimeUsage::Build { identity, took });
+    }
+    let service = UsageService::new(w.parts.clone(), w.s.apps.clone());
+    service.flush().await;
+    let to = crate::now() + time::Duration::hours(1);
+    let from = to - time::Duration::hours(3);
+    let rows = |t| w.parts.store.counters(t, from, to);
+    let mut paid = BTreeMap::new();
+    for (Counter { meter, payer, .. }, q) in rows(space.tenant).await.unwrap() {
+        *paid.entry((meter, payer)).or_insert(0) += q;
+    }
+    assert_eq!(paid, [((Meter::BuildSeconds, Payer::App), 50)].into());
+    assert!(rows(other.tenant).await.unwrap().is_empty());
+}
+
 /// The egress proxy's word charges nobody by itself (I8-02): only a deployment of the tenant, the
 /// app and the environment that it names counts, whatever the age of its ID. An hour that has
 /// not begun counts as the current one.
@@ -787,6 +835,7 @@ both!(
     opposite_changes_leave_no_app_behind,
     requests_of_live_deployments_count,
     workloads_are_charged,
+    a_rebuild_is_charged_to_the_app,
     egress_is_charged_by_the_records,
     a_later_hour_is_not_in_the_month,
     storage_is_a_daily_snapshot,

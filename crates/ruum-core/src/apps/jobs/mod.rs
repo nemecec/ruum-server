@@ -19,7 +19,8 @@
 //! address may go to a sandbox of another tenant. The core answers only with the address of an
 //! instance whose status names the run's tenant, app and deployment, and not for an app that no
 //! longer serves. `alive` keeps the sandbox of a long run awake, renews the run's lease, and says
-//! whether the run is still open; when it is not, the runtime API closes the request.
+//! whether the run is still open; when it is not, the runtime API closes the request. No step
+//! wakes or keeps a sandbox of a space over its usage cap (`crate::usage::caps`, card I-8).
 //!
 //! # Who may call
 //!
@@ -796,6 +797,9 @@ impl JobService {
         if self.runtime.serving(&caller).await?.is_none() {
             return no(NotStarted::Gone);
         }
+        if self.capped(r.tenant_id) {
+            return no(NotStarted::OverLimit);
+        }
         // The last step: after it the run counts as started, also when the answer gets lost.
         let lease = CONNECT_LIMIT + timeout + LEASE_MARGIN;
         match store.mark_started(&key, r.run_id, lease).await? {
@@ -819,9 +823,19 @@ impl JobService {
         self.locate(r, open.deployment).await
     }
 
+    /// Whether a usage cap stops the live apps of the space (card I-8). The directory of the
+    /// sandboxes does not ask it, so every way to the directory asks it here first.
+    fn capped(&self, tenant: TenantId) -> bool {
+        self.s.usage.stops(tenant, super::store::Environment::Live)
+    }
+
     /// The address of the deployment's running instance, whose status the directory reads and
-    /// checks now; a sleeping one is woken.
+    /// checks now; a sleeping one is woken, but not in a space over its usage cap.
     async fn locate(&self, r: &RunRef, deployment: Uuid) -> Result<AddressAnswer> {
+        if self.capped(r.tenant_id) {
+            let reason = NotStarted::OverLimit;
+            return Ok(AddressAnswer::No { reason });
+        }
         let Some(dir) = &self.s.sandboxes else {
             return Ok(AddressAnswer::Ready { upstream_url: None });
         };
@@ -872,8 +886,13 @@ impl JobService {
 
     /// `POST /jobs/alive`: a request for the sandbox of a started run, so that it does not scale to
     /// zero while the app works on it, and at least [`ALIVE_LEASE`] for the run from now on (also
-    /// when its lease ran out by a jump of the database clock). Whether the run is still open.
+    /// when its lease ran out by a jump of the database clock). Whether the run may go on: not
+    /// when it is no longer open, and not in a space over its usage cap, whose sandboxes the cap
+    /// stopped (the scheduler closes the request then and ends the run).
     pub async fn alive(&self, r: &RunRef) -> Result<bool> {
+        if self.capped(r.tenant_id) {
+            return Ok(false);
+        }
         let (store, key) = (self.store()?, key_of_ref(r));
         let Some(open) = store.run(&key, r.run_id).await? else {
             return Ok(false);

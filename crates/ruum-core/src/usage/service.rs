@@ -647,7 +647,7 @@ impl UsageService {
                 seconds,
                 at,
             } = b;
-            match self.deployer(&identity, &mut payers).await {
+            match self.build_payer(&identity, &mut payers).await {
                 Ok(Some(c)) => {
                     self.record(&identity, c, Meter::BuildSeconds, seconds, at)
                         .await
@@ -656,6 +656,28 @@ impl UsageService {
                 Err(_) => self.parts.meter.add_build(b),
             }
         }
+    }
+
+    /// Who pays for a build. A build of a preview belongs to its deployer. A build of a live
+    /// deployment is the platform's rebuild of a lost image (card APP-HEAL): nobody deployed
+    /// it, and an automatic rollback made the release as the app, so the app pays. `None`:
+    /// nobody (see [`Self::deployer`]).
+    async fn build_payer(
+        &self,
+        w: &WorkloadIdentity,
+        seen: &mut HashMap<WorkloadIdentity, Option<Charged>>,
+    ) -> Result<Option<Charged>> {
+        if w.environment != runtime::Environment::Live {
+            return self.deployer(w, seen).await;
+        }
+        let store = self.apps.store();
+        let row = store.get_deployment(w.tenant, w.app, w.deployment).await?;
+        let live = row.is_some_and(|d| d.environment == Environment::Live);
+        if !live {
+            tracing::warn!(target: "ruum::usage", tenant = %w.tenant, app = %w.app,
+                deployment = %w.deployment, "the rebuild of no live deployment is not counted");
+        }
+        Ok(live.then_some(Charged::App))
     }
 
     /// The deployer of the workload's deployment. `None`: nobody can be charged (the deployment

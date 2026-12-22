@@ -1569,7 +1569,8 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
 (an undercount).
 
 - **Sources**: the runtime driver and the builder (`RuntimeMeter`: live to the app, previews and
-  builds to the deployer of the deployment; a run counts while it goes on, and `app_usage_runs`
+  builds to the deployer of the deployment, the rebuild of a lost image (APP-HEAL) to the app;
+  a run counts while it goes on, and `app_usage_runs`
   keeps what is counted of it), the egress proxy (`POST /v1/usage/batches`, both
   directions: the proxy repeats a batch until the core confirms it, and its ID makes it count
   once; the core charges only a deployment of its own records with that space, app and

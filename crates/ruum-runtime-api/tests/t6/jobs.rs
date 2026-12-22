@@ -348,7 +348,7 @@ async fn a_due_job_is_one_post_with_a_token_of_the_app_itself() {
     );
     assert!(!head.contains(TOKEN));
     let user = &headers.iter().find(|(n, _)| n == "ruum-user").unwrap().1;
-    let t = verify_user(user, &w.rt.user_keys, ISSUER).unwrap();
+    let t = verify_user(user, &w.rt.user_keys.get(), ISSUER).unwrap();
     let me = format!("app:{}", seed.app.0);
     assert_eq!((t.aud, t.sub, t.actor), (me.clone(), me, "app".to_owned()));
     assert_eq!((t.env.as_str(), t.tenant.as_str()), ("live", "acme"));
@@ -972,4 +972,92 @@ async fn a_run_that_the_core_ended_is_closed() {
     }
     assert_eq!(app.cut.load(Ordering::SeqCst), 1);
     assert_eq!(records(&w, &seed).await, ["j no_answer"], "recorded once");
+}
+
+/// Kimi's review of the integrated run 41, finding 1: a usage cap (card I-8) stops the sandboxes of
+/// its space, and no step of a job starts one again: not the start of a claimed run, not the
+/// address of a started one, and not the sign of life of a run that goes on. The level alone
+/// answers, also before the app has its `suspended` state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_never_wakes_a_space_over_its_usage_cap() {
+    use ruum_core::runtime::{InstanceState, RuntimeDriver};
+    use ruum_core::usage::caps::{MeterCaps, UsageCaps};
+    use ruum_core::usage::{Charged, Meter, UsageEvent, UsageParts, UsageService};
+    let c = cold_world(Caps::default()).await;
+    let w = &c.w;
+    let app = App::listen(200, Duration::ZERO).await;
+    let job = every_five("/j", 30);
+    let jobs = json!({ "a": job.clone(), "b": job });
+    let seed = app_with_jobs(w, "acme", "garden", &app, jobs).await;
+    let identity = live_identity(&seed);
+    c.registry.push(&identity, &image());
+    let mut services = w.state.services.clone();
+    let open = JobService::new(&services);
+    let runs = open.claim_at(10, next_slot()).await.unwrap();
+    let [started, waiting] = &runs[..] else {
+        panic!("{runs:?}")
+    };
+    let mut answer = open.start(&started.run).await.unwrap();
+    for _ in 0..100 {
+        if !matches!(answer, StartAnswer::Wait { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        answer = open.start(&started.run).await.unwrap();
+    }
+    assert!(matches!(answer, StartAnswer::Ready { .. }), "{answer:?}");
+    assert!(open.alive(&started.run).await.unwrap());
+
+    // The space passes its cap.
+    let event = UsageEvent {
+        tenant: seed.tenant,
+        app: seed.app,
+        deployment: None,
+        charged: Charged::App,
+        meter: Meter::EgressBytes,
+        quantity: 1,
+        at: ruum_core::now(),
+    };
+    services.apps.usage().record(event).await.unwrap();
+    services.usage.flush().await;
+    let store = services.usage.store().clone();
+    let capped = UsageService::new(UsageParts::new(store), services.apps.clone()).with_caps(|_| {
+        let space = MeterCaps {
+            egress_bytes: Some(1),
+            ..MeterCaps::OFF
+        };
+        UsageCaps {
+            space,
+            ..UsageCaps::OFF
+        }
+    });
+    capped.enforce(ruum_core::now()).await.unwrap();
+    let running = async || {
+        let mut n = 0;
+        for id in c.driver.instances_of(&identity).await.unwrap() {
+            let state = c.driver.status(seed.tenant, id).await.unwrap().state;
+            n += usize::from(matches!(
+                state,
+                InstanceState::Running | InstanceState::Starting
+            ));
+        }
+        n
+    };
+    // The usage service of this world has no driver (`caps_stop_previews_first` in ruum-core
+    // covers the stop), so the test stops the sandbox as the cap does.
+    for id in c.driver.instances_of(&identity).await.unwrap() {
+        c.driver.stop(seed.tenant, id).await.unwrap();
+    }
+    assert_eq!(running().await, 0);
+    // The app's state is put back, so the level alone answers.
+    services.usage.enforce(ruum_core::now()).await.unwrap();
+    services.usage = Arc::new(capped);
+    let over = JobService::new(&services);
+    let reason = NotStarted::OverLimit;
+    let no = StartAnswer::No { reason };
+    assert_eq!(over.start(&waiting.run).await.unwrap(), no);
+    let no = AddressAnswer::No { reason };
+    assert_eq!(over.address(&started.run).await.unwrap(), no);
+    assert!(!over.alive(&started.run).await.unwrap());
+    assert_eq!(running().await, 0, "and nothing starts it again");
 }
