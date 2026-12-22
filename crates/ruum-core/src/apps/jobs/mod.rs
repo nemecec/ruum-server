@@ -38,12 +38,13 @@
 //!   skipped, and so is one while the app is suspended.
 //! - **A due time starts at most one run.** A claim whose replica stopped before the start may be
 //!   claimed again; a started run never is, whatever happened to it.
-//! - **A lost run frees its job late.** The lease of a started run outlives its timeout, and the
-//!   core ends the run only [`LOST_GRACE`] after it saw the lease run out, by its own monotonic
-//!   clock. The scheduler of a run that goes on renews the lease within that time, so a jump of the
-//!   database clock does not start a second run beside it. What no lease can stop is code of the app
-//!   that works on after the job's timeout, also when the replica that called it stands still and
-//!   closes nothing: a later run may then overlap with that code, as after every timeout.
+//! - **A lost run frees its job only when its request is past its timeout.** The lease of a started
+//!   run is longer than the connect limit and the timeout together. When the core sees that it ran
+//!   out, it waits as long again by its own monotonic clock ([`OpenRun::lasts`]) before it ends the
+//!   run. So the request is past its timeout then, however the database clock jumped and also when
+//!   the replica that sent it stands still. A scheduler that lives renews the lease meanwhile.
+//!   What no lease can stop is code of the app that works on after the job's timeout: a later run
+//!   may overlap with it.
 //! - **Missed due times are recorded, not piled up**: a due time older than [`START_WINDOW`]
 //!   does not start; the newest one is recorded.
 //! - **The timeout** is the job's `timeout_seconds` (default [`DEFAULT_TIMEOUT`]). The runtime API
@@ -108,9 +109,9 @@ pub const CONNECT_LIMIT: Duration = Duration::from_secs(40);
 pub const LEASE_MARGIN: Duration = Duration::from_secs(60);
 /// What `alive` gives a started run at least, from now on.
 pub const ALIVE_LEASE: Duration = Duration::from_secs(180);
-/// How long the lease of a started run must have run out, by the monotonic clock of the core,
-/// before the run is lost: longer than two tries of `alive` take.
-pub const LOST_GRACE: Duration = Duration::from_secs(150);
+/// The longest lease of a started run, and so the longest wait before a run is lost.
+pub const MAX_LEASE: Duration =
+    Duration::from_secs(CONNECT_LIMIT.as_secs() + MAX_TIMEOUT.as_secs() + LEASE_MARGIN.as_secs());
 /// The life of the `Ruum-User` of a run.
 pub const JOB_USER_TOKEN_SECONDS: i64 = 60;
 /// The most runs one `claim` gives.
@@ -127,6 +128,9 @@ const DISCOVER: u32 = 1000;
 const SYNCS: usize = 50;
 /// The runs that ran out, and the due times skipped because a run goes on.
 const SETTLES: u32 = 200;
+/// The runs that ran out are read up to this many: more than all replicas have at a time, since
+/// the started ones stay in the list while they wait.
+const EXPIRED: u32 = 5000;
 /// How long the upkeep may take.
 const UPKEEP_LIMIT: Duration = Duration::from_secs(5);
 /// How long each read of a round may take, with its wait for a connection: the clock and the queue.
@@ -287,8 +291,8 @@ pub struct AppJobs {
     published: Cursor<TenantId>,
     /// There are new records.
     records: tokio::sync::Notify,
-    /// [`LOST_GRACE`]; tests set it shorter.
-    pub lost_grace: Duration,
+    /// [`MAX_LEASE`]; tests set it shorter.
+    pub longest_wait: Duration,
     /// The started runs whose lease has run out (the run and that lease), and since when this
     /// process knows it.
     lapsed: Mutex<HashMap<(Uuid, i64), tokio::time::Instant>>,
@@ -325,13 +329,13 @@ impl AppJobs {
             claimed: Cursor::new(),
             published: Cursor::new(),
             records: tokio::sync::Notify::new(),
-            lost_grace: LOST_GRACE,
+            longest_wait: MAX_LEASE,
             lapsed: Mutex::default(),
         })
     }
 
-    /// Which of the started runs in `expired` (all that ran out now) did so [`Self::lost_grace`]
-    /// ago or longer. A renewed lease starts the time again.
+    /// Which of the started runs in `expired` (all that ran out now) are lost: this process has
+    /// known for the length of the lease that it ran out. A renewed lease starts the time again.
     fn lost(&self, expired: &[(JobKey, OpenRun)]) -> HashSet<Uuid> {
         let now = tokio::time::Instant::now();
         let mut lapsed = self.lapsed.lock().unwrap_or_else(|e| e.into_inner());
@@ -341,7 +345,7 @@ impl AppJobs {
             let key = (run.id, run.lease);
             let since = before.get(&key).copied().unwrap_or(now);
             lapsed.insert(key, since);
-            if now.duration_since(since) >= self.lost_grace {
+            if now.duration_since(since) >= run.lasts.min(self.longest_wait) {
                 lost.insert(run.id);
             }
         }
@@ -634,16 +638,20 @@ impl JobService {
         self.store()?.sync(tenant, app, id, &jobs).await
     }
 
-    /// Ends the runs whose lease ran out: a started one is lost, after [`LOST_GRACE`]. One that never started goes back
+    /// Ends the runs whose lease ran out: a started one is lost, after its wait
+    /// ([`AppJobs::lost`]). One that never started goes back
     /// into the queue while its due time is young enough and still the newest one.
     async fn settle(&self, now: OffsetDateTime) -> Result<()> {
         let store = self.store()?;
-        let expired = store.expired(SETTLES).await?;
+        let mut expired = store.expired(EXPIRED).await?;
         let lost = self.jobs()?.lost(&expired);
-        for (key, run) in expired {
+        expired.retain(|(_, run)| {
             if run.started && !lost.contains(&run.id) {
-                continue;
+                return false;
             }
+            true
+        });
+        for (key, run) in expired.into_iter().take(SETTLES as usize) {
             let ended = async {
                 let young = now - run.slot <= START_WINDOW;
                 if !run.started && young && store.expire(&key, &run, now, None).await? {
@@ -801,7 +809,7 @@ impl JobService {
     pub async fn address(&self, r: &RunRef) -> Result<AddressAnswer> {
         let no = |reason| Ok(AddressAnswer::No { reason });
         let open = self.store()?.run(&key_of_ref(r), r.run_id).await?;
-        let Some(open) = open.filter(|o| o.started) else {
+        let Some(open) = open.filter(|o| o.started && !o.expired) else {
             return no(NotStarted::NotClaimed);
         };
         let caller = live_caller(r.tenant_id, r.app_id, open.deployment);

@@ -173,7 +173,12 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         b.mark_started(&key, none, LONG).await.unwrap(),
         Marked::NotClaimed
     );
+    assert_eq!(
+        b.run(&key, run).await.unwrap().unwrap().lasts,
+        Duration::ZERO
+    );
     assert_eq!(a.mark_started(&key, run, LONG).await.unwrap(), Marked::Yes);
+    assert_eq!(b.run(&key, run).await.unwrap().unwrap().lasts, LONG);
     assert_eq!(
         b.mark_started(&key, run, LONG).await.unwrap(),
         Marked::NotClaimed
@@ -353,6 +358,15 @@ fn pg(pool: &sqlx::PgPool) -> Pair {
         b: Arc::new(PgJobStore::new(pool.clone())),
         pool: Some(pool.clone()),
     }
+}
+
+/// An app with a live deployment.
+pub(in crate::apps::jobs) async fn pg_live(pool: &sqlx::PgPool) -> (TenantId, NodeId, Uuid) {
+    let (t, u) = pg_tenant(pool).await;
+    let app = pg_app(pool, t, u).await;
+    let deployment = Uuid::now_v7();
+    pg(pool).go_live(t, app, deployment).await;
+    (t, app, deployment)
 }
 
 #[sqlx::test(migrations = "../../migrations")]

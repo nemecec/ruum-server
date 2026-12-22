@@ -39,8 +39,8 @@ const FIVE: time::Duration = time::Duration::minutes(5);
 pub(super) fn turn_on(s: &mut ruum_core::Services) {
     let store = Arc::new(MemoryJobStore::default());
     let mut jobs = AppJobs::new(store, SecretValue::new(TOKEN)).unwrap();
-    // The grace has a test of its own in `apps/jobs/tests.rs`.
-    jobs.lost_grace = Duration::ZERO;
+    // The wait has tests of its own in `apps/jobs/tests.rs`.
+    jobs.longest_wait = Duration::ZERO;
     s.set_app_jobs(jobs);
 }
 

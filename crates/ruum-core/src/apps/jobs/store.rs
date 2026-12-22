@@ -62,6 +62,9 @@ pub struct OpenRun {
     pub expired: bool,
     /// Which lease it has: another number after [`JobStore::renew`] moved its end.
     pub lease: i64,
+    /// From the start of the run to the end of its lease: at least the lease of
+    /// [`JobStore::mark_started`]. Zero for a run that did not start.
+    pub lasts: Duration,
 }
 
 /// A job of a live deployment ([`JobStore::sync`]).
@@ -257,7 +260,7 @@ struct MemRun {
     id: Uuid,
     slot: OffsetDateTime,
     deployment: Uuid,
-    started: bool,
+    started: Option<tokio::time::Instant>,
     until: tokio::time::Instant,
     leases: i64,
 }
@@ -268,9 +271,10 @@ impl MemRun {
             id: self.id,
             slot: self.slot,
             deployment: self.deployment,
-            started: self.started,
+            started: self.started.is_some(),
             expired: self.until <= tokio::time::Instant::now(),
             lease: self.leases,
+            lasts: self.started.map_or(Duration::ZERO, |s| self.until - s),
         }
     }
 }
@@ -470,7 +474,7 @@ impl JobStore for MemoryJobStore {
             id: r.run,
             slot: r.slot,
             deployment: r.due.deployment,
-            started: false,
+            started: None,
             until: tokio::time::Instant::now() + r.lease,
             leases: 0,
         });
@@ -503,11 +507,13 @@ impl JobStore for MemoryJobStore {
     async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked> {
         let mut rows = self.lock();
         let open = rows.jobs.get_mut(key).and_then(|j| j.run.as_mut());
-        let Some(r) = open.filter(|r| r.id == run && !r.started && !r.open().expired) else {
+        let Some(r) = open.filter(|r| r.id == run && r.started.is_none() && !r.open().expired)
+        else {
             return Ok(Marked::NotClaimed);
         };
-        r.started = true;
-        r.until = tokio::time::Instant::now() + lease;
+        let now = tokio::time::Instant::now();
+        r.started = Some(now);
+        r.until = now + lease;
         r.leases += 1;
         Ok(Marked::Yes)
     }
@@ -515,7 +521,7 @@ impl JobStore for MemoryJobStore {
     async fn renew(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool> {
         let mut rows = self.lock();
         let open = rows.jobs.get_mut(key).and_then(|j| j.run.as_mut());
-        let Some(r) = open.filter(|r| r.id == run && r.started) else {
+        let Some(r) = open.filter(|r| r.id == run && r.started.is_some()) else {
             return Ok(false);
         };
         let until = tokio::time::Instant::now() + lease;
@@ -615,7 +621,8 @@ type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 const RUN_COLUMNS: &str = "run_id, run_slot, run_deployment, started_at is not null as started, \
                            lease_until <= clock_timestamp() as expired, \
-                           (extract(epoch from lease_until) * 1000000)::bigint as lease";
+                           (extract(epoch from lease_until) * 1000000)::bigint as lease, \
+                           coalesce(extract(epoch from lease_until - started_at), 0)::float8 as lasts";
 
 const CLEAR_RUN: &str = "run_id = null, run_slot = null, run_deployment = null, \
                          started_at = null, lease_until = null, updated_at = now()";
@@ -699,6 +706,7 @@ fn run_of(row: &PgRow) -> Result<Option<OpenRun>> {
         started: row.try_get("started")?,
         expired: row.try_get("expired")?,
         lease: row.try_get("lease")?,
+        lasts: Duration::try_from_secs_f64(row.try_get("lasts")?).unwrap_or_default(),
     }))
 }
 
@@ -1064,9 +1072,9 @@ impl JobStore for PgJobStore {
             return Ok(Marked::Gone);
         }
         sqlx::query(
-            "update app_jobs set started_at = clock_timestamp(), \
-                    lease_until = clock_timestamp() + make_interval(secs => $5), \
-                    updated_at = now() \
+            "update app_jobs set started_at = c.now, \
+                    lease_until = c.now + make_interval(secs => $5), updated_at = now() \
+             from (select clock_timestamp() as now offset 0) c \
              where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4",
         )
         .bind(key.tenant)
@@ -1286,4 +1294,4 @@ impl JobStore for PgJobStore {
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
-mod tests;
+pub(super) mod tests;
