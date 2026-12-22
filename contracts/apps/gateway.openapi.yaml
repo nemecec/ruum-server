@@ -381,7 +381,7 @@ paths:
         '408':
           description: The body did not end in time.
         '413':
-          description: The screenshot is larger than 5 MiB.
+          description: The screenshot is larger than 5 MiB, or the report is too large (128 KiB while screenshots are not stored).
         '422':
           description: The report is not valid.
         '429':

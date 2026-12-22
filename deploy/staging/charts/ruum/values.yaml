@@ -105,11 +105,12 @@ gateway:
     # crates/ruum-gateway/examples/open_requests.rs): 1.1 MiB an open request whose app and
     # visitor both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 0.02 MiB a silent
     # connection, 64 MiB for the rest (caches, unused connections to apps). A quiet stream
-    # (server-sent events) costs 0.04 MiB. Calculated, not measured: the bodies that the gateway
-    # reads for itself (crates/ruum-gateway/src/own_bodies.rs), 0.3 MiB a telemetry batch, 0.1 MiB a
-    # request for a report session, 11 MiB a report. tests/run.sh checks the sum: change them
-    # together.
-    limits: { memory: 896Mi }
+    # (server-sent events) costs 0.04 MiB. The bodies that the gateway reads for itself
+    # (crates/ruum-gateway/src/own_bodies.rs): 20 MiB a report (measured 16.6,
+    # tests/report_memory.rs) and, calculated, 0.3 MiB a telemetry batch and 0.1 MiB a request
+    # for a report session.
+    # tests/run.sh checks the sum: change them together.
+    limits: { memory: 960Mi }
   # RUUM_GATEWAY_WAKE_HOLD: how long a request waits while its app starts (decision 25: 3 s
   # cold start; a margin for gVisor).
   wakeHoldSeconds: 10

@@ -578,6 +578,7 @@ async fn no_app(gw: &Gateway, app_host: &AppHost, method: &Method) -> Response {
 
 /// Every request of an app origin (see the crate docs).
 pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    let arrived = tokio::time::Instant::now();
     // One host only: two `Host` headers, or an absolute-form target whose authority is not the
     // `Host`, get 400 (the gateway decides on the request it checked; RFC 9112 3.2).
     let mut hosts = req.headers().get_all(header::HOST).iter();
@@ -603,13 +604,15 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         && host::normalize(&raw_host).as_deref() == Some(platform)
     {
         let kind = own_bodies::Kind::of_report_origin(req.uri().path());
-        let Some((req, admitted)) = gw.own_bodies.admit(kind, None, req) else {
+        let Some((req, admitted)) = gw.own_bodies.admit(kind, None, arrived, req) else {
             own_bodies::log_refused(kind);
             return own_bodies::report_busy();
         };
         let resp = reports::platform(&gw, req).await;
         return if admitted.late() {
             own_bodies::report_late()
+        } else if admitted.large() {
+            own_bodies::report_large()
         } else {
             resp
         };
@@ -633,7 +636,7 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if path == telemetry::TELEMETRY_PATH {
         let kind = own_bodies::Kind::Telemetry;
         let app = (site.resolved.tenant_id, site.resolved.app_id.0);
-        let Some((req, admitted)) = gw.own_bodies.admit(kind, Some(app), req) else {
+        let Some((req, admitted)) = gw.own_bodies.admit(kind, Some(app), arrived, req) else {
             own_bodies::log_refused(kind);
             return pages::busy(site.look());
         };

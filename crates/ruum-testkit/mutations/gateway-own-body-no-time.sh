@@ -2,6 +2,6 @@
 # rule: an outsider cannot hold connections with bodies that never end.
 DESCRIPTION="an unfinished telemetry or report body stays for ever"
 FILE="crates/ruum-gateway/src/own_bodies.rs"
-PERL='s/let until = Instant::now\(\) \+ share\.time;/let until = Instant::now() + share.time + Duration::from_secs(3600);/'
+PERL='s/let until = arrived \+ share\.time;/let until = arrived + share.time + Duration::from_secs(3600);/'
 TESTS="-p ruum-gateway --test own_bodies"
 PLACEHOLDER=0
