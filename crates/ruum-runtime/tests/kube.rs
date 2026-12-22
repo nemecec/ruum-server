@@ -3711,6 +3711,56 @@ async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
     );
 }
 
+/// Kimi round 2 of SBX-2: an instance that a server of the release before made keeps `LD_*` and
+/// `PATH` plain in its record. Its next run is as a new instance's: the pod does not have them (so
+/// not its readiness probe), the launch data does. The run after that changes nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_moves_the_loader_settings_of_an_older_record_into_the_launch() {
+    let w = world(false).await;
+    let d = w.driver(Arc::new(MemoryUsage::new()));
+    let id = identity();
+    let mut spec = w.service(id, Some(Duration::from_secs(1)));
+    spec.env.push(EnvVar::plain("LD_PRELOAD", "/app/evil.so"));
+    spec.env.push(EnvVar::plain("MODE", "plain"));
+    let s = d.start(spec).await.unwrap();
+    for run in [2, 3] {
+        wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+        let plain = |w: &World| {
+            let rec: serde_json::Value =
+                serde_json::from_str(w.record(s.id)["data"]["record"].as_str().unwrap()).unwrap();
+            rec["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "LD_PRELOAD" && e["value"] == "/app/evil.so")
+        };
+        if run == 2 {
+            d.make_loader_env_plain(s.id).await.unwrap();
+            assert!(plain(&w), "the record is as the release before made it");
+        }
+        w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+        d.wake(id.tenant, s.id).await.unwrap();
+        assert!(!plain(&w), "run {run}: the value stays plain in the record");
+        let pod_n = ruum_runtime::kube::pod_name(s.id, run);
+        wait_pod_ip(&w, &pod_n).await;
+        let pod = w.fake.pod(NS, &pod_n).unwrap();
+        let env = pod["spec"]["containers"][0]["env"].as_array().unwrap();
+        assert!(env.iter().any(|e| e["name"] == "MODE"));
+        assert!(!env.iter().any(|e| e["name"] == "LD_PRELOAD"), "{env:?}");
+        let (tok, ip) = w.pod_token(&pod_n);
+        let answer = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+        let v: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let given: Vec<_> = v["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e[0] == "LD_PRELOAD")
+            .collect();
+        assert_eq!(given.len(), 1, "run {run}: {given:?}");
+        assert_eq!(given[0][1], "/app/evil.so");
+    }
+}
+
 // ------------------------------------------------------------------- RT-TOKEN
 
 /// The token source of the tests on `d`, with a clock the test moves (milliseconds since the
