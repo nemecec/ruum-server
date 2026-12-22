@@ -76,7 +76,8 @@ fn role_relations((role, content): Access) -> Vec<&'static str> {
 }
 
 /// The tuples of a membership change from `old` to `new` (`None` = not a member): every
-/// relation of `old` that `new` does not have is deleted, every relation of `new` is written.
+/// relation of `old` that `new` does not have is deleted, every relation of `new` is written, also
+/// when `old` has it: the outbox relies on it (`authz::outbox`, `before_newer`).
 pub fn membership(
     t: TenantId,
     u: UserId,

@@ -66,8 +66,8 @@
 //!
 //! [`apply_pending`] takes the oldest due rows of every tenant, not the oldest rows of all. It
 //! sends nothing more for a tenant after [`PASS_TIME`]: the rest of a long row stays due. It passes
-//! over a tenant whose rows another server or a request works on, and tenants with few rows go
-//! first.
+//! over a tenant whose rows another server or a request works on. Each statement for a
+//! tenant has a time limit, so a tenant with very many rows delays only itself.
 //!
 //! Row-level security: [`enqueue`] runs in the caller's transaction, which has set
 //! `ruum.tenant_id`. The functions that take a pool set `ruum.system = 'on'` (worker) or
@@ -279,8 +279,40 @@ impl Key {
     }
 }
 
+/// The part of a key that a row states whole when it touches something of it: a move names the
+/// place, a new role all its relations, a share setting its value. `None` for one relationship.
+fn part_of_state(u: &RelationshipUpdate) -> Option<(Key, bool)> {
+    match Key::of(u) {
+        Key::One(_) => None,
+        key => Some((key, u.relationship().relation == "parent")),
+    }
+}
+
+/// The updates of an older row before those of a newer one. When the newer row states a place, a
+/// role or a setting, nothing that the older one gives of it is right any more, also what the
+/// newer row does not name because a row between the two would have ended it: it is deleted.
+fn before_newer(
+    older: Vec<RelationshipUpdate>,
+    newer: &[RelationshipUpdate],
+) -> Vec<RelationshipUpdate> {
+    let stated: HashSet<(Key, bool)> = newer
+        .iter()
+        .filter(|u| matches!(u, RelationshipUpdate::Touch(_)))
+        .filter_map(part_of_state)
+        .collect();
+    older
+        .into_iter()
+        .map(|u| match part_of_state(&u) {
+            Some(part) if stated.contains(&part) => {
+                RelationshipUpdate::Delete(u.relationship().clone())
+            }
+            _ => u,
+        })
+        .collect()
+}
+
 /// Moves what a row that was tried before still wants to the newest pending row about the same
-/// thing. Of two updates of one relationship the last one counts. A row that was never tried keeps
+/// thing ([`before_newer`]). Of two updates of one relationship the last one counts. A row that was never tried keeps
 /// its updates and its turn: else a later row that the engine refuses would take a good
 /// revocation with it.
 fn settle(pending: &mut [Pending]) {
@@ -296,8 +328,9 @@ fn settle(pending: &mut [Pending]) {
                 }
             }
             pending[i].changed |= !moved.is_empty();
-            for (o, mut all) in moved {
+            for (o, older) in moved {
                 let owner = &mut pending[o];
+                let mut all = before_newer(older, &owner.updates);
                 all.append(&mut owner.updates);
                 owner.updates = last_of_each(all);
                 owner.changed = true;
@@ -744,7 +777,7 @@ async fn owners(
             Ok(Some(rows.iter().map(Pending::read).collect::<Result<_>>()?))
         }
         // query_canceled: the limit of the search. The rollback also ends the setting.
-        Err(Error::Database(sqlx::Error::Database(d))) if d.code().as_deref() == Some("57014") => {
+        Err(e) if is_late(&e) => {
             sqlx::query("rollback to savepoint ruum_owners")
                 .execute(&mut *conn)
                 .await?;
@@ -762,6 +795,11 @@ enum End {
     Applied,
     /// Tried in this pass: the reason that it waits.
     Waits(String),
+}
+
+/// Whether the time of a statement was over (`statement_timeout`).
+fn is_late(e: &Error) -> bool {
+    matches!(e, Error::Database(sqlx::Error::Database(d)) if d.code().as_deref() == Some("57014"))
 }
 
 /// Whether to wait for the rows of a tenant that another transaction works on.
@@ -1226,35 +1264,64 @@ async fn apply_pending_within(
     sqlx::query("set local ruum.system = 'on'")
         .execute(&mut *tx)
         .await?;
-    // The newest of the oldest `limit` due rows of each tenant.
-    let heads: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
-        "select tenant_id, max(id) from \
-         (select tenant_id, id, row_number() over (partition by tenant_id order by id) as n \
-          from authz_outbox where applied_at is null \
-          and (retry_at is null or retry_at <= now())) p \
-         where n <= $1 group by tenant_id order by count(*), min(id)",
+    // The tenants with pending rows, from one to the next in the index `authz_outbox_due_idx`: the
+    // number of their rows does not count. In a random order, so nobody is always the last one.
+    let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "with recursive t(id) as ( \
+             (select tenant_id from authz_outbox where applied_at is null \
+              order by tenant_id limit 1) \
+             union all \
+             select (select o.tenant_id from authz_outbox o where o.applied_at is null \
+                     and o.tenant_id > t.id order by o.tenant_id limit 1) \
+             from t where t.id is not null) \
+         select id from t where id is not null order by random()",
     )
-    .bind(limit)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
 
     let mut applied = 0usize;
-    for (tenant, last) in heads {
+    for tenant in tenants {
         let tenant = TenantId(tenant);
+        // The row for a failure that is not of one row.
+        let mut last = 0;
         let res = async {
             let mut tx = pool.begin().await?;
             set_tenant(&mut tx, tenant).await?;
+            // No statement for one tenant takes longer, however many rows it has: then its pass
+            // fails, and the next tenant goes.
+            sqlx::query("select set_config('statement_timeout', $1, true)")
+                .bind(format!("{}ms", PASS_TIME.as_millis()))
+                .execute(&mut *tx)
+                .await?;
+            // The newest of the oldest `limit` due rows.
+            let newest: Option<i64> = sqlx::query_scalar(
+                "select max(id) from (select id from authz_outbox where tenant_id = $1 \
+                 and applied_at is null and (retry_at is null or retry_at <= now()) \
+                 order by id limit $2) p",
+            )
+            .bind(tenant.0)
+            .bind(limit)
+            .fetch_one(&mut *tx)
+            .await?;
+            let Some(newest) = newest else {
+                return Ok(None);
+            };
+            last = newest;
             let done = apply_rows(&mut tx, authz, tenant, last, time, Locked::Leave).await?;
             tx.commit().await?;
-            Ok::<_, ApplyFailure>(done)
+            Ok::<_, ApplyFailure>(Some(done))
         }
         .await;
         match res {
-            Ok(done) => {
+            Ok(None) => {}
+            Ok(Some(done)) => {
                 log_refused(tenant, &done);
                 applied += done.rows;
             }
+            Err(f) if is_late(&f.error) => tracing::error!(
+                %tenant, "the authz outbox rows of a tenant take too long; its pass was skipped"
+            ),
             // Another server or a request works on this tenant.
             Err(f) if is_locked(&f.error) => {}
             Err(f) => note_failure(pool, tenant, last, &f).await,
@@ -2303,6 +2370,107 @@ mod tests {
         assert!(!sees(&authz.inner, "late", "u").await);
     }
 
+    /// Kimi's TREE1-SETTLE-1: of three moves and three roles the first one waits after a refusal,
+    /// and a pass finds only the newest one as the owner. The middle one goes on its own later.
+    /// Nothing of the first one is left at the end.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_row_between_leaves_nothing_of_an_older_one(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        let start = [
+            parent("n", "p0"),
+            viewer("p1", "u"),
+            tenant_rel("guest", "m"),
+        ];
+        put(&pool, t, &start).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        let member = tenant_rel("member", "m");
+        let role = |r: &str| tenant_rel(r, "m");
+        let steps = [
+            vec![
+                off(parent("n", "p0")),
+                parent("n", "p1"),
+                off(role("guest")),
+                member.clone(),
+                role("content_editor"),
+            ],
+            vec![
+                off(parent("n", "p1")),
+                parent("n", "p2"),
+                off(role("content_editor")),
+                member.clone(),
+                role("content_commenter"),
+            ],
+            vec![
+                off(parent("n", "p2")),
+                parent("n", "p3"),
+                off(role("content_commenter")),
+                member,
+                role("content_viewer"),
+            ],
+        ];
+        *authz.not.lock().unwrap() = Some((":".into(), Answer::RefuseAll));
+        let first = put(&pool, t, &steps[0]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        authz.heal();
+        for step in &steps[1..] {
+            put(&pool, t, step).await;
+        }
+        retry_in(&pool, t, first, None).await;
+        apply_after_commit(&pool, &authz, t, &[first]).await;
+        assert!(!sees(&authz.inner, "n", "u").await);
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 1).await.unwrap();
+            assert!(!sees(&authz.inner, "n", "u").await);
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let of = |kind: &'static str, id: &'static str| {
+            let authz = &authz;
+            async move {
+                let all = authz.inner.read(&ObjectRef::new(kind, id)).await.unwrap();
+                all.iter().map(|r| r.to_string()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(of("node", "n").await, ["node:n#parent@node:p3"]);
+        assert_eq!(
+            of("tenant", "t").await,
+            ["tenant:t#content_viewer@user:m", "tenant:t#member@user:m"]
+        );
+    }
+
+    /// Kimi's TREE1-RELIABILITY-2: many pending rows of one tenant, and one that was tried before,
+    /// do not keep the revocation of another tenant.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_large_backlog_delays_only_its_tenant(pool: PgPool) {
+        let (large, other) = (tenant(&pool).await, tenant(&pool).await);
+        let authz = Picky::new("node:late", Answer::Refuse);
+        put(&pool, other, &[viewer("n", "u")]).await;
+        put(&pool, large, &[viewer("late", "u")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        let same = serde_json::to_value([viewer("late", "u"), viewer("many", "u")]).unwrap();
+        let mut tx = ttx(&pool, large).await;
+        sqlx::query(
+            "insert into authz_outbox (tenant_id, updates) \
+             select $1, $2 from generate_series(1, 30000)",
+        )
+        .bind(large.0)
+        .bind(same)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        put(&pool, other, &[off(viewer("n", "u"))]).await;
+        all_due(&pool, large).await;
+        let started = Instant::now();
+        apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(!sees(&authz.inner, "n", "u").await);
+        assert!(took < PASS_TIME + OWNERS_TIME, "{took:?}");
+    }
+
     /// The database and [`key_name`] make the same names.
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_database_names_keys_as_we_do(pool: PgPool) {
@@ -2547,13 +2715,16 @@ mod tests {
         assert!(!rows[0].changed && !rows[1].changed && !rows[1].tried);
         // The step up to "can edit" takes the membership too: without the row's limit it would
         // mean "manages everything". The next move also leaves the first place.
-        let up = [off(limit), tenant_rel("content_editor", "m")];
+        let up = [
+            off(limit),
+            tenant_rel("member", "m"),
+            tenant_rel("content_editor", "m"),
+        ];
         let next = [off(parent("n", "p1")), parent("n", "p2")];
         let mut rows = [row(1, &old, true), row(2, &up, false), row(3, &next, false)];
         settle(&mut rows);
         assert_eq!(rows[0].updates, [viewer("n1", "u")]);
-        assert_eq!(rows[1].updates[0], tenant_rel("member", "m"));
-        assert_eq!(rows[1].updates[1..], up);
+        assert_eq!(rows[1].updates, up);
         assert_eq!(rows[2].updates[0], off(parent("n", "p0")));
         assert_eq!(rows[2].updates[1..], next);
         assert!(rows.iter().all(|r| r.changed && r.tried));

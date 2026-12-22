@@ -15,7 +15,9 @@
 //! that it saw, and a change that the engine does not have yet is never undone.
 
 use super::postgres::{load, lock_tree};
-use crate::authz::{Authz, ObjectRef, Relationship, RelationshipUpdate, Role, outbox, tuples};
+use crate::authz::{
+    Authz, ObjectRef, Relationship, RelationshipUpdate, Role, SubjectRef, outbox, tuples,
+};
 use crate::error::{Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::journal::postgres::begin_tenant;
@@ -131,7 +133,7 @@ async fn node(
         authz,
         tenant,
         ObjectRef::node(node),
-        updates,
+        (updates.clone(), updates),
         apply,
         report,
     )
@@ -180,10 +182,25 @@ async fn members(
             .cloned()
             .map(RelationshipUpdate::Touch),
     );
+    // The row for the outbox states the whole role of each person that it touches, as every row
+    // about a role does (`authz::outbox`, `before_newer`). The report has the differences only.
+    let people: HashSet<&SubjectRef> = updates.iter().map(|u| &u.relationship().subject).collect();
+    let whole = updates
+        .iter()
+        .filter(|u| matches!(u, RelationshipUpdate::Delete(_)))
+        .cloned()
+        .chain(
+            want.iter()
+                .filter(|r| people.contains(&r.subject))
+                .cloned()
+                .map(RelationshipUpdate::Touch),
+        )
+        .collect();
+    let updates = (updates, whole);
     finish(tx, pool, authz, tenant, object, updates, apply, report).await
 }
 
-/// Records a difference and, with `apply`, writes it through the outbox in `tx`.
+/// Records a difference and, with `apply`, writes the second list through the outbox in `tx`.
 #[allow(clippy::too_many_arguments)]
 async fn finish(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
@@ -191,7 +208,7 @@ async fn finish(
     authz: &dyn Authz,
     tenant: TenantId,
     object: ObjectRef,
-    updates: Vec<RelationshipUpdate>,
+    (updates, whole): (Vec<RelationshipUpdate>, Vec<RelationshipUpdate>),
     apply: bool,
     report: &mut Report,
 ) -> Result<()> {
@@ -199,7 +216,7 @@ async fn finish(
         return Ok(());
     }
     if apply {
-        let id = outbox::enqueue(&mut tx, tenant, &updates).await?;
+        let id = outbox::enqueue(&mut tx, tenant, &whole).await?;
         tx.commit().await?;
         outbox::apply_after_commit(pool, authz, tenant, &[id]).await;
     }

@@ -111,8 +111,8 @@ How wave B uses it:
   place at once and reaches the new one after the repair; it waits only when the old place is what
   keeps those editors from sharing.
 - **Turns.** One round of the worker gives each tenant about 5 seconds, also inside a long row, then
-  the next one goes. Tenants with few rows go first, and a tenant that another server works on is
-  passed over.
+  the next one goes. A tenant that another server works on is passed over, and
+  each statement for a tenant has a time limit, so very many rows delay only their own tenant.
 - **Alerts.** The log has an error for each refusal ("the engine refused an authz outbox row") and
   one each minute while the oldest pending row is older than 5 minutes ("permission changes wait
   in the authz outbox"). After the cause is gone, `update authz_outbox set retry_at = null where
