@@ -307,6 +307,16 @@ until_file "$BOXHOME/started" && ok "control: the command had started" || bad "c
 for _ in $(seq 1 50); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
 has "$(box "$K" --status 2>&1)" "ended 143" "a call that ends right when its command starts stops it"
 
+# The signal comes after the run file is written and before the command is there: it is passed on.
+mkdir -p "$TMP/box2"; cp "$TMP/box"/{run,runid,sweep}.sh "$TMP/box2/"
+sed 's#^    write(runfile, run)$#&\n    time.sleep(2)#' "$TMP/box/supervise.py" >"$TMP/box2/supervise.py"
+cmp -s "$TMP/box/supervise.py" "$TMP/box2/supervise.py" && bad "control: supervise.py is not slowed down"
+rm -f "$BOXHOME/finished"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box2/run.sh" "$K" "$TMP/tree" --detach -- bash -c 'sleep 5; touch "$HOME/finished"' >/dev/null 2>&1
+box "$K" --kill >/dev/null 2>&1
+has "$(box "$K" --status 2>&1)" "ended 143" "a signal that comes before the command is there still stops it"
+[[ ! -e "$BOXHOME/finished" ]] && ok "... at once" || bad "the command ran to its end"
+
 echo "== what a run leaves in Docker"
 rm -f "$FAKE"/container.* "$FAKE"/network.* "$FAKE"/volume.*
 printf 'run=\nname=pg-other\nagent=agent\n' >"$FAKE/container.pg-other"
@@ -354,12 +364,29 @@ box "$K" "$TMP/tree" -- bash -c "$HIDE" 4 >/dev/null 2>&1
 for _ in $(seq 1 100); do [[ -e "$FAKE/container.hidden" ]] || break; sleep 0.1; done
 [[ ! -e "$FAKE/container.hidden" ]] && ok "the run removes its things when its last process ends by itself" || bad "the container stays after the last process"
 sleep 0.5
-# A process that ignores SIGTERM and starts another one.
+# A hidden process that ignores SIGTERM.
 box "$K" "$TMP/tree" -- bash -c 'setsid env -u BUILDBOX_RUN bash -c "trap : TERM; echo \$\$ >\"\$HOME/stubborn\"; while :; do sleep 1; done" >/dev/null 2>&1 & until [[ -s "$HOME/stubborn" ]]; do sleep 0.1; done' >/dev/null 2>&1
 box "$K" --kill >/dev/null 2>&1
 kill -0 "$(cat "$BOXHOME/stubborn")" 2>/dev/null && bad "--kill left a process that ignores SIGTERM" || ok "--kill ends a hidden process that ignores SIGTERM"
 rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc" 0 "... and the name is free"
+# A process that not even SIGKILL ends (it waits in the kernel): a server part whose kill never
+# signals the hidden process stands for it.
+sed 's#^action=$1 name=$2$#&\nkill() { local a b=(); for a in "$@"; do [[ $a == "$(cat "$HOME/hidden")" ]] || b+=("$a"); done; [[ ${\#b[@]} -lt 2 ]] || builtin kill "${b[@]}"; }#; s#seq 1 50); do busy#seq 1 5); do busy#; s#seq 1 100); do busy#seq 1 5); do busy#' "$TMP/box/run.sh" >"$TMP/box/unkillable.sh"
+unkillable() { env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/unkillable.sh" "$@" 2>&1; }
+rm -f "$BOXHOME/hidden"
+box "$K" "$TMP/tree" -- bash -c "$HIDE" 51 >/dev/null 2>&1
+rc=0; out="$(unkillable "$K" --kill)" || rc=$?
+is "$rc" 75 "--kill fails when a process does not end"
+has "$out" "$(cat "$BOXHOME/hidden") " "... and names it"
+rc=0; unkillable "$K" --stop >/dev/null || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" 75:over "--stop deletes nothing under it"
+kill -0 "$(cat "$BOXHOME/hidden")" 2>/dev/null && [[ -e "$FAKE/container.hidden" ]] && ok "control: the process and its container are still there" || bad "control: the process has ended"
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "... and the name stays taken"
+box "$K" --kill >/dev/null 2>&1
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 0 "... until the process can end"
 [[ ! -e "$FAKE/container.kept" ]] && ok "the container of the ended process goes with the next run" || bad "the container of the ended process stays"
 sleep 0.3
 
