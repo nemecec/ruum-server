@@ -53,6 +53,7 @@ pub mod deployments;
 pub mod domains;
 pub mod image_gc;
 pub mod image_heal;
+pub mod jobs;
 pub mod key_files;
 pub mod limits;
 pub mod roles;
@@ -632,6 +633,9 @@ pub struct AppService {
     pub(crate) api_key_touches: apis::LastUsedThrottle,
     /// Runtime switch for custom domains (card W-5; initialized from `config.custom_domains.enabled`).
     custom_domains_enabled: std::sync::atomic::AtomicBool,
+    /// The server runs scheduled jobs (card R-5); without it a manifest with `jobs` is
+    /// `runtime_not_ready`.
+    jobs_enabled: std::sync::atomic::AtomicBool,
     /// The DNS resolver used by the custom-domain verifier (card W-5).
     domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
@@ -745,6 +749,7 @@ impl AppService {
             secrets: std::sync::RwLock::new(None),
             api_key_touches: apis::LastUsedThrottle::default(),
             custom_domains_enabled,
+            jobs_enabled: std::sync::atomic::AtomicBool::new(false),
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
             )),
@@ -795,6 +800,18 @@ impl AppService {
     pub fn set_custom_domains_enabled(&self, enabled: bool) {
         self.custom_domains_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the server runs scheduled jobs (card R-5).
+    pub fn jobs_enabled(&self) -> bool {
+        self.jobs_enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Accepts manifests with `jobs` (card R-5): set together with [`crate::Services::app_jobs`]
+    /// ([`crate::Services::set_app_jobs`]).
+    pub(crate) fn enable_jobs(&self) {
+        self.jobs_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sets the [`domains::resolver::DomainResolver`] used by the custom-domain verifier.

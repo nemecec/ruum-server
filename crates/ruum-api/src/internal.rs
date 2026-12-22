@@ -42,7 +42,10 @@
 //!   share (it decides no access; at most 16 lookups at a time). A server with
 //!   `RUUM_PEER_TENANT_BIND` (card RT-SEC, backlog T-275) serves it only on that listener of its
 //!   own ([`peer_tenant_router`]), which the network policy lets only the runtime API reach, and
-//!   not here ([`router_without_peer_tenant`]). **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
+//!   not here ([`router_without_peer_tenant`]). The routes of the job scheduler
+//!   (`jobs/claim`, `jobs/start`, `jobs/alive`, `jobs/done`, card R-5) act for no app's token:
+//!   they take the scheduler's own credential (`ruum_core::apps::jobs`), and refuse every request
+//!   when the core has none. **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
 //!   it with the workload key, and the caller comes only from that token (`401` without one, or
 //!   when the body names another caller). So the gateway, the edge or another pod that reaches
@@ -229,6 +232,7 @@ fn routes(app: AppState, config: TlsAskConfig, peer_tenant: bool) -> Router {
             lookups: Arc::new(tokio::sync::Semaphore::new(ASK_LOOKUPS)),
         })
         .merge(gateway::router(app.clone()))
+        .merge(jobs::router(&app))
         .merge(runtime::routes(app, peer_tenant))
 }
 
@@ -1715,6 +1719,97 @@ pub mod runtime {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime binding token", &e),
         }
+    }
+}
+
+/// The routes of the job scheduler in the runtime API (card R-5; `ruum_core::apps::jobs`).
+mod jobs {
+    use crate::state::AppState;
+    use axum::Router;
+    use axum::extract::{Json, Request, State};
+    use axum::http::{StatusCode, header};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use ruum_core::apps::jobs::JobService;
+    use ruum_core::apps::jobs::wire::{
+        ALIVE, CLAIM, ClaimAnswer, ClaimQuery, DONE, RunDone, RunRef, START,
+    };
+    use ruum_core::apps::runtime_api::wire::PREFIX;
+
+    /// At most this many `claim` requests at a time in a process (each reads every app with
+    /// jobs); more answer `503`, and the scheduler asks again in its next round.
+    const CLAIMS: usize = 2;
+    static CLAIM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CLAIMS);
+
+    pub fn router(app: &AppState) -> Router {
+        let svc = JobService::new(&app.services);
+        Router::new()
+            .route(&format!("{PREFIX}{CLAIM}"), post(claim))
+            .route(&format!("{PREFIX}{START}"), post(start))
+            .route(&format!("{PREFIX}{ALIVE}"), post(alive))
+            .route(&format!("{PREFIX}{DONE}"), post(done))
+            // Before the body is read: nothing of a request without the credential is.
+            .layer(axum::middleware::from_fn_with_state(svc.clone(), admitted))
+            .with_state(svc)
+    }
+
+    /// Exactly one `Authorization: Bearer` with the scheduler's credential, else `401`.
+    async fn admitted(State(s): State<JobService>, req: Request, next: Next) -> Response {
+        let mut all = req.headers().get_all(header::AUTHORIZATION).iter();
+        let ok = match (all.next(), all.next()) {
+            (Some(v), None) => {
+                v.to_str()
+                    .ok()
+                    .and_then(|v| v.split_once(' '))
+                    .is_some_and(|(scheme, t)| {
+                        scheme.eq_ignore_ascii_case("bearer") && s.admits(t.trim())
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "job_route_refused",
+                "a request to the job scheduler's routes had no valid credential"
+            );
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        next.run(req).await
+    }
+
+    fn answer<T: serde::Serialize>(what: &str, r: ruum_core::Result<T>) -> Response {
+        match r {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => {
+                tracing::error!(target: "ruum::jobs", error = %e, "{what} failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
+    async fn claim(State(s): State<JobService>, Json(q): Json<ClaimQuery>) -> Response {
+        let Ok(_slot) = CLAIM_SLOTS.try_acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let runs = s.claim(q.limit, ruum_core::now()).await;
+        answer(
+            "the claim of due jobs",
+            runs.map(|runs| ClaimAnswer { runs }),
+        )
+    }
+
+    async fn start(State(s): State<JobService>, Json(r): Json<RunRef>) -> Response {
+        answer("the start of a job", s.start(&r).await)
+    }
+
+    async fn alive(State(s): State<JobService>, Json(r): Json<RunRef>) -> Response {
+        answer("the sandbox of a job", s.alive(&r).await)
+    }
+
+    async fn done(State(s): State<JobService>, Json(d): Json<RunDone>) -> Response {
+        answer("the end of a job", s.done(&d).await)
     }
 }
 

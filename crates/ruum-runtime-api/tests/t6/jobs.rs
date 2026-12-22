@@ -1,0 +1,751 @@
+//! Card R-5: the job scheduler against the in-memory core. A due job is one `POST` to its path in
+//! the live sandbox with a `Ruum-User` of the app itself; one run at a time, one run per due
+//! time over all replicas, the timeout, no runs of previews, replaced deployments, trashed or
+//! suspended apps, and one record in the app's logs for each due time.
+
+use super::cold::{cold_world, image, scaled_to_zero};
+use super::support::*;
+use async_trait::async_trait;
+use ruum_core::apps::jobs::store::{JobKey, JobStore, MemoryJobStore, NewRun};
+use ruum_core::apps::jobs::wire::{
+    CLAIM, DONE, DoneAnswer, JobRun, NotStarted, RunDone, RunRef, START, StartAnswer,
+};
+use ruum_core::apps::jobs::{AppJobs, JobService, TENANT_RUNS};
+use ruum_core::apps::runtime_tokens::verify_user;
+use ruum_core::apps::store::{
+    Archive, DeploymentSource, DeploymentState, Environment as RecordEnv, NewDeployment,
+};
+use ruum_core::runtime::{Environment, SecretValue, WorkloadIdentity};
+use ruum_core::telemetry::query::LogQuery;
+use ruum_core::telemetry::{
+    ATTR_DUE, ATTR_JOB, ATTR_OUTCOME, ATTR_REASON, ATTR_RUN, ATTR_STATUS, LogOrigin, StoredValue,
+};
+use ruum_runtime_api::core_api::{CoreError, CoreResult};
+use ruum_runtime_api::limits::Caps;
+use ruum_runtime_api::scheduler::{HttpJobCore, JobCore, Scheduler, Settings};
+use ruum_testkit::gateway::{Env, RuntimeApiWorld};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+const TOKEN: &str = "t6-scheduler-credential-0123456789abcdef";
+const FIVE: time::Duration = time::Duration::minutes(5);
+
+pub(super) fn turn_on(s: &mut ruum_core::Services) {
+    let store = Arc::new(MemoryJobStore::default());
+    s.set_app_jobs(AppJobs::new(store, SecretValue::new(TOKEN)).unwrap());
+}
+
+async fn world() -> World {
+    let tweak: Tweak = Arc::new(turn_on);
+    World::with_services(Opts::default(), Some(tweak))
+        .await
+        .unwrap()
+}
+
+/// The core's service with a clock that the test sets.
+struct Clocked {
+    svc: JobService,
+    now: Mutex<OffsetDateTime>,
+}
+
+fn core<T>(r: ruum_core::Result<T>) -> CoreResult<T> {
+    r.map_err(|e| CoreError(e.to_string()))
+}
+
+#[async_trait]
+impl JobCore for Clocked {
+    async fn claim(&self, limit: u32) -> CoreResult<Vec<JobRun>> {
+        let now = *self.now.lock().unwrap();
+        core(self.svc.claim(limit, now).await)
+    }
+    async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer> {
+        core(self.svc.start(r).await)
+    }
+    async fn alive(&self, r: &RunRef) -> CoreResult<bool> {
+        core(self.svc.alive(r).await)
+    }
+    async fn done(&self, d: &RunDone) -> CoreResult<DoneAnswer> {
+        core(self.svc.done(d).await)
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        poll: Duration::from_millis(50),
+        wake_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(5),
+        ..Settings::default()
+    }
+}
+
+struct Scene {
+    core: Arc<Clocked>,
+    scheduler: Arc<Scheduler>,
+}
+
+impl Scene {
+    fn new(w: &World) -> Self {
+        Self::with(w, settings())
+    }
+
+    fn with(w: &World, settings: Settings) -> Self {
+        let core = Arc::new(Clocked {
+            svc: JobService::new(&w.state.services),
+            now: Mutex::new(ruum_core::now()),
+        });
+        let scheduler = Scheduler::new(w.rt.clone(), core.clone(), settings);
+        Self { core, scheduler }
+    }
+
+    /// One round at `now`, and the end of its runs. How many runs it claimed.
+    async fn round_at(&self, now: OffsetDateTime) -> usize {
+        let tasks = self.begin_at(now).await;
+        let n = tasks.len();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        n
+    }
+
+    async fn begin_at(&self, now: OffsetDateTime) -> Vec<tokio::task::JoinHandle<()>> {
+        *self.core.now.lock().unwrap() = now;
+        self.scheduler.round().await.unwrap()
+    }
+}
+
+/// The next due time of `*/5 * * * *` (the deployments of a test go live now).
+fn next_slot() -> OffsetDateTime {
+    let now = ruum_core::now().unix_timestamp();
+    OffsetDateTime::from_unix_timestamp(now - now.rem_euclid(300) + 300).unwrap()
+}
+
+fn every_five(path: &str, timeout: u64) -> Value {
+    json!({ "schedule": "*/5 * * * *", "path": path, "timeout_seconds": timeout })
+}
+
+/// Makes a sandbox deployment with `jobs`; a live one replaces the app's live deployment.
+async fn deploy(w: &World, seed: &AppSeed, jobs: Value, env: RecordEnv) -> Uuid {
+    let id = Uuid::now_v7();
+    let d = NewDeployment {
+        image_digest: None,
+        id,
+        app_node_id: seed.app,
+        environment: env,
+        state: match env {
+            RecordEnv::Live => DeploymentState::Live,
+            RecordEnv::Preview => DeploymentState::Ready,
+        },
+        short_id: ruum_core::apps::slugs::short_id(),
+        label: None,
+        draft: None,
+        new_chunks: Vec::new(),
+        source: DeploymentSource {
+            kind: "folder".into(),
+            node_id: None,
+            version_id: None,
+            files: Some(Vec::new()),
+        },
+        archive: Archive {
+            content_hash: [7u8; 32],
+            size: 1,
+            chunks: Vec::new(),
+        },
+        manifest: Some(json!({ "runtime": "node22", "start": "node s.js", "jobs": jobs })),
+        stages: json!([]),
+        migrations: json!([]),
+        published_from: None,
+        expires_at: None,
+    };
+    let ctx = World::ctx(seed.tenant, seed.owner);
+    let store = w.state.services.apps.store();
+    store.insert_deployment(&ctx, d).await.unwrap();
+    id
+}
+
+/// An app that records the heads of its requests and answers `status` after `delay`.
+#[derive(Clone)]
+struct App {
+    url: String,
+    heads: Arc<Mutex<Vec<String>>>,
+    /// Requests whose connection was closed before the answer.
+    cut: Arc<AtomicUsize>,
+}
+
+impl App {
+    async fn listen(status: u16, delay: Duration) -> Self {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = App {
+            url: format!("http://{}", l.local_addr().unwrap()),
+            heads: Arc::default(),
+            cut: Arc::default(),
+        };
+        let me = app.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let me = me.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match s.read_u8().await {
+                            Ok(b) => head.push(b),
+                            Err(_) => return,
+                        }
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    me.heads.lock().unwrap().push(head);
+                    let mut rest = [0u8; 1];
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        _ = s.read(&mut rest) => {
+                            me.cut.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\
+                         Connection: close\r\n\r\nok"
+                    );
+                    let _ = s.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        app
+    }
+
+    fn hits(&self) -> usize {
+        self.heads.lock().unwrap().len()
+    }
+
+    async fn until_hits(&self, n: usize) {
+        for _ in 0..200 {
+            if self.hits() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the app got {} of {n} requests", self.hits());
+    }
+}
+
+/// A seeded app with `jobs` whose sandbox is `app`.
+async fn app_with_jobs(w: &World, tenant: &str, slug: &str, app: &App, jobs: Value) -> AppSeed {
+    let a = w.seed_app(tenant, slug, &[]).await.unwrap();
+    w.set_upstream(&a, &app.url).await.unwrap();
+    let mut seed = w.seed(&a).unwrap();
+    seed.live = deploy(w, &seed, jobs, RecordEnv::Live).await;
+    seed
+}
+
+fn text(v: Option<&StoredValue>) -> Option<String> {
+    v.map(|v| match v {
+        StoredValue::Text(s) => s.clone(),
+        StoredValue::Int(n) => n.to_string(),
+        other => panic!("{other:?}"),
+    })
+}
+
+/// The records of jobs in the app's logs, as its owner reads them, sorted by due time:
+/// `job outcome [reason|status]`.
+async fn records(w: &World, seed: &AppSeed) -> Vec<String> {
+    let ctx = World::ctx(seed.tenant, seed.owner);
+    let logs = w
+        .state
+        .services
+        .telemetry
+        .search_logs(&w.state.services, &ctx, seed.app, LogQuery::default())
+        .await
+        .unwrap();
+    let mut all: Vec<(Option<String>, String)> = logs
+        .items
+        .iter()
+        .filter(|l| l.origin == LogOrigin::Platform && l.fields.contains_key(ATTR_JOB))
+        .map(|l| {
+            let f = |k: &str| text(l.fields.get(k));
+            let mut s = format!("{} {}", f(ATTR_JOB).unwrap(), f(ATTR_OUTCOME).unwrap());
+            if let Some(more) = f(ATTR_REASON).or(f(ATTR_STATUS)) {
+                s = format!("{s} {more}");
+            }
+            let ran = !s.contains("skipped") && !s.contains("missed");
+            assert_eq!(f(ATTR_RUN).is_some(), ran, "{s}");
+            (f(ATTR_DUE), s)
+        })
+        .collect();
+    all.sort();
+    all.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Done when: the path is called through the platform with an app-actor user token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_due_job_is_one_post_with_a_token_of_the_app_itself() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "nightly": every_five("/jobs/nightly", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let s = Scene::new(&w);
+    let slot = next_slot();
+
+    // Not due yet: the last due time was before the deployment went live.
+    assert_eq!(s.round_at(slot - time::Duration::seconds(1)).await, 0);
+    assert_eq!(s.round_at(slot).await, 1);
+    // The same due time does not come back.
+    assert_eq!(s.round_at(slot + time::Duration::minutes(4)).await, 0);
+    assert_eq!(app.hits(), 1);
+
+    let head = app.heads.lock().unwrap()[0].clone();
+    assert!(
+        head.starts_with("POST /jobs/nightly HTTP/1.1\r\n"),
+        "{head}"
+    );
+    let headers: Vec<(String, String)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(": "))
+        .map(|(n, v)| (n.to_ascii_lowercase(), v.to_owned()))
+        .collect();
+    let mut names: Vec<&str> = headers.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "accept",
+            "content-length",
+            "host",
+            "ruum-request-id",
+            "ruum-user",
+            "traceparent"
+        ]
+    );
+    assert!(!head.contains(TOKEN));
+    let user = &headers.iter().find(|(n, _)| n == "ruum-user").unwrap().1;
+    let t = verify_user(user, &w.rt.user_keys, ISSUER).unwrap();
+    let me = format!("app:{}", seed.app.0);
+    assert_eq!((t.aud, t.sub, t.actor), (me.clone(), me, "app".to_owned()));
+    assert_eq!((t.env.as_str(), t.tenant.as_str()), ("live", "acme"));
+    assert_eq!((t.on_behalf_of, t.chain), (None, vec![]));
+
+    assert_eq!(records(&w, &seed).await, ["nightly succeeded 200"]);
+    // The next one runs again.
+    assert_eq!(s.round_at(slot + FIVE).await, 1);
+    assert_eq!(app.hits(), 2);
+}
+
+/// Done when: with two runtime API replicas a due run starts exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_replicas_start_a_due_run_once() {
+    let w = world().await;
+    let app = App::listen(204, Duration::from_millis(30)).await;
+    let jobs = json!({ "a": every_five("/a", 30), "b": every_five("/b", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (one, two) = (Scene::new(&w), Scene::new(&w));
+    let slot = next_slot();
+    for i in 0..5 {
+        let now = slot + FIVE * i;
+        let (a, b, c) = tokio::join!(one.round_at(now), two.round_at(now), two.round_at(now));
+        assert_eq!(a + b + c, 2, "round {i}");
+    }
+    assert_eq!(app.hits(), 10);
+    assert_eq!(records(&w, &seed).await.len(), 10);
+}
+
+/// Done when: one run at a time per job; due times while it goes on are skipped. Another job of
+/// the app is not held up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_goes_on_skips_the_next_due_time() {
+    let w = world().await;
+    let app = App::listen(200, Duration::from_millis(1500)).await;
+    // `other` is due once, together with the second due time of `slow` here.
+    let slot = next_slot() + FIVE;
+    let both = slot + FIVE;
+    let once = format!("{} {} * * *", both.minute(), both.hour());
+    let jobs = json!({
+        "slow": every_five("/slow", 30),
+        "other": { "schedule": once, "path": "/other" },
+    });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (one, two) = (Scene::new(&w), Scene::new(&w));
+    let first = one.begin_at(slot).await;
+    assert_eq!(first.len(), 1);
+    app.until_hits(1).await;
+    let second = two.begin_at(both).await;
+    assert_eq!(second.len(), 1, "only the other job starts");
+    for t in first.into_iter().chain(second) {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        two.round_at(both).await,
+        0,
+        "a skipped due time does not come back"
+    );
+    assert_eq!(two.round_at(both + FIVE).await, 1);
+    let slow: Vec<String> = records(&w, &seed)
+        .await
+        .into_iter()
+        .filter(|r| r.starts_with("slow"))
+        .collect();
+    assert_eq!(
+        slow,
+        [
+            "slow succeeded 200",
+            "slow skipped still_running",
+            "slow succeeded 200"
+        ]
+    );
+    assert_eq!(app.hits(), 3);
+}
+
+/// Done when: the timeout. The connection is closed, and the job goes on with its next due time.
+/// A failing answer, a redirect and no answer are failures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeouts_and_failures_are_recorded() {
+    let w = world().await;
+    let hangs = App::listen(200, Duration::from_secs(60)).await;
+    let seed = app_with_jobs(&w, "acme", "a", &hangs, json!({ "j": every_five("/j", 1) })).await;
+    let fails = App::listen(500, Duration::ZERO).await;
+    let f = app_with_jobs(&w, "acme", "b", &fails, json!({ "j": every_five("/j", 5) })).await;
+    let moved = App::listen(307, Duration::ZERO).await;
+    let m = app_with_jobs(&w, "acme", "c", &moved, json!({ "j": every_five("/j", 5) })).await;
+    let s = Scene::new(&w);
+    let slot = next_slot();
+    let started = std::time::Instant::now();
+    assert_eq!(s.round_at(slot).await, 3);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    for _ in 0..100 {
+        if hangs.cut.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        hangs.cut.load(Ordering::SeqCst),
+        1,
+        "the request was closed"
+    );
+    assert_eq!(records(&w, &seed).await, ["j timed_out"]);
+    assert_eq!(records(&w, &f).await, ["j failed 500"]);
+    assert_eq!(records(&w, &m).await, ["j failed 307"]);
+    assert_eq!(moved.hits(), 1, "no redirect is followed");
+    assert_eq!(s.round_at(slot + FIVE).await, 3, "no job stays blocked");
+}
+
+/// Done when: previews run no jobs, and a replaced deployment stops its schedule, also between the
+/// claim and the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_live_deployment_runs_jobs() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    w.set_upstream(&a, &app.url).await.unwrap();
+    let seed = w.seed(&a).unwrap();
+    let s = Scene::new(&w);
+    let slot = next_slot();
+    let jobs = |path: &str| json!({ "j": every_five(path, 5) });
+    deploy(&w, &seed, jobs("/preview"), RecordEnv::Preview).await;
+    assert_eq!(s.round_at(slot).await, 0);
+
+    deploy(&w, &seed, jobs("/old"), RecordEnv::Live).await;
+    let old = s.core.svc.claim(10, slot).await.unwrap();
+    assert_eq!((old.len(), old[0].path.as_str()), (1, "/old"));
+    deploy(&w, &seed, jobs("/new"), RecordEnv::Live).await;
+    let gone = StartAnswer::No {
+        reason: NotStarted::Gone,
+    };
+    assert_eq!(s.core.svc.start(&old[0].run).await.unwrap(), gone);
+    // The claim of the old one is given up; the next due time runs the new one.
+    let done = RunDone {
+        run: old[0].run.clone(),
+        end: ruum_core::apps::jobs::wire::RunEnd::NotStarted {
+            reason: NotStarted::Gone,
+        },
+        duration_ms: 0,
+    };
+    assert!(s.core.svc.done(&done).await.unwrap().recorded);
+    assert!(!s.core.svc.done(&done).await.unwrap().recorded);
+    assert_eq!(s.round_at(slot + FIVE).await, 1);
+    assert_eq!(app.hits(), 1);
+    assert!(app.heads.lock().unwrap()[0].starts_with("POST /new "));
+
+    // A deployment without jobs: the schedule is gone.
+    deploy(&w, &seed, json!({}), RecordEnv::Live).await;
+    assert_eq!(s.round_at(slot + FIVE * 2).await, 0);
+    assert_eq!(
+        records(&w, &seed).await,
+        ["j not_started gone", "j succeeded 200"]
+    );
+}
+
+/// Done when: skipped runs while the app is suspended; a trashed app stops its schedule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspended_and_trashed_apps_run_no_jobs() {
+    use ruum_core::providers::{ProviderState, ProviderStatus};
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "j": every_five("/j", 5) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let s = Scene::new(&w);
+    let slot = next_slot();
+    let typed = &w.state.services.typed_nodes;
+    for (i, (state, ran)) in [(ProviderState::Suspended, 0), (ProviderState::Ready, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
+        let status = ProviderStatus {
+            node_id: seed.app,
+            state,
+            generation: row.generation + 1,
+            observed_version_id: None,
+            reason: (state == ProviderState::Suspended).then(|| "over_quota".into()),
+            message: None,
+            detail: None,
+            export: None,
+            at: ruum_core::now(),
+        };
+        typed.report(seed.tenant, &status).await.unwrap();
+        let row = typed.get(seed.tenant, seed.app).await.unwrap().unwrap();
+        assert_eq!(row.state, state);
+        let now = slot + FIVE * i as i32;
+        assert_eq!(s.round_at(now).await, ran, "{state:?}");
+        assert_eq!(s.round_at(now).await, 0, "{state:?}");
+    }
+    let before = ["j skipped app_suspended", "j succeeded 200"];
+    assert_eq!(records(&w, &seed).await, before);
+
+    let ctx = World::ctx(seed.tenant, seed.owner);
+    let nodes = &w.state.services.nodes;
+    nodes.trash(&ctx, seed.app, None).await.unwrap();
+    assert_eq!(s.round_at(slot + FIVE * 2).await, 0);
+    w.deliver().await.unwrap();
+    assert_eq!(s.round_at(slot + FIVE * 3).await, 0);
+    assert_eq!(app.hits(), 1);
+    let store = w.state.services.app_jobs.as_ref().unwrap().store.clone();
+    let row = store.states(seed.tenant, seed.app).await.unwrap().remove(0);
+    assert_eq!(
+        row.last_slot,
+        slot + FIVE,
+        "a trashed app skips nothing, it has no schedule"
+    );
+}
+
+/// A due time that nobody claimed in time is recorded once, not run late and not piled up; a
+/// run that was lost is recorded and not started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_and_lost_runs_are_recorded_once() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let at = next_slot();
+    let daily = format!("{} {} * * *", at.minute(), at.hour());
+    let jobs = json!({ "daily": { "schedule": daily, "path": "/daily" } });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let s = Scene::new(&w);
+    let late = at + time::Duration::days(2) + time::Duration::hours(1);
+    assert_eq!(s.round_at(late).await, 0);
+    assert_eq!(s.round_at(late).await, 0);
+    assert_eq!(records(&w, &seed).await, ["daily missed"]);
+
+    // A replica that stops in the middle of a run: its lease runs out.
+    let third = at + time::Duration::days(3);
+    let key = JobKey {
+        tenant: seed.tenant,
+        app: seed.app,
+        job: "daily".into(),
+    };
+    let store: Arc<dyn JobStore> = w.state.services.app_jobs.as_ref().unwrap().store.clone();
+    let claim = NewRun {
+        key: key.clone(),
+        schedule: daily,
+        slot: third,
+        run: Uuid::now_v7(),
+        deployment: seed.live,
+        lease: Duration::from_secs(5),
+        tenant_runs: 1,
+    };
+    store.claim(&claim).await.unwrap();
+    let short = Duration::from_millis(20);
+    assert!(store.mark_started(&key, claim.run, short).await.unwrap());
+    tokio::time::sleep(short * 3).await;
+    assert_eq!(s.round_at(third).await, 0);
+    assert_eq!(s.round_at(third).await, 0);
+    assert_eq!(records(&w, &seed).await, ["daily missed", "daily lost"]);
+    assert_eq!(app.hits(), 0);
+    assert_eq!(s.round_at(third + time::Duration::days(1)).await, 1);
+}
+
+/// One tenant's many due jobs run a few at a time, and do not hold up another tenant's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_has_a_bounded_share_of_the_runs() {
+    let w = world().await;
+    let app = App::listen(200, Duration::from_millis(500)).await;
+    let many: serde_json::Map<String, Value> = (0..10)
+        .map(|i| (format!("j{i}"), every_five("/j", 5)))
+        .collect();
+    let big = app_with_jobs(&w, "big", "garden", &app, Value::Object(many)).await;
+    let one = json!({ "j": every_five("/small", 5) });
+    let small = app_with_jobs(&w, "small", "garden", &app, one).await;
+    let slot = next_slot();
+    // Two free places: each tenant gets one.
+    let few = Scene::with(
+        &w,
+        Settings {
+            runs: 2,
+            ..settings()
+        },
+    );
+    assert_eq!(few.round_at(slot).await, 2);
+    assert_eq!(records(&w, &small).await.len(), 1);
+    let s = Scene::new(&w);
+    assert_eq!(s.round_at(slot).await, TENANT_RUNS as usize);
+    // The others waited; none was lost.
+    assert_eq!(s.round_at(slot).await, 9 - TENANT_RUNS as usize);
+    assert_eq!(records(&w, &big).await.len(), 10);
+}
+
+/// The core's routes over HTTP: only the scheduler's credential, never an app's token, and none on
+/// a core without jobs. The whole scheduler runs over them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_routes_take_only_the_schedulers_credential() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "j": every_five("/j", 5) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    // Due now: the job's row says that an earlier due time was the last one.
+    let store = w.state.services.app_jobs.as_ref().unwrap().store.clone();
+    let key = JobKey {
+        tenant: seed.tenant,
+        app: seed.app,
+        job: "j".into(),
+    };
+    let long_ago = next_slot() - FIVE * 3;
+    assert!(store.pass(&key, "*/5 * * * *", long_ago).await.unwrap());
+
+    let workload = w.token_for(&seed, seed.live, Env::Live);
+    let run = json!({ "tenant_id": seed.tenant, "app_id": seed.app, "job": "j", "run_id": Uuid::now_v7() });
+    for route in [CLAIM, START, "/jobs/alive", DONE] {
+        for bearer in [None, Some(workload.as_str()), Some("wrong"), Some("")] {
+            let (status, body) = w.core_route(route, bearer, &json!({ "limit": 5 })).await;
+            assert_eq!((status, body.as_str()), (401, ""), "{route} {bearer:?}");
+        }
+    }
+    // Positive control: with the credential the core answers, and a made-up run is none.
+    let (status, body) = w.core_route(START, Some(TOKEN), &run).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("not_claimed"), "{body}");
+    assert_eq!(app.hits(), 0);
+
+    let http =
+        HttpJobCore::new(&format!("http://{}", w.internal), SecretValue::new(TOKEN)).unwrap();
+    let task = tokio::spawn(Scheduler::new(w.rt.clone(), Arc::new(http), settings()).run());
+    app.until_hits(1).await;
+    for _ in 0..100 {
+        if !records(&w, &seed).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.abort();
+    assert_eq!(records(&w, &seed).await[0], "j succeeded 200");
+
+    let off = World::new().await.unwrap();
+    for bearer in [TOKEN, ""] {
+        let (status, _) = off
+            .core_route(CLAIM, Some(bearer), &json!({ "limit": 5 }))
+            .await;
+        assert_eq!(status, 401);
+    }
+}
+
+/// Card INT-COLD for jobs: a due job wakes the app that scaled to zero, waits until it listens,
+/// and a long run keeps its sandbox awake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_due_job_wakes_a_sleeping_app() {
+    let c = cold_world(Caps::default()).await;
+    let w = &c.w;
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let seed = w.seed(&a).unwrap();
+    let jobs = json!({ "j": every_five("/j", 30) });
+    let live = deploy(w, &seed, jobs, RecordEnv::Live).await;
+    let identity = WorkloadIdentity {
+        tenant: seed.tenant,
+        app: seed.app,
+        deployment: live,
+        environment: Environment::Live,
+    };
+    c.registry.push(&identity, &image());
+    let s = Scene::new(w);
+    let slot = next_slot();
+    // The first run starts the app.
+    assert_eq!(s.round_at(slot).await, 1);
+    assert_eq!(c.ports.hits(), 1);
+    scaled_to_zero(&c).await;
+    // The wake takes longer than one question to the core waits, and the app listens later still.
+    c.driver.set_delay(Duration::from_millis(900));
+    c.ports.listen_after(Duration::from_millis(400));
+    let wakes = c.driver.wakes();
+    assert_eq!(s.round_at(slot + FIVE).await, 1);
+    assert_eq!((c.ports.hits(), c.driver.wakes() - wakes), (2, 1));
+    assert_eq!(
+        records(w, &seed).await,
+        ["j succeeded 200", "j succeeded 200"]
+    );
+
+    // A wake that takes too long: the run is given up, and the app is not called.
+    scaled_to_zero(&c).await;
+    c.driver.set_delay(Duration::from_secs(4));
+    let hasty = Scene::with(
+        w,
+        Settings {
+            wake_limit: Duration::from_millis(500),
+            ..settings()
+        },
+    );
+    assert_eq!(hasty.round_at(slot + FIVE * 2).await, 1);
+    assert_eq!(c.ports.hits(), 2);
+    assert_eq!(records(w, &seed).await[2], "j not_started starting");
+}
+
+/// A run longer than the idle time of the sandbox: the scheduler keeps it awake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_run_keeps_its_sandbox_awake() {
+    use ruum_core::runtime::{InstanceState, RuntimeDriver};
+    let c = cold_world(Caps::default()).await;
+    let w = &c.w;
+    // The app works for 2.5 s; its sandbox sleeps after 0.8 s without a request.
+    let app = App::listen(200, Duration::from_millis(2500)).await;
+    let jobs = json!({ "j": every_five("/j", 30) });
+    let seed = app_with_jobs(w, "acme", "garden", &app, jobs).await;
+    let identity = WorkloadIdentity {
+        tenant: seed.tenant,
+        app: seed.app,
+        deployment: seed.live,
+        environment: Environment::Live,
+    };
+    c.registry.push(&identity, &image());
+    let s = Scene::with(
+        w,
+        Settings {
+            alive_every: Duration::from_millis(200),
+            ..settings()
+        },
+    );
+    let tasks = s.begin_at(next_slot()).await;
+    assert_eq!(tasks.len(), 1);
+    app.until_hits(1).await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let ids = c.driver.instances_of(&identity).await.unwrap();
+    assert_eq!(ids.len(), 1);
+    let state = c.driver.status(seed.tenant, ids[0]).await.unwrap().state;
+    assert_eq!(state, InstanceState::Running);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(c.driver.wakes(), 0);
+    assert_eq!(records(w, &seed).await, ["j succeeded 200"]);
+}

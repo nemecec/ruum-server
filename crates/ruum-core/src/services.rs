@@ -98,6 +98,10 @@ pub struct Services {
     /// The rate limit of app-to-app API checks per calling principal (card B-3b,
     /// `apps::call_rates`).
     pub app_calls: Arc<crate::apps::call_rates::AppCallLimiter>,
+    /// The scheduled jobs of apps (card R-5, `apps::jobs`): their shared rows and the
+    /// scheduler's credential. `None`: no jobs (the routes refuse, and so does a deployment
+    /// with `jobs`). Set by [`Services::set_app_jobs`].
+    pub app_jobs: Option<Arc<crate::apps::jobs::AppJobs>>,
     /// The telemetry store, its class source and the read operations (card O-2): in memory
     /// here; the server and the Postgres suites install the Postgres class source.
     pub telemetry: Arc<crate::telemetry::query::TelemetryService>,
@@ -131,6 +135,12 @@ pub struct MemoryHandles {
 }
 
 impl Services {
+    /// Turns on scheduled jobs (card R-5). Call it after the apps area is installed.
+    pub fn set_app_jobs(&mut self, jobs: crate::apps::jobs::AppJobs) {
+        self.app_jobs = Some(Arc::new(jobs));
+        self.apps.enable_jobs();
+    }
+
     /// All in-memory implementations. For unit tests and for running without Docker.
     pub fn in_memory() -> Self {
         Self::in_memory_with_handles().0
@@ -340,6 +350,7 @@ impl Services {
             app_user_tokens: None,
             runtime_peers: None,
             app_calls: Arc::default(),
+            app_jobs: None,
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),
             issues,

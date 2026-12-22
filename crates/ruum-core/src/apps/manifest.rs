@@ -12,6 +12,8 @@
 //! - `public_role`, if present, names a role of the manifest.
 //! - `preview_scopes` of an API is a subset of its `scopes`; `granted_by` names a role of the
 //!   manifest.
+//! - The schedule of a job is one that cron can read, is due at all, and is due at most every 5
+//!   minutes (card R-5, `super::jobs`).
 //! - The runtime `python3.13` waits for its card (R-4): it fails validation in this step.
 //!
 //! The rule "`edit` only on a database" needs the binding targets resolved, which is card B-1's
@@ -52,6 +54,11 @@ fn problem(pointer: impl Into<String>, code: &str, message: impl Into<String>) -
 /// A JSON pointer token (RFC 6901).
 fn token(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
+}
+
+/// A problem of the schedule of the job `name` (card R-5, [`super::jobs`]).
+pub(crate) fn job_problem(name: &str, code: &str, message: String) -> Problem {
+    problem(format!("/jobs/{}/schedule", token(name)), code, message)
 }
 
 /// Checks a manifest against the schema and the provider rules of the module docs. Pure.
@@ -140,6 +147,7 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
             "min_instances is at most max_instances",
         ));
     }
+    super::jobs::manifest_problems(m, problems);
     // `env` against `secrets` (both forms of `secrets`).
     let secrets: BTreeSet<String> = match m.get("secrets") {
         Some(Value::Array(a)) => a

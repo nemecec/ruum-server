@@ -40,3 +40,6 @@ mod calls;
 
 #[path = "t6/cold.rs"]
 mod cold;
+
+#[path = "t6/jobs.rs"]
+mod jobs;

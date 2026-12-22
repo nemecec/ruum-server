@@ -810,6 +810,37 @@ impl AppStore for MemoryAppStore {
         Ok(ids)
     }
 
+    async fn live_job_apps(
+        &self,
+        after: Option<(TenantId, NodeId)>,
+        limit: u32,
+    ) -> Result<Vec<LiveJobs>> {
+        let st = self.st();
+        let mut out: Vec<LiveJobs> = st
+            .deployments
+            .values()
+            .filter(|d| d.environment == Environment::Live && d.state == DeploymentState::Live)
+            .filter(|d| after.is_none_or(|a| (d.tenant_id, d.app_node_id) > a))
+            .filter(|d| {
+                st.apps
+                    .get(&(d.tenant_id, d.app_node_id))
+                    .is_some_and(|a| a.live_deployment_id == Some(d.id))
+            })
+            .filter_map(|d| {
+                Some(LiveJobs {
+                    tenant_id: d.tenant_id,
+                    app_id: d.app_node_id,
+                    deployment_id: d.id,
+                    live_since: d.published_at.unwrap_or(d.created_at),
+                    jobs: d.manifest.as_ref()?.get("jobs")?.clone(),
+                })
+            })
+            .collect();
+        out.sort_by_key(|j| (j.tenant_id, j.app_id));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,
