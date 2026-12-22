@@ -64,10 +64,10 @@ case "$1 ${2:-}" in
   "volume inspect") get "anon.${!#}" made ;;
   "volume rm") rm "$FAKE/anon.$3" 2>/dev/null || rm "$FAKE/volume.$3" ;;
   "network rm") rm "$FAKE/network.$3" ;;
-  "image inspect") [[ "$*" != *RepoDigests* ]] || { cut -d' ' -f2- "$FAKE/imagelist" | grep "^${!#} " | cut -d' ' -f2; exit 0; }
-    [[ "${!#}" != unreadable ]] || exit 1; get "image.${!#}" run; exit 0 ;;
+  "image inspect") [[ "$*" != *unreadableimage* ]] || exit 1; [[ "$*" != *RepoDigests* ]] || { cut -d' ' -f2- "$FAKE/imagelist" | grep "^${!#} " | cut -d' ' -f2; exit 0; }
+    [[ "${!#}" != unreadable ]] || exit 1; echo "$(get "image.${!#}" run) managed=$(get "image.${!#}" managed)"; exit 0 ;;
   "images "*) [[ -e "$FAKE/imagelist" ]] && { case "$*" in *label=ruum.test*) grep '^test ' "$FAKE/imagelist" ;; *) cat "$FAKE/imagelist" ;; esac; } | cut -d' ' -f2; exit 0 ;;
-  "rmi "*) shift; for r in "$@"; do grep -v " $r\$" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist"; done ;;
+  "rmi "*) [[ ! -e "$FAKE/rmifail" ]] || exit 1; shift; for r in "$@"; do grep -v " $r\$" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist"; done ;;
   "rm -f")
     shift 2; [[ "$1" != -v ]] || shift
     [[ ! -e "$FAKE/sticky" ]] || exit 1
@@ -228,6 +228,17 @@ box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID that another process h
 kill -0 "$other" 2>/dev/null && ok "... and that process is not stopped" || bad "a foreign process was stopped"
 kill "$other" 2>/dev/null
 
+# A run that is being prepared for longer than a claim lasts keeps the name.
+sed 's#^CLAIM_SECONDS=900#CLAIM_SECONDS=1#; s#^    \[\[ -d $W \]\] || .*#&; touch "$HOME/preparing"; sleep 4#' "$TMP/box/run.sh" >"$TMP/box/slowprep.sh"
+rm -f "$BOXHOME/preparing"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/slowprep.sh" "$K" "$TMP/tree" -- true >/dev/null 2>&1 & first=$!
+until_file "$BOXHOME/preparing" || bad "control: no slow preparation"
+sleep 2; rc=0
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/slowprep.sh" "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "a slow preparation keeps the name when its claim is old"
+rc=0; wait "$first" || rc=$?
+is "$rc" 0 "... and then runs"
+
 echo "== run.sh: signals"
 rm -f "$TMP/client.out"
 env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60; touch "$HOME/finished"' >"$TMP/client.out" 2>&1 &
@@ -284,6 +295,13 @@ has "$(box "$K" --kill 2>&1)" "ended what still ran" "--kill ends it"
 kill -0 -- "-${leader:-999999999}" 2>/dev/null && bad "--kill left a process" || ok "... every process of its group"
 is "$(box "$K" "$TMP/tree" -- cat file 2>/dev/null)" under "... and the name is free again, with its worktree and databases"
 has "$(box "$K" --kill 2>&1)" "nothing runs" "--kill without a run does nothing"
+box "$K" "$TMP/tree" -- bash -c 'docker run -d --name away image; setsid sleep 47 >/dev/null 2>&1 & sleep 0.3' >/dev/null 2>&1
+[[ -e "$FAKE/container.away" ]] && ok "a process in a session of its own keeps its container too" || bad "the container of an escaped process is gone"
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "... and the name"
+box "$K" --kill >/dev/null 2>&1
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 0 "... until --kill, which ends it"
 [[ ! -e "$FAKE/container.kept" ]] && ok "the container of the ended process goes with the next run" || bad "the container of the ended process stays"
 sleep 0.3
 
@@ -309,6 +327,7 @@ con agent "k.$boot.999999999.5" plain agent
 con inherited "k.$boot.999999999.5" img; printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/image.img"
 con noimage "k.$boot.999999999.5" unreadable
 con driver "k.$boot.999999999.5" img "" ruum-runtime
+con copied "k.$boot.999999999.5" img2 "" ruum-runtime; printf 'run=k.%s.999999999.5\nmanaged=ruum-runtime\n' "$boot" >"$FAKE/image.img2"
 con unowned "" plain "" "" r2b-1
 printf 'run=k.%s.%s.%s\n' "$boot" "$live" "$(startof "$live")" >"$FAKE/network.livenet"
 printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/network.endednet"
@@ -335,6 +354,7 @@ there container.odd "an ID that cannot be read proves nothing"
 there container.agent "the containers of a key stay"
 there container.inherited "a label from the image proves nothing"
 there container.noimage "a container whose image cannot be read stays"
+there container.copied "... unless the image has the driver's label too"
 away container.driver "... but the Docker driver sets the label itself"
 there container.unowned "a test container without a run label stays"
 there network.livenet "a live run's network stays"
@@ -344,6 +364,13 @@ there "anon.$a2" "a young one stays"
 grep -q ':4002/' "$FAKE/imagelist" && ok "without --all no image is touched" || bad "an image went without --all"
 out="$(sweep --all)"
 is "$(cut -d' ' -f3 "$FAKE/imagelist" | tr '\n' ' ')" "127.0.0.1:4001/ruum/a/b@sha256:1 ruum-fixture:test 127.0.0.1:4002/other@sha256:2 " "--all: every name in a registry that is gone goes, and no other name or image"
+echo 'test unreadableimage 127.0.0.1:4009/ruum/x/y@sha256:9' >>"$FAKE/imagelist"
+has "$(sweep --all)" "cannot read test image unreadableimage" "an image that cannot be read is named"
+rm -f "$FAKE/container.noimage"; sed -i '/unreadableimage/d' "$FAKE/imagelist"
+echo 'test i5 127.0.0.1:4010/ruum/x/y@sha256:9' >>"$FAKE/imagelist"; touch "$FAKE/rmifail"
+rc=0; sweep --all >/dev/null || rc=$?
+is "$rc" 1 "an image that cannot be removed makes the sweep fail"
+rm -f "$FAKE/rmifail"
 has "$out" "unowned" "--all lists the test containers without a run label"
 con ended "k.$boot.999999999.5"
 echo "ps -a" >"$FAKE/fail"

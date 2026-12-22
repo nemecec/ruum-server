@@ -23,10 +23,20 @@ proc_stat() {
   printf '%s %s %s\n' "$1" "$3" "${20}"
 }
 
+# run_pids ID: the processes that have the run's ID in their environment. A command's children have
+# it, also one that made a session of its own (setsid) and left the process group.
+run_pids() {
+  local f
+  for f in $(env -u BUILDBOX_RUN grep -lzxF -- "BUILDBOX_RUN=$1" /proc/[0-9]*/environ 2>/dev/null); do
+    f="${f#/proc/}"
+    printf '%s\n' "${f%/environ}"
+  done
+}
+
 # run_live ID: whether the run may still run. An ID of another boot is over. When the leader's PID
 # exists, its start time decides: a PID is not given out again while a process group has that
 # number, so another process there means that the whole group is gone. When the leader is gone, a
-# process that is left in its group keeps the run alive. An ID that cannot be read counts as
+# process that is left in its group keeps the run alive, and so does one of run_pids. An ID that cannot be read counts as
 # alive: nothing is removed on a guess.
 run_live() {
   local boot pid start now
@@ -35,8 +45,9 @@ run_live() {
   now="$(boot_id)" && [[ "$now" =~ ^[0-9a-f]{8}$ ]] || return 0
   [[ "$boot" == "$now" ]] || return 1
   if now="$(proc_stat "$pid")"; then
-    [[ "${now##* }" == "$start" ]]
-  else
-    kill -0 -- "-$pid" 2>/dev/null
+    [[ "${now##* }" != "$start" ]] || return 0
+  elif kill -0 -- "-$pid" 2>/dev/null; then
+    return 0
   fi
+  [[ -n "$(run_pids "$1")" ]]
 }
