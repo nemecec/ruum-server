@@ -34,8 +34,8 @@
 //!   while a core of a release before G-3c still runs (that core has no `call-done` route). Any
 //!   other value stops the start.
 //!
-//! Key rotation: the key sets are read at start; a new key means a restart (a later card may
-//! reload them).
+//! Key rotation (card RT-SEC): both key set files are read at start and again every 10 s, so a new
+//! key needs no restart; a file that is missing or not valid keeps the last good set.
 
 use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
