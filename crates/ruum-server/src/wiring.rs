@@ -909,7 +909,9 @@ pub async fn storage_check() -> anyhow::Result<()> {
 
 /// The workload token issuer (card R-3; `ruum_core::apps::workload_tokens`), with the key of
 /// `RUUM_WORKLOAD_TOKEN_KEY_FILE`; its public key set goes to `RUUM_WORKLOAD_JWKS_FILE` for the
-/// runtime API. `None` without a key file. The runs of the Kubernetes driver get their tokens
+/// runtime API. With `RUUM_WORKLOAD_PUBLISHED_JWKS_FILE` it also accepts the published keys
+/// (card RT-SEC, backlog T-276), read again while the server runs. `None` without a key file.
+/// The runs of the Kubernetes driver get their tokens
 /// from it through `ServingRunTokens` (card RT-TOKEN, in `apps`): fresh at each launch and
 /// renewed through the sandbox supervisor's token requests.
 pub fn workload_tokens(
@@ -919,7 +921,7 @@ pub fn workload_tokens(
     let Some(key) = &settings.key_file else {
         return Ok(None);
     };
-    let issuer =
+    let mut issuer =
         ruum_core::apps::workload_tokens::WorkloadTokenIssuer::from_key_file(public_url, key)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(out) = &settings.jwks_file {
@@ -927,7 +929,36 @@ pub fn workload_tokens(
         std::fs::write(out, jwks).with_context(|| format!("cannot write {}", out.display()))?;
     }
     tracing::info!(kid = issuer.kid(), "workload tokens: the issuer is ready");
-    Ok(Some(Arc::new(issuer)))
+    let Some(path) = &settings.published_jwks_file else {
+        return Ok(Some(Arc::new(issuer)));
+    };
+    use ruum_core::apps::key_files::{KeyFile, RELOAD_EVERY, SharedKeys, spawn_reload};
+    let mut file = KeyFile::new(path.clone());
+    let published = file.load().or_else(|e| {
+        tracing::warn!(error = %e, "the published workload keys cannot be used yet; only the own key is accepted");
+        ruum_core::apps::runtime_tokens::KeySet::from_jwks(&issuer.jwks())
+    });
+    let published = Arc::new(SharedKeys::new(
+        published.map_err(|e| anyhow::anyhow!("the workload key set: {e}"))?,
+    ));
+    issuer = issuer.with_published(published.clone());
+    let issuer = Arc::new(issuer);
+    log_workload_keys(&issuer);
+    let logged = issuer.clone();
+    spawn_reload(vec![(published, file)], RELOAD_EVERY, move || {
+        log_workload_keys(&logged)
+    });
+    Ok(Some(issuer))
+}
+
+/// Logs the `kid`s whose workload tokens this server accepts, with the runtime API's words: the
+/// platform step waits for this line of every server pod before a new key signs
+/// (`deploy/staging/k8s/apply.sh`).
+fn log_workload_keys(issuer: &ruum_core::apps::workload_tokens::WorkloadTokenIssuer) {
+    tracing::info!(
+        workload_kids = %issuer.accepted_kids().join(","),
+        "the key sets are loaded"
+    );
 }
 
 /// The platform user-token key of `RUUM_APP_USER_TOKEN_KEY_FILE` (cards B-3b and G-3): the core
@@ -1556,6 +1587,7 @@ mod workload_token_tests {
         let settings = WorkloadTokenSettings {
             key_file: Some(key.clone()),
             jwks_file: Some(jwks.clone()),
+            published_jwks_file: None,
             app_user_key_file: None,
         };
         let issuer = workload_tokens("https://ruum.localhost/", &settings)
@@ -1567,6 +1599,36 @@ mod workload_token_tests {
         assert_eq!(written, issuer.jwks());
         std::fs::write(&key, "short").unwrap();
         assert!(workload_tokens("https://ruum.localhost", &settings).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Card RT-SEC (backlog T-276): the server accepts the keys of the published set next to its
+    /// own; a missing or broken file leaves the own key alone and never stops the start.
+    #[tokio::test]
+    async fn the_published_key_set_is_accepted_next_to_the_own_key() {
+        use ruum_core::apps::workload_tokens::WorkloadTokenIssuer;
+        let dir = std::env::temp_dir().join(format!("ruum-rtsec-{}", ruum_core::TenantId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("workload.key");
+        std::fs::write(&key, "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk\n").unwrap();
+        let published = dir.join("workload.json");
+        let settings = WorkloadTokenSettings {
+            key_file: Some(key),
+            published_jwks_file: Some(published.clone()),
+            ..Default::default()
+        };
+        let build = || {
+            workload_tokens("https://ruum.localhost", &settings)
+                .unwrap()
+                .unwrap()
+        };
+        let other = WorkloadTokenIssuer::generate("https://ruum.localhost");
+        let own = build();
+        assert_eq!(own.accepted_kids(), [own.kid()], "a missing file");
+        std::fs::write(&published, "not json").unwrap();
+        assert_eq!(build().accepted_kids(), [own.kid()], "a broken file");
+        std::fs::write(&published, other.jwks().to_string()).unwrap();
+        assert_eq!(build().accepted_kids(), [own.kid(), other.kid()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1587,6 +1649,7 @@ mod workload_token_tests {
         let settings = WorkloadTokenSettings {
             key_file: Some(key),
             jwks_file: None,
+            published_jwks_file: None,
             app_user_key_file: None,
         };
         let issuer = workload_tokens("https://ruum.localhost", &settings)

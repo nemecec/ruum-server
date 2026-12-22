@@ -2540,3 +2540,83 @@ async fn peer_tenant_is_only_on_its_own_listener() {
     );
     task.abort();
 }
+
+/// Card RT-SEC (backlog T-276): in a key rotation the core that answers can sign with another
+/// key than the one that made the app's token. With the published key set a whole request passes
+/// (the runtime API's check, the core's `/peer` and its content routes), also with a delegated
+/// token; a core with its own key only refuses the same token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_that_signs_with_another_key_accepts_the_published_keys() {
+    use ruum_core::apps::key_files::SharedKeys;
+    use ruum_core::apps::runtime_tokens::KeySet;
+    use ruum_core::apps::workload_tokens::WorkloadTokenIssuer;
+    for published in [true, false] {
+        // The world's tokens come from the first key; the core gets another one.
+        let tweak: Tweak = Arc::new(move |s: &mut ruum_core::Services| {
+            let old = s.workload_tokens.clone().expect("the world's issuer");
+            let mut core = WorkloadTokenIssuer::generate(old.issuer());
+            if published {
+                let set = KeySet::from_jwks(&old.jwks()).unwrap();
+                core = core.with_published(Arc::new(SharedKeys::new(set)));
+            }
+            s.workload_tokens = Some(Arc::new(core));
+        });
+        let w = World::with_services(Opts::default(), Some(tweak))
+            .await
+            .unwrap();
+        let app = w
+            .seed_app("acme", "garden", &[file("doc", false)])
+            .await
+            .unwrap();
+        let wt = w.workload_token(&app, Env::Live).await.unwrap();
+        let r = content(&w, &node(&app, "doc"), wt.expose()).await;
+        let want = if published { 200 } else { 401 };
+        assert_eq!(r.status, want, "published {published}: {}", r.text());
+    }
+}
+
+/// Card RT-SEC (Kimi review of RT-SEC, finding 1): while a runtime API from before the
+/// `peer/tenant` listener runs next to a new core, the deploy keeps the route on the core's
+/// internal listener (`RUUM_PEER_TENANT_ALSO_INTERNAL`, `ruum_api::internal::router`). The old
+/// runtime API (one that knows the internal listener only) then finds each sandbox's tenant, so
+/// one tenant's connections never use up another tenant's share.
+#[tokio::test]
+async fn an_older_runtime_api_keeps_the_tenant_shares_during_a_deploy() {
+    use ruum_core::apps::runtime_api::wire::PeerTenantQuery;
+    use ruum_runtime_api::core_api::{CoreApi, HttpCore};
+    let w = World::new().await.unwrap();
+    let mut seen = Vec::new();
+    for (tenant, peer) in [("acme", "10.9.8.7"), ("globex", "10.9.8.8")] {
+        let a = w.seed_app(tenant, "garden", &[]).await.unwrap();
+        let s = w.seed(&a).unwrap();
+        let peer: IpAddr = peer.parse().unwrap();
+        w.book.record(
+            peer,
+            World::identity(&s, Env::Live),
+            InstanceId(Uuid::now_v7()),
+        );
+        seen.push((peer, s.tenant));
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let both = l.local_addr().unwrap();
+    let router = ruum_api::internal::router(
+        w.state.clone(),
+        ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(l, router.into_make_service()).await;
+    });
+    let older = HttpCore::new(&format!("http://{both}")).unwrap();
+    for (peer, tenant) in seen {
+        assert_eq!(
+            older
+                .peer_tenant(&PeerTenantQuery { peer })
+                .await
+                .unwrap()
+                .tenant,
+            Some(tenant),
+            "each sandbox counts in its own tenant's share"
+        );
+    }
+    task.abort();
+}

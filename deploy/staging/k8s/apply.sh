@@ -260,12 +260,13 @@ k -n data exec -i "$primary" -c postgres -- psql -q -d ruum -f - <"$HERE/sql/ruu
 # reads both files again every 10 s (crates/ruum-runtime-api/src/keys.rs), so a new key needs no
 # restart there. A new seed in the settings is a rotation (k8s/jwks-rotate.sh), in this order:
 #   1. the ConfigMap gets the new key next to the key that signs now (the live Secret's);
-#   2. this step waits until every runtime API process logged the new kid ("the key sets are
-#      loaded", at each change and every 5 minutes): the new key is accepted before anything signs
-#      with it;
+#   2. this step waits until every runtime API process and every ruum-server process (the core
+#      checks workload tokens a second time) logged the new kid ("the key sets are loaded", at each
+#      change and every 5 minutes): the new key is accepted before anything signs with it;
 #   3. the Secrets get the new seed (below), and ruum-server (and ruum-gateway, for the user-token
-#      key) restart, so they sign with it; tokens of the old key still pass the runtime API until
-#      they expire, and the next rotation drops that key.
+#      key) restart, so they sign with it; tokens of the old key still pass until they
+#      expire. A later rotation drops that key, but only once the signers have run with the newer
+#      key for longer than a token lives (signers_settled): until then every published key stays.
 # A runtime API that does not log the new kid within 5 minutes stops the step before step 3: the
 # old key keeps signing, nothing is half-changed; run the platform step again.
 # Required: secrets-push.sh refuses to run without STG_RUUM_WORKLOAD_TOKEN_KEY.
@@ -293,38 +294,68 @@ hold_rotation_lock() {
   rotation_lock ruum_lock_renew "$rotation_holder" ||
     die "lost the key rotation lock (Lease ruum/ruum-key-rotation); run the platform step again when no other one runs"
 }
-# runtime_api_lacks <kid>...: prints what is missing until the runtime API accepts each kid;
-# nothing when it does. Every runtime API pod that is not finished (Pending ones too: one may have
-# mounted the ConfigMap before step 1) must be Ready, and its newest line "the key sets are
-# loaded" must name each kid (its current sets hold the keys; an older line does not count). A
-# Deployment ruum-runtime-api without a pod lacks them too; no runtime API at all lacks nothing.
-# A read error stops the step.
-runtime_api_lacks() {
-  local dep pods p ready loaded missing="" kid
-  dep="$(k -n ruum get deployment ruum-runtime-api --ignore-not-found -o name)" ||
-    die "cannot read the Deployment ruum/ruum-runtime-api; the old keys keep signing"
-  pods="$(k -n ruum get pods -l app=ruum-runtime-api -o json)" ||
-    die "cannot list the runtime API's pods; the old keys keep signing"
+# pods_lack <app> <kid>...: prints what is missing until each pod of the app accepts each kid.
+# Every pod that is not finished (Pending ones too: one may have mounted the ConfigMap before step
+# 1) must be Ready, and its newest line "the key sets are loaded" must name each kid (its current
+# sets hold the keys; an older line does not count). A read error stops the step.
+pods_lack() {
+  local app="$1" pods p ready loaded kid
+  shift
+  pods="$(k -n ruum get pods -l "app=$app" -o json)" ||
+    die "cannot list the pods of $app; the old keys keep signing"
   pods="$(printf '%s' "$pods" | jq -r '.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed") | .metadata.name')" ||
-    die "cannot read the runtime API's pods; the old keys keep signing"
-  [[ -n "$dep" && -z "$pods" ]] && missing=" (no pod of deployment/ruum-runtime-api yet)"
+    die "cannot read the pods of $app; the old keys keep signing"
+  [[ -n "$pods" ]] || printf ' (no pod of deployment/%s yet)' "$app"
   for p in $pods; do
     ready="$(k -n ruum get pod "$p" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" || ready=""
-    [[ "$ready" == True ]] || { missing+=" $p:not-ready"; continue; }
+    [[ "$ready" == True ]] || { printf ' %s:not-ready' "$p"; continue; }
     loaded="$(k -n ruum logs "$p" --since=15m 2>/dev/null | grep -F -- 'the key sets are loaded' | tail -n 1)" || loaded=""
-    for kid in "$@"; do grep -qF -- "$kid" <<<"$loaded" || missing+=" $p:$kid"; done
+    for kid in "$@"; do grep -qF -- "$kid" <<<"$loaded" || printf ' %s:%s' "$p" "$kid"; done
   done
-  printf '%s' "$missing"
 }
-# wait_runtime_api_kids <kid>...: waits until the runtime API lacks none of the kids.
+# runtime_api_lacks <w:kid or u:kid>...: prints what is missing until the runtime API accepts each
+# kid (w: the workload key, u: the user-token key) and the core each workload kid; nothing when
+# they do. No Deployment ruum-runtime-api lacks nothing (nothing checks these tokens), and neither
+# does a core without the workload key.
+runtime_api_lacks() {
+  local dep kid all=() workload=()
+  for kid in "$@"; do
+    all+=("${kid#[wu]:}")
+    [[ "$kid" != w:* ]] || workload+=("${kid#w:}")
+  done
+  dep="$(k -n ruum get deployment ruum-runtime-api --ignore-not-found -o name)" ||
+    die "cannot read the Deployment ruum/ruum-runtime-api; the old keys keep signing"
+  [[ -n "$dep" ]] || return 0
+  pods_lack ruum-runtime-api "${all[@]}"
+  [[ ${#workload[@]} -gt 0 ]] || return 0
+  dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
+    die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
+  [[ -n "$dep" ]] && printf '%s' "$dep" | jq -e 'any(.spec.template.spec.volumes[]?; .name == "workload-key")' >/dev/null || return 0
+  pods_lack ruum-server "${workload[@]}"
+}
+# signers_settled: whether every signer has run with its key for longer than a token lives (15
+# minutes, WORKLOAD_TOKEN_LIFETIME, and 5 for the drain and the clocks; annotation
+# ruum.space/signing-since, written with signing-kids). Until then tokens of an older key may still
+# be valid, so no published key is dropped (independent Kimi review of RT-SEC, finding 3). An
+# existing Deployment without the record is not settled.
+signers_settled() {
+  local d doc since
+  for d in ruum-server ruum-gateway; do
+    doc="$(k -n ruum get deployment "$d" --ignore-not-found -o json)" || die "cannot read deployment/$d; the old keys keep signing"
+    [[ -n "$doc" ]] || continue
+    since="$(printf '%s' "$doc" | jq -r '.metadata.annotations["ruum.space/signing-since"] // ""')" || die "cannot read deployment/$d"
+    [[ "$since" =~ ^[0-9]{1,12}$ ]] && (( $(date -u +%s) - since >= 1200 )) || return 1
+  done
+}
+# wait_runtime_api_kids <kid>...: waits until runtime_api_lacks names nothing for the kids.
 wait_runtime_api_kids() {
   local deadline=$(( $(date +%s) + ${APPLY_KEY_WAIT_SECONDS:-300} )) missing
   while :; do
     missing="$(runtime_api_lacks "$@")" || exit 1
     [[ -z "$missing" ]] && return 0
     (( $(date +%s) < deadline )) ||
-      die "the runtime API did not load the key within 5 minutes (missing:$missing); the signing keys did not change; run the platform step again"
-    log "  waiting for the runtime API to load the key (missing:$missing)"
+      die "the runtime API or the core did not load the key within 5 minutes (missing:$missing); the signing keys did not change; run the platform step again"
+    log "  waiting for the runtime API and the core to load the key (missing:$missing)"
     sleep "${APPLY_KEY_WAIT_PAUSE:-10}"
   done
 }
@@ -346,7 +377,7 @@ restart_signers() {
     k -n ruum rollout status "deployment/$d" --timeout=10m >/dev/null ||
       die "deployment/$d did not finish its restart with the new key in 10 minutes; look at its pods, then run the platform step again"
     hold_rotation_lock
-    k -n ruum annotate "deployment/$d" --overwrite "ruum.space/signing-kids=$want" >/dev/null || die "cannot record the signing kids of deployment/$d; run the platform step again"
+    k -n ruum annotate "deployment/$d" --overwrite "ruum.space/signing-since=$(date -u +%s)" "ruum.space/signing-kids=$want" >/dev/null || die "cannot record the signing kids of deployment/$d; run the platform step again"
     log "deployment/$d restarted: it signs with the key of its Secret"
   done
 }
@@ -362,13 +393,17 @@ live_workload_jwks="$(jq -r '.data["workload.json"] // ""' <<<"$live_jwks")" || 
 live_user_jwks="$(jq -r '.data["user.json"] // ""' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable JSON"
 signing_workload_jwks="$(signing_jwks ruum-workload-token-key)" || exit 1
 signing_user_jwks="$(signing_jwks ruum-gateway)" || exit 1
-workload_rot="$(bash "$HERE/jwks-rotate.sh" "$new_workload_jwks" "$live_workload_jwks" "$signing_workload_jwks")" ||
-  die "cannot make the workload key set (k8s/jwks-rotate.sh)"
-user_rot="$(bash "$HERE/jwks-rotate.sh" "$new_user_jwks" "$live_user_jwks" "$signing_user_jwks")" ||
-  die "cannot make the gateway's user key set (k8s/jwks-rotate.sh)"
+# make_sets [keep]: the two sets to publish (k8s/jwks-rotate.sh).
+make_sets() {
+  workload_rot="$(bash "$HERE/jwks-rotate.sh" "$new_workload_jwks" "$live_workload_jwks" "$signing_workload_jwks" "${1:-}")" ||
+    die "cannot make the workload key set (k8s/jwks-rotate.sh)"
+  user_rot="$(bash "$HERE/jwks-rotate.sh" "$new_user_jwks" "$live_user_jwks" "$signing_user_jwks" "${1:-}")" ||
+    die "cannot make the gateway's user key set (k8s/jwks-rotate.sh)"
+}
+make_sets keep
 rotated_kids=()
-[[ "$(jq -r '.rotating' <<<"$workload_rot")" == true ]] && rotated_kids+=("$(jq -r '.kid' <<<"$workload_rot")")
-[[ "$(jq -r '.rotating' <<<"$user_rot")" == true ]] && rotated_kids+=("$(jq -r '.kid' <<<"$user_rot")")
+[[ "$(jq -r '.rotating' <<<"$workload_rot")" == true ]] && rotated_kids+=("w:$(jq -r '.kid' <<<"$workload_rot")")
+[[ "$(jq -r '.rotating' <<<"$user_rot")" == true ]] && rotated_kids+=("u:$(jq -r '.kid' <<<"$user_rot")")
 # Before step 1: the signers run with the keys of the live Secrets, once the runtime API accepts
 # those. This finishes a rotation that stopped after its Secret was written, before a next one
 # drops the older key. A rotation waits for it; any other step leaves the signers alone while the
@@ -377,8 +412,8 @@ rotated_kids=()
 if [[ -n "$signing_workload_jwks" && -n "$signing_user_jwks" ]]; then
   signing_user_kid="$(jq -r '.keys[0].kid' <<<"$signing_user_jwks")" || die "the signing user key set is not readable"
   signing_workload_kid="$(jq -r '.keys[0].kid' <<<"$signing_workload_jwks")" || die "the signing workload key set is not readable"
-  [[ ${#rotated_kids[@]} -eq 0 ]] || wait_runtime_api_kids "$signing_workload_kid" "$signing_user_kid"
-  lacks="$(runtime_api_lacks "$signing_workload_kid" "$signing_user_kid")" || exit 1
+  [[ ${#rotated_kids[@]} -eq 0 ]] || wait_runtime_api_kids "w:$signing_workload_kid" "u:$signing_user_kid"
+  lacks="$(runtime_api_lacks "w:$signing_workload_kid" "u:$signing_user_kid")" || exit 1
   if [[ -z "$lacks" ]]; then
     restart_signers "w:$signing_workload_kid u:$signing_user_kid" "u:$signing_user_kid"
   elif [[ ${#rotated_kids[@]} -gt 0 ]]; then
@@ -388,6 +423,8 @@ if [[ -n "$signing_workload_jwks" && -n "$signing_user_jwks" ]]; then
   fi
   unset signing_user_kid signing_workload_kid lacks
 fi
+# After the restarts above, which count as new: with settled signers the older keys go.
+if signers_settled; then make_sets; fi
 hold_rotation_lock
 # Step 1.
 k -n ruum create configmap ruum-runtime-api-jwks \
@@ -396,9 +433,9 @@ k -n ruum create configmap ruum-runtime-api-jwks \
 log "configmap ruum/ruum-runtime-api-jwks (public keys only)"
 # Step 2.
 if [[ ${#rotated_kids[@]} -gt 0 ]]; then
-  log "key rotation: waiting until the runtime API accepts the new key(s) before they sign"
+  log "key rotation: waiting until the runtime API and the core accept the new key(s) before they sign"
   wait_runtime_api_kids "${rotated_kids[@]}"
-  log "the runtime API accepts the new key(s)"
+  log "the runtime API and the core accept the new key(s)"
 fi
 unset new_workload_jwks new_user_jwks live_jwks live_workload_jwks live_user_jwks signing_workload_jwks signing_user_jwks
 # The gateway: its DSN and the user-token key (an Ed25519 seed, base64url; a file in the pod).

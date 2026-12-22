@@ -5029,15 +5029,16 @@ pub(crate) mod tests {
     }
 
     /// Card RT-SEC (backlog T-307): the Postgres store's compat window of release starts ends
-    /// RELEASE_START_COMPAT after migration 0047 was installed.
+    /// RELEASE_START_COMPAT after the migration of `app_release_starts` was installed, whatever
+    /// number it has, and no other migration opens or closes it.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_release_start_compat_follows_the_migration(pool: sqlx::PgPool) {
-        let s = super::super::postgres::PgAppStore::new(pool);
+        let s = super::super::postgres::PgAppStore::new(pool.clone());
         let until = s
             .release_start_compat_until()
             .await
             .unwrap()
-            .expect("migration 47 ran");
+            .expect("the migration of app_release_starts ran");
         let now = crate::now();
         let compat = time::Duration::try_from(RELEASE_START_COMPAT).unwrap();
         assert!(until > now, "{until} {now}");
@@ -5045,6 +5046,41 @@ pub(crate) mod tests {
             until <= now + compat + time::Duration::minutes(1),
             "{until} {now}"
         );
+        // Exactly one migration has the name, and it is the one whose file makes the table.
+        let named: Vec<i64> =
+            sqlx::query_scalar("select version from _sqlx_migrations where description = $1")
+                .bind(RELEASE_START_MIGRATION)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let makes: Vec<i64> = sqlx::migrate!("../../migrations")
+            .iter()
+            .filter(|m| m.sql.as_str().contains("create table app_release_starts"))
+            .map(|m| m.version)
+            .collect();
+        assert_eq!(named, makes);
+        assert_eq!(named.len(), 1, "{named:?}");
+        // Only this migration is old: the window is closed, although every other one is new.
+        sqlx::query(
+            "update _sqlx_migrations set installed_on = now() - interval '1 hour' where version = $1",
+        )
+        .bind(named[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let until = s.release_start_compat_until().await.unwrap().unwrap();
+        assert!(until < crate::now(), "{until}");
+        // Every other migration is old and this one is new: the window is open.
+        sqlx::query(
+            "update _sqlx_migrations set installed_on = \
+             case when version = $1 then now() else now() - interval '1 hour' end",
+        )
+        .bind(named[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let until = s.release_start_compat_until().await.unwrap().unwrap();
+        assert!(until > crate::now(), "{until}");
     }
 
     #[sqlx::test(migrations = "../../migrations")]

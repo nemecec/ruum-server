@@ -21,6 +21,14 @@
 //! (the RFC 7638 thumbprint). The public key set ([`WorkloadTokenIssuer::jwks`]) is what the
 //! runtime API reads (`RUUM_RUNTIME_WORKLOAD_JWKS_FILE`).
 //!
+//! # Key rotation (card RT-SEC, backlog T-276)
+//!
+//! An issuer signs with its own key only. It accepts tokens of its own key and of the published
+//! workload key set ([`WorkloadTokenIssuer::with_published`],
+//! `RUUM_WORKLOAD_PUBLISHED_JWKS_FILE`: the set the runtime API uses too). During a rotation the
+//! published set holds the old and the new key, so replicas that sign with different keys accept
+//! each other's tokens, and tokens of the old key pass until they expire.
+//!
 //! The issuer is the function that the node `SpecMaker` of card I-4 calls to fill
 //! `WorkloadSpec::workload_token` ([`WorkloadTokenIssuer::issue`]). A static deployment runs no
 //! code and gets no token.
@@ -214,7 +222,9 @@ pub struct WorkloadTokenIssuer {
     issuer: String,
     key: Ed25519Key,
     /// The public key set of `key` (`None` only if it could not be built: every check fails).
-    keys: Option<crate::apps::runtime_tokens::KeySet>,
+    keys: Option<Arc<crate::apps::runtime_tokens::KeySet>>,
+    /// The published workload key set, also accepted (see "Key rotation" in the module docs).
+    published: Option<Arc<crate::apps::key_files::SharedKeys>>,
     lifetime: Duration,
 }
 
@@ -230,11 +240,14 @@ impl std::fmt::Debug for WorkloadTokenIssuer {
 impl WorkloadTokenIssuer {
     /// An issuer for the instance origin `issuer` with `key`.
     pub fn new(issuer: &str, key: Ed25519Key) -> Self {
-        let keys = crate::apps::runtime_tokens::KeySet::from_jwks(&key.jwks()).ok();
+        let keys = crate::apps::runtime_tokens::KeySet::from_jwks(&key.jwks())
+            .ok()
+            .map(Arc::new);
         Self {
             issuer: issuer.trim_end_matches('/').to_string(),
             key,
             keys,
+            published: None,
             lifetime: WORKLOAD_TOKEN_LIFETIME,
         }
     }
@@ -256,6 +269,46 @@ impl WorkloadTokenIssuer {
     pub fn with_lifetime(mut self, lifetime: Duration) -> Self {
         self.lifetime = lifetime.min(WORKLOAD_TOKEN_LIFETIME);
         self
+    }
+
+    /// Also accepts tokens of the keys of `published` (public keys; see "Key rotation" in the
+    /// module docs). It never signs with them.
+    pub fn with_published(mut self, published: Arc<crate::apps::key_files::SharedKeys>) -> Self {
+        self.published = Some(published);
+        self
+    }
+
+    /// The `kid`s this issuer accepts: its own key first, then the published ones (for the log).
+    pub fn accepted_kids(&self) -> Vec<String> {
+        let mut kids = vec![self.key.kid.clone()];
+        for kid in self.published.iter().flat_map(|p| p.kids()) {
+            if !kids.contains(&kid) {
+                kids.push(kid);
+            }
+        }
+        kids
+    }
+
+    /// The key set that checks `token`: the own key's when the token names its `kid` (or none),
+    /// else the published set.
+    fn keys_for(
+        &self,
+        token: &str,
+    ) -> std::result::Result<
+        Arc<crate::apps::runtime_tokens::KeySet>,
+        crate::apps::runtime_tokens::TokenError,
+    > {
+        if let Some(published) = &self.published {
+            let kid = (token.len() <= crate::apps::runtime_tokens::MAX_TOKEN_BYTES)
+                .then(|| jsonwebtoken::decode_header(token).ok()?.kid)
+                .flatten();
+            if kid.is_some_and(|k| k != self.key.kid) {
+                return Ok(published.get());
+            }
+        }
+        self.keys.clone().ok_or_else(|| {
+            crate::apps::runtime_tokens::TokenError("the issuer has no key set".into())
+        })
     }
 
     pub fn issuer(&self) -> &str {
@@ -365,12 +418,8 @@ impl WorkloadTokenIssuer {
         crate::apps::runtime_tokens::BindingToken,
         crate::apps::runtime_tokens::TokenError,
     > {
-        let Some(keys) = &self.keys else {
-            return Err(crate::apps::runtime_tokens::TokenError(
-                "the issuer has no key set".into(),
-            ));
-        };
-        crate::apps::runtime_tokens::verify_binding_token(token, keys, &self.issuer)
+        let keys = self.keys_for(token)?;
+        crate::apps::runtime_tokens::verify_binding_token(token, &keys, &self.issuer)
     }
 
     /// Signs the ticket of one internal gateway call (`typ: app_call_ticket`, card G-3c).
@@ -389,15 +438,12 @@ impl WorkloadTokenIssuer {
         crate::apps::runtime_tokens::CallTicket,
         crate::apps::runtime_tokens::TokenError,
     > {
-        let Some(keys) = &self.keys else {
-            return Err(crate::apps::runtime_tokens::TokenError(
-                "the issuer has no key set".into(),
-            ));
-        };
-        crate::apps::runtime_tokens::verify_call_ticket(token, keys, &self.issuer)
+        let keys = self.keys_for(token)?;
+        crate::apps::runtime_tokens::verify_call_ticket(token, &keys, &self.issuer)
     }
 
-    /// Checks a workload token, or (when `delegated`) also a delegated token, of this issuer.
+    /// Checks a workload token, or (when `delegated`) also a delegated token, of this issuer
+    /// (its own key or a published one).
     pub fn verify(
         &self,
         token: &str,
@@ -406,12 +452,8 @@ impl WorkloadTokenIssuer {
         crate::apps::runtime_tokens::Credential,
         crate::apps::runtime_tokens::TokenError,
     > {
-        let Some(keys) = &self.keys else {
-            return Err(crate::apps::runtime_tokens::TokenError(
-                "the issuer has no key set".into(),
-            ));
-        };
-        crate::apps::runtime_tokens::verify_credential(token, keys, &self.issuer, delegated)
+        let keys = self.keys_for(token)?;
+        crate::apps::runtime_tokens::verify_credential(token, &keys, &self.issuer, delegated)
     }
 }
 
@@ -679,6 +721,102 @@ mod tests {
         v.set_audience(&[INTERNAL_AUDIENCE]);
         let c = jsonwebtoken::decode::<WorkloadClaims>(token.expose(), &key, &v).unwrap();
         assert_eq!(c.claims.sub, id.app.0);
+    }
+
+    /// Card RT-SEC (backlog T-276): during a rotation two cores sign with different keys and
+    /// both have the published set of both keys. Each accepts every kind of token of the other
+    /// (and its own), a key outside the set is refused, and without the published set a core
+    /// accepts its own key only.
+    #[test]
+    fn cores_with_different_keys_accept_each_others_tokens_in_a_rotation() {
+        use crate::apps::key_files::SharedKeys;
+        use crate::apps::runtime_tokens::{BindingTokenClaims, CallTicketClaims, KeySet, Workload};
+        use crate::identity::app_sign_in::AppEnv;
+        const ISS: &str = "https://ruum.test";
+        let accepts = |core: &WorkloadTokenIssuer, signer: &WorkloadTokenIssuer| -> [bool; 4] {
+            let id = identity(TenantId(Uuid::now_v7()), Environment::Live);
+            let w = Workload {
+                tenant: id.tenant,
+                app: id.app,
+                principal: id.app.0,
+                deployment: id.deployment,
+                environment: AppEnv::Live,
+            };
+            let target = NodeId(Uuid::now_v7());
+            let workload = signer.issue(&id).unwrap();
+            let delegated = signer
+                .sign_delegated(&w, vec!["doc".into()], Uuid::now_v7(), None)
+                .unwrap();
+            let binding = signer
+                .sign_binding_token(&BindingTokenClaims::new(
+                    ISS,
+                    &w,
+                    target,
+                    Uuid::now_v7(),
+                    "orders".into(),
+                    vec!["orders.read".into()],
+                    None,
+                    None,
+                    Vec::new(),
+                ))
+                .unwrap();
+            let ticket = signer
+                .sign_call_ticket(&CallTicketClaims::new(
+                    ISS,
+                    &w,
+                    target,
+                    Uuid::now_v7(),
+                    "orders".into(),
+                    vec!["orders.read".into()],
+                    None,
+                    Vec::new(),
+                ))
+                .unwrap();
+            [
+                core.verify(workload.expose(), false).is_ok(),
+                core.verify(delegated.expose(), true).is_ok(),
+                core.verify_binding_token(binding.expose()).is_ok(),
+                core.verify_call_ticket(ticket.expose()).is_ok(),
+            ]
+        };
+        let set = |issuers: &[&WorkloadTokenIssuer]| {
+            let keys: Vec<Value> = issuers
+                .iter()
+                .map(|i| i.jwks()["keys"][0].clone())
+                .collect();
+            KeySet::from_jwks(&serde_json::json!({ "keys": keys })).unwrap()
+        };
+        let (old, new) = (
+            WorkloadTokenIssuer::generate(ISS),
+            WorkloadTokenIssuer::generate(ISS),
+        );
+        let foreign = WorkloadTokenIssuer::generate(ISS);
+        assert_eq!(accepts(&old, &new), [false; 4], "no published set");
+        // The set before the rotation: only the old key.
+        let published = Arc::new(SharedKeys::new(set(&[&old])));
+        let old = old.with_published(published.clone());
+        let new = new.with_published(published.clone());
+        assert_eq!(accepts(&old, &new), [false; 4], "not published yet");
+        // A core accepts its own key, whatever the published set holds.
+        assert_eq!(accepts(&new, &new), [true; 4], "the own key");
+        published.set(set(&[&new, &old]));
+        for (core, signer, what) in [
+            (&old, &new, "a new token at an old core"),
+            (&new, &old, "an old token at a new core"),
+            (&old, &old, "the old core's own"),
+            (&new, &new, "the new core's own"),
+        ] {
+            assert_eq!(accepts(core, signer), [true; 4], "{what}");
+        }
+        assert_eq!(accepts(&old, &foreign), [false; 4], "a foreign key");
+        assert_eq!(accepts(&new, &foreign), [false; 4], "a foreign key");
+        assert_eq!(
+            new.accepted_kids(),
+            [new.kid().to_string(), old.kid().to_string()]
+        );
+        // The old key leaves the set: the new core refuses it.
+        published.set(set(&[&new]));
+        assert_eq!(accepts(&new, &old), [false; 4], "a key that left");
     }
 
     #[test]

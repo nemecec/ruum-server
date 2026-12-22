@@ -55,6 +55,9 @@ adminSources: []
 proxyProtocolFrom: 10.20.1.0/24
 
 server:
+  # Only ops/deploy-chart.sh sets it, for the steps that run a runtime API from before card RT-SEC:
+  # peer/tenant stays on the internal listener 8493 next to 8496. Every full release sets it false.
+  peerTenantAlsoInternal: false
   # At least two (design 12.7); the chart refuses fewer.
   replicas: 2
   # The pause before SIGTERM, and the drain after it (RUUM_SHUTDOWN_GRACE_SECONDS; longer than

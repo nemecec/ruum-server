@@ -20,6 +20,7 @@ RUUM_DAV_BIND required
 RUUM_DAV_URL required
 RUUM_INTERNAL_BIND required
 RUUM_PEER_TENANT_BIND optional
+RUUM_PEER_TENANT_ALSO_INTERNAL optional
 RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR optional
 RUUM_REQUEST_TIMEOUT_SECONDS optional
 RUUM_SHUTDOWN_GRACE_SECONDS optional
@@ -111,6 +112,7 @@ RUUM_OPENBAO_TRANSIT_MOUNT optional
 # key set goes. Off without the key file.
 RUUM_WORKLOAD_TOKEN_KEY_FILE optional
 RUUM_WORKLOAD_JWKS_FILE optional
+RUUM_WORKLOAD_PUBLISHED_JWKS_FILE optional
 RUUM_APP_USER_TOKEN_KEY_FILE optional
 
 # The runtime driver of the sandboxes (backlog I6-1; config.rs RuntimeSettings, wiring.rs).

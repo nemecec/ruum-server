@@ -1208,22 +1208,23 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   The runtime API holds no private key and no service account token. A new key (card RT-SEC,
   backlog T-276): put the new seed in the settings and run the platform step; no hand restart.
   The step publishes the new key next to the key that signs now (`k8s/jwks-rotate.sh`), waits
-  until every runtime API pod logged the new `kid` (the runtime API reads its key set files again
-  every 10 s and logs its `kid`s at each change and every 5 minutes,
-  `crates/ruum-runtime-api/src/keys.rs`), and only then writes the new seed to the
-  Secrets and restarts `ruum-server` (and `ruum-gateway` for the user-token key). So the new key
-  is accepted before it signs, and tokens of the old key still pass the runtime API until they
-  expire; the next rotation drops the old key. When the runtime API does not log the new key
-  within 5 minutes, the step stops before any signing key changes; run it again. A step that
-  stopped later, before the signers restarted, restarts them at its next run (annotation
-  `ruum.space/signing-kids` on both Deployments; a Deployment without it restarts once, at the
-  first platform step after the release with card RT-SEC). One platform step at a time does this:
-  it holds the Lease `ruum/ruum-key-rotation`, and a second one stops (after a killed step, for up
-  to 15 minutes). Do not rotate before a release with card RT-SEC
-  is live: an older runtime API does not log its keys, so the step stops at the wait. The core
-  checks the workload tokens on its own internal routes with its own key only: for up to about
-  5 minutes after the restart, a sandbox whose token the old core made gets `401` there until its
-  token is renewed.
+  until every runtime API pod and every `ruum-server` pod logged the new `kid` (both read the
+  key set files again every 10 s and log their `kid`s at each change and every 5 minutes,
+  `crates/ruum-core/src/apps/key_files.rs`), and only then writes the new seed to the Secrets
+  and restarts `ruum-server` (and `ruum-gateway` for the user-token key). The core checks each
+  workload token a second time: it accepts its own key and the published workload keys
+  (`RUUM_WORKLOAD_PUBLISHED_JWKS_FILE`, the same ConfigMap, public keys only). So the new key is
+  accepted before it signs, replicas with different keys accept each other's tokens during the
+  restart, and tokens of the old key pass until they expire. A published key is dropped by a
+  later step only when the signers have run with their key for 20 minutes (annotation
+  `ruum.space/signing-since`): quick rotations keep every key, at most 4, and a fifth is refused.
+  When a pod does not log the new key within 5 minutes, the step stops before any signing key
+  changes; run it again. A step that stopped later, before the signers restarted, restarts them at
+  its next run (annotation `ruum.space/signing-kids` on both Deployments; a Deployment without it
+  restarts once, at the first platform step after the release with card RT-SEC). One platform step
+  at a time does this: it holds the Lease `ruum/ruum-key-rotation`, and a second one stops (after a
+  killed step, for up to 15 minutes). Do not rotate before a release with card RT-SEC is live: older
+  processes do not log their keys, so the step stops at the wait.
 - **One issuer.** ruum-server's `RUUM_PUBLIC_URL`, the gateway's `RUUM_GATEWAY_ISSUER` and the
   runtime API's `RUUM_RUNTIME_ISSUER` are the same origin (`tests/run.sh` on the chart,
   `ops/runtime-api-check.sh` on the cluster).
@@ -1236,13 +1237,15 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   backlog T-275) that only the runtime API reaches (`RUUM_RUNTIME_PEER_TENANT_URL`); it is not on
   8493, which the edge and the gateway reach. The netpol probe proves that the edge, the gateway
   and a sandbox are refused there. A new runtime API next to an older core asks the internal
-  listener once when 8496 fails. Between step 3a and 3b of a deploy (or a rollback) the older
-  runtime API next to the newer core finds no tenant for a peer (the route is no longer on 8493):
-  for those minutes all sandboxes' connections count in the one share of unknown peers (each
-  address still has its own cap), so one tenant could fill that share; access is not affected.
+  listener once when 8496 fails. An older
+  runtime API (its image has no label `space.ruum.peer-tenant-listener`) knows 8493 only, so
+  `ops/deploy-chart.sh` keeps the route on 8493 too while one runs next to a new core
+  (`RUUM_PEER_TENANT_ALSO_INTERNAL`): in steps 3a and 3b of the deploy that brings the listener,
+  then step 3c takes it off 8493; on a rollback past it, one step before step 3a gives it back.
+  So each tenant keeps its own connection share in every pair of versions.
 - **Release starts in a rollback** (card RT-SEC, backlog T-307). A publish of a node22 app without
   bindings starts its image once before the switch, and the core gives that start a token only
-  with a stored record (`app_release_starts`). In the 30 minutes after migration 0047 a start of
+  with a stored record (`app_release_starts`). In the 30 minutes after its migration a start of
   an older core counts without one. In a later rollback past card RT-SEC (and the deploy after
   it), while old and new cores run side by side, a publish on the old core can fail at that start
   when a new core answers it. It fails closed: the live version stays; publish again after the

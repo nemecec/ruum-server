@@ -1994,12 +1994,16 @@ pub trait AppStore: Send + Sync {
     /// Until when a start before a release without a record still counts by the age of its ID
     /// (card RT-SEC, backlog T-307; expand, then contract, design 12.7): a core of the previous
     /// release makes such starts without a record during the rolling deploy that brings
-    /// `app_release_starts`. [`RELEASE_START_COMPAT`] after migration 0047 was installed; `None`
+    /// `app_release_starts`. [`RELEASE_START_COMPAT`] after its migration was installed; `None`
     /// when the store has no migration record (the memory store: never).
     async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>>;
 }
 
-/// How long after migration 0047 (`app_release_starts`) a start before a release without a
+/// The name of the migration that brings `app_release_starts`, as sqlx records it (the file name
+/// after its number, with spaces). Not its number, which can change before the merge.
+pub(crate) const RELEASE_START_MIGRATION: &str = "app release starts";
+
+/// How long after the migration of `app_release_starts` a start before a release without a
 /// record still counts by the age of its ID ([`AppStore::release_start_compat_until`]): longer
 /// than the rolling deploy that brings it (the migration step, then two rollouts of at most
 /// 10 minutes each).

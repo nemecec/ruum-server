@@ -1654,6 +1654,16 @@ YAML
     doc_of "$TMP/ruum-rt.yaml" Service ruum-server-peer-tenant | grep -qF '{ name: peer-tenant, port: 8496, targetPort: peer-tenant }' &&
     grep -qF '{ name: RUUM_RUNTIME_PEER_TENANT_URL, value: "http://ruum-server-peer-tenant.ruum.svc.cluster.local:8496" }' "$TMP/rt.yaml" &&
     ok "peer/tenant has its own listener (8496, Service ruum-server-peer-tenant) and the runtime API asks it there" || bad "the peer/tenant listener, its Service or the runtime API's address of it is missing"
+  # Only ops/deploy-chart.sh puts the route on 8493 too, for its steps next to an older runtime API.
+  ! grep -q RUUM_PEER_TENANT_ALSO_INTERNAL "$TMP/ruum-rt.yaml" &&
+    helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set server.peerTenantAlsoInternal=true 2>/dev/null | grep -qF '{ name: RUUM_PEER_TENANT_ALSO_INTERNAL, value: "true" }' &&
+    ok "peer/tenant is on 8493 only with server.peerTenantAlsoInternal (off by default)" || bad "server.peerTenantAlsoInternal is on by default or does nothing"
+  # The core accepts the published workload keys (T-276): the runtime API's ConfigMap, public keys
+  # only, optional, mounted as a directory (a subPath is never updated in a running pod).
+  grep -qF '{ name: RUUM_WORKLOAD_PUBLISHED_JWKS_FILE, value: /var/run/ruum-workload-published/workload.json }' "$TMP/rt-srv.yaml" &&
+    grep -qF '{ name: workload-published, mountPath: /var/run/ruum-workload-published, readOnly: true }' "$TMP/rt-srv.yaml" &&
+    grep -qF 'configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }], optional: true }' "$TMP/rt-srv.yaml" &&
+    ok "ruum-server reads the published workload keys from the runtime API's ConfigMap (public, optional, updated in place)" || bad "ruum-server misses the published workload key set"
   doc_of "$P" NetworkPolicy ruum-server-peer-tenant-from-runtime-api >"$TMP/np-peer.yaml"
   grep -qF 'policyTypes: [Ingress]' "$TMP/np-peer.yaml" && grep -qF 'matchLabels: { app: ruum-server }' "$TMP/np-peer.yaml" &&
     grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-peer.yaml" && [[ "$(grep -c 'podSelector:' "$TMP/np-peer.yaml")" == 2 ]] &&
@@ -3254,6 +3264,9 @@ ka="$(printf 'nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A' | bash "$STG/k8s/ed25
 kb="$(printf 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA' | bash "$STG/k8s/ed25519-jwks.sh")"
 kid_a="$(jq -r '.keys[0].kid' <<<"$ka")" kid_b="$(jq -r '.keys[0].kid' <<<"$kb")"
 kab="$(jq -c --argjson b "$kb" '{keys: ($b.keys + .keys)}' <<<"$ka")"
+kc="$(printf 'ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A' | bash "$STG/k8s/ed25519-jwks.sh")" kid_c="$(jq -r '.keys[0].kid' <<<"$kc")"
+kabc="$(jq -c --argjson a "$ka" --argjson c "$kc" '{keys: ($a.keys + .keys + $c.keys)}' <<<"$kb")"
+k4="$(jq -c '.keys[0] as $k | {keys: [range(4) | $k + {kid: "old-\(.)"}]}' <<<"$ka")"
 rot() { bash "$STG/k8s/jwks-rotate.sh" "$@" | jq -c '[.rotating, .kid, [.jwks.keys[].kid]]'; }
 [[ -n "$kid_a" && -n "$kid_b" && "$kid_a" != "$kid_b" ]] &&
   [[ "$(rot "$ka" "" "")" == "[false,\"$kid_a\",[\"$kid_a\"]]" ]] &&
@@ -3262,9 +3275,15 @@ rot() { bash "$STG/k8s/jwks-rotate.sh" "$@" | jq -c '[.rotating, .kid, [.jwks.ke
   [[ "$(rot "$kb" "" "$ka")" == "[true,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
   [[ "$(rot "$kb" "$kab" "$kb")" == "[false,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
   [[ "$(rot "$ka" "$kab" "$kb")" == "[true,\"$kid_a\",[\"$kid_a\",\"$kid_b\"]]" ]] &&
+  [[ "$(rot "$kc" "$kab" "$kb")" == "[true,\"$kid_c\",[\"$kid_c\",\"$kid_b\"]]" ]] &&
+  [[ "$(rot "$kc" "$kab" "$kb" keep)" == "[true,\"$kid_c\",[\"$kid_c\",\"$kid_b\",\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$kb" "$kabc" "$kb")" == "[false,\"$kid_b\",[\"$kid_b\",\"$kid_a\"]]" ]] &&
+  [[ "$(rot "$kb" "$kabc" "$kb" keep)" == "[false,\"$kid_b\",[\"$kid_b\",\"$kid_a\",\"$kid_c\"]]" ]] &&
   ok "k8s/jwks-rotate.sh: a new seed publishes the new key next to the signing one; after it, the old key stays until the next rotation" ||
   bad "k8s/jwks-rotate.sh: wrong key set or rotation flag"
 expect 1 "k8s/jwks-rotate.sh refuses a new set without exactly one key" bash -c "bash '$STG/k8s/jwks-rotate.sh' '$kab' '' '' >/dev/null || exit 1"
+expect 5 "k8s/jwks-rotate.sh refuses a rotation that must keep more than 4 keys" bash "$STG/k8s/jwks-rotate.sh" "$kb" "$k4" "$ka" keep
+expect 2 "k8s/jwks-rotate.sh refuses an unknown fourth argument" bash "$STG/k8s/jwks-rotate.sh" "$kb" "$ka" "$ka" drop
 ! grep -qE '[0-9A-Za-z_-]{43}' <(bash "$STG/k8s/jwks-rotate.sh" "$kb" "$ka" "$ka" | jq -r '.jwks.keys[] | del(.x, .kid) | tostring') &&
   ok "k8s/jwks-rotate.sh publishes public key fields only" || bad "k8s/jwks-rotate.sh output has an unexpected long value"
 # The order in k8s/apply.sh: the key sets (step 1), the wait for the runtime API (step 2), then the
@@ -3282,12 +3301,16 @@ grep -q 'ed25519-jwks.sh' "$TMP/signing-jwks.sh" && ! grep -qE '<<<|mktemp|>"\$'
 # The wait of step 2 with a fake kubectl (Kimi review of RT-SEC, finding 3): only the newest
 # "loaded" line of a Ready pod counts; a pod that is not Ready (Pending), a Deployment without a
 # pod and an older line do not pass; no runtime API at all passes.
-awk '/^(runtime_api_lacks|wait_runtime_api_kids)\(\) \{/ { on = 1 } on { print } on && /^\}/ { on = 0 }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
-wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <kid>: exit status of the wait
-  ( FAKE_DEP="$1" FAKE_PODS="$2" FAKE_READY="$3" FAKE_LOG="$4"
+awk '/^(pods_lack|runtime_api_lacks|wait_runtime_api_kids)\(\) \{/ { on = 1 } on { print } on && /^\}/ { on = 0 }' "$STG/k8s/apply.sh" >"$TMP/wait-kids.sh"
+wait_case() { # wait_case <deployment name or empty> <pods json> <ready> <log> <kid> [<core's log> [<core's volume>]]: exit status of the wait
+  ( FAKE_DEP="$1" FAKE_PODS="$2" FAKE_READY="$3" FAKE_LOG="$4" FAKE_CORE="${6-}" FAKE_VOL="${7-other}"
     k() { case "$*" in
       *"get deployment ruum-runtime-api"*) printf '%s' "$FAKE_DEP" ;;
       *"get pods -l app=ruum-runtime-api -o json"*) printf '%s' "$FAKE_PODS" ;;
+      *"get deployment ruum-server"*) printf '{"spec":{"template":{"spec":{"volumes":[{"name":"%s"}]}}}}' "$FAKE_VOL" ;;
+      *"get pods -l app=ruum-server -o json"*) printf '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}}]}' ;;
+      *"get pod srv-1 "*) printf True ;;
+      *"logs srv-1 "*) printf '%s\n' "$FAKE_CORE" ;;
       *"get pod "*) printf '%s' "$FAKE_READY" ;;
       *"logs "*) printf '%s\n' "$FAKE_LOG" ;;
       *) return 1 ;;
@@ -3306,6 +3329,15 @@ wait_case deployment.apps/ruum-runtime-api "$pending" False "$(line "OLD,NEW")" 
 wait_case deployment.apps/ruum-runtime-api '{"items":[]}' True "" NEW && r4=0 || r4=1
 wait_case "" '{"items":[]}' True "" NEW && r5=0 || r5=1
 wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line "OLD,-NEW")" -NEW && r6=0 || r6=1
+# The core too, for a workload key only (review of RT-SEC, change 2).
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "$(line OLD)" workload-key && c1=0 || c1=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "" workload-key && c2=0 || c2=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "$(line "OLD,NEW")" workload-key && c3=0 || c3=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" u:NEW "$(line OLD)" workload-key && c4=0 || c4=1
+wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "" && c5=0 || c5=1
+[[ "$c1$c2$c3$c4$c5" == 11000 ]] &&
+  ok "k8s/apply.sh waits for every ruum-server pod too before a new workload key signs (not for a user-token key, nor a core without the key)" ||
+  bad "k8s/apply.sh: the wait for the core is wrong (results $c1$c2$c3$c4$c5, want 11000)"
 [[ "$r1$r2$r3$r4$r5$r6" == 011100 ]] &&
   ok "k8s/apply.sh waits for every runtime API pod (Ready, its newest loaded line); a pending pod, no pod, an older line do not pass" ||
   bad "k8s/apply.sh: the wait for the runtime API is wrong (results $r1$r2$r3$r4$r5$r6, want 011100)"
@@ -3364,7 +3396,10 @@ kubectl() {
       jq -nc --arg w "$n" --arg u "$d" '{data: {"workload.json": $w, "user.json": $u}}' ;;
     *"apply -f -") cat >"$C/cm"; echo "$WHO publish $(kids)" >>"$C/events" ;;
     *"get deployment ruum-runtime-api"*) echo deployment.apps/ruum-runtime-api ;;
-    *"get deployment "*) d="$5"; jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v} end)}}' ;;
+    *"get deployment "*) d="$5"; jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" --arg s "$(cat "$C/since-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v, "ruum.space/signing-since": $s} end)}, spec: {template: {spec: {volumes: [{name: "workload-key"}]}}}}' ;;
+    *"get pods -l app=ruum-server"*) echo '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}}]}' ;;
+    *"get pod srv-1"*) printf True ;;
+    *"logs srv-1"*) [[ -e "$C/old-core" ]] || echo "the key sets are loaded $(kids)" ;;
     *"get pods -l app=ruum-runtime-api"*) echo '{"items":[{"metadata":{"name":"rt-1"},"status":{"phase":"Running"}}]}' ;;
     *"get pod rt-1"*) printf True ;;
     *"logs rt-1"*) [[ -e "$C/old-runtime" ]] || echo "the key sets are loaded $(kids)" ;;
@@ -3373,7 +3408,8 @@ kubectl() {
       cp "$C/secret-ruum-workload-token-key" "$C/runs-$d-w"; cp "$C/secret-ruum-gateway" "$C/runs-$d-u"
       echo "$WHO restart $d" >>"$C/events" ;;
     *"rollout status "*) : ;;
-    *"annotate deployment/"*) d="${all#*deployment/}"; printf '%s' "${all##*signing-kids=}" >"$C/kids-${d%% *}" ;;
+    *"annotate deployment/"*) d="${all#*deployment/}"; printf '%s' "${all##*signing-kids=}" >"$C/kids-${d%% *}"
+      v="${all#*signing-since=}"; printf '%s' "${v%% *}" >"$C/since-${d%% *}" ;;
     *"delete secret "*) : ;;
     *) echo "fake kubectl: $all" >&2; return 1 ;;
   esac
@@ -3394,7 +3430,8 @@ rot_reset() { # rot_reset <seed of the live Secret> <seed the signers run with> 
   printf '%s' "$1" >"$C/secret-ruum-workload-token-key"; printf '%s' "$seed_u" >"$C/secret-ruum-gateway"
   printf '%s' "$2" >"$C/runs-ruum-server-w"
   jq -nc --arg w "$(jq -c --argjson b "$kb" '{keys: (.keys + $b.keys)}' <<<"$ka")" --arg u "$ku" '{data: {"workload.json": $w, "user.json": $u}}' >"$C/cm"
-  [[ -z "$3" ]] || { printf 'w:%s u:%s' "$3" "$kid_u" >"$C/kids-ruum-server"; printf 'u:%s' "$kid_u" >"$C/kids-ruum-gateway"; }
+  [[ -z "$3" ]] || { printf 'w:%s u:%s' "$3" "$kid_u" >"$C/kids-ruum-server"; printf 'u:%s' "$kid_u" >"$C/kids-ruum-gateway"
+    echo 1000 >"$C/since-ruum-server"; echo 1000 >"$C/since-ruum-gateway"; }
 }
 seed_a=nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A seed_b=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
 seed_c=ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A seed_u=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A
@@ -3413,8 +3450,22 @@ rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/fail-restart"
 rot_run one "$seed_b" && r1=0 || r1=1
 f1="$(free && echo free)"; rm "$C/fail-restart"; : >"$C/events"
 rot_run two "$seed_c" && r2=0 || r2=1
-[[ "$r1$r2$f1" == 10free && "$(sed -n 1p "$C/events")" == "two restart ruum-server" && "$(sed -n 2p "$C/events")" == "two publish $kid_c,$kid_b,$kid_u" && "$(runs)" == "$seed_c" ]] &&
+[[ "$r1$r2$f1" == 10free && "$(sed -n 1p "$C/events")" == "two restart ruum-server" && "$(sed -n 2p "$C/events")" == "two publish $kid_c,$kid_b,$kid_a,$kid_u" && "$(runs)" == "$seed_c" ]] &&
   ok "key rotation: a stopped one is finished (restart) before the next one publishes, and it freed the lock" || bad "key rotation: a stopped one is not finished first ($r1$r2$f1): $(tr '\n' ';' <"$C/events")"
+# Quick rotations (independent Kimi review of RT-SEC, finding 3): A to B to C at once keeps A,
+# whose tokens may still be valid; once the signers ran 20 minutes with C, a plain step drops it.
+rot_reset "$seed_a" "$seed_a" "$kid_a"
+rot_run one "$seed_b" && rot_run two "$seed_c" && r1=0 || r1=1
+p2="$(kids_of() { jq -r '.data["workload.json"] | fromjson | [.keys[].kid] | join(",")' "$C/cm"; }; kids_of
+  echo $(( $(date -u +%s) - 1100 )) | tee "$C/since-ruum-server" >"$C/since-ruum-gateway"; rot_run three "$seed_c"; kids_of
+  echo $(( $(date -u +%s) - 1300 )) | tee "$C/since-ruum-server" >"$C/since-ruum-gateway"; rot_run four "$seed_c"; kids_of)"
+[[ "$r1" == 0 && "$p2" == "$kid_c,$kid_b,$kid_a"$'\n'"$kid_c,$kid_b,$kid_a"$'\n'"$kid_c,$kid_b" ]] &&
+  ok "key rotation: two quick rotations keep the first key until its tokens are over (20 minutes)" || bad "key rotation: a key is dropped too early or never ($r1): $p2"
+# A core that did not load the new key stops the rotation before the signing Secrets.
+rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/old-core"
+rot_run one "$seed_b" && r1=0 || r1=1
+[[ "$r1" == 1 && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] && ! grep -qE 'secret|restart' "$C/events" && grep -q 'srv-1' "$C/out-one" &&
+  ok "key rotation: a core that does not name the key stops it before any key changes" || bad "key rotation: goes on without the core ($r1): $(tail -3 "$C/out-one")"
 rot_reset "$seed_b" "$seed_b" ""; touch "$C/old-runtime"
 rot_run one "$seed_b" && r1=0 || r1=1
 rot_run two "$seed_c" && r2=0 || r2=1
@@ -3432,7 +3483,8 @@ rot_run one "$seed_b" 'jq ".spec.holderIdentity = \"other\"" "$C/lease" >"$C/lea
 [[ "$r1" == 1 && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" && "$(jq -r .spec.holderIdentity "$C/lease")" == other ]] && ! grep -q secret "$C/events" &&
   ok "key rotation: a step that lost the lock stops before the signing Secrets and leaves the other's lock" || bad "key rotation: a step that lost the lock goes on ($r1)"
 grep -qF "'the key sets are loaded'" "$STG/k8s/apply.sh" && grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-runtime-api/src/keys.rs" &&
-  ok "k8s/apply.sh waits for the runtime API's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs"
+  grep -qF '"the key sets are loaded"' "$ROOT/crates/ruum-server/src/wiring.rs" &&
+  ok "k8s/apply.sh waits for the runtime API's and the core's own log line of the loaded key sets" || bad "the log line k8s/apply.sh waits for differs from crates/ruum-runtime-api/src/keys.rs or crates/ruum-server/src/wiring.rs"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
 # step 3b with this commit's; on a rollback the other way round (review of RT-DEPLOY, 1); the live
 # record is read under the lock.
@@ -3470,7 +3522,8 @@ case "$1" in
   history) echo "helm history" >>"$RB/calls"
     case "$(cat "$RB/history")" in notfound) echo 'Error: release: not found' >&2; exit 1 ;; down) echo 'Error: the server is down' >&2; exit 1 ;; *) cat "$RB/history" ;; esac ;;
   get) if [[ -n "$rev" ]]; then cat "$RB/values-$rev"; else cat "$RB/values-live"; fi ;;
-  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi, st: .deployStep}' "$f")" >>"$RB/calls"
+  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi, st: .deployStep} + (if .server.peerTenantAlsoInternal then {p: true} else {} end)' "$f")" >>"$RB/calls"
+    [[ "$f" == */values-last.json ]] && exit "$(cat "$RB/fail3c" 2>/dev/null || echo 0)"
     [[ "$f" == */values.json ]] && exit "$(cat "$RB/fail3b")"; exit 0 ;;
   rollback) echo "helm rollback $3" >>"$RB/calls"; exit "$(cat "$RB/rollback-rc")" ;;
 esac
@@ -3485,7 +3538,8 @@ rbrun() { # rbrun <history> <fail3b> <rollback rc> [<lock rc> [<rollback mode> [
   rbn=$((rbn + 1))
   printf '%s' "$1" >"$rb/history"; echo "$2" >"$rb/fail3b"; echo "$3" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp$rbn"
   RB="$rb" LOCK_RC="${4:-0}" RBK="${5:-0}" LRT="${6-old-rt}" TRT="${7-new-rt}" PATH="$rb/bin:$PATH" bash -c 'set -euo pipefail
-    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st}" >"$1"; }
+    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --argjson p "$peer_compat" --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st, server: {peerTenantAlsoInternal: \$p}}" >"$1"; }
+    ghcr_label() { [[ "$2" == space.ruum.peer-tenant-listener ]] || return 1; case "$1" in down*) return 1 ;; before*) : ;; *) echo 8496 ;; esac; }; peer_compat=false
     ruum_lock_renew() { return "$LOCK_RC"; }
     STG=/x; tmp="$1"; holder=h; commit=c-this; rollback=$RBK; live_rtapi=$LRT; rtapi=$TRT; source "$2"' _ "$rb/tmp$rbn" "$rb/part.sh" >"$rb/out" 2>&1
 }
@@ -3539,6 +3593,25 @@ grep -qF 'lost the deploy lock after step 3a: the live core runs next to the run
 rbrun "$H2" 0 0 0 0 new-rt new-rt
 [[ "$(rbcalls)" == 'helm upgrade values.json {"s":"this-server","r":"new-rt","st":""}|' ]] &&
   ok "a redeploy whose runtime API is live takes one step (fake helm)" || bad "a redeploy: $(rbcalls) $(cat "$rb/out")"
+# A runtime API from before the peer/tenant listener (its image has no label): the core keeps the
+# route on 8493 while one runs next to it, in both directions (independent Kimi review of
+# RT-SEC, finding 1).
+rbrun "$H2" 0 0 0 0 before-rt new-rt
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-core.json {"s":"this-server","r":"before-rt","st":"core-first","p":true}|helm upgrade values.json {"s":"this-server","r":"new-rt","st":"","p":true}|helm upgrade values-last.json {"s":"this-server","r":"new-rt","st":""}|' ]] &&
+  ok "a deploy over an older runtime API keeps peer/tenant on 8493 in steps 3a and 3b, and step 3c takes it off" || bad "the deploy over an older runtime API: $(rbcalls) $(cat "$rb/out")"
+echo 1 >"$rb/fail3c"
+rbrun "$H2" 0 0 0 0 before-rt new-rt && r1=0 || r1=1
+[[ "$r1" == 1 ]] && grep -qF 'still answers peer/tenant on 8493 too (backlog T-275); run deploy.sh again' "$rb/out" && ! grep -q 'helm rollback' "$rb/calls" &&
+  ok "a failed step 3c says that the release runs and what is left" || bad "a failed step 3c ($r1): $(rbcalls) $(cat "$rb/out")"
+rm "$rb/fail3c"
+rbrun "$H2" 0 0 0 1 new-rt before-rt
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-peer.json {"s":"live-server","r":"old-rt","st":"peer-tenant-compat","p":true}|helm upgrade values-rtapi.json {"s":"live-server","r":"before-rt","st":"runtime-api-first","p":true}|helm upgrade values.json {"s":"this-server","r":"before-rt","st":""}|' ]] &&
+  ok "a rollback to an older runtime API gives the live core peer/tenant on 8493 before that runtime API starts" || bad "the rollback to an older runtime API: $(rbcalls) $(cat "$rb/out")"
+rbrun "$H2" 0 0 0 0 down-rt new-rt && r1=0 || r1=1
+[[ "$r1" == 1 ]] && ! grep -q 'helm upgrade' "$rb/calls" &&
+  ok "a registry error while reading the runtime API's label stops before step 3a" || bad "a registry error in step 3 ($r1): $(rbcalls)"
+grep -qxF 'LABEL space.ruum.peer-tenant-listener="8496"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'server: { peerTenantAlsoInternal: $peer }' "$dc" &&
+  ok "the ruum-gateway image names the peer/tenant listener, and every release sets server.peerTenantAlsoInternal" || bad "the label or the value of the peer/tenant listener is missing"
 # The runtime API's memory limit covers the call bodies the internal gateway may hold (Kimi
 # review of RT-DEPLOY, 6): HELD_BYTES_GLOBAL plus at least 128 MiB for the process.
 held="$(grep -oE 'pub const HELD_BYTES_GLOBAL: usize = [0-9]+ \* 1024 \* 1024;' "$ROOT/crates/ruum-runtime-api/src/internal.rs" | grep -oE '= [0-9]+' | tr -dc '0-9')"

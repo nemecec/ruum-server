@@ -3747,9 +3747,11 @@ impl AppStore for PgAppStore {
 
     async fn release_start_compat_until(&self) -> Result<Option<OffsetDateTime>> {
         // The runtime role may read `_sqlx_migrations` (ruum-server migrate grants SELECT).
+        // By name, not by number: a migration can be renumbered before it is merged.
         let row: Option<(OffsetDateTime,)> = sqlx::query_as(
-            "select installed_on from _sqlx_migrations where version = 47 and success",
+            "select installed_on from _sqlx_migrations where description = $1 and success",
         )
+        .bind(super::RELEASE_START_MIGRATION)
         .fetch_optional(&self.pool)
         .await?;
         let compat = time::Duration::try_from(super::RELEASE_START_COMPAT)

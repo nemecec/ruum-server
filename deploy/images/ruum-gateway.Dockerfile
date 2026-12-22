@@ -30,6 +30,9 @@ COPY --from=build /out/ruum-runtime-api /app/ruum-runtime-api
 # ops/deploy-chart.sh reads this label: an image without it (a commit from before card
 # RT-DEPLOY) has no runtime API, so a rollback to it runs none (review of RT-DEPLOY, 1).
 LABEL space.ruum.runtime-api="/app/ruum-runtime-api"
+# The runtime API of this image asks peer/tenant at the core's listener of its own (card RT-SEC).
+# While an image without this label runs, ops/deploy-chart.sh keeps the route on 8493 too.
+LABEL space.ruum.peer-tenant-listener="8496"
 ENV RUUM_GATEWAY_BIND=0.0.0.0:8494
 USER 65532:65532
 EXPOSE 8494

@@ -389,10 +389,10 @@ secret.
      10 minutes after that stage began (60 s ahead allowed; `PREVIEW_START_LIMIT`, backlog T-308),
      and only with an expiry time that has not passed (the pipeline launches it in that stage);
      and so does a live identity whose deployment has no row yet while the release's record of
-     that start is open (`app_release_starts`, migration 0047: the release opens it before the
+     that start is open (`app_release_starts`: the release opens it before the
      start before a release without bindings and ends it when that start ends; it expires after
      10 minutes at the latest; backlog T-307), and it is not the app's live deployment. For 30
-     minutes after migration 0047 was installed (the rolling deploy that brings it, when a core of
+     minutes after the migration of that table was installed (the rolling deploy that brings it, when a core of
      the previous release can still make such a start without a record), the earlier rule still
      counts too: a UUIDv7 ID made at most 10 minutes ago. (In a later rollback, such a start of an
      older core that a new core answers is refused: the publish fails and the live version stays.)
@@ -1217,6 +1217,11 @@ only from `main`, so the first release after run 34 is the first run.
   `RUUM_APP_USER_TOKEN_KEY_FILE` (the gateway's seed) as read-only files. One issuer,
   `https://<public host>`, for the core, the gateway and the runtime API (a staging test checks
   it).
+  A key rotation (card RT-SEC, run 40, backlog T-276) publishes the new key, waits until every
+  runtime API and `ruum-server` pod names it, and only then gives it to the signers. The core
+  accepts its own key and the published workload keys (`RUUM_WORKLOAD_PUBLISHED_JWKS_FILE`), so
+  replicas with different keys accept each other's tokens. A published key stays until the
+  signers have run with a newer one for 20 minutes.
 - **DNS in sandboxes.** The new optional setting `RUUM_KUBE_INTERNAL_GATEWAY=host:port` makes the
   Kubernetes driver write `hostAliases` for `ruum.internal` and `<binding>.<api>.ruum.internal`
   at the runtime API Service's address; both drivers put `ruum.internal` and `.ruum.internal` in
@@ -1226,7 +1231,9 @@ only from `main`, so the first release after run 34 is the first run.
   runtime API reaches 8493, the sandboxes and DNS only. `ops/netpol-probe.sh` proves it.
 - **Order.** `ops/deploy-chart.sh` deploys the new core next to the live runtime API (step 3a,
   marked `deployStep`), then the new runtime API (step 3b). A rollback takes the steps the other
-  way, so the pair between the steps is always the newer core with the older runtime API. A
+  way, so the pair between the steps is always the newer core with the older runtime API. While
+  that runtime API is from before the `peer/tenant` listener (card RT-SEC), the core keeps the
+  route on 8493 too, and a last step 3c takes it away. A
   failed step 3b goes back to the newest full release; a deploy that would remove a live runtime
   API stops unless it is a rollback.
 - **Release check.** `ops/runtime-api-check.sh` (run by `status.sh --checks`; the release fails

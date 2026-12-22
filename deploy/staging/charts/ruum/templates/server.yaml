@@ -143,6 +143,10 @@ spec:
             # POST /internal/runtime/v1/peer/tenant (no token) on a listener of its own, which
             # only the runtime API reaches (card RT-SEC, backlog T-275); not on 8493.
             - { name: RUUM_PEER_TENANT_BIND, value: "0.0.0.0:8496" }
+            {{- if .Values.server.peerTenantAlsoInternal }}
+            # Only in the steps of a deploy or rollback that run a runtime API from before 8496.
+            - { name: RUUM_PEER_TENANT_ALSO_INTERNAL, value: "true" }
+            {{- end }}
             - { name: RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR, value: {{ $askPerReplica | quote }} }
             - { name: RUUM_PUBLIC_URL, value: "https://{{ .Values.hosts.public }}" }
             - { name: RUUM_DAV_URL, value: "https://{{ .Values.hosts.dav }}/" }
@@ -242,6 +246,9 @@ spec:
             # (tests/run.sh and ops/runtime-api-check.sh). The runtime API's Service is the
             # sandboxes' ruum.internal.
             - { name: RUUM_WORKLOAD_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-workload/token-key }
+            # The published workload keys (public; the runtime API's ConfigMap): in a key rotation
+            # each replica accepts the other's key (card RT-SEC, backlog T-276).
+            - { name: RUUM_WORKLOAD_PUBLISHED_JWKS_FILE, value: /var/run/ruum-workload-published/workload.json }
             - { name: RUUM_APP_USER_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-app-user/token-key }
             - { name: RUUM_KUBE_INTERNAL_GATEWAY, value: "ruum-runtime-api.ruum.svc.cluster.local:80" }
             {{- end }}
@@ -321,6 +328,7 @@ spec:
             {{- end }}
             {{- if $rtapi }}
             - { name: workload-key, mountPath: /var/run/secrets/ruum-workload, readOnly: true }
+            - { name: workload-published, mountPath: /var/run/ruum-workload-published, readOnly: true }
             - { name: app-user-key, mountPath: /var/run/secrets/ruum-app-user, readOnly: true }
             {{- end }}
             {{- if $builder }}
@@ -361,6 +369,10 @@ spec:
         # sets only. No `optional`: without the Secrets the pod does not start.
         - name: workload-key
           secret: { secretName: ruum-workload-token-key, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
+        # Public keys only. Optional: without it the server accepts its own key alone. A directory
+        # mount, no subPath, so Kubernetes updates the file in a running pod.
+        - name: workload-published
+          configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }], optional: true }
         - name: app-user-key
           secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
         {{- end }}

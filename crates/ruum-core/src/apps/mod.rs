@@ -52,6 +52,7 @@ pub mod check;
 pub mod deployments;
 pub mod domains;
 pub mod image_gc;
+pub mod key_files;
 pub mod limits;
 pub mod roles;
 pub mod rollback;

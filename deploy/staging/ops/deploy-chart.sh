@@ -39,7 +39,9 @@
 #      keeps them in its own log (admin only) and out of the request that the deployer reads;
 #   3. the rolling update (helm upgrade --wait): new pods next to the old ones, never fewer
 #      ready than before. When the runtime API's image changes, in two steps: on a deploy the
-#      core first, on a rollback the runtime API first (card RT-DEPLOY, backlog T-272).
+#      core first, on a rollback the runtime API first (card RT-DEPLOY, backlog T-272). Next to a
+#      runtime API from before the peer/tenant listener, the core keeps that route on 8493 for
+#      those steps (card RT-SEC: one more step at the end of a deploy, at the start of a rollback).
 #
 #   deploy-chart.sh <commit> <server-ref@sha256:...> <edge-ref@sha256:...> --expect-deployed <commit|none>
 #                   [--rollback | --rollback-older] [--backup] [--acme ISSUER] [--acme-email EMAIL] [--validate-only]
@@ -279,10 +281,11 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step;
 # image> [<step>]: the runtime API's image is a step of its own (below). deployStep marks the
 # revision of a step 3a (a half-changed pair, never a target of restore_revision); a full
 # release sets it empty (--reset-then-reuse-values would keep it otherwise). The chart reads no
-# such value.
+# such value. peer_compat (below) goes in every values file, so no release keeps an old true.
+peer_compat=false
 values() {
-  jq -n --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step }
+  jq -n --argjson peer "$peer_compat" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer } }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }
@@ -294,7 +297,8 @@ values() {
 # reads; it reads no pod log, backlog O-50) says why the rollout failed, next to helm's error.
 # rollout <values file> <what> [<revision>|first]: with a revision (step 3b), a failure also goes
 # back from step 3a's revision (where helm's own rollback lands) to that one, the release before
-# this deploy, so no half-changed pair stays after a failed deploy (Kimi review 1). "first": a
+# this deploy, so no half-changed pair stays after a failed deploy (Kimi review 1). "last": step
+# 3c, whose failure leaves the full release of step 3b. "first": a
 # first install, where step 3a is the only earlier revision (the core alone).
 rollout() {
   helm upgrade --install ruum "$STG/charts/ruum" --namespace ruum \
@@ -303,7 +307,9 @@ rollout() {
     --rollback-on-failure --wait --timeout 10m || {
     echo "==> warning events in ruum (the last 30):" >&2
     kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
-    if [[ "${3:-}" == first ]]; then
+    if [[ "${3:-}" == last ]]; then
+      die "helm upgrade ($2) failed (above); $commit runs, but its core still answers peer/tenant on 8493 too (backlog T-275); run deploy.sh again to take it away"
+    elif [[ "${3:-}" == first ]]; then
       die "helm upgrade ($2) failed (above); on this first install helm goes back to step 3a when its own rollback works: then the core runs and the runtime API does not (calls to ruum.internal fail closed); if helm says its rollback failed, look at helm history ruum and the pods; run deploy.sh again"
     elif [[ -n "${3:-}" ]]; then
       echo "==> back to revision $3 (the release before this deploy)" >&2
@@ -353,10 +359,25 @@ restore_revision() {
 #   only images.runtimeApi changed), step 3b this commit's core.
 # Both images were checked: the live one when it was deployed, this one above. A redeploy whose
 # runtime API is already live takes one step.
+#
+# A runtime API from before card RT-SEC knows peer/tenant on 8493 only. Without an answer it puts
+# every sandbox in one connection share, so one tenant could use up all others' (independent Kimi
+# review of RT-SEC, finding 1). So while such a runtime API runs next to a core with the listener
+# 8496, the core has the route on both (expand, then contract):
+# - a deploy: steps 3a and 3b with both, then step 3c takes it off 8493;
+# - a rollback: before step 3a, the live core gets the route on 8493 back.
+# old_peer_client <runtime API image>: whether it is such a one (the image's label).
+old_peer_client() {
+  local label
+  [[ -n "$1" ]] || return 1
+  label="$(ghcr_label "$1" space.ruum.peer-tenant-listener)" || die "cannot read the labels of $1 (a registry or network error); not deploying"
+  [[ -z "$label" ]]
+}
 restore=""
 if [[ "$live_rtapi" != "$rtapi" ]]; then
   restore="$(restore_revision)" || exit 1
   if [[ $rollback == 0 ]]; then
+    if old_peer_client "$live_rtapi" && ! old_peer_client "$rtapi"; then peer_compat=true; fi
     echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
     values "$tmp/values-core.json" "$live_rtapi" core-first
     rollout "$tmp/values-core.json" "the core"
@@ -366,6 +387,13 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
     helm get values ruum --namespace ruum -o json >"$tmp/values-live.json" 2>/dev/null &&
       jq -e '.images.server | type == "string" and . != ""' "$tmp/values-live.json" >/dev/null 2>&1 ||
       die "cannot read the live release's values (helm get values ruum); not rolling back"
+    if old_peer_client "$rtapi" && ! old_peer_client "$live_rtapi"; then
+      echo "==> before step 3a: the live core answers peer/tenant on 8493 too, for the runtime API of $commit" >&2
+      jq '.server.peerTenantAlsoInternal = true | .deployStep = "peer-tenant-compat"' "$tmp/values-live.json" >"$tmp/values-peer.json"
+      rollout "$tmp/values-peer.json" "the live core with peer/tenant on 8493" "$restore"
+      ruum_lock_renew "$holder" || die "lost the deploy lock before step 3a: the live release runs, its core with peer/tenant on 8493 too; run deploy.sh again"
+      mv "$tmp/values-peer.json" "$tmp/values-live.json"
+    fi
     jq --arg rtapi "$rtapi" '.images.runtimeApi = $rtapi | .deployStep = "runtime-api-first"' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
     rollout "$tmp/values-rtapi.json" "the runtime API of $commit"
     between="the live core runs next to the runtime API of $commit (${rtapi:-none}), ruum-release still names the live commit"
@@ -377,4 +405,11 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
 fi
 values "$tmp/values.json" "$rtapi"
 rollout "$tmp/values.json" "the release" "$restore"
+if [[ $peer_compat == true ]]; then
+  ruum_lock_renew "$holder" || die "lost the deploy lock after step 3b: $commit runs, its core with peer/tenant on 8493 too (backlog T-275); run deploy.sh again to take it away"
+  echo "==> step 3c: every runtime API uses 8496 now; peer/tenant goes from 8493" >&2
+  peer_compat=false
+  values "$tmp/values-last.json" "$rtapi"
+  rollout "$tmp/values-last.json" "peer/tenant off 8493" last
+fi
 kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.commit}{"\n"}'

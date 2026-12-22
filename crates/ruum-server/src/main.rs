@@ -328,8 +328,9 @@ async fn main() -> anyhow::Result<()> {
             .with_apps_domain(&state.services.apps.deps().config.apps_domain)
             .with_custom_domains(state.services.apps.custom_domains_enabled());
             // With a listener of its own for `peer/tenant` (card RT-SEC, backlog T-275), the
-            // route without a token is not on this listener.
-            let router = if config.peer_tenant_bind.is_some() {
+            // route without a token is not on this listener, but for the steps of a deploy that
+            // still run a runtime API from before that listener.
+            let router = if config.peer_tenant_bind.is_some() && !config.peer_tenant_also_internal {
                 ruum_api::internal::router_without_peer_tenant(state.clone(), ask)
             } else {
                 ruum_api::internal::router(state.clone(), ask)

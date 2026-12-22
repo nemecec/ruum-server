@@ -74,6 +74,11 @@ pub struct Config {
     /// it the route stays on the internal listener (the dev stack). Never route it through the
     /// public edge.
     pub peer_tenant_bind: Option<String>,
+    /// `RUUM_PEER_TENANT_ALSO_INTERNAL=true` (card RT-SEC): with `RUUM_PEER_TENANT_BIND`, the
+    /// internal listener keeps the route too. `deploy/staging/ops/deploy-chart.sh` sets it only
+    /// while a runtime API from before the listener runs next to this server (expand, then
+    /// contract: design 12.7), and takes it away in the last step of that deploy.
+    pub peer_tenant_also_internal: bool,
     /// `RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR`: new content hosts that may get a certificate per hour
     /// (default 20).
     pub tls_ask_new_hosts_per_hour: usize,
@@ -140,6 +145,8 @@ impl Config {
             ),
             internal_bind: var("RUUM_INTERNAL_BIND"),
             peer_tenant_bind: var("RUUM_PEER_TENANT_BIND"),
+            peer_tenant_also_internal: var("RUUM_PEER_TENANT_ALSO_INTERNAL").as_deref()
+                == Some("true"),
             tls_ask_new_hosts_per_hour: var("RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR")
                 .map(|v| v.parse::<usize>())
                 .transpose()
@@ -173,6 +180,12 @@ impl Config {
 pub struct WorkloadTokenSettings {
     pub key_file: Option<PathBuf>,
     pub jwks_file: Option<PathBuf>,
+    /// `RUUM_WORKLOAD_PUBLISHED_JWKS_FILE` (card RT-SEC, backlog T-276): the published workload
+    /// key set, the file the runtime API reads (public keys only). The server accepts its keys
+    /// next to its own key and reads the file again every 10 s, so replicas that sign with
+    /// different keys during a rotation accept each other's tokens. Optional; a missing or bad
+    /// file leaves the own key alone.
+    pub published_jwks_file: Option<PathBuf>,
     /// `RUUM_APP_USER_TOKEN_KEY_FILE` (cards B-3b and G-3): the Ed25519 seed of the platform user
     /// tokens, the app gateway's `RUUM_GATEWAY_TOKEN_KEY_FILE` (decision 0006-1). The core signs
     /// the `Ruum-User` of internal gateway (app-to-app) calls with it, so called apps check one
@@ -186,6 +199,7 @@ impl WorkloadTokenSettings {
         Self {
             key_file: var("RUUM_WORKLOAD_TOKEN_KEY_FILE").map(PathBuf::from),
             jwks_file: var("RUUM_WORKLOAD_JWKS_FILE").map(PathBuf::from),
+            published_jwks_file: var("RUUM_WORKLOAD_PUBLISHED_JWKS_FILE").map(PathBuf::from),
             app_user_key_file: var("RUUM_APP_USER_TOKEN_KEY_FILE").map(PathBuf::from),
         }
     }
