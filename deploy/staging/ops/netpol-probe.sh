@@ -382,6 +382,11 @@ else
   fi
 fi
 
+# 6. What sandboxes and build pods never reach: the nodes' own addresses, another sandbox, and from
+# a build pod the platform's Services (card SBX-2, finding S-8).
+# shellcheck source=netpol-isolation.sh
+. "$(dirname "${BASH_SOURCE[0]}")/netpol-isolation.sh"
+
 if [[ $fail != 0 ]]; then
   echo "netpol probe: FAILED (a path got a wrong answer)"
   exit 1
