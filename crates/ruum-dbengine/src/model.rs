@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -211,6 +212,10 @@ pub struct CatalogTable {
     /// The primary key columns, in key order.
     pub primary_key: Vec<String>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// The `rel_oid`s of the tables this table inherits from directly (`INHERITS`) or is a
+    /// partition of, in OID order. A read of a parent returns the rows of its children too, so
+    /// the classes follow this link ([`LensSpec::with_inheritance`]). Empty on SQLite.
+    pub parents: Vec<u32>,
 }
 
 impl CatalogTable {
@@ -272,6 +277,36 @@ pub enum DataClass {
     Secret,
 }
 
+impl DataClass {
+    /// The stricter of two classes (`normal` < `personal` < `secret`).
+    pub fn stricter(self, other: DataClass) -> DataClass {
+        match (self, other) {
+            (DataClass::Secret, _) | (_, DataClass::Secret) => DataClass::Secret,
+            (DataClass::Personal, _) | (_, DataClass::Personal) => DataClass::Personal,
+            _ => DataClass::Normal,
+        }
+    }
+}
+
+/// Makes `classes[to]` at least as strict as `classes[from]` for every `to` in `edges[from]`,
+/// also over several steps. `edges` has one entry per class. A class goes up at most twice, so
+/// the work is linear in the edges, whatever the depth of the links.
+pub fn raise_classes(classes: &mut [DataClass], edges: &[Vec<usize>]) {
+    let mut work: Vec<usize> = (0..classes.len())
+        .filter(|i| classes[*i] != DataClass::Normal)
+        .collect();
+    while let Some(from) = work.pop() {
+        let class = classes[from];
+        for &to in &edges[from] {
+            let raised = classes[to].stricter(class);
+            if raised != classes[to] {
+                classes[to] = raised;
+                work.push(to);
+            }
+        }
+    }
+}
+
 /// What the lens views of a database must mask: the effective class of each column
 /// (`coalesce(confirmed_class, 'personal')`). The catalog sync of the platform computes it
 /// from `database_columns`; a column missing here counts as `personal` (fails safe).
@@ -288,6 +323,52 @@ impl LensSpec {
             .find(|(c, _)| c == column)
             .map(|(_, class)| *class)
             .unwrap_or(DataClass::Personal)
+    }
+
+    /// The classes with inheritance (deep review 1, SQL-3): a read of a parent table returns the
+    /// rows of its inheritance children and partitions, so a column of a parent has the strictest
+    /// class of its own and of the column of the same name in every descendant. A descendant's
+    /// column that this spec does not name counts as `personal`. The same spec when no table of
+    /// `catalog` has a parent.
+    pub fn with_inheritance(&self, catalog: &Catalog) -> LensSpec {
+        if catalog.tables.iter().all(|t| t.parents.is_empty()) {
+            return self.clone();
+        }
+        let known: HashMap<&ColumnRef, DataClass> =
+            self.columns.iter().map(|(c, k)| (c, *k)).collect();
+        let mut names: Vec<ColumnRef> = Vec::new();
+        let mut places: HashMap<(u32, &str), usize> = HashMap::new();
+        let mut links: Vec<(usize, &[u32], &str)> = Vec::new();
+        for t in &catalog.tables {
+            for c in &t.columns {
+                let at = names.len();
+                names.push(ColumnRef {
+                    schema: t.schema.clone(),
+                    table: t.name.clone(),
+                    column: c.name.clone(),
+                });
+                if let Some(i) = c.identity {
+                    places.insert((i.rel_oid, c.name.as_str()), at);
+                }
+                links.push((at, t.parents.as_slice(), c.name.as_str()));
+            }
+        }
+        let mut classes: Vec<DataClass> = names
+            .iter()
+            .map(|c| known.get(c).copied().unwrap_or(DataClass::Personal))
+            .collect();
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+        for (child, parents, name) in links {
+            for p in parents {
+                if let Some(parent) = places.get(&(*p, name)) {
+                    edges[child].push(*parent);
+                }
+            }
+        }
+        raise_classes(&mut classes, &edges);
+        LensSpec {
+            columns: names.into_iter().zip(classes).collect(),
+        }
     }
 }
 
@@ -526,5 +607,86 @@ impl Export {
             out.extend_from_slice(&chunk?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(name: &str, rel: u32, parents: &[u32], columns: &[&str]) -> CatalogTable {
+        CatalogTable {
+            schema: "public".into(),
+            name: name.into(),
+            kind: RelationKind::Table,
+            columns: columns
+                .iter()
+                .enumerate()
+                .map(|(i, n)| CatalogColumn {
+                    name: n.to_string(),
+                    data_type: "text".into(),
+                    nullable: true,
+                    identity: Some(ColumnIdentity {
+                        rel_oid: rel,
+                        attnum: i as i16 + 1,
+                        type_oid: 25,
+                        definition: None,
+                    }),
+                })
+                .collect(),
+            primary_key: vec![],
+            foreign_keys: vec![],
+            parents: parents.to_vec(),
+        }
+    }
+
+    fn column(table: &str, column: &str) -> ColumnRef {
+        ColumnRef {
+            schema: "public".into(),
+            table: table.into(),
+            column: column.into(),
+        }
+    }
+
+    /// Deep review 1, SQL-3: the class goes up over every level and every parent, a column that
+    /// the spec does not name counts as `personal`, and nothing goes down to a sibling.
+    #[test]
+    fn a_parent_gets_the_strictest_class_of_its_descendants() {
+        let catalog = Catalog {
+            tables: vec![
+                table("a", 1, &[], &["x", "y"]),
+                table("b", 2, &[], &["x"]),
+                table("mid", 3, &[1, 2], &["y", "x"]),
+                table("leaf", 4, &[3], &["x", "y"]),
+                table("other", 5, &[1], &["x", "y"]),
+            ],
+        };
+        let normal = |t: &str, c: &str| (column(t, c), DataClass::Normal);
+        let spec = LensSpec {
+            columns: vec![
+                normal("a", "x"),
+                normal("a", "y"),
+                normal("b", "x"),
+                normal("mid", "x"),
+                normal("mid", "y"),
+                (column("leaf", "x"), DataClass::Secret),
+                normal("other", "x"),
+                normal("other", "y"),
+            ],
+        };
+        let out = spec.with_inheritance(&catalog);
+        for t in ["a", "b", "mid", "leaf"] {
+            assert_eq!(out.class_of(&column(t, "x")), DataClass::Secret, "{t}");
+        }
+        for t in ["a", "mid", "leaf"] {
+            assert_eq!(out.class_of(&column(t, "y")), DataClass::Personal, "{t}");
+        }
+        for c in ["x", "y"] {
+            assert_eq!(out.class_of(&column("other", c)), DataClass::Normal);
+        }
+        let flat = Catalog {
+            tables: vec![table("a", 1, &[], &["x"])],
+        };
+        assert_eq!(spec.with_inheritance(&flat), spec);
     }
 }

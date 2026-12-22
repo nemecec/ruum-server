@@ -879,7 +879,14 @@ async fn a_role_that_changed_its_settings_or_password_is_reset() {
         .await
         .unwrap();
         close(host).await;
-        assert_eq!(config, format!("search_path={}", pool::search_path(kind)));
+        assert_eq!(
+            config,
+            format!(
+                "search_path={},temp_file_limit={}",
+                pool::search_path(kind),
+                engine.config.temp_file_limit_kb(kind)
+            )
+        );
 
         // A password the role chose itself stops working at the next reset.
         f.run(

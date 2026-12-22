@@ -343,6 +343,7 @@ fn touched_columns_are_new_or_reset() {
                 },
                 data_type: "text".into(),
                 identity: None,
+                parents: vec![],
             })
             .collect()
     };

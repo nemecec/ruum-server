@@ -4,8 +4,9 @@
 //! 0004-1): the password is random, set by `ruum_dbhost` with `VALID UNTIL`, kept in memory only,
 //! and connections are closed before it ends. Before the pool opens connections with a new
 //! password, `ruum_dbhost` resets the role (`ALTER ROLE ... RESET ALL`, the fixed `search_path`,
-//! the password; decision 0004-34 c), and after each login the engine checks that the role has
-//! no other setting, else it closes the connection and resets the role again.
+//! the `temp_file_limit` of the kind, the password; decision 0004-34 c; deep review 1, SQL-6), and
+//! after each login the engine checks that the role has no other setting, else it closes the
+//! connection and resets the role again.
 //!
 //! A connection goes back to the pool only after `DISCARD ALL`, and only when its request ended
 //! its transaction cleanly; any other connection is closed (decision 0004-14).
@@ -205,7 +206,7 @@ impl RolePool {
                     return Err(internal("log in as the role", e));
                 }
             };
-            match self.check_settings(&mut conn).await {
+            match self.check_settings(engine, &mut conn).await {
                 Ok((true, pid)) => return Ok((conn, pid)),
                 Ok((false, _)) => {
                     // The role has settings of its own: close, reset, log in again.
@@ -262,9 +263,11 @@ impl RolePool {
             "alter role {role} reset all; \
              alter role {role} in database {db} reset all; \
              alter role {role} set search_path = {sp}; \
+             alter role {role} set temp_file_limit = {temp}; \
              alter role {role} password {pw} valid until {until}",
             db = ident(&self.database),
             sp = search_path(self.kind),
+            temp = engine.config.temp_file_limit_kb(self.kind),
             pw = literal(&password),
             until = literal(&until),
         );
@@ -282,7 +285,11 @@ impl RolePool {
 
     /// After login: the role has only the platform's settings (decision 0004-34 c). Returns
     /// whether it does, and the backend PID.
-    async fn check_settings(&self, conn: &mut PgConnection) -> Result<(bool, i32), EngineError> {
+    async fn check_settings(
+        &self,
+        engine: &PostgresEngine,
+        conn: &mut PgConnection,
+    ) -> Result<(bool, i32), EngineError> {
         let row = sqlx::query(
             "select coalesce((select pg_catalog.array_agg(s order by s)
                                 from pg_catalog.pg_db_role_setting r,
@@ -299,7 +306,13 @@ impl RolePool {
         .await
         .map_err(|e| internal("check the role settings", e))?;
         let settings: Vec<String> = row.get("settings");
-        let expected = vec![format!("search_path={}", search_path(self.kind))];
+        let expected = vec![
+            format!("search_path={}", search_path(self.kind)),
+            format!(
+                "temp_file_limit={}",
+                engine.config.temp_file_limit_kb(self.kind)
+            ),
+        ];
         Ok((settings == expected, row.get("pid")))
     }
 }

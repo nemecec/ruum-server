@@ -1354,6 +1354,7 @@ mod tests {
                 .collect(),
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         };
         let col = |c: &str| ColumnRef {
             schema: "public".into(),
@@ -1415,6 +1416,7 @@ mod tests {
             ],
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         };
         let spec = LensSpec { columns: vec![] };
         let types = HashMap::from([((7, 1), oid::TEXT)]);
@@ -1489,6 +1491,7 @@ mod tests {
             columns,
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         };
         let users = table(
             "users",
@@ -1590,6 +1593,7 @@ mod tests {
             columns,
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         };
         let users = table(
             "users",
@@ -1700,6 +1704,7 @@ mod tests {
                 .collect(),
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         }
     }
 

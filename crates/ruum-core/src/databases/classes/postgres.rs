@@ -1,4 +1,4 @@
-//! The Postgres `database_columns` store (migration 0004). Every statement filters by
+//! The Postgres `database_columns` store (migrations 0004, 0012 and 0063). Every statement filters by
 //! `tenant_id` and runs in a transaction of the tenant (row-level security), except the scan
 //! of the scheduled sync, which runs as the system (`ruum.system = on`) and reads only IDs.
 
@@ -32,7 +32,7 @@ const COLUMNS: &str = "schema_name, table_name, column_name, data_type, rel_oid:
     attnum, type_oid::int8 as type_oid, definition_hash, unconfirmed_reason, suggested_class::text as suggested_class, \
     suggested_reason, suggested_kind, suggested_by, suggested_obo, suggested_at, \
     confirmed_class::text as confirmed_class, confirmed_by, confirmed_at, confirmed_version, \
-    dropped_at, first_seen_at";
+    dropped_at, first_seen_at, parent_rels, follows_parent";
 
 fn row_from(r: &sqlx::postgres::PgRow) -> Result<ColumnRow> {
     let class = |name: &str| -> Result<Option<DataClass>> {
@@ -110,6 +110,12 @@ fn row_from(r: &sqlx::postgres::PgRow) -> Result<ColumnRow> {
         unconfirmed_reason: reason,
         suggestion,
         confirmed,
+        parents: r
+            .try_get::<Vec<i64>, _>("parent_rels")?
+            .into_iter()
+            .map(|p| p as u32)
+            .collect(),
+        follows_parent: r.try_get("follows_parent")?,
         dropped_at: r.try_get("dropped_at")?,
         first_seen_at: r.try_get("first_seen_at")?,
     })
@@ -148,9 +154,9 @@ pub(crate) async fn insert_row(
          data_type, rel_oid, attnum, type_oid, unconfirmed_reason, suggested_class, \
          suggested_reason, suggested_kind, suggested_by, suggested_obo, suggested_at, \
          confirmed_class, confirmed_by, confirmed_at, confirmed_version, dropped_at, \
-         first_seen_at, definition_hash) values ($1, $2, $3, $4, $5, $6, $7::int8::oid, $8, \
+         first_seen_at, definition_hash, parent_rels, follows_parent) values ($1, $2, $3, $4, $5, $6, $7::int8::oid, $8, \
          $9::int8::oid, $10, $11::data_class, $12, $13, $14, $15, $16, $17::data_class, $18, \
-         $19, $20, $21, $22, $23)",
+         $19, $20, $21, $22, $23, $24, $25)",
     )
     .bind(tenant)
     .bind(node)
@@ -175,6 +181,8 @@ pub(crate) async fn insert_row(
     .bind(r.dropped_at)
     .bind(r.first_seen_at)
     .bind(r.identity.and_then(|i| i.definition))
+    .bind(r.parents.iter().map(|p| i64::from(*p)).collect::<Vec<_>>())
+    .bind(r.follows_parent)
     .execute(&mut *conn)
     .await?;
     Ok(())

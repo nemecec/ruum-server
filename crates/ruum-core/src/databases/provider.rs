@@ -1416,6 +1416,7 @@ mod tests {
             columns: vec![col("email"), col("token"), col("latin"), col("note")],
             primary_key: vec![],
             foreign_keys: vec![],
+            parents: vec![],
         };
         let catalog = Catalog {
             tables: vec![

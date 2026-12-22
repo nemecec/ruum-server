@@ -14,7 +14,10 @@ use std::collections::BTreeMap;
 
 const RELATIONS: &str = "
 select c.oid::int8 as oid, n.nspname::text as schema, c.relname::text as name,
-       c.relkind::text as kind
+       c.relkind::text as kind,
+       coalesce((select pg_catalog.array_agg(h.inhparent::int8 order by h.inhparent)
+                   from pg_catalog.pg_inherits h
+                  where h.inhrelid = c.oid), '{}'::int8[]) as parents
   from pg_catalog.pg_class c
   join pg_catalog.pg_namespace n on n.oid = c.relnamespace
  where c.relkind in ('r', 'p', 'v', 'm')
@@ -84,6 +87,11 @@ pub(crate) async fn read(conn: &mut PgConnection) -> Result<Catalog, EngineError
                 columns: Vec::new(),
                 primary_key: Vec::new(),
                 foreign_keys: Vec::new(),
+                parents: r
+                    .get::<Vec<i64>, _>("parents")
+                    .into_iter()
+                    .map(|p| p as u32)
+                    .collect(),
             },
         );
     }

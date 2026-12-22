@@ -36,6 +36,15 @@ fn pg_col(table: &str, column: &str, rel: u32, attnum: i16, ty: u32) -> LiveColu
             type_oid: ty,
             definition: None,
         }),
+        parents: vec![],
+    }
+}
+
+/// A column of a child table of the relations `parents`.
+fn child_col(table: &str, column: &str, rel: u32, attnum: i16, parents: &[u32]) -> LiveColumn {
+    LiveColumn {
+        parents: parents.to_vec(),
+        ..pg_col(table, column, rel, attnum, 25)
     }
 }
 
@@ -53,6 +62,7 @@ fn lite_col(table: &str, column: &str, ty: &str) -> LiveColumn {
         column: cref("main", table, column),
         data_type: ty.into(),
         identity: None,
+        parents: vec![],
     }
 }
 
@@ -323,6 +333,7 @@ fn only_the_user_schema_is_synced() {
         }],
         primary_key: vec![],
         foreign_keys: vec![],
+        parents: vec![],
     };
     let catalog = Catalog {
         tables: vec![
@@ -336,6 +347,205 @@ fn only_the_user_schema_is_synced() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].column, cref("public", "plants", "srid"));
     assert!(live_columns(&catalog, user_schema(EngineKind::Sqlite)).is_empty());
+}
+
+fn class_in(rows: &[ColumnRow], table: &str, column: &str) -> DataClass {
+    lens_spec(rows).class_of(&cref("public", table, column))
+}
+
+/// Deep review 1, SQL-3: a table that existed and is attached later keeps its own classes, and
+/// the parent gets the strictest class of its descendants, also of an unconfirmed column.
+#[test]
+fn an_attached_table_keeps_its_classes_and_tightens_the_parent() {
+    let apart = [
+        pg_col("directory", "name", 10, 1, 25),
+        pg_col("directory", "email", 10, 2, 25),
+        pg_col("directory", "pin", 10, 3, 25),
+        pg_col("people", "name", 20, 1, 25),
+        pg_col("people", "email", 20, 2, 25),
+        pg_col("people", "pin", 20, 3, 25),
+    ];
+    let mut rows = plan(&[], &apart, T0).rows;
+    for c in ["name", "email", "pin"] {
+        confirm_row(
+            &mut rows,
+            &cref("public", "directory", c),
+            DataClass::Normal,
+        );
+    }
+    confirm_row(
+        &mut rows,
+        &cref("public", "people", "name"),
+        DataClass::Normal,
+    );
+    confirm_row(
+        &mut rows,
+        &cref("public", "people", "pin"),
+        DataClass::Secret,
+    );
+    assert_eq!(class_in(&rows, "directory", "email"), DataClass::Normal);
+
+    let attached = [
+        apart[0].clone(),
+        apart[1].clone(),
+        apart[2].clone(),
+        child_col("people", "name", 20, 1, &[10]),
+        child_col("people", "email", 20, 2, &[10]),
+        child_col("people", "pin", 20, 3, &[10]),
+    ];
+    let p = plan(&rows, &attached, T1);
+    assert!(
+        p.outcome.classes_changed(),
+        "the lens is built again: {:?}",
+        p.outcome
+    );
+    assert!(p.outcome.rows_changed);
+    assert!(p.rows.iter().all(|r| !r.follows_parent));
+    assert_eq!(class_in(&p.rows, "directory", "name"), DataClass::Normal);
+    assert_eq!(class_in(&p.rows, "directory", "email"), DataClass::Personal);
+    assert_eq!(class_in(&p.rows, "directory", "pin"), DataClass::Secret);
+    assert_eq!(class_in(&p.rows, "people", "email"), DataClass::Personal);
+    // The confirmation of the parent stays: after a detach its own class counts again.
+    let again = plan(&p.rows, &attached, T1);
+    assert!(!again.outcome.rows_changed, "{:?}", again.outcome);
+    let detached = plan(&p.rows, &apart, T2);
+    assert!(detached.outcome.classes_changed());
+    assert_eq!(
+        class_in(&detached.rows, "directory", "email"),
+        DataClass::Normal
+    );
+}
+
+/// Deep review 1, SQL-3 (the skeptic's correction): a new partition of a confirmed table takes
+/// the parent's class, also below another partition, so it hides nothing.
+#[test]
+fn a_new_partition_follows_the_class_of_its_parent() {
+    let parent = [
+        pg_col("events", "id", 10, 1, 25),
+        pg_col("events", "email", 10, 2, 25),
+    ];
+    let mut rows = plan(&[], &parent, T0).rows;
+    confirm_row(
+        &mut rows,
+        &cref("public", "events", "id"),
+        DataClass::Normal,
+    );
+    let mut live = parent.to_vec();
+    live.extend([
+        child_col("events_2027", "id", 20, 1, &[10]),
+        child_col("events_2027", "email", 20, 2, &[10]),
+        child_col("events_2027_01", "id", 30, 1, &[20]),
+        child_col("events_2027_01", "email", 30, 2, &[20]),
+    ]);
+    let mut rows = plan(&rows, &live, T1).rows;
+    for t in ["events", "events_2027", "events_2027_01"] {
+        assert_eq!(class_in(&rows, t, "id"), DataClass::Normal, "{t}");
+        assert_eq!(class_in(&rows, t, "email"), DataClass::Personal, "{t}");
+    }
+    // The manifest has no key for the partitions; the steps that need one get the parent's class.
+    let manifest = HashMap::from([("public.events.id".to_string(), DataClass::Normal)]);
+    let full = manifest_with_followers(&rows, &manifest);
+    assert_eq!(full["public.events_2027_01.id"], DataClass::Normal);
+    assert_eq!(full["public.events_2027_01.email"], DataClass::Personal);
+    // A class that the manifest took back holds for the whole tree.
+    let taken_back = resolved_classes(&rows, Some(&HashMap::new()));
+    assert!(taken_back.iter().all(|(_, k)| *k == DataClass::Personal));
+    // A new column of the parent comes to every partition and follows too.
+    live.extend([
+        pg_col("events", "kind", 10, 3, 25),
+        child_col("events_2027", "kind", 20, 3, &[10]),
+        child_col("events_2027_01", "kind", 30, 3, &[20]),
+    ]);
+    rows = plan(&rows, &live, T1).rows;
+    assert_eq!(class_in(&rows, "events", "kind"), DataClass::Personal);
+    confirm_row(
+        &mut rows,
+        &cref("public", "events", "kind"),
+        DataClass::Normal,
+    );
+    assert_eq!(class_in(&rows, "events_2027_01", "kind"), DataClass::Normal);
+    assert_eq!(class_in(&rows, "events", "kind"), DataClass::Normal);
+    // A person can make a partition stricter: the levels above follow, a sibling does not.
+    confirm_row(
+        &mut rows,
+        &cref("public", "events_2027_01", "id"),
+        DataClass::Secret,
+    );
+    assert_eq!(class_in(&rows, "events_2027", "id"), DataClass::Secret);
+    assert_eq!(class_in(&rows, "events", "id"), DataClass::Secret);
+}
+
+/// A column that only the child has does not follow, and a table that moves to another parent
+/// stops following.
+#[test]
+fn only_columns_of_the_parent_follow_and_a_move_ends_it() {
+    let start = [
+        pg_col("a", "x", 10, 1, 25),
+        pg_col("b", "x", 11, 1, 25),
+        child_col("c", "x", 20, 1, &[10]),
+        child_col("c", "own", 20, 2, &[10]),
+    ];
+    let mut rows = plan(&[], &start, T0).rows;
+    confirm_row(&mut rows, &cref("public", "a", "x"), DataClass::Normal);
+    confirm_row(&mut rows, &cref("public", "b", "x"), DataClass::Normal);
+    assert_eq!(class_in(&rows, "c", "x"), DataClass::Normal);
+    assert_eq!(class_in(&rows, "c", "own"), DataClass::Personal);
+    let moved = [
+        start[0].clone(),
+        start[1].clone(),
+        child_col("c", "x", 20, 1, &[11]),
+        child_col("c", "own", 20, 2, &[11]),
+    ];
+    let rows = plan(&rows, &moved, T1).rows;
+    assert_eq!(class_in(&rows, "c", "x"), DataClass::Personal);
+    assert_eq!(class_in(&rows, "b", "x"), DataClass::Personal);
+    assert_eq!(class_in(&rows, "a", "x"), DataClass::Normal);
+}
+
+/// A rename of the parent's column goes to its partitions, which go on following. A partition whose
+/// own columns got other names (detached and attached again in one migration) stops following:
+/// its addresses would have the class of `label`.
+#[test]
+fn a_partition_follows_a_rename_of_the_parent_only() {
+    let start = [
+        pg_col("events", "email", 10, 1, 25),
+        pg_col("events", "label", 10, 2, 25),
+        child_col("events_1", "email", 20, 1, &[10]),
+        child_col("events_1", "label", 20, 2, &[10]),
+    ];
+    let mut rows = plan(&[], &start, T0).rows;
+    confirm_row(
+        &mut rows,
+        &cref("public", "events", "label"),
+        DataClass::Normal,
+    );
+    assert_eq!(class_in(&rows, "events_1", "label"), DataClass::Normal);
+
+    let swapped = [
+        start[0].clone(),
+        start[1].clone(),
+        child_col("events_1", "label", 20, 1, &[10]),
+        child_col("events_1", "email", 20, 2, &[10]),
+    ];
+    let p = plan(&rows, &swapped, T1);
+    assert_eq!(class_in(&p.rows, "events_1", "label"), DataClass::Personal);
+    assert_eq!(class_in(&p.rows, "events", "label"), DataClass::Personal);
+
+    let renamed = [
+        start[0].clone(),
+        pg_col("events", "title", 10, 2, 25),
+        start[2].clone(),
+        child_col("events_1", "title", 20, 2, &[10]),
+    ];
+    let mut rows = plan(&rows, &renamed, T1).rows;
+    assert_eq!(class_in(&rows, "events", "title"), DataClass::Personal);
+    confirm_row(
+        &mut rows,
+        &cref("public", "events", "title"),
+        DataClass::Normal,
+    );
+    assert_eq!(class_in(&rows, "events_1", "title"), DataClass::Normal);
+    assert_eq!(class_in(&rows, "events", "title"), DataClass::Normal);
 }
 
 /// Review K-1, C-2: names the store cannot hold (over 63 characters, empty, a NUL) get no row.
@@ -633,6 +843,27 @@ async fn store_conforms(
     assert_eq!(store.unconfirmed_count(other, node).await.unwrap(), 0);
 }
 
+/// A store keeps the parents of a table and the mark of a column that follows them (SQL-3).
+async fn parents_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId) {
+    let live = [
+        pg_col("events", "id", 4_000_000_001, 1, 25),
+        child_col("events_1", "id", 97, 1, &[4_000_000_001]),
+    ];
+    let (rows, _) = store.sync(tenant, node, &live, T0).await.unwrap();
+    assert_eq!(store.list(tenant, node).await.unwrap(), rows);
+    let child = row(&rows, &cref("public", "events_1", "id"));
+    assert_eq!(child.parents, [4_000_000_001]);
+    assert!(child.follows_parent);
+    let (_, o) = store.sync(tenant, node, &live, T1).await.unwrap();
+    assert!(!o.rows_changed, "{o:?}");
+    let apart = [live[0].clone(), pg_col("events_1", "id", 97, 1, 25)];
+    let (rows, o) = store.sync(tenant, node, &apart, T1).await.unwrap();
+    assert!(o.parents_changed && o.classes_changed(), "{o:?}");
+    let child = row(&rows, &cref("public", "events_1", "id"));
+    assert!(child.parents.is_empty() && !child.follows_parent);
+    assert_eq!(store.list(tenant, node).await.unwrap(), rows);
+}
+
 /// Review K-1, C-2: a sync with names that `database_columns` cannot hold (over 63 characters,
 /// empty) succeeds on every store, writes no row for them and keeps the other columns. The
 /// live set replaces every earlier column of the database.
@@ -810,6 +1041,7 @@ async fn memory_store_conforms() {
     .await;
     unfit_names_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     definitions_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
+    parents_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
 }
 
 // ------------------------------------------------------------------------ the service
@@ -1319,6 +1551,8 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     unfit_names_conform(&store, ft, fnode).await;
     let (dt, dnode, _, _) = seed_pg(&pool).await;
     definitions_conform(&store, dt, dnode).await;
+    let (pt, pnode, _, _) = seed_pg(&pool).await;
+    parents_conform(&store, pt, pnode).await;
     // The journal entry is in the tenant's journal, with the envelope's type.
     let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
         .await

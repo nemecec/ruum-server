@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "crates/ruum-runtime/supervisor"]
-exclude = ["third_party/sqlx-sqlite-stub"]
+exclude = ["third_party/sqlx-postgres", "third_party/sqlx-sqlite-stub"]
 
 [workspace.package]
 version = "0.1.0"
@@ -151,5 +151,8 @@ tempfile = "3.27.0"
 jsonschema = { version = "0.60.2", default-features = false }
 
 # An empty sqlx-sqlite, so rusqlite can use libsqlite3-sys 0.39 (third_party/sqlx-sqlite-stub/Cargo.toml).
+# sqlx-postgres with a limit on the length of one server message (card SQL-SAFE, SQL-2;
+# third_party/sqlx-postgres/Cargo.toml).
 [patch.crates-io]
+sqlx-postgres = { path = "third_party/sqlx-postgres" }
 sqlx-sqlite = { path = "third_party/sqlx-sqlite-stub" }

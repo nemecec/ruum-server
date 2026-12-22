@@ -1386,22 +1386,18 @@ pub(crate) async fn class_map_from(
     manifest: &serde_json::Value,
 ) -> Result<postgres_mask::ClassMap> {
     let rows = columns.list(tenant, id).await?;
-    let store: Vec<(String, String, String, DataClass)> = rows
-        .iter()
-        .filter(|r| r.is_live())
-        .map(|r| {
-            (
-                r.column.schema.clone(),
-                r.column.table.clone(),
-                r.column.column.clone(),
-                super::classes::effective_class(r),
-            )
-        })
-        .collect();
+    let manifest = manifest_classes(manifest);
+    // With the rules of inheritance (SQL-3), as the engine builds the lens: a parent is as strict
+    // as its children, a new partition follows its parent.
+    let store: Vec<(String, String, String, DataClass)> =
+        super::classes::resolved_classes(&rows, Some(&manifest))
+            .into_iter()
+            .map(|(c, class)| (c.schema, c.table, c.column, class))
+            .collect();
     Ok(postgres_mask::class_map(
         engine,
         &store,
-        &manifest_classes(manifest),
+        &super::classes::manifest_with_followers(&rows, &manifest),
     ))
 }
 
