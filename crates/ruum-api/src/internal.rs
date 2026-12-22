@@ -39,7 +39,7 @@
 //!   address of a request (`peer`, card RT-GATE). One route takes no token: `peer/tenant`,
 //!   the tenant of the sandbox at a peer address for the runtime API's per-tenant connection
 //!   share (it decides no access; at most 16 lookups at a time). The routes of the job scheduler
-//!   (`jobs/claim`, `jobs/start`, `jobs/alive`, `jobs/done`, card R-5) act for no app's token:
+//!   (`jobs/claim`, `start`, `address`, `alive` and `done`, card R-5) act for no app's token:
 //!   they take the scheduler's own credential (`ruum_core::apps::jobs`), and refuse every request
 //!   when the core has none. **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
@@ -1661,7 +1661,7 @@ mod jobs {
     use axum::routing::post;
     use ruum_core::apps::jobs::JobService;
     use ruum_core::apps::jobs::wire::{
-        ALIVE, CLAIM, ClaimAnswer, ClaimQuery, DONE, RunDone, RunRef, START,
+        ADDRESS, ALIVE, CLAIM, ClaimAnswer, ClaimQuery, DONE, RunDone, RunRef, START,
     };
     use ruum_core::apps::runtime_api::wire::PREFIX;
 
@@ -1675,6 +1675,7 @@ mod jobs {
         Router::new()
             .route(&format!("{PREFIX}{CLAIM}"), post(claim))
             .route(&format!("{PREFIX}{START}"), post(start))
+            .route(&format!("{PREFIX}{ADDRESS}"), post(address))
             .route(&format!("{PREFIX}{ALIVE}"), post(alive))
             .route(&format!("{PREFIX}{DONE}"), post(done))
             // Before the body is read: nothing of a request without the credential is.
@@ -1730,6 +1731,10 @@ mod jobs {
 
     async fn start(State(s): State<JobService>, Json(r): Json<RunRef>) -> Response {
         answer("the start of a job", s.start(&r).await)
+    }
+
+    async fn address(State(s): State<JobService>, Json(r): Json<RunRef>) -> Response {
+        answer("the address of a job", s.address(&r).await)
     }
 
     async fn alive(State(s): State<JobService>, Json(r): Json<RunRef>) -> Response {

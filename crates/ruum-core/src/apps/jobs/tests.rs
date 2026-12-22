@@ -241,3 +241,108 @@ async fn a_round_with_a_slow_database_claims_nothing_late() {
     assert!(clock.expect("the clock had no limit").is_err());
     assert!(queue.expect("the queue had no limit").is_err());
 }
+
+/// Kimi's independent review of R-5, finding 2: a run whose lease ran out while it goes on (the
+/// database clock jumped) is not lost while its scheduler renews the lease. Without the scheduler
+/// it is lost after the grace, once.
+#[tokio::test]
+async fn a_run_that_goes_on_is_not_lost() {
+    const GRACE: Duration = Duration::from_millis(400);
+    let mut s = Services::in_memory();
+    let store = Arc::new(store::MemoryJobStore::default());
+    let token = SecretValue::new("a".repeat(MIN_TOKEN_BYTES));
+    let mut jobs = AppJobs::new(store.clone(), token).unwrap();
+    assert_eq!(jobs.lost_grace, LOST_GRACE);
+    jobs.lost_grace = GRACE;
+    s.set_app_jobs(jobs);
+    let svc = JobService::new(&s);
+    let (tenant, app, slot) = (TenantId::new(), NodeId::new(), crate::now());
+    let jobs = ["runs", "dead"].map(|job| SyncJob {
+        job: job.into(),
+        schedule: "*/5 * * * *".into(),
+        first_due: slot,
+    });
+    store
+        .sync(tenant, app, Uuid::now_v7(), &jobs)
+        .await
+        .unwrap();
+    let short = Duration::from_millis(1);
+    let mut refs = Vec::new();
+    for due in store.due(slot, 2, 2, None).await.unwrap().0 {
+        let run = NewRun {
+            slot,
+            next: slot + time::Duration::minutes(5),
+            run: Uuid::now_v7(),
+            lease: CLAIM_LEASE,
+            tenant_runs: 2,
+            record: None,
+            due,
+        };
+        assert!(store.claim(&run).await.unwrap());
+        let key = &run.due.key;
+        let started = store.mark_started(key, run.run, short).await.unwrap();
+        assert_eq!(started, Marked::Yes);
+        refs.push(RunRef {
+            tenant_id: tenant,
+            app_id: app,
+            job: key.job.clone(),
+            run_id: run.run,
+        });
+    }
+    refs.sort_by(|a, b| b.job.cmp(&a.job));
+    let [runs, dead] = &refs[..] else { panic!() };
+    tokio::time::sleep(short * 5).await;
+    svc.settle(slot).await.unwrap();
+    tokio::time::sleep(GRACE / 2).await;
+    svc.settle(slot).await.unwrap();
+    // Neither is ended within the grace.
+    assert!(
+        store
+            .run(&key_of_ref(dead), dead.run_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(svc.alive(runs).await.unwrap());
+    tokio::time::sleep(GRACE).await;
+    svc.settle(slot).await.unwrap();
+    assert!(svc.alive(runs).await.unwrap());
+    assert!(!svc.alive(dead).await.unwrap());
+    svc.settle(slot).await.unwrap();
+    let records = store.take_records(10, 10, None).await.unwrap().0;
+    let got: Vec<_> = records
+        .iter()
+        .map(|r| (r.record.run, r.record.outcome.as_str()))
+        .collect();
+    assert_eq!(got, [(Some(dead.run_id), "lost")]);
+}
+
+/// The grace counts anew for a renewed lease that runs out again.
+#[test]
+fn a_renewed_lease_starts_the_grace_again() {
+    let store = Arc::new(store::MemoryJobStore::default());
+    let mut jobs = AppJobs::new(store, SecretValue::new("a".repeat(MIN_TOKEN_BYTES))).unwrap();
+    jobs.lost_grace = Duration::from_millis(50);
+    let key = JobKey {
+        tenant: TenantId::new(),
+        app: NodeId::new(),
+        job: "j".into(),
+    };
+    let run = |lease| OpenRun {
+        id: Uuid::nil(),
+        slot: crate::now(),
+        deployment: Uuid::nil(),
+        started: true,
+        expired: true,
+        lease,
+    };
+    let lost = |lease| !jobs.lost(&[(key.clone(), run(lease))]).is_empty();
+    assert!(!lost(1));
+    std::thread::sleep(jobs.lost_grace * 2);
+    assert!(!lost(2));
+    std::thread::sleep(jobs.lost_grace * 2);
+    assert!(lost(2));
+    // A run that is no longer in the list is forgotten.
+    assert!(jobs.lost(&[]).is_empty());
+    assert!(!lost(2));
+}

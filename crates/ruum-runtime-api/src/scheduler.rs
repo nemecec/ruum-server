@@ -7,14 +7,20 @@
 //! places for ([`Settings::runs`]), and each run goes on in a task of its own:
 //!
 //! 1. `start` at the core, again while the app wakes, for at most [`jobs::WAKE_LIMIT`]. The answer
-//!    has the app's address and the run's `Ruum-User` (`actor: app`), signed by the core.
+//!    has the run's `Ruum-User` (`actor: app`), signed by the core.
 //! 2. `POST <path>` to the app, without a body, with the headers of an internal gateway call
 //!    (`Ruum-User`, `Ruum-Request-Id`, which is the run's ID, and `traceparent`) and no other. As
 //!    there, no redirect is followed, no proxy of the environment is used, and only a refused
-//!    connection is tried again (nothing was sent), for at most [`jobs::CONNECT_LIMIT`].
+//!    connection is tried again (nothing was sent), for at most [`jobs::CONNECT_LIMIT`]. Right
+//!    before every try it asks the core for the app's `address` and never uses one twice: when
+//!    a sandbox ends, its address may go to a sandbox of another tenant, which must not get the
+//!    token. What stays is the moment between the core's look at the instance and the
+//!    connection (at most [`CONNECT_TIMEOUT`]), as for each request of the app gateway.
 //! 3. The run ends with the end of the app's answer, which is read and thrown away (at most
 //!    [`MAX_ANSWER_BYTES`]), or at the job's timeout, when the connection is closed. An app that
 //!    works on after its answer or after the timeout is not stopped.
+//!    Meanwhile `alive` renews the run's lease; when the core says that the run is no longer
+//!    open, the connection is closed.
 //! 4. `done` at the core, which writes the record in the app's logs. When it does not get
 //!    through, the run's lease runs out and the core records it as lost.
 //!
@@ -28,13 +34,13 @@
 
 use crate::RuntimeApi;
 use crate::core_api::{CORE_TIMEOUT, CoreError, CoreResult};
-use crate::internal::{CONNECT_RETRY_FIRST, CONNECT_RETRY_MAX, WAKE_RETRY_FIRST, WAKE_RETRY_MAX};
+use crate::internal::{WAKE_RETRY_FIRST, WAKE_RETRY_MAX};
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue};
 use futures::StreamExt;
 use ruum_core::apps::jobs::wire::{
-    ALIVE, CLAIM, ClaimAnswer, ClaimQuery, DONE, DoneAnswer, JobRun, NotStarted, RunDone, RunEnd,
-    RunRef, START, StartAnswer,
+    ADDRESS, ALIVE, AddressAnswer, CLAIM, ClaimAnswer, ClaimQuery, DONE, DoneAnswer, JobRun,
+    NotStarted, RunDone, RunEnd, RunRef, START, StartAnswer,
 };
 use ruum_core::apps::jobs::{self, MAX_CLAIM};
 use ruum_core::apps::runtime_api::wire::PREFIX;
@@ -54,12 +60,22 @@ pub const ALIVE_EVERY: Duration = Duration::from_secs(60);
 pub const MAX_ANSWER_BYTES: usize = 10 * 1024 * 1024;
 /// How often `done` is sent before the scheduler gives up.
 const DONE_TRIES: u32 = 4;
+/// The longest wait for one connection. Shorter than TCP waits before it sends its first packet
+/// again, so a try never reaches a sandbox that got the address after the core's answer.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
+/// How long the core may take to answer `start`, `address` and `alive`.
+const ASK_TIMEOUT: Duration = CORE_TIMEOUT.saturating_mul(2);
+
+// Two tries of `alive` fit in the time before the core gives a run up.
+const _: () =
+    assert!(2 * (ALIVE_EVERY.as_secs() + ASK_TIMEOUT.as_secs()) < jobs::LOST_GRACE.as_secs());
 
 /// The core's routes of the scheduler.
 #[async_trait]
 pub trait JobCore: Send + Sync {
     async fn claim(&self, limit: u32) -> CoreResult<Vec<JobRun>>;
     async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer>;
+    async fn address(&self, r: &RunRef) -> CoreResult<AddressAnswer>;
     async fn alive(&self, r: &RunRef) -> CoreResult<bool>;
     async fn done(&self, d: &RunDone) -> CoreResult<DoneAnswer>;
 }
@@ -118,10 +134,13 @@ impl JobCore for HttpJobCore {
         Ok(a.runs)
     }
     async fn start(&self, r: &RunRef) -> CoreResult<StartAnswer> {
-        self.post(START, CORE_TIMEOUT * 2, r).await
+        self.post(START, ASK_TIMEOUT, r).await
+    }
+    async fn address(&self, r: &RunRef) -> CoreResult<AddressAnswer> {
+        self.post(ADDRESS, ASK_TIMEOUT, r).await
     }
     async fn alive(&self, r: &RunRef) -> CoreResult<bool> {
-        self.post(ALIVE, CORE_TIMEOUT * 2, r).await
+        self.post(ALIVE, ASK_TIMEOUT, r).await
     }
     async fn done(&self, d: &RunDone) -> CoreResult<DoneAnswer> {
         self.post(DONE, CORE_TIMEOUT, d).await
@@ -167,7 +186,7 @@ impl Scheduler {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(CONNECT_TIMEOUT)
             .pool_max_idle_per_host(0)
             .build()
             .expect("the scheduler's HTTP client builds");
@@ -216,9 +235,9 @@ impl Scheduler {
 
     async fn run_one(&self, run: JobRun) {
         let (end, took) = match self.start(&run.run).await {
-            Ok((url, headers)) => {
+            Ok(headers) => {
                 let started = Instant::now();
-                let call = self.call(&run, &url, headers);
+                let call = self.call(&run, headers);
                 (self.keep_alive(&run.run, call).await, started.elapsed())
             }
             Err(reason) => (RunEnd::NotStarted { reason }, Duration::ZERO),
@@ -251,20 +270,14 @@ impl Scheduler {
         }
     }
 
-    /// Asks the core to start the run until the app is there: the URL to call and the headers.
-    async fn start(&self, run: &RunRef) -> Result<(String, HeaderMap), NotStarted> {
+    /// Asks the core to start the run until the app is there: the headers of the request.
+    async fn start(&self, run: &RunRef) -> Result<HeaderMap, NotStarted> {
         let end = Instant::now() + self.settings.wake_limit;
         let mut pause = WAKE_RETRY_FIRST;
         loop {
             let reason = match self.core.start(run).await {
-                Ok(StartAnswer::Ready {
-                    upstream_url,
-                    user_token,
-                }) => {
-                    let url = self.rt.upstreams.get(run.app_id).or(upstream_url);
-                    let url = url.ok_or(NotStarted::NotRunning)?;
-                    let headers = headers(user_token.expose(), run).ok_or(NotStarted::Error)?;
-                    return Ok((url, headers));
+                Ok(StartAnswer::Ready { user_token }) => {
+                    return headers(user_token.expose(), run).ok_or(NotStarted::Error);
                 }
                 Ok(StartAnswer::Wait { reason }) => reason,
                 Ok(StartAnswer::No { reason }) => return Err(reason),
@@ -286,63 +299,106 @@ impl Scheduler {
         }
     }
 
-    /// Calls the app and reads its answer to the end.
-    async fn call(&self, run: &JobRun, base: &str, headers: HeaderMap) -> RunEnd {
-        let url = format!("{}{}", base.trim_end_matches('/'), run.path);
-        // The core clamps it too; the run's lease counts on it.
-        let timeout = Duration::from_secs(run.timeout_seconds).min(jobs::MAX_TIMEOUT);
+    /// Calls the app and reads its answer to the end. Every try asks the core for the address.
+    async fn call(&self, run: &JobRun, headers: HeaderMap) -> RunEnd {
         let connect_end = Instant::now() + self.settings.connect_limit;
-        let mut pause = CONNECT_RETRY_FIRST;
+        let mut pause = WAKE_RETRY_FIRST;
         loop {
-            let request = self.http.post(&url).headers(headers.clone());
-            let answer = async {
-                let r = request.send().await?;
-                let status = r.status().as_u16();
-                let mut body = r.bytes_stream();
-                let mut read = 0usize;
-                while let Some(chunk) = body.next().await {
-                    read += chunk?.len();
-                    if read > MAX_ANSWER_BYTES {
-                        break;
+            let ask = tokio::time::timeout_at(connect_end, self.core.address(&run.run));
+            let end = match ask.await {
+                Ok(Ok(AddressAnswer::Ready { upstream_url })) => {
+                    let base = self.rt.upstreams.get(run.run.app_id).or(upstream_url);
+                    let Some(base) = base else {
+                        let reason = NotStarted::NotRunning;
+                        return RunEnd::NotStarted { reason };
+                    };
+                    match self.send(run, &base, headers.clone()).await {
+                        Some(end) => return end,
+                        // The app runs but does not listen yet: nothing was sent.
+                        None => RunEnd::NoAnswer,
                     }
                 }
-                Ok::<u16, reqwest::Error>(status)
-            };
-            match tokio::time::timeout(timeout, answer).await {
-                Err(_) => return RunEnd::TimedOut,
-                Ok(Ok(status)) => return RunEnd::Answered { status },
-                // The app runs but does not listen yet: nothing was sent.
-                Ok(Err(e)) if e.is_connect() && Instant::now() + pause < connect_end => {
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(CONNECT_RETRY_MAX);
-                }
+                Ok(Ok(AddressAnswer::Wait { reason })) => RunEnd::NotStarted { reason },
+                Ok(Ok(AddressAnswer::No { reason })) => return RunEnd::NotStarted { reason },
                 Ok(Err(e)) => {
-                    tracing::info!(
+                    tracing::warn!(
                         target: "ruum::jobs", tenant = %run.run.tenant_id, app = %run.run.app_id,
-                        run = %run.run.run_id, error = %e.without_url(), "a job got no answer"
+                        run = %run.run.run_id, error = %e, "the core gave no address for a job"
                     );
-                    return RunEnd::NoAnswer;
+                    let reason = NotStarted::Error;
+                    RunEnd::NotStarted { reason }
                 }
+                Err(_) => {
+                    let reason = NotStarted::Error;
+                    return RunEnd::NotStarted { reason };
+                }
+            };
+            if Instant::now() + pause >= connect_end {
+                return end;
             }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(WAKE_RETRY_MAX);
         }
     }
 
-    /// Drives `call`, and tells the core every [`Settings::alive_every`] that the sandbox is in use.
+    /// One request to the app at `base`. `None`: no connection, so nothing was sent.
+    async fn send(&self, run: &JobRun, base: &str, headers: HeaderMap) -> Option<RunEnd> {
+        let url = format!("{}{}", base.trim_end_matches('/'), run.path);
+        // The core clamps it too; the run's lease counts on it.
+        let timeout = Duration::from_secs(run.timeout_seconds).min(jobs::MAX_TIMEOUT);
+        let request = self.http.post(&url).headers(headers);
+        let answer = async {
+            let r = request.send().await?;
+            let status = r.status().as_u16();
+            let mut body = r.bytes_stream();
+            let mut read = 0usize;
+            while let Some(chunk) = body.next().await {
+                read += chunk?.len();
+                if read > MAX_ANSWER_BYTES {
+                    break;
+                }
+            }
+            Ok::<u16, reqwest::Error>(status)
+        };
+        let error = match tokio::time::timeout(timeout, answer).await {
+            Err(_) => return Some(RunEnd::TimedOut),
+            Ok(Ok(status)) => return Some(RunEnd::Answered { status }),
+            Ok(Err(e)) => e,
+        };
+        let connected = !error.is_connect();
+        tracing::info!(
+            target: "ruum::jobs", tenant = %run.run.tenant_id, app = %run.run.app_id,
+            run = %run.run.run_id, connected, error = %error.without_url(), "a job got no answer"
+        );
+        connected.then_some(RunEnd::NoAnswer)
+    }
+
+    /// Drives `call`, and tells the core every [`Settings::alive_every`] that the run goes on. When
+    /// the core has ended the run, `call` is dropped, which closes the request: the job's next
+    /// run may start.
     async fn keep_alive(&self, run: &RunRef, call: impl Future<Output = RunEnd>) -> RunEnd {
         let beat = async {
             loop {
                 tokio::time::sleep(self.settings.alive_every).await;
-                if let Err(e) = self.core.alive(run).await {
-                    tracing::warn!(
+                match self.core.alive(run).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            target: "ruum::jobs", tenant = %run.tenant_id, app = %run.app_id,
+                            run = %run.run_id, "the core ended a run that went on: it is stopped"
+                        );
+                        return RunEnd::NoAnswer;
+                    }
+                    Err(e) => tracing::warn!(
                         target: "ruum::jobs", run = %run.run_id, error = %e,
                         "the sandbox of a job was not kept awake"
-                    );
+                    ),
                 }
             }
         };
         tokio::select! {
             end = call => end,
-            () = beat => unreachable!("the beat has no end"),
+            end = beat => end,
         }
     }
 }
