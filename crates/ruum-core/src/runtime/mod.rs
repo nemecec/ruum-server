@@ -821,19 +821,13 @@ pub struct InstanceStatus {
     pub kind: &'static str,
     pub state: InstanceState,
     pub health: Health,
-    /// Whether the instance has a health check, so [`Health::Unknown`] means "no result yet"
-    /// (backlog P-91). `false`: the health stays unknown.
-    pub health_check: bool,
+    /// Whether the instance runs but its health check has no result yet (backlog P-91): the app
+    /// may not be able to answer, so a request waits. The driver bounds it: `false` once the
+    /// time in which the check must have a result has passed, also when the driver cannot read
+    /// the result, and always without a health check.
+    pub warming: bool,
     pub applied: Applied,
     pub started_at: OffsetDateTime,
-}
-
-impl InstanceStatus {
-    /// Whether the instance runs but its health check has no result yet (backlog P-91): the app
-    /// may not be able to answer, so a request waits.
-    pub fn warming(&self) -> bool {
-        self.state == InstanceState::Running && self.health_check && self.health == Health::Unknown
-    }
 }
 
 /// The output stream a log line came from.

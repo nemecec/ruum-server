@@ -1849,8 +1849,17 @@ mod workload_token_tests {
         becomes(&[&gateway, &own]).await;
         std::fs::write(&file, union(&[&next, &gateway])).unwrap();
         becomes(&[&next, &gateway, &own]).await;
-        for bad in ["", "not json", "{\"keys\":[]}"] {
+        // A private member in the published file: refused whole, at a reload and at the start
+        // (Kimi review of APP-KEYS, finding 3).
+        let mut private = Ed25519Key::generate().jwks();
+        private["keys"][0]["d"] = json!("c2VlZA");
+        for bad in ["", "not json", "{\"keys\":[]}", &private.to_string()] {
             std::fs::write(&file, bad).unwrap();
+            assert_eq!(
+                build(Some(&own)).unwrap().kids(),
+                std::slice::from_ref(&own.kid)
+            );
+            assert!(build(None).is_none());
             tokio::time::sleep(every * 5).await;
             becomes(&[&next, &gateway, &own]).await;
         }

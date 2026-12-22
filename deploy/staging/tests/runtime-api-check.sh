@@ -191,6 +191,8 @@ reset; jwks new old | sed 's/x-old/x-foreign/' >"$F/keys-sandbox"; run
 [[ $rc == 1 ]] && ok "rtapi-check: another key under a published kid fails" || bad "rtapi-check foreign key: $rc $out"
 reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"has a private member"* && "$out" != *"fake-private-part"* ]] && ok "rtapi-check: a private member in the sandbox's key file fails and is not printed" || bad "rtapi-check private: $rc $out"
+reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-published"; run
+[[ $rc == 1 && "$out" == *"the published user-token keys"*"have a private member"* && "$out" != *"fake-private-part"* ]] && ok "rtapi-check: a private member in the published keys fails and is not printed" || bad "rtapi-check published private: $rc $out"
 reset; rm "$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"has no readable app-token key file"* ]] && ok "rtapi-check: a sandbox of this release without the key file fails" || bad "rtapi-check no keys: $rc $out"
 reset; rm "$F/keys-sandbox"; echo sup@sha256:old >"$F/pod-sup"; run

@@ -60,6 +60,8 @@ pub const RESERVED_ENV: &[&str] = &[
 
 const INHIBIT_IPV4: &str = "com.docker.network.bridge.inhibit_ipv4";
 const TICK: Duration = Duration::from_millis(100);
+/// The time limit of one probe of a health check.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How soon a failed renewal of a run's workload token is tried again (card RT-TOKEN).
 const RENEW_RETRY: Duration = Duration::from_secs(30);
 /// How long the driver waits for its token source (card RT-TOKEN) before it gives up.
@@ -229,6 +231,20 @@ impl Instance {
         let mut st = self.lock();
         st.state = InstanceState::Stopped;
         st.mark_ended(self.container.is_some());
+    }
+
+    /// Whether the run is young enough that its health check may have no result yet (backlog
+    /// P-91): the start period, then `failure_threshold` probes with their interval and their
+    /// time limit. Past it an unknown health is the engine's trouble (an inspection that fails),
+    /// and no reason to hold a request (Kimi review of APP-KEYS, finding 2).
+    fn may_warm(&self, start_period: Duration) -> bool {
+        match (&self.container, &self.kind) {
+            (Some(_), WorkloadKind::Service(s)) => s.health.as_ref().is_some_and(|h| {
+                let probes = (h.interval + HEALTH_TIMEOUT).saturating_mul(h.failure_threshold);
+                self.lock().run_started.elapsed() <= start_period.saturating_add(probes)
+            }),
+            _ => false,
+        }
     }
 
     fn health_check(&self) -> bool {
@@ -1152,7 +1168,7 @@ impl Inner {
                     Some(HealthConfig {
                         test: Some(test),
                         interval: Some(interval.as_nanos().min(i64::MAX as u128) as i64),
-                        timeout: Some(Duration::from_secs(5).as_nanos() as i64),
+                        timeout: Some(HEALTH_TIMEOUT.as_nanos() as i64),
                         retries: Some(i64::from(h.failure_threshold)),
                         start_period: Some(self.cfg.start_period.as_nanos() as i64),
                         start_interval: Some(self.cfg.start_interval.as_nanos() as i64),
@@ -1947,7 +1963,9 @@ impl Inner {
             kind: inst.kind.name(),
             state,
             health,
-            health_check: inst.container.is_some() && inst.health_check(),
+            warming: state == InstanceState::Running
+                && health == Health::Unknown
+                && inst.may_warm(self.cfg.start_period),
             applied: Applied {
                 routes: inst.routes.clone(),
                 network: inst.network.clone().map(NetworkId),
@@ -2844,6 +2862,38 @@ mod tests {
             },
             routes: Vec::new(),
             egress_allow: None,
+        }
+    }
+
+    /// Kimi review of APP-KEYS, finding 2: an engine whose inspection fails (here: none answers)
+    /// gives no health result. The run counts as warming only for the start period and its
+    /// probes, so a running app is not held from its visitors for ever.
+    #[tokio::test]
+    async fn a_failing_inspection_does_not_keep_a_run_warming() {
+        let mut cfg = config();
+        cfg.start_period = Duration::from_secs(10);
+        let d = offline(cfg);
+        let mut with_check = spec(TenantId::new());
+        if let WorkloadKind::Service(s) = &mut with_check.kind {
+            s.health = Some(ruum_core::runtime::HealthCheck {
+                path: "/".into(),
+                interval: Duration::from_secs(1),
+                failure_threshold: 5,
+            });
+        }
+        let tenant = with_check.identity.tenant;
+        let id = d.start(with_check).await.unwrap().id;
+        let made = d.inner.get_for(tenant, id).unwrap();
+        assert!(!d.inner.status(&made).await.warming, "a static instance");
+        d.inner.instances.lock().unwrap().clear();
+        let mut inst = Arc::into_inner(made).expect("the only holder");
+        inst.container = Some("ruum-none".into());
+        // The start period of 10 s and 5 probes of 1 s with a limit of 5 s each: 40 s.
+        for (age, warming) in [(0, true), (39, true), (41, false)] {
+            inst.lock().run_started = Instant::now() - Duration::from_secs(age);
+            let st = d.inner.status(&inst).await;
+            assert_eq!(st.health, Health::Unknown);
+            assert_eq!(st.warming, warming, "after {age} s");
         }
     }
 

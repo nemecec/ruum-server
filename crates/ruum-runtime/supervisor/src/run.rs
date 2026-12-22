@@ -570,9 +570,19 @@ pub fn supervise(
                     if let (Ok((_, Some(new))), Some((path, now))) = (&got, &mut app_jwks)
                         && new != now
                         && app_jwks_ok(new)
-                        && write_token_file(path, new).is_ok()
                     {
-                        now.clone_from(new);
+                        match write_token_file(path, new) {
+                            Ok(()) => now.clone_from(new),
+                            Err(e) => {
+                                let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = writeln!(
+                                    s.err_w,
+                                    "ruum-supervisor: the new app key set was not written ({}); trying again",
+                                    e.kind()
+                                );
+                                let _ = s.err_w.flush();
+                            }
+                        }
                     }
                     match got.map(|(t, _)| t) {
                         Ok(t) if t != current => {

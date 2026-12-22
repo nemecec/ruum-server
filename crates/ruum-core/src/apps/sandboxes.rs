@@ -784,7 +784,7 @@ impl SandboxDirectory {
                         return Ok(UpstreamAnswer::NotRunning);
                     }
                     Ok(st) => match st.state {
-                        InstanceState::Running if st.warming() => Action::Poll(id),
+                        InstanceState::Running if st.warming => Action::Poll(id),
                         InstanceState::Running => return Ok(self.inner.ready(q, &st).await),
                         InstanceState::Starting => Action::Poll(id),
                         InstanceState::ScaledToZero => Action::Wake(id),
@@ -836,7 +836,7 @@ impl SandboxDirectory {
                 Ok(Flight::Healing) => UpstreamAnswer::Starting,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
                 Ok(Flight::Status(st)) => match st.state {
-                    InstanceState::Running if st.warming() => UpstreamAnswer::Starting,
+                    InstanceState::Running if st.warming => UpstreamAnswer::Starting,
                     InstanceState::Running => self.inner.ready(q, &st).await,
                     InstanceState::Starting | InstanceState::ScaledToZero => {
                         UpstreamAnswer::Starting
@@ -1249,7 +1249,7 @@ impl Inner {
     async fn settle(&self, tenant: TenantId, mut st: InstanceStatus) -> Flight {
         let mut warm_by = None;
         loop {
-            if st.warming() {
+            if st.warming {
                 let by = *warm_by.get_or_insert_with(|| tokio::time::Instant::now() + HEALTH_WAIT);
                 if tokio::time::Instant::now() >= by {
                     break;
@@ -2783,7 +2783,13 @@ mod tests {
             .with_wait(Duration::from_millis(100));
         let began = std::time::Instant::now();
         assert_eq!(hasty.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
-        // It runs now (the program sleeps), known to the other replica by the shared slot.
+        // It runs now (the program sleeps). A server that knows the instance holds it too.
+        let running = w.driver.instances_of(&identity_of(&row)).await.unwrap();
+        assert_eq!(running.len(), 1);
+        let knows = w.directory(None).with_wait(Duration::from_millis(100));
+        knows.register(a.tenant, running[0]).await.unwrap();
+        assert_eq!(knows.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        // And so does one that finds it by the shared slot.
         assert!(matches!(
             d.upstream(&q).await.unwrap(),
             UpstreamAnswer::Ready { .. }
