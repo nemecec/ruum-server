@@ -2319,6 +2319,8 @@ impl RuntimeDriver for DockerDriver {
                         .collect(),
                     token: None,
                     pids_limit: None,
+                    // Every writable path of a Docker sandbox is a tmpfs with a size.
+                    file_size_limit: None,
                     token_poll_secs: None,
                     token_key: None,
                 };

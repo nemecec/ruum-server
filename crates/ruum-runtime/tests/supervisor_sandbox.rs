@@ -120,6 +120,7 @@ fn the_supervisor_holds_as_pid1_of_a_sandbox() {
         redact: Vec::new(),
         token: None,
         pids_limit: Some(PIDS),
+        file_size_limit: None,
         token_poll_secs: None,
         token_key: None,
     })

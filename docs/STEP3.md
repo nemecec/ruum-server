@@ -281,8 +281,17 @@ secret.
       4096 on staging (`talos/patches/cluster.yaml`, I6-19): under gVisor it bounds the host side
       of a sandbox (the Sentry's and the gofer's threads); the app's processes live in gVisor's
       kernel and only `RLIMIT_NPROC` bounds them.
+      With a file size limit in the launch data (Kubernetes; card SBX-2, finding S-1):
+      `setrlimit(RLIMIT_FSIZE)`, soft and hard, at the instance's disk limit. The kubelet mounts
+      `/dev/termination-log` writable from the node's disk with no size limit and does not count
+      it as the pod's storage (measured on staging: 150 MB written, the node's free space 157 MB
+      less, the pod's usage unchanged), so without the limit one app could fill the disk that
+      etcd uses. Proven under runsc: `tests/file_size.rs`. A build pod's program runs under the
+      same limit (at most 512 MiB), set by its shell.
    4. Starts the app with the merged environment (the container's plain environment, then the
-      secret values), standard input from `/dev/null`, standard output and standard error as two
+      secret values, and `PATH` and `LD_*` of the manifest's `env`: these never reach the
+      container's own environment, because the kubelet starts the readiness probe there, beside
+      the supervisor and without its limits), standard input from `/dev/null`, standard output and standard error as two
       pipes. No other file descriptor is inherited. The supervisor blocks the forwarded signals
       in its own threads, and a child inherits the signal mask (std's `Command` keeps it), so
       the child first runs the supervisor's own `exec` step (`/proc/self/exe exec -- <argv>`),
@@ -498,7 +507,8 @@ secret.
    driver, `ruum-core` redact.rs); an honest app prints a value to one stream. A hostile app can
    write its own value into `/dev/termination-log` (4 KiB, kept in the pod's status, which the
    runtime identity reads) and avoid the supervisor's cleanup by ignoring `SIGTERM` until the
-   kubelet's `SIGKILL`; it holds the value anyway.
+   kubelet's `SIGKILL`; it holds the value anyway. It can fill that file up to its disk limit
+   (256 MiB of the node's disk for each sandbox, card SBX-2).
 
 **Live log rings (S-91).** Each server process keeps the running instances' rings within a byte
 budget (`max_live_log_bytes`, 64 MiB on Kubernetes) and each tenant within a share of it

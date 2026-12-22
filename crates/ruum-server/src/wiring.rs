@@ -503,6 +503,7 @@ pub fn kube_driver(
     cfg.ca_file = k.ca_file.clone();
     cfg.registry = k.registry.clone();
     cfg.split_log_streams = k.split_log_streams;
+    cfg.ephemeral_storage = k.ephemeral_storage;
     // The sandbox supervisor (backlog I6-20, S-89): the record key, the pinned image, the
     // listener as the sandboxes reach it. The settings refuse a plain node network.
     let key = std::fs::read_to_string(&k.record_key_file)

@@ -37,6 +37,13 @@ use time::OffsetDateTime;
 pub const LABEL_RUN: &str = "ruum.run";
 /// The container name in every pod.
 pub(crate) const CONTAINER: &str = "app";
+/// The `ephemeral-storage` request and limit of a sandbox's app container
+/// (`KubeConfig::ephemeral_storage`, card SBX-2): 256 MiB. What the kubelet counts of a sandbox is
+/// its log files (at most 5 of 10 MiB, but the kubelet rotates them only every 10 s, so a flood of
+/// output grows past that); every `emptyDir` is in memory and the root is read-only. A pod over
+/// it is evicted. `/dev/termination-log` is **not** counted (measured on staging): the
+/// supervisor's `RLIMIT_FSIZE` bounds that file.
+pub const SANDBOX_EPHEMERAL_BYTES: u64 = 256 << 20;
 /// The user and group every sandbox runs as (the image's `USER` is ignored).
 pub(crate) const SANDBOX_UID: i64 = 10001;
 
@@ -171,8 +178,8 @@ impl Record {
                 .map(|v| EnvRec {
                     name: v.name.clone(),
                     value: match &v.value {
-                        EnvValue::Plain(p) => Some(p.clone()),
-                        EnvValue::Secret(_) => None,
+                        EnvValue::Plain(p) if !steers_programs(&v.name) => Some(p.clone()),
+                        _ => None,
                     },
                 })
                 .collect(),
@@ -273,12 +280,23 @@ pub(crate) fn fixed_digest(rec: &Record) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(&f).unwrap_or_default()))
 }
 
-/// The secret environment values of a spec (name, value).
+/// Whether an environment name picks what a program runs or loads (`PATH` and the dynamic
+/// loader's `LD_*`). The container's own environment also reaches the readiness probe, which the
+/// kubelet starts beside the supervisor and so without its rlimits and its redactor: with
+/// `LD_PRELOAD` or `PATH` in the manifest's `env`, app code would run there without
+/// `RLIMIT_FSIZE` (card SBX-2, S-1). So these values go to the app only, with the launch data.
+pub(crate) fn steers_programs(name: &str) -> bool {
+    name == "PATH" || name.starts_with("LD_")
+}
+
+/// The environment values of a spec that go only into the launch data (name, value): the secret
+/// ones and those of [`steers_programs`].
 pub(crate) fn secret_env(spec: &WorkloadSpec) -> Vec<(String, String)> {
     spec.env
         .iter()
         .filter_map(|v| match &v.value {
             EnvValue::Secret(s) => Some((v.name.clone(), s.expose().to_owned())),
+            EnvValue::Plain(p) if steers_programs(&v.name) => Some((v.name.clone(), p.clone())),
             EnvValue::Plain(_) => None,
         })
         .collect()
@@ -413,6 +431,12 @@ pub(crate) fn pod_body(
         "terminationMessagePath": TERMINATION_LOG,
         "terminationMessagePolicy": "File",
     });
+    if cfg.ephemeral_storage {
+        for part in ["limits", "requests"] {
+            container["resources"][part]["ephemeral-storage"] =
+                json!(SANDBOX_EPHEMERAL_BYTES.to_string());
+        }
+    }
     if let KindRec::Service { port, health, .. } = &rec.kind {
         container["ports"] = json!([{ "name": "app", "containerPort": port }]);
         if let Some(h) = health {
@@ -615,6 +639,8 @@ fn is_quantity(path: &str) -> bool {
             "/limits/memory",
             "/requests/cpu",
             "/requests/memory",
+            "/limits/ephemeral-storage",
+            "/requests/ephemeral-storage",
         ]
         .iter()
         .any(|s| path.ends_with(s))
@@ -702,6 +728,17 @@ fn zero(v: &Value) -> bool {
     }
 }
 
+/// Whether `path` is the app container's `ephemeral-storage` request or limit, which a server of
+/// this release may or may not send ([`KubeConfig::ephemeral_storage`]): in a rolling update a
+/// pod of the other setting is still the driver's (design 12.7).
+fn is_ephemeral(path: &str) -> bool {
+    matches!(
+        path,
+        "/spec/containers/0/resources/limits/ephemeral-storage"
+            | "/spec/containers/0/resources/requests/ephemeral-storage"
+    )
+}
+
 /// Compares what the API server stored (`got`) with what the driver sent, exhaustively: every
 /// key of `got` must be one the driver sent (or an [`api_default`]), every value the driver sent
 /// must be equal (quantities by value), and a sent key may be missing only with a zero value.
@@ -714,12 +751,15 @@ fn compare(cfg: &KubeConfig, path: &str, sent: &Value, got: &Value) -> Result<()
                 match a.get(k) {
                     Some(sv) => compare(cfg, &p, sv, gv)?,
                     None if api_default(cfg, &p, gv) => {}
+                    // Only the driver's own value.
+                    None if is_ephemeral(&p)
+                        && same_quantity(&p, &json!(SANDBOX_EPHEMERAL_BYTES), gv) => {}
                     None => return Err(p),
                 }
             }
             for (k, sv) in a {
                 let p = format!("{path}/{k}");
-                if !b.contains_key(k) && !(zero(sv) && omittable(&p)) {
+                if !b.contains_key(k) && !(zero(sv) && omittable(&p)) && !is_ephemeral(&p) {
                     return Err(p);
                 }
             }
@@ -943,6 +983,51 @@ mod tests {
         let mut c = KubeConfig::new("https://k", "ruum-apps", "gvisor");
         c.supervisor_image = "r/ruum-supervisor@sha256:11".into();
         c
+    }
+
+    /// Card SBX-2: with the setting the app container says its `ephemeral-storage`; the read-back
+    /// takes a pod of the other setting (a rolling update, design 12.7), and no other value.
+    #[test]
+    fn the_ephemeral_storage_limit_is_sent_and_held_across_a_rolling_update() {
+        let off = config();
+        let mut on = config();
+        on.ephemeral_storage = true;
+        let rec = record();
+        let url = "http://10.0.0.5:8091";
+        let (without, with) = (
+            pod_body(&off, &rec, &[], url),
+            pod_body(&on, &rec, &[], url),
+        );
+        let res = "/spec/containers/0/resources";
+        for part in ["limits", "requests"] {
+            let p = format!("{res}/{part}/ephemeral-storage");
+            assert_eq!(with.pointer(&p), Some(&json!("268435456")), "{p}");
+            assert_eq!(without.pointer(&p), None, "{p}");
+        }
+        for (cfg, sent) in [(&off, &without), (&on, &with)] {
+            assert_eq!(verify(cfg, sent, &with), Ok(()));
+            assert_eq!(verify(cfg, sent, &without), Ok(()));
+            // The API server writes the same quantity in another form.
+            let mut stored = with.clone();
+            stored["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"] =
+                json!("256Mi");
+            assert_eq!(verify(cfg, sent, &stored), Ok(()));
+            // Another value, or the setting anywhere else, is not the driver's pod.
+            stored["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"] =
+                json!("10Gi");
+            assert!(verify(cfg, sent, &stored).is_err());
+            let mut stored = with.clone();
+            stored["spec"]["initContainers"][0]["resources"]["limits"]["ephemeral-storage"] =
+                json!("268435456");
+            assert!(verify(cfg, sent, &stored).is_err());
+        }
+        // The other limits are never left out.
+        let mut stored = with.clone();
+        stored["spec"]["containers"][0]["resources"]["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory");
+        assert!(verify(&on, &with, &stored).is_err());
     }
 
     /// Backlog I620-10: with a platform PriorityClass the pod names it, its value and its

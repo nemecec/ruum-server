@@ -569,6 +569,15 @@ pub fn supervise(
         say("cannot set the PID limit");
         return EXIT_LAUNCH_FAILED;
     }
+    // The largest file, soft and hard (card SBX-2, S-1): it bounds what the app writes into
+    // `/dev/termination-log`, the one writable file of the sandbox on the node's disk. The app
+    // inherits the limit and, without capabilities, cannot raise it.
+    if let Some(n) = launch.file_size_limit
+        && nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_FSIZE, n, n).is_err()
+    {
+        say("cannot set the file size limit");
+        return EXIT_LAUNCH_FAILED;
+    }
     // Init mode: this thread blocks the forwarded signals, and a child inherits the mask (std's
     // `Command` keeps it), so an app that never resets its mask (most compiled programs) would
     // never see a forwarded SIGTERM. The supervisor's own `exec` step empties the mask, then
@@ -740,6 +749,7 @@ mod tests {
             redact: vec!["old-value-1234".into()],
             token: None,
             pids_limit: None,
+            file_size_limit: None,
             token_poll_secs: None,
             token_key: None,
         }

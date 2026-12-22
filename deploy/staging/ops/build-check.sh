@@ -29,7 +29,7 @@ pod() {
       containers: [{
         name: "build", image: $image, imagePullPolicy: "IfNotPresent", command: ["node", "-e", "0"],
         env: [{ name: "HOME", value: "/tmp" }],
-        resources: { limits: { cpu: "1000m", memory: "1Gi" }, requests: { cpu: "1000m", memory: "1Gi" } },
+        resources: { limits: { cpu: "1000m", memory: "1Gi", "ephemeral-storage": "2304Mi" }, requests: { cpu: "1000m", memory: "1Gi", "ephemeral-storage": "2304Mi" } },
         securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true,
           runAsUser: 10001, runAsGroup: 10001, capabilities: { drop: ["ALL"] }, seccompProfile: { type: "RuntimeDefault" } },
         volumeMounts: [{ name: "work", mountPath: "/work" }, { name: "tmp", mountPath: "/tmp" }]

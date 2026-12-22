@@ -3653,6 +3653,64 @@ fn the_api_servers_answer_to_the_sample_pod_passes_the_read_back() {
     );
 }
 
+// ------------------------------------------------------------------- SBX-2
+
+/// Card SBX-2, finding S-1: the launch data bounds the largest file of the app by its disk limit,
+/// and the values that pick what a program loads (`PATH`, `LD_*`) reach the app only through the
+/// launch data: in the container's environment they would steer the readiness probe, which runs
+/// beside the supervisor and so without its limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
+    let w = world(false).await;
+    let d = w.driver(Arc::new(MemoryUsage::new()));
+    let id = identity();
+    let mut spec = w.service(id, None);
+    spec.limits.disk_bytes = 48 << 20;
+    for (k, v) in [
+        ("LD_PRELOAD", "/app/evil.so"),
+        ("LD_LIBRARY_PATH", "/app/lib"),
+        ("PATH", "/app/bin:/bin"),
+        ("MODE", "plain"),
+    ] {
+        spec.env.push(EnvVar::plain(k, v));
+    }
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(spec).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    let answer = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+    let v: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(v["file_size_limit"], 48u64 << 20);
+    let env: BTreeMap<String, String> =
+        serde_json::from_value::<Vec<(String, String)>>(v["env"].clone())
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(
+        env.get("LD_PRELOAD").map(String::as_str),
+        Some("/app/evil.so")
+    );
+    assert_eq!(
+        env.get("LD_LIBRARY_PATH").map(String::as_str),
+        Some("/app/lib")
+    );
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/app/bin:/bin"));
+    assert!(!env.contains_key("MODE"), "a plain value stays in the pod");
+    let pod = w.fake.pod(NS, &pod_n).unwrap();
+    let names: Vec<String> = pod["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(names.iter().any(|n| n == "MODE"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "PATH" || n.starts_with("LD_")),
+        "{names:?}"
+    );
+}
+
 // ------------------------------------------------------------------- RT-TOKEN
 
 /// The token source of the tests on `d`, with a clock the test moves (milliseconds since the
