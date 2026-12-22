@@ -203,6 +203,9 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
         let payload = f.store.raw_record(t, a, id).await.unwrap().unwrap();
         assert!(!payload.contains("visitor@example.test") && !payload.contains("forged-envelope"));
         assert!(!serialized.contains(&payload));
+        // Card PRIV-2: the source decides the key of a revealed value's stand-in.
+        let source = f.store.raw_record_source(t, a, id).await.unwrap();
+        assert_eq!(source, Some(src));
     }
     let chosen = ["attributes[0].contact".into()];
     let revealed = f
