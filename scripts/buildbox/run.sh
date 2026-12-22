@@ -119,6 +119,8 @@ busy() {
   if [[ $run =~ $RUN_ID_RE ]] && { [[ -z $pid ]] || pid_file_of_run "$PIDFILE" "$RUNFILE"; }; then run_live "$run"
   else [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; fi
 }
+# kill_running: ends the last run. Exit 1 when a process of it does not end (one that waits in the
+# kernel for a disk ignores SIGKILL too): then the leader stays, and with it the name and the files.
 kill_running() {
   if busy; then
     local pid run
@@ -138,8 +140,13 @@ kill_running() {
     # What ignores SIGTERM gets SIGKILL after 10 s, again and again: it may start new processes.
     for _ in $(seq 1 50); do busy || break; sleep 0.2; done
     for _ in $(seq 1 100); do busy || break; signal_run KILL; sleep 0.2; done
-    # The leader ends when nothing is left and its sweep is done. One that does not goes now.
-    if busy; then kill -KILL -- "-$pid" 2>/dev/null || true; sleep 0.2; fi
+    # The leader ends when nothing is left and its sweep is done. It is never killed while a
+    # process is below it: a hidden one would be on the files of the next run, unseen.
+    if busy; then
+      [[ -z $(run_tree "$pid") ]] && kill -KILL -- "-$pid" 2>/dev/null || true
+      sleep 0.2
+      if busy; then echo "$name: a process does not end, not even with SIGKILL: $(run_tree "$pid" | tr '\n' ' ')($pid leads the run). The name stays taken" >&2; return 1; fi
+    fi
   fi
   rm -f "$PIDFILE"
 }
@@ -465,14 +472,14 @@ WRAPPER
       kill_running
     fi
     ;;
-  end) if busy; then kill_running; echo "$name: ended what still ran"; else echo "$name: nothing runs"; fi ;;
+  end) if busy; then kill_running || exit 75; echo "$name: ended what still ran"; else echo "$name: nothing runs"; fi ;;
   stop)
     # Without its claim a call that prepares a run gives up at its next check; wait until it has,
     # and until a copy has ended, so that nothing starts or is written under the delete.
     rm -f "$CLAIM"
     exec 6>"$SYNCLOCK"
     flock -w 180 6 || { echo "$name: another call still copies or prepares; try --stop again" >&2; exit 75; }
-    kill_running
+    kill_running || { echo "$name: nothing deleted; try --stop again" >&2; exit 75; }
     docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
     docker rmi "$PDIMAGE" >/dev/null 2>&1 || true
     [[ ! -f $SWEEP ]] || bash "$SWEEP" || true
