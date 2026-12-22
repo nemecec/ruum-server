@@ -150,6 +150,30 @@ fn a_view_column_computed_from_a_restricted_one_is_restricted_for_the_public() {
             &["id", "x"],
             &[P, P],
         ),
+        // The name that a function has by itself, here also the name of a table.
+        (
+            " SELECT p.id, safe.note AS ref FROM people p, LATERAL safe(p.email);",
+            &["id", "ref"],
+            &[P, P],
+        ),
+        (
+            " SELECT note AS ref FROM (people p CROSS JOIN public.safe(p.email));",
+            &["ref"],
+            &[P],
+        ),
+        // A call in the condition of a join gives no columns.
+        (
+            " SELECT p.id, t.label FROM (people p JOIN teams t ON ((lower(p.email) = \
+             lower(t.label)))) WHERE (length(p.email) > 3);",
+            &["id", "label"],
+            &[N, N],
+        ),
+        (
+            " SELECT p.id, s.note FROM people p JOIN teams t ON lower(p.email) = t.label \
+             JOIN safe(p.email) s ON true;",
+            &["id", "note"],
+            &[P, P],
+        ),
         // A function over plain columns, and one in WHERE, change nothing.
         (
             " SELECT t.id, x.label FROM teams t, LATERAL substr(t.label, 3) x(label);",

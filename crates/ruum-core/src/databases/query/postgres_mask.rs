@@ -1712,10 +1712,11 @@ fn in_expression(ts: &[T], i: usize) -> bool {
     }
 }
 
-/// Whether the `FROM` of a view with one `SELECT` gives a name to something in parentheses: a
-/// function (`f(p.email) t(label)`, `... WITH ORDINALITY AS t(label, n)`) or a join. The name can be
-/// that of a real table, and its columns hold what the function made of its arguments (review of
-/// PRIV-1).
+/// Whether the `FROM` of a view with one `SELECT` calls a function (`f(p.email)`,
+/// `f(p.email) t(label)`, `... WITH ORDINALITY AS t(label, n)`) or gives a name to a join. The name,
+/// also the one that the function has by itself, can be that of a real table, and its columns hold
+/// what the function made of its arguments (reviews of PRIV-1). A call in the condition of a join
+/// (`ON lower(a.x) = b.y`) gives no columns.
 fn function_in_from(ts: &[T], fold: bool) -> bool {
     const AFTER_FROM: &[&str] = &[
         "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR",
@@ -1727,8 +1728,23 @@ fn function_in_from(ts: &[T], fold: bool) -> bool {
     let end = (from..ts.len())
         .find(|&i| depth[i] == 0 && ts[i].kw().is_some_and(|k| AFTER_FROM.contains(&k)))
         .unwrap_or(ts.len());
-    (from..end).any(|i| {
+    // The depth of the `ON` whose condition the reader is in.
+    let mut on: Option<i32> = None;
+    (from + 1..end).any(|i| {
         let mut j = i + 1;
+        if on.is_some_and(|d| {
+            depth[i] < d || depth[i] == d && (ts[i] == T::Comma || ts[i].is_kw("JOIN"))
+        }) {
+            on = None;
+        }
+        if ts[i].is_kw("ON") {
+            on = Some(depth[i]);
+        }
+        let relation = matches!(ts[i - 1], T::Comma | T::LParen | T::Period)
+            || ts[i - 1].kw().is_some_and(|k| TABLE_POSITION.contains(&k));
+        if on.is_none() && relation && ts[i].is_name() && ts.get(j) == Some(&T::LParen) {
+            return true;
+        }
         if ts[i] != T::RParen {
             return false;
         }
