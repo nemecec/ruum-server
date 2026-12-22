@@ -341,7 +341,7 @@ Calm tone. No Ruum words beyond the name "Ruum".
 | Choices | Share as it is / Use a stand-in / Remove |
 | Choice help | Share as it is: the team sees your value. / Use a stand-in: the team sees a code instead, the same code each time. / Remove: this report keeps nothing of the value, and nobody can ask you for it later. The app's own logs don't change: until they expire, they keep stand-ins for the details that Ruum recognised. |
 | Not kept | (not kept) / *app* doesn't keep original values, so Ruum can only use a stand-in or remove it. |
-| Own visit | Only records of your own visit. Nobody else's details are ever attached. |
+| Own visit | Only records of your own visit are attached. They can hold details of other people whose data you worked with, and “Share as it is” shows those to the team too. |
 | Drawing layer | Draw or blur / Pen / Box / Arrow / Text / Blur / Undo / Skip drawing / Done |
 | Part 3 | Send / Email for an answer (optional) / Placeholder: name@example.com / Only the team sees it. Ruum deletes it 30 days after the report is closed. |
 | Button | Send report / Sending... |
@@ -368,7 +368,7 @@ Calm tone. No Ruum words beyond the name "Ruum".
 | After don't allow | The team can't ask about *email* again. You can still allow it here later. |
 | Shared heading | What you shared |
 | Shared line | *Screenshot, details, 14 records* / *email*: stand-in · *name*: removed / [Change] |
-| Change window | You can change your choices until *12 Dec*. Then Ruum deletes the original values. |
+| Change window | You can change your choices until *12 Dec*, or until the team closes your report. After that, Ruum deletes the original values you didn't share. What you shared stays with the report. |
 | Values gone | Ruum holds no original values for this report, so you can't share more. What you already shared stays with the report. |
 | Link not working | This link doesn't work. The report may have been removed. |
 

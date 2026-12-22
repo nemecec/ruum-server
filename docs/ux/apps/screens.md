@@ -549,7 +549,9 @@ The step 1 share dialog (4.8) with the role menu of 4.36:
 | |   email   helena@example.com  (Share as it is)(Use a stand-in)(Remove)    | |
 | |   name    Helena Kuusk        (Share as it is)(Use a stand-in)(Remove)    | |
 | |   phone   +372 5555 1234      (Share as it is)(Use a stand-in)(Remove)    | |
-| |   Only records of your own visit. Nobody else's details are attached.      | |
+| |   Only records of your own visit are attached. They can hold details of    | |
+| |   other people whose data you worked with, and "Share as it is" shows      | |
+| |   those to the team too.                                                   | |
 | +----------------------------------------------------------------------------+ |
 |                                                                                |
 | 3  SEND                                                                        |
@@ -586,8 +588,9 @@ The step 1 share dialog (4.8) with the role menu of 4.36:
 | WHAT YOU SHARED                                                                |
 | Screenshot, details, 14 records                                                |
 | email: stand-in · name: removed · phone: stand-in               [Change]       |
-| You can change your choices until 12 Dec. Then Ruum deletes the original      |
-| values.                                                                        |
+| You can change your choices until 12 Dec, or until the team closes your report.|
+| After that, Ruum deletes the original values you didn't share. What you shared |
+| stays with the report.                                                         |
 +--------------------------------------------------------------------------------+
 ```
 
