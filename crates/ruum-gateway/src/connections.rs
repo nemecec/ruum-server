@@ -57,13 +57,19 @@ pub const KEEP_UNUSED: Duration = Duration::from_secs(30);
 /// follows no redirect and uses no proxy of the environment.
 pub type Client = legacy::Client<HttpsConnector<HttpConnector>, Body>;
 
-/// A [`Client`]. `tls`: for `https` URLs too (without it they fail).
-pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> Client {
+/// Makes the connections of a [`Client`]; each socket has `buffer` bytes for each direction.
+fn connector(connect_timeout: Duration, buffer: usize) -> HttpConnector {
     let mut http = HttpConnector::new();
     http.set_connect_timeout(Some(connect_timeout));
     http.set_nodelay(true);
-    http.set_send_buffer_size(Some(SOCKET_BUFFER));
-    http.set_recv_buffer_size(Some(SOCKET_BUFFER));
+    http.set_send_buffer_size(Some(buffer));
+    http.set_recv_buffer_size(Some(buffer));
+    http
+}
+
+/// A [`Client`]. `tls`: for `https` URLs too (without it they fail).
+pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> Client {
+    let mut http = connector(connect_timeout, SOCKET_BUFFER);
     http.enforce_http(tls.is_none());
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls.unwrap_or_else(no_trust))
@@ -310,6 +316,29 @@ mod tests {
         }
         assert_eq!(w.due_at(1_000 + WARNING_EVERY), Some(3));
         assert_eq!(w.due_at(1_000 + WARNING_EVERY), None);
+    }
+
+    /// Both buffers of a connection to an app are set, so the kernel does not grow them. It asks
+    /// the socket: how far a kernel grows a buffer that nobody set depends on the machine (the
+    /// strict check of run 42: `an_unread_answer_costs_the_gateway_little_memory` alone does not
+    /// notice a missing receive buffer on a GitHub runner).
+    #[tokio::test]
+    async fn a_connection_to_an_app_has_bounded_buffers() {
+        // Not the kernel's default of any system (Linux: 128 KiB, and it doubles a set value).
+        const SMALL: usize = 24 * 1024;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/", l.local_addr().unwrap());
+        let io = connector(Duration::from_secs(5), SMALL)
+            .oneshot(uri.parse::<hyper::Uri>().unwrap())
+            .await
+            .unwrap();
+        let socket = socket2::SockRef::from(io.inner());
+        for size in [
+            socket.recv_buffer_size().unwrap(),
+            socket.send_buffer_size().unwrap(),
+        ] {
+            assert!((SMALL..=2 * SMALL).contains(&size), "{size}");
+        }
     }
 
     #[test]
