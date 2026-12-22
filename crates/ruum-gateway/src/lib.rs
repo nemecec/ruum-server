@@ -32,10 +32,11 @@
 //! 0008-4).
 //!
 //! The module tree of `docs/STEP3.md` "Shared files": `host`, `session`, `check`, `token`,
-//! `static_files`, `proxy`, `sandbox` (G-1b), `telemetry` (G-2), `reports` (G-4: the report
+//! `static_files`, `proxy`, `sandbox` (G-1b), `connections` (GW-2), `telemetry` (G-2), `reports` (G-4: the report
 //! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
 pub mod check;
+pub mod connections;
 pub mod core_api;
 pub mod domains;
 pub mod host;
@@ -140,13 +141,15 @@ pub struct Gateway {
     pub sandboxes: SandboxHold,
     /// The settings of the proxy to an upstream.
     pub proxy: proxy::ProxyConfig,
+    /// The limits of the listener's connections (card GW-2).
+    pub connections: connections::ConnectionConfig,
     /// The browser script and frontend telemetry (card G-2).
     pub telemetry: telemetry::TelemetryState,
     /// The report handoff and the report origin (card G-4).
     pub reports: reports::ReportState,
     /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
     pub metrics: metrics::DeploymentMetrics,
-    upstream_http: reqwest::Client,
+    upstream_http: connections::Client,
 }
 
 impl Gateway {
@@ -177,6 +180,7 @@ impl Gateway {
             metrics: metrics::DeploymentMetrics::new(),
             upstream_http: proxy::client(&proxy),
             proxy,
+            connections: connections::ConnectionConfig::default(),
         }
     }
 
@@ -252,6 +256,12 @@ impl Gateway {
     pub fn with_proxy(mut self, proxy: proxy::ProxyConfig) -> Self {
         self.upstream_http = proxy::client(&proxy);
         self.proxy = proxy;
+        self
+    }
+
+    /// The limits of the listener's connections (card GW-2).
+    pub fn with_connections(mut self, connections: connections::ConnectionConfig) -> Self {
+        self.connections = connections;
         self
     }
 
@@ -655,10 +665,18 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         Some(url) => forward_fixed(&gw, &site, &from, &url, req).await,
         None if site.info.sandbox => forward_sandbox(&gw, &site, &from, req).await,
         None => {
+            // A static file on its way costs what a proxied answer does (card GW-2).
+            let Some(slot) = gw
+                .sandboxes
+                .open_request(site.resolved.tenant_id, site.resolved.app_id)
+            else {
+                proxy::log_busy(&site);
+                return pages::busy(site.look());
+            };
             let (parts, _) = req.into_parts();
             let resp = static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await;
             gw.metrics.record_static(&site, &visitor, resp.status());
-            resp
+            resp.map(|body| proxy::holding(body, Arc::new(slot)))
         }
     };
     if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit)) {
@@ -903,15 +921,13 @@ pub(crate) async fn still_allowed(
     }
 }
 
-/// Serves `gw` on `listener` until the future ends. Every request knows the peer address of its connection
-/// (`ConnectInfo`): the report limits count an anonymous visitor by its client address (card
-/// REPORT-LIM, backlog T-233).
+/// Serves `gw` on `listener` until the future ends, with the limits of
+/// [`connections::ConnectionConfig`] (card GW-2). Every request knows the peer address of its
+/// connection (`ConnectInfo`): the report limits count an anonymous visitor by its client address
+/// (card REPORT-LIM, backlog T-233).
 pub async fn serve(listener: tokio::net::TcpListener, gw: Arc<Gateway>) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        router(gw).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
+    let config = gw.connections;
+    connections::serve(listener, router(gw), config).await
 }
 
 #[cfg(test)]

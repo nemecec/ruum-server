@@ -27,6 +27,12 @@
 //!   (both shares are far below the global cap). Open WebSockets have their own shares: per app
 //!   ([`HoldConfig::ws_per_app`], all deployments of the app together), per tenant
 //!   ([`HoldConfig::ws_per_tenant`]) and in all ([`HoldConfig::ws_global`]) (review-g1b 3).
+//! - **Open requests** (card GW-2). Every other request that goes to an app, and every static file, takes an open slot
+//!   from the time it is sent until its answer's body has gone out and its own body has come in
+//!   ([`SandboxHold::open_request`], [`crate::proxy::send`]), so also while a streaming app keeps
+//!   its answer open: [`HoldConfig::open_per_app`] (all deployments of the app together),
+//!   [`HoldConfig::open_per_tenant`] and [`HoldConfig::open_global`]. Over any of them, the
+//!   `503` page with `Retry-After` before the app is asked.
 //! - **Ready means it takes a connection** (kimi-run12-g1b 2). A runtime reports an instance
 //!   as running when its process runs, which can be before the app listens on its port. So
 //!   before the gateway uses an address that the core answered, it connects to it (TCP, then
@@ -202,6 +208,12 @@ pub struct HoldConfig {
     pub ws_per_tenant: usize,
     /// Open WebSockets in all (`RUUM_GATEWAY_WS_GLOBAL`).
     pub ws_global: usize,
+    /// Open requests per app, all its deployments together (`RUUM_GATEWAY_OPEN_PER_APP`).
+    pub open_per_app: usize,
+    /// Open requests per tenant (`RUUM_GATEWAY_OPEN_PER_TENANT`).
+    pub open_per_tenant: usize,
+    /// Open requests in all (`RUUM_GATEWAY_OPEN_GLOBAL`).
+    pub open_global: usize,
     /// How long a held request waits before it asks again after `starting`.
     pub retry: Duration,
 }
@@ -216,6 +228,9 @@ impl Default for HoldConfig {
             ws_per_app: 256,
             ws_per_tenant: 2048,
             ws_global: 8192,
+            open_per_app: 128,
+            open_per_tenant: 256,
+            open_global: 1024,
             retry: Duration::from_millis(100),
         }
     }
@@ -318,7 +333,7 @@ impl Counter {
     }
 }
 
-/// A taken slot (a held request or an open WebSocket); dropped, it is free again.
+/// A taken slot (a held request, an open request or an open WebSocket); dropped, it is free again.
 pub struct Slot {
     counter: Arc<Counter>,
     tenant: ruum_core::TenantId,
@@ -339,6 +354,7 @@ pub struct SandboxHold {
     asked: Arc<Mutex<HashMap<Key, Asked>>>,
     held: Arc<Counter>,
     sockets: Arc<Counter>,
+    open: Arc<Counter>,
 }
 
 impl SandboxHold {
@@ -350,6 +366,7 @@ impl SandboxHold {
             asked: Arc::default(),
             held: Arc::default(),
             sockets: Arc::default(),
+            open: Arc::default(),
         }
     }
 
@@ -373,6 +390,29 @@ impl SandboxHold {
                 per_key: self.config.ws_per_app,
                 per_tenant: self.config.ws_per_tenant,
                 global: self.config.ws_global,
+            },
+        )
+    }
+
+    /// Open requests now (for tests).
+    pub fn open_requests(&self) -> usize {
+        self.open.total()
+    }
+
+    /// Takes an open slot for a request to the app of `tenant` (card GW-2), or `None` over the
+    /// app's share, the tenant's share or the global cap.
+    pub fn open_request(
+        &self,
+        tenant: ruum_core::TenantId,
+        app: ruum_core::NodeId,
+    ) -> Option<Slot> {
+        self.open.acquire(
+            tenant,
+            app.0,
+            Limits {
+                per_key: self.config.open_per_app,
+                per_tenant: self.config.open_per_tenant,
+                global: self.config.open_global,
             },
         )
     }

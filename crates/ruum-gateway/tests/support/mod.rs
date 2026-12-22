@@ -137,6 +137,8 @@ pub struct World {
 pub struct Opts {
     pub hold: HoldConfig,
     pub proxy: ProxyConfig,
+    /// Card GW-2: the limits of the gateway's connections.
+    pub connections: ruum_gateway::connections::ConnectionConfig,
     /// The core gets no link signer: it serves no static file (the server without S3).
     pub no_static_links: bool,
     /// Browser script and telemetry settings (card G-2).
@@ -653,6 +655,7 @@ impl World {
             .with_partner_keys(partner_keys.clone())
             .with_sandboxes(Arc::new(sandboxes), opts.hold.clone())
             .with_proxy(opts.proxy.clone())
+            .with_connections(opts.connections)
             .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
             // The report origin (card G-4) on the platform host of the cases, with a short code
             // life so a case can see an expired code.

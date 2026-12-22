@@ -72,6 +72,10 @@ spec:
             - { name: RUUM_GATEWAY_HOLD_PER_TENANT, value: {{ int .Values.gateway.holdPerTenant | quote }} }
             - { name: RUUM_GATEWAY_WS_GLOBAL, value: {{ int .Values.gateway.wsGlobal | quote }} }
             - { name: RUUM_GATEWAY_WS_PER_TENANT, value: {{ int .Values.gateway.wsPerTenant | quote }} }
+            - { name: RUUM_GATEWAY_OPEN_GLOBAL, value: {{ int .Values.gateway.openGlobal | quote }} }
+            - { name: RUUM_GATEWAY_OPEN_PER_TENANT, value: {{ int .Values.gateway.openPerTenant | quote }} }
+            - { name: RUUM_GATEWAY_OPEN_PER_APP, value: {{ int .Values.gateway.openPerApp | quote }} }
+            - { name: RUUM_GATEWAY_CONNECTIONS, value: {{ int .Values.gateway.connections | quote }} }
             # The gateway's credential for the core's internal browser-telemetry and report
             # routes (card REPORT-5, backlog O-65; Secret ruum-gateway-telemetry, k8s/apply.sh):
             # a file, never an environment value. It does not turn the report widget on.
