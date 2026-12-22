@@ -36,8 +36,9 @@ info:
          incoming one only as a span link;
        then add `Ruum-User` (the user token, `contracts/apps/user-token.schema.json`, with the
        preview audience on a preview host), `Ruum-Request-Id` and the new `traceparent`, and
-       forward to the deployment. Open requests are counted per app, per tenant and in all until
-       the answer's body ends; over a share: a `503` page with `Retry-After`.
+       forward to the deployment. Open requests are counted per visitor of an app, per app, per
+       tenant and in all until the answer's body ends; over a share: a `503` page with
+       `Retry-After`.
     4. Clean the response: remove every `Set-Cookie` whose name starts with `__Host-ruum` or
        `ruum` (no session fixation by the app). Then add the response headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
        `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy:
@@ -216,10 +217,14 @@ paths:
           description: Accepted (also when some events were dropped).
         '401':
           description: An app with `access` `platform` and no app session.
+        '408':
+          description: The body did not end in time.
         '413':
           description: The batch is larger than 64 KiB.
         '429':
           description: Too many batches.
+        '503':
+          description: Too many batches of this client, this tenant or in all are open (with `Retry-After`), or the pipeline is not available.
   /.ruum/v1/reports/handoff:
     get:
       tags: [reports]
@@ -293,6 +298,10 @@ paths:
                     format: date-time
         '400':
           description: A bad, used or expired code, or a state that does not match.
+        '408':
+          description: The body did not end in time.
+        '503':
+          description: Too many requests of this client or in all are open (with `Retry-After`), or reports are not available.
   /.ruum-report/v1/preview:
     get:
       tags: [reports]
@@ -369,12 +378,16 @@ paths:
           description: No report session.
         '403':
           description: A missing or wrong CSRF token.
+        '408':
+          description: The body did not end in time.
         '413':
           description: The screenshot is larger than 5 MiB.
         '422':
           description: The report is not valid.
         '429':
           description: Too many reports.
+        '503':
+          description: Too many reports of this client or in all are open (with `Retry-After`), or reports are not available.
 components:
   securitySchemes:
     appSession:

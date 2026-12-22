@@ -233,6 +233,14 @@ total time limit for an answer, so an app may stream for hours; each open stream
 Connections have a cap in all (12288; staging 2048); one that sends nothing for 150 s (longer
 than the edge keeps an unused one) or whose visitor takes no byte for 300 s ends.
 
+**Bodies that the gateway reads for itself** (browser telemetry and the report origin) take no such
+place, so they have limits of their own (`own_bodies.rs`); without them a client that never ends its
+body could take every connection, of every tenant. The body has a total time from the request's head
+(20 s; a report 90 s): over it `408`, and the connection closes. Until the gateway's answer is ready
+it keeps a place: telemetry 8 per client address and app, 32 per tenant, 128 in all; requests for a
+report session 8 per address, 64 in all; reports 2 per address, 8 in all (each is held whole). Over a
+share: `503` with `Retry-After`. These are far below the connection cap.
+
 The numbers come from a measurement (`crates/ruum-gateway/examples/open_requests.rs`, build server,
 2026-12-22, memory of the gateway's container for each open request):
 
@@ -249,8 +257,8 @@ Before, 64 unread answers of one app ended a gateway with staging's 256 MiB, bec
 grows the buffers of each connection to megabytes. So a count alone does not help: the gateway now
 bounds the buffers of its connections (64 KiB per socket and direction, 64 KiB in hyper, which also
 bounds a request's and an answer's head), with one download still at about 450 MiB/s. Staging's
-memory limit (768 MiB) covers all places at their worst (`deploy/staging/tests/run.sh` checks the
-sum).
+memory limit (896 MiB) covers all places at their worst (`deploy/staging/tests/run.sh` checks the
+sum; the bodies that the gateway reads for itself are in it with calculated, not measured, sizes).
 
 **Held call bodies.** The internal gateway's budget of held bytes counts the memory of the bodies
 (blocks that never grow), not their length.

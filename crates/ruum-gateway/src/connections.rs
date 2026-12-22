@@ -5,8 +5,9 @@
 //!   it is closed at once, so the process never runs out of memory or file descriptors for the
 //!   connections it has. The accept loop goes on, so the kubelet's TCP probes still pass and a
 //!   freed place is taken at once. The cap is above the shares of open requests, held requests
-//!   and WebSockets together ([`crate::sandbox::HoldConfig`]): these refuse first, per app and
-//!   per tenant, with a page.
+//!   and WebSockets ([`crate::sandbox::HoldConfig`]) and of the bodies that the gateway reads for
+//!   itself ([`crate::own_bodies`]) together: these refuse first, per client, app and tenant, with
+//!   an answer.
 //! - **Silent connections.** A connection that sends no request head for
 //!   [`ConnectionConfig::idle`] closes, also between two requests. It is longer than the time the
 //!   edge keeps an unused connection (Caddy: 2 minutes), so the edge always closes first and
@@ -29,6 +30,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -121,6 +123,57 @@ impl Default for ConnectionConfig {
     }
 }
 
+/// Whether an accept failed because of the one connection it took.
+fn client_gone(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
+}
+
+/// How often a [`Warning`] is written at most.
+const WARNING_EVERY: u64 = 10;
+
+/// A warning that a client can cause as often as it wants: written at most once each
+/// [`WARNING_EVERY`] seconds, with the number of those left out before it.
+pub(crate) struct Warning {
+    /// The second since the Unix epoch of the last one (0: none yet).
+    last: AtomicU64,
+    left_out: AtomicU64,
+}
+
+impl Warning {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            left_out: AtomicU64::new(0),
+        }
+    }
+
+    /// `Some`: write it now, with the number left out since the last one.
+    pub(crate) fn due(&self) -> Option<u64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.due_at(now)
+    }
+
+    fn due_at(&self, now: u64) -> Option<u64> {
+        let last = self.last.load(Ordering::Relaxed);
+        let due = (last == 0 || now >= last.saturating_add(WARNING_EVERY))
+            && self
+                .last
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if due {
+            return Some(self.left_out.swap(0, Ordering::Relaxed));
+        }
+        self.left_out.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
 /// Serves `app` on `listener` (HTTP/1.1, with upgrades) within `config`.
 pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig) -> io::Result<()> {
     // Accepted sockets inherit both.
@@ -131,6 +184,8 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(x) => x,
+            // The client went away before the accept: nothing is wrong here, the next one waits.
+            Err(e) if client_gone(&e) => continue,
             Err(e) => {
                 tracing::warn!(target: "ruum::gateway", error = %e, "accept failed");
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -138,7 +193,10 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
             }
         };
         let Ok(place) = places.clone().try_acquire_owned() else {
-            tracing::warn!(target: "ruum::gateway", "a connection was closed at the connection cap");
+            static WARNING: Warning = Warning::new();
+            if let Some(more) = WARNING.due() {
+                tracing::warn!(target: "ruum::gateway", more, "a connection was closed at the connection cap");
+            }
             continue;
         };
         let app = app.clone();
@@ -236,5 +294,29 @@ impl AsyncWrite for Stalling {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_that_repeats_is_written_once_and_counted() {
+        let w = Warning::new();
+        assert_eq!(w.due_at(1_000), Some(0));
+        for _ in 0..3 {
+            assert_eq!(w.due_at(1_000 + WARNING_EVERY - 1), None);
+        }
+        assert_eq!(w.due_at(1_000 + WARNING_EVERY), Some(3));
+        assert_eq!(w.due_at(1_000 + WARNING_EVERY), None);
+    }
+
+    #[test]
+    fn only_an_accept_that_lost_its_client_goes_on_at_once() {
+        use io::ErrorKind::{ConnectionAborted, ConnectionReset, Other};
+        assert!(client_gone(&ConnectionAborted.into()));
+        assert!(client_gone(&ConnectionReset.into()));
+        assert!(!client_gone(&Other.into()));
     }
 }

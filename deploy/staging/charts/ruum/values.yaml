@@ -105,16 +105,18 @@ gateway:
     # crates/ruum-gateway/examples/open_requests.rs): 1.1 MiB an open request whose app and
     # visitor both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 0.02 MiB a silent
     # connection, 64 MiB for the rest (caches, unused connections to apps). A quiet stream
-    # (server-sent events) costs 0.04 MiB. tests/run.sh checks the sum: change them
+    # (server-sent events) costs 0.04 MiB. Calculated, not measured: the bodies that the gateway
+    # reads for itself (crates/ruum-gateway/src/own_bodies.rs), 0.3 MiB a telemetry batch, 0.1 MiB a
+    # request for a report session, 11 MiB a report. tests/run.sh checks the sum: change them
     # together.
-    limits: { memory: 768Mi }
+    limits: { memory: 896Mi }
   # RUUM_GATEWAY_WAKE_HOLD: how long a request waits while its app starts (decision 25: 3 s
   # cold start; a margin for gVisor).
   wakeHoldSeconds: 10
   # RUUM_GATEWAY_UPSTREAM_TIMEOUT: until the head of an app's answer.
   upstreamTimeoutSeconds: 60
   # Held requests and WebSockets in all (RUUM_GATEWAY_HOLD_GLOBAL, RUUM_GATEWAY_WS_GLOBAL), lower
-  # than the defaults (1024, 8192) for three small nodes; the per-tenant shares stay a quarter.
+  # than the defaults (1024, 8192) for three small nodes; their per-tenant shares stay a quarter.
   # (card GW-2: 256 WebSockets, was 1024, so the memory limit covers them.)
   holdGlobal: 256
   holdPerTenant: 64
@@ -124,14 +126,15 @@ gateway:
   wsPerVisitor: 32
   # Open requests to apps and static files until the answer's body ended (card GW-2;
   # RUUM_GATEWAY_OPEN_*): in all, per tenant, per app and per visitor of an app, each replica for
-  # itself. An app that
-  # streams keeps one place per open stream.
+  # itself. An app that streams keeps one place per open stream. Provisional: a tenant's share is
+  # a third, so three tenants together can fill a replica, and one app may take its tenant's whole
+  # share.
   openGlobal: 384
   openPerTenant: 128
   openPerApp: 128
   openPerVisitor: 100
-  # Open connections in all (RUUM_GATEWAY_CONNECTIONS): above the three numbers in all together,
-  # with room for the edge's unused connections.
+  # Open connections in all (RUUM_GATEWAY_CONNECTIONS): above the three numbers in all and the
+  # bodies that the gateway reads for itself together, with room for the edge's unused connections.
   connections: 2048
 
 # The report widget button in the browser script (cards G-2, G-4, U-4b, decision 0006-19):

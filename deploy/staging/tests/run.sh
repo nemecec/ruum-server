@@ -3343,14 +3343,17 @@ lim="$(sed -n '/^runtimeApi:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -
 [[ -n "$held" && -n "$lim" && "$lim" -ge $(( held + 128 )) ]] &&
   ok "the runtime API's memory limit (${lim} MiB) covers HELD_BYTES_GLOBAL (${held} MiB) and the process" || bad "the runtime API's memory limit '${lim}' is below HELD_BYTES_GLOBAL '${held}' MiB plus 128"
 # The app gateway's memory limit covers its open requests, WebSockets and held requests at their
-# measured worst (card GW-2; charts/ruum values.yaml `gateway`), and its connection cap is above
-# them. In hundredths of a MiB.
+# measured worst and the bodies it reads for itself (card GW-2; charts/ruum values.yaml `gateway`,
+# crates/ruum-gateway/src/own_bodies.rs), and its connection cap is above them. In hundredths of a MiB.
 gwv() { sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE "^  $1: [0-9]+" | tr -dc '0-9'; }
 lim="$(sed -n '/^gateway:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE 'limits: \{ memory: [0-9]+Mi \}' | tr -dc '0-9')"
 o="$(gwv openGlobal)" w="$(gwv wsGlobal)" h="$(gwv holdGlobal)" c="$(gwv connections)"
-[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && $(( o * 110 + w * 60 + h * 20 + c * 2 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h )) ]] &&
-  ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets and $h held requests at their worst; $c connections are above them" ||
-  bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets and $h held requests"
+gwb() { grep -oE "^pub const $1: usize = [0-9]+;" "$STG/../../crates/ruum-gateway/src/own_bodies.rs" | grep -oE '[0-9]+;' | tr -dc '0-9'; }
+t="$(gwb TELEMETRY_BODIES)" s="$(gwb SESSION_BODIES)" r="$(gwb REPORT_BODIES)"
+[[ -n "$lim" && -n "$o" && -n "$w" && -n "$h" && -n "$c" && -n "$t" && -n "$s" && -n "$r" &&
+   $(( o * 110 + w * 60 + h * 20 + c * 2 + t * 30 + s * 10 + r * 1100 + 6400 )) -le $(( lim * 100 )) && "$c" -gt $(( o + w + h + t + s + r )) ]] &&
+  ok "the app gateway's memory limit (${lim} MiB) covers $o open requests, $w WebSockets, $h held requests and $(( t + s + r )) bodies of its own at their worst; $c connections are above them" ||
+  bad "the app gateway's memory limit '${lim}' MiB or its connections '$c' do not cover $o open requests, $w WebSockets, $h held requests and '$t' '$s' '$r' bodies of its own"
 # The key set script keeps the seed out of files (review of RT-DEPLOY, 4).
 ! grep -qE 'mktemp|>"\$|<<<' "$STG/k8s/ed25519-jwks.sh" && ok "k8s/ed25519-jwks.sh writes no file and uses no here-string" || bad "k8s/ed25519-jwks.sh writes the seed to a file"
 # The check fails when the app runtime runs without the runtime API, and the binding path's
