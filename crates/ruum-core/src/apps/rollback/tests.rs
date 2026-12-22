@@ -848,6 +848,83 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
 }
 
+/// Card SANDBOX-2: a crashed instance is replaced at the next request, long before the watcher
+/// looks. The slot then names a healthy instance, and the crash still rolls the release back;
+/// an instance that the platform ended does not.
+#[tokio::test]
+async fn a_crash_that_was_replaced_still_rolls_back() {
+    for crash in [true, false] {
+        let w = world().await;
+        let app = w.app("replaced-crash").await;
+        let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+        let v2 = w
+            .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+            .await;
+        let digest = OciDigest::parse(v2.image_digest.as_deref().unwrap()).unwrap();
+        let spec = |step: Step| WorkloadSpec {
+            identity: WorkloadIdentity {
+                tenant: w.team.id,
+                app,
+                deployment: v2.id,
+                environment: RuntimeEnv::Live,
+            },
+            kind: WorkloadKind::Service(ServiceSpec {
+                port: 3000,
+                health: None,
+                idle_timeout: None,
+            }),
+            image: ImageRef::Oci(digest.clone()),
+            command: command(&[step]),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: SecretValue::new("tok"),
+            limits: Limits {
+                cpu_millis: 250,
+                memory_bytes: 128 * 1024 * 1024,
+                disk_bytes: 64 * 1024 * 1024,
+            },
+            routes: Vec::new(),
+        };
+        let store = w.s.apps.store();
+        let ended = w.driver.start(spec(Step::Exit(1))).await.unwrap();
+        store
+            .put_sandbox_instance(w.team.id, v2.id, Environment::Live, ended.id.0, None)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let st = w.driver.status(w.team.id, ended.id).await.unwrap();
+            if matches!(st.state, InstanceState::Exited(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // What the sandbox directory does at the next request.
+        assert!(
+            store
+                .admit_sandbox_restart(
+                    w.team.id,
+                    v2.id,
+                    Environment::Live,
+                    ended.id.0,
+                    crash,
+                    store::RestartPolicy::default(),
+                )
+                .await
+                .unwrap()
+        );
+        let healthy = w.driver.start(spec(Step::Serve)).await.unwrap();
+        store
+            .put_sandbox_instance(w.team.id, v2.id, Environment::Live, healthy.id.0, None)
+            .await
+            .unwrap();
+        let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(round.rolled_back, usize::from(crash), "crash: {crash}");
+        assert_eq!(w.live_id(app).await == Some(v2.id), !crash);
+    }
+}
+
 #[tokio::test]
 async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not() {
     let w = world().await;

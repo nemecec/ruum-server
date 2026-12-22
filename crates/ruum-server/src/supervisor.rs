@@ -32,7 +32,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The longest a request may take (a `TokenReview` and a few reads of the API).
+/// The longest a request may take (a `TokenReview` and a few reads of the API). A launch ends
+/// its work before it (`ruum_runtime::kube::LAUNCH_WRITE_WITHIN`), and the supervisor waits
+/// longer than it (`ruum_supervisor::run::LAUNCH_HTTP_TIMEOUT`); card SANDBOX-2, RUNTIME-3.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The most open connections of the listener. A supervisor holds one at a time (its client
@@ -285,6 +287,22 @@ async fn token(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// RUNTIME-3: the time limits of a launch fit into each other, so nobody leaves before the
+    /// one that waits for it: the claim, the write, the request, the supervisor, the connection.
+    #[test]
+    fn the_time_limits_of_a_launch_fit() {
+        use ruum_runtime::kube::{LAUNCH_CLAIM_WITHIN, LAUNCH_WRITE_WITHIN};
+        use ruum_supervisor::run::LAUNCH_HTTP_TIMEOUT;
+        let order = [
+            LAUNCH_CLAIM_WITHIN,
+            LAUNCH_WRITE_WITHIN,
+            REQUEST_TIMEOUT,
+            LAUNCH_HTTP_TIMEOUT,
+            CONNECTION_LIFETIME,
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
 
     async fn start(caps: Caps) -> SocketAddr {
         let app = Router::new().route(
