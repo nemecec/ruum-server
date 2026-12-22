@@ -411,6 +411,15 @@ network policies or the kubelet's behaviour: on staging `ops/gvisor-check.sh`,
 - The pids limit per pod is the kubelet's `podPidsLimit` (4096 on staging, backlog I6-19): under
   gVisor it bounds the host side of a sandbox; the app's own processes and threads are bounded by
   the supervisor's `RLIMIT_NPROC` (512), proven under runsc (`tests/supervisor_sandbox.rs`).
+- `/dev/termination-log` is on the node's disk, and neither the kubelet nor `ephemeral-storage`
+  bounds it (card SBX-2, finding S-1): the supervisor's `RLIMIT_FSIZE` (the instance's disk
+  limit) and the build pod's `ulimit -f` (512 MiB) do, proven under runsc
+  (`tests/file_size.rs`). So each sandbox can still take its disk limit there.
+- `KubeConfig::ephemeral_storage` (`RUUM_KUBE_EPHEMERAL_STORAGE`, off by default) puts
+  `ephemeral-storage` requests and limits (256 MiB) on the sandbox pods, which bounds their log
+  files. The read-back takes pods with and without them. A release before card SBX-2 refuses
+  such a pod its launch data and its token renewals, so turn it on one release later (design
+  12.7).
 - Under gVisor the app can stop or kill its supervisor (PID 1 takes `SIGSTOP` and `SIGKILL` from
   its namespace there; backlog I620-15): its own run freezes or ends, nothing leaks.
 - The anti-rollback state (each record's seal generation and the launched pods) is the shared
@@ -469,7 +478,7 @@ with the secret values in its environment, and redacts the app's standard output
 error with `ruum-core`'s redactor (compiled in from `crates/ruum-core/src/runtime/redact.rs`)
 before the container runtime sees them. It is non-dumpable (the app cannot open
 `/proc/1/fd/1`), forwards signals, reaps every child, sets `RLIMIT_NPROC` when the launch data
-names a PID limit, empties `/dev/termination-log` before and after the app, and exits with the
+names a PID limit and `RLIMIT_FSIZE` when it names a file size limit, empties `/dev/termination-log` before and after the app, and exits with the
 app's exit code (125: a broken launch; 127: the command did not start). Static for
 `*-unknown-linux-musl` (about 1 MiB), std, `nix` and `serde_json`, no `unsafe`.
 

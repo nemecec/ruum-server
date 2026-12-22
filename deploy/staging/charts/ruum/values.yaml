@@ -180,6 +180,11 @@ runtime:
   # RUUM_KUBE_SPLIT_LOG_STREAMS: read stdout and stderr apart (the API server's feature gate
   # PodLogsQuerySplitStreams). Off: one stream, reported as stdout.
   splitLogStreams: false
+  # RUUM_KUBE_EPHEMERAL_STORAGE (card SBX-2): the sandbox pods say ephemeral-storage requests and
+  # limits (256 MiB: their log files), so the kubelet evicts one that floods its output. Off in
+  # the first release with card SBX-2: during its rollout (and after a rollback) servers of the
+  # release before would refuse such pods their launch data. Set it to true one release later.
+  ephemeralStorage: false
 
 # The runtime API (card RT-DEPLOY, backlog T-253; crates/ruum-runtime-api): the six runtime
 # operations, issueBindingToken and the internal gateway of app-to-app calls at ruum.internal
