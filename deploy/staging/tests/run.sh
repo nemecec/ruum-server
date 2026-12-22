@@ -1509,11 +1509,12 @@ YAML
   grep -qF 'RUUM_KUBE_EGRESS_CONTROL, value: "ruum-egress-control.ruum.svc.cluster.local:3129"' "$TMP/srv-egc.yaml" && ! grep -q 'proxy.pem\|secretName: ruum-egress-control' "$TMP/srv-egc.yaml" &&
     [[ "$(grep -c 'name: RUUM_KUBE_EGRESS_CONTROL' "$TMP/srv-egc.yaml")" == 4 ]] &&
     ok "ruum-server registers at the proxies' control port with its own certificate" || bad "ruum-server's egress control settings are not complete"
+  grep -qF 'egressControl: "on"' "$TMP/ruum-apps.yaml" && ok "ruum-release says that the internet of apps is on (ops/egress-check.sh)" || bad "ruum-release does not record egress.control"
   doc_of "$TMP/ruum-apps.yaml" Service ruum-egress-control >"$TMP/svc-egc.yaml"
   grep -qF 'clusterIP: None' "$TMP/svc-egc.yaml" && grep -qF 'publishNotReadyAddresses: true' "$TMP/svc-egc.yaml" &&
     ok "ruum-egress-control names every proxy pod, also a new one" || bad "ruum-egress-control is not headless with the pods that are not ready"
   expect 0 "render charts/ruum with egress.control false" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set egress.control=false
-  ! grep -qE 'RUUM_KUBE_EGRESS_CONTROL|ruum-egress-control|ruum-egress-client|tls://' "$TMP/out" && grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/out" &&
+  grep -qF 'egressControl: "off"' "$TMP/out" && ! grep -qE 'RUUM_KUBE_EGRESS_CONTROL|ruum-egress-control|ruum-egress-client|tls://' "$TMP/out" && grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/out" &&
     ok "egress.control false turns the internet of apps and builds off on both sides" || bad "egress.control false leaves a part of the control port"
   # The apps domain: the server and the gateway agree; the apps site goes to the gateway only.
   sd="$(doc_of "$TMP/ruum-apps.yaml" Deployment ruum-server | grep -oE 'name: RUUM_APPS_DOMAIN, value: "[^"]*"' | head -1)"

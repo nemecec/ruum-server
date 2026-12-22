@@ -6,9 +6,11 @@
 #   deploy/staging/tool.sh env RUUM_EGRESS_HOST=<host of a public node22 app> \
 #     [RUUM_EGRESS_APP_HOST=<host of testapps/node22-egress>] bash deploy/staging/ops/egress-check.sh
 #
-# 1. The settings: ruum-server has the egress control settings and the proxy its control port. With
-#    neither (egress.control false in the chart) the internet is off: the last line says so, and
-#    nothing else is checked. With one of the two: FAIL (a broken deploy, or turned off by hand).
+# 1. The settings: what the release says (`egressControl` of the ConfigMap ruum-release, from
+#    egress.control of the chart) and what runs (the settings of ruum-server, the control port's
+#    Service). `off` with neither running: the internet is off, the last line says so, and nothing
+#    else is checked. A release from before card EGRESS-1 says nothing and counts as off. Any
+#    difference is a FAIL: a broken deploy, or turned off by hand.
 # 2. A new build (`ruum-server build-check` in a server pod): one build pod, as every build pod,
 #    installs a real npm dependency through the proxy; the package registry opens, and an
 #    undeclared host (403, `allow`), the metadata address and the pod's address without its
@@ -60,12 +62,16 @@ dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
 envof() { jq -r --arg n "$1" '.spec.template.spec.containers[] | select(.name == "server") | (.env // [])[] | select(.name == $n) | .value // empty' <<<"$dep"; }
 port_svc="$(kread kubectl -n ruum get service ruum-egress-control --ignore-not-found -o name)" ||
   { unread "could not read the Service ruum/ruum-egress-control: $(kread_err)"; finish; }
-if [[ -z "$(envof RUUM_KUBE_EGRESS_CONTROL)" && -z "${port_svc//[[:space:]]/}" ]]; then
-  echo "NOTE egress: the release has no egress control port (egress.control false in charts/ruum)"
+release="$(kread --nonempty kubectl -n ruum get configmap ruum-release -o json)" ||
+  { unread "could not read the ConfigMap ruum/ruum-release: $(kread_err)"; finish; }
+intended="$(jq -r '.data.egressControl // "off"' <<<"$release")"
+has_env="$(envof RUUM_KUBE_EGRESS_CONTROL)" has_port="${port_svc//[[:space:]]/}"
+if [[ "$intended" == off && -z "$has_env" && -z "$has_port" ]]; then
+  echo "NOTE egress: this release has the internet off (egress.control false in charts/ruum, or a release from before card EGRESS-1)"
   echo "egress-check: the internet of apps and builds is off"
   exit 0
-elif [[ -z "$(envof RUUM_KUBE_EGRESS_CONTROL)" || -z "${port_svc//[[:space:]]/}" ]]; then
-  fail "the chart has the egress control port on, but ruum-server or the proxy runs without it (turned off by hand, or a broken deploy)"
+elif [[ "$intended" != on || -z "$has_env" || -z "$has_port" ]]; then
+  fail "the release says the internet is '$intended', but the settings of ruum-server are $([[ -n "$has_env" ]] && echo there || echo missing) and the proxy's control port is $([[ -n "$has_port" ]] && echo there || echo missing) (turned off by hand, or a broken deploy)"
   finish
 fi
 pass "ruum-server registers apps and builds at $(envof RUUM_KUBE_EGRESS_CONTROL)"

@@ -5125,10 +5125,12 @@ async fn a_changed_record_registers_nothing() {
         for state in ["starting", "running"] {
             w.change_record(s.id, |r| {
                 *r.pointer_mut(&format!("/{field}")).unwrap() = value.clone();
-                r["state"] = serde_json::json!(state);
+                r["state"] = serde_json::json!({ "state": state });
             })
             .await;
-            let _ = d.status(id.tenant, s.id).await;
+            // The record reads (a broken one would prove nothing), and its run goes on for now.
+            let st = d.status(id.tenant, s.id).await.unwrap().state;
+            assert_eq!(st.name(), state, "{what}");
             // Past `reregister_every`.
             tokio::time::sleep(Duration::from_millis(400)).await;
             d.sweep().await;

@@ -47,6 +47,7 @@ case "$a" in
   "-n ruum get deployment ruum-server -o json") cat "$F/server" ;;
   "-n ruum get service ruum-egress -o jsonpath={.spec.clusterIP}") echo -n 10.96.0.9 ;;
   "-n ruum get service ruum-egress-control --ignore-not-found -o name") cat "$F/control" ;;
+  "-n ruum get configmap ruum-release -o json") cat "$F/release" ;;
   "-n ruum exec deploy/ruum-server -c server -- /app/ruum-server build-check") cat "$F/build"; exit "$(cat "$F/build-rc")" ;;
   "-n ruum get pods -l app=ruum-server "*) echo -n 10.244.1.7 ;;
   "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo -n pg-1 ;;
@@ -76,7 +77,7 @@ chmod +x "$TMP/bin/"*
 SERVER='{"spec":{"template":{"spec":{"containers":[{"name":"server","env":[{"name":"RUUM_APPS_DOMAIN","value":"apps.test"},{"name":"RUUM_KUBE_EGRESS_CONTROL","value":"ruum-egress-control:3129"}]}]}}}}'
 PODS='{"items":[{"metadata":{"name":"ruum-i-x-1"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true}]}}]}'
 PAGE='{"app":"ruum-node22-egress","dependency":true,"fetch":{"status":200},"declared":{"status":200},"undeclared":{"status":403,"deny":"allow"},"metadata":{"status":403,"deny":"allow"}}'
-setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" >"$S/pods"; echo "$PAGE" >"$S/page"; echo service/ruum-egress-control >"$S/control"; echo 0 >"$S/build-rc"; printf 'PASS a build %s\n' 1 2 3 4 5 >"$S/build"; }
+setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" >"$S/pods"; echo "$PAGE" >"$S/page"; echo service/ruum-egress-control >"$S/control"; echo '{"data":{"egressControl":"on"}}' >"$S/release"; echo 0 >"$S/build-rc"; printf 'PASS a build %s\n' 1 2 3 4 5 >"$S/build"; }
 run() { # run [VAR=VALUE...]
   RC=0
   OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" FAKE_PORT="$PORT" FAKE_T="$T" FAKE_A="$A" KUBE_READ_PAUSE=0 KUBE_READ_TRIES=2 \
@@ -100,6 +101,7 @@ has "egress-check: all checks passed (app path BLOCKED)" "says that the app path
 setup off
 jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
 : >"$S/control"
+echo '{"data":{"egressControl":"off"}}' >"$S/release"
 run
 code 0 "the internet turned off in the chart is no failure"
 has "egress-check: the internet of apps and builds is off" "says that it is off"
@@ -107,6 +109,22 @@ setup offbyhand
 cp "$TMP/off/server" "$S/server"
 run
 code 1 "the internet turned off by hand under a chart that has it on fails"
+setup allmissing
+cp "$TMP/off/server" "$S/server"
+: >"$S/control"
+run
+code 1 "a release with the internet on whose parts are both missing fails"
+has "the release says the internet is 'on', but the settings of ruum-server are missing" "says what is missing"
+setup leftover
+echo '{"data":{"egressControl":"off"}}' >"$S/release"
+run
+code 1 "a release with the internet off whose parts run fails"
+setup oldrelease
+cp "$TMP/off/server" "$S/server"
+: >"$S/control"
+echo '{"data":{"commit":"x"}}' >"$S/release"
+run
+code 0 "a release from before the card has the internet off"
 setup badbuild
 printf 'Error: build-check: the build failed: the build exited with code 1: npm error 407\n' >"$S/build"
 echo 1 >"$S/build-rc"

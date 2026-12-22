@@ -482,4 +482,7 @@ data:
   egress: {{ .Values.images.egress | quote }}
   # The runtime API's image (card RT-DEPLOY; empty without it). ops/deploy-chart.sh reads it for
   # its first step (the new core next to the live runtime API).
+  # Whether this release has the internet of apps and builds on (egress.control, card EGRESS-1):
+  # ops/egress-check.sh holds the running parts to it.
+  egressControl: {{ ternary "on" "off" (and $kube .Values.egress.control | default false) | quote }}
   runtimeApi: {{ ternary .Values.images.runtimeApi "" (eq (include "ruum.runtimeApi" .) "true") | quote }}
