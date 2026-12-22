@@ -1194,6 +1194,25 @@ mod tests {
         assert!(parse_frame("at read (/app/node_modules/vendor/lib.js:12:3)", None).is_none());
     }
 
+    /// Card PRIV-2: a readable type and its stored stand-in give one form, also when the value is
+    /// an address written another way, so confirming a field keeps its error groups.
+    #[test]
+    fn a_readable_type_has_the_form_of_its_stand_in() {
+        let p = HmacPseudonymizer::new(crate::privacy::PseudonymKey::from_bytes([5; 32]));
+        for (written, stored) in [
+            ("Mari@Acme.EE", "mari@acme.ee"),
+            ("5123 4567", "+37251234567"),
+            ("TypeError", "TypeError"),
+        ] {
+            let stand_in = classify::person_pseudonym(&p, &AttrValue::Str(stored.into()));
+            assert_eq!(
+                canonical(&StoredValue::Text(written.into()), &p),
+                canonical(&StoredValue::Pseudonym(stand_in), &p),
+                "{written}"
+            );
+        }
+    }
+
     /// Kimi re-check 2, finding 2: a request's counts are split so no message passes
     /// FLUSH_ENTRIES, and the split keeps every occurrence and every user.
     #[test]

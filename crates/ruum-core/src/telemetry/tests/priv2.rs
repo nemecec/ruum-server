@@ -45,7 +45,11 @@ fn encoded_and_national_values_are_found() {
             "/u?e=*&x=1",
         ),
         ("/u?e=j%FCri@acme.ee", "jüri@acme.ee", "/u?e=*"),
-        ("q%20mari@acme.ee", "mari@acme.ee", "q%20*"),
+        // All of the raw match goes: `q` can be the first part of a name.
+        ("q%20mari@acme.ee", "mari@acme.ee", "*"),
+        ("e: mari%20tamm@acme.ee.", "tamm@acme.ee", "e: *."),
+        ("tel%3D5123%2B4567", "+37251234567", "tel%3D*"),
+        ("tel%253D5123%252B4567", "+37251234567", "tel%253D*"),
         ("tel=%2B3725551234;", "+3725551234", "tel=*;"),
         ("tel=%2B372%205123%204567", "+37251234567", "tel=*"),
         ("tel=%2B372+5123+4567&a=b", "+37251234567", "tel=*&a=b"),
@@ -55,9 +59,9 @@ fn encoded_and_national_values_are_found() {
         (
             "serialNumber=PNOEE-38001085718",
             "38001085718",
-            "serialNumber=PNOEE-*",
+            "serialNumber=*",
         ),
-        ("id EE38001085718 ok", "38001085718", "id EE* ok"),
+        ("id EE38001085718 ok", "38001085718", "id * ok"),
         (
             "/patients/38001085718/results",
             "38001085718",
@@ -97,6 +101,16 @@ fn encoded_and_national_values_are_found() {
             "+37251234567",
             "call * 2026-12-22 10:00",
         ),
+        (
+            "tel 5123 4567 2026-12-22 10:00",
+            "+37251234567",
+            "tel * 2026-12-22 10:00",
+        ),
+        (
+            "seen 5123 4567 2026-12-22 10:00",
+            "+37251234567",
+            "seen * 2026-12-22 10:00",
+        ),
     ];
     for (text, canonical, rest) in cases {
         one_person(text, canonical);
@@ -111,16 +125,58 @@ fn encoded_secrets_are_hidden_and_win() {
     let key = ["sk_", "live_", "abcdefgh1234"].concat();
     for text in [
         format!("k=%73k_live_{}", "abcdefgh1234"),
-        format!("next=%2Fpay%3Fcard%3D4111%25201111%25201111%25201111"),
+        "next=%2Fpay%3Fcard%3D4111%25201111%25201111%25201111".to_owned(),
         format!("{key}@acme.ee"),
         format!("x+{key}%40acme.ee"),
+        // A long hex run or a card number as the name of an address.
+        ["0123456789abcdef", "0123456789abcdef", "@acme.ee"].concat(),
+        "4111111111111111@acme.ee".to_owned(),
     ] {
         let (out, counts) = scrub::scrub(&text, &p);
         assert!(counts.hidden >= 1, "{text:?}: {out}");
-        assert!(
-            !out.contains("abcdefgh1234") && !out.contains("4111"),
-            "{out}"
-        );
+        for rest in ["abcdefgh1234", "4111", "0123456789abcdef", "acme"] {
+            assert!(!out.contains(rest), "{text:?}: {out}");
+        }
+    }
+}
+
+/// Kimi review of PRIV-2, finding 1: an apostrophe right after `ü@` was looked up at the wrong
+/// byte. Every short mix of the characters that the scanner treats in a special way passes, and
+/// what stays readable is always whole characters.
+#[test]
+fn no_mix_of_characters_stops_the_scanner() {
+    let p = pz();
+    scrub::scrub("ü@'x@acme.ee", &p);
+    let parts = [
+        "ü",
+        "@",
+        "'",
+        "x",
+        ".ee",
+        "%",
+        "%4",
+        "%40",
+        "%C3",
+        "%BC",
+        "%25",
+        "+",
+        "5123",
+        " ",
+        "-",
+        "\u{308}",
+        "€",
+        "EE",
+        "38001085718",
+    ];
+    let mut r = Rng(0xD1B5_4A32_D192_ED03);
+    for _ in 0..60_000 {
+        let n = 1 + r.below(9);
+        let text: String = (0..n)
+            .map(|_| parts[r.below(parts.len() as u64) as usize])
+            .collect();
+        scrub::scrub(&text, &p);
+        let _ = scrub::canonical_value(&text);
+        let _ = scrub::percent_decoded(&text);
     }
 }
 
@@ -155,7 +211,13 @@ fn one_person_has_one_pseudonym() {
             "14155552671",
         ],
         &["DE89 3704 0044 0532 0130 00", "DE89370400440532013000"],
-        &["38001085718", "380 0108 5718"],
+        &[
+            "38001085718",
+            "380 0108 5718",
+            "EE38001085718",
+            "PNOEE-38001085718",
+        ],
+        &["LT38001085718", "PNOLT-38001085718"],
     ];
     let mut seen = std::collections::BTreeSet::new();
     for group in groups {
@@ -219,6 +281,9 @@ fn numbers_that_are_no_person_stay() {
     for text in [
         "\"GET /x HTTP/1.1\" 500 5321",
         "\"GET /x HTTP/1.1\" 502 1570 12ms",
+        "\"GET /x HTTP/1.1\" 520 1234",
+        "\"GET /x HTTP/1.1\" 599 1234",
+        "status 522 1234",
         "ports 5000-5999",
         "bytes 5000-5999/9999",
         "rows 500-6000",
@@ -261,7 +326,7 @@ impl Rng {
 /// Ordinary log lines without a person: access logs, IDs, sizes, durations, ranges, versions.
 fn ordinary_line(r: &mut Rng) -> String {
     let n = |r: &mut Rng, digits: u32| 10u64.pow(digits - 1) + r.below(9 * 10u64.pow(digits - 1));
-    let status = [200, 201, 204, 301, 304, 400, 404, 429, 500, 502, 503][r.below(11) as usize];
+    let status = [200, 201, 204, 301, 304, 400, 404, 429, 500, 502, 503, 520][r.below(12) as usize];
     match r.below(10) {
         0 => format!(
             "10.0.{}.{} - - [22/Dec/2026:10:{:02}:{:02} +0200] \"GET /orders/{} HTTP/1.1\" {status} {}",
