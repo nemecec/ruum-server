@@ -1295,14 +1295,14 @@ impl AppStore for PgAppStore {
         let mut tx = begin_system(&self.pool).await?;
         // The partial index of migration 0048 has exactly these rows.
         let rows = sqlx::query(
-            "select d.tenant_id, d.app_node_id, d.id, \
-                    coalesce(d.published_at, d.created_at) as live_since, d.manifest->'jobs' as jobs \
+            "select d.tenant_id, d.app_node_id, d.id \
              from app_deployments d \
              join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
                   and a.live_deployment_id = d.id \
              join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
                   and n.trashed_at is null \
              where d.environment = 'live' and d.state = 'live' and d.manifest ? 'jobs' \
+               and d.manifest->'jobs' <> '{}'::jsonb \
                and ($1::uuid is null or (d.tenant_id, d.app_node_id) > ($1, $2)) \
              order by d.tenant_id, d.app_node_id limit $3",
         )
@@ -1318,8 +1318,6 @@ impl AppStore for PgAppStore {
                     tenant_id: r.try_get("tenant_id")?,
                     app_id: r.try_get("app_node_id")?,
                     deployment_id: r.try_get("id")?,
-                    live_since: r.try_get("live_since")?,
-                    jobs: r.try_get("jobs")?,
                 })
             })
             .collect()

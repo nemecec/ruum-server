@@ -5,14 +5,14 @@
 //! due and signs the token; the runtime API calls the app. Three steps, each a route of the
 //! core's internal listener under `/internal/runtime/v1/jobs` ([`wire`]):
 //!
-//! 1. `claim`: every replica of the runtime API asks every few seconds. The core finds the due
-//!    times of all live deployments with `jobs` and claims them in the shared rows
-//!    ([`store::JobStore`]), so one due time goes to one replica.
+//! 1. `claim`: every replica of the runtime API asks every few seconds. The core claims due times
+//!    from the shared queue ([`store::JobStore`]), so one due time goes to one replica. The same
+//!    round does the upkeep of the queue ([`JobService::claim`]).
 //! 2. `start`: for a claimed run, the core checks again that the deployment is the live one and
 //!    that the app is not in the trash or suspended, finds its sandbox (a sleeping app is woken, as
 //!    for a call through the internal gateway), signs the `Ruum-User` (`actor: app`, `sub` the
 //!    app itself) and marks the run as started, once.
-//! 3. `done`: the result. The core ends the run and writes one record into the app's logs.
+//! 3. `done`: the result. The core ends the run and keeps its record in one transaction.
 //!
 //! `alive` keeps the sandbox of a long run awake.
 //!
@@ -26,7 +26,9 @@
 //! # The rules
 //!
 //! - **Only the live deployment has a schedule.** Previews run no jobs. A replaced deployment
-//!   or a trashed app stops at once: each claim and each start reads the live deployment.
+//!   or a trashed app stops at once: each claim checks that the deployment serves, and the
+//!   transaction that starts a run checks it again under locks. A run that started before may
+//!   finish (design 9.11).
 //! - **One run at a time per job**, across deployments: a due time while a run goes on is
 //!   skipped, and so is one while the app is suspended.
 //! - **A due time starts at most one run.** A claim whose replica stopped before the start may be
@@ -37,7 +39,12 @@
 //!   closes the request then; a run has no retry (the manifest has no retry policy).
 //!
 //! Every run, skip and miss is one record in the app's logs (`ruum.job`, `ruum.run`,
-//! `ruum.outcome`, and `ruum.status` with the app's answer), written by the platform.
+//! `ruum.outcome`, and `ruum.status` with the app's answer), written by the platform. The record is
+//! stored with the change it tells about and goes to the logs after that, again until it is
+//! written (for a day): when a core stops between the write and the delete, the logs have it
+//! twice, with the same `ruum.run` and `ruum.due`.
+//!
+//! The clock of the database says what is due, so the cores' clocks do not matter.
 //!
 //! All numbers here are PROVISIONAL, not measured.
 
@@ -47,7 +54,6 @@ pub mod store;
 use super::manifest::job_problem;
 use super::runtime_api::RuntimeApiService;
 use super::runtime_api::wire::Caller;
-use super::store::LiveJobs;
 use crate::Services;
 use crate::error::{Error, Result};
 use crate::identity::app_sign_in::AppEnv;
@@ -58,9 +64,9 @@ use crate::runtime::SecretValue;
 use crate::telemetry::SourceIdentity;
 use cron::Cron;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{Claimed, JobKey, JobState, JobStore, NewRun, OpenRun};
+use store::{DueJob, JobKey, JobRecord, JobStore, Marked, NewRun, OpenRun, SyncJob};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use wire::*;
@@ -94,8 +100,19 @@ pub const JOB_USER_TOKEN_SECONDS: i64 = 60;
 pub const MAX_CLAIM: u32 = 64;
 /// The shortest credential of the scheduler.
 pub const MIN_TOKEN_BYTES: usize = 32;
-/// The apps read at a time.
-const PAGE: u32 = 200;
+/// The longest schedule (also the check of `app_jobs.schedule`).
+pub const MAX_SCHEDULE_CHARS: usize = 200;
+
+// The bounds of one round of upkeep. The next round goes on where this one stopped.
+/// The live deployments looked through for new ones.
+const DISCOVER: u32 = 1000;
+/// The new deployments whose rows are made.
+const SYNCS: usize = 50;
+/// The runs that ran out, and the due times skipped because a run goes on.
+const SETTLES: u32 = 200;
+/// The records written into the logs, in all and of one tenant.
+const RECORDS: u32 = 200;
+const RECORDS_PER_TENANT: u32 = 20;
 
 // The run's lease outlives the longest run, and a claim outlives the wake.
 const _: () = assert!(CLAIM_LEASE.as_secs() > WAKE_LIMIT.as_secs() + 30);
@@ -217,12 +234,18 @@ pub mod wire {
 pub struct AppJobs {
     pub store: Arc<dyn JobStore>,
     token: SecretValue,
+    /// Where this process goes on looking for new deployments.
+    cursor: Mutex<Option<(TenantId, NodeId)>>,
 }
 
 impl AppJobs {
     /// `None` when `token` is shorter than [`MIN_TOKEN_BYTES`].
     pub fn new(store: Arc<dyn JobStore>, token: SecretValue) -> Option<Self> {
-        (token.expose().len() >= MIN_TOKEN_BYTES).then_some(Self { store, token })
+        (token.expose().len() >= MIN_TOKEN_BYTES).then(|| Self {
+            store,
+            token,
+            cursor: Mutex::default(),
+        })
     }
 
     /// Whether `bearer` is the scheduler's credential (compared in constant time).
@@ -262,6 +285,9 @@ pub fn jobs_of(jobs: &Value) -> Vec<Job> {
         .iter()
         .filter_map(|(name, j)| {
             let schedule = j.get("schedule")?.as_str()?.to_owned();
+            if schedule.len() > MAX_SCHEDULE_CHARS {
+                return None;
+            }
             let cron = Cron::parse(&schedule).ok()?;
             let path = j.get("path")?.as_str().filter(|p| p.starts_with('/'))?;
             let timeout = j
@@ -292,6 +318,11 @@ pub(crate) fn manifest_problems(manifest: &Value, problems: &mut Vec<Problem>) {
         let Some(schedule) = job.get("schedule").and_then(Value::as_str) else {
             continue;
         };
+        if schedule.len() > MAX_SCHEDULE_CHARS {
+            let text = format!("a schedule has at most {MAX_SCHEDULE_CHARS} characters");
+            problems.push(job_problem(name, "schedule_invalid", text));
+            continue;
+        }
         match Cron::parse(schedule) {
             Err(e) => problems.push(job_problem(name, "schedule_invalid", e.to_string())),
             Ok(c) if c.shortest_gap_minutes() < MIN_INTERVAL_MINUTES => problems.push(job_problem(
@@ -304,36 +335,31 @@ pub(crate) fn manifest_problems(manifest: &Value, problems: &mut Vec<Problem>) {
     }
 }
 
-/// What a record in the app's logs says about a due time.
-#[derive(Clone, Debug)]
-pub struct JobRecord {
-    pub job: String,
-    pub run: Option<Uuid>,
-    pub slot: OffsetDateTime,
-    /// `succeeded`, `failed`, `timed_out`, `no_answer`, `not_started`, `lost`, `skipped` or
-    /// `missed`.
-    pub outcome: &'static str,
-    pub reason: Option<&'static str>,
-    pub status: Option<u16>,
-    pub duration_ms: Option<u64>,
+/// A record without a run.
+fn no_run(due: &DueJob, slot: OffsetDateTime, outcome: &str, reason: Option<&str>) -> JobRecord {
+    JobRecord {
+        deployment: due.deployment,
+        job: due.key.job.clone(),
+        run: None,
+        slot,
+        outcome: outcome.into(),
+        reason: reason.map(Into::into),
+        status: None,
+        duration_ms: None,
+    }
 }
 
-impl JobRecord {
-    fn new(job: &str, slot: OffsetDateTime, outcome: &'static str) -> Self {
-        Self {
-            job: job.to_owned(),
-            run: None,
-            slot,
-            outcome,
-            reason: None,
-            status: None,
-            duration_ms: None,
-        }
-    }
-
-    fn because(mut self, reason: &'static str) -> Self {
-        self.reason = Some(reason);
-        self
+/// A record of `run`.
+fn of_run(job: &str, run: &OpenRun, outcome: &str) -> JobRecord {
+    JobRecord {
+        deployment: run.deployment,
+        job: job.into(),
+        run: Some(run.id),
+        slot: run.slot,
+        outcome: outcome.into(),
+        reason: None,
+        status: None,
+        duration_ms: None,
     }
 }
 
@@ -348,13 +374,6 @@ impl NotStarted {
             NotStarted::Error => "error",
         }
     }
-}
-
-/// A due time that may start.
-struct Due {
-    app: LiveJobs,
-    job: Job,
-    slot: OffsetDateTime,
 }
 
 /// The service behind the routes.
@@ -394,184 +413,202 @@ impl JobService {
         }
     }
 
-    /// `POST /jobs/claim`: claims at most `limit` due times at `now`. An app whose rows fail is
-    /// logged and left for the next round, so it never stops the others.
-    pub async fn claim(&self, limit: u32, now: OffsetDateTime) -> Result<Vec<JobRun>> {
-        self.store()?;
-        let limit = limit.min(MAX_CLAIM) as usize;
-        let mut due: Vec<Due> = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self.s.apps.store().live_job_apps(after, PAGE).await?;
-            let Some(last) = page.last() else { break };
-            after = Some((last.tenant_id, last.app_id));
-            let full = page.len() == PAGE as usize;
-            for app in page {
-                let (tenant, id) = (app.tenant_id, app.app_id);
-                match self.due_of(app, now).await {
-                    Ok(mut d) => due.append(&mut d),
-                    Err(e) => tracing::warn!(
-                        target: "ruum::jobs", tenant = %tenant, app = %id, error = %e,
-                        "the due jobs of an app could not be read"
-                    ),
+    /// `POST /jobs/claim`: one round. The upkeep of the queue first (each part bounded, and one
+    /// that fails never stops the others): the rows of new live deployments, the runs that ran
+    /// out, the due times to skip. Then at most `limit` claims, and the pending records.
+    pub async fn claim(&self, limit: u32) -> Result<Vec<JobRun>> {
+        let now = self.store()?.now().await?;
+        self.claim_at(limit, now).await
+    }
+
+    /// [`Self::claim`] at `now` (tests).
+    pub async fn claim_at(&self, limit: u32, now: OffsetDateTime) -> Result<Vec<JobRun>> {
+        let store = self.store()?;
+        warn_on("the new deployments with jobs", self.discover().await);
+        warn_on("the runs that ran out", self.settle(now).await);
+        warn_on("the due times to skip", self.skip(now).await);
+        let mut runs = Vec::new();
+        let limit = limit.min(MAX_CLAIM);
+        if limit > 0 {
+            for due in store.due(now, TENANT_RUNS, limit).await? {
+                match self.claim_one(&due, now).await {
+                    Ok(Some(run)) => runs.push(run),
+                    Ok(None) => {}
+                    Err(e) => warn_job(&due.key, &e, "a due job could not be claimed"),
                 }
             }
-            if !full {
-                break;
-            }
         }
-        // Fair between tenants: every tenant's oldest due time first, then its second one.
-        due.sort_by_key(|d| (d.app.tenant_id, d.slot));
-        let mut rank = 0usize;
-        let mut tenant = None;
-        let mut ranked: Vec<(usize, Due)> = due
-            .into_iter()
-            .map(|d| {
-                rank = if tenant == Some(d.app.tenant_id) {
-                    rank + 1
-                } else {
-                    0
-                };
-                tenant = Some(d.app.tenant_id);
-                (rank, d)
-            })
-            .collect();
-        ranked.sort_by_key(|(rank, d)| (*rank, d.slot));
-        let mut runs = Vec::new();
-        for (_, d) in ranked {
-            if runs.len() >= limit {
-                break;
-            }
-            let (tenant, app) = (d.app.tenant_id, d.app.app_id);
-            match self.claim_one(d).await {
-                Ok(Some(run)) => runs.push(run),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    target: "ruum::jobs", tenant = %tenant, app = %app, error = %e,
-                    "a due job could not be claimed"
-                ),
-            }
-        }
+        warn_on("the records of jobs", self.publish().await);
         Ok(runs)
     }
 
-    /// The due times of an app that may start now. Ends runs that ran out and records the due
-    /// times that are missed.
-    async fn due_of(&self, app: LiveJobs, now: OffsetDateTime) -> Result<Vec<Due>> {
-        let jobs = jobs_of(&app.jobs);
-        let store = self.store()?;
-        let states = store.states(app.tenant_id, app.app_id).await?;
-        for s in &states {
-            // A claim that ran out before its start is claimed again, unless its due time is
-            // too old, a newer one is due or the job is gone.
-            let superseded = |r: &OpenRun| {
-                now - r.slot > START_WINDOW
-                    || jobs
-                        .iter()
-                        .find(|j| j.name == s.job)
-                        .is_none_or(|j| j.cron.last_due(r.slot, now).is_some())
-            };
-            if let Some(r) = s.run.filter(|r| r.expired && (r.started || superseded(r))) {
-                self.expire(&app, &s.job, &r).await?;
+    /// Makes the rows of live deployments that have none, at most [`SYNCS`].
+    async fn discover(&self) -> Result<()> {
+        let Some(jobs) = &self.s.app_jobs else {
+            return Ok(());
+        };
+        let cursor = || jobs.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let after = *cursor();
+        let page = self.s.apps.store().live_job_apps(after, DISCOVER).await?;
+        let all: Vec<_> = page
+            .iter()
+            .map(|l| (l.tenant_id, l.app_id, l.deployment_id))
+            .collect();
+        let synced = jobs.store.synced(&all).await?;
+        // At the end of the list the next round starts again.
+        let mut next = match page.last() {
+            Some(l) if page.len() == DISCOVER as usize => Some((l.tenant_id, l.app_id)),
+            _ => None,
+        };
+        let new = all.iter().filter(|l| !synced.contains(&l.2));
+        for (n, (tenant, app, _)) in new.enumerate() {
+            if n == SYNCS {
+                break;
+            }
+            if n + 1 == SYNCS {
+                next = Some((*tenant, *app));
+            }
+            if let Err(e) = self.sync(*tenant, *app).await {
+                tracing::warn!(
+                    target: "ruum::jobs", tenant = %tenant, app = %app, error = %e,
+                    "the jobs of a deployment could not be read"
+                );
             }
         }
-        if states.iter().any(|s| !jobs.iter().any(|j| j.name == s.job)) {
-            let keep: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
-            store.forget(app.tenant_id, app.app_id, &keep).await?;
-        }
-        let mut due = Vec::new();
-        for job in jobs {
-            let state = states.iter().find(|s| s.job == job.name);
-            let Some(slot) = due_slot(&app, &job, state, now) else {
-                continue;
-            };
-            if now - slot > START_WINDOW {
-                let key = key_of(&app, &job.name);
-                if store.pass(&key, &job.schedule, slot).await? {
-                    let r = JobRecord::new(&job.name, slot, "missed");
-                    self.record(&app, app.deployment_id, r).await;
-                }
-                continue;
-            }
-            due.push(Due {
-                app: app.clone(),
-                job,
-                slot,
-            });
-        }
-        Ok(due)
+        *cursor() = next;
+        Ok(())
     }
 
-    /// Ends a run whose lease ran out and records it, once.
-    async fn expire(&self, app: &LiveJobs, job: &str, run: &OpenRun) -> Result<()> {
-        if let Some(r) = self.store()?.expire(&key_of(app, job), run.id).await? {
-            let mut record = JobRecord::new(job, r.slot, if r.started { "lost" } else { "missed" });
-            record.run = Some(r.id);
-            self.record(app, r.deployment, record).await;
+    /// Makes the rows of the app those of its live deployment. A new schedule is due for the first
+    /// time after the deployment went live.
+    async fn sync(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let apps = self.s.apps.store();
+        let live = apps.get_app(tenant, app).await?;
+        let Some(id) = live.and_then(|a| a.live_deployment_id) else {
+            return Ok(());
+        };
+        let Some(dep) = apps.get_deployment(tenant, app, id).await? else {
+            return Ok(());
+        };
+        let since = dep.published_at.unwrap_or(dep.created_at);
+        let jobs = dep.manifest.as_ref().and_then(|m| m.get("jobs"));
+        let jobs: Vec<SyncJob> = jobs
+            .map(jobs_of)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|j| {
+                Some(SyncJob {
+                    first_due: j.cron.next_after(since)?,
+                    job: j.name,
+                    schedule: j.schedule,
+                })
+            })
+            .collect();
+        self.store()?.sync(tenant, app, id, &jobs).await
+    }
+
+    /// Ends the runs whose lease ran out: a started one is lost. One that never started goes back
+    /// into the queue while its due time is young enough and still the newest one.
+    async fn settle(&self, now: OffsetDateTime) -> Result<()> {
+        let store = self.store()?;
+        for (key, run) in store.expired(SETTLES).await? {
+            let ended = async {
+                let young = now - run.slot <= START_WINDOW;
+                if !run.started && young && store.expire(&key, &run, now, None).await? {
+                    return Ok(());
+                }
+                let outcome = if run.started { "lost" } else { "missed" };
+                let record = of_run(&key.job, &run, outcome);
+                store.expire(&key, &run, now, Some(&record)).await?;
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = ended.await {
+                warn_job(&key, &e, "a run that ran out could not be ended");
+            }
         }
         Ok(())
     }
 
-    /// Claims one due time. `None`: handled elsewhere, skipped, or left for later.
-    async fn claim_one(&self, d: Due) -> Result<Option<JobRun>> {
+    /// Skips the due times of jobs whose run goes on.
+    async fn skip(&self, now: OffsetDateTime) -> Result<()> {
         let store = self.store()?;
-        let key = key_of(&d.app, &d.job.name);
-        let caller = live_caller(key.tenant, key.app, d.app.deployment_id);
-        if self.runtime.serving(&caller).await?.is_none() {
-            // Replaced or in the trash: its schedule stopped, nothing to say. Suspended: the due
-            // time is skipped.
-            if self.suspended(&d.app).await? && store.pass(&key, &d.job.schedule, d.slot).await? {
-                let r = JobRecord::new(&d.job.name, d.slot, "skipped").because("app_suspended");
-                self.record(&d.app, d.app.deployment_id, r).await;
+        for due in store.due_running(now, SETTLES).await? {
+            let Some((slot, next)) = slots(&due, now) else {
+                continue;
+            };
+            let record = no_run(&due, slot, "skipped", Some("still_running"));
+            if let Err(e) = store.advance(&due, next, true, Some(&record)).await {
+                warn_job(&due.key, &e, "a due time could not be skipped");
             }
-            return Ok(None);
         }
-        let run = Uuid::now_v7();
-        let claim = NewRun {
-            key,
-            schedule: d.job.schedule.clone(),
-            slot: d.slot,
-            run,
-            deployment: d.app.deployment_id,
-            lease: CLAIM_LEASE,
-            tenant_runs: TENANT_RUNS,
-        };
-        match store.claim(&claim).await? {
-            Claimed::Yes => Ok(Some(JobRun {
-                run: RunRef {
-                    tenant_id: d.app.tenant_id,
-                    app_id: d.app.app_id,
-                    job: d.job.name,
-                    run_id: run,
-                },
-                path: d.job.path,
-                timeout_seconds: d.job.timeout.as_secs(),
-            })),
-            Claimed::Skipped => {
-                let r = JobRecord::new(&d.job.name, d.slot, "skipped").because("still_running");
-                self.record(&d.app, d.app.deployment_id, r).await;
-                Ok(None)
-            }
-            Claimed::Handled | Claimed::TenantBusy => Ok(None),
-        }
+        Ok(())
     }
 
-    /// Whether the app that does not serve is suspended: its deployment is still the live one
-    /// and it is not in the trash.
-    async fn suspended(&self, app: &LiveJobs) -> Result<bool> {
-        let row = self
-            .s
-            .apps
-            .store()
-            .get_app(app.tenant_id, app.app_id)
-            .await?;
-        if row.is_none_or(|r| r.live_deployment_id != Some(app.deployment_id)) {
-            return Ok(false);
+    /// Claims one due time. `None`: handled elsewhere, or there is nothing to run.
+    async fn claim_one(&self, due: &DueJob, now: OffsetDateTime) -> Result<Option<JobRun>> {
+        let store = self.store()?;
+        let key = &due.key;
+        let Some((slot, next)) = slots(due, now) else {
+            return Ok(None);
+        };
+        let caller = live_caller(key.tenant, key.app, due.deployment);
+        let Some((_, dep)) = self.runtime.serving(&caller).await? else {
+            let row = self.s.apps.store().get_app(key.tenant, key.app).await?;
+            if row.is_none_or(|r| r.live_deployment_id != Some(due.deployment)) {
+                // Replaced: the rows of the new deployment, or none.
+                self.sync(key.tenant, key.app).await?;
+                return Ok(None);
+            }
+            // An app in the trash has no schedule: nothing to say. Suspended: a skip.
+            let record = (!self.trashed(key).await?)
+                .then(|| no_run(due, slot, "skipped", Some("app_suspended")));
+            store.advance(due, next, false, record.as_ref()).await?;
+            return Ok(None);
+        };
+        if now - slot > START_WINDOW {
+            let record = no_run(due, slot, "missed", None);
+            store.advance(due, next, false, Some(&record)).await?;
+            return Ok(None);
         }
-        let ctx = super::bindings::app_ctx(app.tenant_id, app.app_id);
-        match self.s.nodes.is_trashed(&ctx, app.app_id).await {
-            Ok(trashed) => Ok(!trashed),
-            Err(Error::Api(a)) if a.code == crate::error::ErrorCode::NotFound => Ok(false),
+        let job = dep
+            .manifest
+            .as_ref()
+            .and_then(|m| m.get("jobs"))
+            .and_then(|jobs| jobs_of(jobs).into_iter().find(|j| j.name == key.job));
+        let Some(job) = job else {
+            // The rules of today refuse the job: its row goes.
+            self.sync(key.tenant, key.app).await?;
+            return Ok(None);
+        };
+        let run = Uuid::now_v7();
+        let claim = NewRun {
+            due: due.clone(),
+            slot,
+            next,
+            run,
+            lease: CLAIM_LEASE,
+            tenant_runs: TENANT_RUNS,
+            // Older due times that nobody handled: one record, for the oldest.
+            record: (slot != due.next_due).then(|| no_run(due, due.next_due, "missed", None)),
+        };
+        let run = JobRun {
+            run: RunRef {
+                tenant_id: key.tenant,
+                app_id: key.app,
+                job: job.name,
+                run_id: run,
+            },
+            path: job.path,
+            timeout_seconds: job.timeout.as_secs(),
+        };
+        Ok(store.claim(&claim).await?.then_some(run))
+    }
+
+    async fn trashed(&self, key: &JobKey) -> Result<bool> {
+        let ctx = super::bindings::app_ctx(key.tenant, key.app);
+        match self.s.nodes.is_trashed(&ctx, key.app).await {
+            Ok(trashed) => Ok(trashed),
+            Err(Error::Api(a)) if a.code == crate::error::ErrorCode::NotFound => Ok(true),
             Err(e) => Err(e),
         }
     }
@@ -630,15 +667,21 @@ impl JobService {
             },
         };
         let user_token = self.user_token(r).await?;
+        // The wake took its time: does the deployment still serve? The Postgres store checks it
+        // once more, under locks, in the transaction that starts the run.
+        if self.runtime.serving(&caller).await?.is_none() {
+            return no(NotStarted::Gone);
+        }
         // The last step: after it the run counts as started, also when the answer gets lost.
         let lease = CONNECT_LIMIT + timeout + LEASE_MARGIN;
-        if !store.mark_started(&key, r.run_id, lease).await? {
-            return no(NotStarted::NotClaimed);
+        match store.mark_started(&key, r.run_id, lease).await? {
+            Marked::Yes => Ok(StartAnswer::Ready {
+                upstream_url,
+                user_token,
+            }),
+            Marked::NotClaimed => no(NotStarted::NotClaimed),
+            Marked::Gone => no(NotStarted::Gone),
         }
-        Ok(StartAnswer::Ready {
-            upstream_url,
-            user_token,
-        })
     }
 
     /// The `Ruum-User` of a run (`contracts/apps/user-token.schema.json`): the actor is the app
@@ -683,68 +726,64 @@ impl JobService {
         Ok(true)
     }
 
-    /// `POST /jobs/done`: ends the run and records it, once.
+    /// `POST /jobs/done`: ends the run and keeps its record, once.
     pub async fn done(&self, d: &RunDone) -> Result<DoneAnswer> {
-        let Some(open) = self
-            .store()?
-            .finish(&key_of_ref(&d.run), d.run.run_id)
-            .await?
-        else {
+        let store = self.store()?;
+        let key = key_of_ref(&d.run);
+        let Some(open) = store.run(&key, d.run.run_id).await? else {
             return Ok(DoneAnswer { recorded: false });
         };
-        let mut record = JobRecord::new(&d.run.job, open.slot, "not_started");
-        record.run = Some(open.id);
+        let mut record = of_run(&key.job, &open, "not_started");
         record.duration_ms = open.started.then_some(d.duration_ms);
         match d.end {
             RunEnd::Answered { status } => {
                 record.status = Some(status);
-                record.outcome = if (200..300).contains(&status) {
-                    "succeeded"
-                } else {
-                    "failed"
-                };
+                let ok = (200..300).contains(&status);
+                record.outcome = if ok { "succeeded" } else { "failed" }.into();
             }
-            RunEnd::TimedOut => record.outcome = "timed_out",
-            RunEnd::NoAnswer => record.outcome = "no_answer",
-            RunEnd::NotStarted { reason } => record.reason = Some(reason.as_str()),
+            RunEnd::TimedOut => record.outcome = "timed_out".into(),
+            RunEnd::NoAnswer => record.outcome = "no_answer".into(),
+            RunEnd::NotStarted { reason } => record.reason = Some(reason.as_str().into()),
         }
-        self.write(d.run.tenant_id, d.run.app_id, open.deployment, record)
-            .await;
-        Ok(DoneAnswer { recorded: true })
+        let recorded = store.finish(&key, open.id, &record).await?;
+        // At once when it works; else a later round writes it.
+        warn_on("the records of jobs", self.publish().await);
+        Ok(DoneAnswer { recorded })
     }
 
-    async fn record(&self, app: &LiveJobs, deployment: Uuid, r: JobRecord) {
-        self.write(app.tenant_id, app.app_id, deployment, r).await;
-    }
-
-    /// Writes a record into the app's logs. A failure is logged only: the run is over (or never
-    /// was), and its row must not stay open for a log line.
-    async fn write(&self, tenant: TenantId, app: NodeId, deployment: Uuid, r: JobRecord) {
-        tracing::info!(
-            target: "ruum::jobs", tenant = %tenant, app = %app, job = %r.job, run = ?r.run,
-            outcome = r.outcome, reason = r.reason, status = r.status, "a job's due time ended"
-        );
-        let source = SourceIdentity {
-            tenant,
-            app,
-            deployment,
-            environment: crate::runtime::Environment::Live,
-        };
-        if let Err(e) = self.s.telemetry.record_job(source, &r).await {
-            tracing::error!(
-                target: "ruum::jobs", tenant = %tenant, app = %app, job = %r.job, error = %e,
-                "the record of a job was not written"
-            );
+    /// Writes pending records into the logs of their apps.
+    async fn publish(&self) -> Result<()> {
+        let store = self.store()?;
+        for p in store.take_records(RECORDS_PER_TENANT, RECORDS).await? {
+            let source = SourceIdentity {
+                tenant: p.tenant,
+                app: p.app,
+                deployment: p.record.deployment,
+                environment: crate::runtime::Environment::Live,
+            };
+            match self.s.telemetry.record_job(source, &p.record, p.at).await {
+                Ok(()) => store.drop_record(p.tenant, p.id).await?,
+                Err(e) => tracing::warn!(
+                    target: "ruum::jobs", tenant = %p.tenant, app = %p.app, job = %p.record.job,
+                    error = %e, "the record of a job was not written; it is tried again"
+                ),
+            }
         }
+        Ok(())
     }
 }
 
-fn key_of(app: &LiveJobs, job: &str) -> JobKey {
-    JobKey {
-        tenant: app.tenant_id,
-        app: app.app_id,
-        job: job.to_owned(),
+fn warn_on(what: &str, r: Result<()>) {
+    if let Err(e) = r {
+        tracing::warn!(target: "ruum::jobs", error = %e, "the scheduler could not handle {what}");
     }
+}
+
+fn warn_job(key: &JobKey, e: &Error, what: &str) {
+    tracing::warn!(
+        target: "ruum::jobs", tenant = %key.tenant, app = %key.app, job = %key.job, error = %e,
+        "{what}"
+    );
 }
 
 fn key_of_ref(r: &RunRef) -> JobKey {
@@ -755,27 +794,11 @@ fn key_of_ref(r: &RunRef) -> JobKey {
     }
 }
 
-/// The due time of `job` that is not handled yet, if any.
-fn due_slot(
-    app: &LiveJobs,
-    job: &Job,
-    state: Option<&JobState>,
-    now: OffsetDateTime,
-) -> Option<OffsetDateTime> {
-    // A new schedule counts from the release that brought it; an unchanged one goes on over
-    // releases, so a release at the due time does not lose the run.
-    let after = match state {
-        Some(s) if s.schedule == job.schedule => s.last_slot,
-        Some(s) => s.last_slot.max(app.live_since),
-        None => app.live_since,
-    };
-    let newer = job.cron.last_due(after, now);
-    // A claim that ran out before its run started: the same due time again.
-    let again = state
-        .and_then(|s| s.run)
-        .filter(|r| r.expired && !r.started && now - r.slot <= START_WINDOW)
-        .map(|r| r.slot);
-    newer.or(again)
+/// The newest due time of a due job at `now`, and the one after it.
+fn slots(due: &DueJob, now: OffsetDateTime) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let cron = Cron::parse(&due.schedule).ok()?;
+    let slot = cron.last_due(due.next_due, now).unwrap_or(due.next_due);
+    Some((slot, cron.next_after(slot)?))
 }
 
 #[cfg(test)]

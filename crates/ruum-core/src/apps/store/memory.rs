@@ -812,14 +812,14 @@ impl AppStore for MemoryAppStore {
                     .get(&(d.tenant_id, d.app_node_id))
                     .is_some_and(|a| a.live_deployment_id == Some(d.id))
             })
-            .filter_map(|d| {
-                Some(LiveJobs {
-                    tenant_id: d.tenant_id,
-                    app_id: d.app_node_id,
-                    deployment_id: d.id,
-                    live_since: d.published_at.unwrap_or(d.created_at),
-                    jobs: d.manifest.as_ref()?.get("jobs")?.clone(),
-                })
+            .filter(|d| {
+                let jobs = d.manifest.as_ref().and_then(|m| m.get("jobs"));
+                jobs.is_some_and(|j| *j != serde_json::json!({}))
+            })
+            .map(|d| LiveJobs {
+                tenant_id: d.tenant_id,
+                app_id: d.app_node_id,
+                deployment_id: d.id,
             })
             .collect();
         out.sort_by_key(|j| (j.tenant_id, j.app_id));

@@ -1161,13 +1161,14 @@ impl TelemetryService {
         self.store.write(&target, batch).await
     }
 
-    /// Writes the platform's one record of a job's due time into the app's logs (card R-5,
-    /// `apps::jobs`), metered as [`Self::record_app_api_call`]. The values are the platform's own,
+    /// Writes the platform's record of a job's due time, which ended at `at`, into the app's
+    /// logs (card R-5, `apps::jobs`), metered as [`Self::record_app_api_call`]. The values are the platform's own,
     /// and the job's name, which the manifest schema limits to `[a-z0-9_]`.
     pub async fn record_job(
         &self,
         target: SourceIdentity,
-        r: &crate::apps::jobs::JobRecord,
+        r: &crate::apps::jobs::store::JobRecord,
+        at: time::OffsetDateTime,
     ) -> Result<()> {
         let attributes = vec![
             StoredAttribute::text(super::ATTR_TENANT, target.tenant.to_string()),
@@ -1187,13 +1188,13 @@ impl TelemetryService {
             .map_err(|e| crate::Error::Internal(e.to_string()))?;
         let mut fields = vec![
             StoredAttribute::text(super::ATTR_JOB, &r.job),
-            StoredAttribute::text(super::ATTR_OUTCOME, r.outcome),
+            StoredAttribute::text(super::ATTR_OUTCOME, &r.outcome),
             StoredAttribute::text(super::ATTR_DUE, due),
         ];
         if let Some(run) = r.run {
             fields.push(StoredAttribute::text(super::ATTR_RUN, run.to_string()));
         }
-        if let Some(reason) = r.reason {
+        if let Some(reason) = &r.reason {
             fields.push(StoredAttribute::text(super::ATTR_REASON, reason));
         }
         if let Some(status) = r.status {
@@ -1206,7 +1207,7 @@ impl TelemetryService {
         let batch = super::ClassifiedBatch {
             logs: vec![super::StoredLog {
                 source: target,
-                time: crate::now(),
+                time: at,
                 severity: if r.outcome == "succeeded" {
                     Severity::Info
                 } else {

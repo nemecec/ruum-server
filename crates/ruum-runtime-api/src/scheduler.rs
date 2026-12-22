@@ -198,8 +198,8 @@ impl Scheduler {
         let free = u32::try_from(self.free.available_permits()).unwrap_or(MAX_CLAIM);
         if free == 0 {
             tracing::warn!(target: "ruum::jobs", "the scheduler has no free place for a run");
-            return Ok(Vec::new());
         }
+        // Also without a free place: the round does the upkeep of the queue at the core.
         let runs = self.core.claim(free.min(MAX_CLAIM)).await?;
         let mut tasks = Vec::with_capacity(runs.len());
         for run in runs {

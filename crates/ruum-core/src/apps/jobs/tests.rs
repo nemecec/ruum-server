@@ -36,6 +36,11 @@ fn a_manifest_says_what_is_wrong_with_a_schedule() {
         assert_eq!(check(bad), at("schedule_invalid"), "{bad}");
     }
     assert_eq!(check("@daily"), at("schema"));
+    // As long as its row takes, and one more.
+    let long = |n: usize| format!("0 3 * * {}", "1,".repeat(n / 2 - 5) + "1");
+    assert_eq!(long(MAX_SCHEDULE_CHARS).len(), MAX_SCHEDULE_CHARS - 1);
+    assert_eq!(check(&long(MAX_SCHEDULE_CHARS)), vec![]);
+    assert_eq!(check(&long(MAX_SCHEDULE_CHARS + 2)), at("schedule_invalid"));
 }
 
 #[test]
@@ -88,4 +93,77 @@ fn the_credential_is_checked() {
     assert!(AppJobs::new(store(), SecretValue::new(&token[1..])).is_none());
     // Off: nobody is admitted.
     assert!(!JobService::new(&Services::in_memory()).admits(""));
+}
+
+/// Kimi review of R-5, finding 4: a record that the logs refuse stays and is written later.
+#[tokio::test]
+async fn a_record_waits_for_the_logs() {
+    use crate::usage::{UsageEvent, UsageSink};
+    struct Down;
+    #[async_trait::async_trait]
+    impl UsageSink for Down {
+        async fn record(&self, _: UsageEvent) -> Result<()> {
+            Err(Error::Internal("metering is down".into()))
+        }
+    }
+    let mut s = Services::in_memory();
+    let good = s.telemetry.clone();
+    let keys = (*s.tenant_keys).clone();
+    s.telemetry = Arc::new(crate::telemetry::query::TelemetryService::memory(
+        keys,
+        Arc::new(Down),
+        None,
+    ));
+    let retry = Duration::from_millis(300);
+    let mut store = store::MemoryJobStore::default();
+    store.record_retry = retry;
+    let store = Arc::new(store);
+    let token = SecretValue::new("a".repeat(MIN_TOKEN_BYTES));
+    s.set_app_jobs(AppJobs::new(store.clone(), token).unwrap());
+    let key = JobKey {
+        tenant: TenantId::new(),
+        app: NodeId::new(),
+        job: "j".into(),
+    };
+    let slot = crate::now();
+    let job = SyncJob {
+        job: "j".into(),
+        schedule: "*/5 * * * *".into(),
+        first_due: slot,
+    };
+    let dep = Uuid::now_v7();
+    store.sync(key.tenant, key.app, dep, &[job]).await.unwrap();
+    let due = store.due(slot, 1, 1).await.unwrap().remove(0);
+    let run = NewRun {
+        due,
+        slot,
+        next: slot + time::Duration::minutes(5),
+        run: Uuid::now_v7(),
+        lease: CLAIM_LEASE,
+        tenant_runs: 1,
+        record: None,
+    };
+    assert!(store.claim(&run).await.unwrap());
+    let done = RunDone {
+        run: RunRef {
+            tenant_id: key.tenant,
+            app_id: key.app,
+            job: "j".into(),
+            run_id: run.run,
+        },
+        end: RunEnd::Answered { status: 200 },
+        duration_ms: 1,
+    };
+    assert!(JobService::new(&s).done(&done).await.unwrap().recorded);
+    let filter = crate::telemetry::TelemetryFilter::app(key.app);
+    let logs = || async { good.store().read(key.tenant, &filter).await.unwrap().logs };
+    assert!(logs().await.is_empty());
+    // The logs are back; the run is not ended twice.
+    s.telemetry = good.clone();
+    let svc = JobService::new(&s);
+    assert!(!svc.done(&done).await.unwrap().recorded);
+    tokio::time::sleep(retry * 2).await;
+    svc.publish().await.unwrap();
+    svc.publish().await.unwrap();
+    assert_eq!(logs().await.len(), 1);
 }

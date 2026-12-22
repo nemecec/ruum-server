@@ -1,0 +1,433 @@
+use super::*;
+use crate::apps::roles::conformance::tests::{pg_app, pg_tenant};
+use std::sync::Arc;
+use time::macros::datetime;
+
+const S: &str = "*/5 * * * *";
+const T0: OffsetDateTime = datetime!(2026-12-22 10:00 UTC);
+const FIVE: time::Duration = time::Duration::minutes(5);
+const LONG: Duration = Duration::from_secs(600);
+const SHORT: Duration = Duration::from_millis(50);
+
+/// Two replicas over the same rows, and what makes a deployment the live one.
+struct Pair {
+    a: Arc<dyn JobStore>,
+    b: Arc<dyn JobStore>,
+    pool: Option<sqlx::PgPool>,
+}
+
+impl Pair {
+    async fn system(&self, sql: &'static str, t: TenantId, id: Uuid, value: Uuid) {
+        let Some(pool) = &self.pool else { return };
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let done = sqlx::query(sql)
+            .bind(t)
+            .bind(id)
+            .bind(value)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+        tx.commit().await.unwrap();
+    }
+
+    async fn go_live(&self, t: TenantId, app: NodeId, deployment: Uuid) {
+        // The columns that the row needs; the fence reads only which deployment is live.
+        let row = "insert into app_deployments (tenant_id, id, app_node_id, environment, state, \
+                   short_id, archive_hash, archive_size, archive_chunks, created_kind, created_by) \
+                   values ($1, $3, $2, 'live', 'pending', \
+                           right(replace($3::uuid::text, '-', ''), 8), \
+                           decode(repeat('07', 32), 'hex'), 1, '', 'user', $2)";
+        self.system(row, t, app.0, deployment).await;
+        let sql = "update apps set live_deployment_id = $3 where tenant_id = $1 and node_id = $2";
+        self.system(sql, t, app.0, deployment).await;
+    }
+
+    /// Makes a new live deployment of the app with these jobs, all due first at `first`.
+    async fn release(
+        &self,
+        t: TenantId,
+        app: NodeId,
+        jobs: &[&str],
+        first: OffsetDateTime,
+    ) -> Uuid {
+        let deployment = Uuid::now_v7();
+        self.go_live(t, app, deployment).await;
+        let jobs: Vec<SyncJob> = jobs.iter().map(|j| sync_job(j, S, first)).collect();
+        self.a.sync(t, app, deployment, &jobs).await.unwrap();
+        deployment
+    }
+
+    /// The outcomes of the pending records, which are then written.
+    async fn records(&self) -> Vec<(String, OffsetDateTime)> {
+        let mut out = Vec::new();
+        for p in self.b.take_records(100, 100).await.unwrap() {
+            assert_eq!(p.record.run.is_none(), p.record.outcome == "skipped");
+            out.push((p.record.outcome, p.record.slot));
+            self.b.drop_record(p.tenant, p.id).await.unwrap();
+        }
+        out.sort_by_key(|r| r.1);
+        out
+    }
+}
+
+fn sync_job(job: &str, schedule: &str, first_due: OffsetDateTime) -> SyncJob {
+    SyncJob {
+        job: job.into(),
+        schedule: schedule.into(),
+        first_due,
+    }
+}
+
+fn new_run(due: &DueJob, lease: Duration) -> NewRun {
+    NewRun {
+        due: due.clone(),
+        slot: due.next_due,
+        next: due.next_due + FIVE,
+        run: Uuid::now_v7(),
+        lease,
+        tenant_runs: 2,
+        record: None,
+    }
+}
+
+fn record(job: &str, run: Option<Uuid>, slot: OffsetDateTime, outcome: &str) -> JobRecord {
+    JobRecord {
+        deployment: Uuid::now_v7(),
+        job: job.into(),
+        run,
+        slot,
+        outcome: outcome.into(),
+        reason: Some("because".into()),
+        status: Some(200),
+        duration_ms: Some(7),
+    }
+}
+
+async fn ran_out() {
+    tokio::time::sleep(SHORT * 3).await;
+}
+
+async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, others: NodeId) {
+    let (a, b) = (&h.a, &h.b);
+    assert!((a.now().await.unwrap() - crate::now()).abs() < time::Duration::minutes(5));
+    let first = h.release(t, apps[0], &["nightly"], T0).await;
+    let key = JobKey {
+        tenant: t,
+        app: apps[0],
+        job: "nightly".into(),
+    };
+    let live = [
+        (t, apps[0], first),
+        (t, apps[1], Uuid::now_v7()),
+        (other, apps[0], first),
+    ];
+    assert_eq!(b.synced(&live[..2]).await.unwrap(), HashSet::from([first]));
+    assert_eq!(b.synced(&live[1..]).await.unwrap(), HashSet::new());
+
+    // Due from its time on.
+    assert_eq!(a.due(T0 - FIVE, 2, 10).await.unwrap(), vec![]);
+    let due = a.due(T0, 2, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!((&due[0].key, due[0].next_due), (&key, T0));
+    assert_eq!(due[0].deployment, first);
+
+    // Many claims of one due time by two replicas: one gets it.
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let (s, r) = (
+            if i % 2 == 0 { a.clone() } else { b.clone() },
+            new_run(&due[0], LONG),
+        );
+        tasks.push(tokio::spawn(async move {
+            s.claim(&r).await.unwrap().then_some(r.run)
+        }));
+    }
+    let mut won = Vec::new();
+    for x in tasks {
+        won.extend(x.await.unwrap());
+    }
+    assert_eq!(won.len(), 1);
+    let run = won[0];
+
+    // Another tenant sees and changes nothing of it.
+    let foreign = JobKey {
+        tenant: other,
+        ..key.clone()
+    };
+    let end = record("nightly", Some(run), T0, "succeeded");
+    assert_eq!(b.run(&foreign, run).await.unwrap(), None);
+    assert_eq!(
+        b.mark_started(&foreign, run, LONG).await.unwrap(),
+        Marked::NotClaimed
+    );
+    assert!(!b.finish(&foreign, run, &end).await.unwrap());
+
+    // It starts once.
+    let none = Uuid::now_v7();
+    assert_eq!(
+        b.mark_started(&key, none, LONG).await.unwrap(),
+        Marked::NotClaimed
+    );
+    assert_eq!(a.mark_started(&key, run, LONG).await.unwrap(), Marked::Yes);
+    assert_eq!(
+        b.mark_started(&key, run, LONG).await.unwrap(),
+        Marked::NotClaimed
+    );
+
+    // While it goes on, the next due time is skipped, once.
+    let t1 = T0 + FIVE;
+    assert_eq!(b.due(t1, 2, 10).await.unwrap(), vec![]);
+    let busy = b.due_running(t1, 10).await.unwrap();
+    assert_eq!((busy.len(), busy[0].next_due), (1, t1));
+    assert!(!a.claim(&new_run(&busy[0], LONG)).await.unwrap());
+    let skipped = record("nightly", None, t1, "skipped");
+    let t2 = t1 + FIVE;
+    assert!(
+        !a.advance(&busy[0], t2, false, Some(&skipped))
+            .await
+            .unwrap()
+    );
+    assert!(a.advance(&busy[0], t2, true, Some(&skipped)).await.unwrap());
+    assert!(!b.advance(&busy[0], t2, true, Some(&skipped)).await.unwrap());
+    assert_eq!(b.expired(10).await.unwrap(), vec![]);
+
+    // It ends once, with its record.
+    let open = b.run(&key, run).await.unwrap().unwrap();
+    assert!(open.started && !open.expired && open.slot == T0 && open.deployment == first);
+    assert!(!b.expire(&key, &open, t1, Some(&end)).await.unwrap());
+    assert!(b.finish(&key, run, &end).await.unwrap());
+    assert!(!a.finish(&key, run, &end).await.unwrap());
+    let kept = a.take_records(1, 10).await.unwrap();
+    assert_eq!(kept.len(), 1, "one of each tenant");
+    assert_eq!((kept[0].tenant, kept[0].app), (t, apps[0]));
+    a.drop_record(other, kept[0].id).await.unwrap();
+    a.drop_record(t, kept[0].id).await.unwrap();
+    let left = b.take_records(10, 10).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        b.take_records(10, 10).await.unwrap(),
+        vec![],
+        "taken: later again"
+    );
+    b.drop_record(t, left[0].id).await.unwrap();
+    let mut both = [kept[0].record.clone(), left[0].record.clone()];
+    both.sort_by_key(|r| r.slot);
+    assert_eq!(both, [end, skipped]);
+
+    // A claim runs out before the start: no start any more, and the due time is free again.
+    let due = b.due(t2, 2, 10).await.unwrap().remove(0);
+    assert_eq!(due.next_due, t2);
+    let lapsed = new_run(&due, SHORT);
+    assert!(a.claim(&lapsed).await.unwrap());
+    ran_out().await;
+    assert_eq!(
+        a.mark_started(&key, lapsed.run, LONG).await.unwrap(),
+        Marked::NotClaimed
+    );
+    let gone = b.expired(10).await.unwrap();
+    assert_eq!(
+        (gone.len(), &gone[0].0, gone[0].1.id),
+        (1, &key, lapsed.run)
+    );
+    // Not when a newer due time is there.
+    assert!(!b.expire(&key, &gone[0].1, t2 + FIVE, None).await.unwrap());
+    assert!(b.expire(&key, &gone[0].1, t2, None).await.unwrap());
+    assert!(!a.expire(&key, &gone[0].1, t2, None).await.unwrap());
+    let again = new_run(&a.due(t2, 2, 10).await.unwrap()[0], LONG);
+    assert_eq!(again.slot, t2);
+    assert!(a.claim(&again).await.unwrap());
+
+    // A started run that runs out never goes back into the queue.
+    assert_eq!(
+        b.mark_started(&key, again.run, SHORT).await.unwrap(),
+        Marked::Yes
+    );
+    ran_out().await;
+    let lost = b.expired(10).await.unwrap().remove(0).1;
+    assert!(lost.started);
+    assert!(!a.expire(&key, &lost, t2, None).await.unwrap());
+
+    // The job is gone from the live deployment: its lost run is still found and recorded.
+    h.release(t, apps[0], &[], T0).await;
+    assert_eq!(b.expired(10).await.unwrap().len(), 1);
+    let r = record("nightly", Some(lost.id), t2, "lost");
+    assert!(a.expire(&key, &lost, t2, Some(&r)).await.unwrap());
+    assert_eq!(h.records().await, [("lost".to_owned(), t2)]);
+    assert_eq!(a.due(t2 + FIVE * 10, 2, 10).await.unwrap(), vec![]);
+
+    // A release keeps the due time of an unchanged schedule, and an old one writes nothing.
+    let old = h
+        .release(t, apps[0], &["keeps", "changes", "goes"], T0)
+        .await;
+    let next = Uuid::now_v7();
+    h.go_live(t, apps[0], next).await;
+    let jobs = [
+        sync_job("keeps", S, t2),
+        sync_job("changes", "0 * * * *", t2),
+        sync_job("new", S, t2),
+    ];
+    a.sync(t, apps[0], next, &jobs).await.unwrap();
+    if h.pool.is_some() {
+        a.sync(t, apps[0], old, &[]).await.unwrap();
+    }
+    let mut dues: Vec<_> = a
+        .due(t2, 9, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.key.job, d.next_due, d.deployment))
+        .collect();
+    dues.sort();
+    let want = [("changes", t2), ("keeps", T0), ("new", t2)].map(|(j, d)| (j.into(), d, next));
+    assert_eq!(dues, want);
+    h.release(t, apps[0], &[], T0).await;
+
+    // Fair between tenants, and at most two runs of a tenant.
+    h.release(t, apps[1], &["a", "b"], T0).await;
+    h.release(t, apps[2], &["c"], T0).await;
+    h.release(other, others, &["z"], T0 + FIVE).await;
+    let names = |d: &[DueJob]| d.iter().map(|d| d.key.job.clone()).collect::<Vec<_>>();
+    let all = a.due(t2, 2, 10).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(names(&a.due(t2, 2, 2).await.unwrap())[1], "z");
+    assert_eq!(a.due(t2, 9, 10).await.unwrap().len(), 4);
+    let mine: Vec<DueJob> = a.due(t2, 9, 10).await.unwrap();
+    let mine: Vec<&DueJob> = mine.iter().filter(|d| d.key.tenant == t).collect();
+    let (one, two) = (new_run(mine[0], LONG), new_run(mine[1], SHORT));
+    assert!(a.claim(&one).await.unwrap() && b.claim(&two).await.unwrap());
+    assert_eq!(names(&a.due(t2, 2, 10).await.unwrap()), ["z"]);
+    let third = new_run(mine[2], LONG);
+    assert!(
+        !a.claim(&third).await.unwrap(),
+        "over the runs of the tenant"
+    );
+    ran_out().await;
+    assert!(b.claim(&third).await.unwrap(), "it waited and was not lost");
+}
+
+#[tokio::test]
+async fn memory_store_conforms() {
+    let s: Arc<dyn JobStore> = Arc::new(MemoryJobStore::default());
+    let id = || NodeId(Uuid::now_v7());
+    let h = Pair {
+        a: s.clone(),
+        b: s,
+        pool: None,
+    };
+    let (t, other) = (TenantId(Uuid::now_v7()), TenantId(Uuid::now_v7()));
+    conforms(&h, t, [id(), id(), id()], other, id()).await;
+}
+
+fn pg(pool: &sqlx::PgPool) -> Pair {
+    Pair {
+        a: Arc::new(PgJobStore::new(pool.clone())),
+        b: Arc::new(PgJobStore::new(pool.clone())),
+        pool: Some(pool.clone()),
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_store_conforms(pool: sqlx::PgPool) {
+    let (t, u) = pg_tenant(&pool).await;
+    let (other, ou) = pg_tenant(&pool).await;
+    let apps = [
+        pg_app(&pool, t, u).await,
+        pg_app(&pool, t, u).await,
+        pg_app(&pool, t, u).await,
+    ];
+    let others = pg_app(&pool, other, ou).await;
+    conforms(&pg(&pool), t, apps, other, others).await;
+}
+
+/// Kimi review of R-5, finding 1: the transaction that starts a run refuses a run whose
+/// deployment was replaced, or whose app was suspended or put in the trash, after the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_starts_only_a_run_that_still_serves(pool: sqlx::PgPool) {
+    let h = pg(&pool);
+    let (t, u) = pg_tenant(&pool).await;
+    let suspend = "update typed_nodes set state = 'suspended' where tenant_id = $1 \
+                   and node_id = $2 and $3::uuid is not null";
+    let trash = "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 \
+                 and id = $2 and $3::uuid is not null";
+    let replace = "";
+    for (change, want) in [
+        (None, Marked::Yes),
+        (Some(replace), Marked::Gone),
+        (Some(suspend), Marked::Gone),
+        (Some(trash), Marked::Gone),
+    ] {
+        let app = pg_app(&pool, t, u).await;
+        h.release(t, app, &["j"], T0).await;
+        let due = h.a.due(T0, 9, 10).await.unwrap();
+        let due = due.iter().find(|d| d.key.app == app).unwrap();
+        let run = NewRun {
+            tenant_runs: 9,
+            ..new_run(due, LONG)
+        };
+        assert!(h.a.claim(&run).await.unwrap());
+        match change {
+            Some("") => h.go_live(t, app, Uuid::now_v7()).await,
+            Some(sql) => h.system(sql, t, app.0, Uuid::now_v7()).await,
+            None => {}
+        }
+        let got = h.b.mark_started(&due.key, run.run, LONG).await.unwrap();
+        assert_eq!(got, want, "{change:?}");
+    }
+}
+
+/// Kimi review of R-5, finding 6: the longest schedule that a manifest may have fits its row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_takes_the_longest_schedule(pool: sqlx::PgPool) {
+    let h = pg(&pool);
+    let (t, u) = pg_tenant(&pool).await;
+    let app = pg_app(&pool, t, u).await;
+    let deployment = Uuid::now_v7();
+    h.go_live(t, app, deployment).await;
+    let max = crate::apps::jobs::MAX_SCHEDULE_CHARS;
+    let mut schedule = "0 3 * * 1".to_owned();
+    while schedule.len() + 2 <= max {
+        schedule.push_str(",1");
+    }
+    schedule = format!("{schedule:0<max$}").replace(",10", ",1");
+    schedule.truncate(max);
+    let jobs = [sync_job("j", &schedule, T0)];
+    h.a.sync(t, app, deployment, &jobs).await.unwrap();
+    assert_eq!(h.a.due(T0, 9, 10).await.unwrap()[0].schedule, schedule);
+}
+
+/// Kimi review of R-5, finding 2: what a round costs does not grow with the jobs that are not
+/// due: the queue is read by a range of its index.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_reads_the_queue_by_its_index(pool: sqlx::PgPool) {
+    let (t, u) = pg_tenant(&pool).await;
+    let app = pg_app(&pool, t, u).await;
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "set local ruum.system = 'on'",
+        "insert into app_jobs (tenant_id, app_node_id, job, deployment_id, schedule, next_due) \
+         select a.tenant_id, a.node_id, 'j' || i, a.node_id, '0 3 * * *', \
+                '2030-01-01'::timestamptz + make_interval(mins => i) \
+         from apps a, generate_series(1, 20000) i",
+        "analyze app_jobs",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    let plan: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("explain (analyze) {DUE_SQL}")))
+            .bind(T0)
+            .bind(5i64)
+            .bind(64i64)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("app_jobs_due_idx"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    assert!(!plan.contains("rows=20000"), "{plan}");
+    let _ = app;
+}

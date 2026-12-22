@@ -1,20 +1,32 @@
-//! The shared rows of scheduled jobs (`app_jobs`, migration 0047): the lease that makes a due
-//! time start one run across all replicas. [`JobStore`] is the module border, with an in-memory
-//! store for tests and the Postgres store; one conformance suite tests both.
+//! The shared rows of scheduled jobs (`app_jobs` and `app_job_records`, migration 0047): the queue
+//! of due times, the lease that makes a due time start one run across all replicas, and the
+//! outcomes on their way to the logs. [`JobStore`] is the module border, with an in-memory store
+//! for tests and the Postgres store; one conformance suite tests both.
 //!
-//! The database clock decides every lease. Every call names its tenant and filters by it.
+//! The database clock decides every lease. A call for one app names its tenant and filters by
+//! it. The scheduler's own reads over all tenants ([`JobStore::due`], [`JobStore::due_running`],
+//! [`JobStore::expired`], [`JobStore::synced`], [`JobStore::take_records`]) run as the system, are
+//! bounded, and read by an index of just the rows they look for.
 
+use super::cron::Cron;
 use crate::error::Result;
 use crate::ids::{NodeId, TenantId};
 use crate::journal::postgres::begin_tenant;
 use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// The longest statement of a read over all tenants.
+const SYSTEM_STATEMENT_TIMEOUT: &str = "5s";
+/// How long a record waits for its next try after `tries` failed ones, at most an hour.
+const RECORD_RETRY_SECS: f64 = 60.0;
+/// A record that could not be written for this long is given up.
+const RECORD_KEEP: Duration = Duration::from_secs(24 * 3600);
 
 /// One job of an app.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -37,95 +49,156 @@ pub struct OpenRun {
     pub expired: bool,
 }
 
-/// The row of a job.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobState {
+/// A job of a live deployment ([`JobStore::sync`]).
+#[derive(Clone, Debug)]
+pub struct SyncJob {
     pub job: String,
     pub schedule: String,
-    pub last_slot: OffsetDateTime,
-    pub run: Option<OpenRun>,
+    /// The first due time of a new or changed schedule.
+    pub first_due: OffsetDateTime,
+}
+
+/// A job with a due time that nobody handled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueJob {
+    pub key: JobKey,
+    pub deployment: Uuid,
+    pub schedule: String,
+    pub next_due: OffsetDateTime,
+}
+
+/// The outcome of a due time, for the app's logs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRecord {
+    pub deployment: Uuid,
+    pub job: String,
+    pub run: Option<Uuid>,
+    /// The due time.
+    pub slot: OffsetDateTime,
+    /// `succeeded`, `failed`, `timed_out`, `no_answer`, `not_started`, `lost`, `skipped` or
+    /// `missed`.
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub status: Option<u16>,
+    pub duration_ms: Option<u64>,
+}
+
+/// A record to write into the logs ([`JobStore::take_records`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRecord {
+    pub id: Uuid,
+    pub tenant: TenantId,
+    pub app: NodeId,
+    /// When the due time ended.
+    pub at: OffsetDateTime,
+    pub record: JobRecord,
 }
 
 /// A due time to claim.
 #[derive(Clone, Debug)]
 pub struct NewRun {
-    pub key: JobKey,
-    pub schedule: String,
+    /// The job as [`JobStore::due`] gave it.
+    pub due: DueJob,
+    /// The due time the run is for (`due.next_due` or a later one).
     pub slot: OffsetDateTime,
+    /// The due time after it.
+    pub next: OffsetDateTime,
     pub run: Uuid,
-    pub deployment: Uuid,
     /// How long the claim lasts until [`JobStore::mark_started`].
     pub lease: Duration,
     /// The most runs of the tenant at a time.
     pub tenant_runs: u32,
+    /// Written with the claim (older due times that were missed).
+    pub record: Option<JobRecord>,
 }
 
-/// The answer of [`JobStore::claim`].
+/// The answer of [`JobStore::mark_started`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Claimed {
-    /// The due time is the caller's: exactly one claim of a due time gets this, except after a
-    /// claim that ran out before its run started.
+pub enum Marked {
+    /// The run may call the app: told once per run.
     Yes,
-    /// A run of the job goes on: the due time is skipped (told once per due time).
-    Skipped,
-    /// The due time was handled before.
-    Handled,
-    /// The tenant has its most runs: nothing changed, the due time can be claimed later.
-    TenantBusy,
+    /// Not claimed (any more), or it started before.
+    NotClaimed,
+    /// Its deployment is no longer live, or the app is in the trash or suspended.
+    Gone,
 }
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
-    /// The rows of the jobs of an app.
-    async fn states(&self, tenant: TenantId, app: NodeId) -> Result<Vec<JobState>>;
+    /// The clock that decides what is due.
+    async fn now(&self) -> Result<OffsetDateTime>;
 
-    /// Claims a due time (see [`Claimed`]).
-    async fn claim(&self, r: &NewRun) -> Result<Claimed>;
+    /// Which of these live deployments have their rows.
+    async fn synced(&self, live: &[(TenantId, NodeId, Uuid)]) -> Result<HashSet<Uuid>>;
 
-    /// Marks a due time as handled without a run (missed, or the app is suspended). Whether it
-    /// was new: false when it was handled before, and while a run goes on.
-    async fn pass(&self, key: &JobKey, schedule: &str, slot: OffsetDateTime) -> Result<bool>;
+    /// Makes the rows of the app those of its live deployment. A job whose schedule did not
+    /// change keeps its due time. A job that is gone keeps its row until its run ends. Nothing
+    /// changes when `deployment` is not the live one.
+    async fn sync(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        jobs: &[SyncJob],
+    ) -> Result<()>;
+
+    /// Jobs that are due at `now` and have no run, at most `limit`: every tenant's oldest first,
+    /// then its second one, and none of a tenant beyond its `tenant_runs` runs.
+    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>>;
+
+    /// Jobs that are due at `now` while they have a run, at most `limit`.
+    async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>>;
+
+    /// Claims a due time: true for exactly one caller. False when the job changed since
+    /// [`JobStore::due`], and when the tenant has its most runs (the job stays due then).
+    async fn claim(&self, r: &NewRun) -> Result<bool>;
+
+    /// Moves a due job on to `next` without a run, and keeps `record`, in one transaction. Only
+    /// when the job is as `due` says and has a run (`running`) or none. Whether it did.
+    async fn advance(
+        &self,
+        due: &DueJob,
+        next: OffsetDateTime,
+        running: bool,
+        record: Option<&JobRecord>,
+    ) -> Result<bool>;
 
     /// The open run `run` of the job.
     async fn run(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>>;
 
-    /// Marks a claimed run as started and gives it the lease `lease`. True at most once per run,
-    /// and only while its claim lasts.
-    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool>;
+    /// Marks a claimed run as started and gives it the lease `lease`, in one transaction with the
+    /// check that its deployment is live and the app is neither in the trash nor suspended
+    /// (Postgres; the in-memory store has no app rows, and the service checks just before).
+    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked>;
 
-    /// Ends the open run `run` and returns it (once).
-    async fn finish(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>>;
+    /// Ends the open run and keeps `record`, in one transaction. Whether it was open.
+    async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool>;
 
-    /// Ends the open run `run` when its lease ran out, and returns it (once).
-    async fn expire(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>>;
+    /// Runs whose lease ran out, at most `limit`, also of apps that have no live jobs any more.
+    async fn expired(&self, limit: u32) -> Result<Vec<(JobKey, OpenRun)>>;
 
-    /// Deletes the rows of the app's jobs that are not in `keep` and have no open run.
-    async fn forget(&self, tenant: TenantId, app: NodeId, keep: &[String]) -> Result<()>;
+    /// Ends a run whose lease ran out: with `record`, or (`None`, only a run that never started)
+    /// back into the queue for its due time, when no newer one is there at `now` and the job still
+    /// has the run's deployment. Whether it did.
+    async fn expire(
+        &self,
+        key: &JobKey,
+        run: &OpenRun,
+        now: OffsetDateTime,
+        record: Option<&JobRecord>,
+    ) -> Result<bool>;
+
+    /// Takes at most `limit` records to write, a few of each tenant; one that is not
+    /// [`JobStore::drop_record`]ped comes back later. Gives up records older than a day.
+    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>>;
+
+    /// Deletes a record that is written.
+    async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()>;
 }
 
-/// The decision of a claim on the locked row (both stores use it).
-fn decide(
-    last_slot: Option<OffsetDateTime>,
-    run: Option<&OpenRun>,
-    slot: OffsetDateTime,
-) -> Claimed {
-    let newer = last_slot.is_none_or(|l| slot > l);
-    match run {
-        Some(r) if !r.expired => {
-            if newer {
-                Claimed::Skipped
-            } else {
-                Claimed::Handled
-            }
-        }
-        // A started run that ran out is ended first (`expire`), so its loss is recorded.
-        Some(r) if r.started => Claimed::Handled,
-        // A claim that ran out before its run started: its due time may be claimed again.
-        Some(r) if slot >= r.slot => Claimed::Yes,
-        Some(_) => Claimed::Handled,
-        None if newer => Claimed::Yes,
-        None => Claimed::Handled,
-    }
+/// Whether the job has no due time in `(slot, now]`.
+fn newest(schedule: &str, slot: OffsetDateTime, now: OffsetDateTime) -> bool {
+    Cron::parse(schedule).is_ok_and(|c| c.last_due(slot, now).is_none())
 }
 
 // ----------------------------------------------------------------------------- in-memory store
@@ -151,167 +224,324 @@ impl MemRun {
 }
 
 struct MemJob {
+    deployment: Uuid,
     schedule: String,
-    last_slot: OffsetDateTime,
+    next_due: Option<OffsetDateTime>,
     run: Option<MemRun>,
 }
 
-/// The in-memory [`JobStore`] (one process).
 #[derive(Default)]
-pub struct MemoryJobStore {
-    rows: Mutex<HashMap<(TenantId, NodeId), BTreeMap<String, MemJob>>>,
+struct MemRows {
+    jobs: BTreeMap<JobKey, MemJob>,
+    records: Vec<(PendingRecord, tokio::time::Instant)>,
 }
 
-type MemRows = HashMap<(TenantId, NodeId), BTreeMap<String, MemJob>>;
+impl MemRows {
+    fn keep(&mut self, key: &JobKey, record: Option<&JobRecord>) {
+        if let Some(record) = record {
+            let pending = PendingRecord {
+                id: Uuid::now_v7(),
+                tenant: key.tenant,
+                app: key.app,
+                at: crate::now(),
+                record: record.clone(),
+            };
+            self.records.push((pending, tokio::time::Instant::now()));
+        }
+    }
+
+    fn running(&self, tenant: TenantId) -> usize {
+        self.jobs
+            .iter()
+            .filter(|(k, j)| {
+                k.tenant == tenant && j.run.as_ref().is_some_and(|r| !r.open().expired)
+            })
+            .count()
+    }
+
+    /// The job as `due` says, with a run or without one.
+    fn as_due(&mut self, due: &DueJob, running: bool) -> Option<&mut MemJob> {
+        self.jobs.get_mut(&due.key).filter(|j| {
+            j.next_due == Some(due.next_due)
+                && j.schedule == due.schedule
+                && j.deployment == due.deployment
+                && j.run.is_some() == running
+        })
+    }
+
+    fn clear_run(&mut self, key: &JobKey) {
+        if let Some(j) = self.jobs.get_mut(key) {
+            j.run = None;
+            if j.next_due.is_none() {
+                self.jobs.remove(key);
+            }
+        }
+    }
+
+    fn due(&self, now: OffsetDateTime, running: bool) -> Vec<DueJob> {
+        let mut all: Vec<DueJob> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.run.is_some() == running)
+            .filter_map(|(key, j)| {
+                Some(DueJob {
+                    key: key.clone(),
+                    deployment: j.deployment,
+                    schedule: j.schedule.clone(),
+                    next_due: j.next_due.filter(|d| *d <= now)?,
+                })
+            })
+            .collect();
+        all.sort_by(|a, b| (a.next_due, &a.key).cmp(&(b.next_due, &b.key)));
+        all
+    }
+}
+
+/// The in-memory [`JobStore`] (one process).
+pub struct MemoryJobStore {
+    rows: Mutex<MemRows>,
+    /// How long a record waits for its next try (tests set it shorter).
+    pub record_retry: Duration,
+}
+
+impl Default for MemoryJobStore {
+    fn default() -> Self {
+        Self {
+            rows: Mutex::default(),
+            record_retry: Duration::from_secs_f64(RECORD_RETRY_SECS),
+        }
+    }
+}
 
 impl MemoryJobStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, MemRows> {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn end(&self, key: &JobKey, run: Uuid, only_expired: bool) -> Option<OpenRun> {
-        let mut rows = self.lock();
-        let job = rows.get_mut(&(key.tenant, key.app))?.get_mut(&key.job)?;
-        let open = job.run.as_ref()?.open();
-        if open.id != run || (only_expired && !open.expired) {
-            return None;
-        }
-        job.run = None;
-        Some(open)
-    }
 }
 
 #[async_trait]
 impl JobStore for MemoryJobStore {
-    async fn states(&self, tenant: TenantId, app: NodeId) -> Result<Vec<JobState>> {
-        Ok(self
-            .lock()
-            .get(&(tenant, app))
-            .into_iter()
-            .flatten()
-            .map(|(job, j)| JobState {
-                job: job.clone(),
-                schedule: j.schedule.clone(),
-                last_slot: j.last_slot,
-                run: j.run.as_ref().map(MemRun::open),
-            })
+    async fn now(&self) -> Result<OffsetDateTime> {
+        Ok(crate::now())
+    }
+
+    async fn synced(&self, live: &[(TenantId, NodeId, Uuid)]) -> Result<HashSet<Uuid>> {
+        let rows = self.lock();
+        Ok(rows
+            .jobs
+            .iter()
+            .filter(|(k, j)| live.contains(&(k.tenant, k.app, j.deployment)))
+            .map(|(_, j)| j.deployment)
             .collect())
     }
 
-    async fn claim(&self, r: &NewRun) -> Result<Claimed> {
+    async fn sync(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        jobs: &[SyncJob],
+    ) -> Result<()> {
         let mut rows = self.lock();
-        let running = rows
-            .iter()
-            .filter(|((t, _), _)| *t == r.key.tenant)
-            .flat_map(|(_, jobs)| jobs.values())
-            .filter(|j| j.run.as_ref().is_some_and(|x| !x.open().expired))
-            .count();
-        let jobs = rows.entry((r.key.tenant, r.key.app)).or_default();
-        let old = jobs.get(&r.key.job);
-        let open = old.and_then(|j| j.run.as_ref()).map(MemRun::open);
-        let answer = decide(old.map(|j| j.last_slot), open.as_ref(), r.slot);
-        if answer == Claimed::Yes && running >= r.tenant_runs as usize {
-            return Ok(Claimed::TenantBusy);
-        }
-        match answer {
-            Claimed::Yes => {
-                jobs.insert(
-                    r.key.job.clone(),
-                    MemJob {
-                        schedule: r.schedule.clone(),
-                        last_slot: r.slot,
-                        run: Some(MemRun {
-                            id: r.run,
-                            slot: r.slot,
-                            deployment: r.deployment,
-                            started: false,
-                            until: tokio::time::Instant::now() + r.lease,
-                        }),
-                    },
-                );
+        for j in jobs {
+            let key = JobKey {
+                tenant,
+                app,
+                job: j.job.clone(),
+            };
+            let row = rows.jobs.entry(key).or_insert_with(|| MemJob {
+                deployment,
+                schedule: j.schedule.clone(),
+                next_due: None,
+                run: None,
+            });
+            if row.schedule != j.schedule || row.next_due.is_none() {
+                row.schedule = j.schedule.clone();
+                row.next_due = Some(j.first_due);
             }
-            Claimed::Skipped => {
-                if let Some(j) = jobs.get_mut(&r.key.job) {
-                    j.last_slot = r.slot;
-                    j.schedule = r.schedule.clone();
-                }
-            }
-            Claimed::Handled | Claimed::TenantBusy => {}
+            row.deployment = deployment;
         }
-        Ok(answer)
+        rows.jobs.retain(|k, row| {
+            if (k.tenant, k.app) != (tenant, app) || jobs.iter().any(|j| j.job == k.job) {
+                return true;
+            }
+            row.next_due = None;
+            row.run.is_some()
+        });
+        Ok(())
     }
 
-    async fn pass(&self, key: &JobKey, schedule: &str, slot: OffsetDateTime) -> Result<bool> {
-        let mut rows = self.lock();
-        let jobs = rows.entry((key.tenant, key.app)).or_default();
-        if let Some(j) = jobs.get_mut(&key.job) {
-            if j.run.is_some() || slot <= j.last_slot {
-                return Ok(false);
+    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>> {
+        let rows = self.lock();
+        let mut taken: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut ranked = Vec::new();
+        for d in rows.due(now, false) {
+            let n = taken.entry(d.key.tenant).or_default();
+            *n += 1;
+            if *n + rows.running(d.key.tenant) <= tenant_runs as usize {
+                ranked.push((*n, d));
             }
-            j.last_slot = slot;
-            j.schedule = schedule.to_owned();
-        } else {
-            jobs.insert(
-                key.job.clone(),
-                MemJob {
-                    schedule: schedule.to_owned(),
-                    last_slot: slot,
-                    run: None,
-                },
-            );
         }
+        ranked.sort_by_key(|(rank, d)| (*rank, d.next_due));
+        ranked.truncate(limit as usize);
+        Ok(ranked.into_iter().map(|(_, d)| d).collect())
+    }
+
+    async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>> {
+        let mut all = self.lock().due(now, true);
+        all.truncate(limit as usize);
+        Ok(all)
+    }
+
+    async fn claim(&self, r: &NewRun) -> Result<bool> {
+        let mut rows = self.lock();
+        let running = rows.running(r.due.key.tenant);
+        let Some(j) = rows.as_due(&r.due, false) else {
+            return Ok(false);
+        };
+        if running >= r.tenant_runs as usize {
+            return Ok(false);
+        }
+        j.next_due = Some(r.next);
+        j.run = Some(MemRun {
+            id: r.run,
+            slot: r.slot,
+            deployment: r.due.deployment,
+            started: false,
+            until: tokio::time::Instant::now() + r.lease,
+        });
+        rows.keep(&r.due.key, r.record.as_ref());
+        Ok(true)
+    }
+
+    async fn advance(
+        &self,
+        due: &DueJob,
+        next: OffsetDateTime,
+        running: bool,
+        record: Option<&JobRecord>,
+    ) -> Result<bool> {
+        let mut rows = self.lock();
+        let Some(j) = rows.as_due(due, running) else {
+            return Ok(false);
+        };
+        j.next_due = Some(next);
+        rows.keep(&due.key, record);
         Ok(true)
     }
 
     async fn run(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        Ok(self
-            .lock()
-            .get(&(key.tenant, key.app))
-            .and_then(|jobs| jobs.get(&key.job))
-            .and_then(|j| j.run.as_ref())
-            .map(MemRun::open)
-            .filter(|r| r.id == run))
+        let rows = self.lock();
+        let open = rows.jobs.get(key).and_then(|j| j.run.as_ref());
+        Ok(open.map(MemRun::open).filter(|r| r.id == run))
     }
 
-    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool> {
+    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked> {
         let mut rows = self.lock();
-        let Some(r) = rows
-            .get_mut(&(key.tenant, key.app))
-            .and_then(|jobs| jobs.get_mut(&key.job))
-            .and_then(|j| j.run.as_mut())
-            .filter(|r| r.id == run)
-        else {
-            return Ok(false);
+        let open = rows.jobs.get_mut(key).and_then(|j| j.run.as_mut());
+        let Some(r) = open.filter(|r| r.id == run && !r.started && !r.open().expired) else {
+            return Ok(Marked::NotClaimed);
         };
-        let open = r.open();
-        if open.started || open.expired {
-            return Ok(false);
-        }
         r.started = true;
         r.until = tokio::time::Instant::now() + lease;
+        Ok(Marked::Yes)
+    }
+
+    async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool> {
+        let mut rows = self.lock();
+        let open = rows.jobs.get(key).and_then(|j| j.run.as_ref());
+        if open.is_none_or(|r| r.id != run) {
+            return Ok(false);
+        }
+        rows.clear_run(key);
+        rows.keep(key, Some(record));
         Ok(true)
     }
 
-    async fn finish(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        Ok(self.end(key, run, false))
+    async fn expired(&self, limit: u32) -> Result<Vec<(JobKey, OpenRun)>> {
+        Ok(self
+            .lock()
+            .jobs
+            .iter()
+            .filter_map(|(k, j)| Some((k.clone(), j.run.as_ref()?.open())))
+            .filter(|(_, r)| r.expired)
+            .take(limit as usize)
+            .collect())
     }
 
-    async fn expire(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        Ok(self.end(key, run, true))
-    }
-
-    async fn forget(&self, tenant: TenantId, app: NodeId, keep: &[String]) -> Result<()> {
-        if let Some(jobs) = self.lock().get_mut(&(tenant, app)) {
-            jobs.retain(|name, j| keep.contains(name) || j.run.is_some());
+    async fn expire(
+        &self,
+        key: &JobKey,
+        run: &OpenRun,
+        now: OffsetDateTime,
+        record: Option<&JobRecord>,
+    ) -> Result<bool> {
+        let mut rows = self.lock();
+        let Some(j) = rows.jobs.get_mut(key) else {
+            return Ok(false);
+        };
+        let open = j.run.as_ref().map(MemRun::open);
+        if open.is_none_or(|r| r.id != run.id || !r.expired || r.started != run.started) {
+            return Ok(false);
         }
+        if record.is_none() {
+            let same = j.deployment == run.deployment && j.next_due.is_some();
+            if run.started || !same || !newest(&j.schedule, run.slot, now) {
+                return Ok(false);
+            }
+            j.next_due = Some(run.slot);
+        }
+        rows.clear_run(key);
+        rows.keep(key, record);
+        Ok(true)
+    }
+
+    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>> {
+        let mut rows = self.lock();
+        let now = tokio::time::Instant::now();
+        let mut taken: BTreeMap<TenantId, u32> = BTreeMap::new();
+        let mut out = Vec::new();
+        for (r, next_try) in &mut rows.records {
+            let n = taken.entry(r.tenant).or_default();
+            if *next_try <= now && *n < per_tenant && out.len() < limit as usize {
+                *n += 1;
+                *next_try = now + self.record_retry;
+                out.push(r.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()> {
+        self.lock()
+            .records
+            .retain(|(r, _)| (r.tenant, r.id) != (tenant, id));
         Ok(())
     }
 }
 
 // ----------------------------------------------------------------------------- Postgres store
 
+type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
+
 const RUN_COLUMNS: &str = "run_id, run_slot, run_deployment, started_at is not null as started, \
                            lease_until <= clock_timestamp() as expired";
+
+const CLEAR_RUN: &str = "run_id = null, run_slot = null, run_deployment = null, \
+                         started_at = null, lease_until = null, updated_at = now()";
+
+/// [`JobStore::due`]: `$1` now, `$2` the runs of a tenant, `$3` the limit.
+const DUE_SQL: &str = "with ranked as ( \
+         select tenant_id, app_node_id, job, deployment_id, schedule, next_due, \
+                row_number() over (partition by tenant_id \
+                                   order by next_due, app_node_id, job) as rank \
+         from app_jobs where next_due <= $1 and run_id is null), \
+     running as ( \
+         select tenant_id, count(*) as n from app_jobs \
+         where run_id is not null and lease_until > clock_timestamp() group by tenant_id) \
+     select r.* from ranked r left join running u on u.tenant_id = r.tenant_id \
+     where r.rank + coalesce(u.n, 0) <= $2 \
+     order by r.rank, r.next_due, r.tenant_id limit $3";
 
 fn run_of(row: &PgRow) -> Result<Option<OpenRun>> {
     let Some(id) = row.try_get::<Option<Uuid>, _>("run_id")? else {
@@ -326,6 +556,71 @@ fn run_of(row: &PgRow) -> Result<Option<OpenRun>> {
     }))
 }
 
+fn key_of(row: &PgRow) -> Result<JobKey> {
+    Ok(JobKey {
+        tenant: row.try_get("tenant_id")?,
+        app: row.try_get("app_node_id")?,
+        job: row.try_get("job")?,
+    })
+}
+
+fn due_of(row: &PgRow) -> Result<DueJob> {
+    Ok(DueJob {
+        key: key_of(row)?,
+        deployment: row.try_get("deployment_id")?,
+        schedule: row.try_get("schedule")?,
+        next_due: row.try_get("next_due")?,
+    })
+}
+
+/// Keeps a record in the caller's transaction.
+async fn keep(tx: &mut Tx, key: &JobKey, record: Option<&JobRecord>) -> Result<()> {
+    let Some(r) = record else {
+        return Ok(());
+    };
+    sqlx::query(
+        "insert into app_job_records (tenant_id, id, app_node_id, deployment_id, job, run_id, \
+                due, outcome, reason, status, duration_ms) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(key.tenant)
+    .bind(Uuid::now_v7())
+    .bind(key.app)
+    .bind(r.deployment)
+    .bind(&key.job)
+    .bind(r.run)
+    .bind(r.slot)
+    .bind(&r.outcome)
+    .bind(&r.reason)
+    .bind(r.status.map(i32::from))
+    .bind(r.duration_ms.map(|d| i64::try_from(d).unwrap_or(i64::MAX)))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Ends the run of a locked row; the row of a job that is gone goes too.
+async fn clear_run(tx: &mut Tx, key: &JobKey) -> Result<()> {
+    sqlx::query(
+        "delete from app_jobs where tenant_id = $1 and app_node_id = $2 and job = $3 \
+         and next_due is null",
+    )
+    .bind(key.tenant)
+    .bind(key.app)
+    .bind(&key.job)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update app_jobs set {CLEAR_RUN} where tenant_id = $1 and app_node_id = $2 and job = $3"
+    )))
+    .bind(key.tenant)
+    .bind(key.app)
+    .bind(&key.job)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// The Postgres [`JobStore`].
 #[derive(Clone, Debug)]
 pub struct PgJobStore {
@@ -337,166 +632,204 @@ impl PgJobStore {
         Self { pool }
     }
 
-    async fn end(&self, key: &JobKey, run: Uuid, only_expired: bool) -> Result<Option<OpenRun>> {
-        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {RUN_COLUMNS} from app_jobs \
-             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 for update"
-        )))
-        .bind(key.tenant)
-        .bind(key.app)
-        .bind(&key.job)
-        .bind(run)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let open = match &row {
-            Some(r) => run_of(r)?,
-            None => None,
-        };
-        let Some(open) = open.filter(|r| r.expired || !only_expired) else {
-            return Ok(None);
-        };
+    /// A transaction over all tenants, with a bound on each statement.
+    async fn system(&self) -> Result<Tx> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "update app_jobs set run_id = null, run_slot = null, run_deployment = null, \
-                    started_at = null, lease_until = null, updated_at = now() \
-             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4",
+            "select set_config('ruum.system', 'on', true), \
+                    set_config('statement_timeout', $1, true)",
         )
-        .bind(key.tenant)
-        .bind(key.app)
-        .bind(&key.job)
-        .bind(run)
+        .bind(SYSTEM_STATEMENT_TIMEOUT)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        Ok(Some(open))
+        Ok(tx)
     }
 }
 
 #[async_trait]
 impl JobStore for PgJobStore {
-    async fn states(&self, tenant: TenantId, app: NodeId) -> Result<Vec<JobState>> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select job, schedule, last_slot, {RUN_COLUMNS} from app_jobs \
-             where tenant_id = $1 and app_node_id = $2 order by job"
-        )))
-        .bind(tenant)
-        .bind(app)
+    async fn now(&self) -> Result<OffsetDateTime> {
+        Ok(sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn synced(&self, live: &[(TenantId, NodeId, Uuid)]) -> Result<HashSet<Uuid>> {
+        let mut tx = self.system().await?;
+        let found: Vec<Uuid> = sqlx::query_scalar(
+            "select distinct l.dep from unnest($1::uuid[], $2::uuid[], $3::uuid[]) \
+                    as l (tenant, app, dep) \
+             join app_jobs j on j.tenant_id = l.tenant and j.app_node_id = l.app \
+                  and j.deployment_id = l.dep",
+        )
+        .bind(live.iter().map(|l| l.0.0).collect::<Vec<_>>())
+        .bind(live.iter().map(|l| l.1.0).collect::<Vec<_>>())
+        .bind(live.iter().map(|l| l.2).collect::<Vec<_>>())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|r| {
-                Ok(JobState {
-                    job: r.try_get("job")?,
-                    schedule: r.try_get("schedule")?,
-                    last_slot: r.try_get("last_slot")?,
-                    run: run_of(r)?,
-                })
-            })
-            .collect()
+        Ok(found.into_iter().collect())
     }
 
-    async fn claim(&self, r: &NewRun) -> Result<Claimed> {
-        let mut tx = begin_tenant(&self.pool, r.key.tenant).await?;
-        // The claims of one tenant take turns, so the count of its runs below is exact.
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended('app-jobs:' || $1::text, 0))")
-            .bind(r.key.tenant)
-            .execute(&mut *tx)
-            .await?;
-        // A first claim makes the row; its last due time is one that no schedule has.
-        sqlx::query(
-            "insert into app_jobs (tenant_id, app_node_id, job, schedule, last_slot) \
-             values ($1, $2, $3, $4, to_timestamp(0)) \
-             on conflict (tenant_id, app_node_id, job) do nothing",
+    async fn sync(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        jobs: &[SyncJob],
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The lock keeps a release out until the rows are written, so an older deployment never
+        // writes over a newer one.
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "select live_deployment_id from apps where tenant_id = $1 and node_id = $2 for share",
         )
-        .bind(r.key.tenant)
-        .bind(r.key.app)
-        .bind(&r.key.job)
-        .bind(&r.schedule)
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        if live != Some(deployment) {
+            return Ok(());
+        }
+        let names: Vec<String> = jobs.iter().map(|j| j.job.clone()).collect();
+        sqlx::query(
+            "delete from app_jobs where tenant_id = $1 and app_node_id = $2 \
+             and job <> all($3) and run_id is null",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(&names)
         .execute(&mut *tx)
         .await?;
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select last_slot, {RUN_COLUMNS} from app_jobs \
-             where tenant_id = $1 and app_node_id = $2 and job = $3 for update"
-        )))
-        .bind(r.key.tenant)
-        .bind(r.key.app)
-        .bind(&r.key.job)
-        .fetch_one(&mut *tx)
+        sqlx::query(
+            "update app_jobs set next_due = null, updated_at = now() \
+             where tenant_id = $1 and app_node_id = $2 and job <> all($3)",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(&names)
+        .execute(&mut *tx)
         .await?;
-        let answer = decide(
-            Some(row.try_get("last_slot")?),
-            run_of(&row)?.as_ref(),
-            r.slot,
-        );
-        match answer {
-            Claimed::Yes => {
-                let running: i64 = sqlx::query_scalar(
-                    "select count(*) from app_jobs where tenant_id = $1 and run_id is not null \
-                     and lease_until > clock_timestamp()",
-                )
-                .bind(r.key.tenant)
-                .fetch_one(&mut *tx)
-                .await?;
-                if running >= i64::from(r.tenant_runs) {
-                    return Ok(Claimed::TenantBusy); // rolls back
-                }
-                sqlx::query(
-                    "update app_jobs set schedule = $4, last_slot = $5, run_id = $6, \
-                            run_slot = $5, run_deployment = $7, started_at = null, \
-                            lease_until = clock_timestamp() + make_interval(secs => $8), \
-                            updated_at = now() \
-                     where tenant_id = $1 and app_node_id = $2 and job = $3",
-                )
-                .bind(r.key.tenant)
-                .bind(r.key.app)
-                .bind(&r.key.job)
-                .bind(&r.schedule)
-                .bind(r.slot)
-                .bind(r.run)
-                .bind(r.deployment)
-                .bind(r.lease.as_secs_f64())
-                .execute(&mut *tx)
-                .await?;
-            }
-            Claimed::Skipped => {
-                sqlx::query(
-                    "update app_jobs set schedule = $4, last_slot = $5, updated_at = now() \
-                     where tenant_id = $1 and app_node_id = $2 and job = $3",
-                )
-                .bind(r.key.tenant)
-                .bind(r.key.app)
-                .bind(&r.key.job)
-                .bind(&r.schedule)
-                .bind(r.slot)
-                .execute(&mut *tx)
-                .await?;
-            }
-            Claimed::Handled | Claimed::TenantBusy => return Ok(answer),
+        for j in jobs {
+            sqlx::query(
+                "insert into app_jobs (tenant_id, app_node_id, job, deployment_id, schedule, \
+                        next_due) values ($1, $2, $3, $4, $5, $6) \
+                 on conflict (tenant_id, app_node_id, job) do update \
+                 set deployment_id = excluded.deployment_id, schedule = excluded.schedule, \
+                     next_due = case when app_jobs.schedule = excluded.schedule \
+                         then coalesce(app_jobs.next_due, excluded.next_due) \
+                         else excluded.next_due end, \
+                     updated_at = now()",
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(&j.job)
+            .bind(deployment)
+            .bind(&j.schedule)
+            .bind(j.first_due)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
-        Ok(answer)
+        Ok(())
     }
 
-    async fn pass(&self, key: &JobKey, schedule: &str, slot: OffsetDateTime) -> Result<bool> {
+    async fn due(&self, now: OffsetDateTime, tenant_runs: u32, limit: u32) -> Result<Vec<DueJob>> {
+        let mut tx = self.system().await?;
+        let rows = sqlx::query(DUE_SQL)
+            .bind(now)
+            .bind(i64::from(tenant_runs))
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.iter().map(due_of).collect()
+    }
+
+    async fn due_running(&self, now: OffsetDateTime, limit: u32) -> Result<Vec<DueJob>> {
+        let mut tx = self.system().await?;
+        let rows = sqlx::query(
+            "select tenant_id, app_node_id, job, deployment_id, schedule, next_due \
+             from app_jobs where next_due <= $1 and run_id is not null order by next_due limit $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(due_of).collect()
+    }
+
+    async fn claim(&self, r: &NewRun) -> Result<bool> {
+        let key = &r.due.key;
         let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        // The claims of one tenant take turns, so the count of its runs is exact.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('app-jobs:' || $1::text, 0))")
+            .bind(key.tenant)
+            .execute(&mut *tx)
+            .await?;
+        // The update checks the row it locks again, so of many claims of a due time one changes it.
         let done = sqlx::query(
-            "insert into app_jobs (tenant_id, app_node_id, job, schedule, last_slot) \
-             values ($1, $2, $3, $4, $5) \
-             on conflict (tenant_id, app_node_id, job) do update \
-             set schedule = excluded.schedule, last_slot = excluded.last_slot, updated_at = now() \
-             where app_jobs.run_id is null and app_jobs.last_slot < excluded.last_slot",
+            "update app_jobs set next_due = $7, run_id = $8, run_slot = $9, \
+                    run_deployment = deployment_id, started_at = null, \
+                    lease_until = clock_timestamp() + make_interval(secs => $10), \
+                    updated_at = now() \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and deployment_id = $4 \
+               and schedule = $5 and next_due = $6 and run_id is null \
+               and (select count(*) from app_jobs r where r.tenant_id = $1 \
+                    and r.run_id is not null and r.lease_until > clock_timestamp()) < $11",
         )
         .bind(key.tenant)
         .bind(key.app)
         .bind(&key.job)
-        .bind(schedule)
-        .bind(slot)
+        .bind(r.due.deployment)
+        .bind(&r.due.schedule)
+        .bind(r.due.next_due)
+        .bind(r.next)
+        .bind(r.run)
+        .bind(r.slot)
+        .bind(r.lease.as_secs_f64())
+        .bind(i64::from(r.tenant_runs))
         .execute(&mut *tx)
         .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        keep(&mut tx, key, r.record.as_ref()).await?;
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        Ok(true)
+    }
+
+    async fn advance(
+        &self,
+        due: &DueJob,
+        next: OffsetDateTime,
+        running: bool,
+        record: Option<&JobRecord>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, due.key.tenant).await?;
+        let done = sqlx::query(
+            "update app_jobs set next_due = $7, updated_at = now() \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and deployment_id = $4 \
+               and schedule = $5 and next_due = $6 and (run_id is not null) = $8",
+        )
+        .bind(due.key.tenant)
+        .bind(due.key.app)
+        .bind(&due.key.job)
+        .bind(due.deployment)
+        .bind(&due.schedule)
+        .bind(due.next_due)
+        .bind(next)
+        .bind(running)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        keep(&mut tx, &due.key, record).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn run(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
@@ -518,14 +851,45 @@ impl JobStore for PgJobStore {
         }
     }
 
-    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<bool> {
+    async fn mark_started(&self, key: &JobKey, run: Uuid, lease: Duration) -> Result<Marked> {
         let mut tx = begin_tenant(&self.pool, key.tenant).await?;
-        let done = sqlx::query(
+        // The locks order this start against a release, a move to the trash and a suspension:
+        // after one of them has committed, no run of the old state starts.
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "select a.live_deployment_id from apps a \
+             join nodes n on n.tenant_id = a.tenant_id and n.id = a.node_id \
+             join typed_nodes t on t.tenant_id = a.tenant_id and t.node_id = a.node_id \
+             where a.tenant_id = $1 and a.node_id = $2 and n.trashed_at is null \
+               and t.state not in ('suspended', 'deleted', 'failed') \
+             for share of a, n, t",
+        )
+        .bind(key.tenant)
+        .bind(key.app)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let row: Option<Uuid> = sqlx::query_scalar(
+            "select run_deployment from app_jobs \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 \
+               and started_at is null and lease_until > clock_timestamp() for update",
+        )
+        .bind(key.tenant)
+        .bind(key.app)
+        .bind(&key.job)
+        .bind(run)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(deployment) = row else {
+            return Ok(Marked::NotClaimed);
+        };
+        if live != Some(deployment) {
+            return Ok(Marked::Gone);
+        }
+        sqlx::query(
             "update app_jobs set started_at = clock_timestamp(), \
                     lease_until = clock_timestamp() + make_interval(secs => $5), \
                     updated_at = now() \
-             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 \
-               and started_at is null and lease_until > clock_timestamp()",
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4",
         )
         .bind(key.tenant)
         .bind(key.app)
@@ -535,239 +899,166 @@ impl JobStore for PgJobStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        Ok(Marked::Yes)
     }
 
-    async fn finish(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        self.end(key, run, false).await
-    }
-
-    async fn expire(&self, key: &JobKey, run: Uuid) -> Result<Option<OpenRun>> {
-        self.end(key, run, true).await
-    }
-
-    async fn forget(&self, tenant: TenantId, app: NodeId, keep: &[String]) -> Result<()> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        sqlx::query(
-            "delete from app_jobs where tenant_id = $1 and app_node_id = $2 \
-             and not (job = any($3)) and run_id is null",
+    async fn finish(&self, key: &JobKey, run: Uuid, record: &JobRecord) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let open: Option<Uuid> = sqlx::query_scalar(
+            "select run_id from app_jobs \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 for update",
         )
-        .bind(tenant)
-        .bind(app)
-        .bind(keep)
+        .bind(key.tenant)
+        .bind(key.app)
+        .bind(&key.job)
+        .bind(run)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_none() {
+            return Ok(false);
+        }
+        clear_run(&mut tx, key).await?;
+        keep(&mut tx, key, Some(record)).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn expired(&self, limit: u32) -> Result<Vec<(JobKey, OpenRun)>> {
+        let mut tx = self.system().await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select tenant_id, app_node_id, job, {RUN_COLUMNS} from app_jobs \
+             where run_id is not null and lease_until <= clock_timestamp() \
+             order by lease_until limit $1"
+        )))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            if let Some(run) = run_of(r)? {
+                out.push((key_of(r)?, run));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn expire(
+        &self,
+        key: &JobKey,
+        run: &OpenRun,
+        now: OffsetDateTime,
+        record: Option<&JobRecord>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, key.tenant).await?;
+        let row = sqlx::query(
+            "select schedule, next_due is not null and deployment_id = run_deployment as same \
+             from app_jobs \
+             where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id = $4 \
+               and lease_until <= clock_timestamp() and (started_at is not null) = $5 for update",
+        )
+        .bind(key.tenant)
+        .bind(key.app)
+        .bind(&key.job)
+        .bind(run.id)
+        .bind(run.started)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if record.is_none() {
+            let same: bool = row.try_get("same")?;
+            let schedule: String = row.try_get("schedule")?;
+            if run.started || !same || !newest(&schedule, run.slot, now) {
+                return Ok(false);
+            }
+            sqlx::query(
+                "update app_jobs set next_due = $4 \
+                 where tenant_id = $1 and app_node_id = $2 and job = $3",
+            )
+            .bind(key.tenant)
+            .bind(key.app)
+            .bind(&key.job)
+            .bind(run.slot)
+            .execute(&mut *tx)
+            .await?;
+        }
+        clear_run(&mut tx, key).await?;
+        keep(&mut tx, key, record).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn take_records(&self, per_tenant: u32, limit: u32) -> Result<Vec<PendingRecord>> {
+        let mut tx = self.system().await?;
+        sqlx::query(
+            "delete from app_job_records \
+             where created_at < clock_timestamp() - make_interval(secs => $1)",
+        )
+        .bind(RECORD_KEEP.as_secs_f64())
         .execute(&mut *tx)
         .await?;
+        let rows = sqlx::query(
+            "with ranked as ( \
+                 select tenant_id, id, next_try, row_number() over ( \
+                        partition by tenant_id order by next_try, id) as rank \
+                 from app_job_records where next_try <= clock_timestamp()), \
+             picked as ( \
+                 select r.tenant_id, r.id from app_job_records r \
+                 join ranked k on k.tenant_id = r.tenant_id and k.id = r.id \
+                 where k.rank <= $1 and r.next_try <= clock_timestamp() \
+                 order by k.rank, k.next_try limit $2 for update of r skip locked) \
+             update app_job_records r set tries = r.tries + 1, \
+                    next_try = clock_timestamp() \
+                        + make_interval(secs => least(3600, $3 * power(2, least(r.tries, 6)))) \
+             from picked p where r.tenant_id = p.tenant_id and r.id = p.id \
+             returning r.*",
+        )
+        .bind(i64::from(per_tenant))
+        .bind(i64::from(limit))
+        .bind(RECORD_RETRY_SECS)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(PendingRecord {
+                    id: r.try_get("id")?,
+                    tenant: r.try_get("tenant_id")?,
+                    app: r.try_get("app_node_id")?,
+                    at: r.try_get("created_at")?,
+                    record: JobRecord {
+                        deployment: r.try_get("deployment_id")?,
+                        job: r.try_get("job")?,
+                        run: r.try_get("run_id")?,
+                        slot: r.try_get("due")?,
+                        outcome: r.try_get("outcome")?,
+                        reason: r.try_get("reason")?,
+                        status: r
+                            .try_get::<Option<i32>, _>("status")?
+                            .and_then(|s| u16::try_from(s).ok()),
+                        duration_ms: r
+                            .try_get::<Option<i64>, _>("duration_ms")?
+                            .and_then(|d| u64::try_from(d).ok()),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    async fn drop_record(&self, tenant: TenantId, id: Uuid) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query("delete from app_job_records where tenant_id = $1 and id = $2")
+            .bind(tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use time::macros::datetime;
-
-    const S: &str = "*/5 * * * *";
-    const T0: OffsetDateTime = datetime!(2026-12-22 10:00 UTC);
-    const T1: OffsetDateTime = datetime!(2026-12-22 10:05 UTC);
-    const T2: OffsetDateTime = datetime!(2026-12-22 10:10 UTC);
-    const LONG: Duration = Duration::from_secs(600);
-    const SHORT: Duration = Duration::from_millis(50);
-
-    fn new_run(key: &JobKey, slot: OffsetDateTime, lease: Duration) -> NewRun {
-        NewRun {
-            key: key.clone(),
-            schedule: S.into(),
-            slot,
-            run: Uuid::now_v7(),
-            deployment: Uuid::now_v7(),
-            lease,
-            tenant_runs: 2,
-        }
-    }
-
-    async fn ran_out() {
-        tokio::time::sleep(SHORT * 3).await;
-    }
-
-    /// `a` and `b`: two replicas over the same rows. `apps`: three apps of one tenant.
-    /// `other`: a tenant that does not have these apps.
-    async fn conforms(
-        a: Arc<dyn JobStore>,
-        b: Arc<dyn JobStore>,
-        t: TenantId,
-        apps: [NodeId; 3],
-        other: TenantId,
-    ) {
-        let key = |app: usize, job: &str| JobKey {
-            tenant: t,
-            app: apps[app],
-            job: job.into(),
-        };
-        let k = key(0, "nightly");
-        assert_eq!(a.states(t, k.app).await.unwrap(), vec![]);
-
-        // Many claims of one due time by two replicas: one gets it.
-        let mut tasks = Vec::new();
-        for i in 0..16 {
-            let (s, r) = (
-                if i % 2 == 0 { a.clone() } else { b.clone() },
-                new_run(&k, T0, LONG),
-            );
-            tasks.push(tokio::spawn(
-                async move { (r.run, s.claim(&r).await.unwrap()) },
-            ));
-        }
-        let mut won = Vec::new();
-        for x in tasks {
-            match x.await.unwrap() {
-                (id, Claimed::Yes) => won.push(id),
-                (_, answer) => assert_eq!(answer, Claimed::Handled),
-            }
-        }
-        assert_eq!(won.len(), 1);
-        let run = won[0];
-
-        // Another tenant sees and changes nothing of it.
-        let foreign = JobKey {
-            tenant: other,
-            ..k.clone()
-        };
-        assert_eq!(b.states(other, k.app).await.unwrap(), vec![]);
-        assert_eq!(b.run(&foreign, run).await.unwrap(), None);
-        assert!(!b.mark_started(&foreign, run, LONG).await.unwrap());
-        assert_eq!(b.finish(&foreign, run).await.unwrap(), None);
-
-        // It starts once.
-        assert!(!b.mark_started(&k, Uuid::now_v7(), LONG).await.unwrap());
-        assert!(a.mark_started(&k, run, LONG).await.unwrap());
-        assert!(!b.mark_started(&k, run, LONG).await.unwrap());
-
-        // While it goes on, the next due time is skipped, once.
-        assert_eq!(
-            b.claim(&new_run(&k, T1, LONG)).await.unwrap(),
-            Claimed::Skipped
-        );
-        assert_eq!(
-            a.claim(&new_run(&k, T1, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-        assert!(!a.pass(&k, S, T2).await.unwrap());
-        assert_eq!(a.expire(&k, run).await.unwrap(), None);
-
-        // It ends once; the skipped due time does not come back, the next one starts.
-        let ended = b.finish(&k, run).await.unwrap().unwrap();
-        assert!(ended.started && !ended.expired && ended.slot == T0 && ended.id == run);
-        assert_eq!(a.finish(&k, run).await.unwrap(), None);
-        assert_eq!(
-            a.claim(&new_run(&k, T1, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-        let r = new_run(&k, T2, SHORT);
-        assert_eq!(a.claim(&r).await.unwrap(), Claimed::Yes);
-
-        // The claim runs out before the start: no start any more, and the due time is free.
-        ran_out().await;
-        assert!(!a.mark_started(&k, r.run, LONG).await.unwrap());
-        assert_eq!(
-            b.claim(&new_run(&k, T1, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-        let again = new_run(&k, T2, LONG);
-        assert_eq!(b.claim(&again).await.unwrap(), Claimed::Yes);
-        assert_eq!(
-            a.finish(&k, r.run).await.unwrap(),
-            None,
-            "the old claim ends nothing"
-        );
-
-        // A started run that runs out is never started again: it is ended, then the job goes on.
-        assert!(b.mark_started(&k, again.run, SHORT).await.unwrap());
-        ran_out().await;
-        assert!(!b.mark_started(&k, again.run, LONG).await.unwrap());
-        let next = T2 + time::Duration::minutes(5);
-        assert_eq!(
-            a.claim(&new_run(&k, next, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-        let state = a.states(t, k.app).await.unwrap().remove(0);
-        assert_eq!((state.job.as_str(), state.last_slot), ("nightly", T2));
-        assert!(state.run.is_some_and(|r| r.expired && r.started));
-        let lost = a.expire(&k, again.run).await.unwrap().unwrap();
-        assert!(lost.started && lost.expired);
-        assert_eq!(b.expire(&k, again.run).await.unwrap(), None);
-        assert_eq!(
-            a.claim(&new_run(&k, T2, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-
-        // Passed due times are told once.
-        assert!(a.pass(&k, S, next).await.unwrap());
-        assert!(!b.pass(&k, S, next).await.unwrap());
-        assert!(b.pass(&key(1, "first"), S, T0).await.unwrap());
-        assert_eq!(
-            a.claim(&new_run(&k, next, LONG)).await.unwrap(),
-            Claimed::Handled
-        );
-
-        // At most two runs of the tenant; a third waits and is not lost.
-        let one = new_run(&key(1, "a"), T0, LONG);
-        let two = new_run(&key(1, "b"), T0, SHORT);
-        let three = new_run(&key(2, "c"), T0, LONG);
-        assert_eq!(a.claim(&one).await.unwrap(), Claimed::Yes);
-        assert_eq!(b.claim(&two).await.unwrap(), Claimed::Yes);
-        assert_eq!(a.claim(&three).await.unwrap(), Claimed::TenantBusy);
-        ran_out().await;
-        assert_eq!(b.claim(&three).await.unwrap(), Claimed::Yes);
-
-        // Forgotten jobs keep their open runs.
-        a.forget(t, apps[1], &["b".into()]).await.unwrap();
-        let left: Vec<String> = a
-            .states(t, apps[1])
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.job)
-            .collect();
-        assert_eq!(left, ["a", "b"]);
-        a.finish(&one.key, one.run).await.unwrap().unwrap();
-        a.forget(t, apps[1], &[]).await.unwrap();
-        let left: Vec<String> = a
-            .states(t, apps[1])
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.job)
-            .collect();
-        assert_eq!(left, ["b"]);
-    }
-
-    #[tokio::test]
-    async fn memory_store_conforms() {
-        let s: Arc<dyn JobStore> = Arc::new(MemoryJobStore::default());
-        let id = || NodeId(Uuid::now_v7());
-        conforms(
-            s.clone(),
-            s,
-            TenantId(Uuid::now_v7()),
-            [id(), id(), id()],
-            TenantId(Uuid::now_v7()),
-        )
-        .await;
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn postgres_store_conforms(pool: sqlx::PgPool) {
-        use crate::apps::roles::conformance::tests::{pg_app, pg_tenant};
-        let (t, u) = pg_tenant(&pool).await;
-        let (other, _) = pg_tenant(&pool).await;
-        let apps = [
-            pg_app(&pool, t, u).await,
-            pg_app(&pool, t, u).await,
-            pg_app(&pool, t, u).await,
-        ];
-        let replica = || Arc::new(PgJobStore::new(pool.clone()));
-        conforms(replica(), replica(), t, apps, other).await;
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

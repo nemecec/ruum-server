@@ -158,6 +158,26 @@ impl Cron {
         None
     }
 
+    /// The first due time after `t`.
+    pub fn next_after(&self, t: OffsetDateTime) -> Option<OffsetDateTime> {
+        let t = t.to_offset(time::UtcOffset::UTC);
+        let mut day = t.date();
+        for _ in 0..EVER_DAYS {
+            if self.day_matches(day) {
+                let start = day.with_time(Time::MIDNIGHT).assume_utc();
+                let mut dues = self
+                    .minutes
+                    .iter()
+                    .map(|m| start + Duration::minutes(i64::from(*m)));
+                if let Some(due) = dues.find(|d| *d > t) {
+                    return Some(due);
+                }
+            }
+            day = day.next_day()?;
+        }
+        None
+    }
+
     /// The shortest time between two due times of the schedule, in minutes, as if every day
     /// matched.
     pub fn shortest_gap_minutes(&self) -> u16 {
@@ -217,6 +237,22 @@ mod tests {
             due("0 10 * * *", long_ago, shifted),
             Some(datetime!(2026-12-22 10:00 UTC))
         );
+    }
+
+    #[test]
+    fn the_next_due_time() {
+        let now = datetime!(2026-12-22 10:07:31 UTC);
+        for (s, want) in [
+            ("*/5 * * * *", datetime!(2026-12-22 10:10 UTC)),
+            ("7 10 * * *", datetime!(2026-12-23 10:07 UTC)),
+            ("0 0 1 * *", datetime!(2027-01-01 0:00 UTC)),
+            ("0 0 29 2 *", datetime!(2028-02-29 0:00 UTC)),
+        ] {
+            let c = Cron::parse(s).unwrap();
+            assert_eq!(c.next_after(now), Some(want), "{s}");
+            assert_eq!(c.last_due(now, want), Some(want), "{s}");
+            assert!(c.next_after(want).unwrap() > want, "{s}");
+        }
     }
 
     #[test]
