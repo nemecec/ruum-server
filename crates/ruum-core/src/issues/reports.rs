@@ -442,6 +442,21 @@ impl RawCopy for MemoryRawCopy {
     }
 }
 
+/// Whether the stored choices of a report remove a field.
+fn removes_a_field(choices: &Value) -> bool {
+    choices.as_object().is_some_and(|m| {
+        m.values()
+            .any(|c| c.as_str() == Some(FieldChoice::Remove.as_str()))
+    })
+}
+
+/// Whether a report places no hold: the reporter removed a field, and all fields of a person's
+/// visit and day have one key, so a hold for another field would keep the removed value longer
+/// than without a report (review T-5, PV-4). The other fields can be allowed while the key lives.
+fn holds_no_key(removes: bool, records: &[RecordId]) -> bool {
+    removes && !records.is_empty()
+}
+
 /// Computes a hold deadline that never exceeds 30 days from `created_at` (matching the check
 /// constraint on `issue_reports.raw_copy_hold_until` in migration 0011).
 pub fn capped_hold_until(
@@ -691,8 +706,14 @@ impl IssueService {
             _ => None,
         };
         if let Some(until) = until {
-            held = true;
-            let exists = match rc.hold(&raw, Some(until)).await {
+            // The shared key of a removed value gets no hold, not even a short one.
+            let hold = if holds_no_key(removes, &req.raw_records) {
+                Ok(())
+            } else {
+                held = true;
+                rc.hold(&raw, Some(until)).await
+            };
+            let exists = match hold {
                 Ok(()) => rc.exists(&raw).await,
                 Err(e) => Err(e),
             };
@@ -814,10 +835,10 @@ impl IssueService {
         })
     }
 
-    /// Until when a report of `created_at` may hold its raw copies: 30 days, but when the
-    /// reporter removed a field (`removes`), only as long as the copies live without a report.
-    /// All fields of a visit's day have one key, so a longer hold for another field would keep
-    /// the removed value too (review T-5, PV-4). `None`: that time is over.
+    /// Until when a report of `created_at` shows its raw copies as there: 30 days, the time of
+    /// the hold. A report that holds no key ([`holds_no_key`]) shows the time that the copies
+    /// have without a report, by today's setting of the app; when a key goes earlier, the sync
+    /// of the report ends the shown time. `None`: that time is over.
     #[allow(clippy::too_many_arguments)]
     async fn hold_end(
         &self,
@@ -830,7 +851,7 @@ impl IssueService {
         now: OffsetDateTime,
     ) -> Result<Option<OffsetDateTime>> {
         let mut until = capped_hold_until(created_at, None);
-        if removes && !records.is_empty() {
+        if holds_no_key(removes, records) {
             let days = s
                 .apps
                 .store()
@@ -947,10 +968,7 @@ impl IssueService {
             if now < cap {
                 let hold_until = match report_raw_copy(tenant, app_id, &report) {
                     Some(raw) if self.raw_copy(s).exists(&raw).await? => {
-                        let removes = report.choices.as_object().is_some_and(|m| {
-                            m.values()
-                                .any(|c| c.as_str() == Some(FieldChoice::Remove.as_str()))
-                        });
+                        let removes = removes_a_field(&report.choices);
                         self.hold_end(
                             s,
                             tenant,
@@ -990,7 +1008,8 @@ impl IssueService {
             report.raw_copy_hold_until.filter(|t| *t > now)
         };
         let rc = self.raw_copy(s);
-        rc.hold(&raw, until).await?;
+        let hold = until.filter(|_| !holds_no_key(removes_a_field(&report.choices), &raw.records));
+        rc.hold(&raw, hold).await?;
         // An open issue whose raw copy is gone (its close released the hold and the base
         // retention had passed before the reopen's hold landed: the close did happen, and O-3b
         // never revives a key) shows no hold; reveal requests already answer `raw_copy_gone`.

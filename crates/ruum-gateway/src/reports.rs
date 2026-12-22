@@ -1505,8 +1505,14 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
             return store_failed(e);
         }
     }
+    let mut wire = visit_wire(gw, &visit).await;
+    if records.is_none() {
+        // A page that does not say which values the reporter saw gives none of them away, also
+        // to a core of the previous release, which does not ask.
+        wire.records.clear();
+    }
     let report = AppReportWire {
-        visit: visit_wire(gw, &visit).await,
+        visit: wire,
         description,
         context,
         choices,
