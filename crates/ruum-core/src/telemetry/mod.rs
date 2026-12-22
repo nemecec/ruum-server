@@ -131,15 +131,22 @@ pub const ATTR_CALLER_APP: &str = "ruum.caller_app";
 pub const ATTR_API: &str = "ruum.api";
 /// The granted scopes of an app-to-app API call, comma-separated (card B-3b + G-3).
 pub const ATTR_SCOPES: &str = "ruum.scopes";
-/// The pairwise user subject for the called app when delegated (card B-3b + G-3).
+/// That an app-to-app API call acted for a person ([`ON_BEHALF_OF_PERSON`]; card B-3b + G-3).
+/// Never who: the audit record of the hop names the person, and a pairwise subject here would
+/// tell whoever reads both which subject is which person (card PRIV-1, finding PV-7). Rows of
+/// earlier releases hold the subject; no read answer shows it (`query::log_view`).
 pub const ATTR_ON_BEHALF_OF: &str = "ruum.on_behalf_of";
+/// The one value of [`ATTR_ON_BEHALF_OF`].
+pub const ON_BEHALF_OF_PERSON: &str = "person";
 /// The delegation chain of apps, comma-separated (card B-3b + G-3).
 pub const ATTR_CHAIN: &str = "ruum.chain";
 /// The final HTTP status of an app-to-app call through the internal gateway (card G-3c): the
 /// called app's, or the gateway's own `502`/`504`.
 pub const ATTR_STATUS: &str = "ruum.status";
 /// The call ID of an app-to-app call through the internal gateway (card G-3d): the `jti` of
-/// the call's ticket, also `data.call` of the hop's audit record, so the two link.
+/// the call's ticket, also `data.call` of the hop's audit record, so the two link. The link is
+/// for operators, who read the store: no read answer for people with `edit` on the app shows it
+/// (card PRIV-1, finding PV-7).
 pub const ATTR_CALL: &str = "ruum.call";
 
 // ---------------------------------------------------------------------------- classes

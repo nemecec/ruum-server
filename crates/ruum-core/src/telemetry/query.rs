@@ -402,13 +402,54 @@ pub fn render_message(template: &str, fields: &[StoredAttribute]) -> String {
     out
 }
 
+/// The platform's own fields (`ruum.*`) that a log answer shows. The pipeline drops reserved
+/// fields of app records, so only records that the platform made have any. A field that is not
+/// named here stays in the store: `ruum.call` links a call to its audit record, which names the
+/// person, so it is for operators only (card PRIV-1, finding PV-7). The last six are the fields of
+/// a job's record (card R-5).
+const SHOWN_PLATFORM_FIELDS: &[&str] = &[
+    super::ATTR_ACTOR,
+    super::ATTR_CALLER_APP,
+    super::ATTR_API,
+    super::ATTR_SCOPES,
+    super::ATTR_ON_BEHALF_OF,
+    super::ATTR_CHAIN,
+    super::ATTR_STATUS,
+    "ruum.job",
+    "ruum.run",
+    "ruum.due",
+    "ruum.outcome",
+    "ruum.reason",
+    "ruum.duration_ms",
+];
+
+/// The value of a record's field as a log answer shows it, or `None` when it shows none
+/// ([`SHOWN_PLATFORM_FIELDS`]). A row of an earlier release holds the person's pairwise subject in
+/// `ruum.on_behalf_of`: the answer says only that there was a person.
+fn shown_field(a: &StoredAttribute) -> Option<StoredValue> {
+    if !classify::is_reserved(&a.key) {
+        return Some(a.value.clone());
+    }
+    if a.key == super::ATTR_ON_BEHALF_OF {
+        return Some(StoredValue::Text(super::ON_BEHALF_OF_PERSON.to_owned()));
+    }
+    SHOWN_PLATFORM_FIELDS
+        .contains(&a.key.as_str())
+        .then(|| a.value.clone())
+}
+
 pub(super) fn log_view(r: &StoredLog) -> LogView {
     let mut fields = BTreeMap::new();
-    for a in r.fields.iter().chain(
-        r.attributes
-            .iter()
-            .filter(|a| !classify::is_reserved(&a.key)),
-    ) {
+    for a in &r.fields {
+        if let Some(value) = shown_field(a) {
+            fields.entry(a.key.clone()).or_insert(value);
+        }
+    }
+    for a in r
+        .attributes
+        .iter()
+        .filter(|a| !classify::is_reserved(&a.key))
+    {
         fields
             .entry(a.key.clone())
             .or_insert_with(|| a.value.clone());
@@ -1062,8 +1103,10 @@ impl TelemetryService {
     /// Records an authenticated app-to-app API call in the called app's telemetry store with the
     /// calling app as actor (card B-3b + G-3; design 9.10).
     ///
-    /// Never carries any credential, secret, or raw platform user ID: `on_behalf_of` is already
-    /// the pairwise subject for the called app.
+    /// Never carries any credential, secret or user ID. `delegated` says that the calling app
+    /// acts for a person; the row does not say who, also not as the pairwise subject (card
+    /// PRIV-1, finding PV-7): the hop's audit record names the person, and the two together
+    /// would tell every editor of the app which subject is which person.
     ///
     /// The bytes are metered to the called app first (`Meter::TelemetryBytes`, design 21.5: no
     /// stored telemetry without usage), as the ingest pipeline does: when the meter refuses (a
@@ -1085,7 +1128,7 @@ impl TelemetryService {
         caller_principal: uuid::Uuid,
         api: &str,
         scopes: &[String],
-        on_behalf_of: Option<&str>,
+        delegated: bool,
         chain: &[String],
         via: &str,
         status: Option<u16>,
@@ -1105,8 +1148,11 @@ impl TelemetryService {
             StoredAttribute::text(super::ATTR_API, api),
             StoredAttribute::text(super::ATTR_SCOPES, scopes.join(",")),
         ];
-        if let Some(obo) = on_behalf_of {
-            fields.push(StoredAttribute::text(super::ATTR_ON_BEHALF_OF, obo));
+        if delegated {
+            fields.push(StoredAttribute::text(
+                super::ATTR_ON_BEHALF_OF,
+                super::ON_BEHALF_OF_PERSON,
+            ));
         }
         if !chain.is_empty() {
             fields.push(StoredAttribute::text(super::ATTR_CHAIN, chain.join(",")));
