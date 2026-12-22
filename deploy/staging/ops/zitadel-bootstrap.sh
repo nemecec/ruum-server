@@ -78,8 +78,9 @@ idp_id() {
     zapi POST /admin/v1/idps/templates/_search | jq -r '.result[0]?.id // empty'
 }
 
-# zapi_change METHOD PATH: like zapi for an update of what exists. Zitadel can answer a change that
-# changes nothing with an error ("has not been changed"): that is success. Every other error
+# zapi_change METHOD PATH: like zapi for an update of what exists. Zitadel 4.19.5 answers an update
+# that changes nothing with 200 (tried for the Google provider); other versions and settings answer
+# "has not been changed", which is success too. Every other error
 # stops the script (OPS-4); the answer is not printed, only its status and code.
 zapi_change() {
   local answer status body
