@@ -1908,7 +1908,7 @@
     "report.records.forAllMixed": "Different choices per field",
     "report.records.label": "Records of this visit",
     "report.records.loading": "Checking records of your visit",
-    "report.records.noPersonal": "Ruum found {total, plural, one {# record} other {# records}} of your visit. None of them has a field or text that may hold personal details.",
+    "report.records.noPersonal": "Ruum found {total, plural, one {# record} other {# records}} of your visit. None of them has a field or free text that Ruum treats as personal.",
     "report.records.none": "Ruum found no records of this visit.",
     "report.records.notKeptReason": "{app} doesn't keep original values, so Ruum can only use a stand-in or remove them.",
     "report.records.ownVisit": "Only records of your own visit are attached. They can hold details of other people whose data you worked with, and “Share as it is” shows those to the team too.",

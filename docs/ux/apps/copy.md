@@ -336,7 +336,7 @@ Calm tone. No Ruum words beyond the name "Ruum".
 | Part 2 | What Ruum attaches / Check what Ruum attaches before you send. Remove what you don't want to share. |
 | Screenshot | Screenshot / Draw or blur / Remove / Screenshot removed. [Put it back] / Add a screenshot (without C-28: Paste an image, choose a file, or capture this tab.) |
 | Details | Details / Page */hours* · *Firefox 133* · *1280 × 800* · version *7* |
-| Records | Records of this visit / Ruum found *14* records of your visit. *3* of them may hold personal details. / Ruum found *14* records of your visit. None of them has a field or text that may hold personal details. / Ruum found no records of this visit. |
+| Records | Records of this visit / Ruum found *14* records of your visit. *3* of them may hold personal details. / Ruum found *14* records of your visit. None of them has a field or free text that Ruum treats as personal. / Ruum found no records of this visit. |
 | Records, for all | Do this for all: |
 | Choices | Share as it is / Use a stand-in / Remove |
 | Choice help | Share as it is: the team sees your value. / Use a stand-in: the team sees a code instead, the same code each time. / Remove: this report keeps nothing of the value, and nobody can ask you for it later. The app's own logs don't change: until they expire, they keep stand-ins for the details that Ruum recognised. |
