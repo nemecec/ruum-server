@@ -79,17 +79,28 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # mutations share the long runs of `databases::query`; the other databases mutations share only
 # two single tests of `postgres_mask::engine_tests` with them. Issues, templates, publication and
 # providers share no test run with the rest of "rest" (that shard keeps the testkit suites).
+# Times of run 51062665767 (2026-12-22, run 41, whole jobs): rest was cut off at 5 hours with 102 of
+# its 103 mutations done, apps 2 h 52 min (54), runtime 2 h 34 min (85), databases 2 h 17 min (47),
+# telemetry 2 h 16 min (56). Run 42 adds 126 mutations, so four shards are split (backlog T-475):
+# usage (the metering and the jobs of run 41: 42 mutations, about 1 h 40 min) leaves rest, public
+# goes to databases-query (both run `databases::query`) and reports to issues; apps-heal,
+# runtime-api and telemetry-scrub are new. **A card that adds more than about 10 mutations with a
+# new prefix gives them a shard here.**
 shards="
 databases=databases
-databases-query=databases-query
+databases-query=databases-query public
 apps=apps
+apps-heal=apps-heal apps-sandbox
 apps-binding=apps-binding
 apps-roles=apps-roles apps-static
 dbengine=dbengine gateway egress
 runtime=runtime
+runtime-api=runtime-api runtime-internal runtime-held
 telemetry=telemetry
+telemetry-scrub=telemetry-scrub telemetry-matcher telemetry-classes
 core=privacy feed authz agents email csrf
-issues=issues templates publication providers
+issues=issues templates publication providers reports
+usage=usage jobs
 rest=
 "
 
