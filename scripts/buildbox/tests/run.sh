@@ -239,6 +239,18 @@ grep -q "is gone; nothing started" "$FAKE/slow-out" && ok "the server sees that 
 [[ ! -e "$BOXHOME/started" ]] && ok "a call that ends while the server prepares starts nothing later" || bad "the command started after its caller was gone"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "... and the name is free again" || bad "the name is still taken"
 
+# Interrupted right when the command starts: it is stopped.
+sed 's#^    setsid bash -c .$#    touch "$HOME/starting"; sleep 1.5\n&#' "$TMP/box/run.sh" >"$TMP/box/slow.sh"
+rm -f "$BOXHOME/started"; touch "$FAKE/slow"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/slow.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60' >"$TMP/client.out" 2>&1 &
+client=$!
+until_file "$BOXHOME/starting" || bad "control: the slow start did not run"
+kill -TERM "$client" 2>/dev/null; pkill -KILL -P "$client" 2>/dev/null; wait "$client" 2>/dev/null
+rm -f "$FAKE/slow"
+until_file "$BOXHOME/started" && ok "control: the command had started" || bad "control: the command did not start"
+for _ in $(seq 1 50); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
+has "$(box "$K" --status 2>&1)" "ended 143" "a call that ends right when its command starts stops it"
+
 echo "== what a run leaves in Docker"
 rm -f "$FAKE"/container.* "$FAKE"/network.* "$FAKE"/volume.*
 printf 'run=\nname=pg-other\nagent=agent\n' >"$FAKE/container.pg-other"

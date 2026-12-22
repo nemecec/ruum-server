@@ -1155,6 +1155,7 @@ async fn network(c: &Ctx, r: &mut Report) {
             ),
             ("OpenBao (ruum-openbao-1)", "ruum-openbao-1", 8200),
             ("Mailpit SMTP (ruum-mailpit-1)", "ruum-mailpit-1", 1025),
+            ("Mailpit web UI (ruum-mailpit-1)", "ruum-mailpit-1", 8025),
             ("Garage S3 (ruum-garage-1)", "ruum-garage-1", 3900),
         ] {
             let ip = container_ip(cont, Some("ruum_default"));
