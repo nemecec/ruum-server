@@ -22,7 +22,7 @@ use ruum_runtime::kube::{LaunchRefusal, RecordKey};
 use ruum_runtime::{EgressNetwork, EgressRegistry};
 use ruum_runtime::{KubeConfig, KubeDriver, SharedService, repository};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2972,7 +2972,7 @@ async fn bounds_too_low_for_the_instance_caps_are_refused() {
 /// Review of I620-G, required change 2: a launch whose record write the API server refused
 /// with a status that writes nothing (`503`) releases its ledger claim, so the supervisor's next
 /// ask gets the launch; one whose write may have gone through (`500`) keeps the claim, and the
-/// pod gets no launch again.
+/// pod gets no launch again: it is told so at once (card SANDBOX-2), so its run ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_write_that_surely_failed_does_not_burn_the_launch() {
     let w = world(false).await;
@@ -3002,18 +3002,34 @@ async fn a_launch_write_that_surely_failed_does_not_burn_the_launch() {
                 Instant::now() < deadline,
                 "{code}: the launch write was not tried"
             );
-            assert_eq!(
-                d.supervisor_launch(&tok, ip).await.unwrap_err(),
-                LaunchRefusal::NotReady,
-                "{code}"
-            );
+            let refusal = d.supervisor_launch(&tok, ip).await.unwrap_err();
+            let tried = w.fake.fail_config_map_put_once.lock().unwrap().is_none();
+            let want = if tried && !launches_after {
+                LaunchRefusal::Forbidden
+            } else {
+                LaunchRefusal::NotReady
+            };
+            assert_eq!(refusal, want, "{code}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let next = launch_when_ready(&d, &tok, ip).await;
         if launches_after {
+            let next = launch_when_ready(&d, &tok, ip).await;
             assert!(next.is_ok(), "{code}: the launch was burnt: {next:?}");
         } else {
-            assert_eq!(next.unwrap_err(), LaunchRefusal::Forbidden, "{code}");
+            // While the claim is young enough to be in work: ask again; then refused. Never
+            // launched.
+            let deadline = Instant::now() + Duration::from_secs(40);
+            loop {
+                match d.supervisor_launch(&tok, ip).await.unwrap_err() {
+                    LaunchRefusal::NotReady if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    last => {
+                        assert_eq!(last, LaunchRefusal::Forbidden, "{code}");
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -3804,6 +3820,7 @@ async fn a_launch_whose_caller_went_away_gives_its_claim_back() {
 #[derive(Default)]
 struct HangingClaims {
     marks: ruum_runtime::kube::ledger::MemoryLedger,
+    claims: AtomicUsize,
     released: AtomicBool,
 }
 
@@ -3821,7 +3838,15 @@ impl ruum_runtime::kube::ledger::SealLedger for HangingClaims {
         _: &ruum_runtime::kube::ledger::RecordRef,
         _: &str,
     ) -> Result<bool, RuntimeError> {
+        self.claims.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
+    }
+    async fn claim_age(
+        &self,
+        _: &ruum_runtime::kube::ledger::RecordRef,
+        _: &str,
+    ) -> Result<Option<Duration>, RuntimeError> {
+        Ok(None)
     }
     async fn release(
         &self,
@@ -3856,6 +3881,214 @@ async fn a_ledger_that_hangs_does_not_hold_a_launch() {
     assert!(
         !ledger.released.load(Ordering::SeqCst),
         "a claim that is not known was released: it can be another request's"
+    );
+}
+
+/// Independent Kimi review of SANDBOX-2, finding 1: launches that hang (here at the ledger) stay
+/// within their tenant's share of the places, so another tenant's launch still gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_tenants_slow_launches_leave_places_for_the_others() {
+    let mut w = world(false).await;
+    w.cfg.launches_at_once = 2;
+    w.cfg.tenant_launches_at_once = 1;
+    w.cfg.unknown_launches_at_once = 1;
+    let ledger = Arc::new(HangingClaims::default());
+    let d = w.driver_with(w.cfg.clone(), ledger.clone());
+    let a = identity();
+    let a2 = WorkloadIdentity {
+        tenant: a.tenant,
+        ..identity()
+    };
+    let mut pods = Vec::new();
+    for id in [a, a2, identity()] {
+        w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+        let s = d.start(w.service(id, None)).await.unwrap();
+        let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+        wait_pod_ip(&w, &pod_n).await;
+        pods.push(w.pod_token(&pod_n));
+    }
+    let hang = |n: usize| {
+        let (d, (tok, ip)) = (d.clone(), pods[n].clone());
+        tokio::spawn(async move { launch_when_ready(&d, &tok, ip).await })
+    };
+    let claims = |n: usize| {
+        let ledger = ledger.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ledger.claims.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < deadline, "launch {n} did not get a place");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let first = hang(0);
+    claims(1).await;
+    // The same tenant again: its share is taken.
+    let (tok, ip) = &pods[1];
+    let again = tokio::time::timeout(Duration::from_secs(5), launch_when_ready(&d, tok, *ip))
+        .await
+        .expect("a launch past its tenant's share went on");
+    assert_eq!(again.unwrap_err(), LaunchRefusal::TooMany);
+    // Another tenant has a place.
+    let other = hang(2);
+    claims(2).await;
+    first.abort();
+    other.abort();
+}
+
+/// A ledger whose releases wait until the test lets them go (a slow database).
+#[derive(Default)]
+struct SlowReleases {
+    inner: ruum_runtime::kube::ledger::MemoryLedger,
+    entered: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+    /// Every claim looks this much older.
+    older: Mutex<Duration>,
+}
+
+#[async_trait]
+impl ruum_runtime::kube::ledger::SealLedger for SlowReleases {
+    async fn observe(
+        &self,
+        r: &ruum_runtime::kube::ledger::RecordRef,
+        generation: u64,
+    ) -> Result<bool, RuntimeError> {
+        self.inner.observe(r, generation).await
+    }
+    async fn claim_launch(
+        &self,
+        r: &ruum_runtime::kube::ledger::RecordRef,
+        pod_uid: &str,
+    ) -> Result<bool, RuntimeError> {
+        self.inner.claim_launch(r, pod_uid).await
+    }
+    async fn claim_age(
+        &self,
+        r: &ruum_runtime::kube::ledger::RecordRef,
+        pod_uid: &str,
+    ) -> Result<Option<Duration>, RuntimeError> {
+        let older = *self.older.lock().unwrap();
+        Ok(self.inner.claim_age(r, pod_uid).await?.map(|a| a + older))
+    }
+    async fn release(
+        &self,
+        r: &ruum_runtime::kube::ledger::RecordRef,
+        pod_uid: &str,
+    ) -> Result<(), RuntimeError> {
+        self.entered.notify_one();
+        self.go.notified().await;
+        self.inner.release(r, pod_uid).await
+    }
+    async fn forget(&self, r: &ruum_runtime::kube::ledger::RecordRef) -> Result<(), RuntimeError> {
+        self.inner.forget(r).await
+    }
+}
+
+/// Independent Kimi review of SANDBOX-2, finding 3: a launch whose write surely failed gives its
+/// claim back slowly, and the supervisor asks again meanwhile, at another replica. It is told to
+/// ask again (`503`), not refused for ever, and gets the launch after the release. A claim that is
+/// too old to be in work is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_while_a_claim_is_given_back_is_told_to_ask_again() {
+    let w = world(false).await;
+    let ledger = Arc::new(SlowReleases::default());
+    let one = w.driver_with(w.cfg.clone(), ledger.clone());
+    let two = w.driver_with(w.cfg.clone(), ledger.clone());
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = one.start(w.service(identity(), None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    // The first seal is written; from here the next sealed write is the launch's.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !w.record(s.id)["data"]["record"]
+        .as_str()
+        .is_some_and(|t| t.contains("\"sealed\":\"v1."))
+    {
+        assert!(Instant::now() < deadline, "the run was not sealed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    *w.fake.fail_config_map_put_once.lock().unwrap() = Some(503);
+    let first = {
+        let (d, tok) = (one.clone(), tok.clone());
+        tokio::spawn(async move { launch_when_ready(&d, &tok, ip).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), ledger.entered.notified())
+        .await
+        .expect("no claim was given back");
+    first.abort();
+    for d in [&two, &one] {
+        assert_eq!(
+            d.supervisor_launch(&tok, ip).await.unwrap_err(),
+            LaunchRefusal::NotReady,
+            "a retry while the claim is given back"
+        );
+    }
+    // Too old to be in work: final.
+    *ledger.older.lock().unwrap() = Duration::from_secs(60);
+    assert_eq!(
+        two.supervisor_launch(&tok, ip).await.unwrap_err(),
+        LaunchRefusal::Forbidden,
+        "an old claim"
+    );
+    *ledger.older.lock().unwrap() = Duration::ZERO;
+    ledger.go.notify_one();
+    assert!(
+        launch_when_ready(&two, &tok, ip).await.is_ok(),
+        "the launch after the release"
+    );
+}
+
+/// Independent Kimi review of SANDBOX-2, finding 5: the sweep finds pods by the extra labels of its
+/// process. A pod made with other ones gets no new token, as before the seal held the pod: it
+/// would run on, and nothing would end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pod_with_other_extra_labels_gets_no_token() {
+    let w = world(false).await;
+    let shared: Arc<dyn ruum_runtime::kube::ledger::SealLedger> =
+        Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
+    let old = w.driver_with(w.cfg.clone(), shared.clone());
+    let s = old.start(w.service(identity(), None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let mut cfg = w.cfg.clone();
+    cfg.extra_labels = BTreeMap::from([("ruum.test".into(), "other".into())]);
+    let new = w.driver_with(cfg, shared);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    assert!(old.supervisor_token(&tok, ip, Some(&key)).await.is_ok());
+    assert_eq!(
+        new.supervisor_token(&tok, ip, Some(&key))
+            .await
+            .unwrap_err(),
+        LaunchRefusal::Forbidden
+    );
+}
+
+/// Independent Kimi review of SANDBOX-2, finding 6: the copy of the pod in the seal repeats the
+/// plain environment. An instance whose record fits its ConfigMap only without the copy (it
+/// started before this card) still starts, launches, sleeps and wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_without_room_for_the_copy_of_its_pod_still_starts_and_wakes() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let mut spec = w.service(id, Some(Duration::from_secs(1)));
+    // 480 KiB of plain values: in the record once, and in the copy (a third larger as base64).
+    spec.env = (0..30)
+        .map(|i| EnvVar::plain(format!("P{i}"), "p".repeat(16 * 1024)))
+        .collect();
+    let s = d.start(spec).await.expect("a start without the copy");
+    assert_eq!(
+        wait_launched(&w, &ruum_runtime::kube::pod_name(s.id, 1)).await,
+        200
+    );
+    wait_running(&d, id.tenant, s.id).await;
+    wait_state(&d, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+    d.wake(id.tenant, s.id).await.expect("the wake");
+    assert_eq!(
+        wait_launched(&w, &ruum_runtime::kube::pod_name(s.id, 2)).await,
+        200
     );
 }
 
@@ -3914,6 +4147,45 @@ async fn an_exit_of_a_pod_being_deleted_is_not_the_apps() {
     match d.status(id.tenant, s.id).await.unwrap().state {
         InstanceState::Exited(e) => assert_eq!(e.reason, ExitReason::Killed),
         other => panic!("the state is {}", other.name()),
+    }
+}
+
+/// Independent Kimi review of SANDBOX-2, finding 2: an app that crashed before the delete of its
+/// pod came is a crash, also when nobody looked in between; an end after the delete, or in the
+/// same second, is the platform's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_before_the_delete_of_its_pod_stays_a_crash() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    // The delete came 20 s ago, with 30 s of grace.
+    let gone = time::OffsetDateTime::now_utc().unix_timestamp() + 10;
+    let at = |t: i64| {
+        time::OffsetDateTime::from_unix_timestamp(t)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    for (after_the_delete, want) in [
+        (-5, ExitReason::Completed),
+        (0, ExitReason::Killed),
+        (3, ExitReason::Killed),
+    ] {
+        let id = identity();
+        let s = d.start(w.service(id, None)).await.unwrap();
+        let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+        assert_eq!(wait_launched(&w, &pod_n).await, 200);
+        w.fake.edit_pod(NS, &pod_n, |p| {
+            p["metadata"]["deletionTimestamp"] = serde_json::json!(at(gone));
+            p["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(30);
+            p["status"]["phase"] = serde_json::json!("Failed");
+            p["status"]["containerStatuses"] = serde_json::json!([{ "name": "app", "ready": false,
+                "state": { "terminated": { "exitCode": 1, "reason": "Error",
+                    "finishedAt": at(gone - 30 + after_the_delete) } } }]);
+        });
+        match d.status(id.tenant, s.id).await.unwrap().state {
+            InstanceState::Exited(e) => assert_eq!(e.reason, want, "{after_the_delete} s"),
+            other => panic!("the state is {}", other.name()),
+        }
     }
 }
 
@@ -4000,6 +4272,30 @@ async fn the_log_follower_of_a_waiting_pod_asks_less_and_less() {
         .count();
     // At 0, 0.1, 0.3, 0.7, 1.5 and 3.1 s; a fixed pause of 100 ms asks about 30 times.
     assert!((2..=6).contains(&asked), "{asked} log requests in 3 s");
+}
+
+/// Backlog T-106: the API server answers `404` to the first log requests of a pod that exists. The
+/// follower asks again, and the line of the run still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_that_is_not_found_at_first_is_still_followed() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    w.fake.log_gone.store(2, Ordering::SeqCst);
+    let id = identity();
+    let s = d
+        .start(w.spec(id, &[Step::Print("boot".into()), Step::Serve]))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = d.logs(id.tenant, s.id, None, 100).await.unwrap();
+        if lines.iter().any(|l| l.text.contains("boot")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the line never came: {lines:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.fake.log_gone_answers.load(Ordering::SeqCst), 2);
 }
 
 // ------------------------------------------------------------------- RT-TOKEN

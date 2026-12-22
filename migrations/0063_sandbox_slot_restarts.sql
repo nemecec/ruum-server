@@ -19,7 +19,8 @@
 -- deploy its replicas keep an ended instance as before (they answer `crashed`), and a replica of
 -- this release replaces it. If the release rolls back, the columns are ignored.
 --
--- Numbered 0063: the open branches use 0051 to 0062. The integration gives the final number.
+-- The number 0063 is provisional (another open branch uses it too): the integration gives the
+-- final one.
 
 alter table sandbox_slots
     add column restart_count integer not null default 0 check (restart_count >= 0),
