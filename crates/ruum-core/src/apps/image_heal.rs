@@ -38,8 +38,8 @@
 //!
 //! The row of `app_image_heals` ([`crate::apps::store::ImageHeal`]) is the claim and the audit
 //! record of each rebuild ([`AppStore::begin_image_heal`]): at most one rebuild of a deployment
-//! runs at a time on all server replicas (a claim of [`HEAL_LEASE`]; a crashed server's rebuild
-//! is taken over after it); a tenant begins at most [`HEALS_PER_WINDOW`] rebuilds per
+//! runs at a time on all server replicas (a claim of [`HEAL_LEASE`], renewed while it runs; a
+//! crashed server's rebuild is taken over after it, and a rebuild that lost its claim stops); a tenant begins at most [`HEALS_PER_WINDOW`] rebuilds per
 //! [`HEAL_WINDOW`], of which the sweep and releases use at most [`BACKGROUND_SHARE`] (a request
 //! of a visitor always finds room for the live app); a failed rebuild of a deployment waits
 //! [`HEAL_RETRY_AFTER`] before the next. A rebuild also holds a build slot of the workspace
@@ -94,10 +94,10 @@ pub const BACKGROUND_SHARE: u32 = 5;
 /// How long after a failed rebuild of a deployment the next one may begin.
 pub const HEAL_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// How long a rebuild holds its claim: longer than the wait for a build slot, the build's
-/// timeout and the push (the defaults: 2 + 10 minutes), so a rebuild never loses its claim
-/// while it runs; after it another server may take over a crashed server's rebuild.
-pub const HEAL_LEASE: Duration = Duration::from_secs(45 * 60);
+/// How long a rebuild holds its claim without a renewal ([`AppService::hold_claim`] renews it
+/// while the rebuild runs, however long a push takes); after it another server may take over a
+/// crashed server's rebuild, and the purge of the app no longer waits for it.
+pub const HEAL_LEASE: Duration = Duration::from_secs(15 * 60);
 
 /// The bounds of every rebuild ([`AppStore::begin_image_heal`]).
 pub fn heal_bound() -> HealBound {
@@ -477,7 +477,17 @@ impl AppService {
             }
         }
         let _running = Running(&self.heals, key);
-        let outcome = self.rebuild(&row, &heal).await;
+        // Without its claim the rebuild stops (its build and its push are dropped), before the
+        // claim can run out and a purge or a takeover goes on without it.
+        let outcome = tokio::select! {
+            o = self.rebuild(&row, &heal) => o,
+            () = self.hold_claim(&heal, HEAL_LEASE) => HealOutcome::Failed {
+                reason: "claim_lost",
+            },
+        };
+        if !matches!(outcome, HealOutcome::Done { .. }) {
+            self.drop_image_of_gone_release(&row).await;
+        }
         let (state, digest, reason) = match &outcome {
             HealOutcome::Done { digest } => (HealState::Done, Some(digest.as_str()), None),
             HealOutcome::Failed { reason } => (HealState::Failed, None, Some(*reason)),
@@ -503,6 +513,58 @@ impl AppService {
             }
         }
         outcome
+    }
+
+    /// Renews the claim of `heal` while the rebuild runs. Returns when the claim is lost: the
+    /// store says so (it ran out, was taken over, or the app or the tenant is gone with its
+    /// rows), or no renewal succeeded for two thirds of `lease`. The last third is the time in
+    /// which a request the dropped rebuild had sent can still reach the registry.
+    pub(super) async fn hold_claim(&self, heal: &ImageHeal, lease: Duration) {
+        let mut renewed = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(lease / 5).await;
+            let asked = tokio::time::Instant::now();
+            let renewal =
+                self.deps
+                    .store
+                    .renew_image_heal(heal.tenant_id, heal.id, heal.claim_token, lease);
+            // Every renewal ends at the deadline: a stalled store never keeps the work going.
+            match tokio::time::timeout_at(renewed + lease * 2 / 3, renewal).await {
+                Ok(Ok(true)) => renewed = asked,
+                Ok(Ok(false)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "ruum::apps", tenant = %heal.tenant_id,
+                        heal = %heal.id, error = %e,
+                        "the claim of a rebuild of a lost app image could not be renewed");
+                }
+            }
+        }
+    }
+
+    /// Deletes what a rebuild that did not end well may have pushed for a release that is gone
+    /// (its app was purged or its tenant deleted meanwhile).
+    async fn drop_image_of_gone_release(&self, row: &DeploymentRow) {
+        let found = self
+            .deps
+            .store
+            .get_deployment(row.tenant_id, row.app_node_id, row.id)
+            .await;
+        if !matches!(found, Ok(None)) {
+            return;
+        }
+        if let (Ok(Some(digest)), Some(images)) =
+            (self.release_tagged_image(row).await, self.images())
+        {
+            let repo = ImageRepo {
+                tenant: row.tenant_id,
+                app: row.app_node_id,
+            };
+            if let Err(e) = images.registry.delete(repo, &digest).await {
+                tracing::error!(target: "ruum::apps", tenant = %row.tenant_id,
+                    app = %row.app_node_id, deployment = %row.id, error = %e,
+                    "the rebuilt image of a release that is gone could not be deleted");
+            }
+        }
     }
 
     /// Ends the rebuild under its claim; false when the claim was lost (another server took
@@ -669,7 +731,7 @@ impl AppService {
         match self
             .deps
             .store
-            .replace_image_digest(tenant, row.id, &heal.old_digest, digest.as_str())
+            .replace_image_digest(heal, digest.as_str())
             .await
         {
             Ok(true) => HealOutcome::Done {

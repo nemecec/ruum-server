@@ -4260,11 +4260,6 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
             .unwrap(),
         HealBegin::Changed
     );
-    assert!(
-        !s.replace_image_digest(a, p.id, &digest(4), &digest(5))
-            .await
-            .unwrap()
-    );
     // The first begin starts; a second finds it running.
     let HealBegin::Started(first) = s
         .begin_image_heal(a, n, dep, HealTrigger::Start, &digest(1), bound, 3)
@@ -4277,6 +4272,23 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
     assert!(s.image_heal_running(a, n).await.unwrap());
     assert!(!s.image_heal_running(b, n).await.unwrap());
     assert!(!s.image_heal_running(a, NodeId::new()).await.unwrap());
+    // Only its claim renews it.
+    let hour = std::time::Duration::from_secs(3600);
+    assert!(
+        s.renew_image_heal(a, first.id, first.claim_token, hour)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.renew_image_heal(a, first.id, Uuid::now_v7(), hour)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.renew_image_heal(b, first.id, first.claim_token, hour)
+            .await
+            .unwrap()
+    );
     assert_eq!(first.trigger, HealTrigger::Start);
     assert_eq!(first.old_digest, digest(1));
     assert_eq!(
@@ -4361,8 +4373,19 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
     // Its claim (lease zero) ran out: it no longer holds a purge; the next begin takes over and
     // records it abandoned.
     assert!(!s.image_heal_running(a, n).await.unwrap());
+    // It is never revived, and its rebuild moves no release any more.
+    assert!(
+        !s.renew_image_heal(a, second.id, second.claim_token, hour)
+            .await
+            .unwrap()
+    );
+    assert!(!s.replace_image_digest(&second, &digest(3)).await.unwrap());
+    let live_claim = HealBound {
+        lease: hour,
+        ..no_wait
+    };
     let HealBegin::Started(third) = s
-        .begin_image_heal(a, n, dep, HealTrigger::Sweep, &digest(1), no_wait, 3)
+        .begin_image_heal(a, n, dep, HealTrigger::Sweep, &digest(1), live_claim, 3)
         .await
         .unwrap()
     else {
@@ -4425,7 +4448,25 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
             .unwrap()
             .is_empty()
     );
-    // Done: the release moves from the old digest to the new one, once.
+    // Done: the release moves from the old digest to the new one, once, and only by the
+    // rebuild that holds the claim.
+    assert!(
+        s.replace_image_digest(&third, "sha256:nothex")
+            .await
+            .is_err()
+    );
+    assert!(!s.replace_image_digest(&second, &digest(3)).await.unwrap());
+    let other_tenant = ImageHeal {
+        tenant_id: b,
+        ..third.clone()
+    };
+    assert!(
+        !s.replace_image_digest(&other_tenant, &digest(3))
+            .await
+            .unwrap()
+    );
+    assert!(s.replace_image_digest(&third, &digest(3)).await.unwrap());
+    assert!(!s.replace_image_digest(&third, &digest(3)).await.unwrap());
     assert!(
         s.end_image_heal(
             a,
@@ -4438,21 +4479,6 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
         .await
         .unwrap()
     );
-    assert!(
-        !s.replace_image_digest(b, dep, &digest(1), &digest(3))
-            .await
-            .unwrap()
-    );
-    assert!(
-        s.replace_image_digest(a, dep, &digest(1), &digest(3))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !s.replace_image_digest(a, dep, &digest(1), &digest(3))
-            .await
-            .unwrap()
-    );
     assert_eq!(
         s.get_deployment(a, n, dep)
             .await
@@ -4460,11 +4486,6 @@ pub(crate) async fn image_heals_begin_once_within_their_bound(h: &dyn Harness) {
             .unwrap()
             .image_digest,
         Some(digest(3))
-    );
-    assert!(
-        s.replace_image_digest(a, dep, &digest(3), "sha256:nothex")
-            .await
-            .is_err()
     );
     // The old digest is no longer named: a late trigger changes nothing.
     assert_eq!(

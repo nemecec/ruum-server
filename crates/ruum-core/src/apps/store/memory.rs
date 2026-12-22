@@ -2687,17 +2687,44 @@ impl AppStore for MemoryAppStore {
         }))
     }
 
-    async fn replace_image_digest(
+    async fn renew_image_heal(
         &self,
         tenant: TenantId,
-        deployment: Uuid,
-        old: &str,
-        new: &str,
+        id: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
     ) -> Result<bool> {
+        let now = crate::now();
+        Ok(match self.st().image_heals.get_mut(&(tenant, id)) {
+            Some((h, until))
+                if h.claim_token == token && h.state == HealState::Running && *until > now =>
+            {
+                *until = now + lease;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool> {
         super::check_image_digest(new)?;
+        let now = crate::now();
+        let (tenant, deployment) = (heal.tenant_id, heal.deployment_id);
         let mut st = self.st();
+        let held = st
+            .image_heals
+            .get(&(tenant, heal.id))
+            .is_some_and(|(h, until)| {
+                h.claim_token == heal.claim_token && h.state == HealState::Running && *until > now
+            });
+        if !held {
+            return Ok(false);
+        }
         let done = match st.deployments.get_mut(&(tenant, deployment)) {
-            Some(d) if d.version_id.is_some() && d.image_digest.as_deref() == Some(old) => {
+            Some(d)
+                if d.version_id.is_some()
+                    && d.image_digest.as_deref() == Some(heal.old_digest.as_str()) =>
+            {
                 d.image_digest = Some(new.to_owned());
                 true
             }

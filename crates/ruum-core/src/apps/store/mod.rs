@@ -2151,17 +2151,23 @@ pub trait AppStore: Send + Sync {
     /// waits for it: it may still push). No permission check.
     async fn image_heal_running(&self, tenant: TenantId, app: NodeId) -> Result<bool>;
 
-    /// Moves a release of the release history (a row with an app version) from its lost image
-    /// `old` to the rebuilt image `new` (card APP-HEAL): only while it still names `old`. Its
-    /// sweep marks are cleared (the new image is kept as the row is). False otherwise (also
-    /// for another tenant's row). `new` is checked as [`check_image_digest`].
-    async fn replace_image_digest(
+    /// Holds the claim of a running rebuild for `lease` from now. False when the claim ran out,
+    /// was taken over or its rebuild ended: a claim that ran out is never revived, since the
+    /// purge of the app may have gone on without waiting for it.
+    async fn renew_image_heal(
         &self,
         tenant: TenantId,
-        deployment: Uuid,
-        old: &str,
-        new: &str,
+        id: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
     ) -> Result<bool>;
+
+    /// Moves the release of the rebuild `heal` (a row with an app version) from its lost image
+    /// `heal.old_digest` to the rebuilt image `new` (card APP-HEAL): only while it still names
+    /// the lost one and while `heal` runs under its live claim, in one unit. Its sweep marks are
+    /// cleared (the new image is kept as the row is). False otherwise. `new` is checked as
+    /// [`check_image_digest`].
+    async fn replace_image_digest(&self, heal: &ImageHeal, new: &str) -> Result<bool>;
 }
 
 /// `409 conflict` (hint `auto_rollback_disabled`) when an automatic rollback reaches the

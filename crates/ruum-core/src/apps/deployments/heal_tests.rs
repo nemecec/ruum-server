@@ -445,3 +445,45 @@ async fn a_purge_and_a_rebuild_leave_no_image() {
         "the image of a purged app is deleted"
     );
 }
+
+/// The claim of a rebuild is renewed for as long as the rebuild runs, and the rebuild is told
+/// to stop once the claim is lost (Kimi re-check of APP-HEAL).
+#[tokio::test]
+async fn a_rebuild_holds_its_claim_and_stops_without_it() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let lost = lose(&registry, &live).await;
+    let store = w.s.apps.store();
+    let lease = Duration::from_secs(2);
+    let bound = crate::apps::store::HealBound {
+        lease,
+        ..crate::apps::image_heal::heal_bound()
+    };
+    let HealBegin::Started(heal) = store
+        .begin_image_heal(t, app, live.id, HealTrigger::Start, lost.as_str(), bound, 1)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    let holding = {
+        let (apps, heal) = (w.s.apps.clone(), heal.clone());
+        tokio::spawn(async move { apps.hold_claim(&heal, lease).await })
+    };
+    tokio::time::sleep(lease * 2).await;
+    assert!(!holding.is_finished());
+    assert!(
+        store.image_heal_running(t, app).await.unwrap(),
+        "a purge still waits after more than a lease"
+    );
+    // The claim is gone (here with the rows of the purged app).
+    store.remove_app(t, app).await.unwrap();
+    tokio::time::timeout(lease * 2, holding)
+        .await
+        .expect("the rebuild is told to stop")
+        .unwrap();
+}
