@@ -558,6 +558,195 @@ fn a_partition_follows_a_rename_of_the_parent_only() {
     assert_eq!(class_in(&rows, "events", "title"), DataClass::Normal);
 }
 
+/// Kimi review of SQL-SAFE, second review, 2: a column that was dropped and made again in the child
+/// alone (detached, or with a name that the parent has) never follows, whatever its confirmation
+/// was. A drop and an add in the parent makes a new column in every partition, which follows.
+#[test]
+fn a_column_made_again_in_a_child_does_not_follow() {
+    let start = [
+        pg_col("p", "email", 10, 1, 25),
+        pg_col("p", "mail", 10, 2, 25),
+        child_col("c", "email", 20, 1, &[10]),
+        child_col("c", "mail", 20, 2, &[10]),
+    ];
+    for confirmed in [None, Some(DataClass::Normal)] {
+        let mut rows = plan(&[], &start, T0).rows;
+        for c in ["email", "mail"] {
+            confirm_row(&mut rows, &cref("public", "p", c), DataClass::Normal);
+        }
+        if let Some(class) = confirmed {
+            confirm_row(&mut rows, &cref("public", "c", "email"), class);
+        }
+        assert_eq!(class_in(&rows, "p", "email"), DataClass::Normal);
+        // `email` made again under its name, then `mail` in the place of a dropped column.
+        let again = [
+            start[0].clone(),
+            start[1].clone(),
+            child_col("c", "email", 20, 3, &[10]),
+            start[3].clone(),
+        ];
+        let p = plan(&rows, &again, T1);
+        assert!(!row(&p.rows, &cref("public", "c", "email")).follows_parent);
+        assert_eq!(class_in(&p.rows, "c", "email"), DataClass::Personal);
+        assert_eq!(class_in(&p.rows, "p", "email"), DataClass::Personal);
+        assert_eq!(class_in(&p.rows, "p", "mail"), DataClass::Normal);
+        let next = plan(&p.rows, &again, T2);
+        assert!(!next.outcome.rows_changed, "{:?}", next.outcome);
+        assert_eq!(class_in(&next.rows, "p", "email"), DataClass::Personal);
+
+        // The parent made its column again: the new column of the child comes from there.
+        let parent_too = [
+            pg_col("p", "email", 10, 3, 25),
+            start[1].clone(),
+            child_col("c", "email", 20, 3, &[10]),
+            start[3].clone(),
+        ];
+        let mut rows = plan(&rows, &parent_too, T1).rows;
+        assert_eq!(class_in(&rows, "p", "email"), DataClass::Personal);
+        confirm_row(&mut rows, &cref("public", "p", "email"), DataClass::Normal);
+        assert_eq!(class_in(&rows, "p", "email"), DataClass::Normal);
+    }
+    // Under a name that the child never had: `own` goes and `mail` comes, which `p` has already.
+    let before = [
+        start[0].clone(),
+        start[1].clone(),
+        start[2].clone(),
+        child_col("c", "own", 20, 2, &[10]),
+    ];
+    let mut rows = plan(&[], &before, T0).rows;
+    confirm_row(&mut rows, &cref("public", "p", "mail"), DataClass::Normal);
+    let after = [
+        start[0].clone(),
+        start[1].clone(),
+        start[2].clone(),
+        child_col("c", "mail", 20, 3, &[10]),
+    ];
+    let rows = plan(&rows, &after, T1).rows;
+    assert_eq!(class_in(&rows, "c", "mail"), DataClass::Personal);
+    assert_eq!(class_in(&rows, "p", "mail"), DataClass::Personal);
+}
+
+/// Review of SQL-SAFE, 2: a reset of a partition's column that a person had confirmed as `personal`
+/// or `secret` waits for a person; a new confirmation of the parent alone does not show its values.
+#[test]
+fn a_reset_never_gives_a_stricter_column_the_class_of_its_parent() {
+    let start = [
+        pg_col("events", "note", 10, 1, 25),
+        child_col("events_1", "note", 20, 1, &[10]),
+    ];
+    let retype = |l: &LiveColumn| {
+        let mut l = l.clone();
+        l.identity.as_mut().unwrap().type_oid = 1043;
+        l.data_type = "character varying".into();
+        l
+    };
+    let retyped = [retype(&start[0]), retype(&start[1])];
+    // Dropped and added in the parent, so in the partition too.
+    let again = [
+        pg_col("events", "note", 10, 2, 25),
+        child_col("events_1", "note", 20, 2, &[10]),
+    ];
+    // The partition made again under its name.
+    let table_again = [
+        start[0].clone(),
+        child_col("events_1", "note", 30, 1, &[10]),
+    ];
+    for (what, after) in [
+        ("retyped", &retyped),
+        ("dropped and added", &again),
+        ("a new table", &table_again),
+    ] {
+        for (class, follows) in [
+            (DataClass::Normal, true),
+            (DataClass::Personal, false),
+            (DataClass::Secret, false),
+        ] {
+            let mut rows = plan(&[], &start, T0).rows;
+            confirm_row(
+                &mut rows,
+                &cref("public", "events", "note"),
+                DataClass::Normal,
+            );
+            confirm_row(&mut rows, &cref("public", "events_1", "note"), class);
+            let mut rows = plan(&rows, after, T1).rows;
+            confirm_row(
+                &mut rows,
+                &cref("public", "events", "note"),
+                DataClass::Normal,
+            );
+            let want = if follows {
+                DataClass::Normal
+            } else {
+                DataClass::Personal
+            };
+            for t in ["events", "events_1"] {
+                assert_eq!(class_in(&rows, t, "note"), want, "{what}, {class:?}, {t}");
+            }
+        }
+    }
+}
+
+/// Review of SQL-SAFE, 3: the first rows of a copy keep which columns follow; without the rows of a
+/// source (a restore) nothing follows. A first sync alone would let an attached table follow.
+#[test]
+fn a_copy_keeps_its_marks_and_a_restore_starts_without_any() {
+    let apart = [
+        pg_col("directory", "email", 10, 1, 25),
+        pg_col("people", "email", 20, 1, 25),
+    ];
+    let rows = plan(&[], &apart, T0).rows;
+    let attached = [
+        apart[0].clone(),
+        child_col("people", "email", 20, 1, &[10]),
+        child_col("branch_office", "email", 30, 1, &[10]),
+        child_col("vip", "email", 40, 1, &[10]),
+    ];
+    let mut source = plan(&rows, &attached, T1).rows;
+    confirm_row(
+        &mut source,
+        &cref("public", "people", "email"),
+        DataClass::Secret,
+    );
+    confirm_row(
+        &mut source,
+        &cref("public", "vip", "email"),
+        DataClass::Secret,
+    );
+    // The copy has other OIDs.
+    let copied = [
+        pg_col("directory", "email", 110, 1, 25),
+        child_col("people", "email", 120, 1, &[110]),
+        child_col("branch_office", "email", 130, 1, &[110]),
+        child_col("vip", "email", 140, 1, &[110]),
+    ];
+    for (from, office) in [(&source[..], true), (&[][..], false)] {
+        let rows = first_rows(from, &copied, T1);
+        assert!(
+            rows.iter()
+                .all(|r| r.confirmed.is_none()
+                    && r.unconfirmed_reason == Some(UnconfirmedReason::New))
+        );
+        for (t, follows) in [("people", false), ("vip", false), ("branch_office", office)] {
+            assert_eq!(
+                row(&rows, &cref("public", t, "email")).follows_parent,
+                follows,
+                "{t}"
+            );
+        }
+        let synced = plan(&rows, &copied, T2);
+        assert!(!synced.outcome.rows_changed, "{:?}", synced.outcome);
+        let mut rows = synced.rows;
+        confirm_row(
+            &mut rows,
+            &cref("public", "directory", "email"),
+            DataClass::Normal,
+        );
+        for t in ["people", "vip", "directory"] {
+            assert_eq!(class_in(&rows, t, "email"), DataClass::Personal, "{t}");
+        }
+    }
+}
+
 /// Review K-1, C-2: names the store cannot hold (over 63 characters, empty, a NUL) get no row.
 #[test]
 fn names_the_store_cannot_hold_get_no_row() {
@@ -872,6 +1061,20 @@ async fn parents_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId
     let child = row(&rows, &cref("public", "events_1", "id"));
     assert!(child.parents.is_empty() && !child.follows_parent);
     assert_eq!(store.list(tenant, node).await.unwrap(), rows);
+    // A new child follows; its column made again in the child alone does not (Kimi review).
+    let born = [
+        live[0].clone(),
+        child_col("events_2", "id", 98, 1, &[4_000_000_001]),
+    ];
+    let (rows, _) = store.sync(tenant, node, &born, T1).await.unwrap();
+    assert!(row(&rows, &cref("public", "events_2", "id")).follows_parent);
+    let again = [
+        live[0].clone(),
+        child_col("events_2", "id", 98, 2, &[4_000_000_001]),
+    ];
+    store.sync(tenant, node, &again, T2).await.unwrap();
+    let rows = store.list(tenant, node).await.unwrap();
+    assert!(!row(&rows, &cref("public", "events_2", "id")).follows_parent);
 }
 
 /// Review K-1, C-2: a sync with names that `database_columns` cannot hold (over 63 characters,

@@ -8,7 +8,8 @@
 # the body. The change is marked with "Ruum:" in src/connection/stream.rs, src/connection/mod.rs,
 # src/error.rs and src/lib.rs. In src/options/mod.rs one example of a doc comment is left out (the
 # secret scan takes its placeholder for a key). Every other file is as released (`src/` only: no
-# tests).
+# tests), and the two licence texts: the release holds broken links there, so they are the texts of the
+# crate `sqlx` 0.9.0 (the same commit of the repository).
 #
 # At an update of sqlx: copy the new release, make the four changes again, run the tests
 # `postgres::tests::limits` of ruum-dbengine. Remove this copy when sqlx has such a limit.

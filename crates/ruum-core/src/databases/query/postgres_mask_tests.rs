@@ -152,13 +152,17 @@ impl Pg {
     }
 
     async fn confirm(&self, items: &[(&str, &str, DataClass)]) {
+        self.confirm_at(self.db, items).await
+    }
+
+    async fn confirm_at(&self, db: NodeId, items: &[(&str, &str, DataClass)]) {
         self.w
             .s
             .databases
             .confirm_columns(
                 &self.alice(),
                 "https://ruum.test",
-                self.db,
+                db,
                 ConfirmRequest {
                     columns: items
                         .iter()
@@ -2488,6 +2492,234 @@ async fn a_parent_never_shows_the_personal_values_of_its_children() {
     pg.drop().await;
 }
 
+/// Kimi review of SQL-SAFE, second review, 2: a child (or a partition) that is detached, gets its
+/// column again with other values and is attached again does not take the class of the published
+/// parent: neither an agent nor the public reads the new values in clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_made_again_in_a_child_is_not_published_with_its_parent() {
+    for (child, detach, attach) in [
+        (
+            "create table contacts (id integer, email text); \
+             create table staff () inherits (contacts)",
+            "alter table staff no inherit contacts",
+            "alter table staff inherit contacts",
+        ),
+        (
+            "create table contacts (id integer, email text) partition by range (id); \
+             create table staff partition of contacts for values from (0) to (100)",
+            "alter table contacts detach partition staff",
+            "alter table contacts attach partition staff for values from (0) to (100)",
+        ),
+    ] {
+        let Some(pg) = members_database(DataClass::Personal).await else {
+            return;
+        };
+        migrate(&pg, child).await;
+        as_owner(&pg, "insert into staff values (1, 'info@company.test')").await;
+        pg.confirm(&[
+            ("contacts", "id", DataClass::Normal),
+            ("contacts", "email", DataClass::Normal),
+        ])
+        .await;
+        publish_listed(&pg, "public.contacts").await;
+        let agent = pg.agent();
+        let text = "select id, email from contacts order by id";
+        for r in [
+            pg.ok(&agent, sql(text)).await,
+            ask_public(&pg, text).await.unwrap(),
+        ] {
+            assert_eq!(r.rows, [[json!(1), json!("info@company.test")]]);
+        }
+        migrate(
+            &pg,
+            &format!(
+                "{detach}; alter table staff drop column email; \
+                 alter table staff add column email text; \
+                 update staff set email = 'carol@home.test'; {attach}"
+            ),
+        )
+        .await;
+        for r in [
+            pg.ok(&agent, sql(text)).await,
+            ask_public(&pg, text).await.unwrap(),
+        ] {
+            assert_eq!(r.columns[1].data_class, DataClass::Personal);
+            assert_eq!(r.rows.len(), 1);
+            let all = serde_json::to_string(&r.rows).unwrap();
+            assert!(!all.contains("carol"), "{attach}: {all}");
+        }
+        pg.drop().await;
+    }
+}
+
+/// Review of SQL-SAFE, 3: a copy and a restore into a new database know which table was attached
+/// later. A person who confirms the parent there does not show the values of that table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_or_restore_knows_which_table_was_attached_later() {
+    use crate::databases::backups::{CreatePoint, RestoreRequest, Target};
+    let Some(pg) = setup().await else { return };
+    migrate(
+        &pg,
+        "create table directory (id integer, email text); \
+         create table office () inherits (directory); \
+         create table staff (id integer, email text); \
+         insert into staff values (1, 'carol@home.test')",
+    )
+    .await;
+    pg.confirm(&[
+        ("directory", "id", DataClass::Normal),
+        ("directory", "email", DataClass::Normal),
+        ("staff", "id", DataClass::Normal),
+        ("staff", "email", DataClass::Secret),
+    ])
+    .await;
+    migrate(&pg, "alter table staff inherit directory").await;
+    let s = &pg.w.s.databases;
+    let a = pg.alice();
+    let copy =
+        pg.w.s
+            .nodes
+            .copy(
+                &a,
+                pg.db,
+                CopyRequest {
+                    parent_id: pg.w.folder,
+                    name: None,
+                    on_conflict: OnConflict::Rename,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+    DeliveryWorker::new(
+        pg.w.s.typed_nodes.clone(),
+        pg.w.s.providers.clone(),
+        Backoff::default(),
+    )
+    .run_once(100)
+    .await
+    .unwrap();
+    wait_ready(&pg, "copy", copy).await;
+    let point = s
+        .create_restore_point(
+            &a,
+            pg.db,
+            CreatePoint {
+                label: "attached".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let restored = s
+        .restore_database(
+            &a,
+            pg.db,
+            RestoreRequest {
+                at: None,
+                restore_point_id: Some(point.id),
+                target: Target::NewNode,
+                name: Some("Restored".into()),
+            },
+            "",
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    wait_ready(&pg, "restore", restored).await;
+    let d = s.deps();
+    for (what, node) in [("copy", copy), ("restore", restored)] {
+        let row = d.store.get(a.tenant, node).await.unwrap().unwrap();
+        let engine = d.engines.postgres.as_ref().unwrap();
+        let key = d
+            .queries
+            .keys
+            .engine_key(a.tenant, row.key_node_id)
+            .await
+            .unwrap();
+        // No column of it is confirmed, so its lens masks what is normal in the source.
+        let masked = engine
+            .execute(
+                &RoleRef::new(row.database_ref(), RoleKind::MaskedRead).unwrap(),
+                &key,
+                &StatementRequest {
+                    sql: "select count(*) from orders where label = 'order-1'".into(),
+                    params: vec![],
+                    mode: StatementMode::Read,
+                    timeout: Duration::from_secs(10),
+                    max_rows: 10,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(masked.rows[0][0], ruum_dbengine::Value::Int(0), "{what}");
+        let first = s.sync_columns(a.tenant, node).await.unwrap();
+        assert!(!first.classes_changed(), "{what}: {first:?}");
+        pg.confirm_at(
+            node,
+            &[
+                ("directory", "id", DataClass::Normal),
+                ("directory", "email", DataClass::Normal),
+            ],
+        )
+        .await;
+        let rows = d.columns.list(a.tenant, node).await.unwrap();
+        let classes = crate::databases::classes::lens_spec(&rows);
+        let class = |table: &str| {
+            classes.class_of(&ruum_dbengine::ColumnRef {
+                schema: "public".into(),
+                table: table.into(),
+                column: "email".into(),
+            })
+        };
+        assert_eq!(class("staff"), DataClass::Personal, "{what}");
+        assert_eq!(class("directory"), DataClass::Personal, "{what}");
+        let office = if node == copy {
+            DataClass::Normal
+        } else {
+            DataClass::Personal
+        };
+        assert_eq!(class("office"), office, "{what}");
+        let r = query_at(
+            s,
+            &pg.agent(),
+            node,
+            sql("select email from directory"),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.rows.len(), 1, "{what}");
+        let all = serde_json::to_string(&r.rows).unwrap();
+        assert!(!all.contains("carol"), "{what}: {all}");
+        engine.drop_database(&row.database_ref()).await.unwrap();
+    }
+    pg.drop().await;
+}
+
+/// Waits until the database `node` is ready, up to 60 s.
+async fn wait_ready(pg: &Pg, what: &str, node: NodeId) {
+    for i in 0.. {
+        let state =
+            pg.w.s
+                .databases
+                .get(&pg.alice(), node)
+                .await
+                .unwrap()
+                .status
+                .state;
+        if state == ProviderState::Ready {
+            return;
+        }
+        assert!(i < 600, "the {what} is {state:?} after 60 s");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Deep review 1, SQL-3 (the skeptic's correction): a new partition of a confirmed table takes its
 /// classes, so the table stays readable; an attached table with its own classes tightens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2688,21 +2920,7 @@ async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest(
     .await
     .unwrap();
     for (what, node) in [("branch", branch), ("copy", copy)] {
-        for i in 0.. {
-            let state =
-                pg.w.s
-                    .databases
-                    .get(&pg.alice(), node)
-                    .await
-                    .unwrap()
-                    .status
-                    .state;
-            if state == ProviderState::Ready {
-                break;
-            }
-            assert!(i < 600, "the {what} is {state:?} after 60 s");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_ready(&pg, what, node).await;
         // The views of the engine, not the query API: they decide what a filter can find.
         let row = d.store.get(pg.w.team.id, node).await.unwrap().unwrap();
         let engine = d.engines.postgres.as_ref().unwrap();

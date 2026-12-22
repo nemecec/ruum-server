@@ -342,13 +342,93 @@ fn json(bytes: &[u8]) -> Result<Value, EngineError> {
     })
 }
 
-/// Decodes a binary cell of a known type OID. `None` for a type the engine does not decode.
-pub(crate) fn decode(
+/// What one decoded value takes in memory besides its text or bytes: the [`Value`] and its place
+/// in the JSON answer. A `NULL` and an empty text take it too.
+pub(crate) const VALUE_COST: u64 = 2 * std::mem::size_of::<Value>() as u64;
+/// What a JSON object with members takes at least (one node of its map), and what each further
+/// member or element takes.
+const JSON_OBJECT_COST: u64 = 640;
+const JSON_ITEM_COST: u64 = 128;
+
+/// The memory that the decoded cells of one statement may still take (Kimi review of SQL-SAFE,
+/// second review, 1). The message limit bounds a row on the wire only: four bytes there can be a
+/// `NULL` of an array, and ten bytes a `numeric` with 131 072 digits. So every value is charged
+/// before it is made.
+pub(crate) struct Budget(u64);
+
+impl Budget {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Budget(bytes)
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), CellError> {
+        self.0 = self.0.checked_sub(bytes).ok_or(CellError::OverBudget)?;
+        Ok(())
+    }
+}
+
+/// Why a cell was not decoded.
+#[derive(Debug)]
+pub(crate) enum CellError {
+    /// The cells of the statement would take more memory than its [`Budget`].
+    OverBudget,
+    Engine(EngineError),
+}
+
+impl From<EngineError> for CellError {
+    fn from(e: EngineError) -> Self {
+        CellError::Engine(e)
+    }
+}
+
+/// The length of the text that [`decode_numeric`] makes, at most, from the header of the value.
+fn numeric_text_len(b: &[u8]) -> u64 {
+    let digits = |at: usize| b.get(at..).and_then(be_i16).unwrap_or(0).max(0) as u64;
+    // Four digits per group before the point, `dscale` digits (whole groups) after it.
+    4 * (digits(2) + 1) + digits(6) + 8
+}
+
+/// What a JSON text takes in memory when it is parsed, from its marks outside strings.
+fn json_cost(text: &[u8]) -> u64 {
+    let mut cost = text.len() as u64;
+    let (mut in_string, mut escaped) = (false, false);
+    for b in text {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        cost += match b {
+            b'"' => {
+                in_string = true;
+                0
+            }
+            b'{' => JSON_OBJECT_COST,
+            b'[' | b',' => JSON_ITEM_COST,
+            _ => 0,
+        };
+    }
+    cost
+}
+
+/// Decodes a binary cell of a known type OID. `None` for a type the engine does not decode. The
+/// caller has charged [`VALUE_COST`] for the value; this charges its text or bytes, and its elements.
+fn decode(
     type_oid: u32,
     bytes: &[u8],
     facts: &dyn Fn(u32) -> Option<TypeFacts>,
-) -> Result<Option<Value>, EngineError> {
+    budget: &mut Budget,
+) -> Result<Option<Value>, CellError> {
     let bad = || EngineError::Internal(format!("cannot decode a value of type {type_oid}"));
+    match type_oid {
+        oid::NUMERIC => budget.charge(numeric_text_len(bytes))?,
+        oid::JSON | oid::JSONB => budget.charge(json_cost(bytes))?,
+        _ => budget.charge(bytes.len() as u64)?,
+    }
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
     Ok(Some(match type_oid {
         oid::BOOL => Value::Bool(bytes.first().copied().ok_or_else(bad)? != 0),
@@ -408,7 +488,7 @@ pub(crate) fn decode(
             Some(f) if f.text_like => Value::Text(text(bytes)?),
             Some(TypeFacts {
                 element: Some(_), ..
-            }) => match decode_array(bytes, facts)? {
+            }) => match decode_array(bytes, facts, budget)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -421,7 +501,8 @@ pub(crate) fn decode(
 fn decode_array(
     bytes: &[u8],
     facts: &dyn Fn(u32) -> Option<TypeFacts>,
-) -> Result<Option<Value>, EngineError> {
+    budget: &mut Budget,
+) -> Result<Option<Value>, CellError> {
     let bad = || EngineError::Internal("cannot decode an array value".to_string());
     let ndim = be_i32(bytes).ok_or_else(bad)?.max(0) as usize;
     let elem = u32::from_be_bytes(
@@ -431,13 +512,22 @@ fn decode_array(
             .try_into()
             .map_err(|_| bad())?,
     );
-    let mut dims = Vec::with_capacity(ndim);
+    let mut dims = Vec::new();
     let mut pos = 12;
+    // The arrays of each level, then the elements: charged before any of them is made.
+    let mut total = usize::from(ndim > 0);
     for _ in 0..ndim {
-        dims.push(be_i32(&bytes[pos..]).ok_or_else(bad)?.max(0) as usize);
+        let n = be_i32(bytes.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+        let n = n.max(0) as usize;
         pos += 8;
+        total = total.checked_mul(n).ok_or_else(bad)?;
+        budget.charge((total as u64).saturating_mul(VALUE_COST))?;
+        dims.push(n);
     }
-    let total: usize = if ndim == 0 { 0 } else { dims.iter().product() };
+    // Each element has at least its length on the wire.
+    if total > bytes.len() / 4 {
+        return Err(bad().into());
+    }
     let mut flat = Vec::with_capacity(total);
     for _ in 0..total {
         let len = be_i32(bytes.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
@@ -449,7 +539,7 @@ fn decode_array(
         let len = len as usize;
         let cell = bytes.get(pos..pos + len).ok_or_else(bad)?;
         pos += len;
-        match decode(elem, cell, facts)? {
+        match decode(elem, cell, facts, budget)? {
             Some(v) => flat.push(v),
             None => return Ok(None),
         }
@@ -464,19 +554,21 @@ fn decode_array(
     Ok(Some(nest(&mut flat.into_iter(), &dims)))
 }
 
-/// Decodes one cell of a row.
+/// Decodes one cell of a row, within the memory that `budget` has left.
 pub(crate) fn cell(
     value: PgValueRef<'_>,
     type_oid: u32,
     facts: &dyn Fn(u32) -> Option<TypeFacts>,
-) -> Result<Value, EngineError> {
+    budget: &mut Budget,
+) -> Result<Value, CellError> {
+    budget.charge(VALUE_COST)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
     let bytes = value
         .as_bytes()
         .map_err(|e| EngineError::Internal(e.to_string()))?;
-    match decode(type_oid, bytes, facts)? {
+    match decode(type_oid, bytes, facts, budget)? {
         Some(v) => Ok(v),
         None => {
             let name = facts(type_oid)
@@ -484,7 +576,8 @@ pub(crate) fn cell(
                 .unwrap_or_else(|| type_oid.to_string());
             Err(EngineError::Unsupported(format!(
                 "result values of type {name}: cast the column to text"
-            )))
+            ))
+            .into())
         }
     }
 }
@@ -523,6 +616,122 @@ mod tests {
         assert!(encode_numeric("1e3").is_none());
         assert!(encode_numeric("").is_none());
         assert!(encode_numeric("abc").is_none());
+    }
+
+    /// An array of `dims` on the wire: `element` is one element with its length.
+    fn array(dims: &[i32], elem: u32, element: &[u8]) -> Vec<u8> {
+        let mut out = (dims.len() as i32).to_be_bytes().to_vec();
+        out.extend(1i32.to_be_bytes());
+        out.extend(elem.to_be_bytes());
+        for n in dims {
+            out.extend(n.to_be_bytes());
+            out.extend(1i32.to_be_bytes());
+        }
+        for _ in 0..dims.iter().product::<i32>() {
+            out.extend(element);
+        }
+        out
+    }
+
+    fn array_facts(oid: u32) -> Option<TypeFacts> {
+        (oid == 9999).then(|| TypeFacts {
+            name: "any[]".into(),
+            text_like: false,
+            element: Some(oid::TEXT),
+        })
+    }
+
+    /// Kimi review of SQL-SAFE, second review, 1: what is small on the wire and large in memory is
+    /// refused before it is made; the same values run within their budget.
+    #[test]
+    fn a_cell_is_charged_before_it_is_made() {
+        const NULL: [u8; 4] = (-1i32).to_be_bytes();
+        const EMPTY: [u8; 4] = 0i32.to_be_bytes();
+        // `10::numeric ^ 100000`: ten bytes with one group of digits.
+        let mut large = 10i32.to_be_bytes().to_vec();
+        for part in [1i16, 25_000, 0, 0, 1] {
+            large.extend(part.to_be_bytes());
+        }
+        let small_objects = format!("[{}]", vec![r#"{"":0}"#; 1000].join(","));
+        let cases: [(&str, u32, Vec<u8>, u64); 7] = [
+            (
+                "nulls",
+                9999,
+                array(&[1000], oid::TEXT, &NULL),
+                1000 * VALUE_COST,
+            ),
+            (
+                "empty texts",
+                9999,
+                array(&[1000], oid::TEXT, &EMPTY),
+                1000 * VALUE_COST,
+            ),
+            (
+                "arrays of one",
+                9999,
+                array(&[1000, 1], oid::TEXT, &NULL),
+                2000 * VALUE_COST,
+            ),
+            (
+                "large numbers",
+                9999,
+                array(&[10], oid::NUMERIC, &large),
+                10 * 100_000,
+            ),
+            ("a large number", oid::NUMERIC, large[4..].to_vec(), 100_000),
+            ("a text", oid::TEXT, vec![b'x'; 1000], 1000),
+            (
+                "objects",
+                oid::JSON,
+                small_objects.into_bytes(),
+                1000 * JSON_OBJECT_COST,
+            ),
+        ];
+        for (what, type_oid, bytes, least) in cases {
+            let small = decode(type_oid, &bytes, &array_facts, &mut Budget::new(least - 1));
+            assert!(
+                matches!(small, Err(CellError::OverBudget)),
+                "{what}: {:?}",
+                small.map(|_| "decoded")
+            );
+            let mut enough = Budget::new(2 * least + 10_000);
+            assert!(
+                matches!(
+                    decode(type_oid, &bytes, &array_facts, &mut enough),
+                    Ok(Some(_))
+                ),
+                "{what}"
+            );
+        }
+        // The header alone is refused: nothing is reserved for elements that never came.
+        let mut header = array(&[0], oid::TEXT, &NULL);
+        header[12..16].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(matches!(
+            decode(9999, &header, &array_facts, &mut Budget::new(1 << 30)),
+            Err(CellError::OverBudget)
+        ));
+        assert!(matches!(
+            decode(9999, &header, &array_facts, &mut Budget::new(u64::MAX)),
+            Err(CellError::Engine(_))
+        ));
+    }
+
+    /// The charge of a number is never less than its text; marks in a JSON string cost nothing.
+    #[test]
+    fn the_charges_cover_the_values() {
+        for text in [
+            "0",
+            "-1.50",
+            "10000",
+            "0.0001",
+            "123456789012345678901234567890.1234",
+        ] {
+            let b = encode_numeric(text).unwrap();
+            assert!(numeric_text_len(&b) >= text.len() as u64, "{text}");
+        }
+        let text = r#""a \" , [ {""#;
+        assert_eq!(json_cost(text.as_bytes()), text.len() as u64);
+        assert!(json_cost(br#"{"a":[1,2]}"#) > JSON_OBJECT_COST + 2 * JSON_ITEM_COST);
     }
 
     #[test]
