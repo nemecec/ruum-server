@@ -26,6 +26,7 @@
 
 pub(crate) mod api;
 pub mod ledger;
+mod loader_env;
 pub mod pod;
 mod seal;
 pub mod tls;
@@ -4198,6 +4199,12 @@ impl RuntimeDriver for KubeDriver {
                 }
                 rec.registered = None;
             }
+            // A record of the release before card SBX-2.
+            let moved = match inner.move_loader_env(&mut rec, &rv).await {
+                Ok(m) => m,
+                Err(None) => continue,
+                Err(Some(e)) => return Err(e),
+            };
             let now = pod::now_ms();
             rec.state = InstanceState::Starting;
             rec.run += 1;
@@ -4206,6 +4213,12 @@ impl RuntimeDriver for KubeDriver {
             rec.registered = None;
             if !inner.put(&rec, &rv).await? {
                 continue;
+            }
+            // As in `reseal`: the write is done, a ledger error only delays the mark.
+            if let Some((uid, generation)) = moved
+                && let Err(e) = inner.fresh_gen(&rec, &uid, generation).await
+            {
+                tracing::warn!(target: "ruum::runtime", code = e.code(), "the seal ledger did not take a new generation");
             }
             if let Some(l) = inner.local(instance) {
                 l.st.lock().expect("local lock").touched_ms = now;
