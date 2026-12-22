@@ -1158,10 +1158,11 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
 
 A `node22` app with `jobs` in `app.yaml` gets one `POST <path>` in its live sandbox at each due
 time (cron, UTC). The rules are in the module docs of `crates/ruum-core/src/apps/jobs/`; the
-numbers are provisional and not measured (backlog P-250). **Off until the credential is
-deployed** (`RUUM_RUNTIME_JOBS_TOKEN_FILE` in `ruum-server` and `ruum-runtime-api`; no chart sets
-it yet, backlog O-83): until then a manifest with `jobs` answers `409 runtime_not_ready`, as
-before.
+numbers are provisional and not measured (backlog P-250). **On with one credential on both sides**
+(`RUUM_RUNTIME_JOBS_TOKEN_FILE` in `ruum-server` and `ruum-runtime-api`): on staging since card JOBS-1
+(`jobs.enabled` of `charts/ruum`, `deploy/staging/README.md` "Scheduled jobs on staging"). Without it a
+manifest with `jobs` answers `409 runtime_not_ready`. A deploy gives the runtime API the credential
+first and the core last, so no app deploys with jobs that nobody runs.
 
 - **Who does what.** The runtime API has no database and no signing key. So the core holds the
   queue of due times, the lease and the token (migrations 0052 `app_jobs`, `app_job_records` and
@@ -1183,9 +1184,12 @@ before.
   job names one (at most 900 s), 5 runs at a time per space, 256 per replica.
 - **What the author sees**: one record per due time in the app's logs (`ruum.job`, `ruum.run`,
   `ruum.outcome`, `ruum.status`), not in the audit log. It is metered as the app's telemetry.
-- **Limits to know**: the job path can also be called from outside by whoever may use the app,
-  so the app must check `Ruum-User` (T-470). Code that works on after the timeout is not stopped
-  and may overlap with the next run. A release or a restart of the runtime API can end a run
+- **The app checks the caller**: whoever may use the app can call the job's path too. `isOwnJob(user)` of
+  `@ruum/app` tells the scheduler's call from everybody else's (`actor` is `app`, `sub` is the app itself,
+  no `api`, `scopes`, `on_behalf_of` or `chain`; T-470). `contracts/apps/README.md` has the rule for other
+  languages, and the gallery's `AGENTS.md` files have the example.
+- **Limits to know**: code that works on after the timeout is not stopped and may overlap with the
+  next run. A release or a restart of the runtime API can end a run
   (T-469; design 9.11 asks for a grace period).
 
 ### The caller network gate (RT-GATE, run 33)
@@ -3071,7 +3075,7 @@ Choices of run 41 (I-8, R-5; provisional, `docs/digests/2026-12-26-run41.md`):
 - **I-8**: the use of apps is stored per hour and `Usage.apps` is filled; the hard caps are built
   and off for every plan (P-249). The request counts of the gateways need the gateway's
   credential now. See "Costs and metering".
-- **R-5**: the job scheduler, off until its credential is deployed (O-83; P-250). See "Scheduled
+- **R-5**: the job scheduler, on staging with card JOBS-1 (O-83; P-250). See "Scheduled
   jobs as built".
 - **The integration** (Kimi's re-check of the integrated tip): no step of a job wakes or keeps a
   sandbox of a space over its usage cap, and the rebuild of a lost image is charged to the app.

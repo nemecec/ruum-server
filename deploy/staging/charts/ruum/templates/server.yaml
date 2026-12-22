@@ -252,6 +252,11 @@ spec:
             - { name: RUUM_APP_USER_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-app-user/token-key }
             - { name: RUUM_KUBE_INTERNAL_GATEWAY, value: "ruum-runtime-api.ruum.svc.cluster.local:80" }
             {{- end }}
+            {{- if include "ruum.jobs" . }}
+            # The scheduled jobs of apps are on (card JOBS-1): the scheduler's credential, the same
+            # file as the runtime API's (Secret ruum-runtime-jobs, k8s/apply.sh).
+            - { name: RUUM_RUNTIME_JOBS_TOKEN_FILE, value: /var/run/secrets/ruum-runtime-jobs/token }
+            {{- end }}
             {{- if $builder }}
             # The node22 builder (card I6-13): build pods in ruum-builds, the build channel on
             # its own port (TLS with the supervisor listener's pinned key), the push credential
@@ -331,6 +336,9 @@ spec:
             - { name: workload-published, mountPath: /var/run/ruum-workload-published, readOnly: true }
             - { name: app-user-key, mountPath: /var/run/secrets/ruum-app-user, readOnly: true }
             {{- end }}
+            {{- if include "ruum.jobs" . }}
+            - { name: runtime-jobs, mountPath: /var/run/secrets/ruum-runtime-jobs, readOnly: true }
+            {{- end }}
             {{- if $builder }}
             - { name: registry-push, mountPath: /var/run/secrets/ruum-registry, readOnly: true }
             - { name: registry-sweep, mountPath: /var/run/secrets/ruum-registry-sweep, readOnly: true }
@@ -362,6 +370,11 @@ spec:
         # The record key (backlog S-89): only the server pods hold it; ruum-apps has no right in ruum.
         - name: record-key
           secret: { secretName: ruum-runtime-record-key, items: [{ key: record-key, path: record-key }], defaultMode: 0440 }
+        {{- end }}
+        {{- if include "ruum.jobs" . }}
+        # The scheduler's credential (card JOBS-1): only the server and the runtime API pods hold it.
+        - name: runtime-jobs
+          secret: { secretName: ruum-runtime-jobs, items: [{ key: token, path: token }], defaultMode: 0440 }
         {{- end }}
         {{- if $rtapi }}
         # The workload token key and the gateway's user-token key (card RT-DEPLOY): only the
@@ -465,3 +478,6 @@ data:
   # The runtime API's image (card RT-DEPLOY; empty without it). ops/deploy-chart.sh reads it for
   # its first step (the new core next to the live runtime API).
   runtimeApi: {{ ternary .Values.images.runtimeApi "" (eq (include "ruum.runtimeApi" .) "true") | quote }}
+  # The scheduled jobs of apps (card JOBS-1): "on"; "scheduler" while only the runtime API has them (a
+  # step of ops/deploy-chart.sh, which reads this); "off".
+  jobs: {{ if include "ruum.jobs" . }}"on"{{ else if include "ruum.jobsScheduler" . }}"scheduler"{{ else }}"off"{{ end }}

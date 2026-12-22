@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Tests of ops/jobs-check.sh (card JOBS-1), offline with a fake kubectl and curl and a fake clock (the
+# fake sleep moves it on): one run of a due time passes, two, none, a run that no pod or two pods
+# logged fail; one side with the credential alone fails; off says how many apps have jobs that nobody
+# runs; no host SKIPs with a clear line; the stopped apps of the test space only. And the test
+# app testapps/node22-job itself, with node: who may call the path of its job. Needs jq (and node).
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="$HERE/../ops/jobs-check.sh"
+APPDIR="$HERE/../testapps/node22-job"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+failed=0
+ok() { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; failed=1; }
+F="$TMP/state"; mkdir -p "$TMP/bin" "$F"
+T=11111111-1111-7111-8111-111111111111
+A=22222222-2222-7222-8222-222222222222
+S=33333333-3333-7333-8333-333333333333
+X=44444444-4444-7444-8444-444444444444
+R0=00000000-0000-7000-8000-000000000000
+R1=aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa1
+R2=aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa2
+START=1800000000 DUE=1800000100
+
+deploy_json() { # deploy_json <container> <name=value>...
+  local c="$1" env="" kv; shift
+  for kv in "$@"; do env+="{\"name\":\"${kv%%=*}\",\"value\":\"${kv#*=}\"},"; done
+  printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[%s]}]}}}}' "$c" "${env%,}"
+}
+cat >"$TMP/bin/date" <<'FAKE'
+#!/usr/bin/env bash
+[[ "$*" == +%s ]] && exec cat "$FAKE_STATE/now"
+exec /bin/date "$@"
+FAKE
+cat >"$TMP/bin/sleep" <<'FAKE'
+#!/usr/bin/env bash
+echo $(($(cat "$FAKE_STATE/now") + ${1%%.*})) >"$FAKE_STATE/now.new"; mv "$FAKE_STATE/now.new" "$FAKE_STATE/now"
+FAKE
+cat >"$TMP/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+F="$FAKE_STATE"; now="$(cat "$F/now")"
+echo "$*" >>"$F/curl-calls"
+if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then printf '%s' "$(cat "$F/outside")"; exit 0; fi
+[[ -f "$F/app-down" ]] && exit 7
+# runs: "<time> <run>" lines; the app shows those that have come.
+jq -Rn --argjson now "$now" '{app: "ruum-node22-job", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs"
+FAKE
+cat >"$TMP/bin/kubectl" <<'FAKE'
+#!/usr/bin/env bash
+F="$FAKE_STATE"; a="$*"; now="$(cat "$F/now")"
+echo "$a" >>"$F/calls"
+[[ -f "$F/net" && "$a" == *"$(cat "$F/net")"* ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
+case "$a" in
+  "-n ruum get deployment ruum-server -o json") cat "$F/d-server" ;;
+  "-n ruum get deployment ruum-runtime-api --ignore-not-found -o name") [[ ! -f "$F/d-rt" ]] || echo deployment.apps/ruum-runtime-api ;;
+  "-n ruum get deployment ruum-runtime-api -o json") cat "$F/d-rt" ;;
+  "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
+  "-n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name") cat "$F/rt-pods" ;;
+  "-n ruum logs -l app=ruum-runtime-api "*) cat "$F/rt-log" ;;
+  "-n ruum logs -l app=ruum-server "*) cat "$F/server-log" ;;
+  "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
+  "-n data exec pg-1 -c postgres -- env PGOPTIONS=-c default_transaction_read_only=on psql "*)
+    case "$a" in
+      *"select count(*) from app_deployments"*) cat "$F/unrun" ;;
+      *"from ruum_app_host_lookup('team', 'jobs')"*) echo "$FAKE_T $FAKE_A" ;;
+      *"a.tenant_id = '$FAKE_T' and (n.trashed_at is not null"*) cat "$F/stopped" ;;
+      *"next_due"*"tenant_id = '$FAKE_T' and app_node_id = '$FAKE_A'"*)
+        d="$(cat "$F/due")" step="$(cat "$F/step")"; while ((now >= d && step > 0)); do d=$((d + step)); done; [[ -f "$F/no-row" ]] || echo "$d $now" ;;
+      *"started_at is not null"*) cat "$F/open" ;;
+      *) echo "fake psql: unexpected $a" >&2; exit 1 ;;
+    esac ;;
+  *) echo "fake kubectl: unexpected $a" >&2; exit 1 ;;
+esac
+FAKE
+chmod +x "$TMP/bin/"*
+
+JOBS=RUUM_RUNTIME_JOBS_TOKEN_FILE=/x
+reset() {
+  rm -rf "${F:?}"/*
+  echo $START >"$F/now"; echo $DUE >"$F/due"; echo 300 >"$F/step"; echo 0 >"$F/unrun"; echo 0 >"$F/open"
+  deploy_json server RUUM_APPS_DOMAIN=apps.ruum.test $JOBS >"$F/d-server"
+  deploy_json runtime-api A=b $JOBS >"$F/d-rt"
+  printf 'pod/a\npod/b\n' >"$F/rt-pods"
+  printf '403' >"$F/outside"; : >"$F/stopped"; : >"$F/server-log"
+  printf '%s %s\n' $((START - 200)) $R0 $((DUE + 3)) $R1 >"$F/runs"
+  printf '{"fields":{"message":"a job run ended","run":"%s"}}\n' $R0 $R1 >"$F/rt-log"
+  printf '{"items":[]}' >"$F/pods"
+}
+run() { # run [<host>]
+  rc=0
+  out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" RUUM_JOBS_HOST="${1-jobs.team.apps.ruum.test}" KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
+  last="$(tail -n 1 <<<"$out")"
+}
+want() { # want <rc> <last line> <text in the output> <what>
+  [[ "$rc" == "$1" && "$last" == "$2" && "$out" == *"$3"* ]] && ok "$4" || { bad "$4 (exit $rc)"; sed 's/^/     /' <<<"$out"; }
+}
+PASSED='jobs-check: all checks passed'
+
+reset; run
+want 0 "$PASSED" 'started one run' "one run of the due time passes"
+[[ "$out" == *"PASS jobs: one runtime API pod ran it"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
+  ok "it names the pod's log, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
+(($(cat "$F/now") >= DUE + 20)) && ok "it looks for a second run after the first" || bad "it stopped at $(cat "$F/now"), too early for a second run"
+reset; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run
+want 1 'jobs-check: FAILED' 'started 2 runs, want 1' "a second run of the due time fails"
+reset; printf '%s %s\n' $((START - 200)) $R0 >"$F/runs"; run
+want 1 'jobs-check: FAILED' 'started 0 runs, want 1' "no run fails"
+reset; printf '{"fields":{"message":"a job run ended","run":"%s"}}\n' $R1 >>"$F/rt-log"; run
+want 1 'jobs-check: FAILED' "2 lines of the runtime API's pods name the run" "a run that two pods logged fails"
+reset; : >"$F/rt-log"; run
+want 1 'jobs-check: FAILED' "0 lines of the runtime API's pods name the run" "a run that no pod logged fails"
+reset; echo pod/a >"$F/rt-pods"; run
+want 1 'jobs-check: FAILED' 'two are needed' "one runtime API pod proves nothing"
+reset; printf 200 >"$F/outside"; run
+want 1 'jobs-check: FAILED' "answered 200, want the app's 403" "an app that lets anybody start its job fails"
+reset; echo 0 >"$F/step"; run
+want 1 'jobs-check: FAILED' 'the queue did not go on' "a queue that does not go on fails"
+reset; touch "$F/no-row"; run
+want 1 'jobs-check: FAILED' 'no next due time' "an app without a row in the queue fails"
+reset; touch "$F/app-down"; run
+want 1 'jobs-check: FAILED' 'does not answer as testapps/node22-job' "an app that does not answer fails"
+# A due time that is too near: the next one is watched, and the run of the near one does not count.
+reset; echo $((START + 6)) >"$F/due"; printf '%s %s\n' $((START - 200)) $R0 $((START + 8)) $R2 $((START + 309)) $R1 >"$F/runs"; run
+want 0 "$PASSED" "the due time $((START + 306))" "a due time that is too near is left out"
+
+# One side alone, and off.
+reset; deploy_json runtime-api A=b >"$F/d-rt"; run
+want 1 'jobs-check: FAILED' 'the runtime API has no scheduler' "ruum-server alone with the credential fails"
+reset; rm "$F/d-rt"; run
+want 1 'jobs-check: FAILED' 'the runtime API has no scheduler' "ruum-server with the credential and no runtime API fails"
+reset; deploy_json server RUUM_APPS_DOMAIN=apps.ruum.test >"$F/d-server"; run
+want 1 'jobs-check: FAILED' 'stopped before its last step' "the runtime API alone with the credential fails"
+off() { reset; deploy_json server RUUM_APPS_DOMAIN=apps.ruum.test >"$F/d-server"; deploy_json runtime-api A=b >"$F/d-rt"; }
+off; run
+want 0 'jobs-check: scheduled jobs are off' '' "off on both sides says so"
+[[ "$out" != *NOTE* ]] && ok "off without apps that have jobs needs no note" || bad "a note without apps: $out"
+off; echo 3 >"$F/unrun"; run
+want 0 'jobs-check: scheduled jobs are off' 'NOTE jobs: scheduled jobs are off, and 3 live app(s) have jobs that nobody runs' "off names the apps whose jobs nobody runs"
+
+# No test app yet.
+reset; run ''
+want 0 "$PASSED (job app SKIPPED)" 'SKIP jobs: no RUUM_JOBS_HOST (STG_SMOKE_JOBS_HOST)' "without the test app: a clear SKIP line, no failure"
+[[ ! -e "$F/curl-calls" ]] && ok "without the test app nothing is called" || bad "it called $(cat "$F/curl-calls")"
+reset; run "jobs.team.apps.ruum.test'; drop table x"
+want 1 'jobs-check: FAILED' 'is not <app>.<space>' "an odd host is refused before any query of it"
+! grep -q 'drop table' "$F/calls" && ok "no part of an odd host is in a query" || bad "an odd host reached psql"
+
+# The scheduler is behind.
+reset; echo '{"fields":{"message":"the scheduler has no free place for a run"}}' >>"$F/rt-log"
+printf '%s\n' 'x a due time of a job was missed' 'y a due time of a job was missed' >"$F/server-log"; run
+want 0 "$PASSED" 'NOTE jobs: 2 due times of jobs were missed' "missed due times are a note, not a failure"
+[[ "$out" == *"had no free place for a run in 1 rounds"* ]] && ok "so are rounds without a free place" || bad "no note of the full scheduler: $out"
+
+# The stopped apps of the space.
+stopped() { printf '%s suspended\n%s trashed\n' $S $X >"$F/stopped"; }
+newpod() { printf '{"items":[{"metadata":{"creationTimestamp":"%s"}}]}' "$(jq -rn --argjson t "$1" '$t | todateiso8601')" >"$F/pods"; }
+reset; stopped; newpod $((DUE - 3600)); run
+want 0 "$PASSED" 'PASS jobs: 1 suspended app(s) with a job got no run and no sandbox' "a suspended app without a run passes"
+[[ "$out" == *"PASS jobs: 1 trashed app(s) with a job got no run"* ]] && ok "so does a trashed one" || bad "the trashed app: $out"
+reset; stopped; newpod $((DUE + 2)); run
+want 1 'jobs-check: FAILED' "the suspended app $S got a run" "a new sandbox of a suspended app fails"
+reset; stopped; echo 1 >"$F/open"; run
+want 1 'jobs-check: FAILED' "the trashed app $X got a run" "a started run of a trashed app fails"
+
+# A read that keeps failing is not a check result.
+for r in 'get deployment ruum-server' 'get deployment ruum-runtime-api' 'get cluster pg' 'logs -l app=ruum-runtime-api' 'logs -l app=ruum-server' 'ruum_app_host_lookup' 'get pods -l app=ruum-runtime-api' next_due; do
+  reset; printf '%s' "$r" >"$F/net"; run
+  [[ "$rc" == 2 && "$last" == 'jobs-check: INCOMPLETE'* && "$out" == *'(a cluster read, not a check result)'* && "$out" != *FAIL* ]] || bad "a lost tunnel at '$r' (exit $rc): $out"
+done
+ok "a cluster read that keeps failing is an ERROR line, never a FAIL"
+
+# The texts that it counts are the code's own.
+ROOT="$HERE/../../.."
+grep -qF '"the scheduler has no free place for a run"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" && grep -qF '"a job run ended"' "$ROOT/crates/ruum-runtime-api/src/scheduler.rs" &&
+  grep -qF '"a due time of a job was missed"' "$ROOT/crates/ruum-core/src/apps/jobs/mod.rs" && ok "the log lines that it counts are the code's" || bad "a log line that it counts is not in the code"
+
+# The test app itself: only the scheduler's token starts the job.
+if command -v node >/dev/null; then
+  cat >"$TMP/app.test.js" <<'NODE'
+const { spawn } = require('child_process');
+const id = '0190b6c4-a00d-7cc1-9a4b-00000000000a', other = '0190b6c4-a00d-7cc1-9a4b-00000000000b';
+const me = `app:${id}`, port = String(20000 + Math.floor(Math.random() * 20000));
+const app = spawn(process.execPath, [process.argv[2]], { env: { PORT: port, RUUM_AUDIENCE: me }, stdio: 'inherit' });
+const tok = (c) => `h.${Buffer.from(JSON.stringify(c)).toString('base64url')}.s`;
+const job = { actor: 'app', env: 'live', sub: me, aud: me };
+const post = async (headers) => (await fetch(`http://127.0.0.1:${port}/jobs/tick`, { method: 'POST', headers })).status;
+(async () => {
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`http://127.0.0.1:${port}/healthz`); break; } catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+  const got = [await post({ 'ruum-user': tok(job), 'ruum-request-id': 'r1' })];
+  for (const c of [{ ...job, actor: 'anonymous', sub: 'anonymous:x' }, { ...job, sub: `app:${other}`, api: 'a' }, { ...job, api: 'a' }, { ...job, env: 'preview' }, { ...job, aud: `app:${other}`, sub: `app:${other}` }, { ...job, chain: [] }]) got.push(await post({ 'ruum-user': tok(c) }));
+  got.push(await post({}), await post({ 'ruum-user': 'junk' }));
+  const s = await (await fetch(`http://127.0.0.1:${port}/jobs`)).json();
+  console.log(got.join(' '), s.app, s.runs.map((r) => r.run).join(), s.refused);
+  app.kill();
+})();
+NODE
+  got="$(node "$TMP/app.test.js" "$APPDIR/server.js" 2>&1)"
+  [[ "$got" == '200 403 403 403 403 403 403 403 403 ruum-node22-job r1 8' ]] && ok "testapps/node22-job runs its job for the scheduler only" || bad "testapps/node22-job: $got"
+else
+  echo "skip testapps/node22-job (no node)"
+fi
+exit "$failed"

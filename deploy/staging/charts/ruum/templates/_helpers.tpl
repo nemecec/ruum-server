@@ -32,6 +32,16 @@ securityContext:
 {{- define "ruum.runtimeApi" -}}
 {{- if and (include "ruum.apps" .) .Values.runtime.kubernetes .Values.runtimeApi.enabled }}true{{- end }}
 {{- end }}
+{{- /* The scheduled jobs of apps (card JOBS-1, backlog O-83). ruum.jobsScheduler: "true" when the
+       runtime API runs the scheduler. ruum.jobs: "true" when ruum-server takes manifests with
+       `jobs` too. The second needs the first: ruum-server never takes jobs that nobody runs. */ -}}
+{{- define "ruum.jobsScheduler" -}}
+{{- range $k, $v := .Values.jobs }}{{- if not (kindIs "bool" $v) }}{{- fail (printf "jobs.%s must be true or false" $k) }}{{- end }}{{- end }}
+{{- if and (include "ruum.runtimeApi" .) .Values.images.runtimeApi .Values.jobs.enabled .Values.jobs.scheduler }}true{{- end }}
+{{- end }}
+{{- define "ruum.jobs" -}}
+{{- if and (include "ruum.jobsScheduler" .) .Values.jobs.accept }}true{{- end }}
+{{- end }}
 {{- /* ruum.apps: "true" when the app runtime renders (both images set); fails when only one is. */ -}}
 {{- define "ruum.apps" -}}
 {{- $g := .Values.images.gateway }}{{- $e := .Values.images.egress }}

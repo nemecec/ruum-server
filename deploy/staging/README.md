@@ -158,6 +158,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP, NATS and Mailpit; the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. A probe without an answer runs again (`NETPOL_PROBE_TRIES`, default 3); a path still without one is an `INFRA` line (the admin tunnel or the API, not a policy result). Every answer of every try counts: a wrong answer in a try that lost the tunnel is a `FAIL` even when a later try answers right. Exit 1 on a wrong answer (`FAIL`), else 2 on an `INFRA` line; 64 on a bad `NETPOL_PROBE_*` setting. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
 | `tool.sh bash deploy/staging/ops/gvisor-check.sh [--class-only \| --supervisor-image <image@digest> \| --from-release]` | The gVisor extension on every node; without `--class-only` also a pod of the runtime class gvisor and a control pod on each node (card I-6), the admission rules, the pod read-back, the kubelet PID limit and the sandbox supervisor under gVisor (I620-3: with `--supervisor-image`; with `--from-release`, the platform step's form, the live release's supervisor image, or `SKIP` while the release has the driver off; with neither it fails). A fixed-name probe pod left by an earlier run (its cleanup was lost) is deleted first; when it cannot be removed, the check does not make it. A cluster read (nodes, pod phase, logs, exit code, configz, the live release, a dry run) that fails or answers nothing runs again (`KUBE_READ_TRIES`, default 4; `KUBE_READ_PAUSE`, default 2 s before the second try, doubled for each next one; `KUBE_POLL`, default 2 s between two polls of a pod, `ops/kube-read.sh`, card OPS-8); a read that keeps failing is an `ERROR ... (a cluster read, not a check result)` line with kubectl's last error, never a `FAIL`, and the summary is `INCOMPLETE`. Exit 1 on a `FAIL` (the summary `FAILED`), else 2 on an `ERROR` line; 64 on a bad `KUBE_*` setting. Not read-only (short pods in `ruum-apps`). |
 | `deploy/staging/ops/smoke-apps.sh` | The smoke checks of the app runtime (card I-6), on the Mac; also in `status.sh --checks`. |
+| `deploy/staging/ops/jobs-check.sh` | The scheduled jobs of apps on the cluster (card JOBS-1): both sides on or off, a due job starts once; in `status.sh --checks`. See "Scheduled jobs on staging". |
 | `deploy/staging/ops/report-replicas-check.sh` | The report handoff across two gateway pods (card GW-SHARED): a code made on one pod is redeemed on the other, the preview works on both, a spent code and a frame are refused. Tools container with the admin kubeconfig; `RUUM_REPORT_HOST` (or `STG_SMOKE_REPORT_HOST`) is the host of a public live app; without it SKIP. Files no report. Its requests skip the edge, so they carry an `X-Forwarded-For` of the test address `192.0.2.1` (RFC 5737) themselves. Run it after a release with migration 0045. |
 | `deploy/staging/ops/report-edge-check.sh` | A report request through the edge reaches the gateway with a usable `X-Forwarded-For` (card REPORT-6, backlog T-348): for one filing without a session (401) and one handoff through the public edge the gateway answers that it took the client address from the edge (`Ruum-Report-Address: forwarded`; a full allowance, 429, is no failure), and no gateway pod has logged "a report request came from a local proxy without a usable X-Forwarded-For" since it started. Tools container with the observer kubeconfig; the same `RUUM_REPORT_HOST`; without it SKIP. A rotated log is a NOTE. In `status.sh --checks`; a warning, an unreadable log, a SKIP or no result stops the release. |
 | `deploy/staging/destroy.sh --plan` | Three lists (removed, kept on purpose, never touched) and the state compared with the labelled resources. Read-only. |
@@ -216,6 +217,7 @@ check the files).
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |
 | `ruum/ruum-gateway-telemetry` | the gateway's credential for the core's internal browser-telemetry, report and request count (`metrics`) routes (`token`: 48 letters and digits, `STG_GATEWAY_TELEMETRY_TOKEN` of `secrets-init.sh`; card REPORT-5, backlog O-65). It does not turn the report widget on | ruum-gateway and ruum-server (a read-only file, `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` in both) |
+| `ruum/ruum-runtime-jobs` | the job scheduler's credential at the core's internal routes `jobs/*` (`token`: 48 letters and digits, `STG_RUNTIME_JOBS_TOKEN` of `secrets-init.sh`; card JOBS-1, backlog O-83). It turns nothing on (`jobs.enabled` of `charts/ruum`) | ruum-runtime-api and ruum-server (a read-only file, `RUUM_RUNTIME_JOBS_TOKEN_FILE` in both) |
 | `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
 **Who can read the server Secrets (a documented gap, KEK-5).** The chart mounts
@@ -314,7 +316,7 @@ the platform step installs the manifests and the deploy controller of this check
    output has a network error next to it.
 8. `deploy.sh <sha> --acme zerossl`.
 9. `status.sh --checks` (it exits 0 also when a check fails, so a `FAIL` line in its output
-   stops the release, and so does a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
+   stops the release, and so does a missing last line of `ops/jobs-check.sh` or a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
    or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line; an `ERROR ... (a cluster
    read, not a check result)` line stops it as a read error of the admin tunnel: run
    `status.sh --checks` again), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
@@ -1310,6 +1312,48 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   (p95 43 ms, p99 86 ms) one at a time, and 48 lookups a second with 8 workers (p50 100 ms, p95
   140 ms; the 100m client pod was the limit). The same in kube-system (20 pods). No cache was
   added (impl notes of RT-DEPLOY).
+
+## Scheduled jobs on staging
+
+Card JOBS-1 (backlog O-83, T-468). An app with `jobs` in its `app.yaml` gets a `POST` to a path at each due
+time (`docs/STEP3.md` "Scheduled jobs as built"). `ruum-server` holds the queue, the runtime API runs the
+jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
+
+- **The one setting** is `jobs.enabled` in `charts/ruum/values.yaml` (`true`). `ops/deploy-chart.sh` sets
+  `jobs.scheduler` and `jobs.accept` in every step; nobody sets them by hand, and a render without them
+  has jobs off.
+- **The order.** `ruum-server` never takes an app with jobs that nobody runs. When jobs go on, steps 3a
+  and 3b of a deploy have the scheduler in the runtime API only, and step 3c lets `ruum-server` take
+  jobs. Until then a manifest with `jobs` answers `409 runtime_not_ready`, and the scheduler gets `401` (a
+  warning every 5 seconds in the runtime API's log). When a deploy stops before step 3c, run it
+  again. A rollback to a runtime API without the scheduler (its image has no label
+  `space.ruum.job-scheduler`) first makes the live `ruum-server` refuse jobs, then changes the runtime
+  API. `ruum-release` records the state (`jobs`: `on`, `scheduler` or `off`).
+- **Turning them off**: `jobs.enabled: false`, the platform step (it installs the chart) and a deploy. Both
+  sides go off in that release. An app with jobs that is live already stays live, but **its jobs do not run**: the
+  deploy says so, and `ops/jobs-check.sh` prints how many apps that are.
+- **The first release with this card**: run `secrets-init.sh` (it adds `STG_RUNTIME_JOBS_TOKEN`), then
+  release as always (`secrets-push.sh platform` refuses to run without the name).
+- **A new credential**: delete the line in `secrets.env`, run `secrets-init.sh` and `secrets-push.sh platform`,
+  then restart both: `tool.sh kubectl -n ruum rollout restart deployment/ruum-server
+  deployment/ruum-runtime-api`. Between the two restarts no job starts; due times up to 10
+  minutes old start after that.
+- **The check** (`ops/jobs-check.sh`, in `status.sh --checks`; `release.sh` needs its last line). It fails when
+  only one side has the credential. It prints a NOTE when the scheduler had no free place or when due
+  times were missed in the last 24 hours (backlog T-472); `release.sh` shows a NOTE as a warning. With
+  the test app it waits for the next due time (up to about 7 minutes) and wants exactly one run in
+  the app and in the logs of all runtime API pods together, and the app's `403` for a request from
+  outside to the job's path. In the test app's own space it also looks at apps with a job that
+  are in the trash or suspended: no run and no sandbox.
+- **The test app (the person, once).** Deploy `testapps/node22-job` as a folder in the test space and
+  publish it (`access: public` needs the platform's approval, as for the node22 smoke app). Put its
+  host in `secrets.env`: `STG_SMOKE_JOBS_HOST=<app>.<tenant slug>.apps.staging.ruumapps.net`. Until then
+  the check prints `SKIP jobs: ...`, its last line says `(job app SKIPPED)` and the release goes on with a
+  warning. For the trash: deploy the same folder as a second app, publish it and put the app in
+  the trash; the check finds it until it is purged. Nobody can suspend an app by hand today (a usage cap
+  or the state of the space does it), so that line says SKIP. The live test
+  `crates/ruum-runtime-api/tests/jobs_live.rs` covers both kinds with two real runtime API processes and
+  Postgres; `tests/jobs-check.sh` tests the check offline.
 
 ## Recreate
 

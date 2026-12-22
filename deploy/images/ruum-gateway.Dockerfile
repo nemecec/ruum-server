@@ -33,6 +33,9 @@ LABEL space.ruum.runtime-api="/app/ruum-runtime-api"
 # The runtime API of this image asks peer/tenant at the core's listener of its own (card RT-SEC).
 # While an image without this label runs, ops/deploy-chart.sh keeps the route on 8493 too.
 LABEL space.ruum.peer-tenant-listener="8496"
+# The runtime API of this image runs the scheduled jobs of apps when it gets the credential (card
+# JOBS-1). With an image without this label ops/deploy-chart.sh keeps jobs off on both sides.
+LABEL space.ruum.job-scheduler="1"
 ENV RUUM_GATEWAY_BIND=0.0.0.0:8494
 USER 65532:65532
 EXPOSE 8494
