@@ -1,0 +1,232 @@
+//! The gateway's listener (card GW-2): how many connections are open, and for how long a silent
+//! one stays.
+//!
+//! - **A cap in all** ([`ConnectionConfig::most`], `RUUM_GATEWAY_CONNECTIONS`): a connection over
+//!   it is closed at once, so the process never runs out of memory or file descriptors for the
+//!   connections it has. The accept loop goes on, so the kubelet's TCP probes still pass and a
+//!   freed place is taken at once. The cap is above the shares of open requests, held requests
+//!   and WebSockets together ([`crate::sandbox::HoldConfig`]): these refuse first, per app and
+//!   per tenant, with a page.
+//! - **Silent connections.** A connection that sends no request head for
+//!   [`ConnectionConfig::idle`] closes, also between two requests. It is longer than the time the
+//!   edge keeps an unused connection (Caddy: 2 minutes), so the edge always closes first and
+//!   never sends a request into a connection that the gateway just closed.
+//! - **Bounded buffers** ([`SOCKET_BUFFER`], [`HTTP_BUFFER`]), here and on the connections to the
+//!   apps and the object store ([`client`]). Without them the kernel grows the buffers of a connection
+//!   to megabytes: 32 visitors that did not read a large answer cost the gateway 234 MiB
+//!   (measured, `examples/open_requests.rs`), so no useful share would keep it alive.
+//! - **Visitors that do not read.** A connection whose peer takes no byte for
+//!   [`ConnectionConfig::stall`] while the gateway has bytes for it ends, and its open slot is
+//!   free. The time starts again with each byte, so a slow reader and a streaming app are fine.
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::{self, connect::HttpConnector};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Sleep;
+use tower::ServiceExt as _;
+
+/// The send and the receive buffer of a connection's socket, each (`SO_SNDBUF`, `SO_RCVBUF`; Linux
+/// doubles the value for its own bookkeeping). Enough for 64 MiB/s at the 1 ms between the edge,
+/// the gateway and an app.
+pub const SOCKET_BUFFER: usize = 64 * 1024;
+/// The most bytes hyper buffers per connection and direction. It also bounds the head of a request
+/// (`431` over it) and of an app's answer (`502`); Node's own limit for a head is 16 KiB.
+pub const HTTP_BUFFER: usize = 64 * 1024;
+
+/// An HTTP/1.1 client with bounded buffers: hyper's own, not `reqwest`, which cannot bound them. It
+/// follows no redirect and uses no proxy of the environment.
+pub type Client = legacy::Client<HttpsConnector<HttpConnector>, Body>;
+
+/// A [`Client`]. `tls`: for `https` URLs too (without it they fail).
+pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> Client {
+    let mut http = HttpConnector::new();
+    http.set_connect_timeout(Some(connect_timeout));
+    http.set_nodelay(true);
+    http.set_send_buffer_size(Some(SOCKET_BUFFER));
+    http.set_recv_buffer_size(Some(SOCKET_BUFFER));
+    http.enforce_http(tls.is_none());
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls.unwrap_or_else(no_trust))
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    legacy::Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .http1_max_buf_size(HTTP_BUFFER)
+        .build(connector)
+}
+
+fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the provider has the default TLS versions")
+}
+
+/// TLS that trusts the system's certificate authorities, as `reqwest` does.
+pub fn system_trust() -> Result<rustls::ClientConfig, String> {
+    use rustls_platform_verifier::BuilderVerifierExt as _;
+    Ok(tls_builder()
+        .with_platform_verifier()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth())
+}
+
+/// TLS that trusts nobody: no `https` URL works.
+fn no_trust() -> rustls::ClientConfig {
+    tls_builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth()
+}
+
+/// The limits of the listener's connections (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionConfig {
+    /// Open connections in all.
+    pub most: usize,
+    /// How long a connection may send no request head.
+    pub idle: Duration,
+    /// How long the peer may take no byte that waits for it.
+    pub stall: Duration,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            most: 12_288,
+            idle: Duration::from_secs(150),
+            stall: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Serves `app` on `listener` (HTTP/1.1, with upgrades) within `config`.
+pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig) -> io::Result<()> {
+    // Accepted sockets inherit both.
+    let socket = socket2::SockRef::from(&listener);
+    socket.set_send_buffer_size(SOCKET_BUFFER)?;
+    socket.set_recv_buffer_size(SOCKET_BUFFER)?;
+    let places = Arc::new(tokio::sync::Semaphore::new(config.most));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!(target: "ruum::gateway", error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(place) = places.clone().try_acquire_owned() else {
+            tracing::warn!(target: "ruum::gateway", "a connection was closed at the connection cap");
+            continue;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let io = Stalling {
+                stream,
+                limit: config.stall,
+                waiting: None,
+                // With the stream, not with this task: an upgraded connection outlives the task.
+                _place: place,
+            };
+            let service = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(ConnectInfo::<SocketAddr>(peer));
+                    app.clone().oneshot(req.map(Body::new))
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .max_buf_size(HTTP_BUFFER)
+                .header_read_timeout(config.idle)
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
+/// A visitor's connection with its place under the cap: a write that waits longer than `limit`
+/// fails.
+struct Stalling {
+    stream: TcpStream,
+    limit: Duration,
+    waiting: Option<Pin<Box<Sleep>>>,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Stalling {
+    /// Passes a finished write on; a waiting one fails once it waited for `limit`.
+    fn watch<T>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if r.is_ready() {
+            self.waiting = None;
+            return r;
+        }
+        let limit = self.limit;
+        let sleep = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                tracing::info!(target: "ruum::gateway", "a connection ended: its peer took no bytes");
+                Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncRead for Stalling {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Stalling {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.watch(cx, r)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.watch(cx, r)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}

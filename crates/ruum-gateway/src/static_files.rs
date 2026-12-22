@@ -16,7 +16,7 @@
 use crate::core_api::{CoreError, CoreResult};
 use crate::{Gateway, Site, pages};
 use async_trait::async_trait;
-use axum::body::Body;
+use axum::body::{Body, HttpBody as _};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
@@ -26,6 +26,7 @@ use ruum_core::apps::static_site::request_path;
 use ruum_core::identity::app_sign_in::wire::{
     PREFIX, STATIC_MISSING_HEADER, StaticFileLink, StaticFileQuery,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The largest static file the gateway serves (the plan's file size limit is smaller).
@@ -62,7 +63,7 @@ pub trait SiteFiles: Send + Sync {
 pub struct HttpSiteFiles {
     base: String,
     core: reqwest::Client,
-    objects: reqwest::Client,
+    objects: crate::connections::Client,
 }
 
 impl HttpSiteFiles {
@@ -76,13 +77,10 @@ impl HttpSiteFiles {
             .no_proxy()
             .build()
             .map_err(|e| CoreError(e.to_string()))?;
-        let objects = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(OBJECT_FIRST_BYTE)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|e| CoreError(e.to_string()))?;
+        let objects = crate::connections::client(
+            Duration::from_secs(5),
+            Some(crate::connections::system_trust().map_err(CoreError)?),
+        );
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             core,
@@ -126,27 +124,37 @@ impl SiteFiles for HttpSiteFiles {
             .ok()
             .filter(|u| matches!(u.scheme(), "https" | "http"))
             .ok_or_else(|| CoreError("a static file link is not an http(s) URL".into()))?;
-        // The link's query is its signature: errors drop the URL, never print it.
-        let r = self
-            .objects
-            .get(url)
-            .send()
+        // The link's query is its signature: errors never print the URL.
+        let uri = http::Uri::try_from(url.as_str())
+            .map_err(|_| CoreError("a static file link is not a URI".into()))?;
+        let request = http::Request::get(uri)
+            .body(Body::empty())
+            .map_err(|_| CoreError("a static file link makes no request".into()))?;
+        let r = tokio::time::timeout(OBJECT_FIRST_BYTE, self.objects.request(request))
             .await
-            .map_err(|e| CoreError(format!("static object: {}", e.without_url())))?;
-        if r.status() != reqwest::StatusCode::OK {
+            .map_err(|_| CoreError("static object: no answer in time".into()))?
+            .map_err(|e| CoreError(format!("static object: {e}")))?;
+        if r.status() != StatusCode::OK {
             return Err(CoreError(format!("static object: status {}", r.status())));
         }
-        if r.content_length().is_some_and(|n| n != link.size) {
+        if r.body().size_hint().exact().is_some_and(|n| n != link.size) {
             return Err(CoreError(
                 "a static object does not have the size of its index entry".into(),
             ));
         }
+        let bytes = crate::proxy::bounded(
+            Body::new(r.into_body()),
+            u64::MAX,
+            OBJECT_FIRST_BYTE,
+            Arc::default(),
+        )
+        .into_data_stream();
         // Exactly `link.size` bytes: a longer stream stops with an error at once, and a shorter
         // one (a chunked answer that ends early) ends with an error, never a clean end (Kimi
         // k14i6-recheck, 3).
         let limit = link.size;
         Ok(futures::stream::unfold(
-            (r.bytes_stream().boxed(), 0u64, false),
+            (bytes.boxed(), 0u64, false),
             move |(mut inner, mut seen, done)| async move {
                 if done {
                     return None;
@@ -162,7 +170,7 @@ impl SiteFiles for HttpSiteFiles {
                             Ok(chunk)
                         }
                     }
-                    Some(Err(e)) => Err(std::io::Error::other(e.without_url())),
+                    Some(Err(e)) => Err(std::io::Error::other(e)),
                     None if seen != limit => Err(std::io::Error::other(
                         "a static object is shorter than its index entry",
                     )),

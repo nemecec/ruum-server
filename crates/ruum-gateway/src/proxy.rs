@@ -34,6 +34,12 @@
 //!   that stalls longer than [`ProxyConfig::read_idle`] ends. An address that takes no
 //!   connection is [`Sent::NoConnection`]: the caller forgets the cached address and, for a
 //!   request without a body, asks the core once more (the instance may have scaled to zero).
+//! - **Shares** (card GW-2). Each request takes an open slot of [`crate::sandbox::SandboxHold`]
+//!   (per app, per tenant and in all; `503` with `Retry-After` over a share, before the app is
+//!   asked). The slot belongs to the request's body and the answer's body and is free when both
+//!   are gone. An answer has no total time limit, so apps may stream for hours; the shares bound
+//!   how many such answers are open. An upgrade that the app answers with an ordinary answer
+//!   keeps its WebSocket slot the same way.
 //!
 //! # WebSockets
 //!
@@ -69,14 +75,16 @@
 //!   (`RUUM_GATEWAY_WS_IDLE`) closes the same way (`1001`).
 
 use crate::check::Visitor;
+use crate::connections::Client;
 use crate::sandbox::Slot;
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, header};
+use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -380,7 +388,7 @@ pub struct ProxyConfig {
     pub connect_timeout: Duration,
     /// Until the head of the answer (`RUUM_GATEWAY_UPSTREAM_TIMEOUT`, default 60 s).
     pub first_byte: Duration,
-    /// The longest pause inside an answer's body.
+    /// The longest pause inside an answer's body, and inside a request's body.
     pub read_idle: Duration,
     /// A WebSocket without traffic closes after this long (`RUUM_GATEWAY_WS_IDLE`, default
     /// 10 min).
@@ -404,17 +412,9 @@ impl Default for ProxyConfig {
     }
 }
 
-/// The HTTP/1.1 client of the proxy: no redirects, no proxy from the environment.
-pub fn client(cfg: &ProxyConfig) -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .http1_only()
-        .connect_timeout(cfg.connect_timeout)
-        .read_timeout(cfg.read_idle)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build()
-        .expect("an HTTP client without TLS settings builds")
+/// The client of the proxy (see [`crate::connections::client`]).
+pub fn client(cfg: &ProxyConfig) -> Client {
+    crate::connections::client(cfg.connect_timeout, None)
 }
 
 /// Whether a request is a WebSocket upgrade: `GET`, `Upgrade: websocket` and the token
@@ -517,19 +517,46 @@ pub struct Sender<'a> {
     pub strip_authorization: bool,
 }
 
-/// A body stream that fails after `max` bytes and notes it in `over`.
-fn limited(body: Body, max: u64, over: Arc<AtomicBool>) -> reqwest::Body {
-    let seen = Arc::new(AtomicU64::new(0));
-    let stream = body.into_data_stream().map(move |chunk| {
-        let chunk = chunk.map_err(std::io::Error::other)?;
-        let total = seen.fetch_add(chunk.len() as u64, Ordering::SeqCst) + chunk.len() as u64;
-        if total > max {
-            over.store(true, Ordering::SeqCst);
-            return Err(std::io::Error::other("the request body is over the limit"));
-        }
-        Ok(chunk)
-    });
-    reqwest::Body::wrap_stream(stream)
+/// Logs a request over a share of open requests.
+pub(crate) fn log_busy(site: &Site) {
+    tracing::warn!(
+        target: "ruum::gateway",
+        tenant = %site.resolved.tenant_id,
+        app = %site.resolved.app_id,
+        "the share of open requests of an app, a tenant or the gateway is full"
+    );
+}
+
+/// `body` with an open slot (card GW-2): the slot is free once the body is read to its end or
+/// dropped.
+pub(crate) fn holding(body: Body, slot: Arc<Slot>) -> Body {
+    Body::from_stream(body.into_data_stream().map(move |chunk| {
+        let _open = &slot;
+        chunk
+    }))
+}
+
+/// A body stream that fails when no byte comes for `idle` or after `max` bytes (and notes that in
+/// `over`).
+pub(crate) fn bounded(body: Body, max: u64, idle: Duration, over: Arc<AtomicBool>) -> Body {
+    let stream =
+        futures::stream::try_unfold((body.into_data_stream(), 0u64), move |(mut data, seen)| {
+            let over = over.clone();
+            async move {
+                let chunk = match tokio::time::timeout(idle, data.next()).await {
+                    Err(_) => return Err(std::io::Error::other("the body stalled")),
+                    Ok(None) => return Ok(None),
+                    Ok(Some(chunk)) => chunk.map_err(std::io::Error::other)?,
+                };
+                let seen = seen + chunk.len() as u64;
+                if seen > max {
+                    over.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::other("the body is over the limit"));
+                }
+                Ok(Some((chunk, (data, seen))))
+            }
+        });
+    Body::from_stream(stream)
 }
 
 /// Sends a request that passed the check to `upstream` (`http://<host>:<port>`), cleaned both
@@ -550,18 +577,20 @@ pub async fn send(
         );
         return Sent::Answer(pages::forbidden(site.look()));
     }
-    let socket = match &out.upgrade {
-        Some(_) => match gw
-            .sandboxes
-            .open_socket(site.resolved.tenant_id, site.resolved.app_id)
-        {
-            Some(slot) => Some(slot),
-            None => {
-                tracing::warn!(target: "ruum::gateway", "the WebSocket share of an app is full");
-                return Sent::Answer(pages::unavailable(site.look()));
-            }
-        },
-        None => None,
+    let (tenant, app) = (site.resolved.tenant_id, site.resolved.app_id);
+    let slot = if out.upgrade.is_some() {
+        let Some(slot) = gw.sandboxes.open_socket(tenant, app) else {
+            tracing::warn!(target: "ruum::gateway", "the WebSocket share of an app is full");
+            return Sent::Answer(pages::unavailable(site.look()));
+        };
+        Arc::new(slot)
+    } else {
+        // Not counted for the automatic rollback: visitors open these requests, not the app.
+        let Some(slot) = gw.sandboxes.open_request(tenant, app) else {
+            log_busy(site);
+            return Sent::Answer(pages::busy(site.look()));
+        };
+        Arc::new(slot)
     };
     let subject = crate::subject_of(from.visitor, from.visit);
     let claims = gw.tokens.claims(
@@ -609,13 +638,24 @@ pub async fn send(
     let over = Arc::new(AtomicBool::new(false));
     let body = out.body.take();
     let had_body = body.is_some();
-    let mut request = gw
-        .upstream_http
-        .request(out.method.clone(), format!("{upstream}{}", out.target))
-        .headers(headers);
-    if let Some(b) = body {
-        request = request.body(limited(b, cfg.max_body, over.clone()));
-    }
+    // Dot segments are resolved, as every client library does.
+    let uri = url::Url::parse(&format!("{upstream}{}", out.target))
+        .ok()
+        .and_then(|u| u.as_str().parse::<http::Uri>().ok());
+    let Some(uri) = uri else {
+        return Sent::Answer(pages::bad_request(site.look()));
+    };
+    // Both bodies hold the slot: an app can answer before the visitor sent it all.
+    let body = body.map_or_else(Body::empty, |b| {
+        holding(
+            bounded(b, cfg.max_body, cfg.read_idle, over.clone()),
+            slot.clone(),
+        )
+    });
+    let mut request = Request::new(body);
+    *request.method_mut() = out.method.clone();
+    *request.uri_mut() = uri;
+    *request.headers_mut() = headers;
     // A failed or slow answer to a request with a body may be the visitor's doing (a slow or
     // broken upload): it never counts toward the automatic rollback (card W-3c).
     let failed = || {
@@ -623,7 +663,7 @@ pub async fn send(
             gw.metrics.record_gateway_5xx(site, from.visitor);
         }
     };
-    let up = match tokio::time::timeout(cfg.first_byte, request.send()).await {
+    let up = match tokio::time::timeout(cfg.first_byte, gw.upstream_http.request(request)).await {
         Err(_) => {
             failed();
             return Sent::Answer(pages::timeout(site.look()));
@@ -635,12 +675,8 @@ pub async fn send(
             tracing::warn!(target: "ruum::gateway", "the upstream took no connection");
             return Sent::NoConnection((!had_body).then_some(out));
         }
-        Ok(Err(e)) if e.is_timeout() => {
-            failed();
-            return Sent::Answer(pages::timeout(site.look()));
-        }
         Ok(Err(e)) => {
-            tracing::warn!(target: "ruum::gateway", error = %e.without_url(), "the upstream did not answer");
+            tracing::warn!(target: "ruum::gateway", error = %e, "the upstream did not answer");
             failed();
             return Sent::Answer(pages::page(
                 StatusCode::BAD_GATEWAY,
@@ -654,7 +690,7 @@ pub async fn send(
     let status = up.status();
     let mut headers = clean_response(up.headers(), site.frame(), &gw.config.ui_origin);
     if status == StatusCode::SWITCHING_PROTOCOLS {
-        let (Some(visitor_side), Some(slot)) = (out.upgrade.take(), socket) else {
+        let Some(visitor_side) = out.upgrade.take() else {
             // A 101 to a request that asked for no upgrade.
             gw.metrics.record_gateway_5xx(site, from.visitor);
             return Sent::Answer(pages::not_running(site.look()));
@@ -668,7 +704,7 @@ pub async fn send(
             out.headers,
             from.visitor.clone(),
             visitor_side,
-            up,
+            hyper::upgrade::on(up),
             slot,
         ));
         let mut r = Response::new(Body::empty());
@@ -677,8 +713,13 @@ pub async fn send(
         return Sent::Answer(r);
     }
     gw.metrics.record_upstream(site, from.visitor, status);
-    let stream = up.bytes_stream().map_err(std::io::Error::other);
-    let mut r = Response::new(Body::from_stream(stream));
+    let answer = bounded(
+        Body::new(up.into_body()),
+        u64::MAX,
+        cfg.read_idle,
+        Arc::default(),
+    );
+    let mut r = Response::new(holding(answer, slot));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
     Sent::Answer(r)
@@ -766,12 +807,12 @@ async fn splice(
     headers: HeaderMap,
     visitor: Visitor,
     visitor_side: hyper::upgrade::OnUpgrade,
-    app_side: reqwest::Response,
-    _slot: Slot,
+    app_side: hyper::upgrade::OnUpgrade,
+    _slot: Arc<Slot>,
 ) {
     let cfg = gw.proxy.clone();
-    let (app, visitor_io) = match tokio::join!(app_side.upgrade(), visitor_side) {
-        (Ok(a), Ok(v)) => (a, hyper_util::rt::TokioIo::new(v)),
+    let (app, visitor_io) = match tokio::join!(app_side, visitor_side) {
+        (Ok(a), Ok(v)) => (TokioIo::new(a), TokioIo::new(v)),
         _ => {
             tracing::warn!(target: "ruum::gateway", "a WebSocket upgrade did not complete");
             return;
