@@ -21,7 +21,13 @@ NS=nats
 POD=nats-volume-check
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
-trap kread_cleanup EXIT
+# The check pod goes on every way out, or the next step would take it for a workload.
+check_made=""
+on_exit() {
+  [[ -z "$check_made" ]] || pod_gone "$NS" "$POD" || printf 'nats-remove: delete the pod %s/%s by hand\n' "$NS" "$POD" >&2
+  kread_cleanup
+}
+trap on_exit EXIT
 log() { printf 'nats-remove: %s\n' "$*"; }
 die() { printf 'nats-remove: error: %s\n' "$*" >&2; exit 1; }
 
@@ -72,6 +78,7 @@ workload() {
   local ns rel before after sts left i
   ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)" || exit 1
   [[ -n "${ns//[[:space:]]/}" ]] || return 0 # a new cluster, or after `volume --delete`
+  pod_gone "$NS" "$POD" || die "could not remove a leftover pod $NS/$POD: $(kread_err)"
   rel="$(releases)" || exit 1
   if grep -qx nats <<<"$rel"; then
     # A StatefulSet can say that its claims go with it. This one does not; check, do not assume.
@@ -121,6 +128,7 @@ check_pod() { # <claim>
 prove_empty() {
   local claim="$1" phase="" out="" list i
   pod_gone "$NS" "$POD" || die "could not remove a leftover pod $NS/$POD: $(kread_err)"
+  check_made=1
   check_pod "$claim" | kubectl create -f - >/dev/null || die "cannot make the pod $NS/$POD"
   # Until the last line is there, or the pod has ended without it.
   for ((i = 1; i <= 90; i++)); do
@@ -165,6 +173,7 @@ volume() {
   local delete="$1" ns found now claim uid
   ns="$(read_or_die "the namespace $NS" kubectl get namespace "$NS" --ignore-not-found -o name)" || exit 1
   [[ -n "${ns//[[:space:]]/}" ]] || { log "no namespace $NS: nothing left to remove"; return 0; }
+  pod_gone "$NS" "$POD" || die "could not remove a leftover pod $NS/$POD: $(kread_err)"
   no_workload
   if [[ "$delete" == yes ]]; then
     close_namespace 1 # the check pod
@@ -177,7 +186,6 @@ volume() {
   read -r claim uid <<<"$found"
   if [[ -n "$claim" ]]; then prove_empty "$claim"; else log "no volume claim in $NS"; fi
   if [[ "$delete" != yes ]]; then
-    pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
     log "nothing deleted (pass --delete to delete the claims above and the namespace $NS)"
     return 0
   fi
@@ -189,6 +197,7 @@ volume() {
     [[ "$now" == Running ]] || die "the check pod ended before the namespace was closed (phase $now), so nothing is proven any more"
   fi
   pod_gone "$NS" "$POD" || die "could not remove the pod $NS/$POD: $(kread_err)"
+  check_made=""
   no_workload
   now="$(claims)" || exit 1
   [[ "$now" == "$found" ]] || die "the volume claims changed during the check; nothing deleted"

@@ -34,7 +34,7 @@ case "$1 ${2:-}" in
   "get namespace") [[ -e "$S/ns" ]] && echo namespace/nats; exit 0 ;;
   "get statefulsets") cat "$S/sts.json" ;;
   "get pvc") [[ "${FAKE_EMPTY:-}" == pvc ]] || cat "$S/pvc.json" ;;
-  "get pods") [[ "${FAKE_EMPTY:-}" != pods ]] || exit 0; jq -Rnc '{items: [inputs | select(. != "") | {metadata: {name: .}}]}' "$S/pods" ;;
+  "get pods") [[ "${FAKE_EMPTY:-}" != pods ]] || exit 0; { cat "$S/pods"; [[ ! -e "$S/check.json" ]] || echo nats-volume-check; } | grep . | jq -Rnc '{items: [inputs | {metadata: {name: .}}]}' ;;
   "get "*.apps | "get "*.batch) jq -Rnc --arg k "$2" '{items: [inputs | select(startswith($k + " ")) | {metadata: {name: .}}]}' "$S/controllers" ;;
   "get resourcequota") jq -c "$([[ -n "${FAKE_QUOTA_LATE:-}" ]] && echo . || echo '.status.hard = .spec.hard')" "$S/quota.json" ;;
   "apply -f")
@@ -142,6 +142,12 @@ echo x >"$S/store/jetstream/left"
 run -- volume --delete
 want 1 "holds files, so it is not an empty store; refused" "any file refuses"
 kept "a file"
+[[ ! -e "$S/check.json" ]] && ok "a refused proof leaves no check pod" || bad "the check pod stays after a refusal"
+rm "$S/store/jetstream/left"; echo '{}' >"$S/check.json" # one that a lost connection left behind
+run -- workload
+want 0 "" "a platform step after a refused proof passes, also with a leftover check pod"
+run -- volume --delete
+want 0 "deleted the namespace nats" "... and so does a second try, once the store is empty"
 if [[ "$(id -u)" != 0 ]]; then
   cluster unreadable removed
   mkdir -p "$S/store/jetstream/secret/streams/x"; chmod 0 "$S/store/jetstream/secret"
