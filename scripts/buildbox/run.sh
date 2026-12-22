@@ -209,6 +209,9 @@ WRAPPER
     exec 6>"$SYNCLOCK"
     flock -n 6 || { echo "$name: a copy still runs; nothing started" >&2; exit 75; }
     exec 9>&-
+    # setup.sh --fresh-platform-db holds this alone while it resets the shared stack.
+    exec 5>"$HOME/w/.maintenance.lock"
+    flock -s -n 5 || { echo "$name: setup.sh resets the shared stack now; nothing started" >&2; exit 75; }
     [[ -d $W ]] || { echo "no $W" >&2; exit 2; }
     bash "$SWEEP" || true
     if [[ $reset != keep ]]; then
@@ -411,7 +414,7 @@ WRAPPER
       else echo "buildbox: the command left processes running; the name and its containers stay taken until they end (--kill)" >&2; fi
       echo "$status" >"$runs/$BUILDBOX_RUN.new" && mv "$runs/$BUILDBOX_RUN.new" "$runs/$BUILDBOX_RUN.status"
       rm -f "$pidfile"
-    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 6>&- 7>&- 9>&- &
+    ' buildbox-run "$RUNFILE" "$PIDFILE" "$RUNS" "$SWEEP" "$name" "$@" >"$D/start.log" 2>&1 </dev/null 5>&- 6>&- 7>&- 9>&- &
     for _ in $(seq 1 100); do [[ ! -s $RUNFILE ]] || break; sleep 0.1; done
     [[ -s $RUNFILE ]] || { echo "the command did not start" >&2; tail -n 5 "$D/start.log" >&2; exit 2; }
     rm -f "$CLAIM"
@@ -455,6 +458,11 @@ WRAPPER
     ;;
   end) if busy; then kill_running; echo "$name: ended what still ran"; else echo "$name: nothing runs"; fi ;;
   stop)
+    # Without its claim a call that prepares a run gives up at its next check; wait until it has,
+    # and until a copy has ended, so that nothing starts or is written under the delete.
+    rm -f "$CLAIM"
+    exec 6>"$SYNCLOCK"
+    flock -w 180 6 || { echo "$name: another call still copies or prepares; try --stop again" >&2; exit 75; }
     kill_running
     docker rm -f -v "$C" "$P" "$PD" >/dev/null 2>&1 || true
     docker rmi "$PDIMAGE" >/dev/null 2>&1 || true

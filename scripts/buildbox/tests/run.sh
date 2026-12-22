@@ -239,6 +239,20 @@ is "$rc" 75 "a slow preparation keeps the name when its claim is old"
 rc=0; wait "$first" || rc=$?
 is "$rc" 0 "... and then runs"
 
+# --stop while a run is being prepared: nothing starts afterwards.
+rm -f "$BOXHOME/preparing" "$BOXHOME/started"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/slowprep.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 30' >/dev/null 2>&1 & first=$!
+until_file "$BOXHOME/preparing" || bad "control: no slow preparation"
+box "$K" --stop >/dev/null 2>&1
+rc=0; wait "$first" || rc=$?
+[[ "$rc" == 75 && ! -e "$BOXHOME/started" && ! -e "$BOXHOME/w/$K" ]] && ok "--stop waits for a run that is being prepared, which then does not start" || bad "--stop left a run (exit $rc)"
+# While setup.sh resets the shared stack, nothing starts.
+flock "$BOXHOME/w/.maintenance.lock" sleep 3 & reset=$!
+sleep 0.3
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "no run starts while the shared stack is reset"
+wait "$reset"
+
 echo "== run.sh: signals"
 rm -f "$TMP/client.out"
 env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60; touch "$HOME/finished"' >"$TMP/client.out" 2>&1 &
@@ -368,7 +382,8 @@ echo 'test unreadableimage 127.0.0.1:4009/ruum/x/y@sha256:9' >>"$FAKE/imagelist"
 has "$(sweep --all)" "cannot read test image unreadableimage" "an image that cannot be read is named"
 rm -f "$FAKE/container.noimage"; sed -i '/unreadableimage/d' "$FAKE/imagelist"
 echo 'test i5 127.0.0.1:4010/ruum/x/y@sha256:9' >>"$FAKE/imagelist"; touch "$FAKE/rmifail"
-rc=0; sweep --all >/dev/null || rc=$?
+rc=0; out2="$(sweep --all)" || rc=$?
+has "$out2" "could not remove 1 of 1 image names of test registries that are gone (a container may use them): 127.0.0.1:4010/ruum/x/y@sha256:9" "... and names it"
 is "$rc" 1 "an image that cannot be removed makes the sweep fail"
 rm -f "$FAKE/rmifail"
 has "$out" "unowned" "--all lists the test containers without a run label"
