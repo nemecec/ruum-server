@@ -157,6 +157,37 @@ async fn a_blocked_write_ends_and_frees_the_live_switch(
     sqlx::query("rollback").execute(&mut holder).await.unwrap();
 }
 
+/// Postgres never cuts a `COMMIT` at the statement limit, so a timeout is never the answer to a
+/// write that is durable (Kimi review of CORE-3, finding 1): a commit that takes longer than the
+/// limit (a slow deferred trigger) succeeds.
+#[sqlx::test(migrations = false)]
+async fn a_commit_is_never_cut(_o: PgPoolOptions, connect: PgConnectOptions) {
+    let second = Duration::from_secs(10);
+    let pool = pool_of(limited(connect, Duration::from_millis(300), second, second)).await;
+    for sql in [
+        "create table c (x int)",
+        "create function slow() returns trigger language plpgsql as \
+         $$ begin perform pg_sleep(1); return null; end $$",
+        "create constraint trigger s after insert on c deferrable initially deferred \
+         for each row execute function slow()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("insert into c values (1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    tx.commit().await.expect("the commit is not cut");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let n: i64 = sqlx::query_scalar("select count(*) from c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
 /// A transaction whose holder stalls loses its session, and with it its locks.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stalled_transaction_lets_its_locks_go(_o: PgPoolOptions, connect: PgConnectOptions) {
