@@ -70,6 +70,15 @@ fn encoded_and_national_values_are_found() {
         ("call 5123 4567 now", "+37251234567", "call * now"),
         ("call 512 3456", "+3725123456", "call *"),
         ("call 5923-4567", "+37259234567", "call *"),
+        // A quote before the number is not an access log.
+        ("customer \" 5123 4567", "+37251234567", "customer \" *"),
+        ("customer \" 512 3456", "+3725123456", "customer \" *"),
+        (
+            "\"GET /x HTTP/1.1\" 5123 4567",
+            "+37251234567",
+            "\"GET /x HTTP/1.1\" *",
+        ),
+        ("c=%22%205123%204567", "+37251234567", "c=%22%20*"),
         ("tel 51234567", "+37251234567", "tel *"),
         ("tel 37251234567", "+37251234567", "tel *"),
         (
@@ -277,6 +286,45 @@ fn one_person_has_one_pseudonym() {
     }
 }
 
+/// Every byte of `s` as a percent escape.
+fn escaped(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// Kimi's last review of PRIV-2, finding 2: a long address with every byte escaped is longer than
+/// any address, and is still the same person in a field, in a lookup and in free text.
+#[test]
+fn a_long_encoded_address_is_the_same_person() {
+    let p = pz();
+    for address in [
+        format!("{}@{}.ee", "a".repeat(64), "b".repeat(132)),
+        format!("{}@{}.ee", "õ".repeat(60), "b".repeat(100)),
+    ] {
+        let want = classify::person_pseudonym(&p, &AttrValue::Str(address.clone()));
+        let marker = scrub::person_marker(&address, &p);
+        assert_eq!(
+            marker,
+            format!("<person {}>", want.id().trim_start_matches("p_"))
+        );
+        let once = escaped(&address);
+        let twice = once.replace('%', "%25");
+        let most = escaped(&once);
+        assert!(once.len() > 512 && most.len() == 9 * address.len());
+        for form in [once, twice, most] {
+            assert_eq!(
+                classify::person_pseudonym(&p, &AttrValue::Str(form.clone())),
+                want,
+                "the field {form:?}"
+            );
+            let (out, _) = scrub::scrub(&format!("to {form} end"), &p);
+            assert_eq!(out, format!("to {marker} end"), "the text {form:?}");
+        }
+    }
+    // The limit is on the decoded text.
+    let long = escaped(&format!("{}@acme.ee", "A".repeat(600)));
+    assert_eq!(scrub::canonical_value(&long), long);
+}
+
 #[test]
 fn personal_codes_need_a_date_and_the_check_digit() {
     for good in ["38001085718", "49403136515", "50001010006"] {
@@ -306,6 +354,9 @@ fn numbers_that_are_no_person_stay() {
         "\"GET /x HTTP/1.1\" 502 1570 12ms",
         "\"GET /x HTTP/1.1\" 520 1234",
         "\"GET /x HTTP/1.1\" 599 1234",
+        "\"GET /x HTTP/2\" 599 1234 12ms",
+        r#"{"log":"\"GET /x HTTP/1.1\" 599 1234"}"#,
+        "%22GET%20/x%20HTTP/1.1%22%20599%201234",
         "status 522 1234",
         "ports 5000-5999",
         "bytes 5000-5999/9999",

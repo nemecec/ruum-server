@@ -152,9 +152,12 @@ pub fn find(text: &str) -> Vec<Match> {
         .collect()
 }
 
-/// The longest value that [`canonical_value`] looks at: longer than any email address (254
-/// bytes), also with some escapes.
+/// The longest value that [`canonical_value`] looks at, counted after its escapes are decoded:
+/// longer than any email address (254 bytes).
 const MAX_PERSON_BYTES: usize = 512;
+
+/// Two levels of percent escapes make at most nine bytes of one (`@`, `%40`, `%25%34%30`).
+const MAX_ENCODED_PERSON_BYTES: usize = 9 * MAX_PERSON_BYTES;
 
 /// The canonical form of a whole value: when the value (without spaces around it) is one email,
 /// phone number, IBAN or personal code, the form that [`scrub`] hashes for it in free text, else
@@ -163,7 +166,11 @@ const MAX_PERSON_BYTES: usize = 512;
 /// counts as an Estonian mobile number without a word before it: this only names the pseudonym.
 pub fn canonical_value(value: &str) -> Cow<'_, str> {
     let v = value.trim();
-    if v.is_empty() || v.len() > MAX_PERSON_BYTES {
+    // An encoded address can be much longer than the address, so the limit is on the decoded text.
+    if v.is_empty()
+        || v.len() > MAX_ENCODED_PERSON_BYTES
+        || (v.len() > MAX_PERSON_BYTES && percent_decoded(v).len() > MAX_PERSON_BYTES)
+    {
         return Cow::Borrowed(value);
     }
     if let [h] = &hits(v)[..]
@@ -988,9 +995,9 @@ fn after_phone_word(b: &[u8], i: usize) -> bool {
 
 /// Whether two groups of digits are written as an Estonian mobile number: `5123 4567` and `512
 /// 3456`, or `5123-4567` when it cannot be a range that goes up (`5000-5999`). A status
-/// code in use (`500` to `511`, `520` to `530`) before the last group, or any such number after a
-/// quote, is the status and the size in an access log, and
-/// `51 234 567` a number with thousands, so they count only after a phone word.
+/// code in use (`500` to `511`, `520` to `530`) before the last group is a status and a size
+/// (any other one in an access log: [`access_log_status`]), and `51 234 567` a number with
+/// thousands, so they count only after a phone word.
 fn mobile_groups(s: &[u8]) -> bool {
     let Some(at) = s.iter().position(|c| phone_sep(*c)) else {
         return false;
@@ -1008,6 +1015,24 @@ fn mobile_groups(s: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the number at `i` is the status of an access log: three digits and a space right after
+/// the request line (`"GET /x HTTP/1.1" 599 1234`; the quote can have a `\` in JSON). Any other
+/// quote before a number says nothing (`customer " 5123 4567`).
+fn access_log_status(b: &[u8], i: usize) -> bool {
+    let Some(line) = b[..i].strip_suffix(b"\" ") else {
+        return false;
+    };
+    let line = line.strip_suffix(b"\\").unwrap_or(line);
+    let version = match line {
+        [.., b'H', b'T', b'T', b'P', b'/', major, b'.', minor] => {
+            major.is_ascii_digit() && minor.is_ascii_digit()
+        }
+        [.., b'H', b'T', b'T', b'P', b'/', major] => major.is_ascii_digit(),
+        _ => false,
+    };
+    version && run_end(b, i, |c| c.is_ascii_digit()) == i + 3 && b.get(i + 3) == Some(&b' ')
 }
 
 /// Whether ` 2026-12-22` follows at `i`.
@@ -1036,7 +1061,7 @@ fn estonian_mobiles(b: &[u8], out: &mut Vec<Match>) {
             && (estonian_mobile(&digits) || (estonian_with_code(&digits) && after_phone_word(b, i)))
             && !(end < b.len() && is_alnum(b[end]))
             && !in_decimal(b, i, end)
-            && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && !b[..i].ends_with(b"\" ")))
+            && (after_phone_word(b, i) || (mobile_groups(&b[i..end]) && !access_log_status(b, i)))
         {
             out.push(Match {
                 start: i,
