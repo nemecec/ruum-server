@@ -134,6 +134,14 @@ callers='^(state=callerstate|code=callercode|loc=callerloc|cookie=callercookie|c
   ok "report-replicas: no generated value in a curl's environment" ||
   bad "report-replicas: exported names: exit $rc: $(grep -Evc "$callers" "$TMP/env" 2>/dev/null) other lines"
 
+# Kimi review of REPORT-6: a shell trace prints none of the values either.
+rm -rf "$TMP/codes"
+rc=0
+out="$(PATH="$TMP/bin:$PATH" RUUM_REPORT_HOST=board.plaza.apps.staging.ruumapps.net \
+  RUUM_SECRETS_FILE=/nonexistent bash -x "$CHECK" 2>&1)" || rc=$?
+[[ $rc == 0 && "$out" == *"report replicas: all checks passed"* ]] && ! grep -Eq "$leaks" <<<"$out" &&
+  ok "report-replicas: bash -x prints no state, code, cookie or token" || bad "report-replicas: bash -x: exit $rc, or a value is printed"
+
 echo perpod >"$TMP/mode"
 run
 [[ $rc == 1 ]] && has "FAIL gw-a -> gw-b: the code of one pod answered 400 on the other pod (want 201)" "pods that keep codes to themselves fail" ||

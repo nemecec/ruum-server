@@ -10,30 +10,39 @@
 # the edge sends none that it can read, every anonymous client shares the edge's own address, and
 # the gateway logs a warning (crates/ruum-gateway/src/reports/address.rs, PROXY_WARNING).
 #
-# 1. One real handoff through the public edge (https://<host>/.ruum/v1/reports/handoff) answers
-#    302 to https://<platform>/report/callback with a code and this request's state: the gateway gives a code only after
-#    it counted the request in the address bucket.
+# 1. Two requests through the public edge, one per route of the edge to the gateway. The gateway
+#    says in the header Ruum-Report-Address of its answer where it took the client address of
+#    that same request from (crates/ruum-gateway/src/reports/address.rs, mark); it must be
+#    "forwarded", once:
+#    - a filing without a report session (POST https://<platform>/.ruum-report/v1/reports) is
+#      refused with 401, after the gateway read its address. It counts in no limit.
+#    - a handoff (https://<host>/.ruum/v1/reports/handoff) answers 302 to
+#      https://<platform>/report/callback with a code and this request's state, or 429 when an
+#      allowance is used up: anybody can use up a public app's 600 anonymous handoffs an hour,
+#      and that must not stop a release (Kimi review of REPORT-6). A 503 is asked again twice.
 # 2. The log of every ruum-gateway pod (the current container, and the previous one of a
-#    container that restarted) is read after that request, and the warning is not in it. The
-#    warning comes at most once a minute per replica, so the whole log counts, not only the lines
-#    since the request: a warning that this request would have caused can only be missing when an
-#    earlier one is there. Each log must still have the line the gateway writes when it starts: a
-#    log that Kubernetes rotated has lost its first lines, and maybe the warning, so it fails.
-#    The pods and their restarts must be the same before the request and after the last read.
+#    container that restarted) is read after the requests, and the warning is not in it: no real
+#    report request since the pods started came without a usable header either. A log that lost
+#    its first lines (Kubernetes rotated it: an app can make the gateway log a lot), or an older
+#    log that is gone after a second restart, is a NOTE and no failure: part 1 needs no log. The
+#    pods and their restarts must be the same before the requests and after the last read.
 #
-# So any report request without a usable header since the pods started fails the check.
 # ops/report-replicas-check.sh talks to the pods without the edge and sends the header itself.
 # What it does not prove: that the address is the client's own and not another one that the edge
-# made up (the gateway logs no address).
+# made up (the gateway tells no address).
 #
 # It reads pods and logs with the observer's kubeconfig only (backlog O-51), files no report and
 # prints no state, no code and no log line. The code is never redeemed and ends after 60 s. A
 # cluster read that keeps failing is an ERROR line (ops/kube-read.sh, card OPS-8), exit 2; a
 # FAIL is exit 1; no report host: SKIP, exit 0. status.sh --checks runs it, and release.sh stops
-# on a FAIL, on an ERROR and without the success line. tests/report-edge.sh tests it offline.
+# on a FAIL, on an ERROR and without the success line (so also on a SKIP), and repeats a NOTE as
+# a warning. tests/report-edge.sh tests it offline. No shell trace (bash -x): it would print the
+# state and the code.
 #
 # Settings: RUUM_STAGING_PUBLIC (the platform host, default staging.ruum.space);
-# RUUM_REPORT_LOG_WAIT (seconds between the request and the reads, default 3).
+# RUUM_REPORT_LOG_WAIT (seconds between the requests and the reads, and between two tries of a
+# handoff, default 3).
+{ set +x; } 2>/dev/null
 set -uo pipefail
 PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
@@ -48,6 +57,7 @@ HOST="${RUUM_REPORT_HOST:-$(secret STG_SMOKE_REPORT_HOST)}"
 failed=0 readerr=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
+note() { printf 'NOTE %s\n' "$*"; }
 
 if [[ -z "$HOST" ]]; then
   echo "SKIP report edge: no RUUM_REPORT_HOST (STG_SMOKE_REPORT_HOST), the host of a public live app"
@@ -105,22 +115,60 @@ list() {
 
 list "$WORK/before" || finish
 
-# 1. The handoff through the edge. The same CA rule as ops/smoke.sh.
-issuer="$(echo | openssl s_client -connect "$HOST:443" -servername "$HOST" 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)"
-K=()
-case "$issuer" in *STAGING* | *"Fake LE"*) K=(-k) ;; esac
-declare +x state loc
-state="$(openssl rand -hex 24)"
-status="$(printf 'url = "https://%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: document"\n' "$HOST" "$state" |
-  curl -s ${K[@]+"${K[@]}"} -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 30 -K -)" || status=000
-[[ "$status" =~ ^[0-9]{3}$ ]] || status=000
-# Exactly one Location, with a code and the state of this request: only the gateway's answer to it.
-loc="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p')"
-if [[ "$status" == 302 && "$loc" =~ ^https://([a-z0-9.-]+)/report/callback\?code=[A-Za-z0-9_-]+\&state=([0-9a-f]+)$ &&
-  "${BASH_REMATCH[1]}" == "$PUBLIC" && "${BASH_REMATCH[2]}" == "$state" ]]; then
-  pass "report edge: a handoff through the edge reaches the gateway and is counted (302 with a code)"
-else
-  fail "report edge: a handoff through the edge answered $status (want 302 to https://$PUBLIC/report/callback with a code and the request's state; 429: too many handoffs of this address in an hour)"
+# 1. The two requests through the edge. The same CA rule as ops/smoke.sh.
+# ask HOST CONFIG: one request with this curl config (on stdin, never in the arguments): its
+# status in $status, its headers in $WORK/h, the value of Ruum-Report-Address in $source (all
+# values, so two headers are no "forwarded").
+ask() {
+  local issuer K=()
+  issuer="$(echo | openssl s_client -connect "$1:443" -servername "$1" 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)"
+  case "$issuer" in *STAGING* | *"Fake LE"*) K=(-k) ;; esac
+  : >"$WORK/h"
+  status="$(printf '%s' "$2" | curl -s ${K[@]+"${K[@]}"} -o /dev/null -D "$WORK/h" -w '%{http_code}' --max-time 30 -K -)" || status=000
+  [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
+  source="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Rr][Uu][Uu][Mm]-[Rr][Ee][Pp][Oo][Rr][Tt]-[Aa][Dd][Dd][Rr][Ee][Ss][Ss]: *//p')"
+}
+# from_edge WHAT: whether the gateway took the address of this request from the edge.
+from_edge() {
+  case "$source" in
+    forwarded) return 0 ;;
+    proxy) fail "report edge: $1 reached the gateway without a usable X-Forwarded-For: anonymous reporters share one address bucket" ;;
+    peer) fail "report edge: $1 reached the gateway from a public address, not through the edge" ;;
+    *) fail "report edge: $1 answered $status without one Ruum-Report-Address of the gateway, so its client address is not proven" ;;
+  esac
+  return 1
+}
+declare +x status source state loc config
+
+config="$(printf 'url = "https://%s/.ruum-report/v1/reports"\nrequest = "POST"\ndata = ""\n' "$PUBLIC")"
+ask "$PUBLIC" "$config"
+if from_edge "a filing through the edge"; then
+  if [[ "$status" == 401 ]]; then
+    pass "report edge: the gateway takes the client address of a filing from the edge (401 without a report session)"
+  else
+    fail "report edge: a filing without a report session answered $status (want 401)"
+  fi
+fi
+
+for try in 1 2 3; do
+  state="$(openssl rand -hex 24)"
+  config="$(printf 'url = "https://%s/.ruum/v1/reports/handoff?state=%s"\nheader = "Sec-Fetch-Mode: navigate"\nheader = "Sec-Fetch-Dest: document"\n' "$HOST" "$state")"
+  ask "$HOST" "$config"
+  # A 503 of the gateway is a busy moment of the app's tenant or of the report store.
+  [[ "$status" == 503 && $try != 3 ]] || break
+  sleep "$LOG_WAIT"
+done
+if from_edge "a handoff through the edge"; then
+  # Exactly one Location, with a code and the state of this request.
+  loc="$(tr -d '\r' <"$WORK/h" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p')"
+  if [[ "$status" == 302 && "$loc" =~ ^https://([a-z0-9.-]+)/report/callback\?code=[A-Za-z0-9_-]+\&state=([0-9a-f]+)$ &&
+    "${BASH_REMATCH[1]}" == "$PUBLIC" && "${BASH_REMATCH[2]}" == "$state" ]]; then
+    pass "report edge: the gateway takes the client address of a handoff from the edge (302 with a code)"
+  elif [[ "$status" == 429 ]]; then
+    pass "report edge: the gateway takes the client address of a handoff from the edge (429: an allowance of handoffs is used up)"
+  else
+    fail "report edge: a handoff through the edge answered $status (want 302 to https://$PUBLIC/report/callback with a code and the request's state, or 429)"
+  fi
 fi
 
 # 2. The warning in the gateway's logs.
@@ -130,11 +178,11 @@ if ! cmp -s "$WORK/before" "$WORK/after"; then
   fail "report edge: the ruum-gateway pods changed during the check (a rollout or a restart); run it again when they are stable"
 fi
 
-# scan WHAT LOGS-ARGS...: one container log. It must have the gateway's start line (else it is
-# rotated or another log, and proves nothing) and not the warning.
+# scan WHAT LOGS-ARGS...: one container log. It must not have the warning; without the gateway's
+# start line it is not complete (a NOTE).
 logs=0
 scan() {
-  local what="$1" n size
+  local what="$1" n size whole=1
   shift
   if ! kread --nonempty k logs "$@" --limit-bytes="$LIMIT" >"$WORK/log"; then
     unread "report edge: could not read the log of $what: $(kread_err)"
@@ -142,8 +190,8 @@ scan() {
   fi
   size="$(wc -c <"$WORK/log" | tr -d ' ')"
   if [[ "$size" -ge "$LIMIT" ]]; then
-    fail "report edge: the log of $what is over $LIMIT bytes and may be cut"
-    return
+    note "report edge: the log of $what is over $LIMIT bytes; only that much was searched for the warning"
+    whole=0
   fi
   # "<start lines> <warnings>". A line that is no JSON but has the text counts too.
   if ! n="$(jq -R -r -n --arg w "$WARNING" --arg s "$STARTED" '
@@ -163,9 +211,9 @@ scan() {
   if [[ "${n#* }" != 0 ]]; then
     fail "report edge: $what logged ${n#* } times that a report request came without a usable X-Forwarded-For: anonymous reporters share one address bucket"
   elif [[ "${n% *}" == 0 ]]; then
-    fail "report edge: the log of $what does not have the gateway's start line (rotated, or not a gateway log), so it cannot prove that no warning was logged"
+    note "report edge: the log of $what does not have the gateway's start line (rotated), so an earlier warning may be lost"
   else
-    logs=$((logs + 1))
+    logs=$((logs + whole))
   fi
 }
 while read -r pod _ containers; do
@@ -173,7 +221,7 @@ while read -r pod _ containers; do
     scan "$pod" "$pod" -c "${c%%:*}"
     [[ "${c##*:}" == 0 ]] || scan "$pod before its restart" "$pod" -c "${c%%:*}" --previous
     # Kubernetes keeps only one previous log.
-    [[ "${c##*:}" -le 1 ]] || fail "report edge: $pod restarted ${c##*:} times, so its older logs are gone and cannot prove that no warning was logged"
+    [[ "${c##*:}" -le 1 ]] || note "report edge: $pod restarted ${c##*:} times, so its older logs are gone and an earlier warning may be lost"
   done
 done <"$WORK/after"
 # A restart or a new pod while the logs were read would hide a log (Kimi review of REPORT-6).
@@ -181,5 +229,5 @@ if list "$WORK/end" && ! cmp -s "$WORK/after" "$WORK/end"; then
   fail "report edge: the ruum-gateway pods changed while their logs were read; run it again when they are stable"
 fi
 [[ $failed == 0 && $readerr == 0 ]] &&
-  pass "report edge: no report request without a usable X-Forwarded-For in $logs gateway logs"
+  pass "report edge: no warning of a report request without a usable X-Forwarded-For ($logs complete gateway logs)"
 finish
