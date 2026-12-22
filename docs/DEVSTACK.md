@@ -39,8 +39,6 @@ All ports bind to `127.0.0.1`. The stack does not use 5433, 8080, 8787 or 8788 (
 | 8180 | Zitadel (issuer `http://localhost:8180`, console `http://localhost:8180/ui/console`) |
 | 50051 | SpiceDB gRPC |
 | 8543 | SpiceDB HTTP gateway |
-| 4222 | NATS client (JetStream on) |
-| 8222 | NATS monitoring |
 | 8200 | OpenBao (dev mode) |
 | 8025 | Mailpit web UI and API |
 | 1025 | Mailpit SMTP |
@@ -108,7 +106,6 @@ All ports bind to `127.0.0.1`. The stack does not use 5433, 8080, 8787 or 8788 (
 - **SpiceDB**: Postgres datastore in the database `spicedb`. The one-shot service
   `spicedb-migrate` runs `migrate head` before SpiceDB starts. The preshared key is
   `SPICEDB_PRESHARED_KEY` in `.env`.
-- **NATS**: JetStream with at most 64 MB memory store and 2 GB file store.
 - **OpenBao**: dev mode. It is unsealed, keeps its data in memory and loses it on a restart.
   The root token is `BAO_DEV_ROOT_TOKEN` in `.env`. `dev.sh up` enables the transit engine
   (`transit/`) and the key `ruum-tenant-keys` (type `aes256-gcm96`) at each start, because a
@@ -137,7 +134,7 @@ All ports bind to `127.0.0.1`. The stack does not use 5433, 8080, 8787 or 8788 (
 - **oidc-mock**: only with `--sso-mock`. `mock-oauth2-server` of NAV, for automated tests of
   sign-in through an external provider. See "Sign-in providers".
 
-Memory limits: Postgres 1 GB, postgres-data and Zitadel 768 MB each, SpiceDB, Garage, NATS, OpenBao and litestream 256 MB each,
+Memory limits: Postgres 1 GB, postgres-data and Zitadel 768 MB each, SpiceDB, Garage, OpenBao and litestream 256 MB each,
 Mailpit and Caddy 128 MB each, Forgejo 512 MB, oidc-mock 256 MB. When idle, the stack uses about 350 MB.
 
 ### Turning the report widget on for a test app (laptop)
@@ -614,7 +611,6 @@ docker compose -p ruum exec spicedb grpc_health_probe -addr=localhost:50051
 curl -X POST http://127.0.0.1:8543/v1/schema/read -H "Authorization: Bearer $SPICEDB_PRESHARED_KEY" -d '{}'
 curl http://localhost:8180/debug/healthz
 curl http://localhost:8180/.well-known/openid-configuration
-curl 'http://127.0.0.1:8222/healthz?js-enabled-only=true'
 curl http://127.0.0.1:8200/v1/sys/health
 curl http://127.0.0.1:8025/api/v1/info
 curl --cacert deploy/dev/.state/caddy-root.crt https://ruum.localhost/caddy-health

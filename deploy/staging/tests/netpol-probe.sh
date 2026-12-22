@@ -83,7 +83,6 @@ chmod +x "$TMP/bin/kubectl"
 # The open paths of the policy; every other path of the probe is closed.
 OPEN_PATHS='ruum-server pg-rw.data.svc.cluster.local:5432
 ruum-server spicedb.authz.svc.cluster.local:8443
-ruum-server nats.nats.svc.cluster.local:4222
 ruum-server mailpit.ops.svc.cluster.local:1025
 ruum-edge ruum-server.ruum.svc.cluster.local:8491
 ruum-edge ruum-server-internal.ruum.svc.cluster.local:8493
@@ -141,9 +140,9 @@ has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 2 t
 [[ "$(grep -cx unknown "$S/answered")" == 2 ]] && ok "netpol-probe: NETPOL_PROBE_TRIES bounds the tries" || bad "netpol-probe: the unknown pod's probe ran $(grep -cx unknown "$S/answered") times, want 2"
 
 echo "== netpol-probe.sh: a wrong answer"
-probe wrong -- 'unknown nats.nats.svc.cluster.local:4222'
+probe wrong -- 'unknown mailpit.ops.svc.cluster.local:8025'
 code 1 "a wrong answer exits 1"
-has "FAIL unknown-pod -> nats.nats.svc.cluster.local:4222: got 'open' (try 1), want closed" "names the wrong path"
+has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1), want closed" "names the wrong path"
 has "netpol probe: FAILED" "the summary says failed"
 hasnt "RETRY" "a complete answer is not retried, also when it is wrong"
 probe wrongdown FAKE_DROP_WHO=ruum-edge -- 'ruum-server zitadel.auth.svc.cluster.local:8080'

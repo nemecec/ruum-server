@@ -76,7 +76,7 @@ log "deploy controller $DEPLOY_CONTROLLER_IMAGE (commit $DEPLOY_CONTROLLER_COMMI
 for n in SCW_BACKUP_ACCESS_KEY SCW_BACKUP_SECRET_KEY HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY \
   STG_ZITADEL_MASTERKEY STG_PG_RUUM_PASSWORD STG_PG_RUUM_APP_PASSWORD STG_PG_ZITADEL_PASSWORD STG_PG_SPICEDB_PASSWORD \
   STG_SPICEDB_PRESHARED_KEY STG_RUUM_TOKEN_SIGNING_KEY STG_RUUM_CONTENT_SIGNING_KEY \
-  STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_NATS_RUUM_PASSWORD STG_ALLOWED_EMAILS \
+  STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_ALLOWED_EMAILS \
   SCW_DEFAULT_PROJECT_ID SCW_SMTP_SECRET_KEY \
   STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
   [[ -n "${!n:-}" ]] || die "$n is missing (secrets-push.sh sends it; steps.sh platform computes STG_EGRESS_DENY)"
@@ -173,7 +173,6 @@ printf 'dsn=postgres://zitadel:%s@pg-rw.data.svc.cluster.local:5432/zitadel?sslm
 printf 'user=%s\npassword=%s\n' "$SCW_DEFAULT_PROJECT_ID" "$SCW_SMTP_SECRET_KEY" | secret auth zitadel-smtp
 printf 'preshared-key=%s\ndatastore-uri=postgres://spicedb:%s@pg-rw.data.svc.cluster.local:5432/spicedb?sslmode=verify-full&sslrootcert=/pg-ca/ca.crt\n' \
   "$STG_SPICEDB_PRESHARED_KEY" "$STG_PG_SPICEDB_PASSWORD" | secret authz spicedb
-printf 'ruum-password=%s\n' "$STG_NATS_RUUM_PASSWORD" | secret nats nats-auth
 {
   printf 'HETZNER_ACCESS_KEY_ID=%s\nHETZNER_SECRET_ACCESS_KEY=%s\n' "$HETZNER_S3_ACCESS_KEY" "$HETZNER_S3_SECRET_KEY"
   printf 'SCW_ACCESS_KEY_ID=%s\nSCW_SECRET_ACCESS_KEY=%s\n' "$SCW_BACKUP_ACCESS_KEY" "$SCW_BACKUP_SECRET_KEY"
@@ -183,6 +182,9 @@ printf 'ruum-password=%s\n' "$STG_NATS_RUUM_PASSWORD" | secret nats nats-auth
 
 # `helmfile sync`, not `apply`: apply needs the helm-diff plugin, which the tools image does not
 # carry (every tool there is pinned by SHA-256; a plugin would be one more download).
+# NATS left the platform (card O-NATS): its workload goes before the platform chart drops the
+# network policies of its namespace. The volume stays (ops/nats-remove.sh volume, by hand).
+bash "$STG/ops/nats-remove.sh" workload >&2 || die "could not remove the NATS workload (ops/nats-remove.sh); run the platform step again"
 log "platform charts (helmfile)"
 # The registry's node sources: one /32 per node from its pod range (registry-node-sources.jq),
 # so the nodes' containerd reaches the registry across nodes; never the whole pod range. Before

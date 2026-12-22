@@ -272,6 +272,17 @@ init_idps() {
   RUUM_DEV_ROOT="$ROOT" ZITADEL_URL="$ZITADEL_URL" "$ROOT/scripts/zitadel_idps.sh" "$@"
 }
 
+# NATS left the stack (card O-NATS): `up` removes the container that an older checkout started.
+# Its volume ruum_nats stays until `clean` or a hand `docker volume rm ruum_nats`.
+remove_nats() {
+  local old
+  old="$(docker ps -aq --filter label=com.docker.compose.project=ruum --filter label=com.docker.compose.service=nats)"
+  [[ -n "$old" ]] || return 0
+  # shellcheck disable=SC2086
+  docker rm -f $old >/dev/null
+  log "removed the NATS container of an older checkout (its volume stays: docker volume rm ruum_nats)"
+}
+
 cmd_up() {
   need docker
   ensure_env
@@ -294,6 +305,7 @@ cmd_up() {
   wait_healthy 120
   ensure_databases
   ensure_data_cluster
+  remove_nats
   log "starting the stack"
   compose ${profile[@]+"${profile[@]}"} up -d
   wait_healthy 300
@@ -378,7 +390,6 @@ export ZITADEL_WEB_CLIENT_ID=${ZITADEL_WEB_CLIENT_ID:-}
 export ZITADEL_API_CLIENT_ID=${ZITADEL_API_CLIENT_ID:-}
 export ZITADEL_API_CLIENT_SECRET=${ZITADEL_API_CLIENT_SECRET:-}
 export ZITADEL_SERVICE_PAT_FILE=$STATE/zitadel/bootstrap.pat
-export NATS_URL=nats://127.0.0.1:4222
 export BAO_ADDR=http://127.0.0.1:8200
 export BAO_TOKEN=$BAO_DEV_ROOT_TOKEN
 export RUUM_LOCAL_KEK_FILE=$KEK_FILE
@@ -422,6 +433,7 @@ main() {
     clean)
       ensure_env
       compose "${ALL_PROFILES[@]}" down -v --remove-orphans
+      docker volume rm -f ruum_nats >/dev/null 2>&1 || true # of a checkout before card O-NATS
       rm -rf "$STATE"
       clean_sqlite
       log "volumes, deploy/dev/.state (with the local KEK file) and deploy/dev/data/sqlite deleted (deploy/dev/.env is kept)"

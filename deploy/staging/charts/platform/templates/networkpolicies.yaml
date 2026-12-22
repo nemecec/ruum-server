@@ -5,7 +5,7 @@
 # the sandboxes of ruum-apps. Every other pod's outgoing traffic is open, so Zitadel reaches
 # Scaleway's SMTP on port 587 (backlog O-20). The Hetzner firewall has inbound rules only. If an
 # egress policy is added for Zitadel, allow auth/zitadel to TCP 587 out (and DNS).
-{{- $ns := list "data" "authz" "auth" "ops" "nats" "ruum" "edge" "ruum-deploy" "ruum-apps" }}
+{{- $ns := list "data" "authz" "auth" "ops" "ruum" "edge" "ruum-deploy" "ruum-apps" }}
 {{- /* The private and special ranges that the gateway and the egress proxy never reach outside
        the cluster rules below (the egress proxy checks them again after resolution). They mirror
        the refused ranges of crates/ruum-egress/src/addr.rs (review of I-6, Kimi 7). IPv6: only
@@ -120,26 +120,6 @@ spec:
             matchLabels: { app: ruum-server }
       ports:
         - { protocol: TCP, port: 1025 }
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: nats-clients
-  namespace: nats
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
-  ingress:
-    # The NATS servers of the cluster route to each other.
-    - from:
-        - podSelector: {}
-    - from:
-        - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: ruum }
-          podSelector:
-            matchLabels: { app: ruum-server }
-      ports:
-        - { protocol: TCP, port: 4222 }
 ---
 # ruum-server: the platform and WebDAV listeners and the internal `ask` listener, from the edge
 # only (review 1 B-6: the ask endpoint is never routed through the public edge).

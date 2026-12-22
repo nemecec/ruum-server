@@ -157,7 +157,7 @@ if [[ $infra_only == 1 ]]; then
   stg_log "done (--infra-only). kubeconfig and talosconfig are in $STG_WORK"
   exit 0
 fi
-stg_log "platform: namespaces, network policy, CNPG, SpiceDB, Zitadel, NATS, Mailpit, edge"
+stg_log "platform: namespaces, network policy, CNPG, SpiceDB, Zitadel, Mailpit, edge"
 bash "$STG_HERE/secrets-push.sh" platform ${restore_from:+--restore-from "$restore_from"}
 stg_audit apply "platform ok"
 stg_log "backups: WAL push and a base backup into the COMPLIANCE-locked bucket (code review F-7)"
