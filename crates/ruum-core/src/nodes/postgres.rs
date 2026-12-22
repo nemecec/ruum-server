@@ -15,6 +15,19 @@
 //! relationship and no trash root of its own); the delivery worker deletes them after the
 //! provider took the `purged` hook (`providers::postgres`, `finish_purge`).
 //!
+//! # The tree lock (card TREE-1)
+//!
+//! An operation that changes an edge of the tree takes the tenant's tree lock ([`lock_tree`],
+//! an advisory lock until the commit) before it locks a node row: move, trash, restore, purge,
+//! and a create or copy that makes member links. Edges are `parent_id` and live member links.
+//! Under the lock it reads the edges that it changes again, so two such operations never work on
+//! an old state: a move deletes the parent that the node really has, two crossed moves cannot
+//! close a loop, the last of two links that go at once takes the `collection` tuple with it, and
+//! a purge does not delete an item that a restore took out of its folder. The order of the locks
+//! is: publication lock, tree lock, node rows, the rows of publications and apps, journal
+//! counter. Permission checks and engine reads come before the lock, except the reads of nodes
+//! that changed meanwhile.
+//!
 //! Names are unique among the live children of a folder by the index `nodes_live_name_key`
 //! (`lower(name)`); a race on a name ends in `name_taken`. The trigger
 //! `nodes_link_target_check` refuses a link target of another tenant.
@@ -22,7 +35,9 @@
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::actor::{Actor, PrincipalKind, PrincipalRef};
-use crate::authz::{self, Authz, ObjectRef, Permission, RelationshipUpdate, outbox, tuples};
+use crate::authz::{
+    self, Authz, ObjectRef, Permission, Relationship, RelationshipUpdate, outbox, tuples,
+};
 use crate::error::{ApiError, Error, ErrorCode};
 use crate::ids::PrincipalId;
 use crate::journal::postgres::{append, begin_tenant};
@@ -130,6 +145,16 @@ pub(crate) async fn load(
         .await?
         .ok_or_else(rules::node_not_found)?;
     node_of(&row)
+}
+
+/// The tenant's tree lock until the end of the transaction (module docs, "The tree lock"). Take
+/// it after the publication lock and before any node row.
+pub(crate) async fn lock_tree(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ruum.tree:' || $1::text, 0))")
+        .bind(tenant.0)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Loads a live node of the tenant and locks it against changes (`for share`).
@@ -447,6 +472,7 @@ impl PgNodeStore {
         let mut t = self.begin(ctx).await?;
         // The shared publication lock before any node lock (see `move_node`).
         crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
+        lock_tree(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if discard {
             let (has_children, touched): (bool, bool) = sqlx::query_as(
@@ -698,17 +724,36 @@ impl PgNodeStore {
         expired: bool,
         trashed_by: Option<Actor>,
     ) -> Result<ChangeInfo> {
+        let not_a_root =
+            || rules::conflict("the node is not a trashed root", "read the trash again");
+        // The tuples first, without a lock: one engine call per node can take minutes for a
+        // large folder, and nobody must wait for the tree lock that long.
+        let before = {
+            let mut c = self.conn(ctx).await?;
+            if load(&mut c, ctx.tenant, id, false).await?.trash_root != Some(id) {
+                return Err(not_a_root());
+            }
+            let rows = subtree(&mut c, ctx.tenant, id, false).await?;
+            c.commit().await?;
+            rows
+        };
+        let mut known: HashMap<NodeId, (i64, Vec<Relationship>)> =
+            HashMap::with_capacity(before.len());
+        for r in before {
+            let tuples = self.authz.read(&ObjectRef::node(r.node.id)).await?;
+            known.insert(r.node.id, (r.node.revision, tuples));
+        }
         let mut t = self.begin(ctx).await?;
+        lock_tree(&mut t.tx, ctx.tenant).await?;
         let root = load(&mut t.tx, ctx.tenant, id, true).await?;
         if root.trash_root != Some(id) {
-            return Err(rules::conflict(
-                "the node is not a trashed root",
-                "read the trash again",
-            ));
+            return Err(not_a_root());
         }
         if trashed_by.is_some_and(|a| root.node.updated_by != a) {
             return Err(rules::not_discardable());
         }
+        // The list that counts is read under the lock: an item that was restored into another
+        // folder meanwhile is not below the root any more and stays (FILES-7).
         let rows = subtree(&mut t.tx, ctx.tenant, id, false).await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.node.id.0).collect();
         let scoped: bool = sqlx::query_scalar(
@@ -725,9 +770,13 @@ impl PgNodeStore {
             ));
         }
         for r in &rows {
-            for rel in self.authz.read(&ObjectRef::node(r.node.id)).await? {
-                t.updates.push(RelationshipUpdate::Delete(rel));
-            }
+            let tuples = match known.remove(&r.node.id) {
+                Some((revision, tuples)) if revision == r.node.revision => tuples,
+                // New here, or changed since (restored and trashed again): its tuples too.
+                _ => self.authz.read(&ObjectRef::node(r.node.id)).await?,
+            };
+            t.updates
+                .extend(tuples.into_iter().map(RelationshipUpdate::Delete));
         }
         // Typed nodes stay as hidden tombstones until their provider took `purged` (module
         // docs): under the tenant root (their parents go now), in the trash with the root as
@@ -979,6 +1028,9 @@ impl NodeStore for PgNodeStore {
             self.require(ctx, l.target, p).await?;
         }
         let mut t = self.begin(ctx).await?;
+        if link.as_ref().is_some_and(|l| l.kind == LinkKind::Member) {
+            lock_tree(&mut t.tx, ctx.tenant).await?;
+        }
         load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
         if let Some(l) = &link {
             load_live(&mut t.tx, ctx.tenant, l.target).await?;
@@ -1313,12 +1365,18 @@ impl NodeStore for PgNodeStore {
         // The shared publication lock before any node lock (`crate::publication::postgres::
         // lock_publications_shared`): a publication save takes it exclusive before its node locks.
         crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
+        lock_tree(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if row.node.trashed_at.is_some() {
             return Err(rules::node_not_found());
         }
         load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
         rules::check_revision(&row.node, req.if_revision)?;
+        // The checks above and the tuples below depend on the old parent, also when nothing
+        // but the name changes (AUTHZ-2, FILES-3).
+        if row.node.parent_id != Some(old_parent) {
+            return Err(rules::moved_meanwhile());
+        }
         let wanted = wanted.unwrap_or_else(|| row.node.name.clone());
         if old_parent == req.parent_id && row.node.name == wanted {
             drop(t);
@@ -1499,6 +1557,9 @@ impl NodeStore for PgNodeStore {
         };
 
         let mut t = self.begin(ctx).await?;
+        if !targets.is_empty() {
+            lock_tree(&mut t.tx, ctx.tenant).await?;
+        }
         load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
         let root_name = pick_name(
             &mut t.tx,
@@ -1812,6 +1873,7 @@ impl NodeStore for PgNodeStore {
             self.require(ctx, tg, Permission::Share).await?;
         }
         let mut t = self.begin(ctx).await?;
+        lock_tree(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if row.trash_root != Some(id) {
             return Err(rules::conflict(
@@ -1820,6 +1882,10 @@ impl NodeStore for PgNodeStore {
             ));
         }
         rules::check_revision(&row.node, req.if_revision)?;
+        // Restored, moved and trashed again since the checks.
+        if row.node.parent_id != Some(old_parent) {
+            return Err(rules::moved_meanwhile());
+        }
         load_live(&mut t.tx, ctx.tenant, dest).await?;
         let name = pick_name(
             &mut t.tx,

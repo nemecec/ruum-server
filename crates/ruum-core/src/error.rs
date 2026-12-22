@@ -237,6 +237,11 @@ pub enum Error {
     ObjectStore(#[from] object_store::Error),
     #[error("internal error: {0}")]
     Internal(String),
+    /// The relationship engine refused a write as invalid (not "the engine is away"): the same
+    /// write fails again, so the outbox sets it aside (`authz::outbox`). For a client it is an
+    /// internal error.
+    #[error("the relationship engine refused the write: {0}")]
+    EngineRefused(String),
 }
 
 impl Error {
@@ -279,7 +284,10 @@ impl Error {
     pub fn to_api(&self) -> ApiError {
         match self {
             Error::Api(e) => e.clone(),
-            Error::Database(_) | Error::ObjectStore(_) | Error::Internal(_) => {
+            Error::Database(_)
+            | Error::ObjectStore(_)
+            | Error::Internal(_)
+            | Error::EngineRefused(_) => {
                 ApiError::new(ErrorCode::Internal, "an internal error occurred")
                     .with_hint("retry later; if it happens again, report the request ID")
             }

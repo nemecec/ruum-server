@@ -149,8 +149,9 @@ async fn apply_app_access_tx(
 /// see each other and could record `public` as the app's previous access (Kimi review of V-1a, 2).
 ///
 /// A save and a revocation take it in exclusive mode. A move or a trash takes it in shared mode
-/// ([`lock_publications_shared`]) before its first node lock, so moves and trashes never wait for
-/// each other, but a save never runs at the same time as a move or a trash of its tenant.
+/// ([`lock_publications_shared`]) before its first node lock, so a save never runs at the same
+/// time as a move or a trash of its tenant. Two moves or trashes do not wait for each other here;
+/// they do at the tree lock, which comes next (`nodes::postgres::lock_tree`, card TREE-1).
 pub(crate) async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ruum.project_publications:' || $1::text, 0))")
         .bind(tenant.0)

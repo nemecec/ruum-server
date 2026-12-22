@@ -12,7 +12,8 @@
 //!   `for no key update` ([`lock_for_count`]), reads the plan under the lock, counts, and
 //!   writes, before it lets the lock go. Two of them (of one tenant) wait for each other. An
 //!   operation that runs in one transaction takes the lock in it (agent registration and
-//!   re-enable, member accept and promote). An operation whose write spans several stores
+//!   re-enable, member accept, promote and removal; a removal frees a place, but it counts the
+//!   owners and ends the agents of the person, card TREE-1). An operation whose write spans several stores
 //!   (apps, databases, branches: a node and its typed row) takes a [`LimitHold`]
 //!   ([`super::TenantStore::hold_limits`]): the same lock in a transaction of its own, held
 //!   until the hold is dropped.

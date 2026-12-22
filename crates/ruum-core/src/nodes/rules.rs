@@ -45,6 +45,16 @@ pub fn conflict(message: impl Into<String>, hint: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::Conflict, message).with_hint(hint))
 }
 
+/// `409`: another change moved the node after this operation checked its place (card TREE-1,
+/// AUTHZ-2). The checks and the relationships of a move or a restore depend on the old parent,
+/// so the caller reads the node and starts again.
+pub fn moved_meanwhile() -> Error {
+    conflict(
+        "the node was moved by another change at the same time",
+        "read the node again, then try again",
+    )
+}
+
 /// The rule of [`super::NodeStore::discard_created`] (card REPORT-4, backlog T-231): only a
 /// typed node that `ctx.actor` made and changed last, not in the trash, with nothing inside it;
 /// any other node is `409`.

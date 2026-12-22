@@ -485,7 +485,9 @@ impl TenantStore for MemoryTenantStore {
 
     async fn remove_member(&self, ctx: &Context, user: UserId) -> Result<()> {
         let caller = require_user_actor(ctx)?;
-        let (old, old_content) = {
+        // The limit lock of the tenant, before any role is read (card TREE-1, AUTHZ-3).
+        let _limits = self.area.hold_limits(ctx.tenant).await;
+        let old = {
             let st = self.area.lock();
             let caller_role = st
                 .role_of(ctx.tenant, caller)
@@ -503,11 +505,7 @@ impl TenantStore for MemoryTenantStore {
                 target_role,
                 st.owner_count(ctx.tenant),
             )?;
-            let content = st
-                .memberships
-                .get(&(ctx.tenant, user))
-                .and_then(|m| m.content_role);
-            (target_role, content)
+            target_role
         };
         // The sharing side first: direct grants and the user's share links.
         if let Some(c) = self.area.cleanup_hook() {
@@ -551,12 +549,7 @@ impl TenantStore for MemoryTenantStore {
             ended
         };
         self.area
-            .relate(relations::membership(
-                ctx.tenant,
-                user,
-                Some((old, old_content)),
-                None,
-            ))
+            .relate(relations::removed(ctx.tenant, user))
             .await?;
         self.area
             .audit(

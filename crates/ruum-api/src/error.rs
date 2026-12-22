@@ -10,9 +10,9 @@
 //!
 //! **What the log line holds** (design 9.6: free text counts as personal; decision 0004-9: no
 //! literals in logs). Only typed fields, never free text: the reference, the status, the error
-//! code, the error kind ([`ErrorCause`]: `database`, `object_store`, `internal`, `panic`,
-//! `unhandled`), and for a database error its SQLSTATE; for another database or object store
-//! error the name of its variant; for a panic its code location (file, line, column). The text of an
+//! code, the error kind ([`ErrorCause`]: `database`, `object_store`, `internal`,
+//! `engine_refused`, `panic`, `unhandled`), and for a database error its SQLSTATE; for another
+//! database or object store error the name of its variant; for a panic its code location (file, line, column). The text of an
 //! `Error::Internal`, of an object store error, of a panic and the answer's `message` are never
 //! logged: they can hold names, paths and values. Each request runs in a span with its method and
 //! route template ([`request_span`]), so the line names the operation without the path's values.
@@ -135,6 +135,7 @@ pub fn cause_of(e: &Error) -> ErrorCause {
             ..ErrorCause::kind("object_store")
         },
         Error::Internal(_) => ErrorCause::kind("internal"),
+        Error::EngineRefused(_) => ErrorCause::kind("engine_refused"),
         Error::Api(_) => ErrorCause::kind("api"),
     }
 }

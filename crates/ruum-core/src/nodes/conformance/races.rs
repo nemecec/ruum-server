@@ -1,0 +1,390 @@
+//! Two changes of the tree at the same time (card TREE-1: AUTHZ-2, FILES-3, FILES-7, FILES-8,
+//! backlog T-211), and the repair of what they left before.
+//!
+//! The memory store makes one change at a time, so only the races between a check and its change
+//! exist there; the tests of two transactions run on Postgres alone.
+
+use super::*;
+use crate::authz::{ConsistencyToken, Relationship};
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// An engine that stops one call and waits until the test lets it go.
+struct Gate {
+    inner: Arc<MemoryAuthz>,
+    /// The permission (or `read`) and the object of the call to stop; taken by that call.
+    at: Mutex<Option<(&'static str, ObjectRef)>>,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    fn new(w: &World) -> Arc<Self> {
+        Arc::new(Self {
+            inner: w.authz.clone(),
+            at: Mutex::new(None),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    fn stop_at(&self, call: &'static str, node: NodeId) {
+        *self.at.lock().unwrap() = Some((call, ObjectRef::node(node)));
+    }
+
+    async fn pass(&self, call: &str, object: &ObjectRef) {
+        let stop = {
+            let mut at = self.at.lock().unwrap();
+            let hit = at.as_ref().is_some_and(|(c, o)| *c == call && o == object);
+            if hit {
+                *at = None;
+            }
+            hit
+        };
+        if stop {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl Authz for Gate {
+    async fn check(
+        &self,
+        subject: &SubjectRef,
+        permission: &str,
+        object: &ObjectRef,
+        at_least: Option<&ConsistencyToken>,
+    ) -> Result<bool> {
+        self.pass(permission, object).await;
+        self.inner
+            .check(subject, permission, object, at_least)
+            .await
+    }
+    async fn check_bulk(
+        &self,
+        subject: &SubjectRef,
+        permission: &str,
+        objects: &[ObjectRef],
+    ) -> Result<Vec<bool>> {
+        self.inner.check_bulk(subject, permission, objects).await
+    }
+    async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        self.inner.write(updates).await
+    }
+    async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {
+        self.pass("read", object).await;
+        self.inner.read(object).await
+    }
+}
+
+async fn memory_world() -> (World, Arc<Gate>, Arc<dyn NodeStore>) {
+    let w = World::new();
+    w.seed().await;
+    let gate = Gate::new(&w);
+    let nodes = memory::MemoryNodeStore::new(gate.clone(), Arc::new(MemoryJournal::default()));
+    nodes.set_tenants(w.tenants.clone());
+    nodes.root_created(&tenant(w.a, w.root), w.owner);
+    nodes.root_created(&tenant(w.b, w.root_b), w.owner_b);
+    (w, gate, Arc::new(nodes))
+}
+
+async fn postgres_world(pool: &PgPool) -> (World, Arc<Gate>, Arc<dyn NodeStore>) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(pool, &w).await;
+    let gate = Gate::new(&w);
+    let nodes = postgres::PgNodeStore::new(pool.clone(), gate.clone());
+    (w, gate, Arc::new(nodes))
+}
+
+async fn make(s: &Arc<dyn NodeStore>, ctx: &Context, req: NewNode) -> NodeId {
+    s.create(ctx, req).await.unwrap().value.id
+}
+
+fn to(parent: NodeId, name: Option<&str>) -> MoveRequest {
+    MoveRequest {
+        parent_id: parent,
+        name: name.map(str::to_string),
+        on_conflict: OnConflict::Rename,
+        if_revision: None,
+    }
+}
+
+/// The tuples of `relation` on a node in the engine.
+async fn tuples_of(w: &World, node: NodeId, relation: &str) -> Vec<Relationship> {
+    let mut v = w.authz.read(&ObjectRef::node(node)).await.unwrap();
+    v.retain(|r| r.relation == relation);
+    v
+}
+
+/// A move whose node another move took elsewhere after the checks is refused, and the graph has
+/// the one parent of the row.
+async fn a_second_move_is_refused(w: World, gate: Arc<Gate>, s: Arc<dyn NodeStore>) {
+    let m = w.user(w.member);
+    for rename in [false, true] {
+        let p1 = make(&s, &m, folder(w.root, &format!("P1 {rename}"))).await;
+        let p2 = make(&s, &m, folder(w.root, &format!("P2 {rename}"))).await;
+        let p3 = make(&s, &m, folder(w.root, &format!("P3 {rename}"))).await;
+        let n = make(&s, &m, folder(p1, "N")).await;
+        w.grant(p2, Role::View, w.guest).await;
+        // The slow move goes to P3, or it is a rename inside the old parent P1.
+        let slow = if rename {
+            to(p1, Some("M"))
+        } else {
+            to(p3, None)
+        };
+        gate.stop_at("edit", slow.parent_id);
+        let task = {
+            let (s, m) = (s.clone(), m.clone());
+            tokio::spawn(async move { s.move_node(&m, n, slow).await })
+        };
+        gate.entered.notified().await;
+        s.move_node(&m, n, to(p2, None)).await.unwrap();
+        gate.release.notify_one();
+        assert_eq!(code(task.await.unwrap()), "409", "rename {rename}");
+        assert_eq!(s.get(&m, n).await.unwrap().parent_id, Some(p2));
+        assert_eq!(
+            tuples_of(&w, n, "parent").await,
+            [tuples::node_parent(n, p2)]
+        );
+        assert!(w.sees(w.guest, n).await);
+        // The next move takes the old access away.
+        s.move_node(&m, n, to(p3, None)).await.unwrap();
+        assert!(!w.sees(w.guest, n).await);
+    }
+}
+
+/// A restore that answered "restored" is never undone by the purge of the folder that held the
+/// item.
+async fn a_purge_spares_a_restored_item(
+    w: World,
+    gate: Arc<Gate>,
+    s: Arc<dyn NodeStore>,
+    restore_wins: bool,
+) {
+    let (m, o) = (w.user(w.member), w.user(w.owner));
+    let f = make(&s, &m, folder(w.root, "F")).await;
+    let n = make(&s, &m, folder(f, "N")).await;
+    let inside = make(&s, &m, folder(n, "inside")).await;
+    let other = make(&s, &m, folder(f, "other")).await;
+    let safe = make(&s, &m, folder(w.root, "Safe")).await;
+    s.trash(&m, n, None).await.unwrap();
+    s.trash(&m, f, None).await.unwrap();
+    gate.stop_at("read", f);
+    let purge = {
+        let s = s.clone();
+        tokio::spawn(async move { s.purge(&o, f).await })
+    };
+    gate.entered.notified().await;
+    let restore = {
+        let (s, m) = (s.clone(), m.clone());
+        let req = RestoreRequest {
+            parent_id: Some(safe),
+            ..RestoreRequest::default()
+        };
+        tokio::spawn(async move { s.restore(&m, n, req).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gate.release.notify_one();
+    purge.await.unwrap().unwrap();
+    let restored = restore.await.unwrap();
+    assert_eq!(code(s.get(&m, other).await), "404");
+    if restore_wins {
+        restored.as_ref().unwrap();
+    }
+    if restored.is_ok() {
+        for (node, parent) in [(n, safe), (inside, n)] {
+            assert_eq!(s.get(&m, node).await.unwrap().parent_id, Some(parent));
+            assert_eq!(
+                tuples_of(&w, node, "parent").await,
+                [tuples::node_parent(node, parent)]
+            );
+        }
+    } else {
+        assert_eq!(code(restored), "404");
+        assert_eq!(code(s.get(&m, n).await), "404");
+    }
+}
+
+#[tokio::test]
+async fn memory_a_second_move_is_refused() {
+    let (w, gate, s) = memory_world().await;
+    a_second_move_is_refused(w, gate, s).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_second_move_is_refused(pool: PgPool) {
+    let (w, gate, s) = postgres_world(&pool).await;
+    a_second_move_is_refused(w, gate, s).await;
+}
+
+/// The memory store holds its write lock during the purge, so the restore comes too late there.
+#[tokio::test]
+async fn memory_a_purge_spares_a_restored_item() {
+    let (w, gate, s) = memory_world().await;
+    a_purge_spares_a_restored_item(w, gate, s, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_purge_spares_a_restored_item(pool: PgPool) {
+    let (w, gate, s) = postgres_world(&pool).await;
+    a_purge_spares_a_restored_item(w, gate, s, true).await;
+}
+
+/// Runs two changes that both wait at their first lock (the publication lock), so their checks
+/// are done, and lets them go together.
+async fn together<A, B>(
+    pool: &PgPool,
+    tenant: TenantId,
+    a: impl Future<Output = A> + Send + 'static,
+    b: impl Future<Output = B> + Send + 'static,
+) -> (A, B)
+where
+    A: Send + 'static,
+    B: Send + 'static,
+{
+    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant)
+        .await
+        .unwrap();
+    crate::publication::postgres::lock_publications(&mut tx, tenant)
+        .await
+        .unwrap();
+    let (a, b) = (tokio::spawn(a), tokio::spawn(b));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!a.is_finished() && !b.is_finished());
+    tx.commit().await.unwrap();
+    let done = async { (a.await.unwrap(), b.await.unwrap()) };
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("both changes end")
+}
+
+/// FILES-8: A moves into `B/b1` while B moves into `A/a1`. One of them is refused, and both
+/// folders still hang below the root.
+#[sqlx::test(migrations = "../../migrations")]
+async fn crossed_moves_make_no_loop(pool: PgPool) {
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    for round in 0..4 {
+        let a = make(&s, &m, folder(w.root, &format!("A{round}"))).await;
+        let a1 = make(&s, &m, folder(a, "a1")).await;
+        let b = make(&s, &m, folder(w.root, &format!("B{round}"))).await;
+        let b1 = make(&s, &m, folder(b, "b1")).await;
+        let go = |node: NodeId, parent: NodeId| {
+            let (s, m) = (s.clone(), m.clone());
+            async move { code(s.move_node(&m, node, to(parent, None)).await) }
+        };
+        let (x, y) = together(&pool, w.a, go(a, b1), go(b, a1)).await;
+        assert!(
+            matches!((x, y), ("ok", "422") | ("422", "ok")),
+            "round {round}: {x} and {y}"
+        );
+        for node in [a, a1, b, b1] {
+            assert_eq!(s.ancestors(&m, node).await.unwrap().first(), Some(&w.root));
+        }
+    }
+}
+
+/// AUTHZ-2, the twin links: two member links to one target in one folder go to the trash at
+/// once. The access of the folder's viewers to the target ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn twin_links_trashed_at_once_end_the_access(pool: PgPool) {
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    for round in 0..10 {
+        let album = make(&s, &m, folder(w.root, &format!("Album{round}"))).await;
+        let target = make(&s, &m, file(w.root, &format!("pic{round}"))).await;
+        w.grant(album, Role::View, w.guest).await;
+        let one = make(&s, &m, link(album, "one", LinkKind::Member, target)).await;
+        let two = make(&s, &m, link(album, "two", LinkKind::Member, target)).await;
+        assert!(w.sees(w.guest, target).await);
+        let go = |node: NodeId| {
+            let (s, m) = (s.clone(), m.clone());
+            async move { code(s.trash(&m, node, None).await) }
+        };
+        let done = together(&pool, w.a, go(one), go(two)).await;
+        assert_eq!(done, ("ok", "ok"), "round {round}");
+        assert!(tuples_of(&w, target, "collection").await.is_empty());
+        assert!(!w.sees(w.guest, target).await);
+    }
+}
+
+/// Backlog T-211: a rename inside a folder and the trash of that folder do not deadlock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rename_move_and_a_trash_of_the_parent_do_not_deadlock(pool: PgPool) {
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    for round in 0..4 {
+        let parent = make(&s, &m, folder(w.root, &format!("P{round}"))).await;
+        let child = make(&s, &m, folder(parent, "child")).await;
+        let mv = {
+            let (s, m) = (s.clone(), m.clone());
+            async move { s.move_node(&m, child, to(parent, Some("new"))).await }
+        };
+        let trash = {
+            let (s, m) = (s.clone(), m.clone());
+            async move { s.trash(&m, parent, None).await }
+        };
+        let (moved, trashed) = together(&pool, w.a, mv, trash).await;
+        trashed.unwrap();
+        assert!(
+            matches!(&moved, Ok(_) | Err(Error::Api(_))),
+            "round {round}: {moved:?}"
+        );
+    }
+}
+
+/// The repair finds a second parent, a lost parent and a role without a row; a dry run changes
+/// nothing; after the repair a second run finds nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_repair_ends_old_damage(pool: PgPool) {
+    let (w, _, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    let p1 = make(&s, &m, folder(w.root, "P1")).await;
+    let p2 = make(&s, &m, folder(w.root, "P2")).await;
+    let twice = make(&s, &m, folder(p1, "twice")).await;
+    let lost = make(&s, &m, folder(p1, "lost")).await;
+    w.grant(p2, Role::View, w.guest).await;
+    let clean = repair::run(&pool, &*w.authz, true).await.unwrap();
+    assert_eq!((clean.tenants, clean.nodes), (2, 4));
+    assert!(clean.differences.is_empty(), "{clean:?}");
+
+    let admin = tuples::tenant_role(w.a, "admin", w.viewer);
+    w.authz
+        .write(vec![
+            RelationshipUpdate::Touch(tuples::node_parent(twice, p2)),
+            RelationshipUpdate::Delete(tuples::node_parent(lost, p1)),
+            RelationshipUpdate::Touch(admin.clone()),
+        ])
+        .await
+        .unwrap();
+    assert!(w.sees(w.guest, twice).await);
+    let before = w.authz.all();
+    let dry = repair::run(&pool, &*w.authz, false).await.unwrap();
+    assert_eq!(w.authz.all(), before);
+    let updates: Vec<_> = dry
+        .differences
+        .iter()
+        .flat_map(|d| d.updates.clone())
+        .collect();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    for want in [
+        RelationshipUpdate::Delete(tuples::node_parent(twice, p2)),
+        RelationshipUpdate::Touch(tuples::node_parent(lost, p1)),
+        RelationshipUpdate::Delete(admin),
+    ] {
+        assert!(updates.contains(&want), "{want:?}");
+    }
+    let done = repair::run(&pool, &*w.authz, true).await.unwrap();
+    assert_eq!(done, dry);
+    assert!(!w.sees(w.guest, twice).await);
+    assert_eq!(
+        tuples_of(&w, lost, "parent").await,
+        [tuples::node_parent(lost, p1)]
+    );
+    let again = repair::run(&pool, &*w.authz, true).await.unwrap();
+    assert!(again.differences.is_empty(), "{again:?}");
+}
