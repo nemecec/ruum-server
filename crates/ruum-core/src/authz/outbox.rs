@@ -34,7 +34,7 @@
 //! later rows of its tenant, above all not the revocations. So it is set aside:
 //!
 //! - Everything in it that the engine takes is applied, in the order of [`super::batch`]. The
-//!   row stays pending with only the updates that are left, and `retry_at` (migration 0063) says
+//!   row stays pending with only the updates that are left, and `retry_at` (migration 0051) says
 //!   when to try them again ([`backoff_seconds`]). The refusal is logged at error level.
 //! - The later rows go on. When one of them names a relationship that a row set aside still
 //!   names, that update goes from the row set aside: it is older, and a late try must not bring
@@ -44,7 +44,9 @@
 //! - One case stays closed: when the refused update takes rights away by a touch
 //!   ([`super::batch::NARROWING`], for example `content_viewer`), a later touch could give more
 //!   than anybody meant. Then the later rows apply only what takes rights away; the rest waits
-//!   with a `retry_at` of its own.
+//!   with a `retry_at` of its own. When the hold ends, all rows that wait are due at once
+//!   ([`apply_rows`]), so they go in their order: a grant never waits less than the later change
+//!   that takes it away again.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
@@ -175,14 +177,10 @@ struct Waiting {
     tried: Option<(i32, String)>,
 }
 
-impl Waiting {
-    /// Whether later touches must wait for this row: something that takes rights away is not in
-    /// the engine yet.
-    fn holds_grants_back(&self) -> bool {
-        units(self.left.clone())
-            .first()
-            .is_some_and(|u| u.stage == Stage::TouchNarrowing)
-    }
+/// Whether later touches must wait for a row with these updates left: something that takes
+/// rights away is not in the engine yet.
+fn holds_grants_back(left: &[RelationshipUpdate]) -> bool {
+    left.iter().any(|u| Stage::of(u) == Stage::TouchNarrowing)
 }
 
 /// What [`send`] did with the updates of one row.
@@ -268,7 +266,8 @@ async fn apply_rows(
 ) -> std::result::Result<Applied, ApplyFailure> {
     let rows = sqlx::query(
         "select id, updates, applied_at is not null as applied, zed_token, attempts, \
-         coalesce(retry_at > now(), false) as parked from authz_outbox \
+         coalesce(retry_at > now(), false) as parked, retry_at is not null as set_aside \
+         from authz_outbox \
          where tenant_id = $1 and id <= $2 and (applied_at is null or id = $2) \
          order by id for update",
     )
@@ -287,6 +286,8 @@ async fn apply_rows(
     let mut waiting: Vec<Waiting> = Vec::new();
     // The newest token of this pass, for a row that a later row makes empty.
     let mut newest: Option<ConsistencyToken> = None;
+    // Whether a row held the later grants back, before this pass or in it.
+    let mut held_back = false;
     for row in rows {
         let row_id: i64 = row.get("id");
         if row.get::<bool, _>("applied") {
@@ -297,6 +298,9 @@ async fn apply_rows(
         }
         let updates: Vec<RelationshipUpdate> = serde_json::from_value(row.get("updates"))
             .map_err(|e| Error::Internal(format!("authz outbox row {row_id}: bad updates: {e}")))?;
+        if row.get::<bool, _>("set_aside") {
+            held_back |= holds_grants_back(&updates);
+        }
         if row.get::<bool, _>("parked") {
             waiting.push(Waiting {
                 row: row_id,
@@ -306,7 +310,7 @@ async fn apply_rows(
             });
             continue;
         }
-        let held = waiting.iter().any(Waiting::holds_grants_back);
+        let held = waiting.iter().any(|w| holds_grants_back(&w.left));
         let sent = send(authz, updates, held)
             .await
             .map_err(|error| ApplyFailure {
@@ -335,6 +339,7 @@ async fn apply_rows(
             }
             None => "waits for an earlier row that the engine refused".to_string(),
         };
+        held_back |= holds_grants_back(&sent.left);
         waiting.push(Waiting {
             row: row_id,
             left: sent.left,
@@ -342,6 +347,7 @@ async fn apply_rows(
             tried: Some((attempts, why)),
         });
     }
+    let released = held_back && !waiting.iter().any(|w| holds_grants_back(&w.left));
     for w in waiting {
         if w.left.is_empty() {
             mark_applied(&mut *conn, tenant, w.row, newest.as_ref()).await?;
@@ -371,6 +377,17 @@ async fn apply_rows(
             .execute(&mut *conn)
             .await?;
         }
+    }
+    if released {
+        // The rows that waited behind the hold have times of their own. By those times an older
+        // grant could be due minutes before the later row that takes it away.
+        sqlx::query(
+            "update authz_outbox set retry_at = null \
+             where tenant_id = $1 and applied_at is null and retry_at is not null",
+        )
+        .bind(tenant.0)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(out)
 }
@@ -1115,6 +1132,45 @@ mod tests {
         assert!(!sees(&authz.inner, "n1", "u").await);
     }
 
+    /// The rows behind a hold go in their order when it ends, also when their own times differ: a
+    /// move into a shared folder never takes effect without the later move out of it.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_end_of_a_hold_makes_the_waiting_rows_due(pool: PgPool) {
+        let parent = |of: &str| {
+            RelationshipUpdate::Touch(Relationship {
+                object: ObjectRef::new("node", "n"),
+                relation: "parent".into(),
+                subject: SubjectRef::object(ObjectRef::new("node", of)),
+            })
+        };
+        let t = tenant(&pool).await;
+        let authz = Picky::new("content_viewer", Answer::Refuse);
+        put(&pool, t, &[parent("p0"), viewer("shared", "u")]).await;
+        let hold = put(&pool, t, &[tenant_rel("content_viewer", "q")]).await;
+        put(&pool, t, &[off(parent("p0")), parent("shared")]).await;
+        let last = put(&pool, t, &[off(parent("shared")), parent("p2")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        // The hold and the first move are due; the time of the second move is later.
+        authz.heal();
+        let mut tx = ttx(&pool, t).await;
+        sqlx::query(
+            "update authz_outbox set retry_at = case when id = $2 then now() + interval '10 min' \
+             else now() end where tenant_id = $1 and applied_at is null",
+        )
+        .bind(t.0)
+        .bind(last)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let done = apply_after_commit(&pool, &authz, t, &[hold]).await;
+        assert!(done.is_some());
+        // The next round of the worker takes both moves.
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 2);
+        assert!(!sees(&authz.inner, "n", "u").await);
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+    }
+
     /// RELIABILITY-4: a tenant whose rows fail and fill the bound does not take the turn of
     /// another tenant.
     #[sqlx::test(migrations = "../../migrations")]
@@ -1163,7 +1219,7 @@ mod tests {
         drop_older_grants(&mut waiting, &[off(viewer("n1", "u")), off(limit.clone())]);
         assert_eq!(waiting[0].left, [viewer("n2", "u"), limit]);
         assert!(waiting[0].changed);
-        assert!(waiting[0].holds_grants_back());
+        assert!(holds_grants_back(&waiting[0].left));
     }
 
     /// The same through the store. Row 1 waits only because row 0 held it back. Row 2 then limits

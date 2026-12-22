@@ -381,6 +381,41 @@ mod tests {
         super::super::conformance::run(&authz, &prefix).await;
     }
 
+    /// Why `Authz::write` splits (card TREE-1, AUTHZ-1): SpiceDB itself refuses more than
+    /// [`batch::MAX_UPDATES`] updates in one request, and a relationship named twice. Both answers
+    /// are "refused", never "away", so the outbox sets such a row aside. Skipped as above.
+    #[tokio::test]
+    async fn spicedb_refuses_long_requests_and_repeats() {
+        let Some(config) = SpiceDbConfig::from_env() else {
+            eprintln!("skipped: SPICEDB_PRESHARED_KEY is not set");
+            return;
+        };
+        let authz = SpiceDbAuthz::connect(config)
+            .await
+            .expect("connect to SpiceDB");
+        let node = format!("t{}", uuid::Uuid::now_v7().simple());
+        let touch = |i: usize| {
+            RelationshipUpdate::Touch(format!("node:{node}#viewer@user:u{i}").parse().unwrap())
+        };
+        let many: Vec<_> = (0..=batch::MAX_UPDATES).map(touch).collect();
+        for refused in [&many[..], &[touch(1), touch(1)]] {
+            let res = authz.write_request(refused).await;
+            assert!(
+                matches!(res, Err(Error::EngineRefused(_))),
+                "{} updates: {res:?}",
+                refused.len()
+            );
+        }
+        let object = ObjectRef::new("node", &node);
+        assert!(authz.read(&object).await.unwrap().is_empty());
+        // The limit itself is allowed.
+        authz
+            .write_request(&many[..batch::MAX_UPDATES])
+            .await
+            .unwrap();
+        assert_eq!(authz.read(&object).await.unwrap().len(), batch::MAX_UPDATES);
+    }
+
     #[test]
     fn relationships_map_to_json_and_back() {
         let r: Relationship = "node:r#manager@tenant:t#administer".parse().unwrap();
