@@ -59,6 +59,8 @@ k() { kubectl "$@"; }
 . "$STG/ops/image-check.sh"
 # shellcheck source=../ops/deploy-lock.sh
 . "$STG/ops/deploy-lock.sh"
+# shellcheck source=../ops/secret-readers.sh
+. "$STG/ops/secret-readers.sh"
 
 # The deploy controller image (backlog O-34), checked before anything changes.
 [[ "${DEPLOY_CONTROLLER_COMMIT:-}" =~ $RUUM_COMMIT_RE ]] ||
@@ -555,11 +557,8 @@ if [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" && -n "${STG_REGISTRY_PUSH_PASSWORD:-
     } | k create secret generic ruum-registry-auth -n ruum-registry --from-file=htpasswd=/dev/stdin \
       --dry-run=client -o yaml | k apply -f - >/dev/null
     log "secret ruum-registry/ruum-registry-auth"
-    # zot reads the htpasswd file at its start: a running registry needs a new pod.
-    if [[ -n "$htpasswd_now" ]] && k -n ruum-registry get deployment ruum-registry >/dev/null 2>&1; then
-      log "registry users changed: restarting the registry"
-      k -n ruum-registry rollout restart deployment/ruum-registry >/dev/null
-    fi
+    # zot reads the htpasswd file at its start: ruum_restart_secret_readers (below) gives a
+    # running registry a new pod, also when the Secret was deleted to rotate the passwords (OPS-4).
   fi
   unset htpasswd_now
   printf 'push-password=%s\n' "$STG_REGISTRY_PUSH_PASSWORD" | secret ruum ruum-registry-push
@@ -582,7 +581,20 @@ if [[ "$deny_before" != "$STG_EGRESS_DENY" ]] && k -n ruum get deployment ruum-e
     die "the egress proxy did not restart with the new EGRESS_DENY (deploy/staging/tool.sh kubectl -n ruum describe pods -l app=ruum-egress)"
 fi
 
+# What reads a changed Secret or CA at its start gets new pods now (card OPS-9; the record is in
+# ops/secret-readers.sh). After every Secret above is written, before the charts: a chart that waits
+# for its pods must not wait for pods with an old password.
+log "deployments that read a changed Secret or CA (ops/secret-readers.sh)"
+ruum_restart_secret_readers
+
 helmfile --file "$HERE/helmfile.yaml.gotmpl" sync
+
+# Zitadel's only administrator is a machine user whose token ends after 90 days (OPS-3): a new one
+# while the old one is valid. A failure does not stop the platform: status.sh --checks fails with
+# less than 30 days left.
+log "the token of Zitadel's administrator (ops/zitadel-bootstrap.sh renew-if-due)"
+bash "$STG/ops/zitadel-bootstrap.sh" renew-if-due ||
+  log "WARNING: the token of Zitadel's administrator was not checked or renewed (above); run zitadel-bootstrap.sh renew"
 
 log "deploy controller (namespace ruum-deploy, backlog O-34)"
 k -n ruum-deploy rollout status deployment/deploy-controller --timeout=5m >/dev/null ||

@@ -65,6 +65,22 @@ spec:
       ports:
         - { protocol: TCP, port: 5432 }
 ---
+# The temporary cluster of ops/restore-test.sh (card OPS-9, OPS-7): only the CNPG operator, which reads
+# the state of the instance; without it the cluster never becomes Ready. No client reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pg-restore-from-operator
+  namespace: data
+spec:
+  podSelector:
+    matchLabels: { cnpg.io/cluster: pg-restore }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: cnpg-system }
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

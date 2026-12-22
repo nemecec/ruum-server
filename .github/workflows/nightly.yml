@@ -1,5 +1,7 @@
-# Nightly checks of docs/DESIGN.md, section 18.5: mutation checks, the full end-to-end suite on
-# staging and a restore test of the backups.
+# Nightly checks of docs/DESIGN.md, section 18.5: mutation checks and the full end-to-end suite on
+# staging. The restore test of the backups needs the cluster's admin access, which GitHub does not
+# have: it runs from the Mac (deploy/staging/ops/restore-test.sh), and status.sh shows its last
+# passed run or NOT TESTED. A job here that only printed a line was green every night (card OPS-9).
 name: nightly
 
 on:
@@ -30,7 +32,7 @@ jobs:
     outputs:
       shards: ${{ steps.list.outputs.shards }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: list
         env:
           MUTATIONS: ${{ github.event.inputs.mutations }}
@@ -91,8 +93,8 @@ jobs:
       RUUM_PG_DUMP: /usr/lib/postgresql/17/bin/pg_dump
       RUUM_REQUIRE_GATEWAY_ROLE: "1"
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           # The Docker driver's tests build the static sandbox supervisor for this target (as in
@@ -100,7 +102,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       # One cache for all shards (the dependencies are the same); one shard saves it, so the
       # shards do not fill the repository's cache space.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-mutations
           save-if: ${{ matrix.shard == 'dbengine' || matrix.shard == 'named' }}
@@ -169,11 +171,11 @@ jobs:
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: List the operations that are not implemented yet
         env:
           RUUM_REQUIRE_IMPLEMENTED: "1"
@@ -185,10 +187,3 @@ jobs:
     steps:
       - name: Placeholder
         run: echo "::notice::No staging environment yet (design section 13). Add the full e2e run here."
-
-  restore-test:
-    name: restore test of the backups
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Placeholder
-        run: echo "::notice::No backups yet (design section 5.2). Add the restore test here."
