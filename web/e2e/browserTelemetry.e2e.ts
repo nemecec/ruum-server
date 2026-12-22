@@ -265,6 +265,13 @@ test('full mode adds breadcrumbs and failed request details without bodies, quer
     const allEvents = fixture.beacons.flatMap((b) => b.events)
     expect(allEvents.some((e) => e.kind === 'breadcrumb')).toBe(true)
     expect(allEvents.some((e) => e.kind === 'failed_request')).toBe(true)
+    // The label and the address are fields, never part of the text (review T-5, PV-3).
+    const click = allEvents.find((e) => e.kind === 'breadcrumb')
+    expect(click).toMatchObject({ template: 'click button {label}', fields: { label: 'Save order' } })
+    expect(click).not.toHaveProperty('message')
+    const failed = allEvents.find((e) => e.kind === 'failed_request')
+    expect(failed).toMatchObject({ template: expect.stringMatching(/^POST \{url\} -> \w+$/) })
+    expect(failed).not.toHaveProperty('message')
 
     for (const b of fixture.beacons) {
       for (const forbidden of [
