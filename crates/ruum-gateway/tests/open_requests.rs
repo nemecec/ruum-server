@@ -443,3 +443,43 @@ async fn few_unused_connections_stay_open() {
     let kept = ruum_gateway::connections::UNUSED_PER_ADDRESS;
     until("kept connections", kept, || alive.load(Ordering::SeqCst)).await;
 }
+
+/// The same for upgrades: a real WebSocket, and an upgrade that the app answers with an endless
+/// ordinary answer (Kimi review 2, finding 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_visitor_cannot_take_all_websockets_of_an_app() {
+    let w = World::with(Opts {
+        hold: HoldConfig {
+            ws_per_app: 4,
+            ws_per_visitor: 2,
+            ..HoldConfig::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (url, _) = streaming_app().await;
+    let sockets = gateway::WsEcho::start().await;
+    let acme = tenant(&w, "acme").await;
+    let plain = public_app(&w, &acme, "garden", &url).await;
+    let real = public_app(&w, &acme, "shed", &sockets.url).await;
+    for (host, answer) in [(&plain, "200 OK"), (&real, "101 Switching")] {
+        let head = |addr: &str| {
+            format!(
+                "GET /hold HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+                 X-Forwarded-For: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+        };
+        let before = w.gw.sandboxes.open_sockets();
+        let _one = open(&w, head("203.0.113.7"), answer).await;
+        let _two = open(&w, head("203.0.113.7"), answer).await;
+        assert_eq!(w.gw.sandboxes.open_sockets(), before + 2);
+        let _refused = open(&w, head("203.0.113.7"), "503 Service Unavailable").await;
+        let _other = open(&w, head("203.0.113.8"), answer).await;
+        assert_eq!(w.gw.sandboxes.open_sockets(), before + 3);
+        drop((_one, _two, _other));
+        until("open WebSockets", before, || w.gw.sandboxes.open_sockets()).await;
+    }
+}

@@ -57,7 +57,7 @@
 //!   origin (`https://<host>`) gets the gateway's `403`. A missing `Origin` (not a browser) passes
 //!   only for an agent token in `Authorization`, never with a cookie.
 //! - **Shares.** Each open WebSocket takes a slot of [`crate::sandbox::SandboxHold`]: a per-app
-//!   share (all deployments of the app), a per-tenant share and a global cap; over any of them,
+//!   share (all deployments of the app), a per-visitor share, a per-tenant share and a global cap; over any of them,
 //!   the `503` page before the app is asked.
 //! - **A removed right ends an open WebSocket.** While a WebSocket is open, the gateway checks the
 //!   host and the access again every [`ProxyConfig::ws_recheck`] (1 s; the answers come through
@@ -619,7 +619,7 @@ pub async fn send(
     }
     let (tenant, app) = (site.resolved.tenant_id, site.resolved.app_id);
     let slot = if out.upgrade.is_some() {
-        let Some(slot) = gw.sandboxes.open_socket(tenant, app) else {
+        let Some(slot) = gw.sandboxes.open_socket(tenant, app, from.key) else {
             tracing::warn!(target: "ruum::gateway", "the WebSocket share of an app is full");
             return Sent::Answer(pages::unavailable(site.look()));
         };
