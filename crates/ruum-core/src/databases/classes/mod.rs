@@ -32,7 +32,11 @@
 //!   that was born with its relation as a child (`PARTITION OF`, `INHERITS`) or came with a new
 //!   column of the parent follows the class of the parent while no person confirmed it
 //!   ([`ColumnRow::follows_parent`]), so a new partition of a published table hides nothing. A
-//!   table that existed before and is attached later keeps its own classes.
+//!   table that existed before and is attached later keeps its own classes. So does a column that
+//!   was dropped and made again in the child alone, and a column that lost a confirmation as
+//!   `personal` or `secret` in a reset: both wait for a person. A copy keeps the marks of its
+//!   source and a restore into a new database starts without any ([`first_rows`]), because their
+//!   first sync cannot see which table was attached later.
 //! - **`data_classes` stays equal to the confirmed classes** (wave 4 decision 2). A reset
 //!   removes the key from the head manifest's `data_classes` with a new manifest version by the
 //!   system ([`system_actor`]); so does a key that names no live column. Each sync computes the
@@ -492,6 +496,39 @@ fn reset_reason(
     }
 }
 
+/// Whether a column that takes the place of `old` with a reset can follow its parents: only when
+/// `old` did, and the reset takes no stricter class from it. Else a person who confirms the parent
+/// again would also confirm the values of a child that somebody had marked (review of SQL-SAFE, 2).
+fn follows_after_reset(old: &ColumnRow) -> bool {
+    old.follows_parent
+        && old
+            .confirmed
+            .as_ref()
+            .is_none_or(|c| c.class == DataClass::Normal)
+}
+
+/// The first `database_columns` rows of a copy or of a restore into a new database: every column
+/// unconfirmed, as a first sync writes them. That sync cannot tell a partition from a table that
+/// was attached later, so a column follows its parent only when the live column of the same name in
+/// `source` (the rows of the copied database) does. A restore gives no `source`: the rows of now
+/// may not fit the tables of then, so nothing follows (review of SQL-SAFE, 3).
+pub fn first_rows(
+    source: &[ColumnRow],
+    live: &[LiveColumn],
+    now: OffsetDateTime,
+) -> Vec<ColumnRow> {
+    let following: HashSet<&ColumnRef> = source
+        .iter()
+        .filter(|r| r.is_live() && follows_after_reset(r))
+        .map(|r| &r.column)
+        .collect();
+    let mut rows = plan(&[], live, now).rows;
+    for r in &mut rows {
+        r.follows_parent &= following.contains(&r.column);
+    }
+    rows
+}
+
 /// Plans a sync: the new rows of a database from its `existing` rows and the `live` columns
 /// of the engine. Pure, so both stores run the same rules inside their own transaction.
 ///
@@ -533,9 +570,10 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
         }
     }
     // Which columns follow the class of their parents (module docs, SQL-3): a column that is new
-    // in a relation that was a child from the first sync that saw it, or that has the same
-    // parents as before (a new column of the parent). A relation that was here before with other
-    // parents was attached (or moved) later: its columns do not follow.
+    // in a relation that was a child from the first sync that saw it, or that came with a new
+    // column of the same parents. A relation that was here before with other parents was attached
+    // (or moved) later, and a new column under a column that the parent had before was made in the
+    // child alone (detached, dropped, added, attached again): these do not follow.
     let known: HashMap<u32, &Vec<u32>> = existing
         .iter()
         .filter(|r| r.is_live())
@@ -568,20 +606,40 @@ pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) ->
                 })
         })
     };
+    // Whether the column of each parent that `l` stands for came with this sync too.
+    let new_in_parents = |l: &LiveColumn| {
+        l.parents.iter().all(|p| {
+            places
+                .get(&(*p, l.column.column.as_str()))
+                .is_none_or(|attnum| !names_before.contains_key(&(*p, *attnum)))
+        })
+    };
     let follows = |l: &LiveColumn, m: &Option<(usize, bool)>| -> bool {
         let Some(id) = l.identity else { return false };
         let in_parent = l
             .parents
             .iter()
             .any(|p| places.contains_key(&(*p, l.column.column.as_str())));
+        // The column that had this place or this name before, when `l` is a reset of it.
+        let reset_of = match m {
+            Some((j, by_identity)) => {
+                Some(&existing[*j]).filter(|old| reset_reason(old, l, *by_identity).is_some())
+            }
+            None => existing
+                .iter()
+                .find(|r| r.is_live() && r.column == l.column),
+        };
         in_parent
+            && reset_of.is_none_or(follows_after_reset)
             && match m {
                 Some((j, true)) => {
                     existing[*j].follows_parent
                         && existing[*j].parents == l.parents
                         && same_in_parents(&existing[*j], l)
                 }
-                _ => known.get(&id.rel_oid).is_none_or(|p| **p == l.parents),
+                _ => known
+                    .get(&id.rel_oid)
+                    .is_none_or(|p| **p == l.parents && new_in_parents(l)),
             }
     };
     let mut outcome = SyncOutcome::default();
@@ -887,8 +945,8 @@ impl MemoryColumnStore {
     }
 
     /// Writes `rows` as the whole set of rows of a database that has none: the rows of a new
-    /// branch. Only [`super::MemoryDatabaseStore`] calls it, under its own lock, in
-    /// `insert_branch`. `409 conflict` when the database has rows, and nothing is written.
+    /// branch, copy or restore. Only [`super::MemoryDatabaseStore`] calls it, under its own lock, in
+    /// `insert_branch` and `insert_with_columns`. `409 conflict` when the database has rows, and nothing is written.
     pub(crate) fn put_new(&self, tenant: TenantId, node: NodeId, rows: &[ColumnRow]) -> Result<()> {
         let mut all = self.lock();
         if all.get(&(tenant, node)).is_some_and(|r| !r.is_empty()) {

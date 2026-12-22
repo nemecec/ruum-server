@@ -189,6 +189,43 @@ async fn one_large_cell_never_reaches_the_platform() {
     );
 }
 
+/// Kimi review of SQL-SAFE, second review, 1: rows that are small on the wire and large in memory
+/// (arrays of `NULL`s, very long numbers) end the result as `truncated`; an ordinary array does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_that_grow_in_memory_end_the_result() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let role = f.role(RoleKind::MaskedRead);
+    let cap = Some(256 * 1024);
+    let run = async |sql: &str| {
+        engine
+            .execute(&role, &f.key, &request(sql, StatementMode::Read, cap))
+            .await
+            .unwrap()
+    };
+    for (sql, most) in [
+        // 800 kB on the wire and about 13 MB in memory for each row.
+        (
+            "select array_fill(null::text, array[200000]) from generate_series(1, 100)",
+            0,
+        ),
+        // 80 kB on the wire for each row, 1.3 MB in memory.
+        (
+            "select array_fill(null::text, array[20000]) from generate_series(1, 100)",
+            10,
+        ),
+        // 1.4 kB on the wire, 10 MB of digits.
+        ("select array_fill(10::numeric ^ 100000, array[100])", 0),
+    ] {
+        let out = run(sql).await;
+        assert!(out.truncated, "{sql}");
+        assert!(out.rows.len() <= most, "{sql}: {} rows", out.rows.len());
+    }
+    let out = run("select array[1, null, 3], 1.5::numeric from generate_series(1, 1000)").await;
+    assert!(!out.truncated);
+    assert_eq!(out.rows.len(), 1000);
+}
+
 /// SQL-6: every platform role has a limit on its temporary files that its session cannot raise;
 /// the owner's is higher, so a migration can still sort a large table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1078,7 +1078,8 @@ pub fn catalog_text_refusal(engine: EngineKind, sql: &str) -> Option<Refusal> {
 
 /// Whether a statement that names `pg_class` can read a whole row of it, which holds the raw
 /// bounds of a partition (`relpartbound`): a wildcard, `TABLE pg_class`, an alias (or the name
-/// itself) used without a column after it, or an alias with a column list. A check of tokens that
+/// itself) used without a column after it, an alias with a column list, a join in parentheses
+/// (its alias is a row of all its tables), or the old `*` after the name. A check of tokens that
 /// refuses too much rather than too little; `count(*)` and a product of a column are fine.
 fn reads_whole_pg_class(sig: &[&Token]) -> bool {
     let word = |i: usize| match sig.get(i) {
@@ -1099,7 +1100,11 @@ fn reads_whole_pg_class(sig: &[&Token]) -> bool {
             || (start > 0
                 && matches!(sig.get(start - 1), Some(Token::Comma))
                 && comma_of_from(sig, start - 1));
-        if !in_table_place {
+        if !in_table_place || in_joined_table(sig, start) {
+            return true;
+        }
+        // `pg_class *` (with the children, as without it): Postgres takes an alias after it.
+        if matches!(sig.get(i + 1), Some(Token::Mul)) {
             return true;
         }
         let mut at = i + 1;
@@ -1137,10 +1142,24 @@ fn reads_whole_pg_class(sig: &[&Token]) -> bool {
                 && match sig[i - 1] {
                     Token::Word(_) => !matches!(
                         keyword(sig.get(i - 1)).as_deref(),
-                        Some("SELECT" | "ALL" | "DISTINCT")
+                        Some("SELECT" | "ALL" | "DISTINCT" | "RETURNING")
                     ),
                     Token::Number(..) | Token::RBracket => true,
                     _ => false,
+                }
+                // A product goes on after the `*`; a wildcard (`select into r * from ...` of a
+                // body) does not.
+                && match sig.get(i + 1) {
+                    Some(Token::Word(_)) => !matches!(
+                        keyword(sig.get(i + 1)).as_deref(),
+                        Some(
+                            "FROM" | "INTO" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "UNION"
+                            | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH"
+                            | "FOR" | "LOOP"
+                        )
+                    ),
+                    None | Some(Token::Comma | Token::RParen | Token::SemiColon) => false,
+                    Some(_) => true,
                 };
             !count && !operand
         }
@@ -1239,6 +1258,27 @@ fn migration_reads_whole_pg_class(engine: EngineKind, sig: &[&Token], depth: u8)
             .split(|t| matches!(t, Token::SemiColon))
             .any(|group| migration_reads_whole_pg_class(engine, &significant(group), depth - 1))
     })
+}
+
+/// Whether the table at `table` is part of a join in parentheses, `(a join b on ...)`: the
+/// parentheses around it hold no query. An alias after them is a row with the columns of every
+/// table inside, under any name.
+fn in_joined_table(sig: &[&Token], table: usize) -> bool {
+    let mut depth = 0u32;
+    for i in (0..table).rev() {
+        match sig[i] {
+            Token::RParen => depth += 1,
+            Token::LParen if depth > 0 => depth -= 1,
+            Token::LParen => {
+                return !matches!(
+                    keyword(sig.get(i + 1)).as_deref(),
+                    Some("SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+                );
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether the comma at `comma` separates the tables of a `FROM`: going back at the same depth,
@@ -1845,6 +1885,18 @@ mod migration_tests {
             "insert into sink select c::text from pg_class c",
             "create table sink2 as select * from pg_class",
             "do $$ begin insert into sink select c::text from pg_class c; end $$",
+            // A join in parentheses, the old `*` and a wildcard after a target (review, 1).
+            "insert into sink select j::text from (pg_namespace n join pg_class c on true) j",
+            "do $$ begin insert into sink select j::text from (pg_namespace n join pg_class c \
+             on c.relnamespace = n.oid) j; end $$",
+            "create function f() returns setof text language sql as 'select j::text from \
+             (pg_namespace n join pg_class c on true) j'",
+            "insert into sink select c::text from pg_class * c",
+            "do $$ begin insert into sink select c::text from pg_class * c; end $$",
+            "create function f() returns setof text language sql as 'select c::text from \
+             pg_catalog.pg_class * as c'",
+            "do $$ declare r record; begin select into r * from pg_class; end $$",
+            "do $$ declare r record; begin select into strict r *, 1 from pg_class; end $$",
             "do $$ declare r pg_class; begin null; end $$",
             "do $$ declare r pg_class%rowtype; begin null; end $$",
             "do 'begin insert into sink select row_to_json(c) from pg_catalog.pg_class c; end'",
@@ -2054,6 +2106,18 @@ mod tests {
             "select x.c from (select c from pg_class c) x",
             "select z from pg_class c(a, b, z)",
             "table pg_class",
+            // A join in parentheses, whose alias is a row of all its tables (review, 1).
+            "select j::text from (pg_namespace n join pg_class c on c.relnamespace = n.oid) j",
+            "select j from (pg_namespace n join pg_catalog.pg_class c on true) as j",
+            "select z from (pg_namespace n cross join pg_class c) j(a, b, z)",
+            "select j from ((select 1 as x) s join pg_class c on true) j",
+            "select j from (pg_namespace n join (pg_am a join only pg_class c on true) on true) j",
+            "select j from pg_am a join (pg_namespace n natural join pg_class) j on true",
+            // The old `*` after a table name, and a wildcard after `returning`.
+            "select c::text from pg_class * c",
+            "select c::text from pg_catalog.pg_class * as c",
+            "update plants set name = 'x' from pg_class c where c.oid = 1 returning *",
+            "update plants set name = 'x' from pg_class c where c.oid = 1 returning plants.id, *",
         ] {
             let r =
                 catalog_text_refusal(PG, text).unwrap_or_else(|| panic!("{text:?} was not found"));
@@ -2068,6 +2132,10 @@ mod tests {
             "select n.nspname, c.relname from pg_namespace n, pg_class as c \
              where c.relnamespace = n.oid order by c.relname",
             "select relname from pg_class order by relname limit 5",
+            "select x.relname from (select c.relname from pg_am a join pg_class c on true) x",
+            "with x as (select relname from pg_class) select count(*) from x",
+            "select id from plants where name in (select relname from pg_namespace, pg_class)",
+            "select c.relpages * 8 * c.reltuples, relpages * $1, relpages * (2) from pg_class c",
             "select 'explain' as word",
             "select count(*) from pg_stats where tablename = 'people'",
             "select table_name from information_schema.tables",
