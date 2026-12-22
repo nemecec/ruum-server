@@ -64,7 +64,9 @@ case "$1 $2" in
           if grep -qxF "build $t" "$S/open"; then echo "$t open"; else echo "$t closed"; fi
         done
         [[ -z "${FAKE_START:-}" ]] || echo "$FAKE_START open-at-start" ;;
-      ruum-apps/*) answer "sandbox@$(jq -r .spec.nodeName <<<"$o")" "$(jq -r '.spec.containers[0].command[2]' <<<"$o")" ;;
+      ruum-apps/*)
+        [[ -z "${FAKE_SANDBOX_START:-}" ]] || echo "$FAKE_SANDBOX_START open-at-start"
+        answer "sandbox@$(jq -r .spec.nodeName <<<"$o")" "$(jq -r '.spec.containers[0].command[2]' <<<"$o")" ;;
       netpol-probe/*) answer unknown "$(jq -r '.spec.containers[0].command[2]' <<<"$o")" ;;
       *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
     esac ;;
@@ -153,8 +155,10 @@ echo "== netpol-isolation.sh: the policy agent, reads and releases without the r
 section failopen FAKE_AGENT=
 has "FAIL the policy agent lets packets pass when its queue is full" "an agent that fails open is a FAIL line"
 section start FAKE_START=10.20.1.1:6443
-has "NOTE build-pod: 1 refused paths were open in the pod's first moment" "a path open only at the pod's start is a note"
+has "WARNING build-pod: 1 refused paths were open in the pod's first moment" "a path open to a build only at its start is a warning (known, N-1)"
 has "fail=0 infra=0" "and no failure"
+section sbstart FAKE_SANDBOX_START=10.20.1.1:6443
+has "FAIL sandbox@n1: refused paths were open in the container's first moment: 10.20.1.1:6443" "a path open to a sandbox only at its start fails"
 section nonodes FAKE_NO_NODES=1
 has "FAIL the isolation of sandboxes and builds: the nodes could not be read" "an unread node list fails"
 section onenode FAKE_NODES=1

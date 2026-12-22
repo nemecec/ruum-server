@@ -4,7 +4,8 @@
 
 use crate::http::{self, HttpError};
 use crate::protocol::{
-    EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer,
+    DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES,
+    TOKEN_KEY_HEADER, TokenAnswer,
 };
 use crate::redact::{LineRedactor, MAX_KEPT_TOKENS, MAX_SECRET_VALUE_BYTES};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -184,17 +185,24 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
             base,
             identity,
             pin,
-        } => parse_launch(
-            &fetch(
-                *base,
-                *pin,
-                identity,
-                "/v1/launch",
-                None,
-                Instant::now() + opts.launch_timeout,
-            )?,
-            true,
-        ),
+        } => {
+            let mut launch = parse_launch(
+                &fetch(
+                    *base,
+                    *pin,
+                    identity,
+                    "/v1/launch",
+                    None,
+                    Instant::now() + opts.launch_timeout,
+                )?,
+                true,
+            )?;
+            // Never an app without the limit on Kubernetes, whatever release answered.
+            launch
+                .file_size_limit
+                .get_or_insert(DEFAULT_FILE_SIZE_LIMIT);
+            Ok(launch)
+        }
     }
 }
 
@@ -869,7 +877,9 @@ mod tests {
             &[("K", "v4lue-secret")],
         );
         ok.token = Some("the-workload-token".into());
-        let body = serde_json::to_vec(&ok).unwrap();
+        let mut body = serde_json::to_value(&ok).unwrap();
+        body.as_object_mut().unwrap().remove("file_size_limit");
+        let body = serde_json::to_vec(&body).unwrap();
         let server = std::thread::spawn(move || {
             for answer in [Some(body), None] {
                 let (mut s, _) = l.accept().unwrap();
@@ -909,6 +919,8 @@ mod tests {
         opts.launch_timeout = Duration::from_secs(5);
         let got = load(&opts).expect("the launch data");
         assert_eq!(got.token.as_deref(), Some("the-workload-token"));
+        // The answer names no file size limit, as a server of an earlier release (card SBX-2).
+        assert_eq!(got.file_size_limit, Some(DEFAULT_FILE_SIZE_LIMIT));
         let mut got = got;
         got.env
             .push(("SUP_TEST_TOKEN_FILE".into(), tf.display().to_string()));
