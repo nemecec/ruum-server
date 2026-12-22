@@ -5,7 +5,7 @@ use super::requests::{SlotCounts, merge};
 use super::runtime::RunUse;
 use super::store::{
     BATCH_MEMORY, Batch, Counter, EventRow, Payer, RUN_MEMORY, SLOT_MEMORY, SNAPSHOT_LEASE,
-    SpaceLock, Suspension, Totals, UsageStore,
+    SpaceLock, StorageClaim, Suspension, Totals, UsageStore,
 };
 use crate::error::Result;
 use crate::ids::{NodeId, TenantId};
@@ -166,13 +166,13 @@ impl UsageStore for MemoryUsageStore {
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<Option<Uuid>> {
+    ) -> Result<StorageClaim> {
         let mut inner = self.lock();
         let day = (tenant, day);
-        if let Some(d) = inner.storage.get(&day)
-            && (d.bytes.is_some() || d.claimed_at > now - SNAPSHOT_LEASE)
-        {
-            return Ok(None);
+        match inner.storage.get(&day) {
+            Some(d) if d.bytes.is_some() => return Ok(StorageClaim::Done),
+            Some(d) if d.claimed_at > now - SNAPSHOT_LEASE => return Ok(StorageClaim::Held),
+            _ => {}
         }
         let claim = Uuid::now_v7();
         let d = Day {
@@ -181,7 +181,7 @@ impl UsageStore for MemoryUsageStore {
             bytes: None,
         };
         inner.storage.insert(day, d);
-        Ok(Some(claim))
+        Ok(StorageClaim::Mine(claim))
     }
 
     async fn put_storage_day(

@@ -132,6 +132,17 @@ pub struct Suspension {
     pub app: NodeId,
 }
 
+/// What [`UsageStore::claim_storage_day`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageClaim {
+    /// The caller measures, and stores the result with this claim.
+    Mine(Uuid),
+    /// Another caller measures. When it does not finish, its claim runs out.
+    Held,
+    /// The day is measured.
+    Done,
+}
+
 /// Holds the suspensions of a space for one process at a time ([`UsageStore::lock_space`]).
 pub type SpaceLock = Box<dyn std::any::Any + Send>;
 
@@ -196,14 +207,14 @@ pub trait UsageStore: Send + Sync {
     /// Adds the seconds of each run that the store has not counted yet, in one unit.
     async fn add_runs(&self, tenant: TenantId, runs: &[RunUse]) -> Result<()>;
 
-    /// Takes the storage snapshot of `day`: a claim for one caller, until it is older than
+    /// Takes the storage snapshot of `day` for one caller, until the claim is older than
     /// [`SNAPSHOT_LEASE`] and not finished.
     async fn claim_storage_day(
         &self,
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<Option<Uuid>>;
+    ) -> Result<StorageClaim>;
 
     /// Stores the measured bytes of `day`. `false` (and no change) when another caller took the
     /// claim over since.
