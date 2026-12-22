@@ -11,7 +11,10 @@ use ruum_core::NodeId;
 use ruum_core::audit::{AuditEntry, AuditLog, AuditQuery, NewAuditEntry};
 use ruum_core::authz::Role;
 use ruum_core::telemetry::query::LogQuery;
-use ruum_core::telemetry::{ATTR_ACTOR, ATTR_CALL, ATTR_STATUS, LogOrigin, StoredValue};
+use ruum_core::telemetry::{
+    ATTR_ACTOR, ATTR_CALL, ATTR_STATUS, LogOrigin, StoredLog, StoredValue, TelemetryFilter,
+    TelemetryStore as _,
+};
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::decode_unverified;
 use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, Resp, RuntimeApiWorld};
@@ -160,9 +163,10 @@ pub(super) async fn call_rows(w: &World, called: &AppSeed, caller: &AppSeed) -> 
 }
 
 /// The call IDs (`ruum.call`) of the called app's telemetry rows of calls by `caller`, sorted
-/// (card G-3d; `None`: a row without one).
+/// (card G-3d; `None`: a row without one). Read from the store, as an operator does: no answer to
+/// an editor of the app holds one (card PRIV-1, finding PV-7).
 async fn call_ids(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<String>> {
-    let logs = w
+    let shown = w
         .state
         .services
         .telemetry
@@ -174,16 +178,32 @@ async fn call_ids(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<S
         )
         .await
         .unwrap();
-    let mut ids = logs
-        .items
+    assert!(
+        shown
+            .items
+            .iter()
+            .all(|l| !l.fields.contains_key(ATTR_CALL))
+    );
+    let stored = w
+        .state
+        .services
+        .telemetry
+        .store()
+        .read(called.tenant, &TelemetryFilter::app(called.app))
+        .await
+        .unwrap();
+    let field = |l: &StoredLog, key: &str| {
+        let found = l.fields.iter().find(|a| a.key == key);
+        found.map(|a| a.value.clone())
+    };
+    let mut ids = stored
+        .logs
         .iter()
         .filter(|l| {
-            l.origin == LogOrigin::Platform
-                && l.fields.get(ATTR_ACTOR)
-                    == Some(&StoredValue::Text(format!("app:{}", caller.app.0)))
+            field(l, ATTR_ACTOR) == Some(StoredValue::Text(format!("app:{}", caller.app.0)))
         })
-        .map(|l| match l.fields.get(ATTR_CALL) {
-            Some(StoredValue::Text(s)) => Some(s.clone()),
+        .map(|l| match field(l, ATTR_CALL) {
+            Some(StoredValue::Text(s)) => Some(s),
             None => None,
             other => panic!("ruum.call is not text: {other:?}"),
         })
