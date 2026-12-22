@@ -59,6 +59,11 @@ stack() { docker compose --project-directory "$BASE/deploy/dev" -f "$BASE/deploy
 # A new, empty platform Postgres volume for the shared stack (see --fresh-platform-db above).
 fresh_platform_db() {
   local f busy=()
+  # No run starts from here until the stack is up again (run.sh takes this lock, shared, while it
+  # prepares a run; a run that has begun is found below). Held until this script ends.
+  mkdir -p "$HOME/w"
+  exec 5>"$HOME/w/.maintenance.lock"
+  flock -n 5 || die "an agent's run is being prepared; try again in a minute"
   for f in "$HOME"/w/.*.pid; do
     [[ -s "$f" ]] || continue
     kill -0 -- "-$(cat "$f")" 2>/dev/null && busy+=("$(basename "$f" .pid)")

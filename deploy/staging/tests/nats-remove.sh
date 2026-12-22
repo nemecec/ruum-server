@@ -126,8 +126,8 @@ jq -e '.spec | .volumes[0].persistentVolumeClaim == {claimName: "nats-js-nats-0"
 run -- volume --delete
 want 0 "deleted the namespace nats" "--delete deletes the proven claim and the namespace"
 [[ "$(grep -nE 'delete pvc nats-js-nats-0' "$S/calls" | head -1 | cut -d: -f1)" -lt "$(grep -nE 'delete namespace nats' "$S/calls" | head -1 | cut -d: -f1)" ]] && ok "the claim goes before the namespace" || bad "order: $(cat "$S/calls")"
-q="$(jq -c '[.spec.hard.pods, (.spec.hard | del(.pods) | map(. == "0") | all), (.spec.hard | has("count/statefulsets.apps"))]' "$S/quota.json")"
-[[ "$q" == '["0",true,true]' ]] && ok "the namespace was closed for every pod and controller" || bad "quota: $q"
+q="$(jq -c '[.spec.hard.pods, (.spec.hard | del(.pods) | map(. == "0") | all), (.spec.hard | has("count/statefulsets.apps") and has("persistentvolumeclaims"))]' "$S/quota.json")"
+[[ "$q" == '["0",true,true]' ]] && ok "the namespace was closed for every pod, controller and claim" || bad "quota: $q"
 order="$(grep -oE 'apply -f|create -f|delete pod|delete pvc' "$S/calls" | tr '\n' ' ')"
 [[ "$order" == *"apply -f delete pod create -f apply -f delete pod delete pvc "* ]] && ok "closed, proven, fully closed, and only then the check pod and the claim go" || bad "order: $order"
 run -- volume --delete

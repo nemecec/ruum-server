@@ -132,7 +132,14 @@ if [[ -n "$all" ]] && read_list docker images -aq --no-trunc --filter label=ruum
     elif [[ $n != 0 ]]; then
       # In lots: one call for each name took 20 minutes for 1500. A name in use fails alone.
       if printf '%s\n' "${gone_names[@]}" | xargs -n 50 docker rmi >/dev/null 2>&1; then say "removed $n image names of test registries that are gone"
-      else say "could not remove all of $n image names of test registries that are gone (a container may use one)"; failed=1; fi
+      else
+        failed=1
+        left=()
+        for ref in "${gone_names[@]}"; do
+          if docker image inspect "$ref" >/dev/null 2>&1; then left+=("$ref"); fi
+        done
+        say "could not remove ${#left[@]} of $n image names of test registries that are gone (a container may use them): ${left[*]:0:10}"
+      fi
     fi
   fi
 fi
