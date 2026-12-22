@@ -18,7 +18,7 @@ cat >"$TMP/bin/helm" <<'FAKE'
 echo "helm $*" >>"$S/calls"
 [[ "${FAKE_FAIL:-}" != "helm $1" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }
 case "$1" in
-  list) cat "$S/releases" ;;
+  list) [[ "${FAKE_EMPTY:-}" != releases ]] || exit 0; jq -Rnc '[inputs | select(. != "") | {name: .}]' "$S/releases" ;;
   uninstall)
     : >"$S/releases"
     [[ -n "${FAKE_PODS_STAY:-}" ]] || : >"$S/pods"
@@ -33,8 +33,13 @@ echo "kubectl $*" >>"$S/calls"
 case "$1 ${2:-}" in
   "get namespace") [[ -e "$S/ns" ]] && echo namespace/nats; exit 0 ;;
   "get statefulsets") cat "$S/sts.json" ;;
-  "get pvc") cat "$S/pvc.json" ;;
-  "get pods") cat "$S/pods" ;;
+  "get pvc") [[ "${FAKE_EMPTY:-}" == pvc ]] || cat "$S/pvc.json" ;;
+  "get pods") [[ "${FAKE_EMPTY:-}" != pods ]] || exit 0; jq -Rnc '{items: [inputs | select(. != "") | {metadata: {name: .}}]}' "$S/pods" ;;
+  "get "*.apps | "get "*.batch) jq -Rnc --arg k "$2" '{items: [inputs | select(startswith($k + " ")) | {metadata: {name: .}}]}' "$S/controllers" ;;
+  "get resourcequota") jq -c "$([[ -n "${FAKE_QUOTA_LATE:-}" ]] && echo . || echo '.status.hard = .spec.hard')" "$S/quota.json" ;;
+  "apply -f")
+    cat >"$S/quota.json"
+    [[ -z "${FAKE_POD_AT_CLOSE:-}" || "$(jq -r .spec.hard.pods "$S/quota.json")" != 0 ]] || echo late >"$S/pods" ;;
   "get pod")
     [[ -e "$S/check.json" ]] || exit 0
     case "$*" in *status.phase*) echo "${FAKE_PHASE:-Succeeded}" ;; *) echo pod/nats-volume-check ;; esac ;;
@@ -42,7 +47,7 @@ case "$1 ${2:-}" in
   "logs nats-volume-check")
     cmd="$(jq -r '.spec.containers[0].command[2]' "$S/check.json")"
     sh -c "${cmd//\/store/$S/store}" 2>&1 | sed "s#$S/store#/store#" | head -n "${FAKE_LOG_LINES:-1000}"
-    [[ -z "${FAKE_POD_COMES:-}" ]] || echo pod/other >"$S/pods"
+    [[ -z "${FAKE_POD_COMES:-}" ]] || echo other >"$S/pods"
     [[ -z "${FAKE_NEW_CLAIM:-}" ]] || sed -i.bak 's/uid-1/uid-2/' "$S/pvc.json" ;;
   "delete pod") rm -f "$S/check.json" ;;
   "delete pvc") echo '{"items":[]}' >"$S/pvc.json" ;;
@@ -57,10 +62,10 @@ chmod +x "$TMP/bin/helm" "$TMP/bin/kubectl"
 cluster() {
   export S="$TMP/$1"
   mkdir -p "$S/store/jetstream"
-  : >"$S/calls"; : >"$S/releases"; : >"$S/pods"; : >"$S/ns"
+  : >"$S/calls"; : >"$S/releases"; : >"$S/pods"; : >"$S/ns"; : >"$S/controllers"
   echo '{"items":[{"metadata":{"name":"nats-js-nats-0","uid":"uid-1"}}]}' >"$S/pvc.json"
   echo '{"items":[{"spec":{}}]}' >"$S/sts.json"
-  if [[ "$2" == installed ]]; then echo nats >"$S/releases"; echo pod/nats-0 >"$S/pods"; fi
+  if [[ "$2" == installed ]]; then echo nats >"$S/releases"; echo nats-0 >"$S/pods"; fi
 }
 # run [VAR=VALUE...] -- ARGS...: $OUT and $RC.
 run() {
@@ -85,6 +90,12 @@ kept "workload"
 run -- workload
 want 0 "" "a second platform step has nothing to do and passes"
 grep -q 'helm uninstall' "$S/calls" && bad "a second step uninstalls again" || ok "a second step uninstalls nothing"
+cluster fresh removed
+rm "$S/ns"
+run -- workload
+want 0 "" "a cluster without the namespace has nothing to remove"
+is_read_only="$(grep -vE 'get namespace' "$S/calls")"
+[[ -z "$is_read_only" ]] && ok "... and nothing else is asked of it" || bad "calls: $is_read_only"
 cluster retention installed
 echo '{"items":[{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Delete"}}}]}' >"$S/sts.json"
 run -- workload
@@ -95,7 +106,7 @@ run FAKE_CLAIM_GOES=1 -- workload
 want 1 "volume claims of nats changed" "a claim that went with the uninstall stops the step"
 cluster podsstay installed
 run FAKE_PODS_STAY=1 -- workload
-want 1 "pods are still in nats" "the step stops while a NATS pod runs (its network policy goes next)"
+want 1 "are still in nats (pods/nats-0)" "the step stops while a NATS pod runs (its network policy goes next)"
 cluster listfails installed
 run FAKE_FAIL="helm list" -- workload
 want 1 "cannot read the helm releases of nats: Unable to connect" "a failed read is not taken for 'no release'"
@@ -112,6 +123,10 @@ jq -e '.spec | .volumes[0].persistentVolumeClaim == {claimName: "nats-js-nats-0"
 run -- volume --delete
 want 0 "deleted the namespace nats" "--delete deletes the proven claim and the namespace"
 [[ "$(grep -nE 'delete pvc nats-js-nats-0' "$S/calls" | head -1 | cut -d: -f1)" -lt "$(grep -nE 'delete namespace nats' "$S/calls" | head -1 | cut -d: -f1)" ]] && ok "the claim goes before the namespace" || bad "order: $(cat "$S/calls")"
+q="$(jq -c '[.spec.hard.pods, (.spec.hard | del(.pods) | map(. == "0") | all), (.spec.hard | has("count/statefulsets.apps"))]' "$S/quota.json")"
+[[ "$q" == '["0",true,true]' ]] && ok "the namespace was closed for every pod and controller" || bad "quota: $q"
+order="$(grep -nE 'apply -f|create -f|delete pvc' "$S/calls" | sed 's/^[0-9]*:kubectl //; s/ -f.*//; s/.*delete pvc.*/delete/' | tr '\n' ' ')"
+[[ "$order" == *"apply create apply delete"* || "$order" == *"apply"*"create"*"apply"*"delete"* ]] && ok "closed before the proof, and fully closed before the delete" || bad "order: $order"
 run -- volume --delete
 want 0 "nothing left to remove" "a second run has nothing to do"
 cluster stream removed
@@ -145,13 +160,34 @@ want 1 "a helm release is still in nats" "the volume of a running NATS is refuse
 kept "a running NATS"
 cluster poddy removed
 run FAKE_POD_COMES=1 -- volume --delete
-want 1 "pods are still in nats" "a pod that came during the check stops the delete"
+want 1 "are still in nats (pods/other)" "a pod that came during the check stops the delete"
 kept "a new pod"
+cluster atclose removed
+run FAKE_POD_AT_CLOSE=1 -- volume --delete
+want 1 "are still in nats (pods/late)" "a pod that came right before the namespace closed stops the delete"
+kept "a pod before the close"
+cluster quotalate removed
+run FAKE_QUOTA_LATE=1 -- volume --delete
+want 1 "does not come into force" "a quota that the API server does not apply stops the delete"
+kept "a quota without force"
+cluster controller removed
+echo "statefulsets.apps nats" >"$S/controllers"
+run -- volume --delete
+want 1 "are still in nats (statefulsets.apps/statefulsets.apps nats)" "a controller without a pod is a workload too"
+kept "a controller"
+run -- workload
+want 1 "are still in nats" "... also for the platform step"
+for e in releases pods pvc; do
+  cluster "empty-$e" removed
+  run FAKE_EMPTY="$e" -- volume --delete
+  want 1 "the answer is not a list" "an empty answer for the $e is not taken for none"
+  kept "an empty answer for the $e"
+done
 cluster newclaim removed
 run FAKE_NEW_CLAIM=1 -- volume --delete
 want 1 "changed during the check" "another claim than the proven one is not deleted"
 kept "a changed claim"
-for f in "get pvc" "get namespace" "get pods" "helm list" "logs nats-volume-check"; do
+for f in "get pvc" "get namespace" "get pods" "get jobs.batch" "helm list" "logs nats-volume-check"; do
   cluster "fail-${f// /-}" removed
   run FAKE_FAIL="$f" -- volume --delete
   want 1 "cannot read" "a failed '$f' stops the step"

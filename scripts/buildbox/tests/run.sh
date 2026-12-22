@@ -63,7 +63,7 @@ case "$1 ${2:-}" in
   "volume inspect") get "anon.${!#}" made ;;
   "volume rm") rm "$FAKE/anon.$3" 2>/dev/null || rm "$FAKE/volume.$3" ;;
   "network rm") rm "$FAKE/network.$3" ;;
-  "image inspect") get "image.${!#}" run; exit 0 ;;
+  "image inspect") [[ "${!#}" != unreadable ]] || exit 1; get "image.${!#}" run; exit 0 ;;
   "images "*) cat "$FAKE/imagelist" 2>/dev/null ;;
   "rmi "*) grep -vF "${2%%[:@]sha*}" "$FAKE/imagelist" >"$FAKE/imagelist.new"; mv "$FAKE/imagelist.new" "$FAKE/imagelist" ;;
   "rm -f")
@@ -104,6 +104,8 @@ if [[ "$*" == *"buildbox follow "* && -s "$FAKE/drop" ]]; then
   echo dropped >>"$FAKE/dropped"; echo "client_loop: send disconnect: Broken pipe" >>"$log"
   exit 255
 fi
+# As with a real sshd, a client that dies does not kill what runs on the server.
+[[ ! -e "$FAKE/slow" || "$*" != *"buildbox start "* ]] || { setsid env HOME="$BOXHOME" PATH="$FAKE_PATH" bash -c "$*" >"$FAKE/slow-out" 2>&1 & wait $!; exit; }
 run "$@"
 FAKE
 chmod +x "$TMP/bin/docker" "$TMP/bin/ssh"
@@ -154,6 +156,18 @@ BOXENV=()
 rc=0; box "$K" --attach >/dev/null 2>&1 || rc=$?
 is "$rc:$(cat "$BOXHOME/went-on" 2>/dev/null)" 4:later "the command went on, and --attach gives its status"
 
+# The next run begins before the client of the last one is back.
+echo 0.5 >"$FAKE/drop"; rm -f "$FAKE/dropped" "$BOXHOME/next"
+sed -i 's#^  echo dropped#  [[ ! -e "$FAKE/hold" ]] || while [[ -e "$FAKE/hold" ]]; do sleep 0.1; done\n&#' "$TMP/bin/ssh"
+touch "$FAKE/hold"
+(rc=0; box "$K" "$TMP/tree" -- bash -c 'echo first; sleep 1.5; echo last; exit 6' 2>/dev/null || rc=$?; echo "exit $rc") >"$TMP/o" &
+first=$!
+sleep 0.5; for _ in $(seq 1 100); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
+rc=0; box "$K" "$TMP/tree" -- bash -c 'echo second' >/dev/null 2>&1 || rc=$?
+is "$rc" 0 "control: the next run ran meanwhile"
+rm -f "$FAKE/hold"; wait "$first"
+is "$(cat "$TMP/o")" $'first\nlast\nexit 6' "a client that comes back after the next run still gets its own output and status"
+
 echo "== run.sh: one run per name (backlog B-64)"
 box "$K" "$TMP/tree" --detach -- bash -c 'cat file; until [[ -e "$HOME/go" ]]; do sleep 0.1; done; cat file' >/dev/null 2>&1
 is "$?" 0 "--detach returns while the command runs"
@@ -170,10 +184,35 @@ rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
 is "$rc:$(cat "$BOXHOME/w/$K/file")" 75:one "a call while another one prepares is refused before the sync"
 echo "other $(($(date +%s) - 1000))" >"$BOXHOME/w/.$K.claim"
 is "$(box "$K" "$TMP/tree" -- cat file 2>/dev/null)" changed "the claim of a call that died does not block the name for ever"
+# A call whose claim another call took over (the laptop slept) must not copy its files any more.
+rc=0
+cp "$TMP/box/run.sh" "$TMP/box/late.sh"
+sed -i 's#^LIST="$LOCAL/list"$#LIST="$LOCAL/list"; echo "newer $(date +%s)" >"$BOXHOME/w/.$NAME.claim"#' "$TMP/box/late.sh"
+rm -f "$BOXHOME/w/.$K.claim"
+echo late >"$TMP/tree/file"
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/late.sh" "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" 2:changed "a call that lost its claim copies nothing"
+# The same between the file list and the copy.
+sed 's#^rsync -lpgoD#echo "newer $(date +%s)" >"$BOXHOME/w/.$NAME.claim"; rsync -lpgoD#; ' "$TMP/box/run.sh" >"$TMP/box/late.sh"
+rm -f "$BOXHOME/w/.$K.claim"; rc=0
+env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/late.sh" "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc:$(cat "$BOXHOME/w/$K/file")" 2:changed "... also when it loses the claim right before the copy"
+# A copy that outlives its claim keeps the name.
+rm -f "$BOXHOME/w/.$K.claim"
+flock "$BOXHOME/w/.$K.sync" sleep 3 & copier=$!
+sleep 0.3
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 75 "a copy that still runs keeps the name, however old its claim is"
+wait "$copier"
+rm -f "$BOXHOME/w/.$K.claim"
 echo 999999999 >"$BOXHOME/w/.$K.pid"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID file without a process does not block the name" || bad "a stale PID file blocks the name"
-echo "$K.$(cut -c1-8 /proc/sys/kernel/random/boot_id).$$.1" >"$BOXHOME/w/.$K.run"; echo $$ >"$BOXHOME/w/.$K.pid"
+setsid sleep 60 & other=$! # the leader of a process group of its own, as a run's is
+sleep 0.2
+echo "$K.$(cut -c1-8 /proc/sys/kernel/random/boot_id).$other.1" >"$BOXHOME/w/.$K.run"; echo "$other" >"$BOXHOME/w/.$K.pid"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "a PID that another process has now does not block the name" || bad "a reused PID blocks the name"
+kill -0 "$other" 2>/dev/null && ok "... and that process is not stopped" || bad "a foreign process was stopped"
+kill "$other" 2>/dev/null
 
 echo "== run.sh: signals"
 rm -f "$TMP/client.out"
@@ -187,14 +226,15 @@ for _ in $(seq 1 50); do kill -0 -- "-$leader" 2>/dev/null || break; sleep 0.1; 
 kill -0 -- "-$leader" 2>/dev/null && bad "SIGTERM left the command running" || ok "SIGTERM stops the command on the server"
 
 # Interrupted while the server still prepares: the command never starts.
-printf 'sleep 2\n' >"$FAKE/slow"
+rm -f "$FAKE/slow-now"; touch "$FAKE/slow"
 rm -f "$BOXHOME/started"
 env PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'touch "$HOME/started"; sleep 60' >"$TMP/client.out" 2>&1 &
 client=$!
 until_file "$FAKE/slow-now"
 pkill -KILL -P "$client" 2>/dev/null; kill -TERM "$client" 2>/dev/null; wait "$client" 2>/dev/null
+sleep 4
 rm -f "$FAKE/slow"
-sleep 3
+grep -q "is gone; nothing started" "$FAKE/slow-out" && ok "the server sees that its caller has given up" || bad "the server did not notice: $(cat "$FAKE/slow-out")"
 [[ ! -e "$BOXHOME/started" ]] && ok "a call that ends while the server prepares starts nothing later" || bad "the command started after its caller was gone"
 box "$K" "$TMP/tree" -- true >/dev/null 2>&1 && ok "... and the name is free again" || bad "the name is still taken"
 
@@ -207,8 +247,9 @@ is "$(find "$FAKE" -name "*.leak*")" "" "its container, network and volume are g
 grep -q 'rm -f -v leak' "$FAKE/calls" && ok "the container goes with its anonymous volumes" || bad "removed without -v"
 has "$(cat "$TMP/e")" "removed container leak of the ended run" "the run says what it left"
 [[ -e "$FAKE/container.pg-other" ]] && ok "another key's Postgres stays" || bad "another key's Postgres is gone"
-box "$K" "$TMP/tree" -- bash -c 'docker run -d --name kept image; sleep 30 >/dev/null 2>&1 &' >/dev/null 2>"$TMP/e"
+box "$K" "$TMP/tree" -- bash -c 'docker run -d --name kept image; (sleep 2; echo late words) & sleep 30 >/dev/null 2>&1 &' >/dev/null 2>"$TMP/e"
 [[ -e "$FAKE/container.kept" ]] && ok "a process that the command left running keeps its container" || bad "the container of a live process is gone"
+is "$(box "$K" "$TMP/tree" -- bash -c 'echo mine; sleep 3; echo end' 2>/dev/null)" $'mine\nend' "what it still writes does not reach the output of the next run"
 leader="$(cut -d. -f3 "$BOXHOME/w/.$K.run" 2>/dev/null)"
 [[ -z "$leader" ]] || kill -KILL -- "-$leader" 2>/dev/null
 sleep 0.3
@@ -233,6 +274,7 @@ con boot "k.00000000.$live.$(startof "$live")"
 con odd "something else"
 con agent "k.$boot.999999999.5" plain agent
 con inherited "k.$boot.999999999.5" img; printf 'run=k.%s.999999999.5\n' "$boot" >"$FAKE/image.img"
+con noimage "k.$boot.999999999.5" unreadable
 con driver "k.$boot.999999999.5" img "" ruum-runtime
 con unowned "" plain "" "" r2b-1
 printf 'run=k.%s.%s.%s\n' "$boot" "$live" "$(startof "$live")" >"$FAKE/network.livenet"
@@ -255,6 +297,7 @@ away container.boot "a run before the restart of the server is over"
 there container.odd "an ID that cannot be read proves nothing"
 there container.agent "the containers of a key stay"
 there container.inherited "a label from the image proves nothing"
+there container.noimage "a container whose image cannot be read stays"
 away container.driver "... but the Docker driver sets the label itself"
 there container.unowned "a test container without a run label stays"
 there network.livenet "a live run's network stays"
@@ -283,7 +326,7 @@ echo "== run.sh --stop"
 mkdir -p "$BOXHOME/targets/$K" "$BOXHOME/targets/$K-mut7" "$BOXHOME/targets/$K-mut.work" "$BOXHOME/targets/$K-mutual" "$BOXHOME/w/$K-mutual" "$BOXHOME/targets/${K}b"
 box "$K" --stop >/dev/null 2>&1
 is "$(LC_ALL=C ls "$BOXHOME/targets" | tr '\n' ' ')" "$K-mutual ${K}b " "--stop removes the key's target and mutation copies, and no other key's (B-7)"
-[[ -z "$(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*" ! -name '*.lock')" && ! -e "/tmp/ruum-bb-$K" && ! -e "$BOXHOME/w/$K" ]] && ok "--stop removes the key's folders, logs and TMPDIR" || bad "--stop leaves $(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*")"
+[[ -z "$(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*" ! -name '*.lock' ! -name '*.sync')" && ! -e "/tmp/ruum-bb-$K" && ! -e "$BOXHOME/w/$K" ]] && ok "--stop removes the key's folders, logs and TMPDIR" || bad "--stop leaves $(find "$BOXHOME/w" -maxdepth 1 -name ".$K.*")"
 box "$K" "$TMP/tree" --reset-db -- true >/dev/null 2>&1
 grep -q "rm -f -v spicedb-$K pg-$K pgdata-$K" "$FAKE/calls" && ok "--reset-db starts with new databases (B-26)" || bad "--reset-db kept the databases"
 
