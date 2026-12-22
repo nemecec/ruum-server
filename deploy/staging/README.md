@@ -683,7 +683,12 @@ Milestone M2 on staging: apps are served at `<app>.<tenant slug>.apps.staging.ru
   default, packets pass unchecked when the queue is full, and a sandbox with 250m CPU can fill it.
   The price of `false`: while the agent of a node starts (its caches took 31 s on staging), new
   connections of pods with a policy on that node fail; open connections go on. The first platform
-  step with this change restarts the agents, one node at a time.
+  step with this change restarts the agents, one node at a time. `status.sh --netpol` checks the
+  running agent of every node.
+- **After the rollout of card SBX-2**: a sandbox that ran before it keeps its old supervisor, which
+  sets no file size limit (finding S-1), until its run ends; a busy app may never scale to zero.
+  List the pods of `ruum-apps` whose supervisor image is not the release's and end them; until then
+  S-1 is not closed on the cluster.
 - **The edge and DNS.** The site `*.*.apps.staging.ruumapps.net` goes to the gateway with
   on-demand TLS and no HSTS; ruum-server's `ask` endpoint answers 200 only for a host that can
   serve (`ruum_api::internal`): the live host of an app with a live deployment that is not in

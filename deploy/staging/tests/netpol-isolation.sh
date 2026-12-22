@@ -40,12 +40,16 @@ case "$1 $2" in
       pg-rw) echo -n 10.96.1.6 ;; spicedb) echo -n 10.96.1.7 ;; kube-dns) echo -n 10.96.1.8 ;; ruum-registry) echo -n 10.96.1.9 ;;
       *) echo "no service $3" >&2; exit 1 ;;
     esac ;;
-  "get daemonset") echo -n "[\"/bin/netpol\",\"--nfqueue-id=98\"${FAKE_AGENT-,\"--fail-open=false\"}]" ;;
   "get deployment") echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUUM_BUILDER","value":"'"${FAKE_BUILDER-kubernetes}"'"}]}]}}}}' ;;
   "get pods") case "$all" in
       *app=ruum-gateway*"-o name"*) [[ -n "${FAKE_NO_GATEWAY:-}" ]] || echo pod/ruum-gateway-0 ;;
       *app=ruum-gateway*) echo -n ruum-gateway-0 ;;
       *app=ruum-server*) echo -n 10.244.0.5 ;;
+      # The agents: n2's has the arguments FAKE_AGENT and the readiness FAKE_AGENT_READY.
+      *app=kube-network-policies*)
+        jq -n --argjson n "${FAKE_NODES:-3}" --arg a "${FAKE_AGENT---fail-open=false}" --arg r "${FAKE_AGENT_READY-True}" '{items: [range(1; $n + 1)
+          | {metadata: {name: "agent-\(.)"}, spec: {nodeName: "n\(.)", containers: [{args: (["/bin/netpol", "--nfqueue-id=98"] + [if . == 2 then $a else "--fail-open=false" end])}]},
+             status: {conditions: [{type: "Ready", status: (if . == 2 then $r else "True" end)}]}}]}' ;;
       *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
     esac ;;
   "get pod") case "$all" in
@@ -153,7 +157,11 @@ has "FAIL gateway (control) -> 10.244.1.9:8080: got 'closed' (try 1), want open"
 
 echo "== netpol-isolation.sh: the policy agent, reads and releases without the runtime"
 section failopen FAKE_AGENT=
-has "FAIL the policy agent lets packets pass when its queue is full" "an agent that fails open is a FAIL line"
+has "FAIL the policy agent of n2 lets packets pass when its queue is full" "one agent of an earlier rollout that fails open is a FAIL line"
+has "PASS the policy agent of n1 drops what it cannot check" "and the other agents pass"
+has "fail=1" "and fails the probe"
+section notready FAKE_AGENT_READY=False
+has "FAIL the policy agent of n2: no ready agent runs there" "a node without a ready agent fails"
 section start FAKE_START=10.20.1.1:6443
 has "WARNING build-pod: 1 refused paths were open in the pod's first moment" "a path open to a build only at its start is a warning (known, N-1)"
 has "fail=0 infra=0" "and no failure"

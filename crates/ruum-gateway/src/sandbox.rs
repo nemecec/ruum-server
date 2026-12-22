@@ -35,7 +35,7 @@
 //!   `503` page. The check runs once per question to the core (single flight), not once per
 //!   request. After each [`PROBE_ONE_ADDRESS`] the core is asked again: when the sandbox ended,
 //!   its address may be another tenant's by then (card SBX-2, finding S-6).
-//! - **A short cache of ready answers** ([`READY_TTL`]), so a busy app does not cost one core
+//! - **A short cache of ready answers** ([`READY_TTL`] from the core's answer), so a busy app does not cost one core
 //!   question per request. A request that cannot connect to a cached address forgets it
 //!   ([`SandboxHold::forget`]): the instance may have scaled to zero. Each new entry first drops
 //!   the expired ones, and the cache holds at most [`READY_MAX`] entries (kimi-run12-g1b 3), so
@@ -51,7 +51,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long a ready answer of the core is reused. As short as [`PROBE_ONE_ADDRESS`], for the same
+/// How long a ready answer of the core is reused, from when the core gave it (not from the end of
+/// the check that the address takes a connection). As short as [`PROBE_ONE_ADDRESS`], for the same
 /// reason: an address is the app's only while its sandbox runs (card SBX-2, finding S-6).
 pub const READY_TTL: Duration = Duration::from_secs(1);
 /// The most ready answers cached at a time; over it, a new answer is used but not cached.
@@ -59,8 +60,9 @@ pub const READY_MAX: usize = 4096;
 /// The first wait between two connection checks of a new address (it doubles up to
 /// [`HoldConfig::retry`]).
 const PROBE_FIRST_STEP: Duration = Duration::from_millis(10);
-/// The longest one connection check of a new address may take.
-const PROBE_CONNECT: Duration = Duration::from_secs(1);
+/// The longest one try to connect to an address may take: the check of a new address, and the
+/// request itself (`ProxyConfig::connect_timeout`).
+pub const PROBE_CONNECT: Duration = Duration::from_secs(1);
 /// How long one address is tried before the core is asked again whose it is (see the module
 /// docs; the runtime API's `ADDRESS_FRESH` for held app-to-app calls).
 pub const PROBE_ONE_ADDRESS: Duration = Duration::from_secs(1);
@@ -248,7 +250,7 @@ fn key_of(q: &UpstreamQuery) -> Key {
     (q.tenant_id, q.deployment_id, q.environment)
 }
 
-type Asked = Shared<BoxFuture<'static, Result<UpstreamAnswer, String>>>;
+type Asked = Shared<BoxFuture<'static, Result<(UpstreamAnswer, Instant), String>>>;
 
 /// The limits of one kind of slot: per share key (a deployment or an app), per tenant and in
 /// all.
@@ -386,11 +388,12 @@ impl SandboxHold {
     }
 
     /// Caches a ready answer: first drops the expired entries, then adds it while there is room.
-    fn remember(&self, k: Key, url: &str) {
+    /// `answered` is when the core gave it.
+    fn remember(&self, k: Key, url: &str, answered: Instant) {
         let mut m = self.ready.lock().expect("ready lock");
         m.retain(|_, (_, at)| at.elapsed() < READY_TTL);
         if m.len() < READY_MAX || m.contains_key(&k) {
-            m.insert(k, (url.to_string(), Instant::now()));
+            m.insert(k, (url.to_string(), answered));
         } else {
             tracing::debug!(target: "ruum::gateway", "the ready cache is full");
         }
@@ -422,6 +425,7 @@ impl SandboxHold {
         let max_step = self.config.retry;
         let task = tokio::spawn(async move {
             let mut r = inner.upstream(&query).await.map_err(|e| e.to_string());
+            let answered = Instant::now();
             // A running instance whose app does not listen yet is still starting (see the
             // module docs). An address of another form is refused by `route`.
             if let Ok(UpstreamAnswer::Ready { url }) = &r
@@ -432,7 +436,7 @@ impl SandboxHold {
                 r = Ok(UpstreamAnswer::Starting);
             }
             asked.lock().expect("asked lock").remove(&key_of(&query));
-            r
+            r.map(|a| (a, answered))
         });
         let shared = async move {
             task.await
@@ -468,7 +472,7 @@ impl SandboxHold {
         };
         let deadline = deadline.min(tokio::time::Instant::now() + self.config.hold);
         loop {
-            let answer = match tokio::time::timeout_at(deadline, self.ask(q)).await {
+            let (answer, answered) = match tokio::time::timeout_at(deadline, self.ask(q)).await {
                 Err(_) => return Route::Starting,
                 Ok(Err(e)) => {
                     tracing::warn!(target: "ruum::gateway", error = %e, "the upstream question failed");
@@ -480,7 +484,7 @@ impl SandboxHold {
                 UpstreamAnswer::Ready { url } => {
                     return match upstream_url(&url) {
                         Some(u) => {
-                            self.remember(k, &u);
+                            self.remember(k, &u, answered);
                             Route::Ready(u)
                         }
                         None => {
@@ -873,6 +877,74 @@ mod tests {
         assert_eq!(core.asks.load(Ordering::SeqCst), 3);
     }
 
+    /// Card SBX-2 (S-6): the cache counts an address's age from the core's answer. The check of
+    /// the address took 0.7 s, so 0.5 s later the answer is too old and the core is asked again.
+    #[tokio::test]
+    async fn a_cached_address_is_as_old_as_the_answer_of_the_core() {
+        let core = Arc::new(Slow {
+            asks: AtomicUsize::new(0),
+            ready_after: 1,
+            delay: Duration::ZERO,
+            url: listening_after(Duration::from_millis(700)),
+        });
+        let hold = SandboxHold::new(core.clone(), HoldConfig::default());
+        let query = q();
+        assert!(matches!(hold.route(&query).await, Route::Ready(_)));
+        assert_eq!(core.asks.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(matches!(hold.route(&query).await, Route::Ready(_)));
+        assert_eq!(
+            core.asks.load(Ordering::SeqCst),
+            2,
+            "an old address was used"
+        );
+    }
+
+    /// Card SBX-2 (S-6, its review): the proxy's own try to connect ends after
+    /// [`PROBE_CONNECT`], so a silent address that another sandbox gets later is not reached.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_proxy_does_not_wait_for_a_silent_address() {
+        let (_l, addr, _fill) = silent().await;
+        let client = crate::proxy::client(&crate::proxy::ProxyConfig::default());
+        let t = Instant::now();
+        let e = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("a silent address answered");
+        assert!(e.is_connect(), "{e:?}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(900) && t.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    /// An address that is silent: a listener with a full queue, whose kernel drops each new SYN.
+    #[cfg(target_os = "linux")]
+    async fn silent() -> (
+        tokio::net::TcpListener,
+        std::net::SocketAddr,
+        Vec<tokio::net::TcpStream>,
+    ) {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = s.local_addr().unwrap();
+        let l = s.listen(1).unwrap();
+        let mut fill = Vec::new();
+        while let Ok(c) = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            fill.push(c.unwrap());
+            assert!(fill.len() < 16, "the queue does not fill");
+        }
+        (l, addr, fill)
+    }
+
     #[tokio::test]
     async fn an_address_that_never_listens_is_still_starting_at_the_limit() {
         let url = listening_after(Duration::from_secs(3600));
@@ -922,7 +994,7 @@ mod tests {
         assert_eq!(hold.cached_answers(), 1, "the expired entries are gone");
         // The cap (straight through `remember`, so no entry expires on a slow machine).
         for _ in 0..READY_MAX + 10 {
-            hold.remember(key_of(&q()), &url);
+            hold.remember(key_of(&q()), &url, Instant::now());
         }
         assert_eq!(hold.cached_answers(), READY_MAX);
         // An answer past the cap is still used, only not cached.
