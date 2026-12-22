@@ -1179,6 +1179,89 @@ async fn a_call_with_a_slow_body_never_connects_to_an_address_that_moved() {
     assert_eq!(c.ports.hits(), 1);
 }
 
+/// Card SBX-2 (finding S-6, its review): the address of an ended sandbox is usually silent, it does
+/// not refuse. One try to connect must not wait there until the address is another tenant's: the
+/// call's first try starts while the old address drops every SYN; the app moves, and 2.5 s later
+/// the old address takes connections as a stranger's. The call gives the try up after a second,
+/// asks the core again and reaches the app; the stranger gets no request.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_does_not_wait_for_a_silent_address_that_moved() {
+    use tokio::io::AsyncReadExt;
+    let c = cold_world(Caps::default()).await;
+    let (sa, sb, _) = sandbox_scene(&c).await;
+    let w = &c.w;
+    // A listener with a full queue: the kernel drops each new SYN.
+    let old = tokio::net::TcpSocket::new_v4().unwrap();
+    old.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let l = old.listen(1).unwrap();
+    let mut fill = Vec::new();
+    while let Ok(s) = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(old_addr),
+    )
+    .await
+    {
+        fill.push(s.unwrap());
+        assert!(fill.len() < 16, "the queue does not fill");
+    }
+    *c.ports.run.lock().unwrap() = Some((old_addr.port(), tokio::spawn(async {})));
+    let moved = async {
+        // The call's own try is on its way to the old address.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !connecting_to(old_addr.port()) {
+            assert!(Instant::now() < end, "the call did not try the old address");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (new, port) = accepting(c.ports.hits.clone()).await;
+        *c.ports.run.lock().unwrap() = Some((port, new));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // The stranger takes connections; the filling ones send nothing.
+        drop(fill);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let n = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let n = n.clone();
+                tokio::spawn(async move {
+                    if s.read(&mut [0u8; 1]).await.is_ok_and(|got| got > 0) {
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        // Longer than the kernel's next tries of a SYN that still waits (after 3 s in all).
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        task.abort();
+        requests.load(Ordering::SeqCst)
+    };
+    let (r, strangers) = tokio::join!(w.send(call(w, &sa, "/silent")), moved);
+    assert_eq!(
+        strangers, 0,
+        "a call went to the address of another sandbox"
+    );
+    let r = r.unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(c.ports.hits(), 1);
+    assert_eq!(w.rt.limiter.held_calls(), 0);
+    assert_eq!(call_rows(w, &sb, &sa).await, vec![Some(200)]);
+}
+
+/// Whether a socket of this network namespace waits for the answer to its SYN to
+/// 127.0.0.1:`port` (`/proc/net/tcp`, state 02).
+#[cfg(target_os = "linux")]
+fn connecting_to(port: u16) -> bool {
+    let to = format!("0100007F:{port:04X}");
+    std::fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .any(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            f.len() > 3 && f[2] == to && f[3] == "02"
+        })
+}
+
 /// A server on a port of its own that answers each request `200 ok`, counting the connections in
 /// `hits`; its task and its port.
 async fn accepting(hits: Arc<AtomicUsize>) -> (tokio::task::JoinHandle<()>, u16) {

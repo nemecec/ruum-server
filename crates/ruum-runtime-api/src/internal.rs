@@ -48,8 +48,11 @@
 //!   tried again.
 //! - An address is the called app's only as long as its sandbox runs: afterwards it may go to a
 //!   sandbox of another tenant, which must not get the request and its `Ruum-User`. So the
-//!   gateway connects only to an address that the core gave at most [`ADDRESS_FRESH`] ago, and
-//!   else asks the core again first (`CoreApi::upstream`; card SBX-2, finding S-6).
+//!   gateway starts to connect only to an address that the core gave at most [`ADDRESS_FRESH`]
+//!   ago, and else asks the core again first (`CoreApi::upstream`; card SBX-2, finding S-6). One
+//!   try ends after [`ADDRESS_CONNECT`]: the address of an ended sandbox is silent, and the
+//!   kernel would go on trying it. So a connection opens at most the two together (2 s) after
+//!   the core gave its address.
 //! - At most `Caps::held_calls_per_tenant` calls of a tenant and `Caps::held_calls_global` in
 //!   all are held at a time (`crate::limits::Limiter::hold_call`). A call over either bound is
 //!   not held: it gets the error of an earlier release at once.
@@ -157,6 +160,10 @@ pub const CONNECT_RETRY_MAX: Duration = Duration::from_millis(250);
 /// three reads of the Kubernetes API, so not before every try: a held call then asks as often as
 /// it does while the app wakes ([`WAKE_RETRY_MAX`]).
 pub const ADDRESS_FRESH: Duration = Duration::from_secs(1);
+/// The longest one try to connect to a called app may take (card SBX-2, finding S-6; review of
+/// SBX-2). A try that waits longer could reach another tenant's sandbox that got the address
+/// meanwhile. Past it the call is held and tries again, as after a refused connection.
+pub const ADDRESS_CONNECT: Duration = Duration::from_secs(1);
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1 plus legacy `Proxy-Connection`).
 pub const HOP_BY_HOP: &[&str] = &[
@@ -203,12 +210,12 @@ impl TestUpstreams {
 }
 
 /// Builds the HTTP client used to reach called apps' upstreams: no redirects, no environment
-/// proxy (`HTTP_PROXY`/`ALL_PROXY`).
+/// proxy (`HTTP_PROXY`/`ALL_PROXY`), at most [`ADDRESS_CONNECT`] for one connection.
 pub fn upstream_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(ADDRESS_CONNECT)
         .read_timeout(Duration::from_secs(30))
         .build()
         .expect("an internal gateway HTTP client builds")

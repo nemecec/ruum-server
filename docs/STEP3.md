@@ -291,7 +291,8 @@ secret.
    4. Starts the app with the merged environment (the container's plain environment, then the
       secret values, and `PATH` and `LD_*` of the manifest's `env`: these never reach the
       container's own environment, because the kubelet starts the readiness probe there, beside
-      the supervisor and without its limits), standard input from `/dev/null`, standard output and standard error as two
+      the supervisor and without its limits; as launch data their values are redacted in the app's
+      own log like secrets, so a very short value hides that text everywhere there), standard input from `/dev/null`, standard output and standard error as two
       pipes. No other file descriptor is inherited. The supervisor blocks the forwarded signals
       in its own threads, and a child inherits the signal mask (std's `Command` keeps it), so
       the child first runs the supervisor's own `exec` step (`/proc/self/exe exec -- <argv>`),
