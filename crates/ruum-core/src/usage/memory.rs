@@ -1,13 +1,15 @@
 //! The in-memory [`UsageStore`]: for tests and a server without a database.
 
 use super::Meter;
-use super::requests::SlotCounts;
+use super::requests::{SlotCounts, merge};
+use super::runtime::RunUse;
 use super::store::{
-    BATCH_MEMORY, Batch, Counter, EventRow, Payer, SLOT_MEMORY, SNAPSHOT_LEASE, SpaceLock,
-    Suspension, Totals, UsageStore,
+    BATCH_MEMORY, Batch, Counter, EventRow, Payer, RUN_MEMORY, SLOT_MEMORY, SNAPSHOT_LEASE,
+    SpaceLock, Suspension, Totals, UsageStore,
 };
 use crate::error::Result;
 use crate::ids::{NodeId, TenantId};
+use crate::runtime::InstanceId;
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -21,11 +23,14 @@ struct Inner {
     batches: HashMap<(TenantId, Uuid), OffsetDateTime>,
     storage: BTreeMap<(TenantId, Date), Day>,
     suspended: BTreeSet<Suspension>,
-    /// The highest count of each gateway slot: tenant, deployment, gateway, slot.
-    slots: HashMap<(TenantId, Uuid, Uuid, OffsetDateTime), i64>,
+    /// The highest count per hour of each gateway slot: tenant, deployment, gateway, slot.
+    slots: HashMap<(TenantId, Uuid, Uuid, OffsetDateTime), BTreeMap<OffsetDateTime, i64>>,
+    /// The seconds counted of each run, and its last record.
+    runs: HashMap<(TenantId, InstanceId, OffsetDateTime), (i64, OffsetDateTime)>,
 }
 
 struct Day {
+    claim: Uuid,
     claimed_at: OffsetDateTime,
     bytes: Option<i64>,
 }
@@ -124,20 +129,34 @@ impl UsageStore for MemoryUsageStore {
         let mut inner = self.lock();
         for (k, requests) in slots {
             let slot = (tenant, k.deployment, k.gateway, k.slot_at);
-            let seen = inner.slots.entry(slot).or_insert(0);
-            let new = requests.saturating_sub(*seen);
-            if new <= 0 {
-                continue;
+            let known = inner.slots.entry(slot).or_default();
+            for (hour, change) in merge(known, [(k.hour, *requests)]) {
+                let c = Counter {
+                    hour,
+                    app: k.app,
+                    meter: Meter::Requests,
+                    payer: Payer::App,
+                };
+                let v = inner.hours.entry((tenant, c)).or_insert(0);
+                *v = v.saturating_add(change).max(0);
             }
-            *seen = *requests;
-            let c = Counter {
-                hour: k.hour,
-                app: k.app,
-                meter: Meter::Requests,
-                payer: Payer::App,
-            };
+        }
+        Ok(())
+    }
+
+    async fn add_runs(&self, tenant: TenantId, runs: &[RunUse]) -> Result<()> {
+        let mut inner = self.lock();
+        let mut added = BTreeMap::new();
+        for r in runs {
+            let key = (tenant, r.instance, r.started);
+            let (counted, last) = inner.runs.entry(key).or_insert((0, r.so_far.until));
+            r.count_after(*counted, &mut added);
+            *counted = (*counted).max(r.so_far.seconds);
+            *last = (*last).max(r.so_far.until);
+        }
+        for (c, q) in added {
             let v = inner.hours.entry((tenant, c)).or_insert(0);
-            *v = v.saturating_add(new);
+            *v = v.saturating_add(q);
         }
         Ok(())
     }
@@ -147,38 +166,38 @@ impl UsageStore for MemoryUsageStore {
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<Uuid>> {
         let mut inner = self.lock();
-        match inner.storage.get_mut(&(tenant, day)) {
-            Some(d) if d.bytes.is_some() || d.claimed_at > now - SNAPSHOT_LEASE => Ok(false),
-            Some(d) => {
-                d.claimed_at = now;
-                Ok(true)
-            }
-            None => {
-                let d = Day {
-                    claimed_at: now,
-                    bytes: None,
-                };
-                inner.storage.insert((tenant, day), d);
-                Ok(true)
-            }
+        let day = (tenant, day);
+        if let Some(d) = inner.storage.get(&day)
+            && (d.bytes.is_some() || d.claimed_at > now - SNAPSHOT_LEASE)
+        {
+            return Ok(None);
         }
+        let claim = Uuid::now_v7();
+        let d = Day {
+            claim,
+            claimed_at: now,
+            bytes: None,
+        };
+        inner.storage.insert(day, d);
+        Ok(Some(claim))
     }
 
     async fn put_storage_day(
         &self,
         tenant: TenantId,
         day: Date,
+        claim: Uuid,
         bytes: i64,
-        now: OffsetDateTime,
-    ) -> Result<()> {
-        let d = Day {
-            claimed_at: now,
-            bytes: Some(bytes.max(0)),
-        };
-        self.lock().storage.insert((tenant, day), d);
-        Ok(())
+    ) -> Result<bool> {
+        match self.lock().storage.get_mut(&(tenant, day)) {
+            Some(d) if d.claim == claim && d.bytes.is_none() => {
+                d.bytes = Some(bytes.max(0));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn storage_bytes(&self, tenant: TenantId) -> Result<Option<i64>> {
@@ -211,11 +230,12 @@ impl UsageStore for MemoryUsageStore {
 
     async fn prune(&self, now: OffsetDateTime) -> Result<u64> {
         let mut inner = self.lock();
-        let n = inner.batches.len() + inner.slots.len();
+        let n = inner.batches.len() + inner.slots.len() + inner.runs.len();
         inner.batches.retain(|_, at| *at >= now - BATCH_MEMORY);
         inner
             .slots
             .retain(|(_, _, _, at), _| *at >= now - SLOT_MEMORY);
-        Ok((n - inner.batches.len() - inner.slots.len()) as u64)
+        inner.runs.retain(|_, (_, last)| *last >= now - RUN_MEMORY);
+        Ok((n - inner.batches.len() - inner.slots.len() - inner.runs.len()) as u64)
     }
 }

@@ -1,14 +1,21 @@
 //! From the runtime's records to usage events (card I-8). The runtime driver, the builder and
-//! the egress proxy know a workload, not who pays. [`RuntimeMeter`] adds their records up in
-//! memory, and [`super::service::UsageService`] turns them into events: a live workload is
-//! charged to the app, a preview and a build to the deployer of the deployment.
+//! the egress proxy know a workload, not who pays. [`RuntimeMeter`] keeps their records in
+//! memory, and [`super::service::UsageService`] finds the payer: a live workload is charged to
+//! the app, a preview and a build to the deployer of the deployment.
+//!
+//! A record of a run says how long it has run so far. The store remembers per run what it has
+//! counted ([`super::store::UsageStore::add_runs`]) and adds only the difference. So a run that
+//! goes on for days counts while it runs, and a record that comes again, from any replica,
+//! adds nothing (Kimi review 2 of I-8, finding 3).
 
-use super::hour_of;
 use super::quota::Quota;
+use super::store::{Counter, Payer};
+use super::{Meter, hour_of};
 use crate::error::Result;
-use crate::runtime::{RuntimeUsage, RuntimeUsageSink, WorkloadIdentity};
+use crate::ids::NodeId;
+use crate::runtime::{InstanceId, RuntimeUsage, RuntimeUsageSink, WorkloadIdentity};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -18,11 +25,58 @@ use uuid::Uuid;
 /// first of them.
 const MAX_SPLIT: i64 = 32 * 24;
 
-/// Use of one workload in one hour.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkloadHour {
-    pub instance_seconds: i64,
-    pub memory_mb_seconds: i64,
+/// One run of an instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RunKey {
+    pub identity: WorkloadIdentity,
+    pub instance: InstanceId,
+    pub started: OffsetDateTime,
+}
+
+/// How long a run had run at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSoFar {
+    pub seconds: i64,
+    pub until: OffsetDateTime,
+    pub memory_mb: i64,
+}
+
+/// A run with who pays for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunUse {
+    pub instance: InstanceId,
+    pub started: OffsetDateTime,
+    pub app: NodeId,
+    pub payer: Payer,
+    pub live: bool,
+    pub so_far: RunSoFar,
+}
+
+impl RunUse {
+    /// Adds to `out` the counters of the seconds after the first `counted` ones, each in the
+    /// hour in which the run was running.
+    pub(super) fn count_after(&self, counted: i64, out: &mut BTreeMap<Counter, i64>) {
+        let new = self.so_far.seconds.saturating_sub(counted);
+        for (hour, seconds) in split(self.so_far.until, new) {
+            let mut add = |meter, quantity: i64| {
+                let c = Counter {
+                    hour,
+                    app: self.app,
+                    meter,
+                    payer: self.payer,
+                };
+                let v = out.entry(c).or_insert(0);
+                *v = v.saturating_add(quantity);
+            };
+            if self.live {
+                add(Meter::InstanceSeconds, seconds);
+                let mb = seconds.saturating_mul(self.so_far.memory_mb);
+                add(Meter::MemoryMbSeconds, mb);
+            } else {
+                add(Meter::PreviewInstanceSeconds, seconds);
+            }
+        }
+    }
 }
 
 /// One build.
@@ -37,7 +91,7 @@ pub struct BuildRun {
 /// in the log.
 #[derive(Default)]
 pub struct Waiting {
-    pub hours: HashMap<(WorkloadIdentity, OffsetDateTime), WorkloadHour>,
+    pub runs: HashMap<RunKey, RunSoFar>,
     pub builds: Vec<BuildRun>,
     quota: Quota,
 }
@@ -79,11 +133,16 @@ fn seconds(d: Duration) -> i64 {
     i64::try_from(d.as_secs() + u64::from(d.subsec_nanos() > 0)).unwrap_or(i64::MAX)
 }
 
-/// Splits a run of `total` seconds that ended at `end` over the hours it ran in.
+/// Splits the last `total` seconds before `end` over their hours.
 fn split(end: OffsetDateTime, total: i64) -> Vec<(OffsetDateTime, i64)> {
     let mut out = Vec::new();
     let (mut hour, mut left) = (hour_of(end), total);
-    let mut here = (end - hour).whole_seconds().max(1);
+    let mut here = (end - hour).whole_seconds();
+    if here == 0 {
+        // On the hour: the seconds before it belong to the hour before.
+        hour -= time::Duration::hours(1);
+        here = 3600;
+    }
     while left > 0 {
         let part = if out.len() as i64 + 1 >= MAX_SPLIT {
             left
@@ -112,19 +171,24 @@ impl RuntimeMeter {
         std::mem::take(&mut *self.lock())
     }
 
-    /// Adds to a workload hour (also one that could not be charged and waits again).
-    pub fn add(&self, identity: WorkloadIdentity, hour: OffsetDateTime, h: WorkloadHour) {
+    /// Keeps a record of a run (also one that could not be charged and waits again): the longest
+    /// one counts.
+    pub fn add_run(&self, run: RunKey, so_far: RunSoFar) {
         let mut w = self.lock();
-        let new = usize::from(!w.hours.contains_key(&(identity, hour)));
-        if !w.quota.take(identity.tenant, new) {
-            drop(w);
-            tracing::error!(target: "ruum::usage", tenant = %identity.tenant, app = %identity.app,
-                "too much runtime usage waits; an hour of a workload is not counted");
+        if let Some(v) = w.runs.get_mut(&run) {
+            if so_far.seconds > v.seconds {
+                *v = so_far;
+            }
             return;
         }
-        let v = w.hours.entry((identity, hour)).or_default();
-        v.instance_seconds = v.instance_seconds.saturating_add(h.instance_seconds);
-        v.memory_mb_seconds = v.memory_mb_seconds.saturating_add(h.memory_mb_seconds);
+        let WorkloadIdentity { tenant, app, .. } = run.identity;
+        if !w.quota.take(tenant, 1) {
+            drop(w);
+            tracing::error!(target: "ruum::usage", %tenant, %app,
+                "too much runtime usage waits; a run is left out until its next record");
+            return;
+        }
+        w.runs.insert(run, so_far);
     }
 
     pub fn add_build(&self, b: BuildRun) {
@@ -142,18 +206,30 @@ impl RuntimeMeter {
         match usage {
             RuntimeUsage::Instance {
                 identity,
+                instance,
+                run_started,
                 ran,
                 memory_bytes,
-                ..
+            }
+            | RuntimeUsage::Running {
+                identity,
+                instance,
+                run_started,
+                ran,
+                memory_bytes,
             } => {
-                let mb = i64::try_from(memory_bytes.div_ceil(1024 * 1024)).unwrap_or(i64::MAX);
-                for (hour, secs) in split(now, seconds(ran)) {
-                    let h = WorkloadHour {
-                        instance_seconds: secs,
-                        memory_mb_seconds: secs.saturating_mul(mb),
-                    };
-                    self.add(identity, hour, h);
-                }
+                let memory_mb = memory_bytes.div_ceil(1024 * 1024);
+                let run = RunKey {
+                    identity,
+                    instance,
+                    started: run_started,
+                };
+                let so_far = RunSoFar {
+                    seconds: seconds(ran),
+                    until: now,
+                    memory_mb: i64::try_from(memory_mb).unwrap_or(i64::MAX),
+                };
+                self.add_run(run, so_far);
             }
             RuntimeUsage::Build { identity, took } => self.add_build(BuildRun {
                 identity,
@@ -186,6 +262,10 @@ mod tests {
                 (datetime!(2026-11-30 23:00 UTC), 90),
             ]
         );
+        // On the hour (here also the month), nothing falls into the new one.
+        let sharp = datetime!(2026-12-01 00:00 UTC);
+        let before = datetime!(2026-11-30 23:00 UTC);
+        assert_eq!(split(sharp, 60), [(before, 60)]);
         assert_eq!(split(end, 0), []);
         let long = split(end, 3600 * 24 * 365);
         assert_eq!(long.len() as i64, MAX_SPLIT);

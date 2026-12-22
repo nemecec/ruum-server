@@ -393,3 +393,52 @@ async fn a_static_object_of_another_size_fails() {
         "a declared length other than the index entry's"
     );
 }
+
+/// A space over its usage cap (card I-8): the core signs no link, and the gateway answers its
+/// "unavailable" page, never "not found". Without the cap the same file has a link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_usage_cap_stops_static_files() {
+    use ruum_core::usage::caps::{MeterCaps, UsageCaps};
+    use ruum_core::usage::{Charged, Meter, UsageEvent, UsageParts, UsageService};
+    let w = World::new().await.unwrap();
+    let (app, d, _) = public_site(&w, &[("a.txt", b"aaa")]).await;
+    let q = query(&app, &d, "a.txt");
+    let mut state = w.state.clone();
+    let event = UsageEvent {
+        tenant: q.tenant_id,
+        app: q.app_id,
+        deployment: None,
+        charged: Charged::App,
+        meter: Meter::EgressBytes,
+        quantity: 10,
+        at: ruum_core::now(),
+    };
+    state.services.apps.usage().record(event).await.unwrap();
+    state.services.usage.flush().await;
+    let parts = UsageParts::new(state.services.usage.store().clone());
+    let capped = UsageService::new(parts, state.services.apps.clone()).with_caps(|_| {
+        let space = MeterCaps {
+            egress_bytes: Some(10),
+            ..MeterCaps::OFF
+        };
+        UsageCaps {
+            space,
+            ..UsageCaps::OFF
+        }
+    });
+    capped.enforce(ruum_core::now()).await.unwrap();
+    state.services.usage = std::sync::Arc::new(capped);
+    // A second core over the same stores, with the cap.
+    let l = listen().await;
+    let addr = l.local_addr().unwrap();
+    let config = ruum_api::internal::TlsAskConfig::for_content_url("https://content.example", 20);
+    let router = ruum_api::internal::router(state, config);
+    tokio::spawn(async move {
+        let _ = axum::serve(l, router.into_make_service()).await;
+    });
+    let core = |a: std::net::SocketAddr| HttpSiteFiles::new(&format!("http://{a}")).unwrap();
+    let open = core(w.internal).link(&q).await.unwrap();
+    assert!(matches!(open, LinkAnswer::File(_)));
+    let over = core(addr).link(&q).await.unwrap();
+    assert_eq!(over, LinkAnswer::Unavailable);
+}

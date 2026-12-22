@@ -420,7 +420,7 @@ struct Inst {
     generation: u64,
     program: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
-    run_started: Option<Instant>,
+    run_started: Option<(Instant, OffsetDateTime)>,
     last_activity: Instant,
     memory_used: u64,
     disk_used: u64,
@@ -483,10 +483,11 @@ impl Inst {
             w.abort();
         }
         self.flush(id);
-        if let Some(begun) = self.run_started.take() {
+        if let Some((begun, run_started)) = self.run_started.take() {
             usage.record(RuntimeUsage::Instance {
                 identity: self.spec.identity,
                 instance: id,
+                run_started,
                 ran: begun.elapsed(),
                 memory_bytes: self.spec.limits.memory_bytes,
             });
@@ -553,7 +554,7 @@ impl Inner {
         let generation = inst.generation;
         inst.state = InstanceState::Running;
         inst.health = Health::Unknown;
-        inst.run_started = Some(Instant::now());
+        inst.run_started = Some((Instant::now(), crate::now()));
         inst.last_activity = Instant::now();
         inst.memory_used = 0;
         inst.disk_used = 0;
@@ -866,7 +867,18 @@ impl RuntimeDriver for MemoryDriver {
         instance: InstanceId,
     ) -> Result<InstanceStatus, RuntimeError> {
         let mut st = self.inner.lock();
-        Ok(Inner::get(&mut st, tenant, instance)?.status(instance))
+        let inst = Inner::get(&mut st, tenant, instance)?;
+        if let (InstanceState::Running, Some((begun, run_started))) = (inst.state, inst.run_started)
+        {
+            self.inner.usage.record(RuntimeUsage::Running {
+                identity: inst.spec.identity,
+                instance,
+                run_started,
+                ran: begun.elapsed(),
+                memory_bytes: inst.spec.limits.memory_bytes,
+            });
+        }
+        Ok(inst.status(instance))
     }
 
     async fn stop(&self, tenant: TenantId, instance: InstanceId) -> Result<(), RuntimeError> {

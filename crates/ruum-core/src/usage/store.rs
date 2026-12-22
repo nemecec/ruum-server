@@ -1,6 +1,7 @@
 //! The stored usage: what [`UsageStore`] keeps and the types it takes (card I-8).
 
 use super::requests::SlotCounts;
+use super::runtime::RunUse;
 use super::{Charged, Meter};
 use crate::actor::PrincipalKind;
 use crate::error::{Error, Result};
@@ -21,6 +22,10 @@ pub const BATCH_LIFE: time::Duration = time::Duration::days(5);
 pub const SLOT_MEMORY: time::Duration = time::Duration::days(2);
 /// A slot that waited this long for the store is given up, well before the store forgets it.
 pub const SLOT_LIFE: time::Duration = time::Duration::days(1);
+/// How long a store remembers a run after its last record.
+pub const RUN_MEMORY: time::Duration = time::Duration::days(30);
+/// A record of a run that waited this long for the store is given up.
+pub const RUN_LIFE: time::Duration = time::Duration::days(5);
 /// A storage snapshot that a process claimed and did not finish may be taken over after this.
 pub const SNAPSHOT_LEASE: time::Duration = time::Duration::hours(1);
 
@@ -185,27 +190,30 @@ pub trait UsageStore: Send + Sync {
     ) -> Result<BTreeMap<TenantId, Totals>>;
 
     /// Adds the requests of the counting slots to the counters of [`Meter::Requests`], in one
-    /// unit: for each slot what its count is above the highest count the store has seen. The
-    /// caller has checked that the deployments are the tenant's.
+    /// unit: for each slot and hour only what is new ([`super::requests::merge`]). The caller has checked that the deployments are the tenant's.
     async fn add_slots(&self, tenant: TenantId, slots: &SlotCounts) -> Result<()>;
 
-    /// Takes the storage snapshot of `day`: `true` for one caller, until its claim is older
-    /// than [`SNAPSHOT_LEASE`] and not finished.
+    /// Adds the seconds of each run that the store has not counted yet, in one unit.
+    async fn add_runs(&self, tenant: TenantId, runs: &[RunUse]) -> Result<()>;
+
+    /// Takes the storage snapshot of `day`: a claim for one caller, until it is older than
+    /// [`SNAPSHOT_LEASE`] and not finished.
     async fn claim_storage_day(
         &self,
         tenant: TenantId,
         day: Date,
         now: OffsetDateTime,
-    ) -> Result<bool>;
+    ) -> Result<Option<Uuid>>;
 
-    /// Stores the measured bytes of `day`.
+    /// Stores the measured bytes of `day`. `false` (and no change) when another caller took the
+    /// claim over since.
     async fn put_storage_day(
         &self,
         tenant: TenantId,
         day: Date,
+        claim: Uuid,
         bytes: i64,
-        now: OffsetDateTime,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// The bytes of the newest finished snapshot.
     async fn storage_bytes(&self, tenant: TenantId) -> Result<Option<i64>>;
@@ -223,7 +231,7 @@ pub trait UsageStore: Send + Sync {
 
     async fn remove_suspension(&self, s: Suspension) -> Result<()>;
 
-    /// Forgets the batches and slots that nobody sends any more at `now` ([`BATCH_MEMORY`],
-    /// [`SLOT_MEMORY`]). The counters stay.
+    /// Forgets the batches, slots and runs that nobody sends any more at `now`
+    /// ([`BATCH_MEMORY`], [`SLOT_MEMORY`], [`RUN_MEMORY`]). The counters stay.
     async fn prune(&self, now: OffsetDateTime) -> Result<u64>;
 }

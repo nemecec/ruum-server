@@ -940,14 +940,24 @@ impl RuntimeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuntimeUsage {
-    /// Instance time: how long a run of an instance ran and its memory limit. A driver sends
-    /// one at the end of each run (stop, scale to zero, exit). It may also send interim records
-    /// while a run goes on (each with the time since the last record of that run), so a service
-    /// that never scales to zero is charged before it stops and a platform crash loses little;
-    /// the meters add the records up.
+    /// Instance time: how long a run of an instance ran in all and its memory limit. A driver
+    /// sends one at the end of each run (stop, scale to zero, exit).
     Instance {
         identity: WorkloadIdentity,
         instance: InstanceId,
+        /// When the run began: with the instance it names the run. The same value in every
+        /// record of the run, from every server process.
+        run_started: OffsetDateTime,
+        ran: Duration,
+        memory_bytes: u64,
+    },
+    /// A run that goes on (card I-8): how long it has run **so far**. A driver may send one
+    /// whenever it sees the run, so a service that never scales to zero is charged before it
+    /// stops and a platform crash loses little. The meters count each second of a run once.
+    Running {
+        identity: WorkloadIdentity,
+        instance: InstanceId,
+        run_started: OffsetDateTime,
         ran: Duration,
         memory_bytes: u64,
     },

@@ -1717,6 +1717,7 @@ async fn usage_reported(c: &Ctx<'_>) -> CaseResult {
                     instance,
                     ran,
                     memory_bytes,
+                    ..
                 } if *instance == inst => Some((*identity, *ran, *memory_bytes)),
                 _ => None,
             })

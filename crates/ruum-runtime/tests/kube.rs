@@ -648,11 +648,27 @@ async fn another_server_process_adopts_the_instances() {
         "runtime_unavailable",
         "a process that does not know the values reads no log"
     );
+    // The run counts while it goes on (card I-8): each look says how long it has run so far.
+    let running = |r: &RuntimeUsage| match r {
+        RuntimeUsage::Running {
+            identity,
+            instance,
+            run_started,
+            ran,
+            ..
+        } if *instance == s.id && *identity == id => Some((*run_started, *ran)),
+        _ => None,
+    };
+    let (started, ran) = b_usage.records().iter().find_map(running).unwrap();
+    assert!(!ran.is_zero());
     b.stop(id.tenant, s.id).await.unwrap();
     assert_eq!(
         a.status(id.tenant, s.id).await.unwrap().state,
         InstanceState::Stopped
     );
+    // The end of the run names the same run.
+    assert!(b_usage.records().iter().any(|r| matches!(r,
+        RuntimeUsage::Instance { run_started, .. } if *run_started == started)));
     // The process that made the change charged the run, once.
     assert!(b_usage.records().iter().any(|r| matches!(r,
         RuntimeUsage::Instance { instance, .. } if *instance == s.id)));

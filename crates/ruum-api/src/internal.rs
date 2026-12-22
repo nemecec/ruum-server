@@ -2293,48 +2293,182 @@ mod tests {
             )
         }
 
-        /// A usage cap (card I-8) answers `over_limit` before anything starts, for the space over
-        /// its cap only.
+        /// `state` with one hard cap (card I-8): 10 requests a month, for the previews or for
+        /// the space. The caps are checked now.
+        async fn capped(state: &AppState, space: bool) -> AppState {
+            use ruum_core::usage::caps::{MeterCaps, UsageCaps};
+            use ruum_core::usage::{UsageParts, UsageService};
+            let at = MeterCaps {
+                requests: Some(10),
+                ..MeterCaps::OFF
+            };
+            let caps = UsageCaps {
+                previews: at,
+                space: if space { at } else { MeterCaps::OFF },
+            };
+            let parts = UsageParts::new(state.services.usage.store().clone());
+            let usage = UsageService::new(parts, state.services.apps.clone());
+            let usage = usage.with_caps(move |_| caps);
+            usage.enforce(ruum_core::now()).await.unwrap();
+            let mut state = state.clone();
+            state.services.usage = std::sync::Arc::new(usage);
+            state
+        }
+
+        /// Makes the seeded app live and sends the core a gateway's report of `requests`
+        /// requests of it.
+        async fn report_requests(state: &AppState, q: &UpstreamQuery, requests: u64) {
+            use ruum_core::identity::app_sign_in::wire::{
+                GatewayMetricSample, GatewayMetricsReport,
+            };
+            let store = state.services.apps.store();
+            let page = store
+                .list_deployments(q.tenant_id, q.app_id, None, Default::default())
+                .await
+                .unwrap();
+            let seeded = page.items.into_iter().next().unwrap();
+            let id = uuid::Uuid::now_v7();
+            let ctx = Context {
+                tenant: q.tenant_id,
+                actor: seeded.created_by,
+                scope: None,
+                idempotency_key: None,
+            };
+            let live = NewDeployment {
+                image_digest: None,
+                id,
+                app_node_id: q.app_id,
+                environment: Environment::Live,
+                state: DeploymentState::Live,
+                short_id: ruum_core::apps::slugs::short_id(),
+                label: None,
+                draft: None,
+                new_chunks: Vec::new(),
+                source: seeded.source,
+                archive: seeded.archive,
+                manifest: seeded.manifest,
+                stages: serde_json::json!([]),
+                migrations: serde_json::json!([]),
+                published_from: None,
+                expires_at: None,
+            };
+            store.insert_deployment(&ctx, live).await.unwrap();
+            let report = GatewayMetricsReport {
+                gateway_id: uuid::Uuid::now_v7(),
+                samples: vec![GatewayMetricSample {
+                    tenant_id: q.tenant_id,
+                    app_id: q.app_id,
+                    deployment_id: id,
+                    slot_at: ruum_core::now(),
+                    requests,
+                    upstream_5xx: 0,
+                    gateway_5xx: 0,
+                    sources: 0,
+                    error_sources: 0,
+                    anonymous: true,
+                    anonymous_error: false,
+                }],
+            };
+            // The report comes twice (its answer was lost).
+            for _ in 0..2 {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("{PREFIX}/metrics"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                    .unwrap();
+                let r = routes(state.clone()).oneshot(req).await.unwrap();
+                assert_eq!(r.status(), StatusCode::NO_CONTENT);
+            }
+            state.services.usage.flush().await;
+        }
+
+        /// The gateway's report reaches the request meter. A usage cap (card I-8) answers
+        /// `over_limit` before anything starts, for the stopped environment only.
         #[tokio::test]
         async fn a_usage_cap_stops_the_upstream() {
-            use ruum_core::usage::caps::{MeterCaps, UsageCaps};
-            use ruum_core::usage::{Charged, Meter, UsageEvent, UsageService};
-            let mut state = AppState::in_memory();
+            let state = AppState::in_memory();
             let q = seed(&state, "node22").await.query;
-            let event = UsageEvent {
-                tenant: q.tenant_id,
-                app: q.app_id,
-                deployment: None,
-                charged: Charged::App,
-                meter: Meter::EgressBytes,
-                quantity: 10,
-                at: ruum_core::now(),
-            };
-            state.services.apps.usage().record(event).await.unwrap();
-            state.services.usage.flush().await;
-            let parts = ruum_core::usage::UsageParts::new(state.services.usage.store().clone());
-            let capped = UsageService::new(parts, state.services.apps.clone()).with_caps(|_| {
-                let previews = MeterCaps {
-                    egress_bytes: Some(10),
-                    ..MeterCaps::OFF
-                };
-                UsageCaps {
-                    previews,
-                    ..UsageCaps::OFF
-                }
-            });
-            capped.enforce(ruum_core::now()).await.unwrap();
-            state.services.usage = std::sync::Arc::new(capped);
-            let app = routes(state);
+            report_requests(&state, &q, 10).await;
+            let usage = &state.services.usage;
+            assert_eq!(usage.app_usage(q.tenant_id).await.unwrap().requests, 10);
             let over = (StatusCode::OK, Some(UpstreamAnswer::OverLimit));
-            assert_eq!(ask(&app, &q).await, over);
-            // The live environment goes on (here: no directory).
+            let open = (StatusCode::OK, Some(UpstreamAnswer::NotRunning));
             let live = UpstreamQuery {
                 environment: AppEnv::Live,
-                ..q
+                ..q.clone()
             };
-            let open = (StatusCode::OK, Some(UpstreamAnswer::NotRunning));
+            let app = routes(capped(&state, false).await);
+            assert_eq!(ask(&app, &q).await, over);
+            // The live environment goes on (here: no directory).
             assert_eq!(ask(&app, &live).await, open);
+            let app = routes(capped(&state, true).await);
+            assert_eq!(ask(&app, &live).await, over);
+        }
+
+        /// In a space over its cap, no new preview starts, and nothing goes live.
+        #[tokio::test]
+        async fn a_usage_cap_stops_deployments() {
+            use crate::auth::{JsonBody, RequestContext};
+            use crate::routes::apps::deployments;
+            use axum::extract::Path;
+            use ruum_core::apps::deployments::{CreateDeployment, SourceRequest};
+            let state = AppState::in_memory();
+            let q = seed(&state, "static").await.query;
+            report_requests(&state, &q, 10).await;
+            let store = state.services.apps.store();
+            let row = store.get_app(q.tenant_id, q.app_id).await.unwrap().unwrap();
+            let live = row.live_deployment_id.unwrap();
+            let live = store.get_deployment(q.tenant_id, q.app_id, live).await;
+            let live = live.unwrap().unwrap();
+            let ctx = || {
+                RequestContext(Context {
+                    tenant: q.tenant_id,
+                    actor: live.created_by,
+                    scope: None,
+                    idempotency_key: None,
+                })
+            };
+            let app = q.app_id.0;
+            // Whether the cap refuses create, publish and restore.
+            let refused = async |state: &AppState| {
+                let body = CreateDeployment {
+                    source: SourceRequest {
+                        kind: "file".into(),
+                        node_id: ruum_core::NodeId::new(),
+                        version_id: None,
+                    },
+                    label: None,
+                    draft: None,
+                };
+                let st = || State(state.clone());
+                let create =
+                    deployments::create_app_deployment(st(), ctx(), Ok(Path(app)), JsonBody(body))
+                        .await
+                        .err();
+                let ids = Path((app, uuid::Uuid::now_v7()));
+                let publish = deployments::publish_app_deployment(
+                    st(),
+                    ctx(),
+                    Ok(ids),
+                    axum::body::Bytes::new(),
+                )
+                .await
+                .err();
+                let ids = Path((app, live.version_id.unwrap().0));
+                let restore = crate::routes::versions::restore_version(st(), ctx(), Ok(ids))
+                    .await
+                    .err();
+                [create, publish, restore].map(|e| {
+                    let r = e.map(axum::response::IntoResponse::into_response);
+                    r.is_some_and(|r: axum::response::Response| r.status() == StatusCode::FORBIDDEN)
+                })
+            };
+            assert_eq!(refused(&state).await, [false, false, false]);
+            let previews = capped(&state, false).await;
+            assert_eq!(refused(&previews).await, [true, false, false]);
+            let space = capped(&state, true).await;
+            assert_eq!(refused(&space).await, [true, true, true]);
         }
 
         #[tokio::test]

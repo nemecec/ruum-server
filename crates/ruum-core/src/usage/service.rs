@@ -21,8 +21,8 @@
 use super::buffer::BufferedSink;
 use super::caps::{CapLevel, UsageCaps};
 use super::requests::{RequestCounts, SlotCounts};
-use super::runtime::{BuildRun, EgressUsage, RuntimeMeter};
-use super::store::{Batch, Counter, Payer, SLOT_LIFE, Suspension, UsageStore};
+use super::runtime::{BuildRun, EgressUsage, RunKey, RunUse, RuntimeMeter};
+use super::store::{Batch, Counter, Payer, RUN_LIFE, SLOT_LIFE, Suspension, UsageStore};
 use super::{Charged, Meter, UsageEvent, UsageSink, hour_of, month_of};
 use crate::apps::AppService;
 use crate::apps::sandboxes::is_sandbox;
@@ -203,18 +203,22 @@ impl UsageService {
         ))
     }
 
+    /// Reads the stored suspensions and stops their spaces in this process: what another replica
+    /// stopped (or this one before a restart) is stopped here too until a complete check says
+    /// otherwise.
+    async fn adopt_suspensions(&self) -> Result<Vec<Suspension>> {
+        let suspended = self.parts.store.suspensions().await?;
+        let mut levels = self.levels.write().unwrap_or_else(|e| e.into_inner());
+        for s in &suspended {
+            levels.insert(s.tenant, CapLevel::Suspended);
+        }
+        Ok(suspended)
+    }
+
     /// Compares the month's use of every space with its caps, and stops or starts what changed
     /// (see the module docs). An error leaves the levels as they were and starts no app again.
     pub async fn enforce(&self, now: OffsetDateTime) -> Result<()> {
-        let suspended = self.parts.store.suspensions().await?;
-        {
-            // What another replica stopped (or this process before a restart) is stopped here
-            // too until the check below is complete.
-            let mut levels = self.levels.write().unwrap_or_else(|e| e.into_inner());
-            for s in &suspended {
-                levels.insert(s.tenant, CapLevel::Suspended);
-            }
-        }
+        let suspended = self.adopt_suspensions().await?;
         let off = [Plan::Free, Plan::Personal, Plan::Team]
             .into_iter()
             .all(|p| (self.caps)(p) == UsageCaps::OFF);
@@ -538,33 +542,51 @@ impl UsageService {
 
     /// Records what the runtime and the builder reported, with who pays. What cannot be charged
     /// now (the database does not answer) waits for the next pass.
-    async fn charge_workloads(&self) {
+    async fn charge_workloads(&self, now: OffsetDateTime) {
         let waiting = self.parts.meter.take();
         let mut payers: HashMap<WorkloadIdentity, Option<Charged>> = HashMap::new();
-        for ((identity, hour), h) in waiting.hours {
-            let live = identity.environment == runtime::Environment::Live;
+        let mut spaces: HashMap<TenantId, Vec<(RunKey, RunUse)>> = HashMap::new();
+        for (run, so_far) in waiting.runs {
+            let w = run.identity;
+            if now - so_far.until >= RUN_LIFE {
+                tracing::error!(target: "ruum::usage", tenant = %w.tenant, app = %w.app,
+                    "the use of a run could not be stored for days; it is given up");
+                continue;
+            }
+            let live = w.environment == runtime::Environment::Live;
             let charged = if live {
                 Some(Charged::App)
             } else {
-                match self.deployer(&identity, &mut payers).await {
+                match self.deployer(&w, &mut payers).await {
                     Ok(c) => c,
                     Err(_) => {
-                        self.parts.meter.add(identity, hour, h);
+                        self.parts.meter.add_run(run, so_far);
                         continue;
                     }
                 }
             };
-            let Some(charged) = charged else { continue };
-            let seconds = if live {
-                let mb = h.memory_mb_seconds;
-                self.record(&identity, charged, Meter::MemoryMbSeconds, mb, hour)
-                    .await;
-                Meter::InstanceSeconds
-            } else {
-                Meter::PreviewInstanceSeconds
+            let Some(Ok(payer)) = charged.map(Payer::of) else {
+                continue;
             };
-            self.record(&identity, charged, seconds, h.instance_seconds, hour)
-                .await;
+            let run_use = RunUse {
+                instance: run.instance,
+                started: run.started,
+                app: w.app,
+                payer,
+                live,
+                so_far,
+            };
+            spaces.entry(w.tenant).or_default().push((run, run_use));
+        }
+        for (tenant, runs) in spaces {
+            let uses: Vec<RunUse> = runs.iter().map(|(_, u)| *u).collect();
+            if let Err(e) = self.parts.store.add_runs(tenant, &uses).await {
+                tracing::warn!(target: "ruum::usage", %tenant, error = %e,
+                    "could not store the runs of a space; the next flush tries again");
+                for (run, u) in runs {
+                    self.parts.meter.add_run(run, u.so_far);
+                }
+            }
         }
         for b in waiting.builds {
             let BuildRun {
@@ -633,7 +655,7 @@ impl UsageService {
     /// Writes every meter of this process.
     pub async fn flush(&self) {
         let now = crate::now();
-        self.charge_workloads().await;
+        self.charge_workloads(now).await;
         self.count_requests(now).await;
         if let Err(e) = self.count_egress(now).await {
             tracing::warn!(target: "ruum::usage", error = %e,
@@ -689,15 +711,17 @@ impl UsageService {
         {
             return Ok(());
         }
-        if !store.claim_storage_day(tenant, day, now).await? {
+        let Some(claim) = store.claim_storage_day(tenant, day, now).await? else {
             return Ok(());
-        }
+        };
         let sites = self.apps.sites().stored_bytes(tenant).await?;
         let images = self.apps.image_bytes(tenant).await?;
         let total = i64::try_from(sites.saturating_add(images))
             .unwrap_or(i64::MAX)
             .saturating_add(self.archive_bytes(tenant).await?);
-        store.put_storage_day(tenant, day, total, now).await
+        // Another process took the claim over: its number stands.
+        store.put_storage_day(tenant, day, claim, total).await?;
+        Ok(())
     }
 
     /// The archives that the space keeps: of every live deployment (the rollback list) and of
@@ -770,7 +794,7 @@ impl UsageService {
     /// suspensions can be read: the server then does not start.
     pub async fn first_check(&self) -> Result<()> {
         if let Err(e) = self.enforce(crate::now()).await {
-            self.parts.store.suspensions().await?;
+            self.adopt_suspensions().await?;
             tracing::error!(target: "ruum::usage", error = %e,
                 "the first check of the usage caps failed; the stored suspensions hold");
         }
