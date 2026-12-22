@@ -44,6 +44,17 @@ ruum_lock_expiry() {
     + (.spec.leaseDurationSeconds // 0) end' <<<"$1"
 }
 
+# ruum_lock_valid JSON: whether the Lease can be judged: a resourceVersion, and either no holder or a
+# holder with a renew time and a positive duration. An unreadable Lease is never taken as free
+# (Kimi review 6 of RT-SEC).
+ruum_lock_valid() {
+  jq -e '(.metadata.resourceVersion | type) == "string" and .metadata.resourceVersion != "" and (.spec | type) == "object"
+    and (if .spec.holderIdentity == null or .spec.holderIdentity == "" then true else
+      (.spec.holderIdentity | type) == "string"
+      and (.spec.renewTime | type) == "string" and (.spec.renewTime | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | type) == "number"
+      and (.spec.leaseDurationSeconds | type) == "number" and .spec.leaseDurationSeconds > 0 end)' <<<"$1" >/dev/null 2>&1
+}
+
 # ruum_lock_acquire HOLDER: 0 when HOLDER now holds the lock; 1 when another deploy holds it
 # (the holder and the end are printed); 2 on another error.
 ruum_lock_acquire() {
@@ -53,7 +64,8 @@ ruum_lock_acquire() {
   fi
   [[ "$err" == *AlreadyExists* || "$err" == *"already exists"* ]] || { echo "deploy lock: $err" >&2; return 2; }
   cur="$(ruum_lock_read)" || { echo "deploy lock: cannot read lease $RUUM_DEPLOY_LOCK_NS/$RUUM_DEPLOY_LOCK_NAME" >&2; return 2; }
-  until="$(ruum_lock_expiry "$cur")"
+  ruum_lock_valid "$cur" || { echo "deploy lock: lease $RUUM_DEPLOY_LOCK_NS/$RUUM_DEPLOY_LOCK_NAME is not readable; not taking it (look at it, and delete it when nothing holds it)" >&2; return 2; }
+  until="$(ruum_lock_expiry "$cur")" && [[ "$until" =~ ^[0-9]+$ ]] || { echo "deploy lock: cannot read the end of lease $RUUM_DEPLOY_LOCK_NS/$RUUM_DEPLOY_LOCK_NAME" >&2; return 2; }
   if (( $(date -u +%s) < until )); then
     echo "deploy lock: another deploy holds lease $RUUM_DEPLOY_LOCK_NS/$RUUM_DEPLOY_LOCK_NAME: $(jq -r '.spec.holderIdentity' <<<"$cur"), until $(jq -rn --argjson t "$until" '$t | todate')" >&2
     return 1

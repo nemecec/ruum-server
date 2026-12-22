@@ -21,7 +21,8 @@
 #   k8s/apply.sh publishes this set first, waits until every runtime API and core process logged the new
 #   kid ("the key sets are loaded", crates/ruum-runtime-api/src/keys.rs), and only then gives the
 #   signers the new key: the new key is accepted before it signs (tests/run.sh checks the order).
-# Exits non-zero on a new set that does not hold exactly one key with a kid.
+# Exits non-zero on a new set that does not hold exactly one key, and on any set (not empty) that is
+# not a list of Ed25519 public keys.
 set -euo pipefail
 new="${1:?the new key set}"
 live="${2-}"
@@ -29,9 +30,13 @@ signing="${3-}"
 keep="${4-}"
 [[ -z "$keep" || "$keep" == keep ]] || { echo "jwks-rotate: the fourth argument is keep or empty" >&2; exit 2; }
 jq -nce --argjson new "$new" --arg live "$live" --arg signing "$signing" --arg keep "$keep" '
-  def keys_of($s): if $s == "" then [] else ($s | fromjson | .keys // []) | map(select(type == "object" and (.kid | type) == "string" and .kid != "")) end;
-  ($new.keys // []) as $n
-  | if ($n | length) != 1 or ($n[0].kid | type) != "string" or $n[0].kid == "" then error("the new key set must hold one key with a kid") else . end
+  def b64url: type == "string" and test("\\A[A-Za-z0-9_-]+\\z");
+  def is_key: type == "object" and .kty == "OKP" and .crv == "Ed25519" and (.kid | b64url) and (.x | b64url) and (.x | length) == 43;
+  # The keys of a set; an error when any part of it is odd (a dropped key would refuse good tokens).
+  def checked: if type == "object" and (.keys | type) == "array" and (.keys | length) > 0 and all(.keys[]; is_key) then .keys else error("a key set is not a list of Ed25519 public keys") end;
+  def keys_of($s): if $s == "" then [] else $s | fromjson | checked end;
+  ($new | checked) as $n
+  | if ($n | length) != 1 then error("the new key set must hold one key") else . end
   | $n[0] as $k
   | keys_of($live) as $l
   | keys_of($signing) as $s
@@ -39,7 +44,7 @@ jq -nce --argjson new "$new" --arg live "$live" --arg signing "$signing" --arg k
   | if $now == "" or $now == $k.kid then
       { jwks: { keys: ([$k] + ([$l[] | select(.kid != $k.kid)] | .[0:(if $keep == "" then 1 else 3 end)])) }, rotating: false, kid: $k.kid }
     else
-      ([$k, ([$l[] | select(.kid == $now)] + $s | .[0])]
+      ([$k, $s[0]]
         + (if $keep == "" then [] else [$l[] | select(.kid != $k.kid and .kid != $now)] end)) as $all
       | if ($all | length) > 4 then error("too many keys whose tokens may still be valid; run the rotation again in 20 minutes") else . end
       | { jwks: { keys: $all }, rotating: true, kid: $k.kid }

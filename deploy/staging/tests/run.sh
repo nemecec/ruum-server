@@ -3399,7 +3399,7 @@ kubectl() {
     *"get deployment ruum-runtime-api"*) echo deployment.apps/ruum-runtime-api ;;
     *"get deployment "*) d="$5"; [[ "$d" != ruum-server || ! -e "$C/bad-server" ]] || { cat "$C/bad-server"; return 0; }
       jq -nc --arg v "$(cat "$C/kids-$d" 2>/dev/null)" --arg s "$(cat "$C/since-$d" 2>/dev/null)" '{metadata: {annotations: (if $v == "" then null else {"ruum.space/signing-kids": $v, "ruum.space/signing-since": $s} end)}, spec: {template: {spec: {volumes: [{name: "workload-key"}]}}}}' ;;
-    *"get pods -l app=ruum-server"*) echo '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}}]}' ;;
+    *"get pods -l app=ruum-server"*) if [[ -e "$C/bad-pods" ]]; then cat "$C/bad-pods"; else echo '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}}]}'; fi ;;
     *"get pod srv-1"*) printf True ;;
     *"logs srv-1"*) [[ -e "$C/old-core" ]] || echo "the key sets are loaded $(kids)" ;;
     *"get pods -l app=ruum-runtime-api"*) echo '{"items":[{"metadata":{"name":"rt-1"},"status":{"phase":"Running"}}]}' ;;
@@ -3476,7 +3476,8 @@ rot_run two "$seed_c" && r2=0 || r2=1
   ok "key rotation: a fifth key is refused while four may be in use, and passes after 20 minutes" || bad "key rotation: the limit of four keys is wrong ($r1$r2$f1): $(tr '\n' ';' <"$C/events") $(tail -3 "$C/out-two")"
 # A Deployment ruum-server that cannot be read never counts as a core without the workload key.
 f1=""
-for bad_doc in 'not json' '{}' '[]' '{"spec":{"template":{"spec":{"volumes":"bad"}}}}' '{"spec":{"template":{"spec":{"volumes":["bad"]}}}}'; do
+for bad_doc in 'not json' '{}' '[]' '{"spec":{"template":{"spec":{"volumes":"bad"}}}}' '{"spec":{"template":{"spec":{"volumes":["bad"]}}}}' \
+  '{"spec":{"template":{"spec":{"volumes":false}}}}' '{"spec":{"template":{"spec":{"volumes":null}}}}' '{"spec":{"template":{"spec":{"volumes":[{"name":""}]}}}}'; do
   rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/bad-server"
   rot_run one "$seed_b" && f1+=passed
   [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] && ! grep -qE 'secret|publish|restart' "$C/events" || f1+=changed
@@ -3492,6 +3493,42 @@ done
 rot_reset "$seed_a" "$seed_a" "$kid_a"; rm "$C/secret-ruum-workload-token-key"
 rot_run one "$seed_b" && [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_b" ]] || f1+=first-install
 [[ -z "$f1" ]] && ok "key rotation: an unreadable signing Secret stops it before any change; an absent one is a first install" || bad "key rotation: an unreadable signing Secret ($f1): $(tail -3 "$C/out-one")"
+# An existing ConfigMap that cannot be read is not "no keys": a plain step and a rotation stop.
+f1="" kj="$(jq -c . <<<"$ka")"
+for bad_doc in '{}' '{"data":{}}' '{"data":{"workload.json":null,"user.json":null}}' '{"data":{"workload.json":false,"user.json":"x"}}' 'not json' \
+  "$(jq -nc --arg u "$ku" '{data: {"workload.json": "{\"keys\":false}", "user.json": $u}}')" "$(jq -nc --arg u "$ku" '{data: {"workload.json": "{\"keys\":[]}", "user.json": $u}}')" \
+  "$(jq -nc --arg w "$(jq -c '.keys += [{}]' <<<"$kj")" --arg u "$ku" '{data: {"workload.json": $w, "user.json": $u}}')" \
+  "$(jq -nc --arg w "$(jq -c '.keys[0].x = "short"' <<<"$kj")" --arg u "$ku" '{data: {"workload.json": $w, "user.json": $u}}')"; do
+  for seed in "$seed_a" "$seed_b"; do
+    rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/cm"
+    rot_run one "$seed" && f1+=passed
+    [[ ! -s "$C/events" && "$(cat "$C/cm")" == "$bad_doc" && "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] || f1+=changed
+  done
+done
+[[ -z "$f1" ]] && ok "key rotation: an unreadable ConfigMap of the key sets stops the step before any change" || bad "key rotation: an unreadable ConfigMap ($f1): $(tail -3 "$C/out-one")"
+# A pod list with an odd entry never counts as "every pod has the key".
+f1=""
+for bad_doc in 'not json' '{}' '{"items":[{"metadata":{"name":" "},"status":{"phase":"Running"}}]}' '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}},{"metadata":{"name":" "},"status":{"phase":"Running"}}]}' \
+  '{"items":[{"metadata":{"name":"srv-1"},"status":{"phase":"Running"}},{"metadata":{"name":"srv-2"}}]}' '{"items":[]}'; do
+  rot_reset "$seed_a" "$seed_a" "$kid_a"; printf '%s' "$bad_doc" >"$C/bad-pods"
+  rot_run one "$seed_b" && f1+=passed
+  [[ "$(cat "$C/secret-ruum-workload-token-key")" == "$seed_a" ]] && ! grep -qE 'secret|publish|restart' "$C/events" || f1+=changed
+done
+[[ -z "$f1" ]] && ok "key rotation: an odd or empty list of the core's pods stops it before any key changes" || bad "key rotation: an odd pod list ($f1): $(tail -3 "$C/out-one")"
+# Another holder's Lease that cannot be judged is never taken; a released or expired one is.
+f1="" now_l="$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)"
+for spec in '{"holderIdentity":"other","leaseDurationSeconds":900,"renewTime":"soon"}' '{"holderIdentity":"other","leaseDurationSeconds":900}' "{\"holderIdentity\":\"other\",\"renewTime\":\"$now_l\"}" \
+  "{\"holderIdentity\":\"other\",\"leaseDurationSeconds\":\"900\",\"renewTime\":\"$now_l\"}" "{\"holderIdentity\":false,\"leaseDurationSeconds\":900,\"renewTime\":\"$now_l\"}" 'false' \
+  "{\"holderIdentity\":\"other\",\"leaseDurationSeconds\":900,\"renewTime\":\"$now_l\"}"; do
+  rot_reset "$seed_a" "$seed_a" "$kid_a"; jq -nc --argjson s "$spec" '{metadata: {resourceVersion: "7"}, spec: $s}' >"$C/lease"; cp "$C/lease" "$C/lease-before"
+  rot_run one "$seed_b" && f1+=passed
+  [[ ! -s "$C/events" ]] && cmp -s "$C/lease" "$C/lease-before" || f1+=changed
+done
+for spec in '{"holderIdentity":""}' '{}' '{"holderIdentity":"other","leaseDurationSeconds":900,"renewTime":"2026-01-01T00:00:00.000000Z"}'; do
+  rot_reset "$seed_a" "$seed_a" "$kid_a"; jq -nc --argjson s "$spec" '{metadata: {resourceVersion: "7"}, spec: $s}' >"$C/lease"
+  rot_run one "$seed_b" || f1+=refused
+done
+[[ -z "$f1" ]] && ok "key rotation: a Lease that is held or cannot be read is not taken; a released or expired one is" || bad "key rotation: the Lease ($f1): $(tail -3 "$C/out-one")"
 # A core that did not load the new key stops the rotation before the signing Secrets.
 rot_reset "$seed_a" "$seed_a" "$kid_a"; touch "$C/old-core"
 rot_run one "$seed_b" && r1=0 || r1=1

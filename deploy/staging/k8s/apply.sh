@@ -299,13 +299,18 @@ hold_rotation_lock() {
 # pods_lack <app> <kid>...: prints what is missing until each pod of the app accepts each kid.
 # Every pod that is not finished (Pending ones too: one may have mounted the ConfigMap before step
 # 1) must be Ready, and its newest line "the key sets are loaded" must name each kid (its current
-# sets hold the keys; an older line does not count). A read error stops the step.
+# sets hold the keys; an older line does not count). A read error or a pod without a proper name
+# or phase stops the step.
 pods_lack() {
   local app="$1" pods p ready loaded kid
   shift
   pods="$(k -n ruum get pods -l "app=$app" -o json)" ||
     die "cannot list the pods of $app; the old keys keep signing"
-  pods="$(printf '%s' "$pods" | jq -r '.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed") | .metadata.name')" ||
+  pods="$(printf '%s' "$pods" | jq -r '
+    if (.items | type) == "array" and all(.items[]; (.status.phase | type) == "string" and .status.phase != ""
+      and (.metadata.name | type) == "string" and (.metadata.name | test("\\A[a-z0-9]([a-z0-9.-]*[a-z0-9])?\\z")))
+    then .items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed") | .metadata.name
+    else error("odd pod list") end')" ||
     die "cannot read the pods of $app; the old keys keep signing"
   [[ -n "$pods" ]] || printf ' (no pod of deployment/%s yet)' "$app"
   for p in $pods; do
@@ -335,8 +340,8 @@ runtime_api_lacks() {
   [[ -n "$dep" ]] || return 0
   dep="$(printf '%s' "$dep" | jq -r '
     .spec.template.spec
-    | if type != "object" then error("no pod template") else (.volumes // []) end
-    | if type == "array" and all(.[]; type == "object" and (.name | type) == "string") then any(.[]; .name == "workload-key") else error("odd volumes") end')" ||
+    | if type != "object" then error("no pod template") elif has("volumes") then .volumes else [] end
+    | if type == "array" and all(.[]; type == "object" and (.name | type) == "string" and .name != "") then any(.[]; .name == "workload-key") else error("odd volumes") end')" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"
   case "$dep" in
     true) ;;
@@ -400,9 +405,15 @@ trap 'rotation_lock ruum_lock_release "$rotation_holder"' EXIT
 new_workload_jwks="$(printf '%s' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the workload key set"
 new_user_jwks="$(printf '%s' "$STG_GATEWAY_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the gateway's user key set"
 live_jwks="$(k -n ruum get configmap ruum-runtime-api-jwks --ignore-not-found -o json)" || die "cannot read the ConfigMap ruum/ruum-runtime-api-jwks"
-[[ -n "$live_jwks" ]] || live_jwks='{}'
-live_workload_jwks="$(jq -r '.data["workload.json"] // ""' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable JSON"
-live_user_jwks="$(jq -r '.data["user.json"] // ""' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable JSON"
+# Only an absent ConfigMap means "no key published yet". In an existing one both sets must be there
+# (k8s/jwks-rotate.sh checks their keys): a key that cannot be read is never dropped.
+live_workload_jwks="" live_user_jwks=""
+if [[ -n "$live_jwks" ]]; then
+  jq -e '[.data["workload.json"], .data["user.json"]] | all(.[]; type == "string" and . != "")' <<<"$live_jwks" >/dev/null 2>&1 ||
+    die "the ConfigMap ruum/ruum-runtime-api-jwks exists but does not hold both key sets; nothing changed"
+  live_workload_jwks="$(jq -r '.data["workload.json"]' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable"
+  live_user_jwks="$(jq -r '.data["user.json"]' <<<"$live_jwks")" || die "the ConfigMap ruum/ruum-runtime-api-jwks is not readable"
+fi
 signing_workload_jwks="$(signing_jwks ruum-workload-token-key)" || exit 1
 signing_user_jwks="$(signing_jwks ruum-gateway)" || exit 1
 # make_sets [keep]: the two sets to publish (k8s/jwks-rotate.sh).
