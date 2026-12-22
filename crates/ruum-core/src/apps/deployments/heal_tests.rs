@@ -344,6 +344,102 @@ async fn a_rollback_to_a_lost_image_rebuilds_it_first() {
     w.publish(&w.m(), app, first.id).await.unwrap();
 }
 
+/// A registry that counts how often it is asked for an image.
+struct Asked {
+    inner: Arc<MemoryRegistry>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ImageRegistry for Asked {
+    fn name(&self) -> &str {
+        "asked"
+    }
+    async fn repositories(
+        &self,
+    ) -> std::result::Result<Vec<ImageRepo>, crate::runtime::RuntimeError> {
+        self.inner.repositories().await
+    }
+    async fn tagged(
+        &self,
+        r: ImageRepo,
+    ) -> std::result::Result<Vec<crate::runtime::images::StoredImage>, crate::runtime::RuntimeError>
+    {
+        self.inner.tagged(r).await
+    }
+    async fn image(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> std::result::Result<
+        Option<crate::runtime::images::StoredImage>,
+        crate::runtime::RuntimeError,
+    > {
+        self.inner.image(r, d).await
+    }
+    async fn contains(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> std::result::Result<bool, crate::runtime::RuntimeError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ImageRegistry::contains(&*self.inner, r, d).await
+    }
+    async fn delete(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> std::result::Result<bool, crate::runtime::RuntimeError> {
+        self.inner.delete(r, d).await
+    }
+}
+
+/// A caller that repeats a rollback to a lost image, also while another server rebuilds it,
+/// asks the registry once; the answer goes with the image it was about (Kimi re-check of the
+/// fixes of APP-HEAL).
+#[tokio::test]
+async fn a_repeated_rollback_asks_the_registry_once() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let lost = lose(&registry, &live).await;
+    // Another server holds the claim.
+    let begun =
+        w.s.apps
+            .store()
+            .begin_image_heal(
+                t,
+                app,
+                live.id,
+                HealTrigger::Start,
+                lost.as_str(),
+                crate::apps::image_heal::heal_bound(),
+                1,
+            )
+            .await
+            .unwrap();
+    assert!(matches!(begun, HealBegin::Started(_)));
+    let counting = Arc::new(Asked {
+        inner: registry.clone(),
+        asked: Default::default(),
+    });
+    w.s.apps.set_image_registry(counting.clone(), roomy());
+    let asked = || counting.asked.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        let e = w.s.apps.refuse_a_lost_image(&live).await.unwrap_err();
+        assert_eq!(e.to_api().details.unwrap()["reason"], "image_rebuilding");
+    }
+    assert_eq!(asked(), 1);
+    // A row that names another image is asked about anew.
+    let mut moved = live.clone();
+    moved.image_digest = Some(OciDigest::of(b"another").to_string());
+    let _ = w.s.apps.refuse_a_lost_image(&moved).await;
+    assert_eq!(asked(), 2);
+}
+
 /// The sweep's own inventory finds the lost image of the live release (its tenant still has a
 /// repository: an open preview's) and begins its rebuild.
 #[tokio::test]

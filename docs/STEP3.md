@@ -1433,9 +1433,11 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   kept row whose digest the listing does not hold (at most 20 read and asked, 2 rebuilds per
   tenant and sweep; the live one first). A rollback (or publish) to a release whose image is
   lost: `409 conflict`, reason `image_rebuilding`, `Retry-After: 120`; an agent's approval is
-  not used by that answer, so the same call works after the rebuild. An operator: `ruum-server
-  image-heal <tenant> <app>` in a server pod, which waits for the end. A tenant whose
-  repositories are all gone is not swept, so for it the start and the rollback are the triggers.
+  not used by that answer, so the same call works after the rebuild (within the approval's 15
+  minutes); a repeated call asks the registry at most every 5 s per server. An operator:
+  `ruum-server image-heal <tenant> <app>` in a server pod, which waits for the end. A tenant
+  whose repositories are all gone is not swept, so for it the start and the rollback are the
+  triggers.
 - **Bounds and audit.** Table `app_image_heals` (migration 0048): one row per rebuild (trigger,
   lost and new digest, end, reason, the issue), the actor is the app. At most one rebuild of a
   deployment runs (a claim of 18 minutes, renewed while it runs; a rebuild that loses it stops

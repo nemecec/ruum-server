@@ -769,7 +769,7 @@ impl SandboxDirectory {
                 return Ok(UpstreamAnswer::Starting);
             }
             // Its image is lost and not rebuilt now: nothing is asked until the cache ends.
-            if matches!(action, Action::Start(_)) && self.inner.lost(&key, &row) {
+            if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.lost(&key, &row) {
                 return Ok(UpstreamAnswer::NotRunning);
             }
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
@@ -1191,7 +1191,7 @@ impl Inner {
                     if self.stop_imageless(tenant, id).await {
                         self.acquire(key, Some(id), row).await
                     } else {
-                        (Flight::NotRunning, None)
+                        (self.note_lost(&key, row, HEALING_CACHE), None)
                     }
                 }
                 Err(e) => {
@@ -1289,7 +1289,7 @@ impl Inner {
 
     /// Stops an instance that scaled to zero and whose image the registry lost (card APP-HEAL):
     /// it can never run again, also not after a rebuild, which gives the deployment another
-    /// digest. False when the stop failed (the next request tries again).
+    /// digest. False when the stop failed (a request after [`HEALING_CACHE`] tries again).
     async fn stop_imageless(&self, tenant: TenantId, id: InstanceId) -> bool {
         tracing::warn!(target: "ruum::apps", "the image of a sandbox that scaled to zero is gone; its deployment starts anew");
         match self.driver.stop(tenant, id).await {
@@ -1342,7 +1342,7 @@ impl Inner {
                         if self.stop_imageless(tenant, id).await {
                             return None;
                         }
-                        (Flight::NotRunning, None)
+                        (self.note_lost(&key, row, HEALING_CACHE), None)
                     }
                     Err(e) => {
                         tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
@@ -2515,6 +2515,17 @@ mod tests {
             } else {
                 w.directory(Some(maker)).with_image_lost(lost)
             };
+            // Its stop fails: not running, and the next requests do not wake it (so do not ask
+            // the registry) again until the cache ends (Kimi re-check of the fixes).
+            *w.driver.failing_stop.lock().unwrap() = Some(slept);
+            let wakes = w.driver.wakes.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::NotRunning);
+            }
+            assert_eq!(w.driver.wakes.load(Ordering::SeqCst), wakes + 1);
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            *w.driver.failing_stop.lock().unwrap() = None;
+            tokio::time::sleep(HEALING_CACHE + Duration::from_millis(100)).await;
             assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
             assert_eq!(asked.load(Ordering::SeqCst), 1, "known: {known}");
             assert!(
