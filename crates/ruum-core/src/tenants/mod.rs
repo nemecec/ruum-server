@@ -230,6 +230,10 @@ pub struct Usage {
     /// it from the databases area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub databases: Option<DatabaseUsage>,
+    /// The use of the tenant's apps in the current month (card I-8). The tenant stores leave it
+    /// `None`; `getLimits` fills it from the usage area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<crate::usage::AppUsage>,
 }
 
 /// The databases of one engine (`EngineDatabaseUsage`, C-21).

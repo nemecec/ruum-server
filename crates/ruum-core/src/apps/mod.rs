@@ -76,7 +76,7 @@ use crate::paging::{Page, PageRequest};
 use crate::providers::store::TypedNodeStore;
 use crate::providers::{CreateTypedNodeRequest, ProviderState, Source};
 use crate::tenants::{MemberRole, Tenant, TenantKind, TenantStore};
-use crate::usage::{MemoryUsageSink, UsageSink};
+use crate::usage::{UsageParts, UsageSink};
 use plan::AppPlanLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -330,7 +330,10 @@ pub struct AppDeps {
 /// The parts of the apps area for [`install`].
 pub struct AppParts {
     pub store: Arc<dyn AppStore>,
+    /// Where the area records its meters: the sink of `metering`.
     pub usage: Arc<dyn UsageSink>,
+    /// The stored usage (card I-8); [`install`] builds `services.usage` over it.
+    pub metering: UsageParts,
     pub config: AppConfig,
     /// The object store of static sites: in memory by default; the server gives the S3 store
     /// of the blob store when it has one.
@@ -351,12 +354,12 @@ pub struct AppParts {
     pub domains: Arc<dyn domains::DomainStore>,
 }
 
-/// The in-memory runtime driver, whose usage records go nowhere yet (a static image runs no
-/// code and records nothing).
-fn memory_runtime() -> Arc<dyn crate::runtime::RuntimeDriver> {
+/// The in-memory runtime driver, metered like the real ones (a static image runs no code and
+/// records nothing).
+fn memory_runtime(metering: &UsageParts) -> Arc<dyn crate::runtime::RuntimeDriver> {
     Arc::new(crate::runtime::MemoryDriver::new(
         crate::runtime::MemoryRegistry::new(),
-        Arc::new(crate::runtime::MemoryUsage::new()),
+        metering.meter.clone(),
     ))
 }
 
@@ -369,24 +372,29 @@ pub struct AppContent {
 }
 
 impl AppParts {
-    /// The in-memory store (with the journal for `app.settings_changed`) and a counting sink.
+    /// The in-memory stores (with the journal for `app.settings_changed`).
     pub fn memory(journal: Option<Arc<crate::journal::memory::MemoryJournal>>) -> Self {
+        let metering = UsageParts::new(Arc::new(crate::usage::memory::MemoryUsageStore::new()));
         Self {
             roles: Arc::new(roles::memory::MemoryRoleStore::new(journal.clone())),
             api_keys: Arc::new(apis::memory::MemoryApiKeyStore::new(journal.clone())),
             secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
             domains: Arc::new(domains::memory::MemoryDomainStore::new(journal.clone())),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
-            usage: Arc::new(MemoryUsageSink::new()),
+            usage: metering.sink.clone(),
             config: AppConfig::default(),
             sites: static_site::StaticSites::in_memory(),
-            runtime: memory_runtime(),
+            runtime: memory_runtime(&metering),
+            metering,
             app_roles: None,
         }
     }
 
-    /// The Postgres store and a counting sink (card I-8 stores meters).
+    /// The Postgres stores.
     pub fn postgres(pool: sqlx::PgPool) -> Self {
+        let metering = UsageParts::new(Arc::new(crate::usage::postgres::PgUsageStore::new(
+            pool.clone(),
+        )));
         Self {
             roles: Arc::new(roles::postgres::PgRoleStore::new(pool.clone())),
             api_keys: Arc::new(apis::postgres::PgApiKeyStore::new(pool.clone())),
@@ -396,10 +404,11 @@ impl AppParts {
                 pool.clone(),
             ))),
             store: Arc::new(store::postgres::PgAppStore::new(pool)),
-            usage: Arc::new(MemoryUsageSink::new()),
+            usage: metering.sink.clone(),
             config: AppConfig::from_env(),
             sites: static_site::StaticSites::in_memory(),
-            runtime: memory_runtime(),
+            runtime: memory_runtime(&metering),
+            metering,
         }
     }
 }
@@ -410,6 +419,7 @@ impl AppParts {
 pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
     let app_roles = parts.app_roles.clone();
     let secret_store = parts.secrets.clone();
+    let metering = parts.metering.clone();
     services.apps = build(
         services.nodes.clone(),
         services.authz.clone(),
@@ -423,6 +433,10 @@ pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
             versions: services.versions.clone(),
         },
     )?;
+    services.usage = Arc::new(crate::usage::UsageService::new(
+        metering,
+        services.apps.clone(),
+    ));
     install_database_bindings(services, app_roles);
     // App secrets (card W-4): sealed with the tenant keys of the services.
     services.apps.set_secrets(secrets::AppSecrets::new(

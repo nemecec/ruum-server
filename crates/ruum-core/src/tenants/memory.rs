@@ -940,6 +940,7 @@ impl TenantStore for MemoryTenantStore {
                 .count() as u32,
             members: st.member_count(ctx.tenant),
             databases: None,
+            apps: None,
         })
     }
 
@@ -959,6 +960,7 @@ impl TenantStore for MemoryTenantStore {
                 .count() as u32,
             members: st.member_count(tenant),
             databases: None,
+            apps: None,
         })
     }
 

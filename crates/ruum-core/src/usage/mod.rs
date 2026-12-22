@@ -1,8 +1,14 @@
 //! Metering of web apps (`docs/DESIGN.md`, section 21; `docs/STEP3.md`, "Costs and metering").
 //!
 //! [`UsageSink`] is a module border (card W-1): every area emits its own meters through it as it
-//! is built (review RC-10), and card I-8 stores and aggregates them. This module holds the trait,
-//! the event type and an in-memory counting sink for tests.
+//! is built (review RC-10), and card I-8 stores and aggregates them. This file holds the trait,
+//! the event type and an in-memory counting sink for tests; the rest of the module is card I-8:
+//!
+//! - [`buffer`]: the sink of a server process, which adds up in memory and writes in batches;
+//! - [`store`], [`memory`], [`postgres`]: the stored counters per app, meter, payer and hour;
+//! - [`runtime`]: the records of the runtime driver, the builder and the egress proxy;
+//! - [`caps`]: the hard caps of a space (all off until the person sets numbers);
+//! - [`service`]: the periodic work, `Usage.apps` of `getLimits`, and what a cap stops.
 //!
 //! Rules that the types keep:
 //!
@@ -23,6 +29,34 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+pub mod buffer;
+pub mod caps;
+pub mod memory;
+pub mod postgres;
+pub mod runtime;
+pub mod service;
+#[cfg(test)]
+mod service_tests;
+pub mod store;
+#[cfg(test)]
+mod store_tests;
+#[cfg(test)]
+mod tests;
+
+pub use service::{AppUsage, UsageParts, UsageService};
+
+/// The start of the hour (UTC) of `at`.
+pub fn hour_of(at: OffsetDateTime) -> OffsetDateTime {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    at.replace_time(time::Time::from_hms(at.hour(), 0, 0).unwrap_or(time::Time::MIDNIGHT))
+}
+
+/// The start of the month (UTC) of `at`.
+pub fn month_of(at: OffsetDateTime) -> OffsetDateTime {
+    let d = at.to_offset(time::UtcOffset::UTC).date();
+    d.replace_day(1).unwrap_or(d).midnight().assume_utc()
+}
 
 /// The meters of step 3 (the table of `docs/STEP3.md`, "Costs and metering"). An open set: later
 /// steps add meters, so match with a wildcard arm.
@@ -54,6 +88,56 @@ pub enum Meter {
     EventMessages,
     /// Certificates of custom domains (the app; gateway).
     DomainCertificates,
+}
+
+impl Meter {
+    const ALL: [Meter; 12] = [
+        Meter::InstanceSeconds,
+        Meter::MemoryMbSeconds,
+        Meter::PreviewInstanceSeconds,
+        Meter::BuildSeconds,
+        Meter::CheckSeconds,
+        Meter::Migrations,
+        Meter::Requests,
+        Meter::EgressBytes,
+        Meter::StorageBytes,
+        Meter::TelemetryBytes,
+        Meter::EventMessages,
+        Meter::DomainCertificates,
+    ];
+
+    /// The stored name (the serialized one).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Meter::InstanceSeconds => "instance_seconds",
+            Meter::MemoryMbSeconds => "memory_mb_seconds",
+            Meter::PreviewInstanceSeconds => "preview_instance_seconds",
+            Meter::BuildSeconds => "build_seconds",
+            Meter::CheckSeconds => "check_seconds",
+            Meter::Migrations => "migrations",
+            Meter::Requests => "requests",
+            Meter::EgressBytes => "egress_bytes",
+            Meter::StorageBytes => "storage_bytes",
+            Meter::TelemetryBytes => "telemetry_bytes",
+            Meter::EventMessages => "event_messages",
+            Meter::DomainCertificates => "domain_certificates",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+
+    /// A costly, countable action: each one is stored, next to its counter (design 21.2).
+    pub fn is_event(self) -> bool {
+        matches!(
+            self,
+            Meter::BuildSeconds
+                | Meter::CheckSeconds
+                | Meter::Migrations
+                | Meter::DomainCertificates
+        )
+    }
 }
 
 /// Who pays for an event. There is no variant for a visitor of an app: visitors are never
@@ -97,8 +181,7 @@ pub struct UsageEvent {
     pub at: OffsetDateTime,
 }
 
-/// Where the areas send their meters. Card I-8 adds the stored implementation; until then the
-/// server counts in memory.
+/// Where the areas send their meters: [`buffer::BufferedSink`] on a server.
 #[async_trait]
 pub trait UsageSink: Send + Sync {
     /// Records one event. A negative quantity is refused.
@@ -115,8 +198,7 @@ pub struct CounterKey {
     pub meter: Meter,
 }
 
-/// A sink that adds up the quantities per tenant, app, payer and meter. For tests and for a
-/// server without card I-8.
+/// A sink that adds up the quantities per tenant, app, payer and meter. For tests.
 #[derive(Default)]
 pub struct MemoryUsageSink {
     counters: Mutex<BTreeMap<CounterKey, i64>>,
@@ -190,110 +272,5 @@ impl UsageSink for MemoryUsageSink {
             .or_insert(0) += event.quantity;
         *self.events.lock().expect("usage lock") += 1;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::actor::PrincipalRef;
-    use crate::ids::{PrincipalId, UserId};
-
-    fn event(tenant: TenantId, app: NodeId, charged: Charged, meter: Meter, q: i64) -> UsageEvent {
-        UsageEvent {
-            tenant,
-            app,
-            deployment: None,
-            charged,
-            meter,
-            quantity: q,
-            at: crate::now(),
-        }
-    }
-
-    #[tokio::test]
-    async fn counts_per_tenant_app_payer_and_meter() {
-        let sink = MemoryUsageSink::new();
-        let (t, u) = (TenantId::new(), TenantId::new());
-        let app = NodeId::new();
-        let user = UserId::new();
-        let agent = Actor {
-            actor: PrincipalRef {
-                kind: PrincipalKind::Agent,
-                id: PrincipalId(Uuid::now_v7()),
-            },
-            on_behalf_of: Some(user),
-        };
-        let by_agent = Charged::deployer(agent).unwrap();
-        let by_user = Charged::deployer(Actor::user(user)).unwrap();
-        sink.record(event(t, app, Charged::App, Meter::Requests, 3))
-            .await
-            .unwrap();
-        sink.record(event(t, app, Charged::App, Meter::Requests, 4))
-            .await
-            .unwrap();
-        sink.record(event(t, app, by_agent, Meter::BuildSeconds, 60))
-            .await
-            .unwrap();
-        sink.record(event(u, app, Charged::App, Meter::Requests, 1))
-            .await
-            .unwrap();
-        assert_eq!(sink.total(t, app, Charged::App, Meter::Requests), 7);
-        assert_eq!(sink.total(u, app, Charged::App, Meter::Requests), 1);
-        assert_eq!(sink.total(t, app, by_agent, Meter::BuildSeconds), 60);
-        // The agent's build is charged to the agent's pair, not to its user alone.
-        assert_eq!(sink.total(t, app, by_user, Meter::BuildSeconds), 0);
-        assert_eq!(sink.counters(t).len(), 2);
-        assert_eq!(sink.events(), 4);
-    }
-
-    #[tokio::test]
-    async fn refuses_negative_quantities_and_non_deployers() {
-        let sink = MemoryUsageSink::new();
-        let e = event(
-            TenantId::new(),
-            NodeId::new(),
-            Charged::App,
-            Meter::EgressBytes,
-            -1,
-        );
-        assert!(sink.record(e).await.is_err());
-        assert_eq!(sink.events(), 0);
-        let link = Actor {
-            actor: PrincipalRef {
-                kind: PrincipalKind::ShareLink,
-                id: PrincipalId(Uuid::now_v7()),
-            },
-            on_behalf_of: None,
-        };
-        assert!(Charged::deployer(link).is_err());
-    }
-
-    /// The serialized event has no field that could name a visitor.
-    #[test]
-    fn an_event_names_no_visitor() {
-        let e = event(
-            TenantId::new(),
-            NodeId::new(),
-            Charged::App,
-            Meter::Requests,
-            1,
-        );
-        let v = serde_json::to_value(&e).unwrap();
-        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "app",
-                "at",
-                "charged",
-                "deployment",
-                "meter",
-                "quantity",
-                "tenant"
-            ]
-        );
-        assert_eq!(v["charged"], serde_json::json!({ "kind": "app" }));
     }
 }

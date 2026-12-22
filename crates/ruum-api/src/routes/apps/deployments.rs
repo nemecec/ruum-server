@@ -12,6 +12,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use ruum_core::apps::deployments::{CreateDeployment, PublishDeployment, Published};
+use ruum_core::apps::store::Environment;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId};
 use serde_json::Value;
 use uuid::Uuid;
@@ -37,6 +38,9 @@ pub async fn create_app_deployment(
     JsonBody(b): JsonBody<CreateDeployment>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let id = path_id(node)?;
+    // A space over its usage cap starts no preview (card I-8).
+    let usage = &state.services.usage;
+    usage.check_cap(ctx.tenant, Environment::Preview)?;
     let d = state.services.apps.create_deployment(&ctx, id, b).await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&d)?)))
 }
@@ -70,6 +74,8 @@ pub async fn publish_app_deployment(
             )
         })?
     };
+    let usage = &state.services.usage;
+    usage.check_cap(ctx.tenant, Environment::Live)?;
     let public_url = state.config.public_url.clone();
     match state
         .services

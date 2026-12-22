@@ -389,11 +389,26 @@ pub fn install_apps(
     }
     // The runtime driver: the in-memory one, or pods in gVisor (backlog I6-1). The Docker driver
     // of the laptop is card I-4's.
-    let kube = kube_driver(&crate::config::RuntimeSettings::from_env()?, ledger_pool)?;
+    let runtime_settings = crate::config::RuntimeSettings::from_env()?;
+    let kube = kube_driver(&runtime_settings, ledger_pool, parts.metering.meter.clone())?;
     if let Some(k) = &kube {
         parts.runtime = k.clone();
     }
+    let metering = parts.metering.clone();
     ruum_core::apps::install(services, parts).context("set up the apps area")?;
+    // The stored usage (card I-8): the egress counters too, and a flush every few minutes.
+    if let Some(egress) = egress_usage(&runtime_settings)? {
+        services.usage = Arc::new(
+            ruum_core::usage::UsageService::new(metering, services.apps.clone())
+                .with_egress(egress),
+        );
+    }
+    tokio::spawn(
+        services
+            .usage
+            .clone()
+            .run_flusher(ruum_core::usage::service::PASS_EVERY),
+    );
     // Custom domains (card W-5): real DNS resolver for the background verifier worker.
     services.apps.set_domain_resolver(Arc::new(
         ruum_core::apps::domains::resolver::DnsDomainResolver::from_env(),
@@ -486,14 +501,29 @@ pub fn install_apps(
     Ok(())
 }
 
-/// Usage of the runtime goes nowhere yet: the meters of apps are card I-8's. A sink that keeps
-/// records would grow without bound.
-struct UnmeteredUsage;
+/// The client of the egress proxy's control listener, when the settings name one.
+fn egress_control(
+    k: &crate::config::KubeSettings,
+) -> anyhow::Result<Option<ruum_runtime::HttpEgressRegistry>> {
+    let (Some(control), Some(file)) = (&k.egress_control, &k.egress_control_token_file) else {
+        return Ok(None);
+    };
+    let token =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    Ok(Some(ruum_runtime::HttpEgressRegistry::new(
+        control,
+        ruum_core::runtime::SecretValue::new(token.trim_end_matches(['\r', '\n'])),
+    )?))
+}
 
-impl ruum_core::runtime::RuntimeUsageSink for UnmeteredUsage {
-    fn record(&self, usage: ruum_core::runtime::RuntimeUsage) {
-        tracing::debug!(target: "ruum::runtime", ?usage, "runtime usage (not metered yet, card I-8)");
-    }
+/// The byte counters of the egress proxy (card I-8).
+fn egress_usage(
+    settings: &crate::config::RuntimeSettings,
+) -> anyhow::Result<Option<Arc<dyn ruum_core::usage::runtime::EgressUsage>>> {
+    let crate::config::RuntimeSettings::Kubernetes(k) = settings else {
+        return Ok(None);
+    };
+    Ok(egress_control(k)?.map(|e| Arc::new(e) as _))
 }
 
 /// The Kubernetes runtime driver of `settings` (backlog I6-1), or `None` for the in-memory
@@ -501,9 +531,10 @@ impl ruum_core::runtime::RuntimeUsageSink for UnmeteredUsage {
 pub fn kube_driver(
     settings: &crate::config::RuntimeSettings,
     pool: Option<sqlx::PgPool>,
+    usage: Arc<dyn ruum_core::runtime::RuntimeUsageSink>,
 ) -> anyhow::Result<Option<Arc<ruum_runtime::KubeDriver>>> {
     use ruum_core::runtime::{Route, SecretValue};
-    use ruum_runtime::{EgressRegistry, HttpEgressRegistry, KubeConfig, NoEgress, SharedService};
+    use ruum_runtime::{EgressRegistry, KubeConfig, NoEgress, SharedService};
     let crate::config::RuntimeSettings::Kubernetes(k) = settings else {
         return Ok(None);
     };
@@ -567,16 +598,9 @@ pub fn kube_driver(
             },
         );
     }
-    let egress: Arc<dyn EgressRegistry> = match (&k.egress_control, &k.egress_control_token_file) {
-        (Some(control), Some(file)) => {
-            let token = std::fs::read_to_string(file)
-                .with_context(|| format!("cannot read {}", file.display()))?;
-            Arc::new(HttpEgressRegistry::new(
-                control,
-                SecretValue::new(token.trim_end_matches(['\r', '\n'])),
-            )?)
-        }
-        _ => {
+    let egress: Arc<dyn EgressRegistry> = match egress_control(k)? {
+        Some(control) => Arc::new(control),
+        None => {
             tracing::warn!(
                 "the runtime driver has no egress control listener (RUUM_KUBE_EGRESS_CONTROL, backlog I6-2): no sandbox is registered, so the egress proxy refuses every sandbox (fails closed)"
             );
@@ -609,7 +633,7 @@ pub fn kube_driver(
     let driver = Arc::new(ruum_runtime::KubeDriver::with_ledger(
         cfg,
         egress.clone(),
-        Arc::new(UnmeteredUsage),
+        usage.clone(),
         Arc::new(crate::seal_ledger::PgSealLedger::new(pool)),
     )?);
     tracing::info!(
@@ -665,12 +689,8 @@ pub fn kube_driver(
             });
         }
         let builder = Arc::new(
-            ruum_runtime::builder::kube::KubeBuilder::new(
-                bc,
-                Arc::new(UnmeteredUsage),
-                egress.clone(),
-            )
-            .map_err(|e| anyhow::anyhow!("the Kubernetes builder: {e}"))?,
+            ruum_runtime::builder::kube::KubeBuilder::new(bc, usage, egress.clone())
+                .map_err(|e| anyhow::anyhow!("the Kubernetes builder: {e}"))?,
         );
         // The registry user of the sweep of app images (card REG-CAP): read and delete of app
         // images only. Without it node22 deployments stay off (see `install_apps`).
