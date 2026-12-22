@@ -244,7 +244,8 @@ pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: Use
 /// Each email grant gets `grant.removed` (the email grantee); then either it becomes a grant to
 /// the user (`grant.added`, same grant ID, a `share_index` row and the tuple), or, when the user
 /// already has a direct grant on that node, the email grant is deleted and the user's grant is
-/// raised to the higher of the two roles (`grant.updated` when it changes). Returns the tuples
+/// raised to the higher of the two roles (`grant.updated` when it changes). A grant on a node in
+/// the trash stays an email grant until the node is back. Returns the tuples
 /// to write and what was bound.
 pub(crate) async fn bind_email_grants(
     conn: &mut PgConnection,
@@ -254,13 +255,27 @@ pub(crate) async fn bind_email_grants(
 ) -> Result<(Vec<RelationshipUpdate>, Bound)> {
     let t = ctx.tenant;
     let mut tuples = Vec::new();
+    // Only on live nodes, which stay live until the commit: a purge must not miss a tuple that
+    // comes meanwhile (card TREE-1). A grant on a node in the trash binds at a later sign-in,
+    // when the node was restored. The nodes before the grants, as a new grant locks them.
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "select id from nodes where tenant_id = $1 and trashed_at is null and id in \
+         (select node_id from grants where tenant_id = $1 \
+          and grantee_kind = 'email' and lower(grantee_email) = lower($2)) \
+         order by id for share",
+    )
+    .bind(t)
+    .bind(email)
+    .fetch_all(&mut *conn)
+    .await?;
     let rows = sqlx::query(
         "select id, node_id, role::text as role, created_kind, created_by, created_obo \
-         from grants where tenant_id = $1 \
+         from grants where tenant_id = $1 and node_id = any($3) \
          and grantee_kind = 'email' and lower(grantee_email) = lower($2) order by id for update",
     )
     .bind(t)
     .bind(email)
+    .bind(&live)
     .fetch_all(&mut *conn)
     .await?;
     let mut bound = Bound::default();

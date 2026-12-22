@@ -1885,6 +1885,50 @@ mod email_grants {
         );
     }
 
+    /// Kimi's TREE1-RC-3: a grant on a node in the trash does not bind, so no tuple comes to a
+    /// node that a purge works on. It binds when the node is back.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_email_grant_in_the_trash_does_not_bind(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let stranger = user(&a, "stranger").await;
+        let grant = email_grant(&pool, &t, &stranger.email, "view").await;
+        let node = Uuid::now_v7();
+        let mut tx = system(&pool).await;
+        sqlx::query(
+            "insert into nodes (id, tenant_id, parent_id, name, kind, owner_id, trashed_at, \
+             trash_root, created_kind, created_by, updated_kind, updated_by) \
+             values ($1, $2, $3, 'old', 'folder', $4, now(), $1, 'user', $4, 'user', $4)",
+        )
+        .bind(node)
+        .bind(t.tenant.id)
+        .bind(t.tenant.root_node_id)
+        .bind(t.owner.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("update grants set node_id = $2 where id = $1")
+            .bind(grant)
+            .bind(node)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (session, _) = a.identity.create_session(stranger.id, None).await.unwrap();
+        let bind = || a.identity.bind_email_grants(stranger.id, session.id, true);
+        assert_eq!(bind().await.unwrap(), 0);
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));
+        let mut tx = system(&pool).await;
+        sqlx::query("update nodes set trashed_at = null, trash_root = null where id = $1")
+            .bind(node)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(bind().await.unwrap(), 1);
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("user"));
+    }
+
     /// The outbox row of an invitation holds no token; a revoke before the send means no mail
     /// and no new token (reviewer 1 #3 (b)).
     #[sqlx::test(migrations = "../../migrations")]

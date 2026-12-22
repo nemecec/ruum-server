@@ -82,7 +82,7 @@ pub struct Unit {
 }
 
 /// The last update of each relationship, in the order of the list.
-fn last_of_each(updates: Vec<RelationshipUpdate>) -> Vec<RelationshipUpdate> {
+pub(super) fn last_of_each(updates: Vec<RelationshipUpdate>) -> Vec<RelationshipUpdate> {
     let mut seen: HashSet<Relationship> = HashSet::with_capacity(updates.len());
     let mut out: Vec<RelationshipUpdate> = updates
         .into_iter()

@@ -17,6 +17,8 @@ struct Gate {
     at: Mutex<Option<(&'static str, ObjectRef)>>,
     entered: Notify,
     release: Notify,
+    /// The engine refuses a touch whose text has this word.
+    refuse: Mutex<Option<&'static str>>,
 }
 
 impl Gate {
@@ -26,6 +28,7 @@ impl Gate {
             at: Mutex::new(None),
             entered: Notify::new(),
             release: Notify::new(),
+            refuse: Mutex::new(None),
         })
     }
 
@@ -72,6 +75,14 @@ impl Authz for Gate {
         self.inner.check_bulk(subject, permission, objects).await
     }
     async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        let refuse = *self.refuse.lock().unwrap();
+        let bad = |u: &RelationshipUpdate| {
+            matches!(u, RelationshipUpdate::Touch(r)
+                if refuse.is_some_and(|word| r.to_string().contains(word)))
+        };
+        if updates.iter().any(bad) {
+            return Err(Error::EngineRefused("refused by the test".into()));
+        }
         self.inner.write(updates).await
     }
     async fn read(&self, object: &ObjectRef) -> Result<Vec<Relationship>> {
@@ -491,4 +502,88 @@ async fn waiting_tree_changes_leave_the_pool_free(
     for done in moves {
         assert_eq!(done.await.unwrap(), "ok");
     }
+}
+
+/// Kimi's TREE1-RC-2: the engine refuses every `editors_share_off`, so also the guard of a move.
+/// A move out of a shared folder takes the access away all the same: whole when the missing
+/// setting has nothing to do with the node, else at least from the old place. Only when the old
+/// place is what keeps the editors from sharing, the move waits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_out_goes_when_every_share_setting_is_refused(pool: PgPool) {
+    use crate::authz::outbox;
+    let (w, gate, s) = postgres_world(&pool).await;
+    let m = w.user(w.member);
+    let shared = make(&s, &m, folder(w.root, "shared")).await;
+    let limited = make(&s, &m, folder(w.root, "limited")).await;
+    let private = make(&s, &m, folder(w.root, "private")).await;
+    let missing = make(&s, &m, folder(w.root, "missing")).await;
+    let off = |node: NodeId| {
+        RelationshipUpdate::Touch(
+            format!("node:{node}#editors_share_off@user:*")
+                .parse()
+                .unwrap(),
+        )
+    };
+    w.grant(shared, Role::View, w.guest).await;
+    w.grant(limited, Role::View, w.guest).await;
+    w.authz.write(vec![off(limited)]).await.unwrap();
+    let plain = make(&s, &m, folder(shared, "plain")).await;
+    let related = make(&s, &m, folder(shared, "related")).await;
+    let kept = make(&s, &m, folder(limited, "kept")).await;
+    w.grant(kept, Role::Edit, w.viewer).await;
+    *gate.refuse.lock().unwrap() = Some("editors_share_off");
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    outbox::enqueue(&mut tx, w.a, &[off(missing)])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    outbox::apply_pending(&pool, &*gate, 100).await.unwrap();
+
+    s.move_node(&m, plain, to(private, None)).await.unwrap();
+    assert!(!w.sees(w.guest, plain).await);
+    let place = tuples_of(&w, plain, "parent").await;
+    assert_eq!(place, [tuples::node_parent(plain, private)]);
+
+    s.move_node(&m, related, to(missing, None)).await.unwrap();
+    assert!(!w.sees(w.guest, related).await);
+    assert!(tuples_of(&w, related, "parent").await.is_empty());
+
+    let shares = || async {
+        w.authz
+            .check(
+                &SubjectRef::object(ObjectRef::new("user", w.viewer.to_string())),
+                "share",
+                &ObjectRef::node(kept),
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    assert!(!shares().await);
+    s.move_node(&m, kept, to(missing, None)).await.unwrap();
+    assert!(!shares().await, "the setting of the old place stays");
+
+    // After the repair everything is where Postgres says.
+    *gate.refuse.lock().unwrap() = None;
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    sqlx::query("update authz_outbox set retry_at = null where tenant_id = $1")
+        .bind(w.a.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for _ in 0..3 {
+        outbox::apply_pending(&pool, &*gate, 100).await.unwrap();
+    }
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+    for (node, parent) in [(related, missing), (kept, missing)] {
+        let place = tuples_of(&w, node, "parent").await;
+        assert_eq!(place, [tuples::node_parent(node, parent)]);
+    }
+    assert!(!w.sees(w.guest, kept).await);
+    assert!(!shares().await);
 }
