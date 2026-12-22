@@ -392,8 +392,14 @@ paths:
           description: A missing or wrong CSRF token.
         '408':
           description: The body did not end in time.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
         '413':
           description: The screenshot is larger than 5 MiB, or the report is too large (128 KiB while screenshots are not stored).
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
         '422':
           description: The report is not valid.
         '429':
@@ -403,6 +409,9 @@ paths:
               $ref: '#/components/headers/RuumReportAddress'
         '503':
           description: Too many reports of this client or in all are open (with `Retry-After`), or reports are not available.
+          headers:
+            Ruum-Report-Address:
+              $ref: '#/components/headers/RuumReportAddress'
 components:
   headers:
     RuumReportAddress:

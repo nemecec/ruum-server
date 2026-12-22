@@ -167,6 +167,7 @@ async fn reports_have_a_time_places_and_a_size_that_bounds_their_memory() {
     let r = file(&w, &who, report(&dense(room + 2048))).await;
     assert_eq!(r.status, 413, "{}", r.text());
     assert!(r.text().contains("The report is too large"), "{}", r.text());
+    assert_eq!(r.header("ruum-report-address"), Some("proxy"));
     // An ordinary report with the longest description still goes in.
     let long = "d".repeat(5000);
     let r = file(&w, &who, form(&[("description", &long)])).await;
@@ -197,10 +198,12 @@ async fn reports_have_a_time_places_and_a_size_that_bounds_their_memory() {
     until_open(&w, 2).await;
     let refused = rest(&mut start(&w, &who).await).await;
     assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    assert!(refused.contains("ruum-report-address: proxy"), "{refused}");
     // Reports take no place of the session requests.
     let other = session(&w, &host).await;
     let late = rest(&mut one).await;
     assert!(late.starts_with("HTTP/1.1 408"), "{late}");
+    assert!(late.contains("ruum-report-address: proxy"), "{late}");
     until_open(&w, 0).await;
     let r = file(&w, &other, form(&[("description", "x")])).await;
     assert_eq!(r.status, 201, "{}", r.text());
