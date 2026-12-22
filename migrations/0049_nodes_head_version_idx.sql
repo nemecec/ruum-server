@@ -1,0 +1,21 @@
+-- no-transaction
+--
+-- The index of the foreign key `nodes.head_version` (card CORE-3, review 1), for the same reason as
+-- migration 0048: a deleted version is looked up in the nodes of its tenant. This key is deferred,
+-- so the scans run inside the COMMIT, which no statement limit ends (`ruum_core::db_pool`): with
+-- 5,000 files and 15,000 versions the commit of a purge took 5 s, with the index 0.3 s. Without it,
+-- 0048 alone would only move the time of a large purge into a commit that nothing can stop, while
+-- it holds the locks of the tenant. The price: every save changes `head_version`, so it writes the
+-- indexes of its node again (no heap-only update); measured about 0.1 ms per save.
+--
+-- Expand only (design 12.7, decision 42): a new index that the previous release does not need. As
+-- in migration 0015 it is built with `CONCURRENTLY` (a plain `create index` holds a SHARE lock on
+-- the table and blocks every write while it builds), so this file opts out of the migration
+-- transaction (the first line) and holds this one statement only.
+--
+-- If the build fails, Postgres leaves an INVALID index of this name and sqlx records nothing, so
+-- the next migration step fails with "already exists". Repair: `drop index concurrently
+-- nodes_head_version_idx;` as the owner, then run the step again. No `if not exists` on purpose: that
+-- would accept the invalid index, which the planner ignores.
+create index concurrently nodes_head_version_idx on nodes (tenant_id, head_version)
+    where head_version is not null;
