@@ -398,6 +398,37 @@ async fn the_repair_ends_old_damage(pool: PgPool) {
     );
     let again = repair::run(&pool, &*w.authz, true).await.unwrap();
     assert!(again.differences.is_empty(), "{again:?}");
+
+    // The owner lost one of two relations, and an older row about the other one still waits. The
+    // repair takes that row over and keeps both.
+    let role = |r: &str| tuples::tenant_role(w.a, r, w.owner);
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+        .await
+        .unwrap();
+    let waits = [RelationshipUpdate::Touch(role("member"))];
+    crate::authz::outbox::enqueue(&mut tx, w.a, &waits)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update authz_outbox set attempts = 1, retry_at = now() + interval '10 min' \
+         where tenant_id = $1 and applied_at is null",
+    )
+    .bind(w.a.0)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    w.authz
+        .write(vec![RelationshipUpdate::Delete(role("owner"))])
+        .await
+        .unwrap();
+    let done = repair::run(&pool, &*w.authz, true).await.unwrap();
+    assert_eq!(
+        done.differences[0].updates,
+        [RelationshipUpdate::Touch(role("owner"))]
+    );
+    let all = w.authz.all();
+    assert!(all.contains(&role("owner")) && all.contains(&role("member")));
 }
 
 /// Kimi's TREE1-PURGE-1: a grant that still waits in the outbox when its app is purged never
