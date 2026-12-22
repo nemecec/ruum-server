@@ -703,11 +703,10 @@ Milestone M2 on staging: apps are served at `<app>.<tenant slug>.apps.staging.ru
   `status.sh --netpol` probes each path, a sandbox of the runtime class gvisor included.
 - **The policy agent** (`k8s/manifests/kube-network-policies.yaml`) runs with `--fail-open=false`
   (card SBX-2, finding S-4). It decides new flows in userspace, over one queue per node. With its
-  default, packets pass unchecked when the queue is full, and a sandbox with 250m CPU can fill it.
-  The price of `false`: while the agent of a node starts (its caches took 31 s on staging), new
-  connections of pods with a policy on that node fail; open connections go on. The first platform
-  step with this change restarts the agents, one node at a time. `status.sh --netpol` checks the
-  running agent of every node.
+  default, packets pass unchecked when the queue is full. The price of `false`: while the agent of a
+  node starts (its caches took 31 s on staging), new connections of pods with a policy on that node
+  fail; open connections go on. The first platform step with this change restarts the agents, one
+  node at a time. `status.sh --netpol` checks the running agent of every node.
 - **After the rollout of card SBX-2**: a sandbox that ran before it keeps its old supervisor, which
   sets no file size limit (finding S-1), until its run ends; a busy app may never scale to zero.
   List the pods of `ruum-apps` whose supervisor image is not the release's and end them; until then

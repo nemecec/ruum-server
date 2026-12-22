@@ -981,7 +981,9 @@ learns about errors only when a person complains ships broken apps.
   form values; PII scrubbed. It needs no cookies of its own, and Ruum gives the app author a
   ready paragraph for the app's privacy notice. The **full mode** (breadcrumbs of user actions,
   failed request details, performance traces) is offered with one click at the first publish and
-  in the app's settings, with a plain explanation of what it records.
+  in the app's settings, with a plain explanation of what it records. It starts for a visitor only
+  after that visitor agrees (decision 0011-7; also: no visit cookie for a plain page, 0011-5; not
+  built yet, card CONSENT-1).
 - **Source maps** are uploaded at build time and kept private, so a minified stack trace shows
   `src/PlantList.tsx:42`.
 - **Issues:** errors are grouped by fingerprint (type and top frames) into issues with a count,

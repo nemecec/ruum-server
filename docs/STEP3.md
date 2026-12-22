@@ -220,7 +220,7 @@ builds, so a new kind joins the list with its first test. The gateway answers `4
 `Authorization` that holds one (as the bearer value, under any scheme, in the user or password of
 `Basic`), before the session and the public checks, and logs `gateway.platform_secret_refused` with
 the kind and the app, never the value. Only a partner key as the bearer value goes on, to its own
-check. Not covered: other headers, the URL and the body, and secrets without a prefix.
+check. What this does not cover: backlog T-495.
 
 **Open requests.** A request to an app or for a static file takes a place from the time it is sent
 until its answer's body and its own body are gone: per app (128), per tenant (256) and in all (1024;
@@ -1198,9 +1198,8 @@ for the transaction), so rows come in the order of the table or of the statement
 and a condition still uses its index through a bitmap scan. The cost: a top-N query sorts its
 rows, inside the 2 s limit. The key of the short answer cache has the classes of every table of the
 database, so a cached answer ends at once when any column becomes hidden, also a column of an
-unlisted table behind a listed view. **Not covered**: an order that the owner stored in the data. A table
-rewritten in the order of a hidden column (`CLUSTER`), a materialized view with `order by` a
-hidden column, and partitions by a hidden column still show that order.
+unlisted table behind a listed view. **Not covered**: an order that the owner of the data stored in it
+(backlog T-479).
 
 Card SQL-SAFE (run 43) bounds what one statement costs before it runs. **The parser**: `sqlparser`
 0.63 reads the text in `IN (...)` and `POSITION (...)` twice when the first attempt fails, so nested
@@ -3311,6 +3310,34 @@ other cards, R-5 is built now (off), R-6 and R-4 are not. The edge check (T-348)
 release. The widget still waits for the rest of T-235, P-202 to P-204 and P-237, and since T-5 also
 for the fixes of T-451 and T-452 (built in run 42). I-8 completes the metering of the step without
 prices and caps.
+
+Choices of run 42 (CORE-3, SQL-SAFE, SBX-2, GW-2, PRIV-1, PRIV-2, SANDBOX-2; provisional,
+`docs/digests/2026-12-27-run42.md`):
+
+- **Migrations 0054** (CORE-3, drops the trigger of the plan gate), **0055 to 0069** (CORE-3, 15 indexes,
+  each built `CONCURRENTLY` in a file of its own), **0070** (SQL-SAFE) and **0071** (SANDBOX-2). The
+  release before (run 41) works with all of them. The contract changes are additive, but one: `email` can
+  be absent in the answer for a pending invitation (P-254).
+- **CORE-3**: limits of the core pool, a list of functions and no index order for public queries. See
+  "Limits of the core pool" and "Public projects" (P-251).
+- **SQL-SAFE**: bounds of a statement and of its answer, the classes of children and partitions,
+  `EXPLAIN` for people with `manage`. See STEP2 "The engine security model", 9 (P-252).
+- **SBX-2** and **SANDBOX-2**: see "The sandbox supervisor" and "Restart after an end" (P-253). An
+  address of a sandbox is at most 1 s old when a connection to it begins, and a build waits until the
+  network policies hold for its pod.
+- **GW-2**: see "Platform secrets and open requests at the gateway" (P-253).
+- **PRIV-1** and **PRIV-2**: who sees what of a published app, and what a report holds (P-254, P-255).
+- **Decision 0011, points 5 to 7** (the person, 2026-12-22): the visitor cookie, shared values, consent.
+  Decided, not built (T-498).
+- **The integration** (Kimi's re-check of the integrated tip): a wake moves `PATH` and `LD_*` of a record
+  of the release before into the launch data before it makes the new pod. SANDBOX-2 makes the pod
+  earlier than SBX-2 expected.
+- **Not accepted**: none.
+
+Milestones after run 42: M1 and M2 are done. **M3**: unchanged (P-173). **M4 "reports and more"**: the
+report parts stay 8 of 8 built, and T-451 and T-452 are fixed. The widget still waits for the rest of
+T-235, for T-492, P-202 to P-204 and P-237. R-6 and R-4 are not built, R-5 is off (O-83). The fixes of
+T-5's two reviews are on `main`; T-444, T-453 and T-484 are left.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

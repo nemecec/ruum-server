@@ -2,16 +2,15 @@
 
 Decided by the person in chat with the orchestrator (source:
 `ruum-server-wt/panel/owner-decisions-2026-12-22.md`; the questions are in
-`ruum-server-wt/panel/deep1/backlog-plan.md`, part 4). Not provisional. **None of the four is built
-yet**: each point says what is true today.
+`ruum-server-wt/panel/deep1/backlog-plan.md`, part 4). Not provisional. Points 5 to 7 came later on the
+same day (recorded by the integration of run 42). **None of the seven is built yet**: each point says
+what is true today.
 
 1. **How long records are kept (PV-6, plan Q1).** What people did (the audit log): **one year**. The
    network address and the browser data in it: **90 days**. Changes (the journal) and database questions
    (the query log): **90 days**. This answers open question 8 of `docs/STEP2.md` for the time.
    *Today:* no code deletes any of these rows (backlog T-453).
-   *Not decided:* values that a person shared in a problem report. The recommendation is "until 30 days
-   after the report closes, and gone when the person is deleted". The question that was answered did not
-   name them (backlog P-245, with P-187).
+   Values that a person shared in a problem report are point 6.
 2. **Old versions of an app (plan Q5, T-304).** The live version and the last **10** stay available to go
    back to. Older ones stay in the history as entries, but nobody can go back to them.
    *Today:* every published version keeps its image and files, and a rollback offers all of them, until
@@ -34,3 +33,21 @@ yet**: each point says what is true today.
    storage holds no streams.
    Changed text: `docs/DESIGN.md` 9.10, 12, 12.1 and 12.2; `docs/STEP3.md`; principle 26 of
    `docs/product/direction.md`; `docs/ops/`.
+5. **The visitor cookie (plan Q2, PV-8).** An app sets a cookie only when something uses it (a sign-in,
+   a problem report), never for a plain page. Point 7 narrows this for error records: they use none.
+   *Today:* every answer of an app sets the visit cookie. Card CONSENT-1 (backlog T-498).
+6. **Values shared in a problem report, with the reporter's e-mail address, are deleted 30 days after the
+   issue closes.** *Today:* they stay with the issue without an end, and the report page says so
+   (backlog T-498, with P-187).
+7. **Error records and consent.**
+   a. Error records (privacy mode, the default) use no cookie and no other storage in the browser: a
+      temporary code in the page's memory, which ends when the page closes or reloads. Errors of several
+      pages of one visit are then not linked; that is accepted.
+   b. Full recording (full mode) starts only after the visitor agrees: a small neutral question with equal
+      Yes and No. An app with its own cookie dialog can pass its answer instead.
+   c. An app's own cookies are its author's responsibility. Ruum says so before an app becomes public.
+   d. A ready privacy paragraph to copy, in the app's settings and shown once before an app becomes public.
+   e. No question for a sign-in. The report cookie is set only when the visitor presses "Report a problem".
+   f. Before real customers use public apps, someone qualified in privacy law checks this (the person's step).
+
+   *Today:* none of it (backlog T-498). Changed text: `docs/DESIGN.md` 9.6.
