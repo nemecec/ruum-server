@@ -46,6 +46,10 @@
 //!   refused connection sent nothing to the app, so the gateway connects again after a pause
 //!   that grows from [`CONNECT_RETRY_FIRST`] to [`CONNECT_RETRY_MAX`]. Any other failure is not
 //!   tried again.
+//! - An address is the called app's only as long as its sandbox runs: afterwards it may go to a
+//!   sandbox of another tenant, which must not get the request and its `Ruum-User`. So the
+//!   gateway connects only to an address that the core gave at most [`ADDRESS_FRESH`] ago, and
+//!   else asks the core again first (`CoreApi::upstream`; card SBX-2, finding S-6).
 //! - At most `Caps::held_calls_per_tenant` calls of a tenant and `Caps::held_calls_global` in
 //!   all are held at a time (`crate::limits::Limiter::hold_call`). A call over either bound is
 //!   not held: it gets the error of an earlier release at once.
@@ -65,6 +69,8 @@ use ruum_core::NodeId;
 use ruum_core::apps::runtime_api::wire::{
     ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, SignedCallTicket, SignedUserToken,
 };
+use ruum_core::identity::app_sign_in::AppEnv;
+use ruum_core::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -145,6 +151,12 @@ pub const CONNECT_RETRY_FIRST: Duration = Duration::from_millis(10);
 /// The longest pause before a held call connects again (card INT-COLD; the app gateway's
 /// `HoldConfig::retry` is 100 ms).
 pub const CONNECT_RETRY_MAX: Duration = Duration::from_millis(250);
+
+/// How long the gateway connects to the address of a called app before it asks the core again
+/// whose it is (card SBX-2, finding S-6). One question costs the core a database read and about
+/// three reads of the Kubernetes API, so not before every try: a held call then asks as often as
+/// it does while the app wakes ([`WAKE_RETRY_MAX`]).
+pub const ADDRESS_FRESH: Duration = Duration::from_secs(1);
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1 plus legacy `Proxy-Connection`).
 pub const HOP_BY_HOP: &[&str] = &[
@@ -457,6 +469,21 @@ async fn handle_inner(
     // What is left of the deadline for the call to the called app.
     let left = deadline.saturating_sub(started.elapsed());
 
+    let answered = tokio::time::Instant::now();
+    // The question that asks again where the called app's sandbox runs.
+    let whose = match &answer {
+        ApiCallAnswer::Allowed {
+            target_app_id,
+            target_deployment_id,
+            ..
+        } => Some(UpstreamQuery {
+            tenant_id: a.caller.tenant_id,
+            app_id: *target_app_id,
+            deployment_id: *target_deployment_id,
+            environment: AppEnv::Live,
+        }),
+        _ => None,
+    };
     let (target_app_id, resolved_api, upstream_url, user_token, ticket) = match answer {
         ApiCallAnswer::Allowed {
             target_app_id,
@@ -511,6 +538,8 @@ async fn handle_inner(
     let call = Allowed {
         target_app_id,
         upstream_url,
+        answered,
+        whose,
         user_token,
         deadline: left,
         hold,
@@ -645,6 +674,9 @@ async fn record_status(
 struct Allowed {
     target_app_id: NodeId,
     upstream_url: Option<String>,
+    /// When the core gave `upstream_url` ([`ADDRESS_FRESH`]), and the question that asks again.
+    answered: tokio::time::Instant,
+    whose: Option<UpstreamQuery>,
     user_token: Option<SignedUserToken>,
     /// What is left of the call's deadline (card INT-COLD: the wait while the core answered
     /// `starting` is taken from it).
@@ -681,6 +713,8 @@ fn held_calls_full(a: &api::Authed, which: crate::limits::Refused) {
 enum Upstream {
     /// No answer: the connection or the request failed.
     Failed(reqwest::Error),
+    /// The called app stopped running while the call was held: nothing was sent.
+    Gone,
     /// The answer body is over the cap.
     TooLarge,
     /// The answer broke off while it was read.
@@ -757,7 +791,10 @@ async fn forward(
     body: Body,
     call: Allowed,
 ) -> Result<Response, ApiError> {
-    let Some(base_upstream) = rt.upstreams.get(call.target_app_id).or(call.upstream_url) else {
+    let fixed = rt.upstreams.get(call.target_app_id);
+    // A fixed test upstream has no sandbox to ask about.
+    let whose = call.whose.filter(|_| fixed.is_none());
+    let Some(base_upstream) = fixed.or(call.upstream_url) else {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "unavailable",
@@ -799,15 +836,15 @@ async fn forward(
         out_headers.insert(HeaderName::from_static("traceparent"), v);
     }
 
-    let target_url = format!("{}{}", base_upstream.trim_end_matches('/'), path_and_query);
+    let target_url = |base: &str| format!("{}{}", base.trim_end_matches('/'), path_and_query);
     // A `HEAD` answer has no body: its `Content-Length` is the called app's (card G-3d).
     let is_head = parts.method == axum::http::Method::HEAD;
     let method = parts.method;
     // A new request for each connection try (card INT-COLD): the body is in memory.
-    let upstream_req = || {
+    let upstream_req = |base: &str| {
         let r = rt
             .upstream_http
-            .request(method.clone(), target_url.as_str())
+            .request(method.clone(), target_url(base))
             .headers(out_headers.clone());
         if req_bytes.is_empty() {
             r
@@ -831,24 +868,45 @@ async fn forward(
         // A called app that runs but does not listen yet refuses the connection: nothing was
         // sent, so the call is held and connects again (card INT-COLD).
         let mut pause = CONNECT_RETRY_FIRST;
+        let (mut address, mut known) = (base_upstream, call.answered);
         let up = loop {
-            match upstream_req().send().await {
-                Ok(up) => break up,
-                Err(e) if e.is_connect() => {
-                    if call_hold.is_none() {
-                        match rt.limiter.hold_call(tenant) {
-                            Ok(h) => call_hold = Some(h),
-                            Err(which) => {
-                                held_calls_full(a, which);
-                                return Err(Upstream::Failed(e));
-                            }
-                        }
+            // Whose is the address now (card SBX-2, S-6)? Also before the first connection: the
+            // caller's body may have taken long. Without an answer nothing is sent.
+            let failed = match &whose {
+                Some(q) if known.elapsed() >= ADDRESS_FRESH => match rt.core.upstream(q).await {
+                    Ok(UpstreamAnswer::Ready { url }) => {
+                        (address, known) = (url, tokio::time::Instant::now());
+                        continue;
                     }
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(CONNECT_RETRY_MAX);
+                    Ok(UpstreamAnswer::Starting) => Upstream::Gone,
+                    Ok(_) => return Err(Upstream::Gone),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "ruum::runtime_api",
+                            %tenant,
+                            error = %e,
+                            "the core did not say where a called app runs; the held call asks again"
+                        );
+                        Upstream::Gone
+                    }
+                },
+                _ => match upstream_req(&address).send().await {
+                    Ok(up) => break up,
+                    Err(e) if e.is_connect() => Upstream::Failed(e),
+                    Err(e) => return Err(Upstream::Failed(e)),
+                },
+            };
+            if call_hold.is_none() {
+                match rt.limiter.hold_call(tenant) {
+                    Ok(h) => call_hold = Some(h),
+                    Err(which) => {
+                        held_calls_full(a, which);
+                        return Err(failed);
+                    }
                 }
-                Err(e) => return Err(Upstream::Failed(e)),
             }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(CONNECT_RETRY_MAX);
         };
         // The app listens: the call is no longer held.
         drop(call_hold.take());
@@ -910,6 +968,19 @@ async fn forward(
                 StatusCode::BAD_GATEWAY,
                 "unavailable",
                 "the called app did not answer",
+            ));
+        }
+        Ok(Err(Upstream::Gone)) => {
+            tracing::info!(
+                target: "ruum::runtime_api",
+                %tenant,
+                target_app = %call.target_app_id,
+                "the called app stopped running before the call reached it"
+            );
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "the called app is not running",
             ));
         }
         Ok(Err(Upstream::Busy(which))) => return Err(bodies_busy(a, which)),
