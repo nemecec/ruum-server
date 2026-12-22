@@ -1,0 +1,18 @@
+-- no-transaction
+--
+-- The index of the foreign key `grants.node_id` (card CORE-3, Kimi review of CORE-3c), for the same
+-- reason as migration 0048: for each deleted node, Postgres looks for grants that name it. The
+-- three older indexes that start with these columns hold one kind of grantee each, and the check
+-- has no such condition, so it cannot use them. The purge deletes its grants first, in the same
+-- transaction, but the check still reads the dead rows.
+--
+-- Expand only (design 12.7, decision 42): a new index that the previous release does not need. As
+-- in migration 0015 it is built with `CONCURRENTLY` (a plain `create index` holds a SHARE lock on
+-- the table and blocks every write while it builds), so this file opts out of the migration
+-- transaction (the first line) and holds this one statement only.
+--
+-- If the build fails, Postgres leaves an INVALID index of this name and sqlx records nothing, so
+-- the next migration step fails with "already exists". Repair: `drop index concurrently
+-- grants_node_all_idx;` as the owner, then run the step again. No `if not exists` on purpose: that
+-- would accept the invalid index, which the planner ignores.
+create index concurrently grants_node_all_idx on grants (tenant_id, node_id);

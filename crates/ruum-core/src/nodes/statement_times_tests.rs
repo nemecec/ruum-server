@@ -175,6 +175,26 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
             .await
             .unwrap();
         }
+        // Each file is shared with one person and had one share link, now revoked (its row stays).
+        for shared in [
+            "insert into grants (id, tenant_id, node_id, grantee_kind, grantee_user_id, role, \
+             created_kind, created_by) select gen_random_uuid(), $1, id, 'user', $2, 'view', \
+             'user', $2 from nodes where tenant_id = $1 and kind = 'file'",
+            "insert into share_index (tenant_id, principal_kind, principal_id, node_id, grant_id, \
+             role, shared_kind, shared_by) select $1, 'user', $2, node_id, id, 'view', 'user', $2 \
+             from grants where tenant_id = $1",
+            "insert into share_links (id, tenant_id, node_id, role, token_hash, created_kind, \
+             created_by, revoked_at) select gen_random_uuid(), $1, id, 'view', \
+             sha256(id::text::bytea), 'user', $2, now() from nodes where tenant_id = $1 \
+             and kind = 'file'",
+        ] {
+            sqlx::query(shared)
+                .bind(t)
+                .bind(u)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "insert into chunks (tenant_id, hash, size_bytes, created_at) select $1, \
              sha256(i::text::bytea), 1000, now() - interval '1 hour' \
@@ -215,6 +235,9 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
             "nodes",
             "versions",
             "uploads",
+            "grants",
+            "share_index",
+            "share_links",
             "chunks",
             "idempotency_keys",
             "sessions",

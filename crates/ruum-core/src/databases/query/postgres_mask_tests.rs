@@ -2169,19 +2169,12 @@ async fn free_form_catalog_text_needs_manage() {
     pg.drop().await;
 }
 
-/// Card CORE-3, backlog T-258 (3), through `query_public`: the rows of a public answer do not
-/// come in the order of a hidden value. The visitor reads `id` only, and the best index for the
-/// condition has the rows in the order of `email`. First on the listed table itself, then on a
-/// listed view whose own columns are all normal: there only the unlisted table behind the view
-/// has the hidden column, which is why any table of the database counts. The engine's plain
-/// `execute` is the control: it does give the order of the emails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
+/// A database for the tests of the row order of public answers: `members` has the rows `rare` in
+/// the order of `id` and an index that gives them in the order of `email`; `rare_members` is a
+/// view on it whose own columns are all normal. The class of `email` is `email`.
+async fn members_database(email: DataClass) -> Option<Pg> {
     use crate::apps::store::ApprovalChange;
-    use crate::publication::{
-        Audience, ItemKind, PublicationItem, UpdatePublicationRequest as Publish,
-    };
-    let Some(mut pg) = setup().await else { return };
+    let mut pg = setup().await?;
     // The publication service of the databases on the Postgres engine.
     crate::publication::install_memory(&mut pg.w.s, &pg.w.handles);
     let a = pg.alice();
@@ -2202,7 +2195,7 @@ async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
     as_owner(&pg, "analyze members").await;
     pg.confirm(&[
         ("members", "id", DataClass::Normal),
-        ("members", "email", DataClass::Personal),
+        ("members", "email", email),
         ("members", "plan", DataClass::Normal),
         ("rare_members", "id", DataClass::Normal),
     ])
@@ -2219,7 +2212,44 @@ async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
         )
         .await
         .unwrap();
+    Some(pg)
+}
 
+/// Publishes `listed` as the public schema of the database of [`members_database`].
+async fn publish_listed(pg: &Pg, listed: &str) {
+    use crate::publication::{
+        Audience, ItemKind, PublicationItem, UpdatePublicationRequest as Publish,
+    };
+    pg.w.s
+        .publications
+        .update(
+            &pg.alice(),
+            pg.w.folder,
+            Publish {
+                audience: Audience::Public,
+                items: vec![PublicationItem {
+                    node_id: pg.db,
+                    kind: ItemKind::Database,
+                    public_schema: Some(vec![listed.into()]),
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Card CORE-3, backlog T-258 (3), through `query_public`: the rows of a public answer do not
+/// come in the order of a hidden value. The visitor reads `id` only, and the best index for the
+/// condition has the rows in the order of `email`. First on the listed table itself, then on a
+/// listed view whose own columns are all normal: there only the unlisted table behind the view
+/// has the hidden column, which is why any table of the database counts. The engine's plain
+/// `execute` is the control: it does give the order of the emails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
+    let Some(pg) = members_database(DataClass::Personal).await else {
+        return;
+    };
     let d = pg.w.s.databases.deps();
     let row = d.store.get(pg.w.team.id, pg.db).await.unwrap().unwrap();
     let key = d
@@ -2267,23 +2297,7 @@ async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
             .collect();
         assert_eq!(leaked, by_email, "control: the leak without the rule");
 
-        pg.w.s
-            .publications
-            .update(
-                &a,
-                pg.w.folder,
-                Publish {
-                    audience: Audience::Public,
-                    items: vec![PublicationItem {
-                        node_id: pg.db,
-                        kind: ItemKind::Database,
-                        public_schema: Some(vec![listed.into()]),
-                    }],
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        publish_listed(&pg, listed).await;
         // All rows, then a cap: it keeps the first rows of the table, not the lowest emails.
         for max_rows in [5, 2] {
             let answer = query_public(
@@ -2315,5 +2329,72 @@ async fn a_public_answer_never_has_the_row_order_of_a_hidden_column() {
             );
         }
     }
+    pg.drop().await;
+}
+
+/// Card CORE-3 (Kimi review of CORE-3c, finding 2): a cached public answer does not outlive the
+/// classes that it ran with. While every column is normal, a listed view answers in the order of
+/// the index on `email`. When `email` of the unlisted table behind the view becomes personal, the
+/// classes of the view stay the same, but the answer in the cache must not be given again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_public_answer_ends_when_a_column_behind_a_view_is_hidden() {
+    let Some(pg) = members_database(DataClass::Normal).await else {
+        return;
+    };
+    // The tables of `setup` have hidden columns, and any table counts: here they are normal too.
+    for (table, columns) in [
+        (
+            "people",
+            &["id", "email", "name", "token", "nick", "score", "feeling"][..],
+        ),
+        (
+            "orders",
+            &["id", "person_email", "name_copy", "amount", "label"],
+        ),
+        ("v", &["id", "t", "name"]),
+        ("safe", &["id", "name"]),
+    ] {
+        for column in columns {
+            pg.confirm(&[(table, column, DataClass::Normal)]).await;
+        }
+    }
+    publish_listed(&pg, "public.rare_members").await;
+    let cache = PublicQueryCache::new();
+    let config = PublicQueryConfig {
+        // Longer than the test: only the key can end the entry.
+        cache_ttl: Duration::from_secs(600),
+        ..PublicQueryConfig::default()
+    };
+    let ask = async || {
+        let answer = query_public(
+            &pg.w.s,
+            pg.w.team.id,
+            pg.db,
+            None,
+            PublicQueryRequest {
+                sql: "select id from rare_members".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &config,
+            &cache,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<i64> = answer
+            .result
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        (answer.cache_hit, ids)
+    };
+    let by_email = vec![6000, 5000, 4000, 3000, 2000];
+    assert_eq!(ask().await, (false, by_email.clone()));
+    assert_eq!(ask().await, (true, by_email), "control: the cache works");
+    pg.confirm(&[("members", "email", DataClass::Personal)])
+        .await;
+    assert_eq!(ask().await, (false, vec![2000, 3000, 4000, 5000, 6000]));
     pg.drop().await;
 }

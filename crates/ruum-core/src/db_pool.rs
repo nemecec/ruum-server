@@ -60,11 +60,11 @@ use std::time::Duration;
 /// The longest statement on a connection of the core pool.
 ///
 /// Measured on the build server (2026-12-22, `nodes::statement_times_tests`: one space with
-/// 200,000 files, 600,000 versions and 400,000 completed uploads, a million idempotency keys, an
-/// unoptimised build of the core; other work ran on the server, so the times are rough): the
-/// longest are two steps of the purge of a folder with all 200,000 files, the delete of the nodes
-/// (70 s) and of the versions (45 s); then the trash of that folder (12 s) and the identity sweep
-/// (2.3 s). The limit equals the time that a request has
+/// 200,000 files, 600,000 versions and 400,000 completed uploads, a grant and a revoked share link
+/// on each file, a million idempotency keys, an unoptimised build of the core; other work ran on
+/// the server, so the times are rough): the longest are two steps of the purge of a folder with
+/// all 200,000 files, the delete of the nodes (77 s) and of the versions (46 s); then the trash of
+/// that folder (11 s) and the identity sweep (4.6 s). The limit equals the time that a request has
 /// (`RUUM_REQUEST_TIMEOUT_SECONDS`, 120 s): no request loses a statement that could still have
 /// answered it.
 ///
@@ -72,14 +72,16 @@ use std::time::Duration;
 ///
 /// - **A search inside a folder of 200,000 files** (`search/postgres.rs`, `within`): its time grows
 ///   with the square of the size once Postgres takes the generic plan. It ran for over 3 minutes
-///   without a limit; now it ends here. With 20,000 files the whole search takes 1.8 s.
-/// - **The whole purge of a very large folder**: 275 s for 200,000 files, 12 s for 20,000. No
+///   without a limit; now it ends here. With 20,000 files the whole search takes 1.9 s.
+/// - **The whole purge of a very large folder**: 278 s for 200,000 files, 13 s for 20,000. No
 ///   statement of it was cut, but the request ends first; then the purge is rolled back and the
 ///   content stays in the trash. A folder with many more files can also lose the delete of the
-///   nodes to this limit. The purge needs the indexes of migrations 0048 to 0052: without them
-///   Postgres scans a table for each deleted row. Without 0048 to 0050 the delete of the versions
-///   alone took 64 s for 10,000 files and 273 s for 20,000; without 0051 and 0052 the delete of
-///   the nodes was cut here for 20,000 files with two completed uploads each.
+///   nodes to this limit. The purge needs the indexes of migrations 0048 to 0062: without them
+///   Postgres scans a table for each deleted row (`nodes::purge_index_tests` checks every such
+///   key). Without 0048 to 0050 the delete of the versions alone took 64 s for 10,000 files and
+///   273 s for 20,000; without 0051 and 0052 the delete of the nodes was cut here for 20,000 files
+///   with two completed uploads each; without 0053 to 0062 the purge of 20,000 files that are
+///   shared took 86 s.
 pub const CORE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest wait for a lock on a connection of the core pool.
 ///
@@ -95,7 +97,7 @@ pub const CORE_LOCK_TIMEOUT: Duration = Duration::from_secs(100);
 pub const CORE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest statement of a maintenance job. It reads or deletes rows of a whole space or of
 /// all spaces, has no person waiting, and starts again every hour. Measured with the data of
-/// [`CORE_STATEMENT_TIMEOUT`]: 2.3 s to delete a million expired idempotency keys, 3.1 s to read
+/// [`CORE_STATEMENT_TIMEOUT`]: 3.0 s to delete a million expired idempotency keys, 2.6 s to read
 /// the versions of the space. The margin is wide on purpose: a sweep that is cut deletes
 /// nothing, and the next one has more to delete.
 pub const MAINTENANCE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);

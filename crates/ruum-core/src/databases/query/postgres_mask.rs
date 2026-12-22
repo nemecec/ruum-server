@@ -268,12 +268,19 @@ impl ClassMap {
         map
     }
 
-    /// A deterministic fingerprint of the column classes of `tables` (used in the public query
-    /// cache key so any class tightening or newly discovered column invalidates cached results
-    /// immediately; card V-1b).
+    /// A deterministic fingerprint of the column classes of every table in the map, and of
+    /// `tables` also when the map does not have them (used in the public query cache key so any
+    /// class tightening or newly discovered column invalidates cached results immediately; card
+    /// V-1b). Every table counts, not only the listed ones: a listed view can read a table that is
+    /// not listed, and its classes decide how the statement runs (card CORE-3).
     pub fn fingerprint(&self, tables: &BTreeSet<String>) -> [u8; 32] {
+        let all: BTreeSet<&str> = tables
+            .iter()
+            .map(String::as_str)
+            .chain(self.table_names())
+            .collect();
         let mut h = blake3::Hasher::new();
-        for table in tables {
+        for table in all {
             h.update(&(table.len() as u64).to_le_bytes());
             h.update(table.as_bytes());
             if let Some(cols) = self.tables.get(table) {
@@ -2346,6 +2353,12 @@ mod tests {
         m.add("people", "score", DataClass::Personal);
         let f2 = m.fingerprint(&tables);
         assert_ne!(f1, f2);
+        // A table that is not listed counts too: a listed view can read it (card CORE-3).
+        m.add("behind_a_view", "email", DataClass::Normal);
+        let f3 = m.fingerprint(&tables);
+        assert_ne!(f2, f3);
+        m.add("behind_a_view", "email", DataClass::Personal);
+        assert_ne!(f3, m.fingerprint(&tables));
     }
 }
 
