@@ -400,6 +400,30 @@ pub(crate) fn catalog(conn: &Connection) -> Result<Catalog, EngineError> {
     Ok(Catalog { tables })
 }
 
+/// The views of `main` with their columns and `CREATE VIEW` statements, without the Ruum objects.
+pub(crate) fn view_definitions(conn: &Connection) -> Result<Vec<ViewDefinition>, EngineError> {
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'view' ORDER BY name")
+        .map_err(internal)?;
+    let views: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(internal)?
+        .collect::<Result<_, _>>()
+        .map_err(internal)?;
+    views
+        .into_iter()
+        .filter(|(n, _)| !is_ruum_name(n))
+        .map(|(name, sql)| {
+            let columns = table(conn, &name, "view")?.columns;
+            Ok(ViewDefinition {
+                columns: columns.into_iter().map(|c| c.name).collect(),
+                name,
+                sql,
+            })
+        })
+        .collect()
+}
+
 fn table(conn: &Connection, name: &str, kind: &str) -> Result<CatalogTable, EngineError> {
     let mut stmt = conn
         .prepare(

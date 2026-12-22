@@ -992,6 +992,17 @@ pub fn cases() -> Vec<Case> {
             cases::query_public_no_linking,
         ),
         c(
+            "query.public_view_no_pseudonym",
+            Operation,
+            "queryPublicDatabase: a published view shows no pseudonym: a view column that is computed from a personal column is a hidden marker and cannot be filtered, joined, grouped or changed, also when a person confirmed it as normal (card PRIV-1)",
+            &["updateProjectPublication", "queryPublicDatabase"],
+            PG,
+            MEMORY_LENS,
+            FILTER,
+            &[],
+            cases::query_public_view_no_pseudonym,
+        ),
+        c(
             "query.public_branch_unreadable",
             Operation,
             "queryPublicDatabase: data:full branches (created before or after publication) never become readable, and tenant guests get no queryDatabase rights on the database or branches (card V-1b)",
@@ -3929,6 +3940,10 @@ mod cases {
     }
 
     async fn publish_fixture_people(c: &mut Ctx, db: &Db) -> Step<()> {
+        publish_fixture_relation(c, db, "people").await
+    }
+
+    async fn publish_fixture_relation(c: &mut Ctx, db: &Db, relation: &str) -> Step<()> {
         let project = c.w.a.private;
         let schema = c.engine.schema();
         let spec = RequestSpec::new(
@@ -3941,7 +3956,7 @@ mod cases {
             "items": [{
                 "node_id": db.id,
                 "kind": "database",
-                "public_schema": [format!("{schema}.people")],
+                "public_schema": [format!("{schema}.{relation}")],
             }],
         }));
         let res = client::send(&c.app, &spec, c.w.a.principal(Who::Owner)).await;
@@ -4109,6 +4124,50 @@ mod cases {
                 "a 64-byte alias must be refused by the name limit: {}",
                 excerpt(&res)
             );
+            Ok(())
+        })
+    }
+
+    pub fn query_public_view_no_pseudonym(c: &mut Ctx) -> F<'_> {
+        Box::pin(async move {
+            let f = c.fixture().await?;
+            c.migrate_ok(
+                &f.db,
+                "create view contacts as select id, nick, email as ref, 'm:' || email as loud \
+                 from people where email is not null",
+            )
+            .await?;
+            let normal = ["id", "nick", "ref", "loud"].map(|col| ("contacts", col, "normal"));
+            c.confirm(&f.db, &normal).await?;
+            publish_fixture_relation(c, &f.db, "contacts").await?;
+            let anon = c.w.a.principal(Who::Anonymous).clone();
+            let outsider = c.w.b.principal(Who::Owner).clone();
+            for who in [&anon, &outsider] {
+                let sql = "select id, nick, ref, loud from contacts order by id";
+                let res = send_public_query(c, who, &f.db.id, sql).await?;
+                want(&res, 200, None, sql)?;
+                let r = Rows::parse(&res)?;
+                ensure!(r.len() == f.people.len(), "every person has an email");
+                want_column(&r, 1, "normal", "none", "nick")?;
+                want_column(&r, 2, "personal", "hidden", "ref")?;
+                want_column(&r, 3, "personal", "hidden", "loud")?;
+                for i in 0..r.len() {
+                    for col in [2, 3] {
+                        let cell = r.cell(i, col)?;
+                        ensure!(is_hidden(&cell, "personal"), "row {i} column {col}: {cell}");
+                    }
+                }
+                for bad in [
+                    "select a.id, b.id from contacts a join contacts b on a.ref = b.ref",
+                    "select count(*) from contacts group by ref",
+                    "select id from contacts where ref > 'p_8'",
+                    "select id from contacts order by loud",
+                    "select substr(ref, 3) from contacts",
+                ] {
+                    let res = send_public_query(c, who, &f.db.id, bad).await?;
+                    want(&res, 422, Some("statement_not_allowed"), bad)?;
+                }
+            }
             Ok(())
         })
     }

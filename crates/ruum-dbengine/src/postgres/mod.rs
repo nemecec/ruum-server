@@ -507,6 +507,15 @@ impl DatabaseEngine for PostgresEngine {
         out
     }
 
+    async fn view_definitions(&self, db: &DatabaseRef) -> Result<Vec<ViewDefinition>, EngineError> {
+        let state = self.resolve(db).await?;
+        let _gate = self.enter(&state).await?;
+        let mut conn = self.dbhost(&state.name).await?;
+        let out = lens::view_columns_and_definitions(&mut conn).await;
+        let _ = sqlx::Connection::close(conn).await;
+        out
+    }
+
     async fn tenant_code_on_live(&self, db: &DatabaseRef) -> Result<bool, EngineError> {
         let state = self.resolve(db).await?;
         let _gate = self.enter(&state).await?;
