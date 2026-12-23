@@ -860,14 +860,14 @@
       "maxLength": 90
     },
     "apps.changes.job.changed": {
-      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml changes when a scheduled job runs or what it calls. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *.",
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml changes when a scheduled job runs or what it calls. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *. {seconds} is the time limit of one run.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 170
     },
     "apps.changes.job.new": {
-      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml adds a job that Ruum runs on a schedule. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *.",
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml adds a job that Ruum runs on a schedule. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *. {seconds} is the time limit of one run.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 170
     },
     "apps.changes.job.removed": {
       "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml no longer has the scheduled job {job}.",

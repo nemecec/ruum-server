@@ -374,7 +374,7 @@ describe('apps (card UI-APPS)', () => {
     const d = await dialog('Publish Sortable plant list?')
     const changes = within(d).getByRole('list', { name: 'What changes' })
     expect(within(changes).getByText('Can reach only these internet addresses: *.example.org, api.example.com')).toBeInTheDocument()
-    expect(within(changes).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC)')).toBeInTheDocument()
+    expect(within(changes).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 
