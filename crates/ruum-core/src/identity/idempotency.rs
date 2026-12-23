@@ -160,8 +160,8 @@ pub fn failed_after_commit(status: u16) -> StoredResponse {
 tokio::task_local! {
     /// The mark of the request that runs in this task.
     static COMMITTED: Arc<AtomicBool>;
-    /// Set while the one write of the request runs ([`single_write`]).
-    static SINGLE_WRITE: ();
+    /// True while the one write of the request runs ([`single_write`]), false in a [`step`] of it.
+    static SINGLE_WRITE: bool;
 }
 
 /// Whether the write of a request is known to be committed. The idempotency layer runs the
@@ -193,14 +193,19 @@ pub fn write_committed() {
 /// create a second item. Not for an operation of several steps, whose retry must go on with the
 /// same key. Not in tasks that `f` spawns.
 pub async fn single_write<F: Future>(f: F) -> F::Output {
-    SINGLE_WRITE.scope((), f).await
+    SINGLE_WRITE.scope(true, f).await
+}
+
+/// Runs `f`, a store call that is only a part of the write around it: its commit says nothing.
+pub async fn step<F: Future>(f: F) -> F::Output {
+    SINGLE_WRITE.scope(false, f).await
 }
 
 /// A store calls it right after the commit of a write and before any step that can fail. It does
 /// nothing outside [`single_write`], because the store does not know whether its write is the
 /// whole request.
 pub fn store_committed() {
-    if SINGLE_WRITE.try_with(|_| ()).is_ok() {
+    if SINGLE_WRITE.try_with(|single| *single).unwrap_or(false) {
         write_committed();
     }
 }
@@ -491,6 +496,9 @@ mod tests {
         assert!(!mark.is_set(), "a step of a longer operation");
         mark.watch(single_write(async {})).await;
         assert!(!mark.is_set(), "nothing was committed");
+        mark.watch(single_write(step(async { store_committed() })))
+            .await;
+        assert!(!mark.is_set(), "a part of the write");
         mark.watch(single_write(async { store_committed() })).await;
         assert!(mark.is_set());
         // Without the idempotency layer it does nothing.

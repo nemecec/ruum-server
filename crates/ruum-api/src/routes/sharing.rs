@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post};
 use ruum_core::Context;
 use ruum_core::authz::Role;
-use ruum_core::identity::idempotency::{single_write, write_committed};
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::identity::{AccessClaims, TokenType};
 use ruum_core::paging::{Cursor, PageRequest};
 use ruum_core::sharing::rules::{self, LINK_ACCESS_TOKEN_SECONDS, link_scope};
@@ -162,22 +162,13 @@ pub async fn add_grant(
         )
         .into());
     }
-    let added = state
-        .services
-        .sharing
-        .share(
-            &ctx,
-            node,
-            NewGrant {
-                grantee: b.grantee,
-                role: b.role,
-                notify: b.notify.unwrap_or(true),
-                message: b.message,
-            },
-        )
-        .await?;
-    // The next check can fail; a retry with the same key must not share again.
-    write_committed();
+    let grant = NewGrant {
+        grantee: b.grantee,
+        role: b.role,
+        notify: b.notify.unwrap_or(true),
+        message: b.message,
+    };
+    let added = single_write(state.services.sharing.share(&ctx, node, grant)).await?;
     if may_see_grantee_emails(&state, &ctx, node).await? {
         crate::names::allow_grantee_emails();
     }
@@ -208,12 +199,8 @@ pub async fn update_grant(
 ) -> ApiResult<Json<Value>> {
     let (node, grant) = path(ids)?;
     let b = body(b)?;
-    let w = state
-        .services
-        .sharing
-        .update_grant(&ctx, NodeId(node), GrantId(grant), b.role)
-        .await?;
-    write_committed();
+    let sharing = &state.services.sharing;
+    let w = single_write(sharing.update_grant(&ctx, NodeId(node), GrantId(grant), b.role)).await?;
     let mut value = to_json(&w.value)?;
     if may_see_grantee_emails(&state, &ctx, NodeId(node)).await? {
         crate::names::allow_grantee_emails();

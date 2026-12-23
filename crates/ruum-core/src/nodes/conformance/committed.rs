@@ -6,11 +6,13 @@ use crate::authz::{ConsistencyToken, Relationship};
 use crate::identity::idempotency::{CommitMark, single_write};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-/// An engine that takes the write of a change and then, when armed, answers no check.
+/// An engine that takes the write of a change and then, when armed, answers no check. With
+/// `refuse` it takes no write either.
 struct GoneAfterWrite {
     inner: Arc<MemoryAuthz>,
     armed: AtomicBool,
     gone: AtomicBool,
+    refuse: AtomicBool,
 }
 
 impl GoneAfterWrite {
@@ -39,6 +41,9 @@ impl Authz for GoneAfterWrite {
         self.inner.check_bulk(s, p, o).await
     }
     async fn write(&self, u: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        if self.refuse.load(SeqCst) {
+            return Err(Error::Internal("the engine takes no write".into()));
+        }
         let done = self.inner.write(u).await;
         if self.armed.load(SeqCst) {
             self.gone.store(true, SeqCst);
@@ -68,6 +73,7 @@ fn engine(w: &World) -> Arc<GoneAfterWrite> {
         inner: w.authz.clone(),
         armed: AtomicBool::new(false),
         gone: AtomicBool::new(false),
+        refuse: AtomicBool::new(false),
     })
 }
 
@@ -171,4 +177,82 @@ async fn postgres_every_change_says_that_it_is_committed(pool: PgPool) {
     let e = engine(&w);
     let nodes = postgres::PgNodeStore::new(pool.clone(), e.clone());
     every_change_says_that_it_is_committed(w, e, Arc::new(nodes)).await;
+}
+
+/// The memory stores change their rows before the engine write, so a refused engine write comes
+/// after their commit: a new team is there (its key stays taken), and an upload is not done (its
+/// key is given up, and a retry goes on).
+#[tokio::test]
+async fn memory_a_failure_inside_a_store_call_knows_what_is_committed() {
+    use crate::identity::memory::{MemoryArea, MemoryDeps, MemoryIdentityStore};
+    use crate::identity::{IdentityStore, tests::login};
+    use crate::tenants::{TenantStore as _, memory::MemoryTenantStore};
+
+    let w = World::new();
+    w.seed().await;
+    let e = engine(&w);
+    let area = Arc::new(MemoryArea::new(MemoryDeps {
+        authz: Some(e.clone()),
+        ..MemoryDeps::default()
+    }));
+    let identity = MemoryIdentityStore::new(area.clone());
+    let user = identity
+        .upsert_from_login(&login("team@example.test"))
+        .await
+        .unwrap();
+    let teams = MemoryTenantStore::new(area);
+    e.refuse.store(true, SeqCst);
+    let mark = CommitMark::default();
+    let actor = Actor::user(user.id);
+    let made = mark
+        .watch(single_write(teams.create_team(&actor, "Garden".into())))
+        .await;
+    assert!(made.is_err());
+    assert!(mark.is_set(), "the team is there");
+    let teams = teams.list_for_user(user.id).await.unwrap();
+    assert_eq!(teams.iter().filter(|(t, _)| t.name == "Garden").count(), 1);
+
+    // An upload into a new file: the file is only its first step.
+    use crate::blobs::memory::{ContentDeps, MemoryBlobStore, MemoryContentStore};
+    use crate::blobs::{Hash, NewUpload, Transfers, UploadTarget, chunking_for};
+    e.refuse.store(false, SeqCst);
+    let journal = Arc::new(MemoryJournal::default());
+    let nodes = Arc::new(memory::MemoryNodeStore::new(e.clone(), journal.clone()));
+    nodes.set_tenants(w.tenants.clone());
+    nodes.root_created(&tenant(w.a, w.root), w.owner);
+    let content = MemoryContentStore::new(
+        ContentDeps {
+            nodes: nodes.clone(),
+            authz: e.clone(),
+            journal,
+            blobs: Arc::new(MemoryBlobStore::default()),
+            tenants: None,
+            heads: Some(nodes),
+        },
+        crate::blobs::ContentSigner::random(),
+    );
+    let m = w.user(w.owner);
+    let upload = NewUpload {
+        target: UploadTarget::NewFile {
+            parent_id: w.root,
+            name: "empty.txt".into(),
+            on_conflict: OnConflict::Rename,
+        },
+        content_type: None,
+        chunking: chunking_for(0, None).id.to_string(),
+        size: 0,
+        content_hash: Hash::of(b""),
+        chunks: vec![],
+    };
+    let up = content.create_upload(&m, upload).await.unwrap().id;
+    e.refuse.store(true, SeqCst);
+    let mark = CommitMark::default();
+    let first = mark.watch(single_write(content.complete_upload(&m, up)));
+    assert!(first.await.is_err());
+    assert!(!mark.is_set(), "the upload is not done");
+    e.refuse.store(false, SeqCst);
+    mark.watch(single_write(content.complete_upload(&m, up)))
+        .await
+        .expect("the retry goes on");
+    assert!(mark.is_set());
 }

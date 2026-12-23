@@ -16,7 +16,7 @@ use ruum_core::audit::NewAuditEntry;
 use ruum_core::audit::events::actions;
 use ruum_core::authz::Role;
 use ruum_core::identity::Authenticated;
-use ruum_core::identity::idempotency::write_committed;
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::tenants::{MemberRole, TenantPolicyChange, tenant_limits};
 use ruum_core::{
     ApiError, Context, Error, ErrorCode, InvitationId, PrincipalKind, TenantId, UserId,
@@ -111,13 +111,8 @@ pub async fn create_tenant(
             )));
         }
     }
-    let t = state
-        .services
-        .tenants
-        .create_team(&who.actor, body.name)
-        .await?;
-    // The next read can fail; a retry with the same key must not create a second team.
-    write_committed();
+    // What follows the commit can fail; a retry with the same key must not make a second team.
+    let t = single_write(state.services.tenants.create_team(&who.actor, body.name)).await?;
     Ok((
         StatusCode::CREATED,
         Json(with_app_approval(&state, &t).await?),
@@ -210,12 +205,8 @@ pub async fn update_tenant(
         let t = state.services.tenants.get(&ctx).await?;
         return Ok(Json(with_app_approval(&state, &t).await?));
     }
-    let t = state
-        .services
-        .tenants
-        .update(&ctx, body.name, body.policy)
-        .await?;
-    write_committed();
+    let tenants = &state.services.tenants;
+    let t = single_write(tenants.update(&ctx, body.name, body.policy)).await?;
     Ok(Json(with_app_approval(&state, &t).await?))
 }
 

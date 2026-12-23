@@ -1447,23 +1447,44 @@ async fn the_database_forgets_spent_refresh_tokens(pool: sqlx::PgPool) {
     assert_eq!(left, 0);
 }
 
-/// The same for the end of a grant in the memory store.
-#[test]
-fn an_ended_grant_in_memory_forgets_its_spent_tokens() {
-    let now = crate::now();
-    let mut g = crate::identity::memory::OAuthGrantRow {
-        id: uuid::Uuid::now_v7(),
-        tenant_id: TenantId::new(),
-        agent_id: AgentId::new(),
-        client_id: "c".into(),
-        audience: "a".into(),
-        refresh_hash: None,
-        spent_refresh: vec![([1; 32], now)],
-        refresh_expires_at: None,
-        ended_at: None,
-    };
-    g.end(now);
-    assert!(g.ended_at.is_some() && g.spent_refresh.is_empty());
+/// The same in the memory store, for each way to end a grant by itself: a replayed code, a reused
+/// refresh token, a paused agent.
+#[tokio::test]
+async fn an_ended_grant_in_memory_forgets_its_spent_tokens() {
+    for way in ["code", "reuse", "pause"] {
+        let (a, area) = crate::identity::tests::memory_with_area();
+        let t = team(&a).await;
+        let client = register_client(&a).await;
+        let c = ctx(t.tenant.id, t.member.id);
+        let agent = a.agents.register(&c, new_agent("mcp", None)).await.unwrap();
+        let code_value = approved_code(&a, &t, &client, agent.id).await;
+        let refresh = async |r: TokenRequest| a.oauth.token(r).await.map(|t| t.refresh_token);
+        let first = refresh(code_request(&client, &code_value)).await;
+        let first = first.unwrap().unwrap();
+        refresh(refresh_request(&client, &first)).await.unwrap();
+        let spent = || -> Vec<(bool, usize)> {
+            let st = area.lock();
+            let of = |g: &crate::identity::memory::OAuthGrantRow| {
+                (g.ended_at.is_some(), g.spent_refresh.len())
+            };
+            st.oauth_grants.values().map(of).collect()
+        };
+        assert_eq!(spent(), [(false, 1)], "{way}");
+        match way {
+            "code" => {
+                let r = refresh(code_request(&client, &code_value)).await;
+                assert!(r.is_err());
+            }
+            "reuse" => {
+                let r = refresh(refresh_request(&client, &first)).await;
+                assert!(r.is_err());
+            }
+            _ => {
+                a.oauth.end_grants(t.tenant.id, agent.id).await.unwrap();
+            }
+        }
+        assert_eq!(spent(), [(true, 0)], "{way}");
+    }
 }
 
 /// Waits until a statement of this test's database waits for a lock.

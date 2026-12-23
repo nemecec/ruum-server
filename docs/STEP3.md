@@ -1846,8 +1846,18 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   same key; what they do after their last commit is a backlog row.
 - **A rollback within a day.** `replayable` is a rule of the new server. An old server gives out
   the answers with rows or a code that an old server stored before migration 0076, to the same
-  caller with the same key, as it always did. So for 24 hours after the last old server ended,
-  prefer a fix forward to a rollback. Later no such answer is left.
+  caller with the same key, as it always did, also when the caller lost the right since. So do
+  not roll back on purpose in the 24 hours after the last old server ended: fix forward. When a
+  rollback cannot wait, run this first, as a superuser or with `ruum.system` set to `on`:
+
+  ```sql
+  update idempotency_keys set response_body = response_body where response_body is not null;
+  ```
+
+  It sends every stored answer through the trigger of 0076, which puts `409 conflict` in the place
+  of each answer with rows, a code or more than 256 KiB. The keys stay taken, and no request can
+  write twice. After 24 hours no such answer is left. A failed rollout that Helm rolls back by
+  itself changes nothing: the old servers never stopped giving these answers out.
 - **Operations without sign-in** (`security: []`) run outside the layer, so an ended session
   never refuses a share link. A test compares the list with the contract.
 - **Refresh tokens.** `agent_oauth_spent_tokens` (migration 0077) keeps the hash of each spent

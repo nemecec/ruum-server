@@ -590,6 +590,7 @@ impl TenantStore for PgTenantStore {
         )
         .await?;
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         self.area.apply(outbox).await?;
         Ok(tenant)
     }
@@ -714,6 +715,7 @@ impl TenantStore for PgTenantStore {
         )
         .await?;
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         self.area.apply(outbox).await?;
         Ok(t)
     }
