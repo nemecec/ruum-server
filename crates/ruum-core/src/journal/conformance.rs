@@ -995,3 +995,20 @@ async fn postgres_a_read_during_the_retention_never_skips(pool: PgPool) {
     let e = read.await.unwrap().unwrap_err();
     assert_eq!(code(e), ErrorCode::CursorExpired);
 }
+
+/// The tenant filters of the two tables next to the journal, without forced row-level security (it
+/// would hide a missing filter): card ERASE-1.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_kept_facts_and_addresses_filter_by_tenant(pool: PgPool) {
+    for table in ["journal_addresses", "journal_anchors", "journal"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "alter table {table} no force row level security"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let h = Pg(pool);
+    an_entry_names_the_grant_and_not_the_address(&h).await;
+    the_retention_keeps_what_the_feed_looks_up(&h).await;
+}
