@@ -3710,6 +3710,17 @@ export interface paths {
          *     migration approvals of its migrations (the D-2 rules, including `write_live` for an
          *     agent): the person decides once.
          *
+         *     A person's publish whose migrations make, rename or retype columns confirms their
+         *     privacy classes only with `classes`: the classes in the headers of the migrations are
+         *     suggestions, whoever deployed the preview. With `classes` that miss a column nothing
+         *     runs, and the answer is `409 conflict`, hint `classes_needed`, with the columns in
+         *     `error.details.planned_columns` (as `AppApproval.changes.planned_columns`); send the call
+         *     again with a class for each. Without `classes` the publish goes on and the columns stay
+         *     unconfirmed (`personal`) until a person confirms them (`confirmColumnClasses`).
+         *
+         *     A publish goes on when the client stops waiting (a closed connection, or `408` after the
+         *     request limit of the server): read the app again before you repeat it.
+         *
          *     Entered secrets that the manifest lists and that have no value fail the publish (`409
          *     conflict`, hint `secret_missing`, with the names). The new live deployment takes traffic
          *     when its check passes; the old one keeps running until then. **Automatic rollback**
@@ -6658,6 +6669,8 @@ export interface components {
         /**
          * @description A column that a migration adds, renames or retypes, found by parsing `up` (nothing runs
          *     before the approval), with the author's class. Names and classes only, never values.
+         *     A column that is there already and that `up` only names with `IF NOT EXISTS` does not
+         *     change, so it is not listed and gets no class.
          */
         PlannedColumn: components["schemas"]["ColumnRef"] & {
             /** @enum {string} */
@@ -7135,6 +7148,17 @@ export interface components {
              * @default false
              */
             force: boolean;
+            /**
+             * @description People only: the class the person confirms for each column that the publish's
+             *     migrations add, rename or retype. Give a class for every such column, or an empty
+             *     list to get them (`409 conflict`, hint `classes_needed`,
+             *     `error.details.planned_columns`). An agent leaves this out: a person decides the
+             *     classes with its approval.
+             */
+            classes?: (components["schemas"]["ColumnRef"] & {
+                database_id: components["schemas"]["Uuid"];
+                class: components["schemas"]["DataClass"];
+            })[];
         };
         AppApproval: {
             id: components["schemas"]["Uuid"];
@@ -7147,6 +7171,24 @@ export interface components {
                 bindings_removed: string[];
                 roles_added: string[];
                 roles_removed: string[];
+                /** @description The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change. */
+                roles_changed?: {
+                    role: string;
+                    /** @description Everybody who may open the app and has no other role gets this role. */
+                    default: components["schemas"]["FlagChange"];
+                    /** @description Holders of this role give and take away every role of the app. */
+                    grants_roles: components["schemas"]["FlagChange"];
+                }[];
+                /** @description The runtime changes (`static` to `node22`, or back); `null` when it does not. */
+                runtime?: {
+                    from: string;
+                    to: string;
+                } | null;
+                /** @description The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder. */
+                source?: {
+                    from: components["schemas"]["Uuid"];
+                    to: components["schemas"]["Uuid"];
+                } | null;
                 secrets_missing: components["schemas"]["AppSecretName"][];
                 migrations: components["schemas"]["AppMigrationRun"][];
                 /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
@@ -7175,6 +7217,10 @@ export interface components {
             review_url: string;
             expires_at: components["schemas"]["Timestamp"];
             created_at: components["schemas"]["Timestamp"];
+        };
+        FlagChange: {
+            from: boolean;
+            to: boolean;
         };
         AppApprovalRequired: {
             approval: components["schemas"]["AppApproval"];

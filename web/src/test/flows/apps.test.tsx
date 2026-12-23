@@ -360,6 +360,32 @@ describe('apps (card UI-APPS)', () => {
     expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
   })
 
+  it('asks who can see the new columns before a version with migrations goes live (DATABASES-1)', async () => {
+    const s = appState(appIds.app)
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    preview.manifest = { ...preview.manifest, migrations: { garden: 'migrations' } }
+    s.newColumns = [
+      { database_id: appIds.site, schema: 'public', table: 'signups', column: 'email', change: 'added', type: 'text', suggested_class: 'normal' },
+    ]
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    // Nothing is live yet: the server named the column, and the suggestion is only filled in.
+    const col = await within(d).findByRole('group', { name: 'signups.email' })
+    expect(within(col).getByRole('radio', { name: 'Normal' })).toBeChecked()
+    expect(within(col).getByText('Agents will see the real values of email.')).toBeInTheDocument()
+    await user.click(within(col).getByRole('radio', { name: 'Personal' }))
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
+    const bodies = seen.filter((r) => r.method === 'POST' && r.path.endsWith('/publish')).map((r) => r.body)
+    expect(bodies).toMatchObject([
+      { classes: [] },
+      { classes: [{ database_id: appIds.site, schema: 'public', table: 'signups', column: 'email', class: 'personal' }] },
+    ])
+  })
+
   it('keeps Publish off while the preview\'s app.yaml is not read', async () => {
     appState(appIds.app).deployments.find((d) => d.id === appIds.preview)!.manifest = null
     const { user } = renderApp(app)

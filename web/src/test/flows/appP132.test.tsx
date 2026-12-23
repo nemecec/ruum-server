@@ -98,6 +98,32 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(decision?.body).toMatchObject({ decision: 'approve', telemetry_fields: [{ field: 'api_token', kind: 'log_field', class: 'secret' }] })
   })
 
+  it('says that a role gets new powers and that the runtime changes, never "Only the code is new" (WEB-1)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.roles_changed = [
+      { role: 'admin', default: { from: false, to: true }, grants_roles: { from: true, to: true } },
+      { role: 'member', default: { from: true, to: false }, grants_roles: { from: false, to: true } },
+    ]
+    approval.changes.runtime = { from: 'static', to: 'node22' }
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('admin becomes the role of everyone who can use the app.')).toBeInTheDocument()
+    expect(within(d).getByText('member can give and take away every app role.')).toBeInTheDocument()
+    expect(within(d).getByText('Runs as: node22, not static')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('does not claim that nothing changes when the request does not say (an older server)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    delete approval.changes.roles_changed
+    delete approval.changes.runtime
+    delete approval.changes.source
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
   it('hides Approve and Deny when the signed-in person cannot decide', async () => {
     const approval = addMockAppApproval(appIds.app, {
       requested_by: {

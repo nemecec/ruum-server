@@ -6,6 +6,10 @@
 //! during the grace time (`RUUM_SHUTDOWN_GRACE_SECONDS`, default 35: longer than the longest
 //! long poll, 30 seconds). Connections still open at the end of the grace time are closed when
 //! the process exits; clients retry against another replica.
+//!
+//! Work that goes on without its request (a publish, the stages of a preview; card PUBLISH-2)
+//! gets the same grace time ([`with_work`]). What does not end in it is put right by the
+//! preview sweeper of another server.
 
 use std::future::Future;
 use std::time::Duration;
@@ -69,10 +73,22 @@ pub async fn signal() {
 pub enum Drained {
     /// The servers ended by themselves, without a stop.
     Ended,
-    /// After the stop, every open connection finished within the grace time.
+    /// After the stop, every open connection (and the work behind it) finished within the grace
+    /// time.
     Clean,
-    /// The grace time ran out with connections still open.
+    /// The grace time ran out with connections still open or work still running.
     TimedOut,
+}
+
+/// `servers`, then `idle`: the listeners have ended only once the work that they left behind has.
+pub async fn with_work<S, W>(servers: S, idle: W) -> std::io::Result<()>
+where
+    S: Future<Output = std::io::Result<()>>,
+    W: Future<Output = ()>,
+{
+    servers.await?;
+    idle.await;
+    Ok(())
 }
 
 /// Runs `servers` (all listeners, each with a graceful shutdown on `stop`) until they end. Once
@@ -158,6 +174,29 @@ mod tests {
         handle.stop();
         assert_eq!(drained.await.unwrap().unwrap(), Drained::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The drain waits for work without a connection, and for at most the grace time.
+    #[tokio::test]
+    async fn work_without_a_connection_is_waited_for() {
+        for (work, want) in [(100, Drained::Clean), (30_000, Drained::TimedOut)] {
+            let (handle, stop) = stop_pair();
+            let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (stopped, seen) = (stop.clone().stopped(), ended.clone());
+            let servers = async move {
+                stopped.await;
+                Ok(())
+            };
+            let idle = async move {
+                tokio::time::sleep(Duration::from_millis(work)).await;
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            };
+            handle.stop();
+            let got = drain(with_work(servers, idle), stop, Duration::from_millis(500)).await;
+            let clean = want == Drained::Clean;
+            assert_eq!(got.unwrap(), want);
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), clean);
+        }
     }
 
     /// Without a stop, the result of the servers passes through.

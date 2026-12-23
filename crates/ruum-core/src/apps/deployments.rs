@@ -78,7 +78,9 @@
 //! keeps serving. Publishing the deployment that is live already changes nothing (`200`), except
 //! that a person's publish grants the live bindings again after a restore of the app (card
 //! B-1). The
-//! hooks, the switch and the repair after a failed switch run under the app's live switch (a
+//! hooks, the switch and the repair after a failed switch run in a task of their own ([`runs`]:
+//! a caller that goes away does not stop them, and the sweeper repairs what a stopped server
+//! left) under the app's live switch (a
 //! lock of the process and of the store), so two publishes of one app take turns; a publish
 //! that waited and finds another live deployment answers `409 conflict`.
 //!
@@ -106,6 +108,7 @@
 mod migrations_tests;
 pub mod node22;
 pub mod preview_migrations;
+pub mod runs;
 mod source;
 mod stages;
 #[cfg(test)]
@@ -217,7 +220,7 @@ type LockMap =
     std::collections::HashMap<(TenantId, NodeId), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 impl LiveLocks {
-    fn of(&self, tenant: TenantId, app: NodeId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn of(&self, tenant: TenantId, app: NodeId) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, l| l.strong_count() > 0);
         if let Some(l) = locks.get(&(tenant, app)).and_then(std::sync::Weak::upgrade) {
@@ -234,6 +237,23 @@ impl LiveLocks {
 pub(crate) struct LiveSwitch {
     _store: store::LiveSwitchLock,
     _local: tokio::sync::OwnedMutexGuard<()>,
+}
+
+fn app_in_trash() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Conflict, "the app is in the trash")
+            .with_hint("restore the app first (restoreNode)"),
+    )
+}
+
+fn app_was_in_trash() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the app was in the trash while this publish waited",
+        )
+        .with_hint("publish again"),
+    )
 }
 
 pub(crate) fn live_switch_busy() -> Error {
@@ -367,6 +387,11 @@ pub struct PublishDeployment {
     pub approval_id: Option<Uuid>,
     #[serde(default)]
     pub force: bool,
+    /// The classes a person confirms for the columns that the publish's migrations add, rename
+    /// or retype (card PUBLISH-2, DATABASES-1). Given, they must cover every such column;
+    /// missing, nothing is confirmed.
+    #[serde(default)]
+    pub classes: Option<Vec<super::approvals::ClassItem>>,
 }
 
 /// The answer of `publishAppDeployment`.
@@ -700,10 +725,7 @@ impl AppService {
         let node = self.app_node(ctx, app).await?;
         authz::require(&*self.deps.authz, &*self.deps.nodes, ctx, app, Role::Edit).await?;
         if node.trashed_at.is_some() {
-            return Err(Error::Api(
-                ApiError::new(ErrorCode::Conflict, "the app is in the trash")
-                    .with_hint("restore the app first (restoreNode)"),
-            ));
+            return Err(app_in_trash());
         }
         let row = self
             .deps
@@ -719,6 +741,45 @@ impl AppService {
         Ok((node, row))
     }
 
+    /// Refuses an app that went to the trash while the caller waited for its live switch. The trash
+    /// hook ends the grants under the same switch, so either it sees what the caller wrote or
+    /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since
+    /// `seen`, the last trash when the publish was asked for: a restore gives no access back, and
+    /// neither does a publish from before the trash.
+    pub(super) async fn refuse_trashed(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        seen: i64,
+    ) -> Result<()> {
+        let ctx = super::bindings::app_ctx(tenant, app);
+        let now = self.deps.nodes.is_trashed(&ctx, app).await?;
+        let trashed = now || self.deps.typed.last_trash(tenant, app).await? > seen;
+        if trashed {
+            return Err(if now {
+                app_in_trash()
+            } else {
+                app_was_in_trash()
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuses an approval that a person gave before the app went to the trash.
+    pub(super) async fn refuse_old_decision(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        decided_at: Option<time::OffsetDateTime>,
+    ) -> Result<()> {
+        match decided_at {
+            Some(at) if self.deps.typed.trashed_since(tenant, app, at).await? => {
+                Err(app_was_in_trash())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `createAppDeployment`: a preview (see the module docs).
     pub async fn create_deployment(
         self: &Arc<Self>,
@@ -727,6 +788,7 @@ impl AppService {
         req: CreateDeployment,
     ) -> Result<AppDeployment> {
         let (node, _) = self.editable_app(ctx, app).await?;
+        let trash_seq = self.deps.typed.last_trash(ctx.tenant, app).await?;
         // The shape of the request, before anything is read.
         if req.source.kind != "file" && req.source.kind != "folder" {
             return Err(validation(
@@ -924,6 +986,14 @@ impl AppService {
         let view = deployment_view(&row, &urls, true);
         let me = self.clone();
         let ctx = ctx.clone();
+        // While they run, this server renews the lease that the row began with (card PUBLISH-2).
+        let lease = runs::PreviewLease::start(
+            self.deps.store.clone(),
+            ctx.tenant,
+            row.id,
+            self.lease_times(),
+        );
+        let working = self.background.begin();
         let run = stages::Run {
             id: row.id,
             app,
@@ -932,19 +1002,35 @@ impl AppService {
             stages,
             slot: Some(slot),
             bindings: has_bindings,
+            trash_seq,
             migrations,
             // The builder reads the archive as uploaded (card I6-13).
             archive: server.then(|| archive_bytes.clone()),
         };
         // The stages read what the request wrote (the freshness floor of the request).
         tokio::spawn(crate::authz::in_current_request(async move {
-            me.run_stages(ctx, run).await
+            let _working = working;
+            me.run_stages(ctx, run, lease).await
         }));
         Ok(view)
     }
 
-    /// `publishAppDeployment` (see the module docs).
+    /// `publishAppDeployment` (see the module docs), in a task of its own: a caller that goes
+    /// away does not stop it half way ([`runs`]).
     pub async fn publish_deployment(
+        self: &Arc<Self>,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Uuid,
+        req: PublishDeployment,
+        public_url: &str,
+    ) -> Result<Published> {
+        let (me, ctx, url) = (self.clone(), ctx.clone(), public_url.to_string());
+        self.to_its_end(async move { me.publish_here(&ctx, app, deployment, req, &url).await })
+            .await
+    }
+
+    async fn publish_here(
         &self,
         ctx: &Context,
         app: NodeId,
@@ -953,6 +1039,13 @@ impl AppService {
         public_url: &str,
     ) -> Result<Published> {
         let (node, row) = self.editable_app(ctx, app).await?;
+        // Classes are a person's word (design 8.5); an agent's are decided with its approval.
+        if req.classes.is_some() && !ctx.actor.is_user() {
+            return Err(validation(
+                "only a person confirms column classes; leave classes out",
+                "/classes",
+            ));
+        }
         let dep = self
             .deps
             .store
@@ -984,6 +1077,7 @@ impl AppService {
                 && let Some(m) = dep.manifest.as_ref()
                 && !self.live_bindings_complete(ctx.tenant, app, m).await?
             {
+                let seen = self.deps.typed.last_trash(ctx.tenant, app).await?;
                 let _switch = self.lock_live_switch(ctx.tenant, app).await?;
                 // A release that ran while this one waited (Kimi re-check of the run 13 B-1
                 // fixes): this deployment is no longer live, and syncing its manifest would
@@ -997,9 +1091,11 @@ impl AppService {
                 if current.live_deployment_id != Some(dep.id) {
                     return Err(store::live_changed());
                 }
+                self.refuse_trashed(ctx.tenant, app, seen).await?;
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
-                    self.sync_live_bindings(ctx, app, dep.id, &planned).await?;
+                    self.sync_live_bindings(ctx, app, dep.id, &planned, None)
+                        .await?;
                 }
             }
             return Ok(Published::Live(Box::new(deployment_view(
@@ -1053,7 +1149,16 @@ impl AppService {
             ReleaseKind::Publish => None,
         };
         let released = self
-            .go_live(ctx, &row, &dep, kind, restored_from, None, req.force)
+            .go_live(
+                ctx,
+                &row,
+                &dep,
+                kind,
+                restored_from,
+                None,
+                req.force,
+                req.classes.as_deref(),
+            )
             .await?;
         Ok(Published::Live(Box::new(deployment_view(
             &released.deployment,
@@ -1062,8 +1167,20 @@ impl AppService {
         ))))
     }
 
-    /// The app branch of `restoreVersion` (see the module docs).
+    /// The app branch of `restoreVersion` (see the module docs), in a task of its own as
+    /// [`Self::publish_deployment`].
     pub async fn restore_version(
+        self: &Arc<Self>,
+        ctx: &Context,
+        app: NodeId,
+        version: VersionId,
+    ) -> Result<Written<Version>> {
+        let (me, ctx) = (self.clone(), ctx.clone());
+        self.to_its_end(async move { me.restore_here(&ctx, app, version).await })
+            .await
+    }
+
+    async fn restore_here(
         &self,
         ctx: &Context,
         app: NodeId,
@@ -1117,6 +1234,7 @@ impl AppService {
                 Some(version),
                 None,
                 false,
+                None,
             )
             .await?;
         Ok(Written {
@@ -1268,6 +1386,7 @@ impl AppService {
     /// Makes `dep` (a ready preview or an older live deployment) live as a new deployment.
     /// `approval` is the approval an agent's publish took (card W-3b): its bindings are compared
     /// with this release's plan under the live switch, and its ID is recorded on the release.
+    /// `classes`: what a person confirms with the publish ([`PublishDeployment::classes`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn go_live(
         &self,
@@ -1278,9 +1397,20 @@ impl AppService {
         restored_from: Option<VersionId>,
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
+        classes: Option<&[super::approvals::ClassItem]>,
     ) -> Result<store::Released> {
-        self.go_live_as(ctx, app, dep, kind, restored_from, approval, force, None)
-            .await
+        self.release_as(
+            ctx,
+            app,
+            dep,
+            kind,
+            restored_from,
+            approval,
+            force,
+            None,
+            classes,
+        )
+        .await
     }
 
     /// [`Self::go_live`], also for the automatic rollback (card W-3c, `auto` set): then `ctx`
@@ -1300,6 +1430,39 @@ impl AppService {
         force: bool,
         auto: Option<store::RollbackDetails>,
     ) -> Result<store::Released> {
+        self.release_as(
+            ctx,
+            app,
+            dep,
+            kind,
+            restored_from,
+            approval,
+            force,
+            auto,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_as(
+        &self,
+        ctx: &Context,
+        app: &store::AppRow,
+        dep: &DeploymentRow,
+        kind: ReleaseKind,
+        restored_from: Option<VersionId>,
+        approval: Option<super::approvals::ApprovedRelease<'_>>,
+        force: bool,
+        auto: Option<store::RollbackDetails>,
+        classes: Option<&[super::approvals::ClassItem]>,
+    ) -> Result<store::Released> {
+        // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
+        // that shuts down waits for it too (card PUBLISH-2).
+        let _working = self.background.begin();
+        let seen = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
+        self.refuse_old_decision(ctx.tenant, app.node_id, approval.and_then(|a| a.decided_at))
+            .await?;
         let manifest = dep
             .manifest
             .clone()
@@ -1365,6 +1528,18 @@ impl AppService {
                 approval.and_then(|a| a.migrations),
             )
             .await?;
+        // The classes a person confirms (DATABASES-1): every new column is named, or nothing
+        // runs and the answer lists them.
+        let chosen = self
+            .person_classes(
+                ctx,
+                &planned_migrations,
+                &planned,
+                &allowed_migrations,
+                classes,
+            )
+            .await?;
+        let decided = approval.and_then(|a| a.migrations).or(chosen.as_ref());
         // Held until this function returns: the hooks, the release and the repair.
         let _switch = self.lock_live_switch(ctx.tenant, app.node_id).await?;
         // A switch that ran while this one waited: no hook runs for a release that would fail.
@@ -1377,6 +1552,7 @@ impl AppService {
         if current.live_deployment_id != app.live_deployment_id {
             return Err(store::live_changed());
         }
+        self.refuse_trashed(ctx.tenant, app.node_id, seen).await?;
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
@@ -1396,6 +1572,9 @@ impl AppService {
             None => None,
         };
         let id = Uuid::now_v7();
+        // Every write of this release to the live side needs its record (card PUBLISH-2).
+        let run = store::RunFence::of_release(id);
+        let guard = runs::RunGuard::new(self.deps.store.clone(), ctx.tenant, run);
         // The new live deployment serves the same files: a copy of the index. The old live
         // deployment keeps serving until the store switches.
         // Under the tenant's site lock (shared): the garbage collection never deletes a file
@@ -1419,6 +1598,8 @@ impl AppService {
         };
         let mut auto = auto;
         let mut held = None;
+        // Set before the record of the release is written.
+        let mut begun: Option<Vec<store::RunMigration>> = None;
         let mut renewal = None;
         let mut migration_rollbacks = Vec::new();
         // An automatic release has a time limit up to its final write (Kimi round 13, finding
@@ -1471,6 +1652,46 @@ impl AppService {
                         self.auto_release_timeout(),
                     ));
                 }
+                // From here on the live side changes. The record lets the sweeper put it right when
+                // this server stops before the end (card PUBLISH-2).
+                let regrant_live = match (app.live_deployment_id, before.as_ref()) {
+                    (Some(live), Some(manifest)) => self
+                        .live_bindings_complete(ctx.tenant, app.node_id, manifest)
+                        .await?
+                        .then_some(live),
+                    _ => None,
+                };
+                let targets = store::RunTargets {
+                    release: planned.iter().map(|r| (r.name.clone(), r.target)).collect(),
+                    live: match regrant_live {
+                        Some(_) => self.live_targets(ctx.tenant, app.node_id).await?,
+                        None => Default::default(),
+                    },
+                };
+                let migrations = allowed_migrations
+                    .iter()
+                    .flat_map(|(db, names)| {
+                        names.iter().map(|name| store::RunMigration {
+                            database_id: *db,
+                            name: name.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                begun = Some(migrations.clone());
+                self.deps
+                    .store
+                    .begin_release_run(
+                        ctx,
+                        store::NewReleaseRun {
+                            app_node_id: app.node_id,
+                            deployment_id: id,
+                            regrant_live,
+                            migrations,
+                            targets,
+                            trash_seq: seen,
+                        },
+                    )
+                    .await?;
                 // Card W-4: the generated secrets follow the options of the new manifest (no value
                 // changes), under the switch that rotations take too. A failure stops the release;
                 // a release that fails after this puts the options of the live manifest back below,
@@ -1595,10 +1816,10 @@ impl AppService {
                     .run_live_migrations(
                         ctx,
                         app.node_id,
-                        id,
+                        &guard,
                         &planned,
                         &planned_migrations,
-                        approval.and_then(|a| a.migrations),
+                        decided,
                         &allowed_migrations,
                         &mut migration_rollbacks,
                     )
@@ -1616,7 +1837,7 @@ impl AppService {
                 // The live grants that this release drops end before it commits (Kimi run 13
                 // B-1, finding 1): a failure here stops the release, so no committed release
                 // leaves a dropped grant active.
-                self.revoke_unplanned_live(ctx, app.node_id, &planned)
+                self.revoke_unplanned_live(ctx, app.node_id, &planned, run)
                     .await?;
                 Ok::<_, Error>(live_migs)
             };
@@ -1659,7 +1880,7 @@ impl AppService {
             };
             self.deps
                 .store
-                .release(
+                .release_of_run(
                     ctx,
                     d,
                     Release {
@@ -1671,6 +1892,7 @@ impl AppService {
                         migrations_applied: live_migs.applied_count,
                         rollback: auto,
                     },
+                    Some(run),
                 )
                 .await
         }
@@ -1682,11 +1904,13 @@ impl AppService {
                 // grants ended before the release. A failure here can only leave a grant
                 // missing (fail closed) or a row whose tuple stays implied; a person's publish
                 // of the live deployment sets both right ([`Self::live_bindings_complete`]),
-                // and the repair pass ends a row the live manifest does not plan. It is logged.
-                if let Err(e) = self
-                    .sync_live_bindings(ctx, app.node_id, r.deployment.id, &planned)
-                    .await
-                {
+                // and the repair pass ends a row the live manifest does not plan. It is logged,
+                // and the record of the release stays, so the sweeper tries again (card
+                // PUBLISH-2).
+                let synced = self
+                    .sync_live_bindings(ctx, app.node_id, r.deployment.id, &planned, Some(run))
+                    .await;
+                if let Err(e) = &synced {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the live bindings of a release could not be written");
                 }
@@ -1698,6 +1922,15 @@ impl AppService {
                 {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the secret schedules of a release could not be ended");
+                }
+                // After the last step that the sweeper would repeat. Only this release's record:
+                // an earlier one that was cut off may still have migrations to tell about, and
+                // the sweeper gives nothing back for it now.
+                if synced.is_ok() {
+                    self.end_release_run(ctx, app.node_id, run).await;
+                } else if !guard.holds().await {
+                    self.leave_to_the_sweeper(ctx, app.node_id, Uuid::now_v7(), Vec::new())
+                        .await;
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
                 // may make the app public and a person made the deployment and wrote its
@@ -1737,6 +1970,25 @@ impl AppService {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the claim of an automatic rollback watch could not be handed back");
                 }
+                // Another server took this release over, or a newer one came (card PUBLISH-2): the
+                // app serves and writes since, so no database goes back and nothing is repaired
+                // here. Also when nobody can tell: then the record is still there.
+                let recorded = begun.is_some();
+                let mut held_run = None;
+                if let Some(migrations) = begun {
+                    // Held until the databases are back: nobody takes the release over meanwhile.
+                    held_run = guard.hold().await;
+                    if held_run.is_none() {
+                        self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
+                            .await;
+                        if index.is_some()
+                            && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
+                        {
+                            tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
+                        }
+                        return Err(e);
+                    }
+                }
                 // Restore the live databases whose migrations ran before this release failed
                 // (the hooks, the release write): the answer tells how (`details.rollback`).
                 let report = self
@@ -1749,17 +2001,39 @@ impl AppService {
                         migration_rollbacks,
                     )
                     .await;
+                drop(held_run);
                 let e = preview_migrations::with_rollback(e, report);
                 // The hooks may have run for a switch that did not happen (card B-2).
-                self.repair_after_failed_switch(ctx.tenant, app.node_id)
+                // With wrong flags or secret options the record stays, and the sweeper tries
+                // again.
+                let mut repaired = self
+                    .repair_after_failed_switch(ctx.tenant, app.node_id)
                     .await;
                 // Card W-4: the generated secrets follow the live manifest's options again. A
-                // failure here is logged; a due rotation applies the live options itself.
+                // failure here is logged; the sweeper tries again, and a due rotation applies the
+                // live options itself.
                 if let Some(live) = before.as_ref()
                     && let Err(r) = self.follow_live_secrets(ctx, app.node_id, live, true).await
                 {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the secret options of the live release could not be put back");
+                    repaired = false;
+                }
+                // The live grants that this release ended come back, as after a cut. When that
+                // fails, the record stays too.
+                if repaired
+                    && recorded
+                    && let Err(r) = self.give_back_after_failure(ctx.tenant, run).await
+                {
+                    tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
+                        "the live grants that a failed release ended could not be given back; the sweeper tries again");
+                    repaired = false;
+                }
+                if repaired && recorded {
+                    self.end_release_run(ctx, app.node_id, run).await;
+                } else if recorded && !guard.holds().await {
+                    self.leave_to_the_sweeper(ctx, app.node_id, Uuid::now_v7(), Vec::new())
+                        .await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
@@ -1768,6 +2042,31 @@ impl AppService {
                     tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
                 }
                 Err(e)
+            }
+        }
+    }
+
+    /// Ends the record of a release after its last write. When it is not the release's own any more,
+    /// the sweeper looks at the app again. A record that stays by a failure costs one needless
+    /// repair.
+    async fn end_release_run(&self, ctx: &Context, app: NodeId, run: store::RunFence) {
+        let ended = self
+            .deps
+            .store
+            .end_release_run(ctx.tenant, app, Some(run))
+            .await;
+        match ended {
+            Ok(true) => {}
+            Ok(false) => {
+                self.leave_to_the_sweeper(ctx, app, Uuid::now_v7(), Vec::new())
+                    .await;
+            }
+            // It may be gone already, with a later repair or release: so ask for one more.
+            Err(e) => {
+                tracing::warn!(tenant = %ctx.tenant, %app, error = %e,
+                    "could not end the record of a release; the sweeper will");
+                self.leave_to_the_sweeper(ctx, app, run.deployment, Vec::new())
+                    .await;
             }
         }
     }
@@ -1806,37 +2105,58 @@ impl AppService {
         Ok(approval_json(&row, public_url))
     }
 
-    /// Ends the expired previews of every tenant and deletes their site indexes (the
-    /// sweeper). Returns how many ended. A platform job: no journal entry, the state change is
-    /// the platform's (the app's actor, review R14).
+    /// What ends with previews that expired or were interrupted: their site indexes, their
+    /// bindings and the secrets that only they declared.
+    async fn after_previews_ended(&self, ended: &[store::ExpiredPreview]) {
+        for p in ended {
+            if let Err(e) = self.deps.sites.delete_index(p.tenant_id, p.id).await {
+                tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
+                    "could not delete the site index of an ended preview");
+            }
+            // An ended preview's bindings end (card B-1; the repair pass catches up).
+            if let Err(e) = self
+                .end_preview_bindings(p.tenant_id, Some(p.app_node_id))
+                .await
+            {
+                tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
+                    "could not end the bindings of an ended preview");
+            }
+        }
+        // Card W-4: the stored secrets that only ended previews declared go, so they hold
+        // no place of the app's limit (Kimi re-check r1 of W-4, finding 3).
+        let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
+            ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
+        for (tenant, app) in apps {
+            if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
+                tracing::warn!(%tenant, app = %app, error = %e,
+                    "could not drop the unused secrets of an app after its previews ended");
+            }
+        }
+    }
+
+    /// Ends the expired previews of every tenant, and the ones whose server stopped while their
+    /// stages ran, and deletes their site indexes (the sweeper). Returns how many ended. A
+    /// platform job: an expiry has no journal entry, the state change is the platform's (the
+    /// app's actor, review R14). It also puts the apps right whose release was cut off
+    /// ([`Self::finish_cut_releases`]).
     pub async fn sweep_previews(&self) -> Result<usize> {
+        let Some(_round) = self.background.begin_round() else {
+            return Ok(0);
+        };
         let mut total = 0;
+        match self.end_interrupted_previews().await {
+            Ok(ended) => {
+                self.after_previews_ended(&ended).await;
+                total += ended.len();
+            }
+            Err(e) => tracing::warn!(error = %e, "the sweep of interrupted previews failed"),
+        }
+        if let Err(e) = self.finish_cut_releases().await {
+            tracing::warn!(error = %e, "the repair of releases that were cut off failed");
+        }
         loop {
             let ended = self.deps.store.expire_previews(crate::now(), 500).await?;
-            for p in &ended {
-                if let Err(e) = self.deps.sites.delete_index(p.tenant_id, p.id).await {
-                    tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
-                        "could not delete the site index of an expired preview");
-                }
-                // An expired preview's bindings end (card B-1; the repair pass catches up).
-                if let Err(e) = self
-                    .end_preview_bindings(p.tenant_id, Some(p.app_node_id))
-                    .await
-                {
-                    tracing::warn!(tenant = %p.tenant_id, deployment = %p.id, error = %e,
-                        "could not end the bindings of an expired preview");
-                }
-            }
-            // Card W-4: the stored secrets that only ended previews declared go, so they hold
-            // no place of the app's limit (Kimi re-check r1 of W-4, finding 3).
-            let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
-                ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
-            for (tenant, app) in apps {
-                if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
-                    tracing::warn!(%tenant, app = %app, error = %e,
-                        "could not drop the unused secrets of an app after its previews ended");
-                }
-            }
+            self.after_previews_ended(&ended).await;
             total += ended.len();
             if ended.len() < 500 {
                 break;

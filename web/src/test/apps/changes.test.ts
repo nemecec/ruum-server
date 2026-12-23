@@ -3,8 +3,8 @@
 // where the live version binds the database itself.
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
-import type { Deployment } from '../../pages/apps/api'
-import { deploymentChanges } from '../../pages/apps/changes'
+import type { AppApproval, Deployment } from '../../pages/apps/api'
+import { approvalPowerChanges, deploymentChanges } from '../../pages/apps/changes'
 
 const actor = { actor: { type: 'user', id: 'u1' }, on_behalf_of: null } as unknown as Schemas['ActorPair']
 const garden = '0190a000-0000-7000-8000-000000000d01'
@@ -78,5 +78,42 @@ describe('deploymentChanges (runtime, card APP-2)', () => {
 
   it('says nothing about the runtime before the first publish', () => {
     expect(deploymentChanges(dep({ manifest: { runtime: 'node22' }, bindings: [] }), null)).toEqual([])
+  })
+})
+
+describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'s own publish says', () => {
+  type Roles = Record<string, { default?: boolean; grants_roles?: boolean }>
+  /** `changes` of the server for these two manifests (ruum-core `roles_changed`). */
+  function requested(next: { runtime: string; roles: Roles }, live: { runtime: string; roles: Roles }): AppApproval['changes'] {
+    const flags = (r: Roles, name: string) => ({ default: r[name]?.default === true, grants_roles: r[name]?.grants_roles === true })
+    return {
+      roles_changed: Object.keys(next.roles)
+        .map((role) => ({ role, was: flags(live.roles, role), now: flags(next.roles, role) }))
+        .filter(({ was, now }) => was.default !== now.default || was.grants_roles !== now.grants_roles)
+        .map(({ role, was, now }) => ({
+          role,
+          default: { from: was.default, to: now.default },
+          grants_roles: { from: was.grants_roles, to: now.grants_roles },
+        })),
+      runtime: next.runtime === live.runtime ? null : { from: live.runtime, to: next.runtime },
+      source: null,
+    } as unknown as AppApproval['changes']
+  }
+  const live = { runtime: 'static', roles: { member: { default: true }, admin: { grants_roles: true } } as Roles }
+
+  it.each([
+    ['the default role moves', { runtime: 'static', roles: { member: {}, admin: { grants_roles: true, default: true } } }],
+    ['the power to give roles moves', { runtime: 'static', roles: { member: { default: true, grants_roles: true }, admin: {} } }],
+    ['a new role comes with a power', { runtime: 'static', roles: { ...live.roles, boss: { grants_roles: true } } }],
+    ['the runtime changes', { runtime: 'node22', roles: live.roles }],
+    ['nothing changes', live],
+  ] as [string, typeof live][])('%s', (_, next) => {
+    const person = deploymentChanges(dep({ manifest: next, bindings: [] }), dep({ environment: 'live', manifest: live, bindings: [] }))!
+    const powers = person.filter((c) => c.kind === 'runtime' || /^role\.(grants|default)/.test(c.kind))
+    expect(approvalPowerChanges(requested(next, live))).toEqual(powers)
+  })
+
+  it('says that it does not know when the request has no such fields', () => {
+    expect(approvalPowerChanges({ roles_added: [], roles_removed: [] } as unknown as AppApproval['changes'])).toBeNull()
   })
 })
