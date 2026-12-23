@@ -11,8 +11,11 @@ use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use crate::runtime::{EnvValue, InstanceId, InstanceState, InstanceStatus, WorkloadKind};
 use sqlx::Connection;
 use std::sync::Mutex;
+use tokio::sync::Notify;
 
-const LIFETIME: Duration = Duration::from_secs(8);
+/// Long enough for a slow machine: a running instance is replaced with 1/24 of it left at least,
+/// and the last password outlives a deployment.
+const LIFETIME: Duration = Duration::from_secs(20);
 
 /// Whether the connection URL logs in; a refusal is a wrong or ended password, nothing else.
 async fn logs_in(url: &str) -> bool {
@@ -34,6 +37,9 @@ struct Starts {
     /// The idle time of the next starts.
     idle: Mutex<Option<Duration>>,
     urls: Mutex<Vec<(Uuid, String)>>,
+    /// The next start stands still before its values are made: it notifies the first and waits
+    /// for the second.
+    stall: Mutex<Option<Arc<(Notify, Notify)>>>,
 }
 
 impl Starts {
@@ -59,6 +65,11 @@ fn replica(w: &World, starts: &Arc<Starts>) -> SandboxDirectory {
     let spec: SpecMaker = Arc::new(move |row| {
         let (made, starts) = (make(row), starts.clone());
         Box::pin(async move {
+            let stall = starts.stall.lock().unwrap().take();
+            if let Some(stall) = stall {
+                stall.0.notify_one();
+                stall.1.notified().await;
+            }
             let mut spec = made.await?;
             let url = spec.env.iter().find_map(|e| match &e.value {
                 EnvValue::Secret(s) if e.name.ends_with("_BINDING_DB") => {
@@ -93,6 +104,41 @@ fn url_of(id: InstanceId) -> UpstreamAnswer {
     }
 }
 
+/// Deploys the app with its database and publishes it: the query of the new live version.
+async fn release(w: &World, app: NodeId, live: NodeId) -> UpstreamQuery {
+    let yaml = format!(
+        "runtime: node22\nstart: node server.js\nbindings:\n  db:\n    \
+             node: \"node:{live}\"\n    role: edit\n"
+    );
+    let files: Vec<(&str, &[u8])> = vec![
+        ("app.yaml", yaml.as_bytes()),
+        ("server.js", b"require('http')\n"),
+    ];
+    let d = w.deploy_files(&w.a(), app, &files, Some("next")).await;
+    let d = w.settled(&w.a(), app, d.unwrap().id).await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let published =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+    let Published::Live(live) = published else {
+        panic!("an approval");
+    };
+    UpstreamQuery {
+        tenant_id: w.team.id,
+        app_id: app,
+        deployment_id: live.id,
+        environment: AppEnv::Live,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_keeps_its_database_over_sleep_a_long_run_and_a_release() {
     let Some(engine) = pg_engine().await else {
@@ -107,42 +153,11 @@ async fn an_app_keeps_its_database_over_sleep_a_long_run_and_a_release() {
     ));
     let live = w.database(w.data, "Shop").await;
     let app = w.app(w.data, "Shop app").await;
-    let release = async || {
-        let yaml = format!(
-            "runtime: node22\nstart: node server.js\nbindings:\n  db:\n    \
-             node: \"node:{live}\"\n    role: edit\n"
-        );
-        let files: Vec<(&str, &[u8])> = vec![
-            ("app.yaml", yaml.as_bytes()),
-            ("server.js", b"require('http')\n"),
-        ];
-        let d = w.deploy_files(&w.a(), app, &files, Some("next")).await;
-        let d = w.settled(&w.a(), app, d.unwrap().id).await;
-        assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
-        let published =
-            w.s.apps
-                .publish_deployment(
-                    &w.a(),
-                    app,
-                    d.id,
-                    PublishDeployment::default(),
-                    "https://ruum.test",
-                )
-                .await
-                .unwrap();
-        let Published::Live(live) = published else {
-            panic!("an approval");
-        };
-        UpstreamQuery {
-            tenant_id: w.team.id,
-            app_id: app,
-            deployment_id: live.id,
-            environment: AppEnv::Live,
-        }
-    };
+    let release = async || release(&w, app, live).await;
     let starts = Arc::new(Starts {
         idle: Mutex::new(Some(Duration::from_millis(300))),
         urls: Mutex::new(Vec::new()),
+        stall: Mutex::new(None),
     });
     let (d1, d2) = (replica(&w, &starts), replica(&w, &starts));
     let runtime = w.s.apps.deps().runtime.clone();
@@ -169,12 +184,18 @@ async fn an_app_keeps_its_database_over_sleep_a_long_run_and_a_release() {
         .expect("a login after the sleep");
 
     // A long run: replaced while its password still works, and an open session stays.
+    // (Only the sweeps here stop it, so while it runs its password must work.)
     let begun = std::time::Instant::now();
-    while starts.count() == 2 {
+    while runtime.status(w.team.id, id).await.unwrap().state == InstanceState::Running {
         assert!(logs_in(&second).await, "the running app lost its database");
-        tokio::join!(d1.sweep(), d2.sweep());
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(begun.elapsed() < LIFETIME, "never replaced");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::join!(d1.sweep(), d2.sweep());
+    }
+    // It starts again without a request.
+    while starts.count() == 2 {
+        assert!(begun.elapsed() < LIFETIME * 2, "never started again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(d2.upstream(&v1).await.unwrap(), {
         let new = d2.instance_of(&v1).unwrap();
@@ -198,4 +219,41 @@ async fn an_app_keeps_its_database_over_sleep_a_long_run_and_a_release() {
     assert!(d2.instance_of(&v2).is_some());
     assert!(logs_in(&new).await);
     assert_eq!(starts.count(), 4);
+}
+
+/// Kimi review 2, finding 3: a start stands still until another server took it over and started
+/// the app, then it goes on. It gets no password, and the running instance keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_was_taken_over_takes_no_password() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = world_on(pg_services(engine), true).await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let v1 = release(&w, app, live).await;
+    let stall = Arc::new((Notify::new(), Notify::new()));
+    let starts = Arc::new(Starts {
+        idle: Mutex::new(None),
+        urls: Mutex::new(Vec::new()),
+        stall: Mutex::new(Some(stall.clone())),
+    });
+    let slow = replica(&w, &starts).with_lease(Duration::from_millis(500));
+    let other = replica(&w, &starts);
+    let (late, id) = tokio::join!(slow.upstream(&v1), async {
+        stall.0.notified().await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let answer = other.upstream(&v1).await.unwrap();
+        let id = other.instance_of(&v1).unwrap();
+        assert_eq!(answer, url_of(id));
+        stall.1.notify_one();
+        id
+    });
+    assert_ne!(late.unwrap(), url_of(id), "the late start made nothing");
+    assert_eq!(starts.count(), 1, "the late start got a password");
+    assert!(
+        logs_in(&starts.last(v1.deployment_id)).await,
+        "the running instance lost its password"
+    );
+    assert_eq!(slow.upstream(&v1).await.unwrap(), url_of(id));
 }

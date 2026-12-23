@@ -30,12 +30,14 @@
 //!
 //! **Bounds.** A tenant has at most [`MAX_APP_ROLES_PER_TENANT`] app roles (`plan_limit_reached`
 //! beyond). With the engine's connection limit per role (5 on Postgres) a tenant holds at most
-//! 100 connections of the data cluster (for the short time of a release a binding can hold twice
-//! its share, card DB-RENEW: 200 when all of them release at once), and the engine refuses any app role over the cluster's
-//! app budget (half of `max_connections` by default), so app roles are refused before the
-//! platform's own roles run out of connections. The bound protects the platform, not the other
-//! tenants: 100 connections may be all of the app budget (100 on a cluster with
-//! `max_connections` 200), so one tenant can leave no room for another tenant's new binding
+//! 100 connections of the data cluster, and the engine refuses any app role over the cluster's
+//! app budget (half of `max_connections` by default). **Both count the first role of a binding
+//! only.** For the short time of a release a binding can hold twice its limit (card DB-RENEW,
+//! [`AppRoles::issue_credentials_for`]): 200 for a tenant, and all of `max_connections` when every
+//! app of a full cluster releases at once; no reserve for the platform's own roles is enforced
+//! then (backlog DBR-2). The bound does not protect the other tenants: 100 connections may be all
+//! of the app budget (100 on a cluster with `max_connections` 200), so one tenant can leave no
+//! room for another tenant's new binding
 //! (backlog D5-10, a per-tenant share of the budget).
 //!
 //! **The kinds table is the minimum the engine grants.** The tenant's own `owner` (its

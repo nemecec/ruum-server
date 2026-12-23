@@ -45,7 +45,8 @@
 //! the password of the older one works for [`OLD_VERSION_KEEPS`] at most (a start that cannot
 //! see to that fails and is tried again). A start asks once more whether its deployment may run
 //! while the engine lets no other password of the binding out ([`StillRuns`]), so a late start of
-//! a replaced version takes no password from anybody.
+//! a replaced version, or a start that stood still until another server took it over, takes no
+//! password from anybody.
 //!
 //! No answer, journal entry, audit entry, stage message, log line or `Debug` output holds it.
 //!
@@ -913,8 +914,8 @@ impl AppService {
     }
 }
 
-/// Whether a deployment may still get a password: the live one, or a preview that runs. A store
-/// that does not answer says no.
+/// Whether a start may still get a password: its deployment is the live one or a preview that
+/// runs, and no other server took the start over. A store that does not answer says no.
 struct StillRuns<'a> {
     store: &'a dyn AppStore,
     tenant: TenantId,
@@ -930,16 +931,24 @@ impl Fence for StillRuns<'_> {
             .store
             .get_deployment(self.tenant, self.app, self.deployment)
             .await;
-        match dep {
-            Ok(Some(d)) if d.environment == Environment::Live => {
-                match self.store.get_app(self.tenant, self.app).await {
-                    Ok(Some(a)) => a.live_deployment_id == Some(self.deployment),
-                    _ => false,
-                }
-            }
-            Ok(Some(d)) => matches!(d.state, S::Pending | S::Running | S::Ready),
-            _ => false,
-        }
+        let Ok(Some(dep)) = dep else {
+            return false;
+        };
+        let serves = match dep.environment {
+            Environment::Live => match self.store.get_app(self.tenant, self.app).await {
+                Ok(Some(a)) => a.live_deployment_id == Some(self.deployment),
+                _ => false,
+            },
+            Environment::Preview => matches!(dep.state, S::Pending | S::Running | S::Ready),
+        };
+        serves
+            && super::super::sandboxes::claim_stands(
+                self.store,
+                self.tenant,
+                self.deployment,
+                dep.environment,
+            )
+            .await
     }
 }
 

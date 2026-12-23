@@ -330,6 +330,11 @@ pub struct PostgresEngine {
     #[cfg(test)]
     pub(crate) create_pause:
         crate::lock::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Tests only: the same between the end of an app role's login and the end of its sessions,
+    /// when it goes to another holder.
+    #[cfg(test)]
+    pub(crate) empty_pause:
+        crate::lock::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// Whether a name is a neutral database name (`d_` + 16 hex).
@@ -377,6 +382,8 @@ impl PostgresEngine {
             fail_app_names: AtomicBool::new(false),
             #[cfg(test)]
             create_pause: Default::default(),
+            #[cfg(test)]
+            empty_pause: Default::default(),
         })
     }
 
