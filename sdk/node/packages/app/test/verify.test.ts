@@ -458,7 +458,8 @@ test("isOwnJob knows the scheduler's call", async () => {
 });
 
 test("isOwnJob refuses everybody else who may call the path of a job", async () => {
-  const v = verifier();
+  // The widest verifier: the default one refuses the actor of a later step before isOwnJob sees it.
+  const v = verifier({ allowUnknownActors: true });
   const others: [string, Record<string, unknown>][] = [
     ["a person", claims()],
     ["a person with every role", claims({ roles: ["admin", "app"] })],
