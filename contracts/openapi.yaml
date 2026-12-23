@@ -5217,6 +5217,17 @@ paths:
         migration approvals of its migrations (the D-2 rules, including `write_live` for an
         agent): the person decides once.
 
+        A person's publish whose migrations make, rename or retype columns confirms their
+        privacy classes only with `classes`: the classes in the headers of the migrations are
+        suggestions, whoever deployed the preview. With `classes` that miss a column nothing
+        runs, and the answer is `409 conflict`, hint `classes_needed`, with the columns in
+        `error.details.planned_columns` (as `AppApproval.changes.planned_columns`); send the call
+        again with a class for each. Without `classes` the publish goes on and the columns stay
+        unconfirmed (`personal`) until a person confirms them (`confirmColumnClasses`).
+
+        A publish goes on when the client stops waiting (a closed connection, or `408` after the
+        request limit of the server): read the app again before you repeat it.
+
         Entered secrets that the manifest lists and that have no value fail the publish (`409
         conflict`, hint `secret_missing`, with the names). The new live deployment takes traffic
         when its check passes; the old one keeps running until then. **Automatic rollback**
@@ -10403,6 +10414,8 @@ components:
       description: |
         A column that a migration adds, renames or retypes, found by parsing `up` (nothing runs
         before the approval), with the author's class. Names and classes only, never values.
+        A column that is there already and that `up` only names with `IF NOT EXISTS` does not
+        change, so it is not listed and gets no class.
       allOf:
         - $ref: '#/components/schemas/ColumnRef'
         - type: object
@@ -11200,6 +11213,25 @@ components:
           type: boolean
           default: false
           description: A rollback to a deployment older than a migration that ran since; the database stays as it is.
+        classes:
+          type: array
+          description: |
+            People only: the class the person confirms for each column that the publish's
+            migrations add, rename or retype. Give a class for every such column, or an empty
+            list to get them (`409 conflict`, hint `classes_needed`,
+            `error.details.planned_columns`). An agent leaves this out: a person decides the
+            classes with its approval.
+          maxItems: 2000
+          items:
+            allOf:
+              - $ref: '#/components/schemas/ColumnRef'
+              - type: object
+                required: [database_id, class]
+                properties:
+                  database_id:
+                    $ref: '#/components/schemas/Uuid'
+                  class:
+                    $ref: '#/components/schemas/DataClass'
     AppApproval:
       type: object
       required: [id, app_id, deployment_id, status, changes, requested_by, decided_by, decided_at, comment, review_url, expires_at, created_at]
@@ -11234,6 +11266,43 @@ components:
               type: array
               items:
                 type: string
+            roles_changed:
+              type: array
+              description: The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change.
+              items:
+                type: object
+                required: [role, default, grants_roles]
+                properties:
+                  role:
+                    type: string
+                  default:
+                    description: Everybody who may open the app and has no other role gets this role.
+                    $ref: '#/components/schemas/FlagChange'
+                  grants_roles:
+                    description: Holders of this role give and take away every role of the app.
+                    $ref: '#/components/schemas/FlagChange'
+            runtime:
+              description: The runtime changes (`static` to `node22`, or back); `null` when it does not.
+              oneOf:
+                - type: object
+                  required: [from, to]
+                  properties:
+                    from:
+                      type: string
+                    to:
+                      type: string
+                - type: 'null'
+            source:
+              description: The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder.
+              oneOf:
+                - type: object
+                  required: [from, to]
+                  properties:
+                    from:
+                      $ref: '#/components/schemas/Uuid'
+                    to:
+                      $ref: '#/components/schemas/Uuid'
+                - type: 'null'
             secrets_missing:
               type: array
               items:
@@ -11293,6 +11362,14 @@ components:
           $ref: '#/components/schemas/Timestamp'
         created_at:
           $ref: '#/components/schemas/Timestamp'
+    FlagChange:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: boolean
+        to:
+          type: boolean
     AppApprovalRequired:
       type: object
       required: [approval]

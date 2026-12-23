@@ -1594,7 +1594,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let none = std::collections::HashSet::new();
     let decided = DecidedElsewhere {
-        approval_id: Uuid::now_v7(),
+        approval_id: Some(Uuid::now_v7()),
         decided_by: w.alice,
         classes: vec![],
     };
@@ -1610,6 +1610,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &none,
                     require_manage: false,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1631,6 +1632,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &none,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1672,6 +1674,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1736,6 +1739,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1776,6 +1780,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1809,6 +1814,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -2016,7 +2022,7 @@ async fn an_approved_agent_publish_runs_the_migrations(
                 d.id,
                 PublishDeployment {
                     approval_id: Some(ap_id),
-                    force: false,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -2061,6 +2067,113 @@ async fn an_approved_agent_publish_runs_the_migrations(
         assert!(w.column(live, "plants", "id").await.confirmed.is_none());
     }
     w.branch_of(d.id, "db").await
+}
+
+/// DATABASES-1 on the memory engine: the answer that lists the columns, and that nothing runs
+/// before each has a class. The classes themselves are checked on the data cluster.
+#[tokio::test]
+async fn a_persons_publish_asks_for_the_class_of_each_new_column() {
+    let w = world().await;
+    let live = w.database(w.data, "Signups").await;
+    a_persons_publish_confirms_only_the_classes_they_choose(&w, live, false).await;
+}
+
+/// DATABASES-1: a person publishes an agent's preview. The classes in the headers are the
+/// agent's: without `classes` they stay suggestions, with an incomplete list nothing runs and the
+/// answer names the columns, and with a class for each the person's own choice is confirmed.
+/// Returns the branches of the previews.
+async fn a_persons_publish_confirms_only_the_classes_they_choose(
+    w: &World,
+    live: NodeId,
+    columns: bool,
+) -> Vec<NodeId> {
+    let app = w.app(w.data, "Signup app").await;
+    let y = yaml("db", live, "edit");
+    let agent = w.agent(Role::Edit).await;
+    let publish = |dep: Uuid, classes: Option<Value>| async move {
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                dep,
+                PublishDeployment {
+                    classes: classes.map(|c| serde_json::from_value(c).unwrap()),
+                    ..Default::default()
+                },
+                "https://ruum.test",
+            )
+            .await
+    };
+    let class = |table: &str, column: &str, class: &str| {
+        json!({ "database_id": live, "schema": "public", "table": table, "column": column,
+            "class": class })
+    };
+    let d1 = w
+        .run(&agent, app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d1.state, DeploymentState::Ready, "{:?}", d1.stages);
+    // Not every column has a class: nothing runs, and the answer lists them all.
+    for some in [json!([]), json!([class("plants", "id", "normal")])] {
+        let e = publish(d1.id, Some(some)).await.unwrap_err();
+        let (status, _, hint, details) = refusal(&e);
+        assert_eq!((status, hint.as_deref()), (409, Some("classes_needed")));
+        let listed = details["planned_columns"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{details}");
+        assert_eq!(listed[1]["column"], "name");
+        assert_eq!(listed[1]["suggested_class"], "normal");
+    }
+    // A class for a column that the publish does not make.
+    let e = publish(d1.id, Some(json!([class("plants", "email", "normal")])))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e).0, 422);
+    assert!(w.tables(live).await.is_empty(), "a refused publish ran");
+    // Without `classes` (an older client): it goes live, and nothing is confirmed.
+    assert!(matches!(
+        publish(d1.id, None).await.unwrap(),
+        Published::Live(_)
+    ));
+    assert_eq!(w.tables(live).await, ["plants"]);
+    if columns {
+        let name = w.column(live, "plants", "name").await;
+        assert!(
+            name.confirmed.is_none(),
+            "the publisher confirmed the agent's class"
+        );
+        assert_eq!(name.suggestion.map(|s| s.class), Some(DataClass::Normal));
+    }
+    // With a class for each: the person's choice, not the header's.
+    let notes = "-- ruum:classes public.notes.body=normal\n\
+                 create table notes (id integer primary key, body text)\n";
+    let d2 = w
+        .run(
+            &agent,
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_notes.sql", notes)],
+            None,
+        )
+        .await;
+    assert_eq!(d2.state, DeploymentState::Ready, "{:?}", d2.stages);
+    let chosen = json!([
+        class("notes", "id", "normal"),
+        class("notes", "body", "secret")
+    ]);
+    assert!(matches!(
+        publish(d2.id, Some(chosen)).await.unwrap(),
+        Published::Live(_)
+    ));
+    assert_eq!(w.tables(live).await, ["notes", "plants"]);
+    if columns {
+        let body = w.column(live, "notes", "body").await.confirmed.unwrap();
+        assert_eq!((body.class, body.by), (DataClass::Secret, w.alice));
+        // A column of an earlier publish is not touched.
+        assert!(w.column(live, "plants", "name").await.confirmed.is_none());
+    }
+    vec![
+        w.branch_of(d1.id, "db").await,
+        w.branch_of(d2.id, "db").await,
+    ]
 }
 
 /// Rolling back to an earlier live deployment across a release that ran migrations requires
@@ -2127,8 +2240,8 @@ async fn rollback_across_migration_requires_force() {
                 app,
                 v1_live.id,
                 PublishDeployment {
-                    approval_id: None,
                     force: true,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -2216,7 +2329,11 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
                 &c,
                 app,
                 dep,
-                PublishDeployment { approval_id, force },
+                PublishDeployment {
+                    approval_id,
+                    force,
+                    classes: None,
+                },
                 "https://ruum.test",
             )
             .await
@@ -2733,7 +2850,9 @@ async fn live_publish_migrations_and_rollback_on_the_data_cluster() {
     let mut made = a_failed_publish_leaves_live_as_it_was(&w, live).await;
     let agents_db = w.database(w.data, "Agent shop").await;
     made.push(an_approved_agent_publish_runs_the_migrations(&w, agents_db, true).await);
-    made.extend([live, agents_db]);
+    let signups = w.database(w.data, "Signups").await;
+    made.extend(a_persons_publish_confirms_only_the_classes_they_choose(&w, signups, true).await);
+    made.extend([live, agents_db, signups]);
     // Last: its hook refuses every later release of this world.
     let hooked = w.database(w.data, "Hooked shop").await;
     made.extend(a_failure_after_the_migrations_restores_live(&w, hooked).await);
@@ -3238,4 +3357,365 @@ async fn the_stage_checks_the_deployer_on_the_branch_itself() {
         .unwrap();
     assert_eq!(w.tables(branch).await, ["beds", "plants"]);
     assert!(w.tables(live).await.is_empty());
+}
+
+/// Card PUBLISH-2: a release that was cut off after its migrations ran and before it went live
+/// opens one issue of the app that names them; nothing is undone. Migrations that did not run and
+/// a release that went live open none.
+#[tokio::test]
+async fn migrations_of_a_cut_release_open_one_issue() {
+    use crate::apps::store::{NewReleaseRun, RunMigration};
+    let w = world().await;
+    let live_db = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    w.s.apps
+        .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+    let store = w.s.apps.store();
+    let issues = async || {
+        w.s.issues
+            .list(&w.s, &w.a(), Default::default())
+            .await
+            .unwrap()
+            .items
+    };
+    let run = |deployment_id: Uuid| NewReleaseRun {
+        trash_seq: 0,
+        app_node_id: app,
+        deployment_id,
+        regrant_live: None,
+        migrations: ["0001_plants", "0002_beds"]
+            .map(|name| RunMigration {
+                database_id: live_db,
+                name: name.into(),
+            })
+            .into(),
+        targets: Default::default(),
+    };
+    // Cut off before anything ran.
+    store
+        .begin_release_run(&w.a(), run(Uuid::now_v7()))
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(issues().await.is_empty());
+    // Cut off after the first one.
+    w.s.databases
+        .apply_migration(
+            &w.a(),
+            live_db,
+            crate::databases::migrations::ApplyMigration {
+                name: "0001_plants".into(),
+                up: PLANTS.into(),
+                approval_id: None,
+                data_classes: None,
+                dry_run: None,
+            },
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let cut = Uuid::now_v7();
+    // In the trash nobody is told, and the record waits for the restore (Kimi r17).
+    store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+    w.s.nodes.trash(&w.a(), app, None).await.unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert_eq!(store.release_runs(10).await.unwrap().len(), 1);
+    w.s.nodes
+        .restore(&w.a(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    assert_eq!(issues().await.len(), 1);
+    for _ in 0..2 {
+        store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+    }
+    let open = issues().await;
+    assert_eq!(open.len(), 1, "one issue per release");
+    let got = w.s.issues.get(&w.s, &w.a(), open[0].node.id).await.unwrap();
+    assert_eq!(got.content.links.app_id, Some(app));
+    let body = got.content.body;
+    assert!(body.contains("0001_plants"), "{body}");
+    assert!(!body.contains("0002_beds"), "{body}");
+    assert!(body.contains(&cut.to_string()), "{body}");
+    assert_eq!(w.tables(live_db).await, ["plants"], "nothing is undone");
+    // The release still ran and finished its second migration after that issue (Kimi r8, 3).
+    w.s.databases
+        .apply_migration(
+            &w.a(),
+            live_db,
+            crate::databases::migrations::ApplyMigration {
+                name: "0002_beds".into(),
+                up: BEDS.into(),
+                approval_id: None,
+                data_classes: None,
+                dry_run: None,
+            },
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    let open = issues().await;
+    assert_eq!(open.len(), 2);
+    let mut told = false;
+    for i in open {
+        let got = w.s.issues.get(&w.s, &w.a(), i.node.id).await.unwrap();
+        told |= got.content.body.contains("0002_beds");
+    }
+    assert!(told, "the second migration was not told");
+}
+
+/// Card PUBLISH-2 (Kimi r8, 1): another server takes a publish over while its batch runs. No further
+/// migration runs, and a batch that fails then is not restored.
+#[tokio::test]
+async fn a_batch_of_a_publish_that_was_taken_over_stops_and_restores_nothing() {
+    use crate::databases::migrations::{PublishAuth, PublishGuard, PublishMigration, PublishOf};
+    /// The answers, last one first; `true` when there are none left.
+    #[derive(Debug)]
+    struct Answers(std::sync::Mutex<Vec<bool>>);
+    #[async_trait::async_trait]
+    impl PublishGuard for Answers {
+        async fn holds(&self) -> bool {
+            self.0.lock().unwrap().pop().unwrap_or(true)
+        }
+        async fn hold(&self) -> Option<crate::databases::migrations::PublishHold> {
+            if self.holds().await {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
+    }
+    let second_ran = "0002_beds";
+    for (answers, tables, ran, restored) in [
+        // Before the second migration.
+        (vec![false, false, true], vec!["plants"], false, false),
+        // The second one fails, and then the publish is not its own any more.
+        (vec![false, true, true], vec!["plants"], true, false),
+        // Control: the batch goes back.
+        (vec![], vec![], true, true),
+    ] {
+        let w = world().await;
+        let live = w.database(w.data, "Shop").await;
+        let store = &w.s.databases.deps().store;
+        let row = store.get(w.team.id, live).await.unwrap().unwrap();
+        let batch =
+            [("0001_plants", PLANTS), (second_ran, FAILS)].map(|(name, up)| PublishMigration {
+                name: name.into(),
+                up: up.into(),
+                data_classes: Default::default(),
+            });
+        let names = batch.iter().map(|m| m.name.clone()).collect();
+        let guard = Answers(std::sync::Mutex::new(answers));
+        let e =
+            w.s.databases
+                .run_publish_batch(
+                    &w.a(),
+                    &row,
+                    &batch,
+                    false,
+                    true,
+                    None,
+                    PublishAuth {
+                        allowed_new: &names,
+                        require_manage: true,
+                        guard: Some(&guard),
+                    },
+                    PublishOf {
+                        app_id: live,
+                        deployment_id: Uuid::now_v7(),
+                    },
+                    std::time::Instant::now() + Duration::from_secs(60),
+                )
+                .await
+                .unwrap_err();
+        assert_eq!(e.index, 1);
+        assert_eq!(w.tables(live).await, tables);
+        let tried = w
+            .migrations(live)
+            .await
+            .iter()
+            .any(|m| m.name == second_ran);
+        assert_eq!(tried, ran);
+        assert_eq!(e.restore.is_some_and(|r| r.restored()), restored);
+    }
+}
+
+/// Card PUBLISH-2 (review, 2; Kimi r5, 2): a release was cut off after its migration, and before
+/// the sweeper looks another version goes live. The issue still comes, unless that version has the
+/// migration too, and not for a release that went live itself.
+#[tokio::test]
+async fn a_publish_does_not_hide_the_migrations_of_an_earlier_cut_release() {
+    use crate::apps::store::{NewReleaseRun, RunMigration};
+    for (name, with_it, went_live) in [
+        ("without", false, false),
+        ("with", true, false),
+        ("replaced", false, true),
+    ] {
+        let w = world().await;
+        w.s.apps
+            .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+        let live_db = w.database(w.data, "Shop").await;
+        let app = w.app(w.data, "Shop app").await;
+        let store = w.s.apps.store();
+        let publish = async |yaml: &str, migrations: &[(&str, &str)]| {
+            let d = w.run(&w.a(), app, yaml, migrations, None).await;
+            assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+            let done =
+                w.s.apps
+                    .publish_deployment(
+                        &w.a(),
+                        app,
+                        d.id,
+                        PublishDeployment::default(),
+                        "https://ruum.test",
+                    )
+                    .await
+                    .unwrap();
+            match done {
+                Published::Live(d) => d.id,
+                Published::ApprovalRequired(v) => panic!("an approval: {v}"),
+            }
+        };
+        let plants = [("0001_plants.sql", PLANTS)];
+        let cut = if went_live {
+            publish(&yaml("db", live_db, "edit"), &plants).await
+        } else {
+            w.s.databases
+                .apply_migration(
+                    &w.a(),
+                    live_db,
+                    crate::databases::migrations::ApplyMigration {
+                        name: "0001_plants".into(),
+                        up: PLANTS.into(),
+                        approval_id: None,
+                        data_classes: None,
+                        dry_run: None,
+                    },
+                    "https://ruum.test",
+                )
+                .await
+                .unwrap();
+            Uuid::now_v7()
+        };
+        store
+            .begin_release_run(
+                &w.a(),
+                NewReleaseRun {
+                    trash_seq: 0,
+                    app_node_id: app,
+                    deployment_id: cut,
+                    regrant_live: None,
+                    migrations: vec![RunMigration {
+                        database_id: live_db,
+                        name: "0001_plants".into(),
+                    }],
+                    targets: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        if with_it {
+            publish(&yaml("db", live_db, "edit"), &plants).await;
+        } else {
+            publish("runtime: static\n", &[]).await;
+        }
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+        let open =
+            w.s.issues
+                .list(&w.s, &w.a(), Default::default())
+                .await
+                .unwrap()
+                .items;
+        let want = usize::from(!with_it && !went_live);
+        assert_eq!(open.len(), want, "{name}");
+    }
+}
+
+/// A hook that waits once after the migrations of a release ran.
+#[derive(Default)]
+struct WaitOnce {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for WaitOnce {
+    async fn live_changed(
+        &self,
+        _: TenantId,
+        _: NodeId,
+        _: Option<&Value>,
+        _: &Value,
+        _: &crate::actor::Actor,
+    ) -> crate::error::Result<()> {
+        self.entered.notify_one();
+        self.open.notified().await;
+        Ok(())
+    }
+}
+
+/// Card PUBLISH-2 (Kimi r7, 2): a release lost its record after its migration ran, because another
+/// server took it over and finished. It does not restore the database: the live app went on
+/// writing to it. The issue names the migration.
+#[tokio::test]
+async fn a_release_that_lost_its_record_restores_no_database() {
+    let w = world().await;
+    let live_db = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    w.s.apps
+        .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+    let y = yaml("db", live_db, "edit");
+    let d = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let hook = Arc::new(WaitOnce::default());
+    w.s.apps.add_live_hook(hook.clone());
+    let (s, a) = (w.s.clone(), w.a());
+    let publish = tokio::spawn(async move {
+        s.apps
+            .publish_deployment(
+                &a,
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+    });
+    hook.entered.notified().await;
+    assert_eq!(w.tables(live_db).await, ["plants"]);
+    let store = w.s.apps.store();
+    let run = store.release_runs(10).await.unwrap().remove(0);
+    let taken = store.take_release_run(w.team.id, run.deployment_id).await;
+    let fence = taken.unwrap().unwrap().fence();
+    assert!(
+        store
+            .end_release_run(w.team.id, app, Some(fence))
+            .await
+            .unwrap()
+    );
+    hook.open.notify_one();
+    let e = publish.await.unwrap().unwrap_err();
+    assert_eq!(refusal(&e).0, 409, "{e:?}");
+    assert_eq!(
+        w.tables(live_db).await,
+        ["plants"],
+        "the database went back"
+    );
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    let open =
+        w.s.issues
+            .list(&w.s, &w.a(), Default::default())
+            .await
+            .unwrap()
+            .items;
+    assert_eq!(open.len(), 1);
 }

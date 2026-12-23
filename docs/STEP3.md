@@ -807,6 +807,72 @@ as the decider (W3B-5, a `MigrationRun` field decided elsewhere). `restoreVersio
 migration is always refused (use `publishAppDeployment` with `force`). Migration 0037
 (`app_deployments.migrations`).
 
+**A publish ends whole, a preview ends (PUBLISH-2, run 43)**: a publish and a restore of an app
+version run in a task of their own, so a closed tab or the request limit of the server (120
+seconds, `408`) ends only the wait for the answer. A server that shuts down waits for these tasks
+and for the stages of previews within its grace time. For a server that stops anyway, a release
+writes a record under the live switch before it changes the live side (`app_release_runs`,
+migration 0073) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
+start of a server) takes the live switch of each app with a record. When it gets the switch, no
+release runs, so the release was cut off. Then the sweeper does this:
+
+- It writes the role flags and the secret options of the live manifest again.
+- It gives the live grants that miss, with the rights the publisher has now. When the release did not
+  go live, it does so only if the version that was live when it began still is, and had all its
+  grants then. For an agent's publish and for an automatic rollback it gives no grants: an issue of
+  the app asks a person to publish the live version again. It grants on the nodes that the record
+  names, never on what a path of `app.yaml` names by then.
+- It never undoes a migration that the cut release committed. When the release did not go live, an
+  issue of the app names the migrations that ran or may have run (severity `critical`, one per
+  release and list). It leaves out the ones that the version which is live by then has too. A later publish
+  does not delete the record, so it does not hide the issue.
+
+A release that fails (and is not cut off) gives back the live grants that it ended in the same way,
+before it answers. When that fails, its record stays for the sweeper.
+
+An app in the trash gets nothing back; the migrations of its cut release are told
+after the restore. An app that was in the trash since the
+release began gets nothing back either, also when a server of an earlier release ran the trash hook, and a
+publish that waited meanwhile is refused (`409`). A trash ends the approvals that a person gave before it. The trash ends the grants at once, and
+again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
+the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
+
+A repair that fails is tried again in each round, until it passes or the app goes to the trash. After
+24 hours (provisional) an issue tells a person what is missing, for example because the publisher may
+not give the access any more. The record also stays until that issue is written.
+
+The live switch is a lock on a database connection, and a release does not see it when that connection
+breaks. So a record has an owner (`owner_id`): the release first, then the sweep that takes it over. The
+grants, the revocations and the switch of a release check in their own transaction that the record is
+still theirs (and lock the app's node, so a trash comes before or after the write), and a newer release
+takes the older records of its app. A release that lost its switch then
+writes nothing more after a sweep, a newer release or the trash (`409`). Migrations, role flags and
+secret options are not in one transaction with the record. So a release looks at the record before each
+migration, and locks it while it restores a database (a sweep, a newer release and the trash wait 5
+seconds and try again later). One that lost it restores no database (the live app went on writing) and repairs nothing:
+it leaves a new record, and the sweeper puts the app right.
+
+The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
+minute, for at most 2 hours; provisional). A server that cannot renew the lease stops the stages
+one minute before it runs out, and no stage begins for a preview that has ended. The sweeper ends a preview whose lease ran out as `failed`
+(reason and hint `interrupted`, the app as actor), and its grants, files, image and secrets end like
+those of an expired one. A running preview without a lease is from the release before. The sweeper only
+counts and logs those older than 2 hours, because their files would go; with
+`RUUM_APPS_END_OLD_PREVIEWS=true` it ends them too (the owner decides, off by default).
+
+**Who confirms the classes of new columns (PUBLISH-2)**: the classes in the headers of the
+migrations are suggestions in every publish, also when a person deployed the preview (that person
+may publish an agent's file). A person confirms them with `classes` in `publishAppDeployment`: the
+web dialog sends the list, and a list that misses a column answers `409`, hint `classes_needed`,
+with the columns, before anything runs. A publish without `classes` (the CLI, an older client)
+leaves the columns unconfirmed, so `personal`. A column that is there already and that a migration
+only names with `IF NOT EXISTS` is not in the list, and no decision changes its class.
+
+**What an approval says (PUBLISH-2)**: `AppApproval.changes` also has `roles_changed` (the powers
+`default` and `grants_roles` of a role, before and after), `runtime` and `source` (another folder).
+The approval is bound to them. A request that was made before the server knew these keys is stale,
+and the agent asks again.
+
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`
 and then `createAppDeployment` with `source.kind: folder`. `AppDeployment.source` names the file
@@ -853,7 +919,12 @@ internal route; a visitor is a person the workspace admitted or a partner key, a
 visitors and signed-in outsiders together are one visitor; a request with a body never counts a
 gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
-`TimedOut`) and failed health checks. The `5xx` rule needs at least 5 visitors with a server error,
+`TimedOut`; "Restart after an end" says which end is whose) and failed health checks.
+The `502` page of an instance that the platform stopped, or could not start, wake or read, is not
+counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request that finds no instance
+at a remembered address (after its second try, or at once when it has a body) is counted only when the
+core still names that address or answers `crashed` or `not_running`. An address from the core that
+is malformed is not counted, and neither is a failure that the core gives no answer about. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the
@@ -1782,7 +1853,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   see "Step 2 cards this step waits for".
 - Migrations in `app.yaml` carry their column classes (`-- ruum:classes`); the publish approval
   lists the planned columns and unconfirmed telemetry fields in one place, and the person
-  confirms both in `decideAppApproval` (`classes`, `telemetry_fields`).
+  confirms both in `decideAppApproval` (`classes`, `telemetry_fields`). In a person's own publish
+  the classes are suggestions too, confirmed with `classes` (PUBLISH-2).
 - Step 3 builds what step 5's sessions need: previews, the check result, issues and their events,
   telemetry by API and MCP, and the `RuntimeDriver` with workload kinds `service` and `job` (step
   4's builds and step 5's session sandboxes add kinds, not a trait change).
