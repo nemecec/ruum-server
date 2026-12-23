@@ -282,6 +282,8 @@ pub(crate) struct Run {
     pub slot: Option<super::DeploySlot>,
     /// The manifest has bindings: the stage `bindings` runs (card B-1).
     pub bindings: bool,
+    /// The last trash of the app when the preview was asked for (card PUBLISH-2).
+    pub trash_seq: i64,
     /// The migrations of the archive (card W-2d): the stage `migrations` runs when there are
     /// any.
     pub migrations: Vec<super::preview_migrations::PlannedMigration>,
@@ -548,12 +550,26 @@ impl AppService {
     ) -> crate::error::Result<Vec<super::super::store::BindingRow>> {
         let (me, ctx, working) = (self.clone(), ctx.clone(), self.background.begin());
         let (app, id, manifest) = (run.app, run.id, run.manifest.clone());
+        let trash_seq = run.trash_seq;
         let (answer, granted) = tokio::sync::oneshot::channel();
         tokio::spawn(crate::authz::in_current_request(async move {
             let _working = working;
             #[cfg(test)]
             super::super::bindings::database::Pause::hold(&me.pause_bindings_stage).await;
-            let r = me.bindings_stage(&ctx, app, id, &manifest).await;
+            let mut r = me.bindings_stage(&ctx, app, id, &manifest).await;
+            // After the grants: a trash that commits later has a hook that sees them. One from
+            // before ended the access of the app, and a restore does not give it back.
+            if let Ok(rows) = &r
+                && let Err(e) = me.refuse_trashed(ctx.tenant, app, trash_seq).await
+            {
+                let as_app = super::super::bindings::app_ctx(ctx.tenant, app);
+                let reason = super::super::store::RevokeReason::AppTrashed;
+                if let Err(c) = me.ends().revoke(&as_app, rows, reason).await {
+                    tracing::warn!(tenant = %ctx.tenant, deployment = %id, error = %c,
+                        "could not end the bindings of a preview whose app was in the trash; the end of the run will");
+                }
+                r = Err(e);
+            }
             if answer.send(r).is_err()
                 && let Err(e) = me.end_preview_bindings(ctx.tenant, Some(app)).await
             {

@@ -3145,6 +3145,27 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
+    async fn disown_release_runs(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        trash_seq: i64,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        wait_for_held_runs(&mut tx).await?;
+        sqlx::query(
+            "update app_release_runs set owner_id = gen_random_uuid() \
+             where tenant_id = $1 and app_node_id = $2 and trash_seq < $3",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(trash_seq)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn hold_release_run(
         &self,
         tenant: TenantId,

@@ -3368,3 +3368,39 @@ async fn a_late_trash_hook_leaves_what_a_person_gave_after_the_restore() {
     assert!(!w.sees(dep, w.docs).await);
     assert!(w.sees(app.0, w.guest_work).await, "the new access is gone");
 }
+
+/// Card PUBLISH-2 (Kimi r19, 2): the stages of a preview wait while its app goes to the trash and comes
+/// back. The preview then gets no grant, whether the trash hook came before or comes after.
+#[tokio::test]
+async fn a_preview_from_before_a_trash_gets_no_grant_after_the_restore() {
+    use crate::providers::deliveries::{Backoff, DeliveryWorker};
+    for hook_first in [true, false] {
+        let w = world().await;
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let pause = database::Pause::arm(&w.s.apps.pause_bindings_stage);
+        let yaml = named_binding("docs", w.docs);
+        let dep = w.deploy(&w.m(), app, &yaml, w.projects).await.unwrap().id;
+        soon("the stage", pause.reached.notified()).await;
+        w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+        w.s.nodes
+            .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+            .await
+            .unwrap();
+        let worker = DeliveryWorker::new(
+            w.s.typed_nodes.clone(),
+            w.s.providers.clone(),
+            Backoff::default(),
+        );
+        if hook_first {
+            worker.run_once(100).await.unwrap();
+        }
+        pause.go.notify_one();
+        let d = w.settled(&w.m(), app, dep).await;
+        assert_eq!(d.state, DeploymentState::Failed);
+        worker.run_once(100).await.unwrap();
+        assert!(!w.sees(dep, w.docs).await, "hook first: {hook_first}");
+        // A new preview gets it.
+        let next = w.ready(&w.m(), app, &yaml, w.projects).await;
+        assert!(w.sees(next, w.docs).await);
+    }
+}

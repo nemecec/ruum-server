@@ -2411,6 +2411,10 @@ impl super::provider::LifecycleHook for BindingHooks {
                 Error::Api(a) if a.code == ErrorCode::Conflict => trash_waits_for_a_release(),
                 e => e,
             })?;
+        // A release that lost its switch may still restore a database: the trash waits for that, and
+        // then it does nothing more.
+        let trash = self.typed.last_trash(tenant, app).await?;
+        self.store.disown_release_runs(tenant, app, trash).await?;
         self.end_all(tenant, app).await
     }
 

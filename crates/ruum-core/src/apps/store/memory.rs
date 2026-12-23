@@ -2191,6 +2191,20 @@ impl AppStore for MemoryAppStore {
         st.insert_release_run(ctx, run, Uuid::now_v7())
     }
 
+    async fn disown_release_runs(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        trash_seq: i64,
+    ) -> Result<()> {
+        for r in self.st().release_runs.values_mut() {
+            if (r.tenant_id, r.app_node_id) == (tenant, app) && r.trash_seq < trash_seq {
+                r.owner = Uuid::now_v7();
+            }
+        }
+        Ok(())
+    }
+
     async fn hold_release_run(
         &self,
         tenant: TenantId,

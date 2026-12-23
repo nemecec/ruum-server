@@ -3,6 +3,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="begin_release_run keeps the owners of older records"
 FILE="crates/ruum-core/src/apps/store/postgres.rs"
-PERL='s/update app_release_runs set owner_id = gen_random_uuid\(\)/update app_release_runs set owner_id = owner_id/'
+PERL='s/set owner_id = gen_random_uuid\(\)( \\\s+where tenant_id = \$1 and app_node_id = \$2\",)/set owner_id = owner_id$1/'
 TESTS="-p ruum-core --lib apps::store::conformance::tests::postgres_store_filters_by_tenant_without_rls -- --exact"
 PLACEHOLDER=0

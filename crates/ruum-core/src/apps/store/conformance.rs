@@ -4595,6 +4595,17 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     };
     let e = s.request_release_repair(&ca, nowhere).await.unwrap_err();
     assert_eq!(e.http_status(), 404);
+    // The trash takes the records from before it (their `trash_seq` is 0), and only of its app.
+    s.disown_release_runs(b, n, 5).await.unwrap();
+    s.disown_release_runs(a, NodeId::new(), 5).await.unwrap();
+    s.disown_release_runs(a, n, 0).await.unwrap();
+    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(r.clone()));
+    s.disown_release_runs(a, n, 1).await.unwrap();
+    let by_trash = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(by_trash.owner, r.owner);
+    let r = by_trash;
+    let newest = s.release_run(a, d3).await.unwrap().unwrap();
+    assert_ne!(newest.fence(), RunFence::of_release(d3));
     // A repair is asked for: a record that is there stays, but nobody who works on it ends it.
     let bare = NewReleaseRun {
         regrant_live: None,
@@ -7737,12 +7748,13 @@ pub(crate) mod tests {
         let mine = RunFence::of_release(d1);
         let held = s.hold_release_run(a, mine).await.unwrap();
         assert!(held.is_some());
-        let (take, end, begin) = tokio::join!(
+        let (disown, take, end, begin) = tokio::join!(
+            s.disown_release_runs(a, n, 1),
             s.take_release_run(a, d1),
             s.end_release_run(a, n, None),
             s.begin_release_run(&ca, run(d2)),
         );
-        assert!(take.is_err() && end.is_err() && begin.is_err());
+        assert!(disown.is_err() && take.is_err() && end.is_err() && begin.is_err());
         let still = s.release_run(a, d1).await.unwrap().unwrap();
         assert_eq!(still.fence(), mine);
         assert!(s.release_run(a, d2).await.unwrap().is_none());

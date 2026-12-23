@@ -742,7 +742,12 @@ impl AppService {
     /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since
     /// `seen`, the last trash when the publish was asked for: a restore gives no access back, and
     /// neither does a publish from before the trash.
-    async fn refuse_trashed(&self, tenant: TenantId, app: NodeId, seen: i64) -> Result<()> {
+    pub(super) async fn refuse_trashed(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        seen: i64,
+    ) -> Result<()> {
         let ctx = super::bindings::app_ctx(tenant, app);
         let now = self.deps.nodes.is_trashed(&ctx, app).await?;
         let trashed = now || self.deps.typed.last_trash(tenant, app).await? > seen;
@@ -779,6 +784,7 @@ impl AppService {
         req: CreateDeployment,
     ) -> Result<AppDeployment> {
         let (node, _) = self.editable_app(ctx, app).await?;
+        let trash_seq = self.deps.typed.last_trash(ctx.tenant, app).await?;
         // The shape of the request, before anything is read.
         if req.source.kind != "file" && req.source.kind != "folder" {
             return Err(validation(
@@ -984,6 +990,7 @@ impl AppService {
             stages,
             slot: Some(slot),
             bindings: has_bindings,
+            trash_seq,
             migrations,
             // The builder reads the archive as uploaded (card I6-13).
             archive: server.then(|| archive_bytes.clone()),

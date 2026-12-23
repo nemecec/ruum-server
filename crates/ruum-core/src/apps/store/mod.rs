@@ -2074,6 +2074,16 @@ pub trait AppStore: Send + Sync {
         run: RunFence,
     ) -> Result<Option<LiveSwitchLock>>;
 
+    /// Gives every record of `app` from before the trash `trash_seq` another owner, and waits for one
+    /// that is held ([`Self::hold_release_run`]): after this no such release writes or restores
+    /// anything. The records stay for the sweeper. For the trash hook, under the live switch.
+    async fn disown_release_runs(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        trash_seq: i64,
+    ) -> Result<()>;
+
     /// Ends the record of `run`, if that owner still has it; with `None` every record of `app`. True
     /// when it ended one.
     async fn end_release_run(
