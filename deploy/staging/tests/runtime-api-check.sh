@@ -243,28 +243,37 @@ for sup in new old; do
     reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo "visitor-env $wrong" >"$F/visitor-env"; run
     [[ $rc == 1 && "$out" == *"FAIL the app in the sandbox ruum-i-smoke-1 has not the settings of the visitor check of its live run ($wrong;"* ]] && ok "rtapi-check: a wrong value of a setting fails: $wrong ($sup supervisor)" || bad "rtapi-check wrong value $wrong ($sup supervisor): $rc $out"
   done
-  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo 'something else' >"$F/visitor-env"; run
-  [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* && "$out" != *"something else"* ]] && ok "rtapi-check: another answer about the settings fails ($sup supervisor)" || bad "rtapi-check odd env answer ($sup supervisor): $rc $out"
+  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo 'unread visitor-env' >"$F/visitor-env"; run
+  [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* ]] && ok "rtapi-check: an app whose settings cannot be read fails ($sup supervisor)" || bad "rtapi-check odd env answer ($sup supervisor): $rc $out"
 done
 reset; echo 'error: unexpected EOF' >"$F/visitor-env"; run
 [[ $rc == 2 && "$out" == *"ERROR could not look for the settings of the visitor check"* ]] && ok "rtapi-check: a lost tunnel at the settings is an ERROR line" || bad "rtapi-check env net: $rc $out"
-# The script itself, on this machine's processes (Linux only: it reads /proc).
-if [[ -r /proc/self/environ ]] && command -v node >/dev/null; then
+# The script itself, on a /proc of files: PID 1 the supervisor, 7 the app, 12 its child, 40 an orphan
+# that PID 1 took over, 100 the kubectl exec (its parent is outside: 0).
+if command -v node >/dev/null; then
   js="$(sed -n "/^JS_ENV='/,/'\$/p" "$CHECK")"; js="${js#JS_ENV=\'}"; js="${js%\'}"
-  # env_case WANT ISSUER AUDIENCE ENV
-  env_case() {
-    local got; got="$(env RUUM_ISSUER="$2" RUUM_AUDIENCE="$3" RUUM_ENV="$4" node -e "$js" https://i.test app:mine)"
-    [[ "$got" == "visitor-env $1" ]] && ok "rtapi-check: the script answers '$got' and prints no value" || bad "rtapi-check env script: '$got', want 'visitor-env $1'"
+  [[ "$js" == *'proc="/proc/"'* ]] || bad "rtapi-check env script: no /proc to replace"
+  js="${js/'proc="/proc/"'/proc=\"$TMP/proc/\"}"
+  proc_of() { # PID PARENT [NAME=VALUE...]
+    mkdir -p "$TMP/proc/$1"; printf 'Name:\tx\nPid:\t%s\nPPid:\t%s\nTracerPid:\t1\n' "$1" "$2" >"$TMP/proc/$1/status"
+    printf 'PATH=/bin\0' >"$TMP/proc/$1/environ"; [[ $# == 2 ]] || printf '%s\0' "${@:3}" >>"$TMP/proc/$1/environ"
   }
-  env_case '' https://i.test app:mine live
-  env_case RUUM_AUDIENCE https://i.test '' live
-  env_case wrong:RUUM_ISSUER https://not-for-print.test app:mine live
-  env_case wrong:RUUM_AUDIENCE,wrong:RUUM_ENV https://i.test app:mine/preview/not-for-print preview
-  # A child of the app with other values does not hide the right ones of the app, nor the other way round.
-  env RUUM_ISSUER=https://i.test RUUM_AUDIENCE=app:mine RUUM_ENV=live node -e 'setTimeout(()=>{},60000)' & right=$!
-  for _ in {1..50}; do tr '\0' '\n' <"/proc/$right/environ" 2>/dev/null | grep -qx 'RUUM_AUDIENCE=app:mine' && break; command sleep 0.1; done
-  env_case '' https://not-for-print.test app:other preview
-  kill "$right"; wait "$right" 2>/dev/null
+  right=(RUUM_ISSUER=https://i.test RUUM_AUDIENCE=app:mine RUUM_ENV=live)
+  wrong=(RUUM_ISSUER=https://not-for-print.test RUUM_AUDIENCE=app:not-for-print RUUM_ENV=preview)
+  # env_case WANT TEXT: the answer of the script. Before it: the processes of the case.
+  env_case() {
+    local got; got="$(node -e "$js" https://i.test app:mine 2>&1)"
+    [[ "$got" == "$1" ]] && ok "rtapi-check: the script answers '$got': $2" || bad "rtapi-check env script, $2: '$got', want '$1'"
+  }
+  others() { rm -rf "$TMP/proc"; mkdir -p "$TMP/proc/self"; proc_of 1 0; proc_of 12 7 "$@"; proc_of 40 1 "$@"; proc_of 100 0 "$@"; }
+  others; proc_of 7 1 "${right[@]}"; env_case 'visitor-env ' "the app has the right values"
+  others "${wrong[@]}"; proc_of 7 1 "${right[@]}"; env_case 'visitor-env ' "wrong values of other processes do not count"
+  others "${right[@]}"; proc_of 7 1 "${wrong[@]}"; env_case 'visitor-env wrong:RUUM_ISSUER,wrong:RUUM_AUDIENCE,wrong:RUUM_ENV' "right values of other processes do not hide the app's"
+  others "${right[0]}"; proc_of 7 1 "${wrong[@]}"; env_case 'visitor-env wrong:RUUM_ISSUER,wrong:RUUM_AUDIENCE,wrong:RUUM_ENV' "a process with fewer names does not hide the app's wrong ones"
+  others "${right[@]}"; proc_of 7 1; env_case 'visitor-env RUUM_ISSUER,RUUM_AUDIENCE,RUUM_ENV' "right values of other processes do not stand in for the app's"
+  others; proc_of 7 1 RUUM_ISSUER=https://i.test RUUM_AUDIENCE= RUUM_ENV=live; env_case 'visitor-env RUUM_AUDIENCE' "an empty value is none"
+  others "${right[@]}"; rm -r "$TMP/proc/40"; env_case 'unread visitor-env' "no process of the supervisor"
+  others; proc_of 7 1; rm "$TMP/proc/7/environ"; env_case 'unread visitor-env' "the app's environment cannot be read"
 fi
 
 reset; run rtdeploy-caller.team.apps.ruum.test

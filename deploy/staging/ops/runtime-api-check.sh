@@ -30,7 +30,7 @@
 #    release started may have no file: its supervisor image is not the live server's, and the line
 #    is BLOCKED, not a FAIL (the next start of the app gets the file). Only a file that is really
 #    absent counts so: a published set or a file that is not a set of public keys is a FAIL.
-#    And the settings of the visitor check (card APP-ENV): a process of that sandbox must have
+#    And the settings of the visitor check (card APP-ENV): the app's process in that sandbox must have
 #    RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV with the values of this app's live run (the core's issuer,
 #    app:<app ID>, live). Only these names are printed, never a value of the sandbox. A wrong value is a
 #    FAIL with every supervisor. A sandbox that another release started (its supervisor image is not the live server's) and
@@ -348,16 +348,19 @@ case "$keys_state" in
 esac
 
 # The settings of the visitor check (card APP-ENV). The supervisor gives them to the app's process, not
-# to the container, so the environment of a kubectl exec has none: the script looks at every process
-# whose environment it can read and takes the one with the most right values. The right values come
-# from here, never from the sandbox: the core's issuer, and the app that the platform database names
-# for the host (its live audience). It answers names only: NAME (no value) or wrong:NAME.
-JS_ENV='const fs=require("fs"),want={RUUM_ISSUER:process.argv[1],RUUM_AUDIENCE:process.argv[2],RUUM_ENV:"live"};let best=null,top=-1;
-for(const p of fs.readdirSync("/proc")){if(!/^[0-9]+$/.test(p))continue;let e="";try{e=fs.readFileSync("/proc/"+p+"/environ","utf8")}catch(x){continue}
-const v=e.split("\0"),bad=[];let score=0;for(const n in want){const s=v.find(s=>s.startsWith(n+"=")&&s.length>n.length+1);
-if(!s)bad.push(n);else if(s.slice(n.length+1)===want[n])score+=4;else{bad.push("wrong:"+n);score+=1}}
-if(score>top){top=score;best=bad}}
-console.log("visitor-env "+(best||Object.keys(want)).join(","));'
+# to the container, so the environment of a kubectl exec has none. The supervisor is PID 1 and starts one
+# process, the app, so the app is the lowest PID whose parent is 1 (a later one is an orphan that PID 1
+# took over). Only that process counts: another one with other values, or with the right ones, proves
+# nothing about the app. The right values come from here, never from the sandbox: the core's issuer, and
+# the app that the platform database names for the host (its live audience). The answer has names only: NAME
+# (no value) or wrong:NAME.
+JS_ENV='const fs=require("fs"),proc="/proc/",want={RUUM_ISSUER:process.argv[1],RUUM_AUDIENCE:process.argv[2],RUUM_ENV:"live"};
+const read=(p,f)=>{try{return fs.readFileSync(proc+p+"/"+f,"utf8")}catch(x){return ""}};
+const app=fs.readdirSync(proc).filter(p=>/^[0-9]+$/.test(p)).sort((a,b)=>a-b).find(p=>/^PPid:\s+1$/m.test(read(p,"status")));
+const env=app?read(app,"environ"):"";
+if(!env)console.log("unread visitor-env");else{const v=env.split("\0"),bad=[];
+for(const n in want){const s=v.find(s=>s.startsWith(n+"=")&&s.length>n.length+1);if(!s)bad.push(n);else if(s.slice(n.length+1)!==want[n])bad.push("wrong:"+n)}
+console.log("visitor-env "+bad.join(","))}'
 missing="$(in_sandbox node -e "$JS_ENV" "${core%/}" "app:${ids#* }")"
 if [[ "$missing" == "visitor-env " || "$missing" == "visitor-env" ]]; then
   pass "the app in the sandbox $pod has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV of this app's live run"
