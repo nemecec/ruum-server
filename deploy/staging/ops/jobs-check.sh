@@ -33,14 +33,12 @@ set -uo pipefail
 trap kread_cleanup EXIT
 HOST="${RUUM_JOBS_HOST:-}"
 # The longest wait for a due time (the job's 5 minutes and some room), then how long its runs are
-# watched (longer than WAKE_LIMIT and CONNECT_LIMIT of crates/ruum-core/src/apps/jobs/mod.rs together: 130
-# seconds), and how long after the first run at least (more than two rounds of the scheduler).
+# watched, always, and how long after the first run at least. WATCH is longer than CLAIM_LEASE,
+# WAKE_LIMIT and CONNECT_LIMIT of crates/ruum-core/src/apps/jobs/mod.rs together (280 seconds): a
+# claim whose answer got lost comes back after its lease. The platform may start a due time up to 10
+# minutes late; this check wants the run in the app within WATCH. It ends before the next due time.
 DUE_WAIT="${RUUM_JOBS_DUE_WAIT:-330}"
-RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-180}"
-# While the app has no run yet: a claim whose answer got lost comes back after CLAIM_LEASE (150
-# seconds), and its run then has the same limits. The platform may start a due time up to 10 minutes
-# late; this check wants the run in the app within these 5 minutes.
-LATE_WAIT="${RUUM_JOBS_LATE_WAIT:-300}"
+WATCH="${RUUM_JOBS_WATCH:-290}"
 AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
 POLL="${RUUM_JOBS_POLL:-5}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -215,11 +213,11 @@ if [[ "$ready" -lt 2 ]]; then
   fail "$ready runtime API pods are ready: two are needed to prove that a due time goes to one of them"; finish
 fi
 pass "$ready runtime API pods are ready, each with the scheduler"
-# Until RUN_WAIT after the due time, also when the run came at once: a second replica could still be
+# Until WATCH after the due time, also when the run came at once: a second replica could still be
 # waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
 # before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
 # list.
-end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0 boot_before="$boot" runs_before="$runs"
+end=$((due - offset + WATCH)) again=0 boot_before="$boot" runs_before="$runs"
 while :; do
   app_runs || true
   at="$(date +%s)"
@@ -228,17 +226,18 @@ while :; do
     [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
     again=$(($(date +%s) + AGAIN_WAIT))
   fi
-  ((at < end || at < again || (again == 0 && at < late))) || break
+  ((at < end || at < again)) || break
   sleep "$POLL"
 done
-# One last read of the logs for everything below, and only then the look at the pods: the logs are
+# One last read of the app and then of the logs for everything below (in this order: a run is logged
+# before it reaches the app), and only then the look at the pods: the logs are
 # complete only when the pods are the same.
+if ! app_runs; then fail "https://$HOST/jobs stopped answering"; finish; fi
 if ! read_log; then unread "could not read the runtime API's log: $(kread_err)"; finish; fi
 if ! pods_after="$(instances)"; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
 if [[ "$pods_before" != "$pods_after" ]]; then
   unread "a runtime API pod was replaced or restarted while the check watched the due time $due, so the logs do not hold every start: run it again"; finish
 fi
-if ! app_runs; then fail "https://$HOST/jobs stopped answering"; finish; fi
 if [[ "$boot" != "$boot_before" ]]; then
   unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"; finish
 fi
@@ -257,7 +256,7 @@ else
   pass "the due time $due (seconds since 1970) of the job started one run, in one runtime API pod"
   got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
   [[ "$got" == 1 ]] && pass "the app got this run once" ||
-    fail "the app got the run of the due time $due $got times in the $LATE_WAIT seconds after it, want once"
+    fail "the app got the run of the due time $due $got times in the $WATCH seconds after it, want once"
 fi
 if ! row="$(next_due)"; then
   unread "could not read the queue of jobs: $(kread_err)"
