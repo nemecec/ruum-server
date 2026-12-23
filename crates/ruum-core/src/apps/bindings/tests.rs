@@ -2995,7 +2995,7 @@ async fn a_grant_comes_back_on_the_same_node_when_its_path_names_another_one() {
 #[tokio::test]
 async fn a_release_whose_record_was_taken_writes_nothing_more() {
     for trash in [false, true] {
-        let w = world().await;
+        let (w, faults) = world_with_store().await;
         let app = w.app_in(&w.m(), w.projects, "Planner").await;
         let dep = w
             .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
@@ -3021,6 +3021,11 @@ async fn a_release_whose_record_was_taken_writes_nothing_more() {
         let run = store.release_runs(10).await.unwrap().remove(0);
         if trash {
             store.end_release_run(w.team.id, app, None).await.unwrap();
+            // The first request for a repair fails, and nobody else would look at the app.
+            faults
+                .faults
+                .repairs
+                .store(1, std::sync::atomic::Ordering::SeqCst);
         } else {
             let mine = store
                 .take_release_run(w.team.id, run.deployment_id)
@@ -3034,6 +3039,7 @@ async fn a_release_whose_record_was_taken_writes_nothing_more() {
         assert_eq!(e.http_status(), 409, "{e:?}");
         assert_eq!(live_of(&w, app).await, Some(live));
         assert!(w.sees(app.0, w.docs).await, "it ended a grant");
+        soon("the end", w.s.apps.background_idle()).await;
         // The other server's record is not the release's to end. Without one, the release asks for a
         // repair, because its last write (role flags, secret options) may be too late.
         let left = store.release_runs(10).await.unwrap();
@@ -3252,4 +3258,59 @@ async fn a_sweep_whose_record_was_taken_asks_for_another_one() {
         assert!(store.release_runs(10).await.unwrap().is_empty());
         assert_eq!(other.1.0.lock().unwrap().len(), 1);
     }
+}
+
+/// Card PUBLISH-2 (Kimi r10, 1): a server of the release before ran the trash hook, so the record of a
+/// cut release is still there after the trash and the restore. The sweep gives nothing back: after a
+/// restore a person publishes again.
+#[tokio::test]
+async fn a_cut_release_from_before_a_trash_gives_nothing_back() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let live = w.publish(&w.m(), app, dep).await;
+    let store = w.s.apps.store();
+    let targets = [("docs".to_string(), w.docs)];
+    store
+        .begin_release_run(
+            &w.m(),
+            NewReleaseRun {
+                app_node_id: app,
+                deployment_id: live,
+                regrant_live: None,
+                migrations: Vec::new(),
+                targets: RunTargets {
+                    release: targets.into(),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+    let rows = w
+        .rows(BindingQuery {
+            principal: Some(app.0),
+            active_only: true,
+            ..Default::default()
+        })
+        .await;
+    let as_app = app_ctx(w.team.id, app);
+    w.s.apps
+        .ends()
+        .revoke(&as_app, &rows, RevokeReason::AppTrashed)
+        .await
+        .unwrap();
+    w.s.nodes
+        .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(!w.sees(app.0, w.docs).await, "the restore gave access back");
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    assert_eq!(w.publish(&w.m(), app, live).await, live);
+    assert!(w.sees(app.0, w.docs).await);
 }

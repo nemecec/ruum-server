@@ -770,7 +770,8 @@ release runs, so the release was cut off. Then the sweeper does this:
 A release that fails (and is not cut off) gives back the live grants that it ended in the same way,
 before it answers. When that fails, its record stays for the sweeper.
 
-An app in the trash gets nothing back, and its records end. The trash ends the grants at once, and
+An app in the trash gets nothing back, and its records end. An app that was in the trash since the
+release began gets nothing back either, also when a server of an earlier release ran the trash hook. The trash ends the grants at once, and
 again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
 the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
 

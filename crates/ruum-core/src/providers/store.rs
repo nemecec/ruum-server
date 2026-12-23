@@ -352,6 +352,16 @@ pub trait TypedNodeStore: Send + Sync {
     /// copy, and its content comes with that hook, never with `createTypedNode` (card P-3).
     async fn is_copy_target(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 
+    /// True when `node` went to the trash after `since` (also with a folder above it), whether it
+    /// was restored or not. The `trashed` delivery is written with the trash itself, by every
+    /// release of the platform (card PUBLISH-2).
+    async fn trashed_since(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        since: OffsetDateTime,
+    ) -> Result<bool>;
+
     /// How many typed nodes of `type_name` this tenant has whose state is not `deleted`: also
     /// those still `provisioning`, those in the trash and those that failed. A copy's node
     /// counts here from the commit of the copy, before its provider wrote its own row (the
@@ -431,6 +441,7 @@ struct MemDelivery {
     delivered_at: Option<OffsetDateTime>,
     last_error: Option<String>,
     written: u64,
+    written_at: OffsetDateTime,
 }
 
 impl MemDelivery {
@@ -574,6 +585,7 @@ impl MemoryTypedNodeStore {
                 delivered_at: None,
                 last_error: None,
                 written,
+                written_at: crate::now(),
             },
         );
         Ok(true)
@@ -755,6 +767,20 @@ impl TypedNodeStore for MemoryTypedNodeStore {
     async fn is_copy_target(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
         Ok(self.lock().deliveries.iter().any(|((t, _), d)| {
             *t == tenant && d.hook.hook == HookKind::Copied && d.hook.target_node_id == Some(node)
+        }))
+    }
+
+    async fn trashed_since(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        since: OffsetDateTime,
+    ) -> Result<bool> {
+        Ok(self.lock().deliveries.iter().any(|((t, _), d)| {
+            *t == tenant
+                && d.hook.hook == HookKind::Trashed
+                && d.hook.node_id == Some(node)
+                && d.written_at > since
         }))
     }
 
@@ -2100,6 +2126,16 @@ mod tests {
         assert!(!s.is_copy_target(a, source).await.unwrap());
         assert!(!s.is_copy_target(a, lost).await.unwrap());
         assert!(!s.is_copy_target(b, target).await.unwrap());
+        // A trash after a time (card PUBLISH-2).
+        let hour = time::Duration::hours(1);
+        let (before, after) = (crate::now() - hour, crate::now() + hour);
+        assert!(!s.trashed_since(a, source, before).await.unwrap());
+        h.enqueue(delivery(HookKind::Trashed, a, Some(source)))
+            .await;
+        assert!(s.trashed_since(a, source, before).await.unwrap());
+        assert!(!s.trashed_since(a, source, after).await.unwrap());
+        assert!(!s.trashed_since(a, target, before).await.unwrap());
+        assert!(!s.trashed_since(b, source, before).await.unwrap());
         let round = rec.run_once().await.unwrap();
         // `lost` (no copy) is created again; `target` waits for its hook; `source` too was
         // never made by this provider, and is no copy target: created again.

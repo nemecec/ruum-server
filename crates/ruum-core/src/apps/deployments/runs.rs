@@ -87,6 +87,10 @@ const CUT_RELEASE_WAIT: Duration = Duration::from_millis(200);
 /// After this time an issue asks a person when the repair of a cut release still fails. The repair
 /// is tried until it passes or the app goes to the trash. Provisional (PUB2-D2).
 const CUT_RELEASE_TELL_AFTER: time::Duration = time::Duration::hours(24);
+/// The first wait before a repair is asked for again ([`AppService::leave_to_the_sweeper`]); it
+/// doubles up to [`REPAIR_REQUEST_RETRY_MAX`].
+const REPAIR_REQUEST_RETRY: Duration = Duration::from_millis(500);
+const REPAIR_REQUEST_RETRY_MAX: Duration = Duration::from_secs(60);
 /// The most rows of each kind in one round of the sweeper.
 const PER_ROUND: u32 = 500;
 
@@ -474,10 +478,39 @@ impl AppService {
             migrations,
             targets: Default::default(),
         };
-        if let Err(e) = self.deps.store.request_release_repair(ctx, run).await {
-            tracing::error!(target: "ruum::apps", tenant = %ctx.tenant, %app, %deployment, error = %e,
-                "could not ask for the repair of an app after a release lost its record");
-        }
+        let Err(e) = self
+            .deps
+            .store
+            .request_release_repair(ctx, run.clone())
+            .await
+        else {
+            return;
+        };
+        // Nothing else would look at the app again, so this goes on until the record is written.
+        tracing::error!(target: "ruum::apps", tenant = %ctx.tenant, %app, %deployment, error = %e,
+            "could not ask for the repair of an app after a release lost its record; it is tried again");
+        let (store, ctx, working) = (
+            self.deps.store.clone(),
+            ctx.clone(),
+            self.background.begin(),
+        );
+        tokio::spawn(async move {
+            let _working = working;
+            let mut wait = REPAIR_REQUEST_RETRY;
+            loop {
+                tokio::time::sleep(wait).await;
+                match store.request_release_repair(&ctx, run.clone()).await {
+                    Ok(()) => return,
+                    // The app was purged.
+                    Err(e) if crate::nodes::rules::is_not_found(&e) => return,
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::apps", tenant = %ctx.tenant, %app, %deployment, error = %e,
+                            "could not ask for the repair of an app yet");
+                    }
+                }
+                wait = (wait * 2).min(REPAIR_REQUEST_RETRY_MAX);
+            }
+        });
     }
 
     /// Gives back the live grants that a release ended before it failed: the version that was live
@@ -528,12 +561,19 @@ impl AppService {
         {
             return Ok(None);
         }
-        // An app in the trash gets nothing back; its hook ends the record too.
+        // An app in the trash gets nothing back; its hook ends the record too. Also after a
+        // restore: then a person publishes again. A server of the release before this record
+        // existed may have run that hook, so the record can still be here.
         if self
             .deps
             .nodes
             .is_trashed(&app_ctx(tenant, app), app)
             .await?
+            || self
+                .deps
+                .typed
+                .trashed_since(tenant, app, run.started_at)
+                .await?
         {
             return Ok(None);
         }

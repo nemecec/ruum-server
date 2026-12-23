@@ -259,8 +259,12 @@ async fn insert_release_run(
     .bind(targets)
     .bind(owner)
     .execute(conn)
-    .await?;
-    Ok(())
+    .await
+    .map(|_| ())
+    .map_err(|e| match e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("23503") => Error::not_found("app"),
+        e => e.into(),
+    })
 }
 
 /// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays

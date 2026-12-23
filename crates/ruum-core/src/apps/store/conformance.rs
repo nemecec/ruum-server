@@ -4588,6 +4588,12 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     assert_ne!(r.fence(), RunFence::of_release(d1));
     let newest = s.release_run(a, d3).await.unwrap().unwrap();
     assert_eq!(newest.fence(), RunFence::of_release(d3));
+    let nowhere = NewReleaseRun {
+        app_node_id: NodeId::new(),
+        ..run(Uuid::now_v7())
+    };
+    let e = s.request_release_repair(&ca, nowhere).await.unwrap_err();
+    assert_eq!(e.http_status(), 404);
     // A repair is asked for: a record that is there stays, but nobody who works on it ends it.
     let bare = NewReleaseRun {
         regrant_live: None,

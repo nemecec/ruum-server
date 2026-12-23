@@ -68,6 +68,8 @@ pub(crate) struct Faults {
     pub(crate) releases: std::sync::atomic::AtomicU32,
     /// How many of the next calls of [`AppStore::grant_bindings`] fail.
     pub(crate) grants: std::sync::atomic::AtomicU32,
+    /// How many of the next calls of [`AppStore::request_release_repair`] fail.
+    pub(crate) repairs: std::sync::atomic::AtomicU32,
     /// Every renewal of a preview's lease fails while this is set.
     pub(crate) renewals: std::sync::atomic::AtomicBool,
     /// Another server holds every live switch while this is set.
@@ -2176,6 +2178,8 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        #[cfg(test)]
+        Faults::hit(&self.faults.repairs)?;
         let mut st = self.st();
         if let Some(r) = st.release_runs.get_mut(&(ctx.tenant, run.deployment_id)) {
             r.owner = Uuid::now_v7();
