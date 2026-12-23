@@ -47,11 +47,12 @@ holds="$(const_of LIMIT_LOCK_CONNECTIONS "$core/tenants/postgres.rs")"
 admission="$(const_of ADMISSION_CONNECTIONS "$core/issues/postgres.rs")"
 sites="$(const_of SITE_LOCK_CONNECTIONS "$core/apps/store/postgres.rs")"
 live="$(const_of LIVE_SWITCH_CONNECTIONS "$core/apps/store/postgres.rs")"
+run_holds="$(const_of RUN_HOLD_CONNECTIONS "$core/apps/store/postgres.rs")"
 # Every number read above must be one.
-for v in max_conn gw_limit gw_replicas srv_replicas gw_main gw_side srv_main holds admission sites live; do
+for v in max_conn gw_limit gw_replicas srv_replicas gw_main gw_side srv_main holds admission sites live run_holds; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { bad "connection budget: cannot read $v (got '${!v}')"; printf -v "$v" 0; }
 done
-srv_side=$((holds + admission + sites + live))
+srv_side=$((holds + admission + sites + live + run_holds))
 migrate="$(sed -n 's/.*RUUM_DB_MAX_CONNECTIONS, value: "\([0-9]*\)".*/\1/p' "$STG/charts/ruum/templates/migrate-job.yaml")"
 zitadel_replicas="$(sed -n 's/^replicaCount: \([0-9]*\)$/\1/p' "$STG/k8s/values/zitadel.yaml")"
 grep -qF 'ZITADEL_DATABASE_POSTGRES_MAXOPENCONNS' "$STG/k8s/values/zitadel.yaml" && bad "connection budget: Zitadel's pool is set; read it here"

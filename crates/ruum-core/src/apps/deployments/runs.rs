@@ -258,7 +258,7 @@ impl RunGuard {
 
     /// [`Self::holds`], and no other server takes the record until the answer drops. For the restore
     /// of a live database: once another server repairs, the live app's writes must stay.
-    pub(super) async fn hold(&self) -> Option<LiveSwitchLock> {
+    pub(crate) async fn hold(&self) -> Option<LiveSwitchLock> {
         use std::sync::atomic::Ordering::SeqCst;
         const TRIES: u32 = 3;
         if self.lost.load(SeqCst) {

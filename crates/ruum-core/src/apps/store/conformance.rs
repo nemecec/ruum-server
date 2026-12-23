@@ -7719,6 +7719,60 @@ pub(crate) mod tests {
         assert_eq!(got, want);
     }
 
+    /// Card PUBLISH-2 (second review): as many releases as there are live switches hold their
+    /// records at the same time, each under its switch. None of them reads its record as lost.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn every_release_under_a_live_switch_holds_its_record(pool: sqlx::PgPool) {
+        use crate::apps::deployments::runs::RunGuard;
+        use std::time::Duration;
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        let s = h.store.clone();
+        let (a, ua) = h.tenant().await;
+        let ca = ctx(a, ua);
+        let mut switches = Vec::new();
+        let mut guards = Vec::new();
+        for _ in 0..crate::apps::store::postgres::LIVE_SWITCH_CONNECTIONS {
+            let n = h.app_node(a, ua).await;
+            s.insert_app(&ca, app(n, &unique("busy-run")))
+                .await
+                .unwrap()
+                .unwrap();
+            switches.push(
+                s.lock_live_switch(a, n, Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let d = Uuid::now_v7();
+            s.begin_release_run(
+                &ca,
+                NewReleaseRun {
+                    trash_seq: 0,
+                    app_node_id: n,
+                    deployment_id: d,
+                    regrant_live: None,
+                    migrations: Vec::new(),
+                    targets: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+            let store: std::sync::Arc<dyn AppStore> = std::sync::Arc::new(s.clone());
+            guards.push(RunGuard::new(store, a, RunFence::of_release(d)));
+        }
+        // All at once, and each stays held (a restore) while the others ask.
+        let held = futures::future::join_all(guards.iter().map(|g| g.hold())).await;
+        let got: Vec<bool> = held.iter().map(Option::is_some).collect();
+        assert_eq!(got, vec![true; switches.len()]);
+        drop(held);
+        // And again, one hold after the other.
+        for g in &guards {
+            assert!(g.holds().await);
+        }
+    }
+
     /// Card PUBLISH-2 (Kimi r9, 1): while a release holds its record (it restores a database), nobody
     /// takes the record over, ends it or begins a newer release. After that they do.
     #[sqlx::test(migrations = "../../migrations")]

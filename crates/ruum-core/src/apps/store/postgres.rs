@@ -52,6 +52,10 @@ pub struct PgAppStore {
     /// never use up the connections that the holders (or other tenants) need. Made on first
     /// use, with the connect options of `pool`.
     locks: std::sync::Arc<std::sync::OnceLock<sqlx::PgPool>>,
+    /// The pool of the held release records (card PUBLISH-2), apart from `locks`: a release holds
+    /// its record while it holds its live switch, so on one pool a few releases at the same time
+    /// would leave no connection for any of their records.
+    run_holds: std::sync::Arc<std::sync::OnceLock<sqlx::PgPool>>,
     /// The pool of the site locks (backlog W2S-1), apart from `pool` and `locks` for the same
     /// reason: a publish holds its live switch while it takes the site lock.
     site_locks: std::sync::Arc<std::sync::OnceLock<sqlx::PgPool>>,
@@ -83,11 +87,18 @@ pub(crate) const SITE_LOCK_CONNECTIONS: u32 = 8;
 /// `live_switch_busy`.
 pub(crate) const LIVE_SWITCH_CONNECTIONS: u32 = 4;
 
+/// At most this many release records are held at the same time in one process. Never fewer than
+/// [`LIVE_SWITCH_CONNECTIONS`]: a release holds at most one record at a time, under its live
+/// switch, so then none waits for a connection.
+pub(crate) const RUN_HOLD_CONNECTIONS: u32 = 4;
+const _: () = assert!(RUN_HOLD_CONNECTIONS >= LIVE_SWITCH_CONNECTIONS);
+
 impl PgAppStore {
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self {
             pool,
             locks: std::sync::Arc::default(),
+            run_holds: std::sync::Arc::default(),
             site_locks: std::sync::Arc::default(),
             authz: std::sync::Arc::default(),
         }
@@ -105,6 +116,16 @@ impl PgAppStore {
         self.site_locks.get_or_init(|| {
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(SITE_LOCK_CONNECTIONS)
+                .min_connections(0)
+                .idle_timeout(std::time::Duration::from_secs(60))
+                .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
+        })
+    }
+
+    fn run_hold_pool(&self) -> &sqlx::PgPool {
+        self.run_holds.get_or_init(|| {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(RUN_HOLD_CONNECTIONS)
                 .min_connections(0)
                 .idle_timeout(std::time::Duration::from_secs(60))
                 .connect_lazy_with(crate::db_pool::holder_options(&self.pool))
@@ -3171,11 +3192,14 @@ impl AppStore for PgAppStore {
         tenant: TenantId,
         run: RunFence,
     ) -> Result<Option<LiveSwitchLock>> {
-        // On the lock pool, as the live switch: the restore that follows needs store connections.
-        let mut tx =
-            tokio::time::timeout(super::RUN_HELD_WAIT, begin_tenant(self.lock_pool(), tenant))
-                .await
-                .map_err(|_| Error::Internal("no connection to hold a release record".into()))??;
+        // On a pool of its own: the restore that follows needs store connections, and the live
+        // switches of the releases can take all of the lock pool.
+        let mut tx = tokio::time::timeout(
+            super::RUN_HELD_WAIT,
+            begin_tenant(self.run_hold_pool(), tenant),
+        )
+        .await
+        .map_err(|_| Error::Internal("no connection to hold a release record".into()))??;
         wait_for_held_runs(&mut tx).await?;
         match hold_fence(&mut tx, tenant, Some(run)).await {
             Ok(()) => Ok(Some(LiveSwitchLock::held(Box::new(tx)))),

@@ -1,7 +1,8 @@
 // What changes when a deployment goes live (card UI-APPS; docs/ux/apps/components.md 4.31, the
 // change summary of the publish dialog). The page compares the app.yaml of the deployment that goes
 // live with the one of the live version: access (bindings), app roles and their powers
-// (`default`, `grants_roles`), table changes (migrations) and secrets. An app's app.yaml is
+// (`default`, `grants_roles`), table changes (migrations), secrets, the internet addresses that the
+// app's server may reach (`egress.allow`) and its scheduled jobs. An app's app.yaml is
 // untrusted: a preview can quietly give a harmless-looking role the power to give every app role,
 // so the person who publishes sees each such change in words before the button works.
 
@@ -26,6 +27,10 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'tables'; binding: string; names: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'secret.new' | 'secret.removed'; name: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'runtime'; from: string; to: string }
+  | { sign: ChangeSign; warn?: boolean; kind: 'egress.only'; hosts: string[] }
+  | { sign: ChangeSign; warn?: boolean; kind: 'egress.any' | 'egress.none' }
+  | { sign: ChangeSign; warn?: boolean; kind: 'job.new' | 'job.changed'; job: string; schedule: string; path: string }
+  | { sign: ChangeSign; warn?: boolean; kind: 'job.removed'; job: string }
 
 type Obj = Record<string, unknown>
 
@@ -103,6 +108,43 @@ export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null
   return out
 }
 
+/** The hosts of `egress.allow`, sorted; `null` when every host is allowed, or for a site without a server. */
+function allowedHosts(m: Obj): string[] | null {
+  const allow = m.runtime !== 'static' && isObj(m.egress) ? m.egress.allow : undefined
+  return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : null
+}
+
+/**
+ * The internet addresses that the app's server may reach and its scheduled jobs, compared with the
+ * live version. Both dialogs show them: a person's own publish as part of {@link deploymentChanges},
+ * and an agent's request, whose `changes` do not name them, from its deployment. `null` without a
+ * parsed app.yaml.
+ */
+export function egressAndJobChanges(next: Deployment, live: Deployment | null): Change[] | null {
+  if (!next.manifest) return null
+  const now = next.manifest as Obj
+  const before = (live?.manifest ?? {}) as Obj
+  const out: Change[] = []
+
+  const hosts = allowedHosts(now)
+  const oldHosts = allowedHosts(before)
+  if (hosts && !same(hosts, oldHosts)) {
+    const sign = live ? 'changed' : 'added'
+    out.push(hosts.length ? { sign, warn: oldHosts !== null, kind: 'egress.only', hosts } : { sign, kind: 'egress.none' })
+  }
+  if (!hosts && oldHosts && now.runtime !== 'static') out.push({ sign: 'changed', warn: true, kind: 'egress.any' })
+
+  const oldJobs = new Map(entries(before.jobs))
+  const newJobs = new Map(entries(now.jobs))
+  for (const [job, spec] of newJobs) {
+    const old = oldJobs.get(job)
+    if (old && old.schedule === spec.schedule && old.path === spec.path) continue
+    out.push({ sign: old ? 'changed' : 'added', kind: old ? 'job.changed' : 'job.new', job, schedule: String(spec.schedule), path: String(spec.path) })
+  }
+  for (const job of oldJobs.keys()) if (!newJobs.has(job)) out.push({ sign: 'removed', kind: 'job.removed', job })
+  return out
+}
+
 /**
  * The changes from `live` (the live version, or `null` before the first publish) to `next`. `null`
  * when `next` has no parsed app.yaml yet: then nothing can be said, and nothing may be published.
@@ -177,5 +219,6 @@ export function deploymentChanges(next: Deployment, live: Deployment | null, par
   for (const name of newSecrets) if (!oldSecrets.has(name)) out.push({ sign: 'added', kind: 'secret.new', name })
   for (const name of oldSecrets) if (!newSecrets.has(name)) out.push({ sign: 'removed', kind: 'secret.removed', name })
 
+  out.push(...(egressAndJobChanges(next, live) ?? []))
   return out
 }

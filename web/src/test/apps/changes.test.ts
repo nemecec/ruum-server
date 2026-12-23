@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
 import type { AppApproval, Deployment } from '../../pages/apps/api'
-import { approvalPowerChanges, deploymentChanges } from '../../pages/apps/changes'
+import { approvalPowerChanges, deploymentChanges, egressAndJobChanges } from '../../pages/apps/changes'
 
 const actor = { actor: { type: 'user', id: 'u1' }, on_behalf_of: null } as unknown as Schemas['ActorPair']
 const garden = '0190a000-0000-7000-8000-000000000d01'
@@ -78,6 +78,49 @@ describe('deploymentChanges (runtime, card APP-2)', () => {
 
   it('says nothing about the runtime before the first publish', () => {
     expect(deploymentChanges(dep({ manifest: { runtime: 'node22' }, bindings: [] }), null)).toEqual([])
+  })
+})
+
+describe('deploymentChanges (internet addresses and scheduled jobs, card PUBLISH-2)', () => {
+  const server = (m: object) => dep({ manifest: { runtime: 'node22', ...m }, bindings: [] })
+  const allow = (...hosts: string[]) => server({ egress: { allow: hosts } })
+  const nightly = { schedule: '0 3 * * *', path: '/tasks/clean' }
+
+  it('shows both at the first publish', () => {
+    expect(deploymentChanges(server({ egress: { allow: ['b.example', 'a.example'] }, jobs: { nightly } }), null)).toEqual([
+      { sign: 'added', warn: false, kind: 'egress.only', hosts: ['a.example', 'b.example'] },
+      { sign: 'added', kind: 'job.new', job: 'nightly', schedule: '0 3 * * *', path: '/tasks/clean' },
+    ])
+  })
+
+  it('shows another list, no address and no limit any more, and says nothing for the same list', () => {
+    expect(egressAndJobChanges(allow('a.example', 'b.example'), allow('b.example', 'a.example'))).toEqual([])
+    expect(egressAndJobChanges(allow('a.example', 'c.example'), allow('a.example'))).toEqual([
+      { sign: 'changed', warn: true, kind: 'egress.only', hosts: ['a.example', 'c.example'] },
+    ])
+    expect(egressAndJobChanges(allow(), allow('a.example'))).toEqual([{ sign: 'changed', kind: 'egress.none' }])
+    expect(egressAndJobChanges(server({}), allow('a.example'))).toEqual([{ sign: 'changed', warn: true, kind: 'egress.any' }])
+    expect(egressAndJobChanges(server({ egress: {} }), server({}))).toEqual([])
+  })
+
+  it('says nothing about the addresses of a site without a server', () => {
+    const site = dep({ manifest: { runtime: 'static', egress: { allow: ['a.example'] } }, bindings: [] })
+    expect(egressAndJobChanges(site, null)).toEqual([])
+    expect(egressAndJobChanges(site, allow('a.example'))).toEqual([])
+  })
+
+  it('shows a job with another schedule or path, and one that goes', () => {
+    const live = server({ jobs: { nightly, weekly: nightly } })
+    expect(egressAndJobChanges(live, live)).toEqual([])
+    expect(egressAndJobChanges(server({ jobs: { nightly: { ...nightly, schedule: '0 4 * * *' } } }), live)).toEqual([
+      { sign: 'changed', kind: 'job.changed', job: 'nightly', schedule: '0 4 * * *', path: '/tasks/clean' },
+      { sign: 'removed', kind: 'job.removed', job: 'weekly' },
+    ])
+    expect(egressAndJobChanges(server({ jobs: { nightly: { ...nightly, path: '/x' }, weekly: nightly } }), live)).toHaveLength(1)
+  })
+
+  it('does not know without a parsed app.yaml', () => {
+    expect(egressAndJobChanges(dep({ manifest: null }), null)).toBeNull()
   })
 })
 
