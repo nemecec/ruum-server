@@ -79,6 +79,7 @@ case "$a" in
     sh -c "${script//\/var\/run\/ruum\/app-jwks.json/$F/keys-sandbox}"; rc=$?
     # keys-next: the file of the sandbox after its next poll.
     [[ ! -f "$F/keys-next" ]] || mv "$F/keys-next" "$F/keys-sandbox"
+    [[ $rc == 0 ]] || echo "command terminated with exit code $rc" >&2
     exit "$rc" ;;
   "-n ruum-apps exec "*" -c app -- sh -c "*)
     # self-net: how many of the next own requests lose the tunnel (card OPS-8).
@@ -121,8 +122,8 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl" "$TMP/bin/sleep"
 
 GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.internal","bound":{"status":200,"body":"{\"app\":\"ruum-rtdeploy-api\",\"ruum_user\":true}"},"unbound":{"error":"ENOTFOUND"},"forged_binding":{"status":403},"forged_api":{"status":403}}'
 ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
-jwks() { # kid...: a public key set (each x from its kid)
-  jq -nc '{keys: [$ARGS.positional[] | {alg: "EdDSA", crv: "Ed25519", kid: ("kid-" + .), kty: "OKP", use: "sig", x: ("x-" + .)}]}' --args "$@"
+jwks() { # kid...: a public key set (each x from its kid, 43 characters)
+  jq -nc '{keys: [$ARGS.positional[] | {alg: "EdDSA", crv: "Ed25519", kid: ("kid-" + .), kty: "OKP", use: "sig", x: (("x-" + . + "A" * 43)[:43])}]}' --args "$@"
 }
 reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
@@ -191,7 +192,7 @@ reset; jwks old >"$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"has the app-token keys kid-old, want the published kid-new,kid-old"* && "$out" != *"x-old"* ]] && ok "rtapi-check: a sandbox without the newest key fails, and no key is printed" || bad "rtapi-check stale keys: $rc $out"
 reset; jwks old >"$F/keys-sandbox"; jwks new old >"$F/keys-next"; KEYS_WAIT=60 run
 [[ $rc == 0 && "$out" == *"has the published app-token keys"* ]] && ok "rtapi-check: a rotation that reaches the sandbox in time passes" || bad "rtapi-check late keys: $rc $out"
-reset; jwks new old | sed 's/x-old/x-foreign/' >"$F/keys-sandbox"; run
+reset; jwks new old | sed 's/x-old/x-odd/' >"$F/keys-sandbox"; run
 [[ $rc == 1 ]] && ok "rtapi-check: another key under a published kid fails" || bad "rtapi-check foreign key: $rc $out"
 reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"has a private member"* && "$out" != *"fake-private-part"* ]] && ok "rtapi-check: a private member in the sandbox's key file fails and is not printed" || bad "rtapi-check private: $rc $out"
@@ -204,7 +205,9 @@ reset; rm "$F/keys-sandbox"; echo sup@sha256:old >"$F/pod-sup"; run
 # Only an absent file of an earlier release is BLOCKED (independent review of APP-KEYS): bad data,
 # published or in the sandbox, fails with every supervisor.
 for sup in new old; do
-  for bad_set in '{"keys":[]}' 'not json' '{"keys":[{"kty":"RSA","kid":"kid-new","n":"x"}]}'; do
+  # The last three: a short x, a kid of other characters, and the text of a file that is not there.
+  for bad_set in '{"keys":[]}' 'not json' '{"keys":[{"kty":"RSA","kid":"kid-new","n":"x"}]}' \
+    '{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"bad","x":"x"}]}' "$(jwks new | sed 's/kid-new/kid new/')" 'command terminated with exit code 44'; do
     reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo "$bad_set" >"$F/keys-published"; rm "$F/keys-sandbox"; run
     [[ $rc == 1 && "$out" == *"FAIL the published user-token keys"*"are not a set of Ed25519 public keys"* ]] &&
       ok "rtapi-check: the published set '$bad_set' fails ($sup supervisor)" || bad "rtapi-check bad published set '$bad_set' ($sup supervisor): $rc $out"
@@ -212,6 +215,9 @@ for sup in new old; do
     [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"*"is not a set of Ed25519 public keys"* ]] &&
       ok "rtapi-check: the sandbox's key file '$bad_set' fails ($sup supervisor)" || bad "rtapi-check bad sandbox file '$bad_set' ($sup supervisor): $rc $out"
   done
+  # The same bad set at both places is not "the published keys".
+  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo '{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"bad","x":"x"}]}' | tee "$F/keys-published" >"$F/keys-sandbox"; run
+  [[ $rc == 1 && "$out" != *"PASS the sandbox ruum-i-smoke-1 has the published"* ]] && ok "rtapi-check: the same unusable key at both places fails ($sup supervisor)" || bad "rtapi-check same unusable key ($sup supervisor): $rc $out"
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; : >"$F/keys-sandbox"; run
   [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"* ]] && ok "rtapi-check: an empty key file fails ($sup supervisor)" || bad "rtapi-check empty file ($sup supervisor): $rc $out"
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; touch "$F/keys-error"; run

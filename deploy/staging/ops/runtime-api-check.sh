@@ -276,15 +276,20 @@ else
 fi
 
 # The public app-token keys of the sandbox (card APP-KEYS). key_ids: "kid x" of each key, sorted,
-# one per line; nothing for a text that is not a list of Ed25519 public keys.
+# one per line; nothing for a text that is not a list of Ed25519 public keys, by the rules of the
+# server (crates/ruum-core/src/runtime/app_keys.rs) and the SDK (sdk/node/packages/app/src/keys.ts).
 key_ids() {
-  jq -r 'if (.keys | type) == "array" and (.keys | length) > 0 and all(.keys[]; .kty == "OKP" and .crv == "Ed25519" and (.kid | type) == "string" and (.x | type) == "string")
+  jq -r 'if (.keys | type) == "array" and (.keys | length) > 0 and (.keys | length) <= 16 and all(.keys[]; .kty == "OKP" and .crv == "Ed25519"
+      and (.alg // "EdDSA") == "EdDSA" and (.use // "sig") == "sig"
+      and (.kid | type) == "string" and (.kid | test("\\A[A-Za-z0-9_-]{1,128}\\z"))
+      and (.x | type) == "string" and (.x | test("\\A[A-Za-z0-9_-]{43}\\z")))
     then .keys[] | "\(.kid) \(.x)" else empty end' 2>/dev/null | sort
 }
 has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
-# The file of the sandbox, or NO_KEY_FILE when there is none; any other error is its own text.
-NO_KEY_FILE='ruum-check: no key file'
-JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else echo '$NO_KEY_FILE'; fi"
+# Prints the file of the sandbox. No file is an exit status of its own, never a text: the app can
+# write any text into its file.
+NO_KEY_FILE=44
+JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else exit $NO_KEY_FILE; fi"
 kids_of() { awk '{ printf "%s%s", (NR > 1 ? "," : ""), $1 }' <<<"$1"; }
 deadline=$(( $(date +%s) + KEYS_WAIT ))
 while :; do
@@ -295,11 +300,12 @@ while :; do
   if has_private <<<"$want"; then keys_state=published-private; break; fi
   want="$(key_ids <<<"$want")"
   [[ -n "$want" ]] || { keys_state=published-invalid; break; }
-  file="$(in_sandbox sh -c "$JWKS_CAT")"
+  file_rc=0
+  file="$(in_sandbox sh -c "$JWKS_CAT")" || file_rc=$?
   if net_error "$file"; then keys_state=net; break; fi
   if has_private <<<"$file"; then keys_state=private; break; fi
   # No file: only a new start brings one, so there is nothing to wait for.
-  [[ "$file" != "$NO_KEY_FILE" ]] || { keys_state=none; break; }
+  [[ $file_rc != "$NO_KEY_FILE" ]] || { keys_state=none; break; }
   have="$(key_ids <<<"$file")"
   # The supervisor renames a complete file into place, so a bad one is never half written.
   [[ -n "$have" ]] || { keys_state=invalid; break; }
