@@ -32,7 +32,9 @@
 #    absent counts so: a published set or a file that is not a set of public keys is a FAIL.
 #    And the settings of the visitor check (card APP-ENV): a process of that sandbox must have
 #    RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV, each with a value. Only these names are printed, never a
-#    value. A sandbox of an earlier release without them is BLOCKED too.
+#    value. A sandbox that another release started (its supervisor image is not the live server's) and
+#    that has none is BLOCKED, and release.sh shows that line as a warning: nothing is proven yet. A
+#    sandbox that the live release started has the live image, so without the names it is a FAIL.
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
 #    stored), sent from another pod of the sandbox shape in ruum-apps (a stand-in that the
 #    driver never started, from the app's own image) must answer 401, and the runtime API must
@@ -293,9 +295,9 @@ has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
 # write any text into its file.
 NO_KEY_FILE=44
 JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else exit $NO_KEY_FILE; fi"
-# Whether an earlier release started the sandbox: its supervisor image is not the live server's. Exit 0
+# Whether another release started the sandbox (the one before, or after a rollback the newer one): its supervisor image is not the live server's. Exit 0
 # yes, 1 no, 2 when it cannot be read (an ERROR line is printed).
-older_sandbox() {
+other_release() {
   local live_sup pod_sup
   live_sup="$(envof ruum-server server RUUM_KUBE_SUPERVISOR_IMAGE)"
   if ! pod_sup="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.initContainers[?(@.name=="ruum-supervisor")].image}')"; then
@@ -337,7 +339,7 @@ case "$keys_state" in
   private) fail "the app-token key file of the sandbox $pod has a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
   other) fail "the sandbox $pod has the app-token keys $(kids_of "$have"), want the published $(kids_of "$want"), also after $KEYS_WAIT s: its app refuses visitors after a key rotation" ;;
   none)
-    if older_sandbox; then
+    if other_release; then
       blocked "the app-token keys: an earlier release started the sandbox $pod (another supervisor image), so it has no key file; the next start of the app gets it"
     elif [[ $? == 1 ]]; then
       fail "the sandbox $pod has no app-token key file (/var/run/ruum/app-jwks.json): its app cannot check a visitor"
@@ -358,8 +360,8 @@ elif net_error "$missing"; then
   unread "could not look for the settings of the visitor check through kubectl exec in $pod: $missing"
 elif [[ ! "$missing" =~ ^visitor-env\ [A-Z_,]+$ ]]; then
   fail "the settings of the visitor check could not be read in the sandbox $pod"
-elif older_sandbox; then
-  blocked "the settings of the visitor check: an earlier release started the sandbox $pod (another supervisor image), so its app has no ${missing#* }; the next start of the app gets them"
+elif other_release; then
+  blocked "the settings of the visitor check are not proven: another release started the sandbox $pod (another supervisor image), and its app has no ${missing#* }. After the next start of the app run this check again: it fails when the live release does not set them"
 elif [[ $? == 1 ]]; then
   fail "the app in the sandbox $pod has no ${missing#* }: it refuses every visitor, job and app call"
 fi

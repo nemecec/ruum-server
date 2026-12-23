@@ -236,7 +236,7 @@ reset; run
 reset; echo 'visitor-env RUUM_AUDIENCE' >"$F/visitor-env"; run
 [[ $rc == 1 && "$out" == *"FAIL the app in the sandbox ruum-i-smoke-1 has no RUUM_AUDIENCE:"* ]] && ok "rtapi-check: an app without RUUM_AUDIENCE fails" || bad "rtapi-check no audience: $rc $out"
 reset; echo 'visitor-env RUUM_ISSUER,RUUM_AUDIENCE,RUUM_ENV' >"$F/visitor-env"; echo sup@sha256:old >"$F/pod-sup"; run
-[[ $rc == 0 && "$out" == *"BLOCKED the settings of the visitor check: an earlier release started the sandbox"* ]] && ok "rtapi-check: a sandbox of an earlier release without the settings is BLOCKED, not failed" || bad "rtapi-check old sandbox env: $rc $out"
+[[ $rc == 0 && "$out" == *"BLOCKED the settings of the visitor check are not proven: another release started the sandbox"*"run this check again"* ]] && ok "rtapi-check: a sandbox of an earlier release without the settings is BLOCKED, not failed" || bad "rtapi-check old sandbox env: $rc $out"
 for sup in new old; do
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo 'something else' >"$F/visitor-env"; run
   [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* && "$out" != *"something else"* ]] && ok "rtapi-check: another answer about the settings fails ($sup supervisor)" || bad "rtapi-check odd env answer ($sup supervisor): $rc $out"

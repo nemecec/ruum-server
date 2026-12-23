@@ -850,6 +850,13 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR
 release ops/x
 code 0 "a runtime API check with the binding path BLOCKED (before the person's step) lets the release go on"
 has "the runtime API's binding path was not tested" "warns that the binding path was not tested"
+no_visitor="WARNING: BLOCKED the settings of the visitor check"
+[[ "$OUT" != *"$no_visitor"* ]] && ok "release: no warning about the visitor check without its BLOCKED line" || bad "release: a warning about the visitor check without its BLOCKED line"
+setup visitorblocked
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the settings of the visitor check are not proven: another release started the sandbox x\nruntime-api-check: all checks passed\negress-check: all checks passed\njobs-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
+release ops/x
+code 0 "a sandbox of another release without the visitor settings lets the release go on"
+has "$no_visitor are not proven" "warns that the visitor settings are not proven"
 # Card EGRESS-1: the internet of apps stays on only with its check.
 eg_base='smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\njobs-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n'
 setup egressmissing
