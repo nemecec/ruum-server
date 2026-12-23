@@ -363,6 +363,26 @@ mod tests {
         assert!(e.contains(&format!("{slow} answered")), "{e}");
     }
 
+    /// An answer that came between two rounds, when nobody waited for one: the later rounds are long
+    /// enough to hear the same path again, although it needs longer than three short rounds.
+    #[test]
+    fn a_path_that_was_slow_once_is_heard_again() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = ["192.0.2.1:2".parse().unwrap()];
+        let took = QUIET * (ROUNDS + 1);
+        let mut tries = Tries::new(&slow, |_| {
+            std::thread::sleep(QUIET * (ROUNDS + 1));
+            true
+        });
+        tries.start().unwrap();
+        std::thread::sleep(took * 2);
+        tries.between();
+        let end = Instant::now() + BOUND;
+        let why = rounds(open.local_addr().unwrap(), &mut tries, end).unwrap();
+        let why = why.unwrap_err().expect("time for the rounds");
+        assert!(why.contains("answered"), "{why}");
+    }
+
     /// Where the allowed path connects late, the refused ones get as much more time.
     #[test]
     fn a_slow_node_gets_more_time() {

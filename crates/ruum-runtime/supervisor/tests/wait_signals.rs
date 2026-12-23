@@ -90,7 +90,9 @@ mod linux {
     fn launches() -> SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let app = "trap 'echo got-term; exit 0' TERM; echo ready; while true; do sleep 0.05; done";
+        // It ends by itself after some 10 s, so that a failure leaves no process behind.
+        let app = "trap 'echo got-term; exit 0' TERM; echo ready; \
+                   i=0; while [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done; exit 3";
         let body = serde_json::json!({
             "v": 1, "argv": ["/bin/sh", "-c", app], "env": [], "token": "tok-tok-tok",
         })
