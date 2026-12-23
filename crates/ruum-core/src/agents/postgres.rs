@@ -82,6 +82,17 @@ fn key_from(r: &PgRow) -> Result<AgentKey> {
     })
 }
 
+/// An agent whose owner left stays off for good.
+fn owner_left() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::PermissionDenied,
+            "the owner left the tenant, so the agent cannot be enabled",
+        )
+        .with_hint("register a new agent"),
+    )
+}
+
 async fn agent_in(conn: &mut PgConnection, t: TenantId, id: AgentId) -> Result<Agent> {
     let r = sqlx::query(crate::sql!(
         "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2"
@@ -117,16 +128,22 @@ fn subtree_error(e: sqlx::Error) -> Error {
     }
 }
 
-/// Whether `owner` is a guest of `tenant`.
-async fn owner_is_guest(conn: &mut PgConnection, tenant: TenantId, owner: UserId) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2 \
-         and role = 'guest')",
+/// Whether `owner` is a guest of `tenant`; `not_found` when `owner` is not in it. For a
+/// new agent and for a re-enable. Call it under the limit lock
+/// ([`crate::tenants::hold::lock_for_count`]), which `removeMember` takes too.
+async fn live_agent_of_guest(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    owner: UserId,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "select role = 'guest' from memberships where tenant_id = $1 and user_id = $2",
     )
     .bind(tenant)
     .bind(owner)
-    .fetch_one(&mut *conn)
-    .await?)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::not_found("tenant"))
 }
 
 /// `plan_limit_reached` when one more live agent of `owner` would go over the agent limit of
@@ -196,7 +213,8 @@ pub(crate) async fn insert_agent(
             .await?
             .ok_or_else(|| Error::not_found("tenant"))?;
     let policy: crate::tenants::TenantPolicy = serde_json::from_value(settings).unwrap_or_default();
-    let guest = owner_is_guest(conn, t, owner).await?;
+    // Read under the lock: a person who was removed meanwhile gets no new agent (AUTH-4).
+    let guest = live_agent_of_guest(conn, t, owner).await?;
     // While the tenant policy has `allow_guests: false`, a guest registers no new agent
     // (decision 0002-2).
     if guest && !policy.allow_guests {
@@ -470,19 +488,20 @@ impl AgentStore for PgAgentStore {
             match agent.disabled_reason {
                 None => agent,
                 Some(DisabledReason::OwnerLeft) => {
-                    return Err(Error::Api(
-                        crate::error::ApiError::new(
-                            ErrorCode::PermissionDenied,
-                            "the owner left the tenant, so the agent cannot be enabled",
-                        )
-                        .with_hint("register a new agent"),
-                    ));
+                    return Err(owner_left());
                 }
                 Some(_) => {
                     // A re-enabled agent counts against the agent limit as a new one does,
                     // under the limit lock (card PLAN-2, T-315).
                     let plan = crate::tenants::hold::lock_for_count(&mut tx, ctx.tenant).await?;
-                    let guest = owner_is_guest(&mut tx, ctx.tenant, agent.owner_id).await?;
+                    // The agent was read before the lock: a removal of its owner that committed
+                    // meanwhile disabled it for good (AUTH-4).
+                    let guest = live_agent_of_guest(&mut tx, ctx.tenant, agent.owner_id).await?;
+                    // For good also when the person is back by a new invitation.
+                    let now = agent_in(&mut tx, ctx.tenant, id).await?;
+                    if now.disabled_reason == Some(DisabledReason::OwnerLeft) {
+                        return Err(owner_left());
+                    }
                     check_agent_room(&mut tx, ctx.tenant, agent.owner_id, plan, guest).await?;
                     let r = sqlx::query(crate::sql!(
                         "update agents set disabled_at = null, disabled_reason = null, \

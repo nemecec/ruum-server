@@ -602,11 +602,19 @@ impl MemoryNodeStore {
         Ok(row)
     }
 
-    /// Purges a trashed root and everything below it.
+    /// Purges a trashed root and everything below it. The caller holds the write lock, so the
+    /// list of nodes stays true until they go.
     async fn purge_root(&self, ctx: &Context, id: NodeId, expired: bool) -> Result<ChangeInfo> {
         let (ids, name, links, typed_nodes) = {
             let st = self.st();
             let row = st.row(ctx.tenant, id)?;
+            // Restored between the caller's checks and the write lock (FILES-7).
+            if row.trash_root != Some(id) {
+                return Err(rules::conflict(
+                    "the node is not a trashed root",
+                    "read the trash again",
+                ));
+            }
             let ids = st.subtree(ctx.tenant, id, false);
             let links: Vec<(NodeId, NodeId)> = ids
                 .iter()
@@ -1155,6 +1163,10 @@ impl NodeStore for MemoryNodeStore {
             let row = st.live(ctx.tenant, id)?.clone();
             st.live(ctx.tenant, req.parent_id)?;
             rules::check_revision(&row.node, req.if_revision)?;
+            // The checks above and the tuples below depend on the old parent (AUTHZ-2).
+            if row.node.parent_id != Some(old_parent) {
+                return Err(rules::moved_meanwhile());
+            }
             let wanted = wanted.unwrap_or_else(|| row.node.name.clone());
             if old_parent == req.parent_id && row.node.name == wanted {
                 Err(row.node)
@@ -1608,6 +1620,9 @@ impl NodeStore for MemoryNodeStore {
                     "read it again",
                 ));
             }
+            if row.node.parent_id != Some(old_parent) {
+                return Err(rules::moved_meanwhile());
+            }
             st.live(ctx.tenant, dest)?;
             let taken = st.taken(ctx.tenant, dest, Some(id));
             let name = rules::pick_name(&row.node.name, row.node.kind, req.on_conflict, &taken)?;
@@ -1871,7 +1886,12 @@ impl NodeStore for MemoryNodeStore {
                     count += 1;
                     last = Some(c);
                 }
-                Err(e) if rules::is_not_found(&e) => {}
+                // Gone or restored meanwhile.
+                Err(Error::Api(e))
+                    if matches!(
+                        e.code,
+                        crate::error::ErrorCode::NotFound | crate::error::ErrorCode::Conflict
+                    ) => {}
                 Err(e) => return Err(e),
             }
         }

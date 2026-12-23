@@ -1507,7 +1507,184 @@ async fn accepts_and_a_smaller_plan_never_end_over_the_limit(a: Area) {
     }
 }
 
+/// The relations that `user` has on the tenant.
+async fn relations_of(a: &Area, tenant: TenantId, user: UserId) -> Vec<String> {
+    let me = format!("@user:{user}");
+    a.tenant_tuples(tenant)
+        .await
+        .into_iter()
+        .filter_map(|t| t.strip_suffix(&me).map(str::to_string))
+        .collect()
+}
+
+/// Card TREE-1, AUTHZ-3 scenario 1: a removal reads the role under the limit lock, so a role
+/// change at the same moment leaves nothing in the graph; and it takes every relation of the
+/// person, also one that an earlier fault left there.
+async fn a_removed_person_keeps_no_role_in_the_graph(a: Area) {
+    use std::time::Duration;
+    let t = team(&a).await;
+    let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+    // The old damage: the row says "member", the graph also says "admin".
+    let stale = vec![crate::authz::RelationshipUpdate::Touch(
+        crate::authz::tuples::tenant_role(tid, "admin", who),
+    )];
+    match &a.pool {
+        Some(pool) => {
+            let mut c = system(pool).await;
+            crate::authz::outbox::enqueue(&mut c, tid, &stale)
+                .await
+                .unwrap();
+        }
+        None => {
+            let authz = a.authz.clone().expect("the memory area has an engine");
+            crate::authz::Authz::write(&*authz, stale).await.unwrap();
+        }
+    }
+    assert_eq!(relations_of(&a, tid, who).await, ["admin", "member"]);
+    let hold = a.tenants.hold_limits(tid).await.unwrap();
+    let (tenants, c) = (a.tenants.clone(), oc.clone());
+    let promote = tokio::spawn(async move {
+        tenants
+            .update_member(&c, who, MemberRole::Admin, None)
+            .await
+    });
+    let (tenants, c) = (a.tenants.clone(), oc.clone());
+    let remove = tokio::spawn(async move { tenants.remove_member(&c, who).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!promote.is_finished(), "a role change waits for the lock");
+    assert!(!remove.is_finished(), "a removal waits for the lock");
+    drop(hold);
+    let promoted = tokio::time::timeout(Duration::from_secs(10), promote)
+        .await
+        .expect("the role change goes on")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), remove)
+        .await
+        .expect("the removal goes on")
+        .unwrap()
+        .unwrap();
+    if promoted.is_err() {
+        assert_eq!(code(promoted), ErrorCode::NotFound);
+    }
+    assert_eq!(a.tenants.role_of(tid, who).await.unwrap(), None);
+    assert!(relations_of(&a, tid, who).await.is_empty());
+}
+
+/// Card TREE-1, AUTHZ-3 scenario 2: of two owners who leave at once, one stays.
+async fn two_owners_who_leave_at_once_leave_one(a: Area) {
+    let t = team(&a).await;
+    let tid = t.tenant.id;
+    a.tenants
+        .update_member(&ctx(tid, t.owner.id), t.member.id, MemberRole::Owner, None)
+        .await
+        .unwrap();
+    let hold = a.tenants.hold_limits(tid).await.unwrap();
+    let tasks = [t.owner.id, t.member.id].map(|who| {
+        let tenants = a.tenants.clone();
+        tokio::spawn(async move { tenants.remove_member(&ctx(tid, who), who).await })
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    drop(hold);
+    let mut left = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(()) => left += 1,
+            refused => assert_eq!(code(refused), ErrorCode::Conflict),
+        }
+    }
+    assert_eq!(left, 1);
+}
+
+/// Card TREE-1, AUTH-4: an agent that a person registers while an admin removes them is not
+/// there, or it is disabled with the others.
+async fn a_removed_person_gets_no_live_agent(a: Area) {
+    let t = team(&a).await;
+    let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+    let hold = a.tenants.hold_limits(tid).await.unwrap();
+    let tenants = a.tenants.clone();
+    let remove = tokio::spawn(async move { tenants.remove_member(&oc, who).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let agents = a.agents.clone();
+    let register = tokio::spawn(async move {
+        let agent = NewAgent {
+            name: "late".into(),
+            description: None,
+            scope: AgentScope {
+                subtree: None,
+                max_role: Role::Edit,
+                expires_at: None,
+                budget: Budget::default(),
+            },
+        };
+        agents.register(&ctx(tid, who), agent).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(hold);
+    remove.await.unwrap().unwrap();
+    match register.await.unwrap() {
+        Ok(agent) => assert_eq!(
+            code(a.agents.authenticate(tid, agent.id).await),
+            ErrorCode::AgentDisabled
+        ),
+        refused => assert_eq!(code(refused), ErrorCode::NotFound),
+    }
+    // After the removal it is always refused, whatever the caller checked before.
+    let agent = NewAgent {
+        name: "later".into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: Role::Edit,
+            expires_at: None,
+            budget: Budget::default(),
+        },
+    };
+    assert_eq!(
+        code(a.agents.register(&ctx(tid, who), agent).await),
+        ErrorCode::NotFound
+    );
+}
+
+/// Card TREE-1, AUTH-4: a person resumes a paused agent while an admin removes them. The agent
+/// stays off, also when the resume read it before the removal.
+async fn a_paused_agent_of_a_removed_person_stays_off(a: Area) {
+    let t = team(&a).await;
+    let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+    let agent = NewAgent {
+        name: "paused".into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: Role::Edit,
+            expires_at: None,
+            budget: Budget::default(),
+        },
+    };
+    let mc = ctx(tid, who);
+    let id = a.agents.register(&mc, agent).await.unwrap().id;
+    a.agents.set_disabled(&mc, id, true).await.unwrap();
+    let hold = a.tenants.hold_limits(tid).await.unwrap();
+    let tenants = a.tenants.clone();
+    let remove = tokio::spawn(async move { tenants.remove_member(&oc, who).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let agents = a.agents.clone();
+    let enable = tokio::spawn(async move { agents.set_disabled(&mc, id, false).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(hold);
+    remove.await.unwrap().unwrap();
+    // Refused after the removal, or done before it and then ended by it.
+    let _ = enable.await.unwrap();
+    assert_eq!(
+        code(a.agents.authenticate(tid, id).await),
+        ErrorCode::AgentDisabled
+    );
+}
+
 crate::conformance!(
+    a_paused_agent_of_a_removed_person_stays_off,
+    a_removed_person_keeps_no_role_in_the_graph,
+    two_owners_who_leave_at_once_leave_one,
+    a_removed_person_gets_no_live_agent,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,
@@ -1706,6 +1883,50 @@ mod email_grants {
             a.tenants.role_of(t.tenant.id, stranger.id).await.unwrap(),
             None
         );
+    }
+
+    /// Kimi's TREE1-RC-3: a grant on a node in the trash does not bind, so no tuple comes to a
+    /// node that a purge works on. It binds when the node is back.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_email_grant_in_the_trash_does_not_bind(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let stranger = user(&a, "stranger").await;
+        let grant = email_grant(&pool, &t, &stranger.email, "view").await;
+        let node = Uuid::now_v7();
+        let mut tx = system(&pool).await;
+        sqlx::query(
+            "insert into nodes (id, tenant_id, parent_id, name, kind, owner_id, trashed_at, \
+             trash_root, created_kind, created_by, updated_kind, updated_by) \
+             values ($1, $2, $3, 'old', 'folder', $4, now(), $1, 'user', $4, 'user', $4)",
+        )
+        .bind(node)
+        .bind(t.tenant.id)
+        .bind(t.tenant.root_node_id)
+        .bind(t.owner.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("update grants set node_id = $2 where id = $1")
+            .bind(grant)
+            .bind(node)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (session, _) = a.identity.create_session(stranger.id, None).await.unwrap();
+        let bind = || a.identity.bind_email_grants(stranger.id, session.id, true);
+        assert_eq!(bind().await.unwrap(), 0);
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));
+        let mut tx = system(&pool).await;
+        sqlx::query("update nodes set trashed_at = null, trash_root = null where id = $1")
+            .bind(node)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(bind().await.unwrap(), 1);
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("user"));
     }
 
     /// The outbox row of an invitation holds no token; a revoke before the send means no mail
@@ -2231,4 +2452,50 @@ mod limit_locks {
             .unwrap();
         assert_eq!(a.tenants.find(team.id).await.unwrap().plan, Plan::Free);
     }
+}
+
+/// Kimi's TREE1-AUTH-1: a resume reads the agent, then the owner is removed and comes back by an
+/// invitation, and only then the resume gets the limit lock. The agent stays off for good.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resume_after_a_return_stays_refused(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let (tid, mc) = (t.tenant.id, ctx(t.tenant.id, t.member.id));
+    let agent = NewAgent {
+        name: "paused".into(),
+        description: None,
+        scope: AgentScope {
+            subtree: None,
+            max_role: Role::Edit,
+            expires_at: None,
+            budget: Budget::default(),
+        },
+    };
+    let id = a.agents.register(&mc, agent).await.unwrap().id;
+    a.agents.set_disabled(&mc, id, true).await.unwrap();
+    // The removal and the return in one transaction: the membership is there after both.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    hold::lock_for_count(&mut tx, tid).await.unwrap();
+    let agents = a.agents.clone();
+    let resume = tokio::spawn(async move { agents.set_disabled(&mc, id, false).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!resume.is_finished(), "the resume waits for the lock");
+    sqlx::query(
+        "update agents set disabled_reason = 'owner_left' where tenant_id = $1 and id = $2",
+    )
+    .bind(tid)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(code(resume.await.unwrap()), ErrorCode::PermissionDenied);
+    assert_eq!(
+        code(a.agents.authenticate(tid, id).await),
+        ErrorCode::AgentDisabled
+    );
 }

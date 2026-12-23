@@ -722,6 +722,11 @@ pub mod gateway {
         {
             return Ok(None);
         }
+        // An app in the trash, or one that is purged and whose provider is not done yet, serves
+        // nobody, whatever the graph says (card TREE-1).
+        if app_in_trash(s, b.tenant_id, b.app_id).await? {
+            return Ok(None);
+        }
         let (allowed, admitted) = if may_open(s, b, session.user_id).await? {
             let open = open_to_all(s, b).await?;
             let allowed = !stale_public_grant(s, b, session.user_id, open).await?;

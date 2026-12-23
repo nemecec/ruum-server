@@ -77,15 +77,16 @@
 //! transaction, then its node rows. Before, a save that held the share lock on an app and waited
 //! for the project folder deadlocked with a trash of that folder, which held the folder and waited
 //! for the app's row. Now one of them waits for the other before it locks any node row. Moves and
-//! trashes do not wait for each other (shared mode); their cleanups serialize on the row locks of
-//! `project_publications`, which they only update (only a save inserts a row).
+//! trashes do not wait for each other at this lock (shared mode), but at the tenant's tree lock,
+//! which they take right after it (`nodes::postgres`, "The tree lock"). Their cleanups only update
+//! rows of `project_publications` (only a save inserts a row).
 //!
 //! The full order per transaction:
 //! - save: publication lock (exclusive), item path rows (share), project folder, `apps` rows,
 //!   journal counter;
 //! - revocation: `tenant_app_settings` row, publication lock (exclusive), `project_publications`
 //!   rows, `apps` rows, journal counter;
-//! - move and trash: publication lock (shared), node rows, `project_publications` rows, `apps`
+//! - move and trash: publication lock (shared), tree lock, node rows, `project_publications` rows, `apps`
 //!   rows, journal counter.
 
 pub mod memory;

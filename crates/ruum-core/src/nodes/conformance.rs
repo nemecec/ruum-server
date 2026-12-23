@@ -20,6 +20,8 @@ use crate::tenants::{MemberRole, Plan, RootCreated, Tenant, TenantKind, TenantPo
 use sqlx::PgPool;
 use std::sync::Arc;
 
+mod races;
+
 struct World {
     authz: Arc<MemoryAuthz>,
     tenants: Arc<TestTenants>,
@@ -204,6 +206,7 @@ async fn run(w: &World, b: &dyn Backend) {
     search(w, b).await;
     typed_nodes(w, b).await;
     typed_rules(w, b).await;
+    long_writes_and_twin_links(w, b).await;
     let events = b.events(w).await;
     for e in [
         "node.created",
@@ -1516,6 +1519,67 @@ async fn member_link_loops(w: &World, b: &dyn Backend) {
         .await
         .unwrap();
     assert!(!w.sees(w.guest, t.id).await);
+}
+
+/// Card TREE-1, AUTHZ-1: a folder with two member links to one target, and more nodes than one
+/// engine write takes. The engine of the suite has SpiceDB's limits, so a store that sends one
+/// long write, or one relationship twice, fails here.
+async fn long_writes_and_twin_links(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let o = w.user(w.owner);
+    let s = b.nodes();
+    let copy_into = |parent: NodeId| CopyRequest {
+        parent_id: parent,
+        name: None,
+        on_conflict: OnConflict::Rename,
+    };
+    let g = mk(b, &m, folder(w.root, "LongG")).await;
+    let target = mk(b, &m, file(g.id, "x")).await;
+    let twins = mk(b, &m, folder(g.id, "Twins")).await;
+    w.grant(twins.id, Role::View, w.guest).await;
+    for name in ["one", "two"] {
+        mk(b, &m, link(twins.id, name, LinkKind::Member, target.id)).await;
+    }
+    assert!(w.sees(w.guest, target.id).await);
+    let copy = s.copy(&m, twins.id, copy_into(g.id)).await.unwrap().value;
+    s.trash(&m, twins.id, None).await.unwrap();
+    assert!(!w.sees(w.guest, target.id).await);
+    s.restore(&m, twins.id, RestoreRequest::default())
+        .await
+        .unwrap();
+    assert!(w.sees(w.guest, target.id).await);
+    // The copy goes for good; the links of the first folder still count.
+    s.trash(&m, copy.id, None).await.unwrap();
+    s.purge(&o, copy.id).await.unwrap();
+    assert!(w.sees(w.guest, target.id).await);
+
+    // 16 folders with 32 files: 529 nodes with the root folder, and two tuples each.
+    let big = mk(b, &m, folder(w.root, "LongBig")).await;
+    let shelf = mk(b, &m, folder(big.id, "Shelf")).await;
+    for i in 0..32 {
+        mk(b, &m, file(shelf.id, &format!("f{i}"))).await;
+    }
+    for _ in 1..16 {
+        s.copy(&m, shelf.id, copy_into(big.id)).await.unwrap();
+    }
+    let copy = s.copy(&m, big.id, copy_into(g.id)).await.unwrap().value;
+    w.grant(copy.id, Role::View, w.guest).await;
+    let shelves = s
+        .list_children(&m, copy.id, ChildOrder::Name, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(shelves.len(), 16);
+    for f in &shelves {
+        assert!(w.sees(w.guest, f.id).await);
+    }
+    s.trash(&m, copy.id, None).await.unwrap();
+    s.purge(&o, copy.id).await.unwrap();
+    for f in &shelves {
+        assert!(!w.sees(w.guest, f.id).await);
+        let left = w.authz.read(&ObjectRef::node(f.id)).await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
 }
 
 async fn isolation(w: &World, b: &dyn Backend) {

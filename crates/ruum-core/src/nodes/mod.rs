@@ -37,6 +37,7 @@
 
 pub mod memory;
 pub mod postgres;
+pub mod repair;
 pub mod rules;
 pub mod typed;
 
