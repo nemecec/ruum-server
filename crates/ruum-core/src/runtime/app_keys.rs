@@ -129,8 +129,10 @@ impl AppKeys {
     }
 
     /// What the run of `id` must find in a visitor's token, as its environment (name, value).
-    /// Made at each run start and never stored with the instance, so an app that was deployed
-    /// before this existed gets it at its next start. Public values: nothing redacts them.
+    /// On Kubernetes it is made at each run start and never stored, so an app that was deployed
+    /// before this existed gets it at its next start. The Docker driver sets it when it makes the
+    /// container, and a wake starts the same container: the values of an instance never change.
+    /// Public values: nothing redacts them.
     pub fn visitor_env(&self, id: &WorkloadIdentity) -> [(&'static str, String); 3] {
         use crate::{apps::runtime_tokens::expected_audience, identity::app_sign_in::AppEnv};
         let env = match id.environment {

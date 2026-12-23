@@ -31,8 +31,9 @@
 #    is BLOCKED, not a FAIL (the next start of the app gets the file). Only a file that is really
 #    absent counts so: a published set or a file that is not a set of public keys is a FAIL.
 #    And the settings of the visitor check (card APP-ENV): a process of that sandbox must have
-#    RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV, each with a value. Only these names are printed, never a
-#    value. A sandbox that another release started (its supervisor image is not the live server's) and
+#    RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV with the values of this app's live run (the core's issuer,
+#    app:<app ID>, live). Only these names are printed, never a value of the sandbox. A wrong value is a
+#    FAIL with every supervisor. A sandbox that another release started (its supervisor image is not the live server's) and
 #    that has none is BLOCKED, and release.sh shows that line as a warning: nothing is proven yet. A
 #    sandbox that the live release started has the live image, so without the names it is a FAIL.
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
@@ -348,18 +349,25 @@ esac
 
 # The settings of the visitor check (card APP-ENV). The supervisor gives them to the app's process, not
 # to the container, so the environment of a kubectl exec has none: the script looks at every process
-# whose environment it can read and answers the names of the one that has the most.
-JS_ENV='const fs=require("fs"),want=["RUUM_ISSUER","RUUM_AUDIENCE","RUUM_ENV"];let best=[];
+# whose environment it can read and takes the one with the most right values. The right values come
+# from here, never from the sandbox: the core's issuer, and the app that the platform database names
+# for the host (its live audience). It answers names only: NAME (no value) or wrong:NAME.
+JS_ENV='const fs=require("fs"),want={RUUM_ISSUER:process.argv[1],RUUM_AUDIENCE:process.argv[2],RUUM_ENV:"live"};let best=null,top=-1;
 for(const p of fs.readdirSync("/proc")){if(!/^[0-9]+$/.test(p))continue;let e="";try{e=fs.readFileSync("/proc/"+p+"/environ","utf8")}catch(x){continue}
-const v=e.split("\0"),has=want.filter(n=>v.some(s=>s.startsWith(n+"=")&&s.length>n.length+1));if(has.length>best.length)best=has}
-console.log("visitor-env "+want.filter(n=>!best.includes(n)).join(","));'
-missing="$(in_sandbox node -e "$JS_ENV")"
+const v=e.split("\0"),bad=[];let score=0;for(const n in want){const s=v.find(s=>s.startsWith(n+"=")&&s.length>n.length+1);
+if(!s)bad.push(n);else if(s.slice(n.length+1)===want[n])score+=4;else{bad.push("wrong:"+n);score+=1}}
+if(score>top){top=score;best=bad}}
+console.log("visitor-env "+(best||Object.keys(want)).join(","));'
+missing="$(in_sandbox node -e "$JS_ENV" "${core%/}" "app:${ids#* }")"
 if [[ "$missing" == "visitor-env " || "$missing" == "visitor-env" ]]; then
-  pass "the app in the sandbox $pod has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV"
+  pass "the app in the sandbox $pod has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV of this app's live run"
 elif net_error "$missing"; then
   unread "could not look for the settings of the visitor check through kubectl exec in $pod: $missing"
-elif [[ ! "$missing" =~ ^visitor-env\ [A-Z_,]+$ ]]; then
+elif [[ ! "$missing" =~ ^visitor-env\ (wrong:)?[A-Z_]+(,(wrong:)?[A-Z_]+)*$ ]]; then
   fail "the settings of the visitor check could not be read in the sandbox $pod"
+elif [[ "$missing" == *wrong:* ]]; then
+  # No release sets a wrong value, so this is a fault with every supervisor.
+  fail "the app in the sandbox $pod has not the settings of the visitor check of its live run (${missing#* }; without 'wrong:' there is no value): it refuses its visitors, jobs and app calls, or accepts another app's"
 elif other_release; then
   blocked "the settings of the visitor check are not proven: another release started the sandbox $pod (another supervisor image), and its app has no ${missing#* }. After the next start of the app run this check again: it fails when the live release does not set them"
 elif [[ $? == 1 ]]; then
