@@ -611,7 +611,9 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
         }
     };
     assert!(approvals_of(node).await.is_empty(), "403 made an approval");
-    // The dry run on live: 403 at once, also while the migration lock is held.
+    // The dry run on live: 403 at once, also while the migration lock is held. The grant comes
+    // first: it takes a restore point, which waits for the lock (card MAIL-1).
+    give_write_live(&w, node, &agent).await;
     let held = db
         .deps()
         .store
@@ -620,7 +622,6 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
         .unwrap();
     let mut dry = r.clone();
     dry.dry_run = Some(true);
-    give_write_live(&w, node, &agent).await;
     let refused = tokio::time::timeout(
         Duration::from_secs(2),
         db.apply_migration(&ac, node, dry, ""),
