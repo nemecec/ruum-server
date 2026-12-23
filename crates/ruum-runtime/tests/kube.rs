@@ -4194,6 +4194,14 @@ async fn a_retry_while_a_claim_is_given_back_is_told_to_ask_again() {
             "a retry while the claim is given back"
         );
     }
+    // 18 s for the write and twice 5 s for the clean-ups (cards SANDBOX-2 and EGRESS-1): a claim of
+    // 24 s can still be given back (Kimi's re-check of run 44).
+    *ledger.older.lock().unwrap() = Duration::from_secs(24);
+    assert_eq!(
+        two.supervisor_launch(&tok, ip).await.unwrap_err(),
+        LaunchRefusal::NotReady,
+        "a claim whose clean-ups can still be in work"
+    );
     // Too old to be in work: final.
     *ledger.older.lock().unwrap() = Duration::from_secs(60);
     assert_eq!(

@@ -151,13 +151,15 @@ const LOG_MISSES: u32 = 4;
 pub const LAUNCH_CLAIM_WITHIN: Duration = Duration::from_secs(12);
 /// ... and its seal is written at most this long after the start.
 pub const LAUNCH_WRITE_WITHIN: Duration = Duration::from_secs(18);
-/// The time to give a claim back to the ledger after a launch that surely did not happen.
+/// The time for each of the two clean-ups after a launch that surely did not happen, one after the
+/// other: a look at its egress registration, then its claim goes back to the ledger. In this order,
+/// so the first cannot meet the registration of a next try that already has the claim.
 const LAUNCH_RELEASE_WITHIN: Duration = Duration::from_secs(5);
 /// How long after its claim a launch can still be in work: the claim comes after the start of
-/// the request, and the write and the release end within these times. A claim that is older and
-/// whose launch is not in the seal is never answered.
+/// the request, and the write and both clean-ups end within these times (28 s). A claim that is
+/// older and whose launch is not in the seal is never answered.
 const LAUNCH_CLAIM_IN_WORK: Duration =
-    Duration::from_secs(LAUNCH_WRITE_WITHIN.as_secs() + LAUNCH_RELEASE_WITHIN.as_secs());
+    Duration::from_secs(LAUNCH_WRITE_WITHIN.as_secs() + 2 * LAUNCH_RELEASE_WITHIN.as_secs());
 /// How long the pod of an exited run stays, so the log followers read its end.
 const EXITED_POD_KEEP: Duration = Duration::from_secs(60);
 /// The tries of a sealed record write that loses a race.
