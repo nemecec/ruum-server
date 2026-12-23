@@ -847,7 +847,8 @@ async fn forward_sandbox(
     // A second try only when the first address took no connection and nothing was sent. Both
     // tries share one hold (kimi-run12-g1b 2: the second one may wait for the app to listen).
     let deadline = tokio::time::Instant::now() + gw.sandboxes.config.hold;
-    for _ in 0..2 {
+    let mut again = true;
+    loop {
         let url = match gw.sandboxes.route_until(&q, deadline).await {
             Route::Ready(u) => u,
             Route::Busy | Route::Starting => return pages::starting(site.look()),
@@ -871,12 +872,16 @@ async fn forward_sandbox(
             Sent::NoConnection(back) => {
                 gw.sandboxes.forget(&q);
                 match back {
-                    Some(o) => out = o,
-                    // A request with a body is not sent twice. It still counts: the upstream
-                    // took no connection, so no byte of the body was sent, and the visitor did
-                    // not cause it (the body rule covers slow or broken answers only). Not when
-                    // the platform took the instance away (card PUBLISH-2).
-                    None => {
+                    Some(o) if again => {
+                        again = false;
+                        out = o;
+                    }
+                    // The second try failed too, or the request has a body and is not sent
+                    // twice. It counts: the upstream took no connection, so no byte of a body was
+                    // sent, and the visitor did not cause it (the body rule covers slow or broken
+                    // answers only). Not when the platform took the instance away (card
+                    // PUBLISH-2).
+                    _ => {
                         if !gw.sandboxes.taken_away(&q, &url, deadline).await {
                             gw.metrics.record_gateway_5xx(site, from.visitor);
                         }
@@ -886,8 +891,6 @@ async fn forward_sandbox(
             }
         }
     }
-    gw.metrics.record_gateway_5xx(site, from.visitor);
-    pages::not_running(site.look())
 }
 
 /// Whether a recheck found the visitor of the handshake (review-g1b 1): the same person with

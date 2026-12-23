@@ -563,7 +563,7 @@ impl SandboxHold {
                 told.platform_fault
                     || match told.answer {
                         UpstreamAnswer::Ready { url: now } => {
-                            upstream_url(&now).is_some_and(|now| now != url)
+                            upstream_url(&now).is_none_or(|now| now != url)
                         }
                         UpstreamAnswer::Starting | UpstreamAnswer::OverLimit => true,
                         UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => false,
@@ -628,7 +628,8 @@ impl SandboxHold {
                                 event = "gateway.upstream_refused",
                                 "the core gave an upstream that is not http://host:port"
                             );
-                            Route::NotRunning
+                            // The core's mistake, not the app's.
+                            Route::PlatformFault { crashed: false }
                         }
                     };
                 }

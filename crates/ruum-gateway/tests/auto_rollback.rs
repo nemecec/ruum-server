@@ -766,6 +766,54 @@ async fn a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
     }
 }
 
+/// RELIABILITY-6 (Kimi r6, 4): a request without a body is sent a second time. When that finds nobody
+/// either, the core says whose fault it is.
+#[tokio::test]
+async fn a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
+    // The first address was remembered. The core names another one, which goes away too.
+    for (fault, counted) in [(true, 0), (false, 1)] {
+        let sc = setup_scene(true).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(async || StatusCode::OK);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        sc.sandboxes.set(UpstreamAnswer::Ready { url });
+        let who = Some("member-a");
+        let get = async || send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
+        assert_eq!(get().await, StatusCode::OK);
+        server.abort();
+        let _ = server.await;
+        // It takes the connection of the gateway's check and goes away.
+        let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", next.local_addr().unwrap());
+        let checked = tokio::spawn(async move { next.accept().await.is_ok() });
+        sc.sandboxes.set(UpstreamAnswer::Ready { url });
+        sc.sandboxes
+            .platform_fault
+            .store(fault, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(get().await, StatusCode::BAD_GATEWAY);
+        assert!(checked.await.unwrap(), "there was no second try");
+        sc.gw.flush_metrics().await.unwrap();
+        assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{fault}");
+    }
+}
+
+/// RELIABILITY-6 (Kimi r6, 5): an address of the core that is none is the core's mistake.
+#[tokio::test]
+async fn a_malformed_address_of_the_core_does_not_count() {
+    let sc = setup_scene(true).await;
+    sc.sandboxes.set(UpstreamAnswer::Ready {
+        url: "ftp://nowhere/path".into(),
+    });
+    let who = Some("member-a");
+    let status = send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    sc.gw.flush_metrics().await.unwrap();
+    assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, 0);
+}
+
 #[tokio::test]
 async fn visitor_4xx_flood_and_forged_browser_telemetry_never_trigger_rollback() {
     let sc = setup_scene(false).await;

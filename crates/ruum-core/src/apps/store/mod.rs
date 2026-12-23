@@ -28,7 +28,7 @@ pub(crate) mod conformance;
 
 use super::settings::AppSettings;
 use crate::actor::{Actor, Context};
-use crate::error::{Error, Result};
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, VersionId};
 use crate::journal::ChangeInfo;
 use crate::paging::{Cursor, Page, PageRequest};
@@ -702,7 +702,62 @@ pub struct ReleaseRun {
     pub regrant_live: Option<Uuid>,
     /// The migrations that the release was about to run on live databases.
     pub migrations: Vec<RunMigration>,
+    /// The targets of the live bindings, as the release found them.
+    pub targets: RunTargets,
+    /// Who may act for this record now: the release itself (its deployment ID), or the sweep that
+    /// took it over ([`AppStore::take_release_run`]).
+    pub owner: Uuid,
     pub started_at: OffsetDateTime,
+}
+
+impl ReleaseRun {
+    pub fn fence(&self) -> RunFence {
+        RunFence {
+            deployment: self.deployment_id,
+            owner: self.owner,
+        }
+    }
+}
+
+/// The right to change the live side for a [`ReleaseRun`]. A write with a fence happens only while
+/// the record is there and has this owner, checked in the transaction of the write: so a release
+/// that lost its live switch without a sign (the lock's connection broke) writes nothing after a
+/// sweep took its record over or the trash ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunFence {
+    pub deployment: Uuid,
+    pub owner: Uuid,
+}
+
+impl RunFence {
+    /// The fence of the release `deployment` itself.
+    pub fn of_release(deployment: Uuid) -> Self {
+        Self {
+            deployment,
+            owner: deployment,
+        }
+    }
+}
+
+/// The error of a write whose [`RunFence`] does not hold any more; nothing was written.
+pub fn release_run_lost() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this publish was stopped: another server took it over, or the app went to the trash",
+        )
+        .with_hint("read the app again and repeat the publish"),
+    )
+}
+
+/// The target node of each live binding, by the binding's name. The repair of a cut release grants
+/// on these nodes only: a path of the manifest could name another node by now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTargets {
+    /// Of the version that the release makes live.
+    pub release: std::collections::BTreeMap<String, NodeId>,
+    /// Of the version that was live before ([`ReleaseRun::regrant_live`]).
+    pub live: std::collections::BTreeMap<String, NodeId>,
 }
 
 /// A migration of a [`ReleaseRun`].
@@ -719,6 +774,7 @@ pub struct NewReleaseRun {
     pub deployment_id: Uuid,
     pub regrant_live: Option<Uuid>,
     pub migrations: Vec<RunMigration>,
+    pub targets: RunTargets,
 }
 
 /// A deployment as the garbage collection of static sites sees it
@@ -1827,7 +1883,18 @@ pub trait AppStore: Send + Sync {
     /// ([`release_version`]), makes it the app's live deployment, supersedes the old live one,
     /// fixes the slug and writes [`release_entries`]. `409 conflict` (nothing written) when the
     /// live deployment is not `r.expected_live` any more.
-    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released>;
+    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+        self.release_of_run(ctx, d, r, None).await
+    }
+
+    /// [`Self::release`] while `fence` holds, else [`release_run_lost`] and nothing written.
+    async fn release_of_run(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+    ) -> Result<Released>;
 
     /// Takes the live-switch lock of `app` across processes and holds it until the guard
     /// drops (Kimi W-2s run 10b, 1): the service runs the live-release hooks, the release and
@@ -1970,20 +2037,30 @@ pub trait AppStore: Send + Sync {
     /// (card PUBLISH-2). The caller holds the live switch.
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
-    /// Ends the record of `deployment`; with `None` every record of `app` (the trash and the purge:
-    /// nothing is given back any more).
+    /// Takes the record of `deployment` over: from now on only the fence of the returned record
+    /// holds, so the release that made it, if it still runs, writes nothing more. The caller holds
+    /// the live switch. `None` when the record ended.
+    async fn take_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<ReleaseRun>>;
+
+    /// Ends the record of `run`, if that fence still holds; with `None` every record of `app` (the
+    /// trash: nothing is given back any more).
     async fn end_release_run(
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
+        run: Option<RunFence>,
     ) -> Result<()>;
 
     /// The record of `deployment`, if it is still there.
     async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>>;
 
-    /// The records of every tenant, oldest first, at most `limit`: releases that run now and the
-    /// ones a stopped server left. A platform job (the sweeper), not a tenant call.
+    /// The records of every tenant, at most `limit`: releases that run now and the ones a stopped
+    /// server left. The one that was made or taken over the longest ago comes first, so records
+    /// that cannot be repaired never keep the others out. A platform job (the sweeper), not a tenant call.
     async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>>;
 
     /// Every deployment of the tenant, with whether its static site is still reachable (see
@@ -2066,6 +2143,17 @@ pub trait AppStore: Send + Sync {
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         rows: Vec<NewBinding>,
+    ) -> Result<Vec<BindingRow>> {
+        self.grant_bindings_of_run(ctx, authz, rows, None).await
+    }
+
+    /// [`Self::grant_bindings`] while `fence` holds, else [`release_run_lost`].
+    async fn grant_bindings_of_run(
+        &self,
+        ctx: &Context,
+        authz: &dyn crate::authz::Authz,
+        rows: Vec<NewBinding>,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>>;
 
     /// Ends the rows of `ids` that are still active: `revoked_at`, `revoke_reason`, an
@@ -2078,6 +2166,19 @@ pub trait AppStore: Send + Sync {
         authz: &dyn crate::authz::Authz,
         ids: &[Uuid],
         reason: RevokeReason,
+    ) -> Result<Vec<BindingRow>> {
+        self.revoke_bindings_of_run(ctx, authz, ids, reason, None)
+            .await
+    }
+
+    /// [`Self::revoke_bindings`] while `fence` holds, else [`release_run_lost`].
+    async fn revoke_bindings_of_run(
+        &self,
+        ctx: &Context,
+        authz: &dyn crate::authz::Authz,
+        ids: &[Uuid],
+        reason: RevokeReason,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>>;
 
     /// The binding rows of the tenant that match `q`, oldest first, at most `q.limit`.

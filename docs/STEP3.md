@@ -760,8 +760,8 @@ release runs, so the release was cut off. Then the sweeper does this:
 - It gives the live grants that miss, with the rights the publisher has now. When the release did not
   go live, it does so only if the version that was live when it began still is, and had all its
   grants then. For an agent's publish and for an automatic rollback it gives no grants: an issue of
-  the app asks a person to publish the live version again. The same issue comes when the repair
-  gives up, for example because the publisher may not give the access any more.
+  the app asks a person to publish the live version again. It grants on the nodes that the record
+  names, never on what a path of `app.yaml` names by then.
 - It never undoes a migration that the cut release committed. When the release did not go live, an
   issue of the app names the migrations that ran or may have run (severity `critical`, one per
   release). It leaves out the ones that the version which is live by then has too. A later publish
@@ -774,7 +774,15 @@ An app in the trash gets nothing back, and its records end. The trash ends the g
 again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
 the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
 
-It tries a failed repair again for 24 hours (provisional).
+A repair that fails is tried again in each round, until it passes or the app goes to the trash. After
+24 hours (provisional) an issue tells a person what is missing, for example because the publisher may
+not give the access any more. The record also stays until that issue is written.
+
+The live switch is a lock on a database connection, and a release does not see it when that connection
+breaks. So a record has an owner (`owner_id`): the release first, then the sweep that takes it over. The
+grants, the revocations and the switch of a release check in their own transaction that the record is
+still theirs. A release that lost its switch then writes nothing more after a sweep or the trash
+(`409`).
 
 The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
 minute, for at most 2 hours; provisional). A server that cannot renew the lease stops the stages
@@ -845,9 +853,10 @@ gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and b
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
 `TimedOut`; "Restart after an end" says which end is whose) and failed health checks.
 The `502` page of an instance that the platform stopped, or could not start, wake or read, is not
-counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request with a body that finds
-no instance at a remembered address is counted only when the core still names that address or
-answers `crashed`. The `5xx` rule needs at least 5 visitors with a server error,
+counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request that finds no instance
+at a remembered address (after its second try, or at once when it has a body) is counted only when the
+core still names that address or answers `crashed` or `not_running`. An address from the core that
+is malformed is not counted. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the

@@ -20,7 +20,12 @@
 -- was live with all its grants when the release began, or null. Only when it still is live does
 -- the repair give back grants that a release ended without going live. `migrations`: what the
 -- release was about to run on live databases (`[{database_id, name}]`), so a release that was cut
--- off before it went live can say in an issue which of them ran.
+-- off before it went live can say in an issue which of them ran. `targets`: the node of each live
+-- binding by its name, of the new version and of the one before
+-- (`{"release": {name: id}, "live": {name: id}}`): the repair grants on these nodes only, never on
+-- what a path names by then. `owner_id`: who may act for the row, the release (its deployment) or
+-- the sweep that took it over last (`taken_at`). The writes of a release check it in their own
+-- transaction, so a release that lost the live switch writes nothing after a sweep or the trash.
 
 alter table app_deployments add column run_lease_until timestamptz;
 
@@ -33,6 +38,9 @@ create table app_release_runs (
     actor_obo      uuid,
     regrant_live_id uuid,
     migrations     jsonb not null default '[]',
+    targets        jsonb not null default '{}',
+    owner_id       uuid not null,
+    taken_at       timestamptz,
     started_at     timestamptz not null default now(),
     primary key (tenant_id, deployment_id),
     foreign key (tenant_id, app_node_id)
@@ -40,7 +48,8 @@ create table app_release_runs (
 );
 
 create index app_release_runs_app_idx on app_release_runs (tenant_id, app_node_id);
-create index app_release_runs_started_idx on app_release_runs (started_at);
+create index app_release_runs_order_idx
+    on app_release_runs ((coalesce(taken_at, started_at)), deployment_id);
 
 alter table app_release_runs enable row level security;
 alter table app_release_runs force row level security;

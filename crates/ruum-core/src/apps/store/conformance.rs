@@ -4568,6 +4568,10 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
             database_id: n,
             name: "0001_plants".into(),
         }],
+        targets: RunTargets {
+            release: [("docs".to_string(), n)].into(),
+            live: Default::default(),
+        },
     };
     for d in [d1, d2, d3] {
         s.begin_release_run(&ca, run(d)).await.unwrap();
@@ -4576,9 +4580,11 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     let r = s.release_run(a, d1).await.unwrap().unwrap();
     assert_eq!((r.app_node_id, r.actor), (n, Actor::user(ua)));
     assert_eq!(
-        (r.regrant_live, r.migrations),
+        (r.regrant_live, r.migrations.clone()),
         (Some(d3), run(d1).migrations)
     );
+    assert_eq!(r.targets, run(d1).targets);
+    assert_eq!(r.fence(), RunFence::of_release(d1));
     assert_eq!(
         s.release_run(a, d2).await.unwrap().unwrap().regrant_live,
         None
@@ -4586,8 +4592,108 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     assert_eq!(s.release_run(b, d1).await.unwrap(), None);
     s.end_release_run(b, n, None).await.unwrap();
     assert_eq!(mine().await.len(), 3, "another tenant ends nothing");
-    s.end_release_run(a, n, Some(d2)).await.unwrap();
+    s.end_release_run(a, n, Some(RunFence::of_release(d2)))
+        .await
+        .unwrap();
     assert_eq!(mine().await, [d1, d3]);
+    // A sweep takes a record over: the release that made it ends nothing and writes nothing.
+    assert_eq!(s.take_release_run(b, d1).await.unwrap(), None);
+    assert_eq!(s.take_release_run(a, d2).await.unwrap(), None);
+    let taken = s.take_release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(taken.owner, d1);
+    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(taken.clone()));
+    let order: Vec<Uuid> = s
+        .release_runs(10_000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.tenant_id == a)
+        .map(|r| r.deployment_id)
+        .collect();
+    assert_eq!(order, [d3, d1], "the one taken last comes last");
+    s.end_release_run(a, n, Some(RunFence::of_release(d1)))
+        .await
+        .unwrap();
+    assert_eq!(mine().await, [d1, d3]);
+    let authz = crate::authz::memory::MemoryAuthz::default();
+    let p = s
+        .insert_deployment(
+            &ca,
+            deployment(n, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap();
+    let kept = s
+        .grant_bindings(&ca, &authz, vec![new_binding(n, p.id, "docs", n)])
+        .await
+        .unwrap();
+    let live = deployment(n, Environment::Live, DeploymentState::Live);
+    let publish = Release {
+        kind: ReleaseKind::Publish,
+        expected_live: None,
+        restored_from: None,
+        rollback_of: None,
+        approval_id: None,
+        migrations_applied: 0,
+        rollback: None,
+    };
+    let of_nothing = RunFence::of_release(d2);
+    let elsewhere = RunFence {
+        deployment: d3,
+        ..taken.fence()
+    };
+    for lost in [RunFence::of_release(d1), of_nothing, elsewhere] {
+        let row = vec![new_binding(n, p.id, "again", n)];
+        let e = s.grant_bindings_of_run(&ca, &authz, row, Some(lost)).await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        let e = s
+            .revoke_bindings_of_run(
+                &ca,
+                &authz,
+                &[kept[0].id],
+                RevokeReason::Dropped,
+                Some(lost),
+            )
+            .await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        let e = s
+            .release_of_run(&ca, live.clone(), publish.clone(), Some(lost))
+            .await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+    }
+    let rows = s
+        .list_bindings(
+            a,
+            &BindingQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, kept);
+    assert_eq!(
+        s.get_app(a, n).await.unwrap().unwrap().live_deployment_id,
+        None
+    );
+    let mine_now = Some(taken.fence());
+    let row = vec![new_binding(n, p.id, "again", n)];
+    let again = s.grant_bindings_of_run(&ca, &authz, row, mine_now).await;
+    let ended = s
+        .revoke_bindings_of_run(
+            &ca,
+            &authz,
+            &[again.unwrap()[0].id],
+            RevokeReason::Dropped,
+            mine_now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended.len(), 1);
+    s.release_of_run(&ca, live, publish, mine_now)
+        .await
+        .unwrap();
+    s.delete_app_bindings(a, &authz, n, 10).await.unwrap();
     s.end_release_run(a, n, None).await.unwrap();
     assert!(mine().await.is_empty());
     // A purge takes them along.

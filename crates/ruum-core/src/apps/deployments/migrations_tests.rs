@@ -3382,6 +3382,7 @@ async fn migrations_of_a_cut_release_open_one_issue() {
                 name: name.into(),
             })
             .into(),
+        targets: Default::default(),
     };
     // Cut off before anything ran.
     store
@@ -3491,6 +3492,7 @@ async fn a_publish_does_not_hide_the_migrations_of_an_earlier_cut_release() {
                         database_id: live_db,
                         name: "0001_plants".into(),
                     }],
+                    targets: Default::default(),
                 },
             )
             .await

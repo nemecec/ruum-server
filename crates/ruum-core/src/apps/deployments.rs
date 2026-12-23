@@ -1041,7 +1041,8 @@ impl AppService {
                 self.refuse_trashed(ctx.tenant, app).await?;
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
-                    self.sync_live_bindings(ctx, app, dep.id, &planned).await?;
+                    self.sync_live_bindings(ctx, app, dep.id, &planned, None)
+                        .await?;
                 }
             }
             return Ok(Published::Live(Box::new(deployment_view(
@@ -1514,6 +1515,8 @@ impl AppService {
             None => None,
         };
         let id = Uuid::now_v7();
+        // Every write of this release to the live side needs its record (card PUBLISH-2).
+        let run = store::RunFence::of_release(id);
         // The new live deployment serves the same files: a copy of the index. The old live
         // deployment keeps serving until the store switches.
         // Under the tenant's site lock (shared): the garbage collection never deletes a file
@@ -1598,6 +1601,13 @@ impl AppService {
                         .then_some(live),
                     _ => None,
                 };
+                let targets = store::RunTargets {
+                    release: planned.iter().map(|r| (r.name.clone(), r.target)).collect(),
+                    live: match regrant_live {
+                        Some(_) => self.live_targets(ctx.tenant, app.node_id).await?,
+                        None => Default::default(),
+                    },
+                };
                 let migrations = allowed_migrations
                     .iter()
                     .flat_map(|(db, names)| {
@@ -1616,6 +1626,7 @@ impl AppService {
                             deployment_id: id,
                             regrant_live,
                             migrations,
+                            targets,
                         },
                     )
                     .await?;
@@ -1764,7 +1775,7 @@ impl AppService {
                 // The live grants that this release drops end before it commits (Kimi run 13
                 // B-1, finding 1): a failure here stops the release, so no committed release
                 // leaves a dropped grant active.
-                self.revoke_unplanned_live(ctx, app.node_id, &planned)
+                self.revoke_unplanned_live(ctx, app.node_id, &planned, run)
                     .await?;
                 Ok::<_, Error>(live_migs)
             };
@@ -1807,7 +1818,7 @@ impl AppService {
             };
             self.deps
                 .store
-                .release(
+                .release_of_run(
                     ctx,
                     d,
                     Release {
@@ -1819,6 +1830,7 @@ impl AppService {
                         migrations_applied: live_migs.applied_count,
                         rollback: auto,
                     },
+                    Some(run),
                 )
                 .await
         }
@@ -1834,7 +1846,7 @@ impl AppService {
                 // and the record of the release stays, so the sweeper tries again (card
                 // PUBLISH-2).
                 let synced = self
-                    .sync_live_bindings(ctx, app.node_id, r.deployment.id, &planned)
+                    .sync_live_bindings(ctx, app.node_id, r.deployment.id, &planned, Some(run))
                     .await;
                 if let Err(e) = &synced {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
@@ -1853,8 +1865,7 @@ impl AppService {
                 // an earlier one that was cut off may still have migrations to tell about, and
                 // the sweeper gives nothing back for it now.
                 if synced.is_ok() {
-                    self.end_release_run(ctx.tenant, app.node_id, r.deployment.id)
-                        .await;
+                    self.end_release_run(ctx.tenant, app.node_id, run).await;
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
                 // may make the app public and a person made the deployment and wrote its
@@ -1925,13 +1936,13 @@ impl AppService {
                 }
                 // The live grants that this release ended come back, as after a cut. When that
                 // fails, the record stays too.
-                if repaired && let Err(r) = self.give_back_after_failure(ctx.tenant, id).await {
+                if repaired && let Err(r) = self.give_back_after_failure(ctx.tenant, run).await {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the live grants that a failed release ended could not be given back; the sweeper tries again");
                     repaired = false;
                 }
                 if repaired {
-                    self.end_release_run(ctx.tenant, app.node_id, id).await;
+                    self.end_release_run(ctx.tenant, app.node_id, run).await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
@@ -1945,11 +1956,11 @@ impl AppService {
     }
 
     /// Ends the record of a release. A record that stays by a failure costs one needless repair.
-    async fn end_release_run(&self, tenant: TenantId, app: NodeId, deployment: Uuid) {
+    async fn end_release_run(&self, tenant: TenantId, app: NodeId, run: store::RunFence) {
         if let Err(e) = self
             .deps
             .store
-            .end_release_run(tenant, app, Some(deployment))
+            .end_release_run(tenant, app, Some(run))
             .await
         {
             tracing::warn!(%tenant, %app, error = %e,

@@ -22,8 +22,14 @@
 //!
 //! A release that fails gives back the live grants that it ended in the same way, before it
 //! answers. When that fails too, its record stays for the sweeper. A release ends only its own
-//! record: an earlier one that was cut off may still have migrations to tell about. When the
-//! repair gives up ([`CUT_RELEASE_TRIES_FOR`]), the same issue asks a person for the access.
+//! record: an earlier one that was cut off may still have migrations to tell about. A repair
+//! that fails is tried again in each round; after [`CUT_RELEASE_TELL_AFTER`] an issue asks a
+//! person. The repair grants on the nodes that the record names, never on what a path names now.
+//!
+//! The live switch is a lock on a connection of its own, and a release does not notice when that
+//! connection breaks. So the sweeper first takes the record over, and the trash deletes it, and
+//! the writes of a release (its grants, its revocations and the switch itself) check in their
+//! own transaction that the record is still theirs ([`RunFence`]).
 //!
 //! The live grants of a release that did not go live are given back only when the version that was
 //! live when it began still is, and had all its grants then. Grants that had ended before (a
@@ -49,7 +55,9 @@
 use super::super::AppService;
 use super::super::bindings::{app_ctx, refuse_not_ready};
 use super::super::image_gc::BUILD_DRAIN;
-use super::super::store::{AppStore, ExpiredPreview, PREVIEW_LEASE, ReleaseRun, RunMigration};
+use super::super::store::{
+    AppStore, ExpiredPreview, PREVIEW_LEASE, ReleaseRun, RunFence, RunMigration,
+};
 use super::stages;
 use crate::actor::Context;
 use crate::error::{Error, Result};
@@ -70,8 +78,9 @@ pub const PREVIEW_RUN_MAX: Duration = BUILD_DRAIN;
 /// How long the sweeper waits for the live switch of an app with a recorded release: a switch
 /// that is taken means that the release still runs.
 const CUT_RELEASE_WAIT: Duration = Duration::from_millis(200);
-/// How long the repair of a cut release is tried again after a failure. Provisional (PUB2-D2).
-const CUT_RELEASE_TRIES_FOR: time::Duration = time::Duration::hours(24);
+/// After this time an issue asks a person when the repair of a cut release still fails. The repair
+/// is tried until it passes or the app goes to the trash. Provisional (PUB2-D2).
+const CUT_RELEASE_TELL_AFTER: time::Duration = time::Duration::hours(24);
 /// The most rows of each kind in one round of the sweeper.
 const PER_ROUND: u32 = 500;
 
@@ -288,39 +297,33 @@ impl AppService {
             else {
                 continue;
             };
-            // The release ended between the list and the switch.
-            match store.release_run(tenant, run.deployment_id).await {
-                Ok(Some(_)) => {}
+            // From here on the release that made the record writes nothing more, also when it still
+            // runs and only lost its switch. No record: it ended between the list and the switch.
+            let run = match store.take_release_run(tenant, run.deployment_id).await {
+                Ok(Some(run)) => run,
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
-                        "could not read the record of a release");
+                        "could not take over the record of a release");
                     continue;
                 }
-            }
-            let old = run.started_at < crate::now() - CUT_RELEASE_TRIES_FOR;
+            };
             // Both are tried in each round; a second issue is never made (its fingerprint).
             let told = self.tell_cut_migrations(&run).await;
-            match self.finish_cut_release(&run).await.and(told) {
-                Ok(()) => {}
-                Err(e) if old => {
-                    tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
-                        "gave up on the repair of a release that was cut off; a person publishes the live version again");
-                    if let Err(e) = self.tell_missing_access(&run).await {
-                        tracing::error!(target: "ruum::apps", %tenant, %app, error = %e,
-                            "could not tell about the access that a release which was cut off left missing");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
-                        "could not repair a release that was cut off; the next round tries again");
-                    continue;
-                }
-            }
-            match store
-                .end_release_run(tenant, app, Some(run.deployment_id))
-                .await
+            let repaired = self.finish_cut_release(&run).await;
+            if repaired.is_err()
+                && run.started_at < crate::now() - CUT_RELEASE_TELL_AFTER
+                && let Err(e) = self.tell_not_repaired(&run).await
             {
+                tracing::error!(target: "ruum::apps", %tenant, %app, error = %e,
+                    "could not tell that the repair of a release which was cut off fails");
+            }
+            if let Err(e) = repaired.and(told) {
+                tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
+                    "could not repair a release that was cut off; the next round tries again");
+                continue;
+            }
+            match store.end_release_run(tenant, app, Some(run.fence())).await {
                 Ok(()) => done += 1,
                 Err(e) => tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
                     "could not end the record of a repaired release; the next round tries again"),
@@ -350,11 +353,17 @@ impl AppService {
     pub(super) async fn give_back_after_failure(
         &self,
         tenant: TenantId,
-        deployment: Uuid,
+        fence: RunFence,
     ) -> Result<()> {
-        match self.deps.store.release_run(tenant, deployment).await? {
-            Some(run) => self.give_back_live_grants(&run).await,
-            None => Ok(()),
+        match self
+            .deps
+            .store
+            .release_run(tenant, fence.deployment)
+            .await?
+        {
+            Some(run) if run.fence() == fence => self.give_back_live_grants(&run).await,
+            // Nothing to give back, or a sweep took the record over and does it.
+            _ => Ok(()),
         }
     }
 
@@ -370,15 +379,8 @@ impl AppService {
             return Ok(None);
         };
         Ok(store.get_deployment(tenant, app, id).await?.and_then(|d| {
-            let recorded = match d.published_from {
-                Some(from) if d.id == run.deployment_id => from,
-                _ => d.id,
-            };
-            d.manifest.map(|manifest| LiveVersion {
-                id: d.id,
-                recorded,
-                manifest,
-            })
+            d.manifest
+                .map(|manifest| LiveVersion { id: d.id, manifest })
         }))
     }
 
@@ -430,23 +432,33 @@ impl AppService {
             scope: None,
             idempotency_key: None,
         };
-        let planned = self
-            .check_publish_bindings(&ctx, app, live.recorded, &live.manifest)
-            .await?;
+        // The nodes that the release found, and no path again.
+        let targets = if live.id == run.deployment_id {
+            &run.targets.release
+        } else {
+            &run.targets.live
+        };
+        let Some(planned) = self
+            .check_recorded_bindings(&ctx, app, &live.manifest, targets)
+            .await?
+        else {
+            return self
+                .tell_cut_release(run, CutRelease::AccessMissing(live.id))
+                .await;
+        };
         refuse_not_ready(&planned)?;
-        self.sync_live_bindings(&ctx, app, live.id, &planned).await
+        self.sync_live_bindings(&ctx, app, live.id, &planned, Some(run.fence()))
+            .await
     }
 
-    /// Tells the owner when the live version still misses access and the repair gives up, for
-    /// example because the publisher may not give it any more.
-    async fn tell_missing_access(&self, run: &ReleaseRun) -> Result<()> {
-        match self.missing_access(run).await? {
-            Some(live) => {
-                self.tell_cut_release(run, CutRelease::AccessMissing(live.id))
-                    .await
-            }
-            None => Ok(()),
-        }
+    /// Tells the owner that the repair fails for a long time: which version misses access, for
+    /// example because the publisher may not give it any more, or that something else is wrong.
+    pub(crate) async fn tell_not_repaired(&self, run: &ReleaseRun) -> Result<()> {
+        let what = match self.missing_access(run).await? {
+            Some(live) => CutRelease::AccessMissing(live.id),
+            None => CutRelease::NotRepaired,
+        };
+        self.tell_cut_release(run, what).await
     }
 
     /// Who tells the owner about migrations of a release that was cut off (the server's issues).
@@ -512,7 +524,10 @@ impl AppService {
             .clone();
         match notice {
             Some(n) => n.tell(run, &what).await,
-            None => Ok(()),
+            // The server is still starting. The record stays until somebody was told.
+            None => Err(Error::Internal(
+                "nobody can be told about a release that was cut off yet".into(),
+            )),
         }
     }
 }
@@ -520,10 +535,6 @@ impl AppService {
 /// The live version of an app, for the repair of a release that stopped.
 struct LiveVersion {
     id: Uuid,
-    /// The deployment that recorded the targets: the release checked those of the deployment it
-    /// published, and a release that was cut before its grants has no rows of its own. The paths
-    /// of the manifest could name other nodes by now.
-    recorded: Uuid,
     manifest: serde_json::Value,
 }
 
@@ -536,6 +547,8 @@ pub enum CutRelease {
     /// not give them back: an agent or an automatic rollback released, or the publisher may not
     /// give them any more.
     AccessMissing(Uuid),
+    /// The role flags or the secret options of the app could not be put right for a long time.
+    NotRepaired,
 }
 
 /// Tells the owner of an app what a release that was cut off left for a person.
@@ -573,6 +586,7 @@ fn cut_fingerprint(deployment: Uuid, what: &CutRelease) -> String {
     let kind = match what {
         CutRelease::Migrations(_) => "migrations",
         CutRelease::AccessMissing(_) => "access",
+        CutRelease::NotRepaired => "not_repaired",
     };
     let digest =
         blake3::hash(format!("ruum.cut_release.v1\0{kind}\0{deployment}").as_bytes()).to_hex();
@@ -627,6 +641,18 @@ impl CutReleaseNotice for CutReleaseIssues {
                      access now.\n\n\
                      A person who may give it publishes the live version again: that gives the \
                      missing access.",
+                    run.deployment_id
+                ),
+            ),
+            CutRelease::NotRepaired => (
+                "An app is not right after a publish stopped",
+                format!(
+                    "A publish or a rollback (deployment `{}`) stopped half way, and Ruum could not \
+                     put the app right since. Roles of a version that is not live may be active, or \
+                     the settings of generated secrets may be those of that version. Ruum tries \
+                     again every few minutes.\n\n\
+                     Check who has a role in the app. Publishing a version again also sets the \
+                     roles and the secret settings.",
                     run.deployment_id
                 ),
             ),

@@ -51,6 +51,8 @@ struct Inner {
     run_leases: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// The releases that change the live side of an app (`app_release_runs`).
     release_runs: HashMap<(TenantId, Uuid), ReleaseRun>,
+    /// When a record of `release_runs` was taken over (`app_release_runs.taken_at`).
+    runs_taken_at: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// What [`AppStore::release_start_compat_until`] answers (tests set it; default none).
     release_start_compat_until: Option<OffsetDateTime>,
     /// The rebuilds of lost app images (card APP-HEAL), by tenant and row ID, with the end of
@@ -117,6 +119,17 @@ impl MemoryAppStore {
 }
 
 impl Inner {
+    /// Whether `fence` (if any) holds ([`RunFence`]).
+    fn holds(&self, tenant: TenantId, fence: Option<RunFence>) -> Result<()> {
+        let Some(f) = fence else {
+            return Ok(());
+        };
+        match self.release_runs.get(&(tenant, f.deployment)) {
+            Some(r) if r.fence() == f => Ok(()),
+            _ => Err(super::release_run_lost()),
+        }
+    }
+
     /// The rule of [`AppStore::stale_previews`].
     fn preview_is_stale(
         &self,
@@ -1666,7 +1679,13 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
-    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+    async fn release_of_run(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+    ) -> Result<Released> {
         #[cfg(test)]
         Faults::hit(&self.faults.releases)?;
         if !d.is_release() {
@@ -1676,6 +1695,7 @@ impl AppStore for MemoryAppStore {
         }
         let mut st = self.st();
         let tenant = ctx.tenant;
+        st.holds(tenant, fence)?;
         let app_row = st
             .apps
             .get(&(tenant, d.app_node_id))
@@ -2137,6 +2157,8 @@ impl AppStore for MemoryAppStore {
                 actor: ctx.actor,
                 regrant_live: run.regrant_live,
                 migrations: run.migrations,
+                targets: run.targets,
+                owner: run.deployment_id,
                 started_at: crate::now(),
             },
         );
@@ -2147,12 +2169,27 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
+        run: Option<RunFence>,
     ) -> Result<()> {
-        self.st().release_runs.retain(|(t, d), r| {
-            !(*t == tenant && r.app_node_id == app && deployment.is_none_or(|x| x == *d))
+        self.st().release_runs.retain(|(t, _), r| {
+            !(*t == tenant && r.app_node_id == app && run.is_none_or(|x| x == r.fence()))
         });
         Ok(())
+    }
+
+    async fn take_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<ReleaseRun>> {
+        let mut st = self.st();
+        let Some(r) = st.release_runs.get_mut(&(tenant, deployment)) else {
+            return Ok(None);
+        };
+        r.owner = Uuid::now_v7();
+        let r = r.clone();
+        st.runs_taken_at.insert((tenant, deployment), crate::now());
+        Ok(Some(r))
     }
 
     async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>> {
@@ -2160,8 +2197,12 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>> {
-        let mut out: Vec<ReleaseRun> = self.st().release_runs.values().cloned().collect();
-        out.sort_by_key(|r| (r.started_at, r.deployment_id));
+        let st = self.st();
+        let mut out: Vec<ReleaseRun> = st.release_runs.values().cloned().collect();
+        out.sort_by_key(|r| {
+            let taken = st.runs_taken_at.get(&(r.tenant_id, r.deployment_id));
+            (*taken.unwrap_or(&r.started_at), r.deployment_id)
+        });
         out.truncate(limit as usize);
         Ok(out)
     }
@@ -2329,11 +2370,12 @@ impl AppStore for MemoryAppStore {
         Ok(LiveSwitchLock::unheld())
     }
 
-    async fn grant_bindings(
+    async fn grant_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         rows: Vec<NewBinding>,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
         #[cfg(test)]
@@ -2342,6 +2384,7 @@ impl AppStore for MemoryAppStore {
         let now = crate::now();
         let made: Vec<BindingRow> = {
             let mut st = self.st();
+            st.holds(tenant, fence)?;
             for r in &rows {
                 if !st.deployments.contains_key(&(tenant, r.deployment_id)) {
                     return Err(Error::not_found("deployment"));
@@ -2410,12 +2453,13 @@ impl AppStore for MemoryAppStore {
         Ok(made)
     }
 
-    async fn revoke_bindings(
+    async fn revoke_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         ids: &[Uuid],
         reason: RevokeReason,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
         {
@@ -2432,6 +2476,7 @@ impl AppStore for MemoryAppStore {
         let now = crate::now();
         let (ended, deletes) = {
             let mut st = self.st();
+            st.holds(tenant, fence)?;
             let mut ended = Vec::new();
             for id in ids {
                 if let Some(b) = st.bindings.get_mut(&(tenant, *id))

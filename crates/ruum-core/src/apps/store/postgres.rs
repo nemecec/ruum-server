@@ -218,7 +218,30 @@ const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'r
       or (run_lease_until is null and created_at < now() - make_interval(secs => $1::float8)))";
 
 const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
-     regrant_live_id, migrations, started_at";
+     regrant_live_id, migrations, targets, owner_id, started_at";
+
+/// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays
+/// locked (shared) until that write commits, so a sweep or the trash that takes or ends the record
+/// comes wholly before the write or wholly after it.
+async fn hold_fence(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    fence: Option<RunFence>,
+) -> Result<()> {
+    let Some(f) = fence else {
+        return Ok(());
+    };
+    let held: Option<i32> = sqlx::query_scalar(
+        "select 1 from app_release_runs \
+         where tenant_id = $1 and deployment_id = $2 and owner_id = $3 for share",
+    )
+    .bind(tenant)
+    .bind(f.deployment)
+    .bind(f.owner)
+    .fetch_optional(conn)
+    .await?;
+    held.map(|_| ()).ok_or_else(super::release_run_lost)
+}
 
 fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
     Ok(ReleaseRun {
@@ -237,6 +260,9 @@ fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
         regrant_live: r.try_get("regrant_live_id")?,
         migrations: serde_json::from_value(r.try_get("migrations")?)
             .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?,
+        targets: serde_json::from_value(r.try_get("targets")?)
+            .map_err(|e| Error::Internal(format!("app_release_runs.targets: {e}")))?,
+        owner: r.try_get("owner_id")?,
         started_at: r.try_get("started_at")?,
     })
 }
@@ -2351,7 +2377,13 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
-    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+    async fn release_of_run(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+    ) -> Result<Released> {
         if !d.is_release() {
             return Err(Error::Internal(
                 "release() of a deployment that is not live".into(),
@@ -2373,6 +2405,7 @@ impl AppStore for PgAppStore {
         if live != r.expected_live {
             return Err(live_changed());
         }
+        hold_fence(&mut tx, tenant, fence).await?;
         // The setting is read again under the app row's lock, which `update_settings` takes
         // too: a person who turned the automatic rollback off before this point wins (card
         // W-3c, Kimi finding 1).
@@ -3008,12 +3041,14 @@ impl AppStore for PgAppStore {
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
         let migrations = serde_json::to_value(&run.migrations)
             .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?;
+        let targets = serde_json::to_value(&run.targets)
+            .map_err(|e| Error::Internal(format!("app_release_runs.targets: {e}")))?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         sqlx::query(
             "insert into app_release_runs \
              (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
-              regrant_live_id, migrations) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+              regrant_live_id, migrations, targets, owner_id) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $2)",
         )
         .bind(ctx.tenant)
         .bind(run.deployment_id)
@@ -3023,6 +3058,7 @@ impl AppStore for PgAppStore {
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
         .bind(run.regrant_live)
         .bind(migrations)
+        .bind(targets)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3033,20 +3069,40 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
+        run: Option<RunFence>,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
             "delete from app_release_runs where tenant_id = $1 and app_node_id = $2 \
-             and ($3::uuid is null or deployment_id = $3)",
+             and ($3::uuid is null or (deployment_id = $3 and owner_id = $4))",
         )
         .bind(tenant)
         .bind(app)
-        .bind(deployment)
+        .bind(run.map(|r| r.deployment))
+        .bind(run.map(|r| r.owner))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn take_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<ReleaseRun>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update app_release_runs set owner_id = $3, taken_at = now() \
+             where tenant_id = $1 and deployment_id = $2 returning {RELEASE_RUN_COLUMNS}"
+        )))
+        .bind(tenant)
+        .bind(deployment)
+        .bind(Uuid::now_v7())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(release_run_row).transpose()
     }
 
     async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>> {
@@ -3067,7 +3123,7 @@ impl AppStore for PgAppStore {
         let mut tx = begin_system(&self.pool).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {RELEASE_RUN_COLUMNS} from app_release_runs \
-             order by started_at, deployment_id limit $1"
+             order by coalesce(taken_at, started_at), deployment_id limit $1"
         )))
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
@@ -3311,17 +3367,19 @@ impl AppStore for PgAppStore {
         }
     }
 
-    async fn grant_bindings(
+    async fn grant_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         rows: Vec<NewBinding>,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        hold_fence(&mut tx, ctx.tenant, fence).await?;
         let mut made = Vec::new();
         for r in &rows {
             let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3388,18 +3446,20 @@ impl AppStore for PgAppStore {
         Ok(made)
     }
 
-    async fn revoke_bindings(
+    async fn revoke_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         ids: &[Uuid],
         reason: RevokeReason,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        hold_fence(&mut tx, ctx.tenant, fence).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_bindings set revoked_at = now(), revoke_reason = $3 \
              where tenant_id = $1 and id = any($2) and revoked_at is null returning {}",

@@ -109,7 +109,9 @@
 //! Every end drops the app roles of its database rows before the rows end, and trashes the
 //! preview branches that no active row uses any more ([`Ends`]).
 
-use super::store::{BindingKind, BindingQuery, BindingRow, Environment, NewBinding, RevokeReason};
+use super::store::{
+    BindingKind, BindingQuery, BindingRow, Environment, NewBinding, RevokeReason, RunFence,
+};
 use super::{AppService, NODE_TYPE};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::authz::{self, ObjectRef, Relationship, RelationshipUpdate, Role, Scope, SubjectRef};
@@ -1243,6 +1245,38 @@ impl AppService {
         Ok(granted)
     }
 
+    /// [`Self::check_publish_bindings`] for the repair of a release that stopped, on the nodes that
+    /// its record names. `None` when it does not name one for every binding: nothing is
+    /// looked up by its path again, since another node could have that path now.
+    pub(crate) async fn check_recorded_bindings(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        manifest: &Value,
+        targets: &BTreeMap<String, NodeId>,
+    ) -> Result<Option<Vec<Resolved>>> {
+        let names = manifest.get("bindings").and_then(Value::as_object);
+        if names.is_some_and(|m| m.keys().any(|name| !targets.contains_key(name))) {
+            return Ok(None);
+        }
+        self.check_bindings(ctx, app, manifest, Environment::Live, targets)
+            .await
+            .map(Some)
+    }
+
+    /// The nodes of the live bindings that `app` has now, by name.
+    pub(crate) async fn live_targets(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<BTreeMap<String, NodeId>> {
+        let rows = self.active_live_rows(tenant, app).await?;
+        Ok(rows
+            .into_iter()
+            .map(|b| (b.name, b.target_node_id))
+            .collect())
+    }
+
     /// The bindings of a publish: the check with the publisher for the live principal, on the
     /// targets that `dep` recorded (the others resolve from the manifest). The caller refuses
     /// database and API bindings ([`refuse_not_ready`]) where they would go live.
@@ -1505,6 +1539,7 @@ impl AppService {
         ctx: &Context,
         app: NodeId,
         planned: &[Resolved],
+        run: RunFence,
     ) -> Result<()> {
         let implied: std::collections::HashSet<Relationship> = planned
             .iter()
@@ -1531,7 +1566,7 @@ impl AppService {
         if !dropped.is_empty() {
             // A database row's role is dropped before its row ends (card B-1d).
             self.ends()
-                .revoke(ctx, &dropped, RevokeReason::Dropped)
+                .revoke_of_run(ctx, &dropped, RevokeReason::Dropped, Some(run))
                 .await?;
         }
         Ok(())
@@ -1541,13 +1576,15 @@ impl AppService {
     /// publish of the live deployment again after a restore): a planned binding that has an
     /// active row stays; a new one gets a row and its tuple (deployment `live`); an active row
     /// that is not planned is revoked (`dropped`, the publisher as actor). New rows come first,
-    /// so a tuple that a changed binding keeps never goes away in between.
+    /// so a tuple that a changed binding keeps never goes away in between. `run`: the release or
+    /// the repair that writes, which stops when its record is not its own any more.
     pub(crate) async fn sync_live_bindings(
         &self,
         ctx: &Context,
         app: NodeId,
         live: Uuid,
         planned: &[Resolved],
+        run: Option<RunFence>,
     ) -> Result<()> {
         let d = self.deps();
         let active = self.active_live_rows(ctx.tenant, app).await?;
@@ -1583,7 +1620,10 @@ impl AppService {
             .map(|r| r.name.clone())
             .collect();
         if !new.is_empty() {
-            let made = d.store.grant_bindings(ctx, &*d.authz, new).await?;
+            let made = d
+                .store
+                .grant_bindings_of_run(ctx, &*d.authz, new, run)
+                .await?;
             // The app role of each new database row, after its row (card B-1d).
             if let Some(db) = self.db() {
                 for b in made.iter().filter(|b| databases.contains(&b.name)) {
@@ -1597,7 +1637,7 @@ impl AppService {
             .collect();
         if !dropped.is_empty() {
             self.ends()
-                .revoke(ctx, &dropped, RevokeReason::Dropped)
+                .revoke_of_run(ctx, &dropped, RevokeReason::Dropped, run)
                 .await?;
         }
         Ok(())
@@ -2232,6 +2272,17 @@ impl Ends<'_> {
         rows: &[BindingRow],
         reason: RevokeReason,
     ) -> Result<Vec<BindingRow>> {
+        self.revoke_of_run(ctx, rows, reason, None).await
+    }
+
+    /// [`Self::revoke`] for a release or the repair of one, while its record is its own.
+    pub(crate) async fn revoke_of_run(
+        &self,
+        ctx: &Context,
+        rows: &[BindingRow],
+        reason: RevokeReason,
+        run: Option<RunFence>,
+    ) -> Result<Vec<BindingRow>> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -2243,7 +2294,7 @@ impl Ends<'_> {
         let ids: Vec<Uuid> = rows.iter().map(|b| b.id).collect();
         let ended = self
             .store
-            .revoke_bindings(ctx, self.authz, &ids, reason)
+            .revoke_bindings_of_run(ctx, self.authz, &ids, reason, run)
             .await?;
         if let Some(db) = &self.db {
             // Again after the revoke (Kimi run 17 B-1d, finding 2): a repair or a grant that
