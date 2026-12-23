@@ -81,7 +81,14 @@
 //!   take the close frame within [`CLOSE_GRACE`] is dropped without it.
 //! - **Idle.** A WebSocket without a byte either way for [`ProxyConfig::ws_idle`]
 //!   (`RUUM_GATEWAY_WS_IDLE`) closes the same way (`1001`).
+//!
+//! # Open connections keep an app awake (card LR-2)
+//!
+//! Each body and each WebSocket of a sandbox has a [`Meter`] that notes when data moved; the
+//! gateway reports that to the core about once a minute ([`crate::activity`], which says what
+//! counts as data).
 
+use crate::activity::{EventLines, Meter};
 use crate::check::Visitor;
 use crate::connections::{Client, Warning};
 use crate::reports::address;
@@ -680,6 +687,38 @@ fn kept_from_shared_caches(answer: &mut HeaderMap) -> bool {
     true
 }
 
+/// `body`, noting its data in `meter` (card LR-2). With `lines` (server-sent events) only the
+/// chunks with a field line are data.
+fn metered(body: Body, meter: Option<Arc<Meter>>, mut lines: Option<EventLines>) -> Body {
+    let Some(meter) = meter else {
+        return body;
+    };
+    Body::from_stream(body.into_data_stream().map(move |chunk| {
+        if let Ok(c) = &chunk
+            && !c.is_empty()
+            && lines.as_mut().is_none_or(|l| l.feed(c))
+        {
+            meter.data();
+        }
+        chunk
+    }))
+}
+
+/// The line reader for an answer of server-sent events that the gateway can read: in a
+/// compressed one, every byte is data.
+fn event_lines(headers: &HeaderMap) -> Option<EventLines> {
+    let is = |name: HeaderName, want: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(want))
+    };
+    let plain =
+        !headers.contains_key(header::CONTENT_ENCODING) || is(header::CONTENT_ENCODING, "identity");
+    (plain && is(header::CONTENT_TYPE, "text/event-stream")).then(EventLines::default)
+}
+
 /// Sends a request that passed the check to `upstream` (`http://<host>:<port>`), cleaned both
 /// ways (see the module docs). A WebSocket upgrade that the app accepts is joined here.
 pub async fn send(
@@ -773,6 +812,10 @@ pub async fn send(
     let (Ok(uri), true) = (uri, out.target.starts_with('/')) else {
         return Sent::Answer(pages::bad_request(site.look()));
     };
+    let meter = site
+        .info
+        .sandbox
+        .then(|| Arc::new(gw.activity.meter(crate::upstream_query(site))));
     let (body, mut upload) = match body {
         None => (Body::empty(), Upload::none()),
         Some(b) => {
@@ -784,6 +827,7 @@ pub async fn send(
             };
             let (b, upload) = Upload::of(b, limits);
             // Both bodies hold the slot: an app can answer before the visitor sent it all.
+            let b = metered(b, meter.clone(), None);
             (holding(b, slot.clone()), upload)
         }
     };
@@ -850,6 +894,7 @@ pub async fn send(
             visitor_side,
             hyper::upgrade::on(up),
             slot,
+            meter,
         ));
         let mut r = Response::new(Body::empty());
         *r.status_mut() = status;
@@ -868,7 +913,9 @@ pub async fn send(
         headers.append(HeaderName::from_static("server-timing"), v);
     }
     gw.metrics.record_upstream(site, from.visitor, status);
+    let lines = event_lines(up.headers());
     let answer = bounded(Body::new(up.into_body()), cfg.read_idle);
+    let answer = metered(answer, meter, lines);
     let mut r = Response::new(holding(answer, slot));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
@@ -881,11 +928,14 @@ pub const CLOSE_POLICY: [u8; 4] = [0x88, 0x02, 0x03, 0xF0];
 pub const CLOSE_IDLE: [u8; 4] = [0x88, 0x02, 0x03, 0xE9];
 
 /// Follows the frame borders of a WebSocket byte stream (RFC 6455 5.2), so the gateway writes
-/// its own close frame only between two frames of the app.
+/// its own close frame only between two frames of the app, and tells data frames from control
+/// frames (card LR-2).
 #[derive(Debug, Default)]
 pub struct FrameTracker {
     head: Vec<u8>,
     remaining: u64,
+    /// The payload that `remaining` counts is of a data frame.
+    data: bool,
 }
 
 impl FrameTracker {
@@ -917,14 +967,17 @@ impl FrameTracker {
         Some((2 + ext + if masked { 4 } else { 0 }, payload))
     }
 
-    /// Takes the next bytes of the stream.
-    pub fn feed(&mut self, mut data: &[u8]) {
+    /// Takes the next bytes of the stream. True when they hold a part of a data frame (text,
+    /// binary or a continuation), not only of ping, pong, close or unknown frames.
+    pub fn feed(&mut self, mut data: &[u8]) -> bool {
+        let mut moved = false;
         while !data.is_empty() {
             if self.remaining > 0 {
                 let n = usize::try_from(self.remaining)
                     .unwrap_or(usize::MAX)
                     .min(data.len());
                 self.remaining -= n as u64;
+                moved |= self.data;
                 data = &data[n..];
                 continue;
             }
@@ -933,10 +986,13 @@ impl FrameTracker {
             if let Some((head, payload)) = Self::parse(&self.head)
                 && self.head.len() == head
             {
+                self.data = matches!(self.head[0] & 0x0f, 0..=2);
+                moved |= self.data;
                 self.head.clear();
                 self.remaining = payload;
             }
         }
+        moved
     }
 }
 
@@ -951,6 +1007,7 @@ pub const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// the idle limit (review-g1b 2). So a side that stops reading stalls only its own copy: the
 /// recheck and the idle close still run on time, and closing aborts both copies, which frees the
 /// WebSocket slot.
+#[allow(clippy::too_many_arguments)]
 async fn splice(
     gw: Arc<Gateway>,
     site: Site,
@@ -959,6 +1016,7 @@ async fn splice(
     visitor_side: hyper::upgrade::OnUpgrade,
     app_side: hyper::upgrade::OnUpgrade,
     _slot: Arc<Places>,
+    meter: Option<Arc<Meter>>,
 ) {
     let cfg = gw.proxy.clone();
     let (app, visitor_io) = match tokio::join!(app_side, visitor_side) {
@@ -982,8 +1040,9 @@ async fn splice(
     };
     let (close_tx, mut close_rx) = tokio::sync::watch::channel::<Option<[u8; 4]>>(None);
     let mut up = tokio::spawn({
-        let touch = touch.clone();
+        let (touch, meter) = (touch.clone(), meter.clone());
         async move {
+            let mut frames = FrameTracker::default();
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match vr.read(&mut buf).await {
@@ -993,6 +1052,11 @@ async fn splice(
                             break;
                         }
                         touch();
+                        if frames.feed(&buf[..n])
+                            && let Some(m) = &meter
+                        {
+                            m.data();
+                        }
                     }
                 }
             }
@@ -1011,11 +1075,14 @@ async fn splice(
                 r = ar.read(&mut buf) => match r {
                     Ok(0) | Err(_) => break None,
                     Ok(n) => {
-                        frames.feed(&buf[..n]);
+                        let data = frames.feed(&buf[..n]);
                         if vw.write_all(&buf[..n]).await.is_err() || vw.flush().await.is_err() {
                             break None;
                         }
                         touch();
+                        if data && let Some(m) = &meter {
+                            m.data();
+                        }
                     }
                 },
             }
@@ -1171,6 +1238,44 @@ mod tests {
         big = vec![0, 0, 0, 2, 9, 9];
         t.feed(&big);
         assert!(t.at_border());
+    }
+
+    #[test]
+    fn only_data_frames_are_data() {
+        let mut t = FrameTracker::default();
+        // A ping, a pong and a close, masked and not, whole and byte by byte.
+        let control = [
+            0x89u8, 0x02, b'h', b'i', 0x8a, 0x82, 1, 2, 3, 4, 5, 6, 0x88, 0x02, 0x03, 0xe8,
+        ];
+        assert!(!t.feed(&control));
+        assert!(control.iter().all(|b| !t.feed(&[*b])));
+        // Text, a continuation and binary; also each later part of one.
+        for op in [0x81u8, 0x00, 0x82] {
+            assert!(t.feed(&[op, 0x02, b'x']));
+            assert!(t.feed(b"y"));
+            assert!(!t.feed(&control[..4]));
+        }
+        assert!(t.feed(&[control.as_slice(), &[0x81, 0x00]].concat()));
+        assert!(t.at_border());
+    }
+
+    #[test]
+    fn events_are_read_by_line_only_when_they_can_be() {
+        let read = |pairs: &[(&str, &str)]| event_lines(&map(pairs)).is_some();
+        assert!(read(&[(
+            "Content-Type",
+            "Text/Event-Stream; charset=utf-8"
+        )]));
+        assert!(read(&[
+            ("Content-Type", "text/event-stream"),
+            ("Content-Encoding", "identity")
+        ]));
+        assert!(!read(&[
+            ("Content-Type", "text/event-stream"),
+            ("Content-Encoding", "gzip")
+        ]));
+        assert!(!read(&[("Content-Type", "text/plain")]));
+        assert!(!read(&[]));
     }
 
     #[test]

@@ -44,8 +44,9 @@
 //! - Browser telemetry (card G-2): `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` (optional): the file
 //!   holding the bearer credential the gateway sends to the core's internal browser-telemetry
 //!   route (never an environment value); without it telemetry batches fail closed. The request
-//!   counts of the deployments (usage and automatic rollback) use the same credential; without
-//!   it the core takes none.
+//!   counts of the deployments (usage and automatic rollback) and the reports of open connections
+//!   (card LR-2) use the same credential; without it the core takes none, and an app sleeps after its
+//!   idle time also while a connection to it is in use.
 //!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
 //!   report widget button in `/.ruum/v1/script.js` (card G-4 serves the handoff; the switch
 //!   stays off until card U-4b builds the report page).
@@ -208,7 +209,8 @@ async fn run() -> Result<(), String> {
     if gateway_token.is_none() {
         tracing::warn!(
             "RUUM_GATEWAY_TELEMETRY_TOKEN_FILE is not set: the core takes no request counts of \
-             this gateway (no request usage, no automatic rollback) and no reports"
+             this gateway (no request usage, no automatic rollback) and no reports, and an app \
+             sleeps under an open connection"
         );
     }
     let core = HttpCore::new(&internal)
@@ -256,6 +258,7 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
     ruum_gateway::spawn_metrics_flusher(gw.clone(), Duration::from_secs(5));
+    ruum_gateway::spawn_activity_reporter(gw.clone());
     ruum_gateway::reports::spawn_report_sweeper(gw.clone(), Duration::from_secs(60));
     ruum_gateway::visit_store::spawn_visit_flusher(gw.clone(), FLUSH_EVERY);
     tracing::info!(addr = %bind, "the app gateway listens");

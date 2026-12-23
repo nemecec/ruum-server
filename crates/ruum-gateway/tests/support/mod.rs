@@ -132,6 +132,7 @@ pub struct World {
     pub workload_tokens: Arc<ruum_core::apps::workload_tokens::WorkloadTokenIssuer>,
     /// `Opts::default_reports`.
     default_reports: bool,
+    app_idle: Option<Duration>,
 }
 
 /// The settings of a world.
@@ -168,6 +169,11 @@ pub struct Opts {
     /// Card GATEWAY-3: seeded apps keep the product's own default of `report_widget.enabled` (off for
     /// a public app). Without it every seeded app takes reports.
     pub default_reports: bool,
+    /// Card LR-2: the idle time of the instances (they never sleep when `None`).
+    pub app_idle: Option<Duration>,
+    /// Card LR-2: the time between two reports of open connections (the default when `None`).
+    /// The world reports nothing by itself.
+    pub activity_every: Option<Duration>,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -449,6 +455,14 @@ pub fn spec_of(identity: WorkloadIdentity, command: Vec<String>) -> WorkloadSpec
     }
 }
 
+/// `spec` that sleeps after `idle` without use (card LR-2).
+fn with_idle(mut spec: WorkloadSpec, idle: Option<Duration>) -> WorkloadSpec {
+    if let WorkloadKind::Service(s) = &mut spec.kind {
+        s.idle_timeout = idle;
+    }
+    spec
+}
+
 impl Drop for World {
     fn drop(&mut self) {
         for t in self.tasks.lock().expect("tasks").drain(..) {
@@ -585,9 +599,10 @@ impl World {
         let instances = Arc::new(Instances::default());
         let locate = instances.clone();
         let locator: Locator = Arc::new(move |st: &InstanceStatus| locate.locate(st));
-        let spec: SpecMaker = Arc::new(|row: DeploymentRow| {
-            let spec = Some(spec_of(identity_of(&row), Vec::new()));
-            Box::pin(async move { spec })
+        let app_idle = opts.app_idle;
+        let spec: SpecMaker = Arc::new(move |row: DeploymentRow| {
+            let spec = with_idle(spec_of(identity_of(&row), Vec::new()), app_idle);
+            Box::pin(async move { Some(spec) })
         });
         let directory = Arc::new(
             SandboxDirectory::new(state.services.apps.store().clone(), driver.clone(), locator)
@@ -634,7 +649,8 @@ impl World {
                 ruum_gateway::static_files::HttpSiteFiles::new(&format!("http://{internal}"))
                     .map_err(|e| failed("the static file client", e))?;
             let core = ruum_gateway::core_api::HttpCore::new(&format!("http://{internal}"))
-                .map_err(|e| failed("the core client", e))?;
+                .map_err(|e| failed("the core client", e))?
+                .with_token(Some(SecretValue::new(gw_telemetry_token.clone())));
             let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
                 .map_err(|e| failed("the sandbox client", e))?;
             let report_core = ruum_gateway::reports::HttpReportCore::new(
@@ -677,6 +693,9 @@ impl World {
                 Arc::new(report_core),
             )
             .with_report_code_ttl(REPORT_CODE_TTL);
+            if let Some(every) = opts.activity_every {
+                gateway_value = gateway_value.with_activity_every(every);
+            }
             if let Some(ttl) = opts.report_session_ttl {
                 gateway_value = gateway_value.with_report_session_ttl(ttl);
             }
@@ -763,6 +782,7 @@ impl World {
             telemetry_store,
             workload_tokens,
             default_reports: opts.default_reports,
+            app_idle,
         })
     }
 
@@ -807,7 +827,7 @@ impl World {
         };
         let st = self
             .driver
-            .start(spec_of(identity, command))
+            .start(with_idle(spec_of(identity, command), self.app_idle))
             .await
             .map_err(|e| failed("an instance", e))?;
         self.directory

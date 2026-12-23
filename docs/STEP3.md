@@ -862,6 +862,40 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - The clock of the data cluster ends the password. The clocks of the servers may differ from it and
   from each other by up to 45 minutes (an hour is left at 23 hours).
 
+**Open connections keep an app awake (card LR-2; the numbers are provisional).** The core touches an
+instance when it routes a request to it, and an app sleeps 15 minutes after its last touch. An app that
+lives on one WebSocket or one long answer gets no further request. So each gateway replica notes when
+data moves on an open connection of a sandbox, and tells the core once a minute, one item per deployment
+(`POST /internal/gateway/v1/activity`, with the gateway's credential; at most 500 items in one report).
+The core then touches the running instance and moves its place under the workspace limit on, as a request
+does.
+
+| Counts as data | Does not count |
+|---|---|
+| WebSocket text, binary and continuation frames, both ways | ping, pong and close frames |
+| bytes of a request's body and of an answer's body | in `text/event-stream`: comment lines (`:`) and empty lines |
+
+- **A connection without data keeps nothing awake.** The app sleeps after its idle time, and the
+  connection ends. An app that sends its own heartbeats as data stays awake: Ruum cannot tell them from
+  use. The gateway cannot read a compressed event stream, so all its bytes count.
+- **A report starts and wakes nothing.** The core reads its own records: the deployment must serve, the
+  app must not be in the trash, no usage cap may stop it, and the shared slot must name an instance that
+  runs. So a new release, the trash and a cap stop an app however busy its connections are.
+- A report can reach any server replica. The shared slot names the instance, and the replica then keeps it
+  in its own map, so its sweep sees it (also for the replacement before the database password ends).
+- When the core does not answer, the gateway sends the items again with the next report, until the data
+  is 5 minutes old. An app sleeps only after about 14 minutes of failures.
+- An item holds the age of the data, not a time, so the clocks may differ.
+- The first minute of a connection is not reported: the request that opened it touched the app. So short
+  requests cost nothing. An app sleeps at most about a minute later than 15 minutes after its last data
+  (5 minutes when the core failed).
+- App-to-app calls through the runtime API end within 30 s, and the job scheduler asks for the instance
+  of a run again while it runs. Neither needs a report.
+
+Measured on the build server (debug build, Postgres, the in-memory runtime, 8 items at a time): the core's
+work for a report of 256 active apps takes 0.6 s, and 0.9 s on a replica that never saw them. The calls to
+Kubernetes come on top; they are not measured.
+
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when
