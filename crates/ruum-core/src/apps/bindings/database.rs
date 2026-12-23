@@ -596,6 +596,21 @@ pub fn branch_not_ready() -> Error {
     )
 }
 
+/// `409 conflict`, hint `database_branch_not_ready`: the masked branch of a preview holds values
+/// that the classes of the bound database do not allow any more (card MAIL-1, DATABASES-4). The
+/// message tells the author of the preview what happened and what to do.
+pub fn branch_outdated() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "a column of the bound database got a stricter class (personal or secret) after the \
+             masked copy of this preview was made, so the preview may not read that copy any more; \
+             deploy the preview again to get a new masked copy",
+        )
+        .with_hint("database_branch_not_ready"),
+    )
+}
+
 /// A refusal of `createDatabaseBranch` as the answer of the stage `bindings`: a missing right
 /// (the deployer, an agent's scope, the guest policy) is `403 binding_not_allowed`; a source
 /// that is not ready is `database_branch_not_ready`; the rest stays as it is (a plan limit, a
@@ -743,14 +758,13 @@ impl AppService {
         db.wait_ready(ctx, row.target_node_id).await?;
         // Fail closed: the target is a masked branch of the bound database, nothing else, and it
         // was masked with the classes of now (card MAIL-1, DATABASES-4).
-        let usable = match db.row(ctx.tenant, row.target_node_id).await? {
+        match db.row(ctx.tenant, row.target_node_id).await? {
             Some(b) if b.branch_of == Some(r.target) && b.branch_data == Some(DataCopy::Masked) => {
-                db.is_current(ctx.tenant, &b, true).await?
+                if !db.is_current(ctx.tenant, &b, true).await? {
+                    return Err(branch_outdated());
+                }
             }
-            _ => false,
-        };
-        if !usable {
-            return Err(branch_not_ready());
+            _ => return Err(branch_not_ready()),
         }
         db.ensure_role(&*d.store, &row).await?;
         Ok(row)
@@ -876,7 +890,7 @@ impl AppService {
                 && let Some(row) = db.row(tenant, b.target_node_id).await?
                 && !db.is_current(tenant, &row, false).await?
             {
-                return Err(branch_not_ready());
+                return Err(branch_outdated());
             }
             let creds = db
                 .roles

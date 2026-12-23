@@ -340,6 +340,8 @@ struct RestoredSync<'a> {
 impl RestoredSync<'_> {
     async fn keep(&self, catalog: &Catalog) -> Result<()> {
         let live = classes::live_columns(catalog, classes::user_schema(self.engine));
+        let manifest =
+            crate::privacy::postgres::head_classes(self.svc, self.tenant, self.node).await?;
         let version = self
             .svc
             .typed_row(self.tenant, self.node)
@@ -352,6 +354,7 @@ impl RestoredSync<'_> {
             .keep_classes(
                 self.tenant,
                 self.node,
+                Some(&manifest),
                 &live,
                 &self.kept,
                 version,
