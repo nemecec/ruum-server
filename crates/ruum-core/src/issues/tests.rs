@@ -4326,12 +4326,15 @@ async fn a_report_whose_row_fails_leaves_no_issue_and_no_hold() {
     w.s.issues
         .fail_report_rows
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // A tree that is busy with other changes ends no clean-up (TREE-1; integration of run 45).
+    crate::nodes::rules::BUSY.set(2);
     let err =
         w.s.issues
             .file_report(&w.s, w.team.id, app, t231_report(&w, visit, reporter))
             .await
             .unwrap_err();
     assert!(matches!(err, Error::Internal(_)), "{err:?}");
+    assert_eq!(crate::nodes::rules::BUSY.get(), 0, "the seam ran");
     assert_eq!(
         folder_names(&w).await,
         before,

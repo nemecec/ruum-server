@@ -586,10 +586,13 @@ async fn a_branch_whose_row_was_not_written_goes_to_the_trash() {
     let app = w.app(&w.a(), w.data, "Shop app").await;
     let yaml = bound("shop", live, "edit");
     w.db().fail_next_row.store(true, Ordering::SeqCst);
+    // The tree is busy with other changes at first (TREE-1; integration of run 45).
+    crate::nodes::rules::BUSY.set(2);
     let d = w.deploy(&w.a(), app, &yaml, Some("feature")).await.unwrap();
     let d = w.settled(&w.a(), app, d.id).await;
     assert_eq!(d.state, DeploymentState::Failed, "{:?}", d.stages);
     assert!(!w.db().fail_next_row.load(Ordering::SeqCst), "the seam ran");
+    assert_eq!(crate::nodes::rules::BUSY.get(), 0, "both busy answers came");
     assert!(w.active_of(d.id).await.is_empty());
     // The branch node (its `databases` row may come only when it is ready) is in the trash.
     let branches: Vec<NodeId> =

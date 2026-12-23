@@ -148,35 +148,15 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let sweep_pool = pool.clone();
-    let services = wiring::services(&config.public_url, pool).await?;
-    if let Some((tenant, app, manager, subject)) = erasure {
-        anyhow::ensure!(
-            sweep_pool.is_some(),
-            "telemetry-shred needs persistent storage"
-        );
-        let ctx = ruum_core::Context {
-            tenant,
-            actor: ruum_core::Actor::user(manager),
-            scope: None,
-            idempotency_key: None,
-        };
-        let count = services
-            .telemetry
-            .erase_for_manager(&services, &ctx, app, subject)
-            .await?;
-        println!("{count} raw-copy keys removed");
-        return Ok(());
-    }
     if let Some(apply) = tree_repair {
-        let pool = sweep_pool
+        // Before the services, which start the workers of a server: a comparison starts none.
+        let pool = pool
             .as_ref()
             .context("tree-repair needs persistent storage")?;
-        anyhow::ensure!(
-            ruum_core::authz::spicedb::SpiceDbConfig::from_env().is_some(),
-            "tree-repair needs SpiceDB (RUUM_SPICEDB_PRESHARED_KEY)"
-        );
-        let r = ruum_core::nodes::repair::run(pool, &*services.authz, apply).await?;
+        let cfg = ruum_core::authz::spicedb::SpiceDbConfig::from_env()
+            .context("tree-repair needs SpiceDB (RUUM_SPICEDB_PRESHARED_KEY)")?;
+        let engine = wiring::spicedb_engine(pool, cfg).await?;
+        let r = ruum_core::nodes::repair::run(pool, &engine, apply).await?;
         for d in &r.differences {
             println!("tenant {}: {}", d.tenant, d.object);
             for u in &d.updates {
@@ -197,6 +177,26 @@ async fn main() -> anyhow::Result<()> {
                 " (nothing changed; --apply writes them)"
             }
         );
+        return Ok(());
+    }
+    let sweep_pool = pool.clone();
+    let services = wiring::services(&config.public_url, pool).await?;
+    if let Some((tenant, app, manager, subject)) = erasure {
+        anyhow::ensure!(
+            sweep_pool.is_some(),
+            "telemetry-shred needs persistent storage"
+        );
+        let ctx = ruum_core::Context {
+            tenant,
+            actor: ruum_core::Actor::user(manager),
+            scope: None,
+            idempotency_key: None,
+        };
+        let count = services
+            .telemetry
+            .erase_for_manager(&services, &ctx, app, subject)
+            .await?;
+        println!("{count} raw-copy keys removed");
         return Ok(());
     }
     if let Some((tenant, app, drop)) = image_heal {

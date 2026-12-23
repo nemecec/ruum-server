@@ -57,6 +57,25 @@ pub fn tree_busy() -> Error {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: how many of the next trashes and discards of the memory store on this thread
+    /// answer [`tree_busy`], as Postgres does while other changes of the tree run.
+    pub(crate) static BUSY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: [`tree_busy`] while [`BUSY`] is not used up.
+#[cfg(test)]
+pub(crate) fn busy_for_test() -> Result<()> {
+    BUSY.with(|b| match b.get() {
+        0 => Ok(()),
+        n => {
+            b.set(n - 1);
+            Err(tree_busy())
+        }
+    })
+}
+
 /// `409`: another change moved the node after this operation checked its place (card TREE-1,
 /// AUTHZ-2). The checks and the relationships of a move or a restore depend on the old parent,
 /// so the caller reads the node and starts again.

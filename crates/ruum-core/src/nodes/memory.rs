@@ -1525,12 +1525,16 @@ impl NodeStore for MemoryNodeStore {
         id: NodeId,
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
+        #[cfg(test)]
+        rules::busy_for_test()?;
         self.row(ctx.tenant, id)?;
         self.require(ctx, id, Role::Manage).await?;
         self.trash_unchecked(ctx, id, if_revision, false).await
     }
 
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
+        #[cfg(test)]
+        rules::busy_for_test()?;
         let row = self.row(ctx.tenant, id)?;
         // A discard of this actor that stopped between its trash and its purge goes on.
         if rules::discard_stopped_after_trash(&row.node, row.trash_root, ctx) {

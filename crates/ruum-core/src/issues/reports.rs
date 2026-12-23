@@ -898,7 +898,8 @@ impl IssueService {
     /// that made it; true when it is gone now. A passing failure gets five more tries over about
     /// three seconds; then the node stays for the next report sweep ([`Self::sweep_reports`]),
     /// and a warning names it (no data of the report is in it: the title and fields that the
-    /// reporter typed only). A node that someone else touched meanwhile (`409`) stays.
+    /// reporter typed only). A node that someone else touched meanwhile (`409` without a time to
+    /// wait) stays.
     async fn discard_report_issue(
         &self,
         s: &Services,
@@ -913,8 +914,13 @@ impl IssueService {
                 Ok(()) => return true,
                 // Never made, or gone already.
                 Err(Error::Api(a)) if a.code == ErrorCode::NotFound => return false,
+                // Another change of the tree that still runs is not "someone changed it".
                 Err(Error::Api(a))
-                    if matches!(a.code, ErrorCode::Conflict | ErrorCode::PreconditionFailed) =>
+                    if a.retry_after.is_none()
+                        && matches!(
+                            a.code,
+                            ErrorCode::Conflict | ErrorCode::PreconditionFailed
+                        ) =>
                 {
                     tracing::info!(%tenant, %issue,
                         "the issue of a report that was not filed stays: someone changed it");

@@ -139,7 +139,10 @@ pub async fn services_with(
 
 /// The SpiceDB engine of a server start. It writes the contract schema, but never over the schema
 /// of a newer release (card OPS-9, RELIABILITY-5).
-async fn spicedb_engine(pool: &sqlx::PgPool, cfg: SpiceDbConfig) -> anyhow::Result<SpiceDbAuthz> {
+pub async fn spicedb_engine(
+    pool: &sqlx::PgPool,
+    cfg: SpiceDbConfig,
+) -> anyhow::Result<SpiceDbAuthz> {
     let engine = SpiceDbAuthz::new(cfg).context("set up the SpiceDB client")?;
     let wrote = schema_version::write_unless_newer(
         pool,

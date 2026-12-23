@@ -405,8 +405,11 @@ impl DatabaseBindings {
         }
         match nodes.trash(ctx, branch, None).await {
             Ok(_) => Ok(()),
-            // In the trash already, or gone.
-            Err(Error::Api(e)) if matches!(e.code, ErrorCode::Conflict | ErrorCode::NotFound) => {
+            // In the trash already, or gone. Not a tree that is busy with other changes.
+            Err(Error::Api(e))
+                if e.retry_after.is_none()
+                    && matches!(e.code, ErrorCode::Conflict | ErrorCode::NotFound) =>
+            {
                 Ok(())
             }
             Err(e) => Err(e),
@@ -416,7 +419,8 @@ impl DatabaseBindings {
     /// Trashes, best effort, a branch that the stage `bindings` of a preview just made when the
     /// write of its row failed: no row names it, so no end and no repair would ever trash it
     /// (and it would count against the plan's branch limit, B1D-3). The caller holds
-    /// `branch_lock`. A failure is logged (backlog B1D-9: a sweep of such branches).
+    /// `branch_lock`. A tree that is busy with other changes gets two more tries. A failure is
+    /// logged (backlog B1D-9: a sweep of such branches).
     async fn trash_new_branch(
         &self,
         store: &dyn AppStore,
@@ -429,12 +433,18 @@ impl DatabaseBindings {
             return;
         };
         let as_app = platform_ctx(ctx.tenant, app, user);
-        if let Err(e) = self
+        let mut tries = 1;
+        while let Err(e) = self
             .trash_unused_locked(store, nodes, &as_app, branch, true)
             .await
         {
-            tracing::warn!(tenant = %ctx.tenant, %branch, error = %e,
-                "could not trash the branch of a preview whose row was not written");
+            if tries >= 3 || !e.is_try_again() {
+                tracing::warn!(tenant = %ctx.tenant, %branch, error = %e,
+                    "could not trash the branch of a preview whose row was not written");
+                return;
+            }
+            tries += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
 

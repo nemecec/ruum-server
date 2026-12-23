@@ -150,12 +150,16 @@ fn backoff_seconds(attempts: i32) -> i64 {
     (FIRST_RETRY_SECONDS << doublings).min(LONGEST_RETRY_SECONDS)
 }
 
-/// Stores relationship updates in the caller's transaction. Returns the outbox row ID.
+/// Stores relationship updates in the caller's transaction. Returns the outbox row ID. The row has
+/// the last update of each relationship only: a release from before card TREE-1 sends a row as it
+/// is, and SpiceDB refuses a request that names one relationship twice, so after a rollback such a
+/// row would hold back all later rows of its tenant.
 pub async fn enqueue(
     conn: &mut PgConnection,
     tenant: TenantId,
     updates: &[RelationshipUpdate],
 ) -> Result<i64> {
+    let updates = last_of_each(updates.to_vec());
     let json = serde_json::to_value(updates).map_err(|e| Error::Internal(e.to_string()))?;
     let id: i64 = sqlx::query_scalar(
         "insert into authz_outbox (tenant_id, updates) values ($1, $2) returning id",
@@ -1867,6 +1871,30 @@ mod tests {
         // Applying again returns the stored token and writes nothing.
         let again = apply(&mut conn, &authz, t, id).await.unwrap();
         assert_eq!(again, token);
+    }
+
+    /// A release from before TREE-1 sends a stored row as it is (integration of run 45).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stored_row_names_each_relationship_once(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let gone = |u: RelationshipUpdate| RelationshipUpdate::Delete(u.relationship().clone());
+        let (a, b) = (viewer("n1", "u1"), viewer("n1", "u2"));
+        let mut tx = ttx(&pool, t).await;
+        let id = enqueue(
+            &mut tx,
+            t,
+            &[a.clone(), gone(b.clone()), gone(a.clone()), gone(b.clone())],
+        )
+        .await
+        .unwrap();
+        let row: serde_json::Value =
+            sqlx::query_scalar("select updates from authz_outbox where id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let stored: Vec<RelationshipUpdate> = serde_json::from_value(row).unwrap();
+        assert_eq!(stored, [gone(a), gone(b)]);
     }
 
     /// The freshness of a request (decision 0002-4): `PgFreshness` reads the tenant's newest

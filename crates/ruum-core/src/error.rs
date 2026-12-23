@@ -245,6 +245,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the refusal only says "not now" (it carries a time to wait): a clean-up tries again
+    /// after it, and never reads it as "someone else did it already".
+    pub fn is_try_again(&self) -> bool {
+        matches!(self, Error::Api(e) if e.retry_after.is_some())
+    }
+
     pub fn api(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Api(ApiError::new(code, message))
     }
