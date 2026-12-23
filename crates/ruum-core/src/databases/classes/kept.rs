@@ -260,6 +260,35 @@ pub fn masked_columns(plan: &MaskPlan) -> Vec<MaskedColumn> {
         .collect()
 }
 
+/// The columns that a masked copy with the rows `rows` had, with their classes by the
+/// `data_classes` of the time of the masking: the key, the class of the parent table for a column
+/// without one that follows it, and `personal` for every other column ([`resolved_classes`]).
+/// Confirmations of now do not count: a person can have given them after the masking.
+fn masked_by_manifest(rows: &[ColumnRow], then: &HashMap<String, DataClass>) -> Vec<MaskedColumn> {
+    let mut rows = rows.to_vec();
+    for r in &mut rows {
+        r.confirmed = then
+            .get(&data_class_key(&r.column))
+            .map(|class| Confirmation {
+                class: *class,
+                by: UserId(uuid::Uuid::nil()),
+                at: r.first_seen_at,
+                version: VersionId(uuid::Uuid::nil()),
+            });
+    }
+    resolved_classes(&rows, Some(then))
+        .into_iter()
+        .map(|(c, class)| MaskedColumn {
+            schema: c.schema,
+            table: c.table,
+            column: c.column,
+            rel_oid: None,
+            attnum: None,
+            class,
+        })
+        .collect()
+}
+
 /// The columns of `was` whose class is stricter `now`, with that class. `rows` are the columns of
 /// the source now: a column that has another name there is found by its place. A column that the
 /// source does not have any more, or that came later, is left out: a new migration on the live
@@ -371,8 +400,7 @@ impl DatabaseService {
     /// What a masked branch of a release before card MAIL-1 was masked with: the classes in the
     /// manifest version of the source that it was made from, which its own manifest names
     /// (`template`; a client cannot change it). The masking took the stricter of these and the
-    /// column store, so this never calls a branch current that is not. A column without a key was
-    /// masked as `personal` or followed its parent table; it is left out.
+    /// column store, so this never calls a branch current that is not.
     async fn masked_as_of_template(
         &self,
         tenant: TenantId,
@@ -395,21 +423,7 @@ impl DatabaseService {
         };
         let then = crate::databases::query::manifest_classes(&then);
         let rows = d.columns.list(tenant, branch).await?;
-        Ok(Some(
-            rows.iter()
-                .filter(|r| r.is_live())
-                .filter_map(|r| {
-                    Some(MaskedColumn {
-                        schema: r.column.schema.clone(),
-                        table: r.column.table.clone(),
-                        column: r.column.column.clone(),
-                        rel_oid: None,
-                        attnum: None,
-                        class: *then.get(&data_class_key(&r.column))?,
-                    })
-                })
-                .collect(),
-        ))
+        Ok(Some(masked_by_manifest(&rows, &then)))
     }
 
     /// Raises the classes of the masked branches of `source` to those of `source` where they
@@ -643,6 +657,41 @@ mod tests {
             same.iter()
                 .any(|r| r.column == part.column && r.follows_parent && r.confirmed.is_none())
         );
+    }
+
+    /// A branch of an earlier release: a column without a key was masked as `personal`, or as the
+    /// parent table that it follows. What a person confirmed on the branch later does not count.
+    #[test]
+    fn the_manifest_of_then_says_what_an_old_branch_was_masked_with() {
+        let mut part = live("note", 1, 25);
+        part.column.table = "users_1".into();
+        part.identity.as_mut().unwrap().rel_oid = 200;
+        part.parents = vec![100];
+        let mut rows = plan(
+            &[],
+            &[live("note", 1, 25), live("phone", 2, 25), part],
+            crate::now(),
+        )
+        .rows;
+        for r in &mut rows {
+            if r.column == name("phone") {
+                r.confirmed = Some(Confirmation {
+                    class: DataClass::Secret,
+                    by: UserId::new(),
+                    at: crate::now(),
+                    version: VersionId::new(),
+                });
+            }
+        }
+        let then = HashMap::from([("public.users.note".to_string(), DataClass::Normal)]);
+        let was = masked_by_manifest(&rows, &then);
+        let class = |table: &str, column: &str| {
+            let of = |m: &&MaskedColumn| m.table == table && m.column == column;
+            was.iter().find(of).unwrap().class
+        };
+        assert_eq!(class("users", "note"), DataClass::Normal);
+        assert_eq!(class("users_1", "note"), DataClass::Normal);
+        assert_eq!(class("users", "phone"), DataClass::Personal);
     }
 
     #[test]

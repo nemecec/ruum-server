@@ -2677,8 +2677,15 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
                 column: "email".into(),
             })
         };
-        assert_eq!(class("staff"), DataClass::Personal, "{what}");
-        assert_eq!(class("directory"), DataClass::Personal, "{what}");
+        // The copy starts with every column unconfirmed. The restore gives a secret column its class
+        // back (card MAIL-1, DATABASES-2), and the parent is as strict as its child.
+        let strict = if node == copy {
+            DataClass::Personal
+        } else {
+            DataClass::Secret
+        };
+        assert_eq!(class("staff"), strict, "{what}");
+        assert_eq!(class("directory"), strict, "{what}");
         let office = if node == copy {
             DataClass::Normal
         } else {
