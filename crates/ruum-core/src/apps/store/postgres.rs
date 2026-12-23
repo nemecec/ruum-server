@@ -218,7 +218,7 @@ const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'r
       or (run_lease_until is null and created_at < now() - make_interval(secs => $1::float8)))";
 
 const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
-     regrant_live_id, migrations, targets, owner_id, started_at";
+     regrant_live_id, migrations, targets, owner_id, trash_seq, started_at";
 
 /// Bounds the wait for a release record that is held ([`AppStore::hold_release_run`]) in this
 /// transaction.
@@ -244,8 +244,8 @@ async fn insert_release_run(
     sqlx::query(
         "insert into app_release_runs \
          (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
-          regrant_live_id, migrations, targets, owner_id) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+          regrant_live_id, migrations, targets, owner_id, trash_seq) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          on conflict (tenant_id, deployment_id) do update set owner_id = excluded.owner_id",
     )
     .bind(ctx.tenant)
@@ -258,6 +258,7 @@ async fn insert_release_run(
     .bind(migrations)
     .bind(targets)
     .bind(owner)
+    .bind(run.trash_seq)
     .execute(conn)
     .await
     .map(|_| ())
@@ -269,8 +270,8 @@ async fn insert_release_run(
 
 /// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays
 /// locked (shared) until that write commits, so a sweep or the trash that takes or ends the record
-/// comes wholly before the write or wholly after it. A trash of the app since the record began ends
-/// the fence as well: a server of the release before runs the trash hook too, and does not know
+/// comes wholly before the write or wholly after it. A trash of the app since the release was asked
+/// for ends the fence as well: a server of the release before runs the trash hook too, and does not know
 /// the record.
 async fn hold_fence(
     conn: &mut sqlx::PgConnection,
@@ -285,7 +286,7 @@ async fn hold_fence(
          where r.tenant_id = $1 and r.deployment_id = $2 and r.owner_id = $3 \
          and not exists (select 1 from provider_deliveries d \
           where d.tenant_id = $1 and d.node_id = r.app_node_id and d.hook = 'trashed' \
-          and d.created_at > r.started_at) for share of r",
+          and d.seq > r.trash_seq) for share of r",
     )
     .bind(tenant)
     .bind(f.deployment)
@@ -315,6 +316,7 @@ fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
         targets: serde_json::from_value(r.try_get("targets")?)
             .map_err(|e| Error::Internal(format!("app_release_runs.targets: {e}")))?,
         owner: r.try_get("owner_id")?,
+        trash_seq: r.try_get("trash_seq")?,
         started_at: r.try_get("started_at")?,
     })
 }

@@ -707,6 +707,10 @@ pub struct ReleaseRun {
     /// Who may act for this record now: the release itself (its deployment ID), or the sweep that
     /// took it over ([`AppStore::take_release_run`]).
     pub owner: Uuid,
+    /// The last trash of the app when the release was asked for
+    /// ([`crate::providers::store::TypedNodeStore::last_trash`]). A later one ends the fence: after
+    /// a restore a person publishes again.
+    pub trash_seq: i64,
     pub started_at: OffsetDateTime,
 }
 
@@ -779,6 +783,8 @@ pub struct NewReleaseRun {
     pub regrant_live: Option<Uuid>,
     pub migrations: Vec<RunMigration>,
     pub targets: RunTargets,
+    /// See [`ReleaseRun::trash_seq`].
+    pub trash_seq: i64,
 }
 
 /// A deployment as the garbage collection of static sites sees it

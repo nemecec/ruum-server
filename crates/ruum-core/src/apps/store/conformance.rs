@@ -4561,6 +4561,7 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     };
     let (d1, d2, d3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let run = |d: Uuid| NewReleaseRun {
+        trash_seq: 0,
         app_node_id: n,
         deployment_id: d,
         regrant_live: (d != d2).then_some(d3),
@@ -7724,6 +7725,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         let run = |d: Uuid| NewReleaseRun {
+            trash_seq: 0,
             app_node_id: n,
             deployment_id: d,
             regrant_live: None,
@@ -7766,27 +7768,40 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let trash = async |node: NodeId, ago: f64| {
+        // A trash as the nodes area writes it; it counts once the transaction commits.
+        let trash = async |node: NodeId| {
             let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
                 .await
                 .unwrap();
+            let entry = crate::journal::NewEntry {
+                node_id: Some(node),
+                revision: None,
+                event: crate::journal::EventType::NodeTrashed,
+                data: serde_json::json!({}),
+            };
+            let seq = crate::journal::postgres::append(&mut tx, &ca, entry)
+                .await
+                .unwrap()
+                .seq;
             sqlx::query(
                 "insert into provider_deliveries \
-                 (tenant_id, delivery_id, provider, hook, node_id, payload, created_at) \
-                 values ($1, $2, 'ruum.webapp', 'trashed', $3, '{}', \
-                  now() - make_interval(secs => $4))",
+                 (tenant_id, delivery_id, provider, hook, node_id, seq, payload) \
+                 values ($1, $2, 'ruum.webapp', 'trashed', $3, $4, '{}')",
             )
             .bind(a)
             .bind(Uuid::now_v7())
             .bind(node)
-            .bind(ago)
+            .bind(seq)
             .execute(&mut *tx)
             .await
             .unwrap();
-            tx.commit().await.unwrap();
+            (tx, seq)
         };
         let d = Uuid::now_v7();
-        trash(n, 60.0).await;
+        let (tx, seen) = trash(n).await;
+        tx.commit().await.unwrap();
+        // This one began before the record and commits after it (Kimi r13).
+        let (late, _) = trash(n).await;
         s.begin_release_run(
             &ca,
             NewReleaseRun {
@@ -7795,15 +7810,35 @@ pub(crate) mod tests {
                 regrant_live: None,
                 migrations: Vec::new(),
                 targets: Default::default(),
+                trash_seq: seen,
             },
         )
         .await
         .unwrap();
         let mine = RunFence::of_release(d);
-        trash(other, 0.0).await;
         assert!(s.hold_release_run(a, mine).await.unwrap().is_some());
-        trash(n, 0.0).await;
+        late.commit().await.unwrap();
         assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
+        // A trash of another app changes nothing.
+        let d2 = Uuid::now_v7();
+        let (tx, seen) = trash(n).await;
+        tx.commit().await.unwrap();
+        s.begin_release_run(
+            &ca,
+            NewReleaseRun {
+                app_node_id: n,
+                deployment_id: d2,
+                regrant_live: None,
+                migrations: Vec::new(),
+                targets: Default::default(),
+                trash_seq: seen,
+            },
+        )
+        .await
+        .unwrap();
+        trash(other).await.0.commit().await.unwrap();
+        let second = s.hold_release_run(a, RunFence::of_release(d2)).await;
+        assert!(second.unwrap().is_some());
         let live = NewDeployment {
             id: d,
             ..deployment(n, Environment::Live, DeploymentState::Live)

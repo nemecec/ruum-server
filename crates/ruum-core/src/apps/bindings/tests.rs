@@ -2506,6 +2506,7 @@ async fn a_release_that_was_cut_off_gets_its_live_grants_from_the_sweeper() {
     assert!(store.release_runs(10).await.unwrap().is_empty());
     let agent = w.agent(w.member, None, Role::Manage).await;
     let run = |deployment_id: Uuid, regrant_live: Option<Uuid>| NewReleaseRun {
+        trash_seq: 0,
         app_node_id: app,
         deployment_id,
         regrant_live,
@@ -2898,6 +2899,7 @@ async fn a_repair_that_fails_for_a_day_asks_a_person_for_the_access() {
     runs.begin_release_run(
         &guest,
         NewReleaseRun {
+            trash_seq: 0,
             app_node_id: app,
             deployment_id: live,
             regrant_live: None,
@@ -2983,6 +2985,7 @@ async fn a_grant_comes_back_on_the_same_node_when_its_path_names_another_one() {
     runs.begin_release_run(
         &w.m(),
         NewReleaseRun {
+            trash_seq: 0,
             app_node_id: app,
             deployment_id: Uuid::now_v7(),
             regrant_live: Some(live),
@@ -3086,6 +3089,7 @@ async fn a_record_waits_until_somebody_can_be_told() {
         .begin_release_run(
             &auto_ctx_of(w.team.id, app),
             NewReleaseRun {
+                trash_seq: 0,
                 app_node_id: app,
                 deployment_id: live,
                 regrant_live: None,
@@ -3248,6 +3252,7 @@ async fn a_sweep_whose_record_was_taken_asks_for_another_one() {
             .begin_release_run(
                 &auto_ctx_of(w.team.id, app),
                 NewReleaseRun {
+                    trash_seq: 0,
                     app_node_id: app,
                     deployment_id: live,
                     regrant_live: None,
@@ -3284,6 +3289,7 @@ async fn a_cut_release_from_before_a_trash_gives_nothing_back() {
         .begin_release_run(
             &w.m(),
             NewReleaseRun {
+                trash_seq: 0,
                 app_node_id: app,
                 deployment_id: live,
                 regrant_live: None,

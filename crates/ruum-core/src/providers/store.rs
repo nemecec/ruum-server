@@ -362,6 +362,11 @@ pub trait TypedNodeStore: Send + Sync {
         since: OffsetDateTime,
     ) -> Result<bool>;
 
+    /// The journal entry of the last trash of `node` (as [`Self::trashed_since`]), 0 when it never
+    /// was there. A caller that reads it again and finds a greater one knows that the node went
+    /// to the trash in between, whatever the clocks say.
+    async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64>;
+
     /// How many typed nodes of `type_name` this tenant has whose state is not `deleted`: also
     /// those still `provisioning`, those in the trash and those that failed. A copy's node
     /// counts here from the commit of the copy, before its provider wrote its own row (the
@@ -782,6 +787,19 @@ impl TypedNodeStore for MemoryTypedNodeStore {
                 && d.hook.node_id == Some(node)
                 && d.written_at > since
         }))
+    }
+
+    async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64> {
+        Ok(self
+            .lock()
+            .deliveries
+            .iter()
+            .filter(|((t, _), d)| {
+                *t == tenant && d.hook.hook == HookKind::Trashed && d.hook.node_id == Some(node)
+            })
+            .filter_map(|(_, d)| d.hook.seq)
+            .max()
+            .unwrap_or(0))
     }
 
     async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
@@ -2130,12 +2148,21 @@ mod tests {
         let hour = time::Duration::hours(1);
         let (before, after) = (crate::now() - hour, crate::now() + hour);
         assert!(!s.trashed_since(a, source, before).await.unwrap());
-        h.enqueue(delivery(HookKind::Trashed, a, Some(source)))
+        assert_eq!(s.last_trash(a, source).await.unwrap(), 0);
+        let (_, first) = h
+            .enqueue(delivery(HookKind::Trashed, a, Some(source)))
             .await;
         assert!(s.trashed_since(a, source, before).await.unwrap());
         assert!(!s.trashed_since(a, source, after).await.unwrap());
         assert!(!s.trashed_since(a, target, before).await.unwrap());
         assert!(!s.trashed_since(b, source, before).await.unwrap());
+        let (_, second) = h
+            .enqueue(delivery(HookKind::Trashed, a, Some(source)))
+            .await;
+        assert!(second > first);
+        assert_eq!(Some(s.last_trash(a, source).await.unwrap()), second);
+        assert_eq!(s.last_trash(a, target).await.unwrap(), 0);
+        assert_eq!(s.last_trash(b, source).await.unwrap(), 0);
         let round = rec.run_once().await.unwrap();
         // `lost` (no copy) is created again; `target` waits for its hook; `source` too was
         // never made by this provider, and is no copy target: created again.

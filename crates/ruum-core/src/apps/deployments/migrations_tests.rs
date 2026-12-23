@@ -3379,6 +3379,7 @@ async fn migrations_of_a_cut_release_open_one_issue() {
             .items
     };
     let run = |deployment_id: Uuid| NewReleaseRun {
+        trash_seq: 0,
         app_node_id: app,
         deployment_id,
         regrant_live: None,
@@ -3593,6 +3594,7 @@ async fn a_publish_does_not_hide_the_migrations_of_an_earlier_cut_release() {
             .begin_release_run(
                 &w.a(),
                 NewReleaseRun {
+                    trash_seq: 0,
                     app_node_id: app,
                     deployment_id: cut,
                     regrant_live: None,

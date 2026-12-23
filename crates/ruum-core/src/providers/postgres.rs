@@ -522,6 +522,20 @@ impl TypedNodeStore for PgTypedNodeStore {
         Ok(found)
     }
 
+    async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let seq: i64 = sqlx::query_scalar(
+            "select coalesce(max(seq), 0) from provider_deliveries where tenant_id = $1 \
+             and hook = 'trashed' and node_id = $2",
+        )
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
     async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let n: i64 = sqlx::query_scalar(

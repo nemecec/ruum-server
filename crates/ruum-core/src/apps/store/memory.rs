@@ -136,6 +136,7 @@ impl Inner {
                 migrations: run.migrations,
                 targets: run.targets,
                 owner,
+                trash_seq: run.trash_seq,
                 started_at: crate::now(),
             },
         );

@@ -933,12 +933,8 @@ impl AppService {
             .ok_or_else(unusable)?;
         check_use(&a, &ctx.actor, dep.id, crate::now())?;
         // A restore gives no access back, and neither does a decision from before the trash.
-        self.refuse_trashed(
-            ctx.tenant,
-            app.node_id,
-            a.decided_at.unwrap_or(a.created_at),
-        )
-        .await?;
+        self.refuse_old_decision(ctx.tenant, app.node_id, a.decided_at)
+            .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;

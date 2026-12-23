@@ -477,6 +477,8 @@ impl AppService {
             regrant_live: None,
             migrations,
             targets: Default::default(),
+            // It gives no access.
+            trash_seq: 0,
         };
         let Err(e) = self
             .deps
@@ -569,11 +571,7 @@ impl AppService {
             .nodes
             .is_trashed(&app_ctx(tenant, app), app)
             .await?
-            || self
-                .deps
-                .typed
-                .trashed_since(tenant, app, run.started_at)
-                .await?
+            || self.deps.typed.last_trash(tenant, app).await? > run.trash_seq
         {
             return Ok(None);
         }

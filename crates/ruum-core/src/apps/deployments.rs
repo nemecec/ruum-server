@@ -739,18 +739,13 @@ impl AppService {
 
     /// Refuses an app that went to the trash while the caller waited for its live switch. The trash
     /// hook ends the grants under the same switch, so either it sees what the caller wrote or
-    /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since:
-    /// a restore gives no access back, so a publish that was asked for before the trash (`since`,
-    /// or the approval of one) does not either.
-    pub(super) async fn refuse_trashed(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        since: time::OffsetDateTime,
-    ) -> Result<()> {
+    /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since
+    /// `seen`, the last trash when the publish was asked for: a restore gives no access back, and
+    /// neither does a publish from before the trash.
+    async fn refuse_trashed(&self, tenant: TenantId, app: NodeId, seen: i64) -> Result<()> {
         let ctx = super::bindings::app_ctx(tenant, app);
         let now = self.deps.nodes.is_trashed(&ctx, app).await?;
-        let trashed = now || self.deps.typed.trashed_since(tenant, app, since).await?;
+        let trashed = now || self.deps.typed.last_trash(tenant, app).await? > seen;
         if trashed {
             return Err(if now {
                 app_in_trash()
@@ -759,6 +754,21 @@ impl AppService {
             });
         }
         Ok(())
+    }
+
+    /// Refuses an approval that a person gave before the app went to the trash.
+    pub(super) async fn refuse_old_decision(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        decided_at: Option<time::OffsetDateTime>,
+    ) -> Result<()> {
+        match decided_at {
+            Some(at) if self.deps.typed.trashed_since(tenant, app, at).await? => {
+                Err(app_was_in_trash())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `createAppDeployment`: a preview (see the module docs).
@@ -1048,7 +1058,7 @@ impl AppService {
                 && let Some(m) = dep.manifest.as_ref()
                 && !self.live_bindings_complete(ctx.tenant, app, m).await?
             {
-                let asked = crate::now();
+                let seen = self.deps.typed.last_trash(ctx.tenant, app).await?;
                 let _switch = self.lock_live_switch(ctx.tenant, app).await?;
                 // A release that ran while this one waited (Kimi re-check of the run 13 B-1
                 // fixes): this deployment is no longer live, and syncing its manifest would
@@ -1062,7 +1072,7 @@ impl AppService {
                 if current.live_deployment_id != Some(dep.id) {
                     return Err(store::live_changed());
                 }
-                self.refuse_trashed(ctx.tenant, app, asked).await?;
+                self.refuse_trashed(ctx.tenant, app, seen).await?;
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned, None)
@@ -1431,9 +1441,9 @@ impl AppService {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
         // that shuts down waits for it too (card PUBLISH-2).
         let _working = self.background.begin();
-        let asked = approval
-            .and_then(|a| a.decided_at)
-            .unwrap_or_else(crate::now);
+        let seen = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
+        self.refuse_old_decision(ctx.tenant, app.node_id, approval.and_then(|a| a.decided_at))
+            .await?;
         let manifest = dep
             .manifest
             .clone()
@@ -1522,7 +1532,7 @@ impl AppService {
         if current.live_deployment_id != app.live_deployment_id {
             return Err(store::live_changed());
         }
-        self.refuse_trashed(ctx.tenant, app.node_id, asked).await?;
+        self.refuse_trashed(ctx.tenant, app.node_id, seen).await?;
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
@@ -1647,8 +1657,6 @@ impl AppService {
                         })
                     })
                     .collect::<Vec<_>>();
-                // Once more: the record counts only a trash after itself.
-                self.refuse_trashed(ctx.tenant, app.node_id, asked).await?;
                 begun = Some(migrations.clone());
                 self.deps
                     .store
@@ -1660,6 +1668,7 @@ impl AppService {
                             regrant_live,
                             migrations,
                             targets,
+                            trash_seq: seen,
                         },
                     )
                     .await?;

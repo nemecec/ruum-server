@@ -26,6 +26,8 @@
 -- what a path names by then. `owner_id`: who may act for the row, the release (its deployment) or
 -- the sweep that took it over last (`taken_at`). The writes of a release check it in their own
 -- transaction, so a release that lost the live switch writes nothing after a sweep or the trash.
+-- `trash_seq`: the journal entry of the last trash of the app when the release was asked for (0: none).
+-- A later one ends the right to write too: after a restore a person publishes again.
 
 alter table app_deployments add column run_lease_until timestamptz;
 
@@ -41,6 +43,7 @@ create table app_release_runs (
     targets        jsonb not null default '{}',
     owner_id       uuid not null,
     taken_at       timestamptz,
+    trash_seq      bigint not null,
     started_at     timestamptz not null default now(),
     primary key (tenant_id, deployment_id),
     foreign key (tenant_id, app_node_id)
@@ -59,4 +62,4 @@ create policy tenant_isolation on app_release_runs
 
 -- When an app last went to the trash: a release and the repair of one ask it before they grant.
 create index provider_deliveries_trashed_idx
-    on provider_deliveries (tenant_id, node_id, created_at) where hook = 'trashed';
+    on provider_deliveries (tenant_id, node_id, seq) where hook = 'trashed';
