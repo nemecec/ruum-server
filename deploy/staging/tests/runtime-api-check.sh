@@ -232,12 +232,17 @@ done
 
 # Card APP-ENV: the app's process has the settings of the visitor check; names only, never a value.
 reset; run
-[[ $rc == 0 && "$out" == *"PASS the app in the sandbox ruum-i-smoke-1 has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV"* ]] && ok "rtapi-check: the app has the settings of the visitor check" || bad "rtapi-check visitor env: $rc $out"
+[[ $rc == 0 && "$out" == *"PASS the app in the sandbox ruum-i-smoke-1 has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV of this app's live run"* ]] && grep -qE -- "visitor-env .* https://staging\.ruum\.test app:$A\$" "$F/calls" &&
+  ok "rtapi-check: the app has the settings of the visitor check, compared with the core's issuer and the app of the host" || bad "rtapi-check visitor env: $rc $out"
 reset; echo 'visitor-env RUUM_AUDIENCE' >"$F/visitor-env"; run
 [[ $rc == 1 && "$out" == *"FAIL the app in the sandbox ruum-i-smoke-1 has no RUUM_AUDIENCE:"* ]] && ok "rtapi-check: an app without RUUM_AUDIENCE fails" || bad "rtapi-check no audience: $rc $out"
 reset; echo 'visitor-env RUUM_ISSUER,RUUM_AUDIENCE,RUUM_ENV' >"$F/visitor-env"; echo sup@sha256:old >"$F/pod-sup"; run
 [[ $rc == 0 && "$out" == *"BLOCKED the settings of the visitor check are not proven: another release started the sandbox"*"run this check again"* ]] && ok "rtapi-check: a sandbox of an earlier release without the settings is BLOCKED, not failed" || bad "rtapi-check old sandbox env: $rc $out"
 for sup in new old; do
+  for wrong in 'wrong:RUUM_AUDIENCE' 'RUUM_ISSUER,wrong:RUUM_ENV'; do
+    reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo "visitor-env $wrong" >"$F/visitor-env"; run
+    [[ $rc == 1 && "$out" == *"FAIL the app in the sandbox ruum-i-smoke-1 has not the settings of the visitor check of its live run ($wrong;"* ]] && ok "rtapi-check: a wrong value of a setting fails: $wrong ($sup supervisor)" || bad "rtapi-check wrong value $wrong ($sup supervisor): $rc $out"
+  done
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo 'something else' >"$F/visitor-env"; run
   [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* && "$out" != *"something else"* ]] && ok "rtapi-check: another answer about the settings fails ($sup supervisor)" || bad "rtapi-check odd env answer ($sup supervisor): $rc $out"
 done
@@ -246,8 +251,20 @@ reset; echo 'error: unexpected EOF' >"$F/visitor-env"; run
 # The script itself, on this machine's processes (Linux only: it reads /proc).
 if [[ -r /proc/self/environ ]] && command -v node >/dev/null; then
   js="$(sed -n "/^JS_ENV='/,/'\$/p" "$CHECK")"; js="${js#JS_ENV=\'}"; js="${js%\'}"
-  got="$(env RUUM_ISSUER=value-not-for-print RUUM_AUDIENCE= RUUM_ENV=value-not-for-print node -e "$js")"
-  [[ "$got" == 'visitor-env RUUM_AUDIENCE' ]] && ok "rtapi-check: the script finds the names, takes an empty value for none and prints no value" || bad "rtapi-check env script: $got"
+  # env_case WANT ISSUER AUDIENCE ENV
+  env_case() {
+    local got; got="$(env RUUM_ISSUER="$2" RUUM_AUDIENCE="$3" RUUM_ENV="$4" node -e "$js" https://i.test app:mine)"
+    [[ "$got" == "visitor-env $1" ]] && ok "rtapi-check: the script answers '$got' and prints no value" || bad "rtapi-check env script: '$got', want 'visitor-env $1'"
+  }
+  env_case '' https://i.test app:mine live
+  env_case RUUM_AUDIENCE https://i.test '' live
+  env_case wrong:RUUM_ISSUER https://not-for-print.test app:mine live
+  env_case wrong:RUUM_AUDIENCE,wrong:RUUM_ENV https://i.test app:mine/preview/not-for-print preview
+  # A child of the app with other values does not hide the right ones of the app, nor the other way round.
+  env RUUM_ISSUER=https://i.test RUUM_AUDIENCE=app:mine RUUM_ENV=live node -e 'setTimeout(()=>{},60000)' & right=$!
+  for _ in {1..50}; do tr '\0' '\n' <"/proc/$right/environ" 2>/dev/null | grep -qx 'RUUM_AUDIENCE=app:mine' && break; command sleep 0.1; done
+  env_case '' https://not-for-print.test app:other preview
+  kill "$right"; wait "$right" 2>/dev/null
 fi
 
 reset; run rtdeploy-caller.team.apps.ruum.test

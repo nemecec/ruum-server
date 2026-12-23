@@ -1526,11 +1526,14 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   `crates/ruum-runtime-api/tests/jobs_live.rs` covers both kinds with two real runtime API processes and
   Postgres; `tests/jobs-check.sh` tests the check offline.
 - **A running sandbox keeps the settings of its start** (card APP-ENV). An app gets `RUUM_ISSUER`,
-  `RUUM_AUDIENCE` and `RUUM_ENV` at the next start of its sandbox, without a new deployment. The same
-  holds for a pod that the release before made and the new server answers during the update. The test app
+  `RUUM_AUDIENCE` and `RUUM_ENV` at the next start of its sandbox, without a new deployment. A sandbox that starts
+  during an update or a rollback, when its supervisor or the server that answers it is of a release
+  before the card, does not get them either: its app refuses every visitor until its next start. The test app
   never sleeps (a job every 5 minutes, an idle time of 15), so after the first release with the card
   delete its sandbox pod once (`ruum-apps`, the labels `ruum.tenant` and `ruum.app` of the app): the next job
-  or request starts it again.
+  or request starts it again. Do it after step 8 of that `release.sh` (the deploy) and before its jobs
+  check. When the release already stopped at step 9 with the FAIL of `jobs-check.sh`, delete the pod, then run the rest
+  by hand: `status.sh --checks`, `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
 
 ## Recreate
 
