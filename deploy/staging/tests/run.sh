@@ -1632,6 +1632,24 @@ EOF
   [[ $jb == 0 ]] && ok "jobs.enabled false turns both sides off, and ruum-server never takes jobs without the scheduler"
   helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$g" >"$TMP/jobs.yaml" && [[ "$(jobs_of "$TMP/jobs.yaml")" == "0 0 off" ]] &&
     ok "a render without the steps of ops/deploy-chart.sh has no scheduled jobs" || bad "the chart turns scheduled jobs on by itself: $(jobs_of "$TMP/jobs.yaml")"
+  # The values that ops/deploy-chart.sh itself writes (Kimi review 12 of JOBS-1): each step of jobs
+  # that go on or off, "<setting> <scheduler> <accept>", rendered.
+  sed -n '/^values() {$/,/^}$/p' "$STG/ops/deploy-chart.sh" >"$TMP/dc-values.sh"
+  jb=0
+  while read -r je js ja want; do
+    # shellcheck disable=SC2034 # read by values()
+    (. "$TMP/dc-values.sh"; peer_compat=false jobs_enabled=$je jobs_scheduler=$js jobs_accept=$ja server=$d edge=$d gateway=$g egress=$g
+      supervisor="" commit=none previous_value="" acme="" acme_email=""; values "$TMP/dc-values.json" "$g" step) &&
+      jq '{jobs}' "$TMP/dc-values.json" >"$TMP/dc-jobs.json" &&
+      helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$g" --values "$TMP/dc-jobs.json" >"$TMP/jobs.yaml" 2>&1 && [[ "$(jobs_of "$TMP/jobs.yaml")" == "${want//,/ }" ]] ||
+      { bad "deploy-chart.sh values with the setting $je, scheduler $js, accept $ja: $(jobs_of "$TMP/jobs.yaml"), want ${want//,/ }"; jb=1; }
+  done <<'EOF'
+true true false 1,0,scheduler
+true true true 1,1,on
+false true false 1,0,scheduler
+false false false 0,0,off
+EOF
+  [[ $jb == 0 ]] && ok "the values of ops/deploy-chart.sh render each step of jobs that go on or off (the scheduler stays while ruum-server stops taking them, also with jobs.enabled false)"
   expect 1 "charts/ruum refuses a jobs setting that is not true or false" helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set-string jobs.enabled=false
   grep -qF 'replicas: 2' "$TMP/rt.yaml" && grep -qF 'maxUnavailable: 0' "$TMP/rt.yaml" && doc_of "$TMP/ruum-rt.yaml" PodDisruptionBudget ruum-runtime-api | grep -q . &&
     ok "the runtime API: two replicas, maxUnavailable 0, a disruption budget (design 12.7)" || bad "the runtime API can go below its replicas in a rollout"
@@ -3802,7 +3820,7 @@ JOBS=true LIVE_JOBS="" rbrun "$H2" 0 0 0 0 old-rt new-rt && r1=0 || r1=1
   ok "a failed step 3c says that jobs are not on" || bad "a failed step 3c of the jobs ($r1): $(cat "$rb/out")"
 rm "$rb/fail3c"
 grep -qxF 'LABEL space.ruum.job-scheduler="1"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'label="$(ghcr_label "$rtapi" space.ruum.job-scheduler)" || die' "$dc" &&
-  grep -qF 'jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept }' "$dc" && grep -qF 'live_jobs="$(kubectl -n ruum get configmap ruum-release' "$dc" &&
+  grep -qF 'jobs: { enabled: ($jobs_enabled or $jobs_scheduler), scheduler: $jobs_scheduler, accept: $jobs_accept }' "$dc" && grep -qF 'live_jobs="$(kubectl -n ruum get configmap ruum-release' "$dc" &&
   ok "the ruum-gateway image names its scheduler, and every release sets the three values of the jobs" || bad "the label or the values of the scheduled jobs are missing"
 # The setting is read from this chart's values.yaml by the script's own line.
 je="$(grep '^jobs_enabled="' "$dc")"

@@ -307,8 +307,8 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step;
 peer_compat=false
 jobs_scheduler=$jobs jobs_accept=$jobs
 values() {
-  jq -n --argjson peer "$peer_compat" --argjson jobs_enabled "$jobs_enabled" --argjson jobs "$jobs_scheduler" --argjson jobs_accept "$jobs_accept" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer }, jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept } }
+  jq -n --argjson peer "$peer_compat" --argjson jobs_enabled "$jobs_enabled" --argjson jobs_scheduler "$jobs_scheduler" --argjson jobs_accept "$jobs_accept" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer }, jobs: { enabled: ($jobs_enabled or $jobs_scheduler), scheduler: $jobs_scheduler, accept: $jobs_accept } }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }
