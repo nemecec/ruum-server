@@ -325,7 +325,8 @@ impl MemoryArea {
         Ok(())
     }
 
-    /// Checks that `node` is a node of `ctx.tenant` (for scope subtrees).
+    /// Checks that `node` is a node of `ctx.tenant` that the caller can see (for scope subtrees;
+    /// `PgArea::check_scope_root`).
     ///
     /// A node store that cannot answer (it panics, as the placeholder of an area that is not
     /// built yet does) gives `501 not_implemented`, not a panic of the request.
@@ -340,6 +341,9 @@ impl MemoryArea {
                 Error::Api(_) => Error::not_found("scope subtree"),
                 other => other,
             })?;
+        }
+        if !super::postgres::scope_root_visible(self.deps.authz.as_deref(), ctx, node).await? {
+            return Err(Error::not_found("scope subtree"));
         }
         Ok(())
     }

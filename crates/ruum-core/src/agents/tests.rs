@@ -1397,6 +1397,106 @@ async fn agent_names_are_unique_per_owner(a: Area) {
     assert!(cut.name.ends_with(" (2)"));
 }
 
+/// Card FILES-SAFE, AUTHZ-6: the root of an agent scope is a node that the caller can see. A hidden
+/// node gives the same answer as an unknown ID, at each place that sets a scope.
+async fn a_scope_root_must_be_visible(a: Area) {
+    let t = team(&a).await;
+    let (tid, root) = (t.tenant.id, t.tenant.root_node_id);
+    let guest = user(&a, "guest").await;
+    let (_i, token) = a
+        .tenants
+        .invite(
+            &ctx(tid, t.owner.id),
+            guest.email.clone(),
+            MemberRole::Guest,
+            None,
+        )
+        .await
+        .unwrap();
+    a.tenants
+        .accept_invitation(&Actor::user(guest.id), &token)
+        .await
+        .unwrap();
+    // The guest has no grant, so it does not see the root folder of the team.
+    let gc = ctx(tid, guest.id);
+    let agent = a
+        .agents
+        .register(&gc, new_agent("plain", None))
+        .await
+        .unwrap();
+    let client = register_client(&a).await;
+    let sealed = a
+        .oauth
+        .start_authorization(request(&client, &a))
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    for node in [root, NodeId::new()] {
+        let new = new_agent("blocker", Some(node));
+        let registered = a.agents.register(&gc, new.clone()).await.map(|_| ());
+        let change = AgentUpdate {
+            scope: Some(scope(Some(node), Role::View)),
+            ..AgentUpdate::default()
+        };
+        let updated = a.agents.update(&gc, agent.id, change).await.map(|_| ());
+        let consent = Consent {
+            request: sealed.clone(),
+            approve: true,
+            tenant_id: Some(tid),
+            agent_id: None,
+            new_agent: Some(new),
+        };
+        let consented = a.oauth.consent(&Actor::user(guest.id), consent).await;
+        for answer in [registered, updated, consented.map(|_| ())] {
+            let e = answer.unwrap_err().to_api();
+            assert_eq!(e.code, ErrorCode::NotFound);
+            answers.push(e.message);
+        }
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    // A member sees the root folder.
+    let mc = ctx(tid, t.member.id);
+    let agent = a
+        .agents
+        .register(&mc, new_agent("ok", Some(root)))
+        .await
+        .unwrap();
+    // The member loses the folder: no new agent on it, but the old one can still get less.
+    let authz = a.authz.as_ref().expect("this test needs an engine");
+    let object = crate::authz::ObjectRef::node(root);
+    let gone: Vec<_> = crate::authz::Authz::read(&**authz, &object)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(crate::authz::RelationshipUpdate::Delete)
+        .collect();
+    crate::authz::Authz::write(&**authz, gone).await.unwrap();
+    assert_eq!(
+        code(a.agents.register(&mc, new_agent("new", Some(root))).await),
+        ErrorCode::NotFound
+    );
+    let less = AgentUpdate {
+        scope: Some(scope(Some(root), Role::View)),
+        ..AgentUpdate::default()
+    };
+    let agent = a.agents.update(&mc, agent.id, less).await.unwrap();
+    assert_eq!(agent.scope.max_role, Role::View);
+}
+
+#[tokio::test]
+async fn memory_a_scope_root_must_be_visible() {
+    a_scope_root_must_be_visible(crate::identity::tests::memory()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_scope_root_must_be_visible(pool: sqlx::PgPool) {
+    let authz = std::sync::Arc::new(crate::authz::memory::MemoryAuthz::new(
+        crate::authz::schema::Schema::contract(),
+    ));
+    a_scope_root_must_be_visible(crate::identity::tests::postgres_with(pool, Some(authz))).await;
+}
+
 crate::conformance!(
     agent_names_are_unique_per_owner,
     agents_belong_to_their_owner,

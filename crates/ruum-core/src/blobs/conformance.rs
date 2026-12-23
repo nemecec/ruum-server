@@ -99,6 +99,8 @@ trait Harness: Send + Sync {
     async fn events(&self) -> Vec<EventType>;
     async fn head_of(&self, node: NodeId) -> (Option<VersionId>, i64);
     async fn gc(&self, grace: time::Duration) -> GcReport;
+    /// Makes every chunk record older by `by`.
+    async fn age_chunks(&self, by: time::Duration);
     /// Makes a new empty file in `Docs` and runs `copy_head` from `from` to it (what `copyNode`
     /// of the nodes area does). Returns the new file and the version it got.
     async fn copy_head(&self, from: NodeId) -> (NodeId, Option<crate::versions::Version>);
@@ -248,14 +250,9 @@ async fn content_suite(h: &dyn Harness) {
     );
 
     // putContent: the same actor coalesces; If-Match guards; another actor makes a version.
+    // (A save with If-Match never coalesces: `preconditions_stop_lost_updates`.)
     let w = t
-        .put_content(
-            &owner,
-            node.id,
-            Bytes::from_static(b"two"),
-            None,
-            Some(v1.id),
-        )
+        .put_content(&owner, node.id, Bytes::from_static(b"two"), None, None)
         .await
         .unwrap();
     assert_eq!(w.value.1.id, v1.id);
@@ -542,6 +539,235 @@ async fn content_suite(h: &dyn Harness) {
     assert_eq!(versions(c8.id).await, 3);
 }
 
+/// Card FILES-SAFE, FILES-5: two sessions of one actor start from the same version. The save of
+/// the first gets a version of its own, so the second one, with the same precondition, is refused
+/// and nothing is lost. For `putContent` and for uploads.
+async fn preconditions_stop_lost_updates(h: &dyn Harness) {
+    let t = h.transfers();
+    let owner = h.owner();
+    let (node, v) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "plan.md", OnConflict::Fail),
+        b"A",
+    )
+    .await
+    .unwrap();
+    let put = |data: &'static [u8], expected: Option<VersionId>| {
+        let (t, owner) = (t.clone(), owner.clone());
+        async move {
+            t.put_content(&owner, node.id, Bytes::from_static(data), None, expected)
+                .await
+                .map(|w| w.value.1)
+        }
+    };
+    let b = put(b"B", Some(v.id)).await.unwrap();
+    assert_ne!(b.id, v.id, "a save with If-Match makes its own version");
+    assert_eq!(
+        code(put(b"C", Some(v.id)).await),
+        ErrorCode::PreconditionFailed
+    );
+    assert_eq!(h.head_of(node.id).await.0, Some(b.id));
+    assert_eq!(read_all(&*t, &owner, node.id, None).await, b"B");
+
+    let onto = |base: VersionId| UploadTarget::NewVersion {
+        node_id: node.id,
+        base_version: Some(base),
+        coalesce: true,
+    };
+    let (_, d) = upload(&*t, &owner, onto(b.id), b"D").await.unwrap();
+    assert_ne!(
+        d.id, b.id,
+        "an upload with base_version makes its own version"
+    );
+    assert_eq!(
+        code(upload(&*t, &owner, onto(b.id), b"E").await),
+        ErrorCode::VersionMismatch
+    );
+    assert_eq!(read_all(&*t, &owner, node.id, None).await, b"D");
+    // A save without a precondition still joins the head.
+    assert_eq!(put(b"F", None).await.unwrap().id, d.id);
+}
+
+/// Card FILES-SAFE, FILES-11: a new file gets its name in NFC, whatever form the client sent, and
+/// a name that no path can reach is refused before the bytes are sent.
+async fn upload_names_are_normalized(h: &dyn Harness) {
+    let t = h.transfers();
+    let owner = h.owner();
+    let named = |name: &str, c| new_file(h.docs(), name, c);
+    let (n, _) = upload(
+        &*t,
+        &owner,
+        named("o\u{303}un.txt", OnConflict::Fail),
+        b"apple",
+    )
+    .await
+    .unwrap();
+    assert_eq!(n.name, "\u{f5}un.txt");
+    // The composed form is the same name.
+    assert_eq!(
+        code(
+            upload(
+                &*t,
+                &owner,
+                named("\u{f5}un.txt", OnConflict::Fail),
+                b"apple"
+            )
+            .await
+        ),
+        ErrorCode::NameTaken
+    );
+    let (n, _) = upload(
+        &*t,
+        &owner,
+        named("o\u{303}un.txt", OnConflict::Rename),
+        b"apple",
+    )
+    .await
+    .unwrap();
+    assert_eq!(n.name, "\u{f5}un (2).txt");
+    for bad in ["a\nb.txt", "", "..", "a/b", " a", "a "] {
+        assert_eq!(
+            code(
+                t.create_upload(&owner, request(named(bad, OnConflict::Fail), b"x"))
+                    .await
+            ),
+            ErrorCode::ValidationFailed,
+            "{bad:?}"
+        );
+    }
+}
+
+/// A blob store whose first `delete_chunk` waits inside the call until the test lets it go on.
+struct GatedBlobs {
+    inner: Arc<MemoryBlobStore>,
+    /// The chunk of the first delete.
+    held: std::sync::Mutex<Option<Hash>>,
+    entered: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl GatedBlobs {
+    fn new(inner: Arc<MemoryBlobStore>) -> Self {
+        Self {
+            inner,
+            held: Default::default(),
+            entered: Default::default(),
+            go: Default::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl BlobStore for GatedBlobs {
+    async fn put_chunk(&self, t: TenantId, h: Hash, data: Bytes) -> crate::Result<()> {
+        self.inner.put_chunk(t, h, data).await
+    }
+    async fn get_chunk(&self, t: TenantId, h: Hash) -> crate::Result<Bytes> {
+        self.inner.get_chunk(t, h).await
+    }
+    async fn has_chunks(&self, t: TenantId, hashes: &[Hash]) -> crate::Result<Vec<bool>> {
+        self.inner.has_chunks(t, hashes).await
+    }
+    async fn delete_chunk(&self, t: TenantId, h: Hash) -> crate::Result<()> {
+        let first = {
+            let mut held = self.held.lock().unwrap();
+            let first = held.is_none();
+            held.get_or_insert(h);
+            first
+        };
+        if first {
+            self.entered.notify_one();
+            self.go.notified().await;
+        }
+        self.inner.delete_chunk(t, h).await
+    }
+}
+
+/// Card FILES-SAFE, FILES-4: a garbage collection that has read its candidates and is in the
+/// middle of its sweep takes no chunk that a write uses again meanwhile: a `putContent`, an
+/// upload, and a `putContent` of the very chunk that the sweep deletes at this moment.
+async fn a_sweep_spares_reused_chunks(h: &dyn Harness, gate: &GatedBlobs) {
+    let t = h.transfers();
+    let owner = h.owner();
+    // Three files whose first content nothing names any more (a joined save replaced it).
+    let old: [&'static [u8]; 3] = [b"old one", b"old two", b"old three"];
+    let mut files = Vec::new();
+    for (i, data) in old.iter().enumerate() {
+        let (n, _) = upload(
+            &*t,
+            &owner,
+            new_file(h.docs(), &format!("reuse {i}.txt"), OnConflict::Fail),
+            data,
+        )
+        .await
+        .unwrap();
+        let now = Bytes::from(format!("now {i}"));
+        t.put_content(&owner, n.id, now, None, None).await.unwrap();
+        files.push(n.id);
+    }
+    h.age_chunks(time::Duration::hours(100)).await;
+    let work = async {
+        gate.entered.notified().await;
+        let held = gate.held.lock().unwrap().unwrap();
+        let first = old.iter().position(|d| Hash::of(d) == held).unwrap();
+        let (second, third) = ((first + 1) % 3, (first + 2) % 3);
+        t.put_content(
+            &owner,
+            files[second],
+            Bytes::from_static(old[second]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let onto = UploadTarget::NewVersion {
+            node_id: files[third],
+            base_version: None,
+            coalesce: true,
+        };
+        upload(&*t, &owner, onto, old[third]).await.unwrap();
+        // The chunk that goes now: the write waits for the sweep, then stores it again.
+        let again = t.put_content(
+            &owner,
+            files[first],
+            Bytes::from_static(old[first]),
+            None,
+            None,
+        );
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            gate.go.notify_one();
+        };
+        tokio::join!(again, release).0.unwrap();
+    };
+    let both = async { tokio::join!(h.gc(time::Duration::hours(1)), work) };
+    let (report, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+        .await
+        .expect("the sweep and the writes end");
+    assert_eq!(report.deleted, 1, "{report:?}");
+    for (file, data) in files.iter().zip(old) {
+        assert_eq!(read_all(&*t, &owner, *file, None).await, data);
+    }
+
+    // An object without a record (a write that stopped after it stored the chunk, on an older
+    // release) gets a record when a save uses it, so a later collection finds it.
+    let tenant = owner.tenant;
+    let stray: &'static [u8] = b"an object without a record";
+    let hash = Hash::of(stray);
+    gate.put_chunk(tenant, hash, Bytes::from_static(stray))
+        .await
+        .unwrap();
+    for data in [stray, b"other"] {
+        t.put_content(&owner, files[0], Bytes::from_static(data), None, None)
+            .await
+            .unwrap();
+    }
+    h.age_chunks(time::Duration::hours(100)).await;
+    h.gc(time::Duration::hours(1)).await;
+    assert_eq!(gate.has_chunks(tenant, &[hash]).await.unwrap(), [false]);
+}
+
 struct MemoryHarness(World);
 
 #[async_trait]
@@ -580,6 +806,9 @@ impl Harness for MemoryHarness {
             .await
             .unwrap()
     }
+    async fn age_chunks(&self, by: time::Duration) {
+        self.0.store.age_chunks(by);
+    }
     async fn copy_head(&self, from: NodeId) -> (NodeId, Option<crate::versions::Version>) {
         let w = &self.0;
         let to = super::testing::node(
@@ -613,6 +842,24 @@ impl Harness for MemoryHarness {
 #[tokio::test]
 async fn memory_content_store_conforms() {
     content_suite(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_preconditions_stop_lost_updates() {
+    preconditions_stop_lost_updates(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_upload_names_are_normalized() {
+    upload_names_are_normalized(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_a_sweep_spares_reused_chunks() {
+    let mut gate = None;
+    let world =
+        World::with_blob_store(|blobs| gate.insert(Arc::new(GatedBlobs::new(blobs))).clone()).await;
+    a_sweep_spares_reused_chunks(&MemoryHarness(world), &gate.unwrap()).await;
 }
 
 /// A node store over the `nodes` table, for the Postgres suite (the nodes area builds the real
@@ -780,6 +1027,10 @@ async fn system_pool(pool: &PgPool) -> PgPool {
 
 impl PgHarness {
     async fn new(store_pool: PgPool) -> Self {
+        Self::with_blobs(store_pool, Arc::new(MemoryBlobStore::default())).await
+    }
+
+    async fn with_blobs(store_pool: PgPool, blobs: Arc<dyn BlobStore>) -> Self {
         let pool = system_pool(&store_pool).await;
         let tenant = TenantId::new();
         let owner = UserId::new();
@@ -852,7 +1103,7 @@ impl PgHarness {
             store_pool.clone(),
             authz.clone(),
             nodes,
-            Arc::new(MemoryBlobStore::default()),
+            blobs,
             ContentSigner::random(),
         ));
         Self {
@@ -944,6 +1195,17 @@ impl Harness for PgHarness {
             .await
             .unwrap()
     }
+    async fn age_chunks(&self, by: time::Duration) {
+        sqlx::query(
+            "update chunks set created_at = created_at - $2 * interval '1 second', \
+             last_marked_at = last_marked_at - $2 * interval '1 second' where tenant_id = $1",
+        )
+        .bind(self.tenant.0)
+        .bind(by.whole_seconds() as f64)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
     async fn copy_head(&self, from: NodeId) -> (NodeId, Option<crate::versions::Version>) {
         let to = NodeId::new();
         sqlx::query(
@@ -1000,6 +1262,57 @@ async fn postgres_content_store_conforms(pool: PgPool) {
         .maintain(h.tenant, crate::blobs::gc::DEFAULT_GRACE)
         .await
         .unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_preconditions_stop_lost_updates(pool: PgPool) {
+    preconditions_stop_lost_updates(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_upload_names_are_normalized(pool: PgPool) {
+    upload_names_are_normalized(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_sweep_spares_reused_chunks(pool: PgPool) {
+    let gate = Arc::new(GatedBlobs::new(Arc::new(MemoryBlobStore::default())));
+    let h = PgHarness::with_blobs(pool, gate.clone()).await;
+    a_sweep_spares_reused_chunks(&h, &gate).await;
+}
+
+/// Card FILES-SAFE, FILES-4: a copy shares the chunks of a head that it does not lock. It uses only
+/// chunks with a fresh mark (a collection leaves those alone), and `hold_heads`, which `copyNode`
+/// runs before its transaction, makes them fresh.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_copy_uses_only_chunks_that_a_collection_leaves(pool: PgPool) {
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let (node, _) = upload(
+        &*h.transfers(),
+        &owner,
+        new_file(h.docs(), "old.txt", OnConflict::Fail),
+        b"stored long ago",
+    )
+    .await
+    .unwrap();
+    h.age_chunks(time::Duration::hours(100)).await;
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, owner.tenant)
+        .await
+        .unwrap();
+    // The check is before the first write, so the target does not matter.
+    let refused = crate::blobs::postgres::copy_head(&mut tx, &owner, node.id, h.docs()).await;
+    assert_eq!(code(refused), ErrorCode::Conflict);
+    drop(tx);
+    crate::blobs::postgres::hold_heads(&pool, owner.tenant, &[node.id])
+        .await
+        .unwrap();
+    let (copy, version) = h.copy_head(node.id).await;
+    assert!(version.is_some());
+    assert_eq!(
+        read_all(&*h.transfers(), &owner, copy, None).await,
+        b"stored long ago"
+    );
 }
 
 /// Card PLAN-2, T-314: the commit of an upload waits while the limit lock of the tenant is held

@@ -459,8 +459,8 @@ async fn a_member_works_through_dav_and_every_write_is_the_user() {
     )
     .await;
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
-    // Overwrite (default T) of a file by a file: new content of the same node (saves by the same
-    // user within the coalescing window merge into the head version, design 5.3).
+    // Overwrite (default T) of a file by a file: a new version of the same node, also for the same
+    // user within the coalescing window (card FILES-SAFE, FILES-5).
     let r = mv(
         &t.app,
         "COPY",
@@ -471,7 +471,7 @@ async fn a_member_works_through_dav_and_every_write_is_the_user() {
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     assert!(t.h.tree.node(file.id).unwrap().trashed_at.is_none());
-    assert_eq!(t.h.tree.versions_of(file.id).len(), 1);
+    assert_eq!(t.h.tree.versions_of(file.id).len(), 2);
     assert_eq!(
         get(&t.app, "/Projects/Renamed.txt", &auth).await.body,
         b"hello again!"
@@ -644,8 +644,9 @@ async fn safe_save_by_move_keeps_the_node_and_its_versions() {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     let now = t.h.tree.child(a.projects, "a.txt").unwrap();
     assert_eq!(now.id, file.id, "a.txt keeps its node ID");
-    // One version: the same user's saves within the coalescing window merge (design 5.3).
-    assert_eq!(t.h.tree.versions_of(file.id).len(), 1);
+    // A version of its own, also within the coalescing window: the old content stays in the
+    // history (card FILES-SAFE, FILES-5).
+    assert_eq!(t.h.tree.versions_of(file.id).len(), 2);
     assert_eq!(get(&t.app, "/Projects/a.txt", &auth).await.body, b"second");
     assert!(t.h.tree.node(tmp.id).unwrap().trashed_at.is_some());
     assert_eq!(
@@ -658,8 +659,67 @@ async fn safe_save_by_move_keeps_the_node_and_its_versions() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let r = mv(&t.app, "MOVE", "/Projects/g.tmp", "/Projects/a.txt", &guest).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert_eq!(t.h.tree.versions_of(file.id).len(), 1);
+    assert_eq!(t.h.tree.versions_of(file.id).len(), 2);
     assert_eq!(get(&t.app, "/Projects/a.txt", &auth).await.body, b"second");
+}
+
+/// Card FILES-SAFE, FILES-5: a save by the same user during a long PUT is not lost. The body of the
+/// PUT waits until the other save is done.
+#[tokio::test]
+async fn a_save_during_a_put_stays_in_the_history() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    let r = put(&t.app, "/Projects/l.txt", &auth, b"first").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let file = t.h.tree.child(a.projects, "l.txt").unwrap();
+    let (app, other) = (t.app.clone(), auth.clone());
+    let parts = futures::StreamExt::then(futures::stream::iter(0..2), move |part| {
+        let (app, other) = (app.clone(), other.clone());
+        async move {
+            if part == 0 {
+                return Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"long "));
+            }
+            let r = put(&app, "/Projects/l.txt", &other, b"meanwhile").await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            Ok(bytes::Bytes::from_static(b"put"))
+        }
+    });
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/l.txt",
+        &auth,
+        &[("x-expected-entity-length", "8")],
+        Body::from_stream(parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        get(&t.app, "/Projects/l.txt", &auth).await.body,
+        b"long put"
+    );
+    let sizes: Vec<i64> =
+        t.h.tree
+            .versions_of(file.id)
+            .iter()
+            .map(|v| v.size_bytes)
+            .collect();
+    // "meanwhile" joined "first"; the long PUT did not join "meanwhile".
+    assert_eq!(sizes, [9, 8]);
+}
+
+/// Card FILES-SAFE, FILES-11: macOS software sends names in decomposed form.
+#[tokio::test]
+async fn a_decomposed_name_is_stored_composed() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let r = put(&t.app, "/Projects/o%CC%83un.txt", &auth, b"apple").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert!(t.h.tree.child(t.w.a.projects, "\u{f5}un.txt").is_some());
+    for path in ["/Projects/o%CC%83un.txt", "/Projects/%C3%B5un.txt"] {
+        assert_eq!(get(&t.app, path, &auth).await.body, b"apple");
+    }
 }
 
 #[tokio::test]

@@ -838,11 +838,23 @@ impl AppService {
         // The tenant slug is fixed by now (W-1 makes it with the first app).
         self.ensure_tenant(ctx.tenant).await?;
         let archive_bytes = bytes::Bytes::from(packed.bytes);
-        let (archive_manifest, _) = crate::blobs::logic::store_data(
+        let archive_manifest =
+            crate::blobs::logic::cut_data(&archive_bytes, Some("application/octet-stream"));
+        // An archive often has the chunks of an earlier one: they are marked before the look at
+        // what is stored, so a garbage collection at the same time takes none of them (card
+        // FILES-SAFE, FILES-4; backlog S-47).
+        self.deps
+            .store
+            .mark_chunks(
+                ctx.tenant,
+                &crate::blobs::logic::distinct(&archive_manifest.chunks),
+            )
+            .await?;
+        crate::blobs::logic::store_missing(
             &*self.deps.blobs,
             ctx.tenant,
             &archive_bytes,
-            Some("application/octet-stream"),
+            &archive_manifest,
         )
         .await?;
         // Every chunk of the archive gets a `chunks` row (an existing row is marked again), so

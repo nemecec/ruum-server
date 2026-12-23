@@ -1,0 +1,20 @@
+-- A purge may delete the folder that is the scope of an agent (card FILES-SAFE, AUTHZ-6).
+--
+-- Contract step (design 12.7, decision 42): this drops a constraint and no data. `agents` kept a
+-- foreign key from `(tenant_id, scope_subtree)` to `nodes`, so the purge of a folder was refused
+-- while any agent had it, or a folder inside it, as its scope, also an agent whose owner left.
+-- Nobody could lift that. Without the key the purge goes through and the agent keeps the ID of
+-- the purged folder. IDs are never used again and nothing is inside that folder, so the agent
+-- reaches nothing.
+--
+-- Not `on delete set null`: a null scope is the whole tenant, so a purge would widen the rights of
+-- the agent. No new flag column either: a server of the previous release would not read it.
+--
+-- The previous release keeps working, also after a rollback. It reads the kept ID as a folder that
+-- nothing is inside. Its own purge still refuses such a folder before the delete. Only its answer
+-- to `registerAgent` and `updateAgent` changes: a scope that is no node of the tenant (an unknown
+-- ID, or one of another tenant) is stored instead of `404`; such an agent reaches nothing.
+--
+-- No row is read or written, but the statement needs an exclusive lock on `agents` and `nodes`.
+-- While it waits for a long transaction, all other work on the two tables waits behind it.
+alter table agents drop constraint agents_tenant_id_scope_subtree_fkey;

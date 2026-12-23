@@ -290,12 +290,16 @@ impl AgentStore for MemoryAgentStore {
         if let Some(s) = &change.scope {
             check_scope(s)?;
         }
-        {
+        let old_root = {
             let st = self.area.lock();
             let agent = agent_of(&st, ctx, id)?;
             check_access(relation(ctx, &agent, caller_role(&st, ctx)), false)?;
-        }
-        if let Some(sub) = change.scope.as_ref().and_then(|s| s.subtree) {
+            agent.scope.subtree
+        };
+        // A root that stays the same is not checked again (as in the Postgres store).
+        if let Some(sub) = change.scope.as_ref().and_then(|s| s.subtree)
+            && old_root != Some(sub)
+        {
             self.area.check_node(ctx, sub).await?;
         }
         let agent = {

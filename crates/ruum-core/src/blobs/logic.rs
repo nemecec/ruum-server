@@ -156,34 +156,6 @@ pub fn check_link_may_write(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Checks a node name before an upload starts: not empty, at most 255 characters, no `/`, no
-/// NUL, not `.` or `..`, no spaces at the ends. The store of the node normalises it (NFC) and
-/// checks that it is free when the file is made.
-pub fn check_file_name(name: &str) -> Result<()> {
-    let bad = |why: &str| {
-        validation(
-            format!("the name is not valid: {why}"),
-            "use 1 to 255 characters, without `/`, and not `.` or `..`",
-        )
-    };
-    if name.is_empty() {
-        return Err(bad("empty"));
-    }
-    if name.chars().count() > crate::nodes::MAX_NAME_CHARS {
-        return Err(bad("too long"));
-    }
-    if name.contains('/') || name.contains('\0') {
-        return Err(bad("it contains `/` or NUL"));
-    }
-    if name == "." || name == ".." {
-        return Err(bad("`.` and `..` are reserved"));
-    }
-    if name.trim() != name {
-        return Err(bad("spaces at the start or the end"));
-    }
-    Ok(())
-}
-
 /// Checks a new upload and returns its chunking parameters: a published `chunking`, chunk sizes
 /// of 1 byte to [`MAX_CHUNK_BYTES`] (and at most the `max_size` of the set), sizes that add up
 /// to `size`, and the hash of the empty content for an empty file.
@@ -420,16 +392,43 @@ pub fn check_chunk(chunks: &[ChunkRef], hash: Hash, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Chunks `data` for `putContent` and stores the chunks that the tenant does not have. Returns
-/// the manifest and the stored chunks (hash, size) for the chunk records.
+/// The distinct chunks of a manifest, in the order of their hashes: the order in which every
+/// writer locks `chunks` rows, so two writers never wait for each other.
+pub fn distinct_chunks(chunks: &[ChunkRef]) -> Vec<ChunkRef> {
+    let mut out = chunks.to_vec();
+    out.sort_by_key(|c| c.hash);
+    out.dedup_by_key(|c| c.hash);
+    out
+}
+
+/// The manifest of `data`, cut as `putContent` does it.
+pub fn cut_data(data: &Bytes, content_type: Option<&str>) -> Manifest {
+    manifest_of(data, chunking_for(data.len() as u64, content_type))
+}
+
+/// [`cut_data`] and [`store_missing`] in one step, without the mark that keeps the garbage
+/// collection away ([`super::gc`]): only for callers that nothing collects meanwhile (tests).
+/// Returns the manifest and the chunks that were stored now.
 pub async fn store_data(
     blobs: &dyn BlobStore,
     tenant: TenantId,
     data: &Bytes,
     content_type: Option<&str>,
 ) -> Result<(Manifest, Vec<ChunkRef>)> {
-    let params = chunking_for(data.len() as u64, content_type);
-    let manifest = manifest_of(data, params);
+    let manifest = cut_data(data, content_type);
+    let stored = store_missing(blobs, tenant, data, &manifest).await?;
+    Ok((manifest, stored))
+}
+
+/// Stores the chunks of `manifest` (cut from `data`) that the tenant does not have, and returns
+/// them. The caller marks the chunks that have a record before this call, and records all of them
+/// after it ([`super::gc`], "Reuse").
+pub async fn store_missing(
+    blobs: &dyn BlobStore,
+    tenant: TenantId,
+    data: &Bytes,
+    manifest: &Manifest,
+) -> Result<Vec<ChunkRef>> {
     let hashes = distinct(&manifest.chunks);
     let have = blobs.has_chunks(tenant, &hashes).await?;
     let mut offset = 0usize;
@@ -445,7 +444,7 @@ pub async fn store_data(
         blobs.put_chunk(tenant, c.hash, data.slice(a..b)).await?;
         stored.push(*c);
     }
-    Ok((manifest, stored))
+    Ok(stored)
 }
 
 /// The data of `version.created`.
@@ -529,12 +528,18 @@ pub fn decode_version_cursor(
     Ok((at, VersionId(id)))
 }
 
-/// The name with ` (n)` before the extension, for `on_conflict: rename`.
+/// The file name with ` (n)` before the extension, for `on_conflict: rename`: the rule of the
+/// nodes area, which also keeps the longest length of a name.
 pub fn numbered_name(name: &str, n: u32) -> String {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-        _ => format!("{name} ({n})"),
-    }
+    crate::nodes::rules::numbered(name, crate::nodes::NodeKind::File, n)
+}
+
+/// Whether a save may join the head version (coalescing). A save that names the version it
+/// started from (`If-Match`, `base_version`) never does (card FILES-SAFE, FILES-5): a joined save
+/// keeps the version ID, so the next save with the same precondition would pass and replace
+/// content that its client never saw.
+pub fn may_join_head(coalesce: bool, expected: Option<VersionId>) -> bool {
+    coalesce && expected.is_none()
 }
 
 /// The trash rule of the nodes area for reads of content and versions: a trashed file has left
@@ -580,11 +585,21 @@ mod tests {
     }
 
     #[test]
-    fn file_names_are_checked() {
-        assert!(check_file_name("a.txt").is_ok());
-        for bad in ["", ".", "..", "a/b", " a", "a ", "a\0b"] {
-            assert!(check_file_name(bad).is_err(), "{bad:?}");
-        }
-        assert!(check_file_name(&"x".repeat(256)).is_err());
+    fn numbered_names_keep_the_longest_length() {
+        let long = format!("{}.txt", "x".repeat(251));
+        let n = numbered_name(&long, 2);
+        assert_eq!(n.chars().count(), 255);
+        assert!(n.ends_with(" (2).txt"), "{n}");
+    }
+
+    #[test]
+    fn distinct_chunks_are_in_hash_order() {
+        let c = |b: &[u8]| ChunkRef {
+            hash: Hash::of(b),
+            size: b.len() as u32,
+        };
+        let d = distinct_chunks(&[c(b"a"), c(b"b"), c(b"a"), c(b"c")]);
+        assert_eq!(d.len(), 3);
+        assert!(d.windows(2).all(|w| w[0].hash < w[1].hash));
     }
 }

@@ -207,10 +207,10 @@ async fn file_flow(srv: &Server) -> anyhow::Result<()> {
         .ruum(&["--json", "versions", "/Projects/Garden/plan.md"])
         .await?;
     let versions: serde_json::Value = serde_json::from_str(&out).unwrap();
-    // Saves by the same actor within the coalescing window merge into one version (design
-    // 5.3), so the second upload replaced the content of the first version.
+    // The CLI names the version it read (`base_version`), and such a save never joins the head
+    // version (card FILES-SAFE, FILES-5): the content of the first upload stays in the history.
     let versions = versions.as_array().unwrap();
-    assert_eq!(versions.len(), 1, "{out}");
+    assert_eq!(versions.len(), 2, "{out}");
     assert_eq!(
         versions[0]["content_hash"],
         blake3::hash(b"# Garden plan\n\nv2\n").to_hex().as_str(),

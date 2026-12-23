@@ -3109,8 +3109,10 @@ the product direction, P-28, P-29) and `docs/digests/2026-11-09-evening.md`.
   have no request floor and read at the process token. Concurrent writers outside a request can
   overwrite the process token with an older one; the suites hit this before the integration fix.
 - **Coalescing.** Saves by the same actor within 10 minutes merge into the head version (design
-  5.3), also through the CLI, WebDAV and MCP, unless the request sends `coalesce: false` (C-8;
-  the web UI always does). Name a version (`setVersionLabel`) to keep it. The
+  5.3), also through WebDAV and MCP, unless the request sends `coalesce: false` (C-8; the web UI
+  always does) or names the version it started from (`If-Match`, `base_version`; the CLI upload
+  does; card FILES-SAFE). A WebDAV `MOVE` or `COPY` over a file, and a WebDAV `PUT` during which
+  the file changed, also make their own version. Name a version (`setVersionLabel`) to keep it. The
   WebDAV ETag of a file is `"<head version>-<revision>"`, because a merged save keeps the version
   ID.
 - **Request timeout.** `RUUM_REQUEST_TIMEOUT_SECONDS` (default 120) also covers the body of a

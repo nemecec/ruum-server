@@ -252,10 +252,20 @@ pub(crate) fn memory() -> Area {
 
 /// The Postgres area on a test database.
 pub(crate) fn postgres(pool: sqlx::PgPool) -> Area {
+    postgres_with(pool, None)
+}
+
+/// [`postgres`] with a relationship engine: the outbox rows are applied to it, and the checks of
+/// the stores ask it.
+pub(crate) fn postgres_with(
+    pool: sqlx::PgPool,
+    authz: Option<Arc<crate::authz::memory::MemoryAuthz>>,
+) -> Area {
     let mailer = Arc::new(MemoryMailer::default());
     let tokens: Arc<dyn TokenIssuer> = Arc::new(memory::MemoryTokenIssuer::default());
     let mut area = postgres::PgArea::new(pool.clone(), tokens.clone());
     area.mailer = mailer.clone();
+    area.authz = authz.clone().map(|a| a as Arc<dyn crate::authz::Authz>);
     Area {
         tenants: Arc::new(crate::tenants::postgres::PgTenantStore::new(area.clone())),
         identity: Arc::new(postgres::PgIdentityStore::new(area.clone())),
@@ -265,7 +275,7 @@ pub(crate) fn postgres(pool: sqlx::PgPool) -> Area {
         mailer,
         audit: Arc::new(crate::audit::postgres::PgAuditLog::new(pool.clone())),
         pool: Some(pool),
-        authz: None,
+        authz,
     }
 }
 

@@ -382,7 +382,7 @@ the open previews of one app.
 | Layer | For | Who restores | Example rule |
 |---|---|---|---|
 | **Versions** | "I want yesterday's file" | the user | keep 100 versions or 180 days, plan-dependent; named versions forever |
-| **Trash** | "I deleted it by mistake" | the user | 30 days, then purge |
+| **Trash** | "I deleted it by mistake" | the user | 30 days, then purge (the purge is off until a person turns it on: `RUUM_TRASH_PURGE`) |
 | **Backups** | "the data centre burned" or "a bug deleted rows" | operators | Postgres point-in-time recovery; object storage replicated to a second site and a second provider |
 
 Backups follow 3-2-1: the metadata database ships WAL to object storage (pgBackRest or the
@@ -392,7 +392,8 @@ supports it). Ransomware in one account must not be able to delete the backup. T
 every month; an untested backup is not a backup.
 
 Garbage collection of chunks is mark-and-sweep over all manifests of the tenant, with a grace
-period, so an upload in progress is never deleted.
+period, so an upload in progress is never deleted. A write that reuses chunks marks them first, and
+the sweep looks at each mark again under a lock before it deletes the chunk (`blobs::gc`).
 
 ### 5.3 Pluggable versioning
 
@@ -417,7 +418,8 @@ saving is small anyway: a 20 KB file with 500 versions is 10 MB before compressi
 
 - *Coalescing*: an editor that saves every 5 seconds does not make 700 versions an hour. Saves by
   the same actor within a window (for example 10 minutes) merge into one version. Named versions
-  never merge.
+  never merge, and a save that names the version it started from (`If-Match`, `base_version`)
+  always makes its own version.
 - *Thinning*: keep all versions for a day, then one per hour for a week, then one per day, up to the
   plan limit (like Time Machine). Named versions are kept. A version that something else names
   (an app release, a deployment, a typed node's desired or observed manifest, a confirmed column)

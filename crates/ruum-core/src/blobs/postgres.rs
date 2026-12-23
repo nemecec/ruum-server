@@ -295,21 +295,80 @@ async fn limits_and_usage(conn: &mut PgConnection, tenant: TenantId) -> Result<(
     ))
 }
 
+/// Makes or marks the records of chunks whose objects exist. In the order of the hashes, in one
+/// statement ([`logic::distinct_chunks`]).
 pub(crate) async fn record_chunks(
     conn: &mut PgConnection,
     tenant: TenantId,
     chunks: &[ChunkRef],
 ) -> Result<()> {
-    for c in chunks {
-        sqlx::query(
-            "insert into chunks (tenant_id, hash, size_bytes, last_marked_at) values ($1, $2, $3, now()) \
-             on conflict (tenant_id, hash) do update set last_marked_at = now()",
+    let chunks = logic::distinct_chunks(chunks);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into chunks (tenant_id, hash, size_bytes, last_marked_at) \
+         select $1, c.hash, c.size, now() from unnest($2::bytea[], $3::int4[]) as c(hash, size) \
+         order by c.hash \
+         on conflict (tenant_id, hash) do update set last_marked_at = now()",
+    )
+    .bind(tenant.0)
+    .bind(hashes_param(
+        &chunks.iter().map(|c| c.hash).collect::<Vec<_>>(),
+    ))
+    .bind(chunks.iter().map(|c| c.size as i32).collect::<Vec<_>>())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks the records that exist of these chunks, so the garbage collection leaves the chunks
+/// alone. Waits where the sweep deletes one of them. The first step of every write that may reuse
+/// chunks ([`super::gc`], "Reuse"); commit it before you look which objects exist.
+pub(crate) async fn mark_chunks(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    hashes: &[Hash],
+) -> Result<()> {
+    sqlx::query(
+        "update chunks c set last_marked_at = now() from ( \
+             select hash from chunks where tenant_id = $1 and hash = any($2) \
+             order by hash for update) l \
+         where c.tenant_id = $1 and c.hash = l.hash",
+    )
+    .bind(tenant.0)
+    .bind(hashes_param(hashes))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The files of one transaction of [`hold_heads`].
+const HOLD_BATCH: usize = 200;
+
+/// Marks and records the chunks of the heads of `files`, before a copy of them
+/// ([`super::gc`], "Reuse"). In its own transactions: a copy holds the journal counter of the
+/// tenant, and must not wait for `chunks` rows with it. The heads are locked against a delete and a
+/// merged save while their chunks are recorded, so no record is made for a chunk that went.
+pub(crate) async fn hold_heads(pool: &PgPool, tenant: TenantId, files: &[NodeId]) -> Result<()> {
+    for batch in files.chunks(HOLD_BATCH) {
+        let mut tx = journal::postgres::begin_tenant(pool, tenant).await?;
+        let manifests: Vec<Vec<u8>> = sqlx::query_scalar(
+            "select v.manifest from versions v where v.tenant_id = $1 \
+             and v.encoding = 'chunks_v1' and v.id in ( \
+                 select n.head_version from nodes n where n.tenant_id = $1 and n.id = any($2)) \
+             order by v.id for key share of v",
         )
         .bind(tenant.0)
-        .bind(c.hash.0.to_vec())
-        .bind(c.size as i32)
-        .execute(&mut *conn)
+        .bind(batch.iter().map(|n| n.0).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
         .await?;
+        let mut chunks = Vec::new();
+        for m in manifests {
+            chunks.extend(Manifest::decode(ManifestFormat::ChunksV1, &m)?.chunks);
+        }
+        record_chunks(&mut tx, tenant, &chunks).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -734,6 +793,9 @@ impl PgContentStore {
             .map(|u| u.0)
             .unwrap_or(parent.owner_id);
         let id = NodeId::new();
+        // Again here: a server of the release before card FILES-SAFE stored the name of an open
+        // upload as it was sent.
+        let name = &crate::nodes::validate_name(name)?;
         let mut candidate = name.to_string();
         let mut n = 2;
         loop {
@@ -854,6 +916,26 @@ impl PgContentStore {
         Ok(u)
     }
 
+    /// Cuts `data` into chunks and stores them so that a garbage collection at the same time takes
+    /// none of them ([`super::gc`], "Reuse"). The records are committed here, before the version:
+    /// when the write is refused later, the chunks have records and the collection finds them.
+    async fn store_content(
+        &self,
+        tenant: TenantId,
+        data: &Bytes,
+        content_type: Option<&str>,
+    ) -> Result<Manifest> {
+        let manifest = logic::cut_data(data, content_type);
+        let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        mark_chunks(&mut tx, tenant, &logic::distinct(&manifest.chunks)).await?;
+        tx.commit().await?;
+        logic::store_missing(&*self.blobs, tenant, data, &manifest).await?;
+        let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        record_chunks(&mut tx, tenant, &manifest.chunks).await?;
+        tx.commit().await?;
+        Ok(manifest)
+    }
+
     async fn node_response(&self, ctx: &Context, id: NodeId) -> Result<Node> {
         self.nodes.get(ctx, id).await
     }
@@ -967,17 +1049,29 @@ impl PgContentStore {
             if live.contains(&h) {
                 continue;
             }
-            self.blobs.delete_chunk(tenant, h).await?;
+            // The candidates were read a while ago: a write may use the chunk again since. The
+            // record is locked and its times are checked again, and the lock holds until the
+            // object and the record are gone (card FILES-SAFE, FILES-4; `super::gc`, "Reuse").
             let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
-            sqlx::query(
-                "delete from chunks where tenant_id = $1 and hash = $2 \
-                 and coalesce(last_marked_at, created_at) < $3",
+            let still_old: Option<i32> = sqlx::query_scalar(
+                "select 1 from chunks where tenant_id = $1 and hash = $2 and created_at < $3 \
+                 and coalesce(last_marked_at, created_at) < $3 for update",
             )
             .bind(tenant.0)
             .bind(h.0.to_vec())
             .bind(cutoff)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
+            if still_old.is_none() {
+                tx.commit().await?;
+                continue;
+            }
+            self.blobs.delete_chunk(tenant, h).await?;
+            sqlx::query("delete from chunks where tenant_id = $1 and hash = $2")
+                .bind(tenant.0)
+                .bind(h.0.to_vec())
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             deleted += 1;
         }
@@ -1043,7 +1137,10 @@ impl PgContentStore {
 /// Gives the file `to`, a new copy of the file `from`, one version with the content of `from`'s
 /// head (the chunks are shared, nothing is copied in object storage), and writes
 /// `version.created`. Runs in the caller's transaction (the nodes area calls it from
-/// `copyNode`, after it inserted the row of `to`). `None` when `from` has no content.
+/// `copyNode`, after it inserted the row of `to`). `None` when `from` has no content. The caller
+/// ran [`hold_heads`] for `from` before the transaction; a head that came since then with chunks
+/// that nothing marked lately is refused (`409`), because a garbage collection at the same time may
+/// take them.
 pub async fn copy_head(
     conn: &mut PgConnection,
     ctx: &Context,
@@ -1055,6 +1152,23 @@ pub async fn copy_head(
         return Ok(None);
     };
     let v = version_row(conn, ctx.tenant, from, head, false).await?;
+    let hashes = logic::distinct(&v.manifest.chunks);
+    let fresh: i64 = sqlx::query_scalar(
+        "select count(*) from chunks where tenant_id = $1 and hash = any($2) \
+         and coalesce(last_marked_at, created_at) > $3",
+    )
+    .bind(ctx.tenant.0)
+    .bind(hashes_param(&hashes))
+    .bind(crate::now() - super::gc::COPY_MARK_FRESH)
+    .fetch_one(&mut *conn)
+    .await?;
+    if fresh != hashes.len() as i64 {
+        return Err(logic::api(
+            ErrorCode::Conflict,
+            "a file changed while it was copied",
+            "copy again",
+        ));
+    }
     let dst = node_row(conn, ctx.tenant, to, true).await?;
     let policy = VersionPolicy::default();
     let (version, _) = PgContentStore::commit_version(
@@ -1073,15 +1187,17 @@ pub async fn copy_head(
 
 #[async_trait]
 impl Transfers for PgContentStore {
-    async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
+    async fn create_upload(&self, ctx: &Context, mut req: NewUpload) -> Result<Upload> {
         check_link_may_write(ctx)?;
         let params = logic::check_new_upload(&req)?;
-        let target_node = match &req.target {
+        let target_node = match &mut req.target {
             UploadTarget::NewVersion { node_id, .. } => *node_id,
             UploadTarget::NewFile {
                 parent_id, name, ..
             } => {
-                logic::check_file_name(name)?;
+                // The name as it is stored: in NFC (card FILES-SAFE, FILES-11). A client sends
+                // the name of its disk, and a bad name must fail before the bytes are sent.
+                *name = crate::nodes::validate_name(name)?;
                 *parent_id
             }
         };
@@ -1103,13 +1219,7 @@ impl Transfers for PgContentStore {
         let (limits, used) = limits_and_usage(&mut tx, ctx.tenant).await?;
         logic::check_limits(&limits, used, old_size, req.size)?;
         let hashes = logic::distinct(&req.chunks);
-        sqlx::query(
-            "update chunks set last_marked_at = now() where tenant_id = $1 and hash = any($2)",
-        )
-        .bind(ctx.tenant.0)
-        .bind(hashes_param(&hashes))
-        .execute(&mut *tx)
-        .await?;
+        mark_chunks(&mut tx, ctx.tenant, &hashes).await?;
         let manifest = Manifest {
             format: ManifestFormat::ChunksV1,
             chunking: params.id.to_string(),
@@ -1300,13 +1410,14 @@ impl Transfers for PgContentStore {
             &manifest,
             up.content_type.clone(),
             None,
-            !matches!(
-                up.target,
+            match &up.target {
                 UploadTarget::NewVersion {
-                    coalesce: false,
+                    coalesce,
+                    base_version,
                     ..
-                }
-            ),
+                } => logic::may_join_head(*coalesce, *base_version),
+                UploadTarget::NewFile { .. } => true,
+            },
             &policy,
         )
         .await?;
@@ -1397,12 +1508,12 @@ impl Transfers for PgContentStore {
         };
         tx.commit().await?;
         let content_type = content_type.or(old_type).or(n.node_type.clone());
-        let (manifest, stored) =
-            logic::store_data(&*self.blobs, ctx.tenant, &data, content_type.as_deref()).await?;
+        let manifest = self
+            .store_content(ctx.tenant, &data, content_type.as_deref())
+            .await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         // The limit lock first (shared), then the quota again (card PLAN-2, T-314).
         crate::tenants::hold::lock_for_storage(&mut tx, ctx.tenant).await?;
-        record_chunks(&mut tx, ctx.tenant, &stored).await?;
         let (policy, limits, used) = Self::policy(&mut tx, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, true).await?;
         check_file(&n, true)?;
@@ -1417,7 +1528,7 @@ impl Transfers for PgContentStore {
             &manifest,
             content_type,
             None,
-            coalesce,
+            logic::may_join_head(coalesce, if_version),
             &policy,
         )
         .await?;

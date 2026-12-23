@@ -38,6 +38,7 @@
 pub mod memory;
 pub mod postgres;
 pub mod rules;
+pub mod trash_sweep;
 pub mod typed;
 
 #[cfg(test)]
@@ -539,6 +540,20 @@ pub trait NodeStore: Send + Sync {
     /// Purges every trashed root that the actor may purge (`emptyTrash`). Returns the count and
     /// the last change.
     async fn empty_trash(&self, ctx: &Context) -> Result<(u32, Option<ChangeInfo>)>;
+    /// Purges the roots of the tenant's trash whose trash period is over, at most `limit` of them;
+    /// with `dry_run` it only counts. No permission check: only the platform's sweep calls it
+    /// ([`trash_sweep`], which has the rules), never a route.
+    async fn purge_expired(
+        &self,
+        tenant: TenantId,
+        limit: usize,
+        dry_run: bool,
+    ) -> Result<trash_sweep::ExpiredTrash> {
+        let _ = (tenant, limit, dry_run);
+        Err(crate::error::Error::Internal(
+            "nodes: this store does not purge expired trash".into(),
+        ))
+    }
     /// The display path of a node from the tenant root, for example `/Projects/Garden`.
     async fn path_of(&self, ctx: &Context, id: NodeId) -> Result<String>;
     /// The ancestors of a node, root first, without the node. No permission check: for

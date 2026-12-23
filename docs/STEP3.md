@@ -1788,6 +1788,24 @@ than a few seconds needs `db_pool::hold_while_idle`, or it loses its locks after
 covered: a lost network path between the core and Postgres, which ends with the TCP keepalive;
 the pools of the gateway.
 
+### The purge of expired trash (FILES-SAFE, run 43)
+
+`RUUM_TRASH_PURGE` on the server: `off` (default), `count` or `on` (`nodes::trash_sweep`). It
+deletes data of users for good, so a person decides the start. The steps:
+
+1. Every server runs this release and card TREE-1 (a purge spares an item that was restored to
+   another folder; large permission changes are split).
+2. Set `count`. Every hour the log has, per space, the roots, the nodes and the bytes that are due.
+   All items whose period ended before this card are due at once.
+3. A person reads the numbers and sets `on`. Each round purges at most 100 roots per space, each in
+   its own transaction, with `node.purged` and `reason: expired`.
+
+`off` stops it at the next restart. A purge cannot be undone except from a backup. The chart does
+not set the variable, so staging keeps `off`.
+
+An agent whose scope is a purged folder does not stop a purge. It keeps the ID of the folder and
+reaches nothing; the audit log has `agent.updated` with `scope_root_purged`.
+
 ## Costs and metering (design 21)
 
 | Meter | Level (21.2) | Charged to | Source |

@@ -66,6 +66,9 @@ RUUM_S3_SECRET_ACCESS_KEY required
 RUUM_S3_FORCE_PATH_STYLE required
 # The bucket of the static app files (decision 0008-4; blobs/object.rs, ruum-server wiring.rs).
 RUUM_STATIC_S3_BUCKET required
+# The purge of expired trash (card FILES-SAFE; config.rs, ruum-core nodes/trash_sweep.rs): `off`
+# (default), `count` or `on`. `on` deletes data of users for good: a person decides it.
+RUUM_TRASH_PURGE optional
 
 # WebDAV host (ruum-webdav lib.rs)
 RUUM_DAV_SPOOL_DIR optional

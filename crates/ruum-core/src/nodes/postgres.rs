@@ -684,8 +684,14 @@ impl PgNodeStore {
         Ok(row)
     }
 
-    /// Purges a trashed root and everything below it, in one transaction.
-    async fn purge_root(&self, ctx: &Context, id: NodeId, expired: bool) -> Result<ChangeInfo> {
+    /// Purges a trashed root and everything below it, in one transaction. With `expired`, only a
+    /// root whose trash period is over ([`super::trash_sweep`]).
+    pub(super) async fn purge_root(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        expired: bool,
+    ) -> Result<ChangeInfo> {
         self.purge_root_as(ctx, id, expired, None).await
     }
 
@@ -698,6 +704,12 @@ impl PgNodeStore {
         expired: bool,
         trashed_by: Option<Actor>,
     ) -> Result<ChangeInfo> {
+        // The longest trash period of the plan now (see `super::trash_sweep`).
+        let oldest = if expired {
+            Some(self.windows(ctx).await?.oldest(true, crate::now()))
+        } else {
+            None
+        };
         let mut t = self.begin(ctx).await?;
         // The relationships of every node are read from the engine below, one by one, while the
         // root is locked: minutes for a very large folder.
@@ -712,20 +724,49 @@ impl PgNodeStore {
         if trashed_by.is_some_and(|a| root.node.updated_by != a) {
             return Err(rules::not_discardable());
         }
+        // Checked again with the root locked: since the sweep read it, the root may have been
+        // restored and trashed again.
+        if let Some(oldest) = oldest {
+            let due: bool = sqlx::query_scalar(
+                "select coalesce(purge_after <= $3 and trashed_at < $4, false) \
+                 from nodes where tenant_id = $1 and id = $2",
+            )
+            .bind(ctx.tenant.0)
+            .bind(id.0)
+            .bind(crate::now())
+            .bind(oldest)
+            .fetch_one(&mut *t.tx)
+            .await?;
+            if !due {
+                return Err(rules::trash_period_not_over());
+            }
+        }
         let rows = subtree(&mut t.tx, ctx.tenant, id, false).await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.node.id.0).collect();
-        let scoped: bool = sqlx::query_scalar(
-            "select exists (select 1 from agents where tenant_id = $1 and scope_subtree = any($2))",
+        // An agent whose scope is inside the subtree does not stop the purge (card FILES-SAFE,
+        // AUTHZ-6): it would block a deletion for ever when its owner is gone. The agent keeps the
+        // ID of the purged folder as its scope: nothing is inside that folder any more, so the
+        // agent reaches nothing, on servers of every release, until its owner gives it another
+        // scope. Never set the scope to null here: null is the whole tenant.
+        let scoped: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+            "select id, name, scope_subtree from agents \
+             where tenant_id = $1 and scope_subtree = any($2) order by id",
         )
         .bind(ctx.tenant.0)
         .bind(&ids)
-        .fetch_one(&mut *t.tx)
+        .fetch_all(&mut *t.tx)
         .await?;
-        if scoped {
-            return Err(rules::conflict(
-                "an agent's scope is inside this node",
-                "change the scope of the agent, or remove the agent, then purge",
-            ));
+        for (agent, name, folder) in scoped {
+            crate::identity::postgres::audit(
+                &mut t.tx,
+                ctx.tenant,
+                &ctx.actor,
+                "agent.updated",
+                "agent",
+                agent,
+                serde_json::json!({ "name": name, "scope_root_purged": folder }),
+            )
+            .await?;
         }
         for r in &rows {
             for rel in self.authz.read(&ObjectRef::node(r.node.id)).await? {
@@ -1486,6 +1527,14 @@ impl NodeStore for PgNodeStore {
             .filter(|(_, v)| v.can_share)
             .map(|(t, _)| *t)
             .collect();
+        // The chunks of the copied files stay for the copy, also when a garbage collection runs
+        // now (card FILES-SAFE, FILES-4). Before the transaction and the limit lock.
+        let files: Vec<NodeId> = sources
+            .iter()
+            .filter(|n| n.kind == NodeKind::File && n.head_version.is_some())
+            .map(|n| n.id)
+            .collect();
+        crate::blobs::postgres::hold_heads(&self.pool, ctx.tenant, &files).await?;
         // The plan counts of the typed copies (card LIMITS-3, T-319): the limit lock of the
         // tenant, taken after the reads above and kept until the copy has committed, so the
         // count and the new typed nodes do not interleave with a create or a plan change.
@@ -2154,13 +2203,73 @@ impl NodeStore for PgNodeStore {
                     count += 1;
                     last = Some(c);
                 }
-                // Gone meanwhile, or held by an agent's scope: it stays.
+                // Gone or restored meanwhile.
                 Err(Error::Api(e))
                     if matches!(e.code, ErrorCode::NotFound | ErrorCode::Conflict) => {}
                 Err(e) => return Err(e),
             }
         }
         Ok((count, last))
+    }
+
+    async fn purge_expired(
+        &self,
+        tenant: TenantId,
+        limit: usize,
+        dry_run: bool,
+    ) -> Result<super::trash_sweep::ExpiredTrash> {
+        let ctx = super::trash_sweep::context(tenant);
+        let now = crate::now();
+        let oldest = self.windows(&ctx).await?.oldest(true, now);
+        // A root is its own `trash_root`; the hidden tombstones of typed nodes (module docs) have
+        // the tenant root there and no `purge_after`.
+        const DUE: &str = "select r.id, r.purge_after from nodes r where r.tenant_id = $1 \
+             and r.trashed_at is not null and r.id = r.trash_root and r.parent_id is not null \
+             and r.trashed_at < $3 and r.purge_after <= $2";
+        let mut c = self.conn(&ctx).await?;
+        let (due, nodes, bytes): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "with due as ({DUE}) select (select count(*) from due), count(n.id), \
+             coalesce(sum(n.size_bytes), 0)::bigint from nodes n \
+             where n.tenant_id = $1 and n.trash_root in (select id from due)"
+        )))
+        .bind(tenant.0)
+        .bind(now)
+        .bind(oldest)
+        .fetch_one(&mut *c)
+        .await?;
+        let mut report = super::trash_sweep::ExpiredTrash {
+            due: due.max(0) as u64,
+            nodes: nodes.max(0) as u64,
+            bytes,
+            ..Default::default()
+        };
+        let roots: Vec<Uuid> = if dry_run || due == 0 {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "with due as ({DUE}) select id from due order by purge_after, id limit $4"
+            )))
+            .bind(tenant.0)
+            .bind(now)
+            .bind(oldest)
+            .bind(limit as i64)
+            .fetch_all(&mut *c)
+            .await?
+        };
+        c.commit().await?;
+        for root in roots {
+            match self.purge_root(&ctx, NodeId(root), true).await {
+                Ok(_) => report.purged += 1,
+                // Restored, trashed again or purged since the list was read.
+                Err(Error::Api(e))
+                    if matches!(e.code, ErrorCode::NotFound | ErrorCode::Conflict) => {}
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::warn!(%tenant, node = %root, error = %e, "an expired root stays in the trash");
+                }
+            }
+        }
+        Ok(report)
     }
 
     async fn path_of(&self, ctx: &Context, id: NodeId) -> Result<String> {
