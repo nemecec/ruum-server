@@ -1266,7 +1266,17 @@ impl Inner {
                 break;
             }
             tokio::time::sleep(POLL).await;
-            st = match self.driver.status(tenant, st.id).await {
+            let poll = self.driver.status(tenant, st.id);
+            let next = match st.warming {
+                // A status call without an answer must not hold the flight past its limit: the
+                // last status stands.
+                true => match tokio::time::timeout_at(warm_by, poll).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+                false => poll.await,
+            };
+            st = match next {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox status failed");
@@ -1731,6 +1741,8 @@ mod tests {
         /// `warming` until the second one (tokio's clock, which a test can pause).
         slow: Mutex<Option<(Duration, Duration)>>,
         slow_since: Mutex<Option<tokio::time::Instant>>,
+        /// A status call of a warming instance gets no answer.
+        silent_warming: std::sync::atomic::AtomicBool,
     }
 
     impl Counting {
@@ -1747,6 +1759,7 @@ mod tests {
                 failing_stop: Mutex::new(None),
                 slow: Mutex::new(None),
                 slow_since: Mutex::new(None),
+                silent_warming: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -1806,7 +1819,11 @@ mod tests {
             t: TenantId,
             i: InstanceId,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
-            self.inner.status(t, i).await.map(|st| self.slowed(st))
+            let st = self.slowed(self.inner.status(t, i).await?);
+            if st.warming && self.silent_warming.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Ok(st)
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
             if *self.failing_stop.lock().unwrap() == Some(i) {
@@ -2887,7 +2904,8 @@ mod tests {
     /// the next request waits for the same one.
     #[tokio::test]
     async fn a_slow_start_and_a_slow_health_check_are_never_not_running() {
-        for starting in [35, 57] {
+        // Also when the runtime stops answering while the health check runs.
+        for (starting, silent) in [(35, false), (57, false), (0, true)] {
             let w = world().await;
             let (a, owner) = w.tenant_app("acme").await;
             let row = w
@@ -2908,12 +2926,14 @@ mod tests {
             let d = w.directory(Some(spec)).with_wait(FLIGHT_LIMIT * 2);
             *w.driver.slow.lock().unwrap() =
                 Some((Duration::from_secs(starting), Duration::from_secs(100)));
+            w.driver.silent_warming.store(silent, Ordering::SeqCst);
             tokio::time::pause();
             assert_eq!(
                 d.upstream(&q).await.unwrap(),
                 UpstreamAnswer::Starting,
-                "running after {starting} s, no health result yet"
+                "running after {starting} s, no health result yet, silent: {silent}"
             );
+            w.driver.silent_warming.store(false, Ordering::SeqCst);
             let id = d.instance_of(&q).expect("the slot keeps the instance");
             assert!(matches!(
                 d.upstream(&q).await.unwrap(),
