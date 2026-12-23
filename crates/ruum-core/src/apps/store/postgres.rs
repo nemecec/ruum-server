@@ -268,12 +268,35 @@ async fn insert_release_run(
     })
 }
 
+/// [`hold_fence`] for a write to the live side in this transaction. It locks the app's node first
+/// (shared), so a trash of the app comes wholly before this write, which then sees it, or wholly
+/// after it, and then its hook sees what this wrote (Kimi r14).
+pub(super) async fn hold_fence_and_app(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    fence: Option<RunFence>,
+) -> Result<()> {
+    let Some(f) = fence else {
+        return Ok(());
+    };
+    sqlx::query(
+        "select 1 from nodes n where n.tenant_id = $1 and n.id = \
+         (select r.app_node_id from app_release_runs r \
+          where r.tenant_id = $1 and r.deployment_id = $2) for share of n",
+    )
+    .bind(tenant)
+    .bind(f.deployment)
+    .execute(&mut *conn)
+    .await?;
+    hold_fence(conn, tenant, fence).await
+}
+
 /// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays
 /// locked (shared) until that write commits, so a sweep or the trash that takes or ends the record
 /// comes wholly before the write or wholly after it. A trash of the app since the release was asked
 /// for ends the fence as well: a server of the release before runs the trash hook too, and does not know
 /// the record.
-async fn hold_fence(
+pub(super) async fn hold_fence(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
     fence: Option<RunFence>,
@@ -2459,7 +2482,7 @@ impl AppStore for PgAppStore {
         if live != r.expected_live {
             return Err(live_changed());
         }
-        hold_fence(&mut tx, tenant, fence).await?;
+        hold_fence_and_app(&mut tx, tenant, fence).await?;
         // The setting is read again under the app row's lock, which `update_settings` takes
         // too: a person who turned the automatic rollback off before this point wins (card
         // W-3c, Kimi finding 1).
@@ -3455,7 +3478,7 @@ impl AppStore for PgAppStore {
             return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
-        hold_fence(&mut tx, ctx.tenant, fence).await?;
+        hold_fence_and_app(&mut tx, ctx.tenant, fence).await?;
         let mut made = Vec::new();
         for r in &rows {
             let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3535,7 +3558,7 @@ impl AppStore for PgAppStore {
             return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
-        hold_fence(&mut tx, ctx.tenant, fence).await?;
+        hold_fence_and_app(&mut tx, ctx.tenant, fence).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_bindings set revoked_at = now(), revoke_reason = $3 \
              where tenant_id = $1 and id = any($2) and revoked_at is null returning {}",

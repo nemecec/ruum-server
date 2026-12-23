@@ -95,11 +95,18 @@ const REPAIR_REQUEST_RETRY_MAX: Duration = Duration::from_secs(60);
 const PER_ROUND: u32 = 500;
 
 /// The work of the apps area that goes on without its request.
-pub(crate) struct Background(tokio::sync::watch::Sender<usize>);
+pub(crate) struct Background {
+    count: tokio::sync::watch::Sender<usize>,
+    /// The server stops: no new round of the sweeper or of the automatic rollback begins.
+    closed: std::sync::atomic::AtomicBool,
+}
 
 impl Default for Background {
     fn default() -> Self {
-        Self(tokio::sync::watch::channel(0).0)
+        Self {
+            count: tokio::sync::watch::channel(0).0,
+            closed: Default::default(),
+        }
     }
 }
 
@@ -108,12 +115,20 @@ pub(crate) struct Working(Arc<Background>);
 
 impl Background {
     pub(crate) fn begin(self: &Arc<Self>) -> Working {
-        self.0.send_modify(|n| *n += 1);
+        self.count.send_modify(|n| *n += 1);
         Working(self.clone())
     }
 
+    /// [`Self::begin`] for a round of a loop; `None` once the server stops. Counted before it
+    /// looks, so [`Self::idle`] after [`AppService::stop_rounds`] misses no round.
+    pub(crate) fn begin_round(self: &Arc<Self>) -> Option<Working> {
+        let working = self.begin();
+        let closed = self.closed.load(std::sync::atomic::Ordering::SeqCst);
+        (!closed).then_some(working)
+    }
+
     async fn idle(&self) {
-        let mut count = self.0.subscribe();
+        let mut count = self.count.subscribe();
         // The sender lives as long as `self`.
         let _ = count.wait_for(|n| *n == 0).await;
     }
@@ -121,7 +136,7 @@ impl Background {
 
 impl Drop for Working {
     fn drop(&mut self) {
-        self.0.0.send_modify(|n| *n = n.saturating_sub(1));
+        self.0.count.send_modify(|n| *n = n.saturating_sub(1));
     }
 }
 
@@ -327,7 +342,15 @@ impl AppService {
             .map_err(|e| Error::Internal(format!("a publish stopped: {e}")))?
     }
 
-    /// Resolves once no publish and no stages of a preview run in this process. The server
+    /// The server stops: no further round of the preview sweeper (which repairs cut releases) and of
+    /// the automatic rollback begins in this process. Call it before [`Self::background_idle`].
+    pub fn stop_rounds(&self) {
+        self.background
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Resolves once no publish, no stages of a preview and no round run in this process. The server
     /// waits for it at shutdown, within its grace time.
     pub async fn background_idle(&self) {
         self.background.idle().await;
@@ -384,6 +407,10 @@ impl AppService {
         let store = &self.deps.store;
         let mut done = 0;
         for run in store.release_runs(PER_ROUND).await? {
+            // The server stops: another one goes on.
+            if self.background.begin_round().is_none() {
+                break;
+            }
             let (tenant, app) = (run.tenant_id, run.app_node_id);
             // Held to the end of this turn. A release that runs has it, so its record waits.
             let Ok(_switch) = self
@@ -918,6 +945,13 @@ mod tests {
                 .is_err()
         );
         drop(two);
+        b.idle().await;
+        // A server that stops waits for the round that runs, and no other one begins.
+        let round = b.begin_round().unwrap();
+        b.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(b.begin_round().is_none());
+        assert_eq!(*b.count.borrow(), 1);
+        drop(round);
         b.idle().await;
     }
 }

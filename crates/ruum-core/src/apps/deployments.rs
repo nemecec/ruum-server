@@ -2115,6 +2115,9 @@ impl AppService {
     /// app's actor, review R14). It also puts the apps right whose release was cut off
     /// ([`Self::finish_cut_releases`]).
     pub async fn sweep_previews(&self) -> Result<usize> {
+        let Some(_round) = self.background.begin_round() else {
+            return Ok(0);
+        };
         let mut total = 0;
         match self.end_interrupted_previews().await {
             Ok(ended) => {

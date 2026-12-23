@@ -499,7 +499,10 @@ async fn main() -> anyhow::Result<()> {
     // A publish and the stages of a preview go on without their request (card PUBLISH-2): the
     // process waits for them too, within the same grace time.
     let apps = services.apps.clone();
-    let servers = shutdown::with_work(servers, async move { apps.background_idle().await });
+    let servers = shutdown::with_work(servers, async move {
+        apps.stop_rounds();
+        apps.background_idle().await
+    });
     let drained = shutdown::drain(servers, stop, grace).await;
     // The meters since the last pass (card I-8).
     services.usage.stop().await;

@@ -783,7 +783,8 @@ not give the access any more. The record also stays until that issue is written.
 The live switch is a lock on a database connection, and a release does not see it when that connection
 breaks. So a record has an owner (`owner_id`): the release first, then the sweep that takes it over. The
 grants, the revocations and the switch of a release check in their own transaction that the record is
-still theirs, and a newer release takes the older records of its app. A release that lost its switch then
+still theirs (and lock the app's node, so a trash comes before or after the write), and a newer release
+takes the older records of its app. A release that lost its switch then
 writes nothing more after a sweep, a newer release or the trash (`409`). Migrations, role flags and
 secret options are not in one transaction with the record. So a release looks at the record before each
 migration, and locks it while it restores a database (a sweep, a newer release and the trash wait 5

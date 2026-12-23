@@ -7839,6 +7839,38 @@ pub(crate) mod tests {
         trash(other).await.0.commit().await.unwrap();
         let second = s.hold_release_run(a, RunFence::of_release(d2)).await;
         assert!(second.unwrap().is_some());
+        // A write of the release that passed its check: a trash waits for its end, so the hook
+        // sees what it wrote (Kimi r14).
+        let begin = || crate::journal::postgres::begin_tenant(&pool, a);
+        let mut write = begin().await.unwrap();
+        let fence = Some(RunFence::of_release(d2));
+        super::super::postgres::hold_fence_and_app(&mut write, a, fence)
+            .await
+            .unwrap();
+        for written in [false, true] {
+            let mut tx = begin().await.unwrap();
+            sqlx::query("set local lock_timeout = '200ms'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let done = sqlx::query(
+                "update nodes set trashed_at = now(), trash_root = $2, \
+                 purge_after = now() + interval '30 days' where tenant_id = $1 and id = $2",
+            )
+            .bind(a)
+            .bind(n)
+            .execute(&mut *tx)
+            .await;
+            assert_eq!(done.is_ok(), written, "{done:?}");
+            drop(tx);
+            if !written {
+                write = {
+                    write.commit().await.unwrap();
+                    begin().await.unwrap()
+                };
+            }
+        }
+        drop(write);
         let live = NewDeployment {
             id: d,
             ..deployment(n, Environment::Live, DeploymentState::Live)
