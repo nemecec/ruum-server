@@ -429,7 +429,7 @@ impl TenantStore for MemoryTenantStore {
         let caller = require_user_actor(ctx)?;
         // The limit lock of the tenant: a guest who becomes a member counts (card PLAN-2).
         let _limits = self.area.hold_limits(ctx.tenant).await;
-        let (old, new, tuples) = {
+        let (old, new, tuples, ended) = {
             let mut st = self.area.lock();
             let caller_role = require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let (old, old_content) = st
@@ -473,10 +473,18 @@ impl TenantStore for MemoryTenantStore {
                 // (decision 0002-6 with 0003-1).
                 m.role_since = crate::now();
             }
+            // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
+            // AUTH-3).
+            let ended = if rules::ends_invitations(old.0, Some(new.0)) {
+                revoke_invitations_of(&mut st, ctx.tenant, user)
+            } else {
+                0
+            };
             (
                 old,
                 new,
                 relations::membership(ctx.tenant, user, Some(old), Some(new)),
+                ended,
             )
         };
         if old != new {
@@ -492,6 +500,7 @@ impl TenantStore for MemoryTenantStore {
                         "new_role": new.0,
                         "old_content_role": old.1,
                         "new_content_role": new.1,
+                        "invitations_revoked": ended,
                     }),
                 )
                 .await?;
@@ -536,9 +545,12 @@ impl TenantStore for MemoryTenantStore {
         if let Some(cleanup) = cleanup {
             cleanup.member_removed(ctx, user).await?;
         }
-        let ended_agents: Vec<AgentId> = {
+        let (ended_agents, invitations): (Vec<AgentId>, usize) = {
             let mut st = self.area.lock();
             let now = crate::now();
+            // With an open invitation of their own, the person could come back, also as an admin
+            // (card MAIL-1, AUTH-3).
+            let invitations = revoke_invitations_of(&mut st, ctx.tenant, user);
             // Keep the name for the activity log of this tenant (decision 0003-5).
             if let Some(name) = st.users.get(&user).map(|u| u.user.display_name.clone()) {
                 st.principal_names.insert((ctx.tenant, user.0), name);
@@ -563,7 +575,7 @@ impl TenantStore for MemoryTenantStore {
                     p.pw.revoked_at = Some(now);
                 }
             }
-            ended
+            (ended, invitations)
         };
         self.area
             .relate(relations::removed(ctx.tenant, user))
@@ -574,7 +586,11 @@ impl TenantStore for MemoryTenantStore {
                 "member.removed",
                 "member",
                 user,
-                serde_json::json!({ "role": old, "agents_disabled": ended_agents }),
+                serde_json::json!({
+                    "role": old,
+                    "agents_disabled": ended_agents,
+                    "invitations_revoked": invitations,
+                }),
             )
             .await
     }
@@ -801,6 +817,14 @@ impl TenantStore for MemoryTenantStore {
             } else {
                 if !st.users.contains_key(&user) {
                     return Err(Error::not_found("user"));
+                }
+                // The inviter must still be allowed to invite (card MAIL-1, AUTH-3).
+                let inviter = inv
+                    .invited_by
+                    .effective_user()
+                    .and_then(|u| st.role_of(inv.tenant_id, u));
+                if !rules::may_invite(inviter) {
+                    return Err(Error::not_found("invitation"));
                 }
                 let current = st
                     .memberships
@@ -1064,6 +1088,27 @@ impl TenantStore for MemoryTenantStore {
         undo.armed = false;
         Ok(t)
     }
+}
+
+/// Ends the open invitations that `user` made in `tenant`. Returns how many.
+fn revoke_invitations_of(
+    st: &mut crate::identity::memory::State,
+    tenant: TenantId,
+    user: UserId,
+) -> usize {
+    let now = crate::now();
+    let mut ended = 0;
+    for r in st.invitations.values_mut() {
+        if r.inv.tenant_id == tenant
+            && r.inv.invited_by.effective_user() == Some(user)
+            && r.inv.accepted_at.is_none()
+            && r.revoked_at.is_none()
+        {
+            r.revoked_at = Some(now);
+            ended += 1;
+        }
+    }
+    ended
 }
 
 /// The link of the invitation email: the accept page of the web UI.

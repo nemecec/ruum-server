@@ -6,13 +6,17 @@ use super::*;
 use crate::actor::{Actor, require_user_actor};
 use crate::ids::UserId;
 use crate::providers::invalid;
-use ruum_dbengine::{EngineError, NewDatabase, RestoreFailure, RestorePointMark};
+use ruum_dbengine::{
+    Catalog, CatalogSync, EngineError, EngineKind, LensSpec, NewDatabase, RestoreFailure,
+    RestorePointMark,
+};
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 mod store;
-pub use store::BackupStore;
+pub use store::{BackupStore, PointFacts};
+pub(in crate::databases) use store::{pg_keep_point_facts, pg_point_facts};
 
 #[derive(Debug, Deserialize)]
 pub struct CreatePoint {
@@ -319,6 +323,68 @@ impl InstallFailure {
             error,
             changed: true,
         }
+    }
+}
+
+/// The catalog sync of a restored database (card MAIL-1, DATABASES-2): it gives the columns their
+/// kept classes back before the lens is built, so no lens ever shows a secret as `personal`.
+struct RestoredSync<'a> {
+    svc: &'a DatabaseService,
+    tenant: TenantId,
+    node: NodeId,
+    engine: EngineKind,
+    kept: Vec<classes::kept::KeptClass>,
+    strict: crate::privacy::postgres::StrictSync,
+}
+
+impl RestoredSync<'_> {
+    async fn keep(&self, catalog: &Catalog) -> Result<()> {
+        let live = classes::live_columns(catalog, classes::user_schema(self.engine));
+        let version = self
+            .svc
+            .typed_row(self.tenant, self.node)
+            .await?
+            .desired_version;
+        let raised = self
+            .svc
+            .deps
+            .columns
+            .keep_classes(
+                self.tenant,
+                self.node,
+                &live,
+                &self.kept,
+                version,
+                crate::now(),
+            )
+            .await?;
+        if raised.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(tenant = %self.tenant, node = %self.node, columns = raised.len(),
+            "a restore kept the classes of columns");
+        // The manifest says the same as the store: a `full` branch takes its lens from it. The
+        // store alone is enough for this database, so a failure does not undo the restore.
+        if let Err(e) = self
+            .svc
+            .raise_manifest_classes(self.tenant, self.node, "classes kept by a restore", &raised)
+            .await
+        {
+            tracing::warn!(tenant = %self.tenant, node = %self.node,
+                error = %crate::providers::store::error_text(&e),
+                "the manifest does not have the classes that a restore kept");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CatalogSync for RestoredSync<'_> {
+    async fn sync(&self, catalog: &Catalog) -> std::result::Result<LensSpec, EngineError> {
+        self.keep(catalog)
+            .await
+            .map_err(|e| EngineError::CatalogSync(crate::providers::store::error_text(&e)))?;
+        self.strict.sync(catalog).await
     }
 }
 
@@ -755,7 +821,16 @@ impl DatabaseService {
             None => None,
         };
         let result = self
-            .install_snapshot(ctx, job, row, engine, mark, key, safety.as_ref(), lock)
+            .install_snapshot(
+                ctx,
+                job,
+                row,
+                engine,
+                (job.point, mark),
+                key,
+                safety.as_ref(),
+                lock,
+            )
             .await;
         if !lock.held().await {
             return lost();
@@ -906,9 +981,14 @@ impl DatabaseService {
             .ok_or_else(|| Error::not_found("safety point"))
     }
 
-    /// Installs the snapshot `mark` into the target of `job`. In place, with `safety`, the
-    /// database as it was right before the swap becomes the snapshot of the safety point, so no
-    /// write is lost (review D-4, Kimi finding 1).
+    /// Installs the snapshot `mark` of the restore point `point` into the target of `job`. In
+    /// place, with `safety`, the database as it was right before the swap becomes the snapshot of
+    /// the safety point, so no write is lost (review D-4, Kimi finding 1).
+    ///
+    /// The classes follow the data (card MAIL-1, DATABASES-2): the lens of the target is built
+    /// with the stricter of the classes that the point kept and those of today
+    /// ([`RestoredSync`]). They are read before the swap, because a catalog sync that runs right
+    /// after it clears them.
     #[allow(clippy::too_many_arguments)]
     async fn install_snapshot(
         &self,
@@ -916,12 +996,19 @@ impl DatabaseService {
         job: &RestoreJob,
         row: &DatabaseRow,
         engine: &dyn DatabaseEngine,
-        mark: &RestorePointMark,
+        (point, mark): (Uuid, &RestorePointMark),
         key: &ruum_dbengine::PseudonymKey,
         safety: Option<&RestorePointMark>,
         lock: &mut migrations::MigrationLock,
     ) -> std::result::Result<(), InstallFailure> {
         let db = row.database_ref();
+        let kept = self
+            .classes_to_keep(ctx.tenant, job.source, point)
+            .await
+            .map_err(|error| InstallFailure {
+                error,
+                changed: false,
+            })?;
         let target = if job.source == job.target {
             let restored = match safety {
                 Some(safety) => {
@@ -972,9 +1059,13 @@ impl DatabaseService {
                     .map_err(snapshot_error)?;
                 let live = classes::live_columns(&catalog, classes::user_schema(row.engine));
                 let columns = classes::first_rows(&[], None, &live, crate::now());
+                let history = CopiedHistory::At {
+                    source: job.source,
+                    point,
+                };
                 self.deps
                     .store
-                    .insert_with_columns(&target, &made.roles, &columns)
+                    .insert_copy(&target, &made.roles, &columns, history)
                     .await
             }
             .await;
@@ -987,14 +1078,37 @@ impl DatabaseService {
             }
             made.database
         };
-        let sync = crate::privacy::postgres::strict_sync(self, ctx.tenant, job.target, row.engine)
-            .await
-            .map_err(InstallFailure::changed)?;
+        let sync = RestoredSync {
+            svc: self,
+            tenant: ctx.tenant,
+            node: job.target,
+            engine: row.engine,
+            kept,
+            strict: crate::privacy::postgres::strict_sync(self, ctx.tenant, job.target, row.engine)
+                .await
+                .map_err(InstallFailure::changed)?,
+        };
         engine
             .sync_lens(&target, key, &sync)
             .await
             .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
         Ok(())
+    }
+
+    /// The classes that the data of `point` must have at least: those that the point kept, and
+    /// those of `node` now (also of dropped columns, for a class that was given after the point,
+    /// and for a point of an earlier release, which kept none).
+    async fn classes_to_keep(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        point: Uuid,
+    ) -> Result<Vec<classes::kept::KeptClass>> {
+        let facts = self.deps.store.point_facts(tenant, node, point).await?;
+        let mut kept = facts.classes.unwrap_or_default();
+        let today = self.deps.columns.list(tenant, node).await?;
+        kept.extend(classes::kept::kept_classes(&today));
+        Ok(kept)
     }
 
     async fn finish_restore(
@@ -1100,9 +1214,18 @@ impl DatabaseService {
             .keys
             .engine_key(ctx.tenant, row.key_node_id)
             .await?;
-        self.install_snapshot(ctx, job, &row, &*engine, &safety, &key, Some(&safety), lock)
-            .await
-            .map_err(|f| f.error)
+        self.install_snapshot(
+            ctx,
+            job,
+            &row,
+            &*engine,
+            (before, &safety),
+            &key,
+            Some(&safety),
+            lock,
+        )
+        .await
+        .map_err(|f| f.error)
     }
 
     /// Opens the source of `job` again if an interrupted drain or swap left it closed to

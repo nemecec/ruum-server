@@ -493,7 +493,7 @@ impl MemoryIdentityStore {
             id: Uuid::now_v7(),
             user_id: user,
             created_at: now,
-            expires_at: now + time::Duration::days(SESSION_DAYS),
+            expires_at: session_expiry(now, now),
             last_seen_at: now,
             user_agent: user_agent.map(|u| u.chars().take(500).collect()),
         };
@@ -518,15 +518,54 @@ fn not_found_user() -> Error {
 impl IdentityStore for MemoryIdentityStore {
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
         let now = crate::now();
-        let (user, tuples, new_tenant) = {
+        // 1. A known identity.
+        let known = {
+            let mut guard = self.area.lock();
+            let st = &mut *guard;
+            match st
+                .identities
+                .iter_mut()
+                .find(|i| i.issuer == login.issuer && i.subject == login.subject)
+            {
+                Some(id) => {
+                    let row = st.users.get(&id.user_id).ok_or_else(not_found_user)?;
+                    // Only the identity's own row follows the provider: the address of the user
+                    // stays (backlog A-33; card MAIL-1, AUTH-1).
+                    let changed = changed_address(login, id.email.as_deref(), id.email_verified)
+                        .map(|email| {
+                            id.email = Some(email.to_string());
+                            id.email_verified = login.email_verified;
+                            id.id
+                        });
+                    Some((row.user.clone(), changed))
+                }
+                None => None,
+            }
+        };
+        if let Some((user, changed)) = known {
+            if let Some(identity) = changed {
+                self.area
+                    .audit(
+                        &ctx_of(user.home_tenant_id, user.id),
+                        IDENTITY_EMAIL_CHANGED,
+                        "identity",
+                        identity,
+                        serde_json::json!({ "email_verified": login.email_verified }),
+                    )
+                    .await?;
+            }
+            return Ok(user);
+        }
+        let identity = Uuid::now_v7();
+        let (user, tuples, new_tenant, notices) = {
             let mut st = self.area.lock();
-            // 1. A known identity.
-            if let Some(id) = st
+            // Another sign-in of this identity may have come first since the check above.
+            if let Some(uid) = st
                 .identities
                 .iter()
                 .find(|i| i.issuer == login.issuer && i.subject == login.subject)
+                .map(|i| i.user_id)
             {
-                let uid = id.user_id;
                 let row = st.users.get(&uid).ok_or_else(not_found_user)?;
                 return Ok(row.user.clone());
             }
@@ -541,6 +580,15 @@ impl IdentityStore for MemoryIdentityStore {
             } else {
                 None
             };
+            let notices = linked.as_ref().map(|u| {
+                let before: Vec<Identity> = st
+                    .identities
+                    .iter()
+                    .filter(|i| i.user_id == u.id)
+                    .cloned()
+                    .collect();
+                notice_addresses(u, &before)
+            });
             let (user, tuples, new_tenant) = match linked {
                 Some(u) => (u, Vec::new(), None),
                 None => {
@@ -583,7 +631,7 @@ impl IdentityStore for MemoryIdentityStore {
                 }
             };
             st.identities.push(Identity {
-                id: Uuid::now_v7(),
+                id: identity,
                 user_id: user.id,
                 issuer: login.issuer.clone(),
                 subject: login.subject.clone(),
@@ -591,8 +639,31 @@ impl IdentityStore for MemoryIdentityStore {
                 email_verified: login.email_verified,
                 linked_at: now,
             });
-            (user, tuples, new_tenant)
+            (user, tuples, new_tenant, notices)
         };
+        // Never a silent link (card MAIL-1, AUTH-1): an audit entry and a notice to the account.
+        if let Some(notices) = notices {
+            self.area
+                .audit(
+                    &ctx_of(user.home_tenant_id, user.id),
+                    IDENTITY_LINKED,
+                    "identity",
+                    identity,
+                    serde_json::json!({ "issuer": login.issuer, "by": "verified_email" }),
+                )
+                .await?;
+            let fields = crate::mailing::IdentityLinkedFields {
+                account_email: user.email.clone(),
+                linked_at: now,
+            };
+            for to in notices {
+                // The in-memory store sends at once (no outbox in memory).
+                let mail = fields.render(&to, &self.area.deps.public_url);
+                if let Err(e) = self.area.deps.mailer.send(mail).await {
+                    tracing::warn!(error = %e, "the notice of a linked identity was not sent");
+                }
+            }
+        }
         self.area.relate(tuples).await?;
         if let (Some(t), Some(hook)) = (&new_tenant, self.area.root_hook()) {
             hook.root_created(t, user.id);
@@ -711,13 +782,18 @@ impl IdentityStore for MemoryIdentityStore {
             .sessions
             .values_mut()
             .find(|r| r.secret_hash == hash)
-            .filter(|r| r.ended_at.is_none() && r.session.expires_at > now)
+            .filter(|r| {
+                r.ended_at.is_none()
+                    && r.session.expires_at > now
+                    && session_last_day(r.session.created_at) > now
+            })
             .ok_or_else(|| Error::not_found("session"))?;
-        // Sliding expiry: a session lives SESSION_DAYS after its last use. The row is touched
+        // Sliding expiry: a session lives SESSION_DAYS after its last use, and SESSION_MAX_DAYS
+        // after its sign-in at most (card MAIL-1, AUTH-6). The row is touched
         // at most every SESSION_TOUCH_SECONDS, so reads do not write on every request.
         if now - row.session.last_seen_at >= time::Duration::seconds(SESSION_TOUCH_SECONDS) {
             row.session.last_seen_at = now;
-            row.session.expires_at = now + time::Duration::days(SESSION_DAYS);
+            row.session.expires_at = session_expiry(row.session.created_at, now);
         }
         Ok(row.session.clone())
     }

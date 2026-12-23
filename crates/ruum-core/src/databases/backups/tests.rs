@@ -718,3 +718,303 @@ const _: () = assert!(
     ruum_dbengine::DEFAULT_RESTORE_POINT_CAP
         > crate::apps::deployments::preview_migrations::MAX_NEW_RUNS
 );
+
+/// A ready SQLite database of the memory engine.
+async fn sqlite(w: &crate::databases::tests::World, c: &Context, name: &str) -> NodeId {
+    let s = &w.s.databases;
+    let node = s
+        .create(
+            c,
+            CreateDatabase {
+                parent_id: w.folder,
+                name: name.into(),
+                manifest: json!({"engine":"sqlite","version":"3","plan":"shared-small"}),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, c, node).await;
+    node
+}
+
+async fn migrate(s: &DatabaseService, c: &Context, node: NodeId, name: &str, up: &str) {
+    s.apply_migration(
+        c,
+        node,
+        migrations::ApplyMigration {
+            name: name.into(),
+            up: up.into(),
+            approval_id: None,
+            data_classes: None,
+            dry_run: None,
+        },
+        "",
+    )
+    .await
+    .unwrap();
+    ready(s, c, node).await;
+}
+
+/// The names of the applied migrations of a database, sorted.
+async fn applied(s: &DatabaseService, c: &Context, node: NodeId) -> Vec<String> {
+    let mut names: Vec<String> = s
+        .deps
+        .store
+        .list_migrations(c.tenant, node, &PageRequest::default())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|m| m.status == migrations::MigrationStatus::Applied)
+        .map(|m| m.name)
+        .collect();
+    names.sort();
+    names
+}
+
+async fn point(s: &DatabaseService, c: &Context, node: NodeId) -> Uuid {
+    s.create_restore_point(
+        c,
+        node,
+        CreatePoint {
+            label: "Before".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .value
+    .id
+}
+
+/// Card MAIL-1, DATABASES-5: the migration history says what the restored schema holds, back in
+/// place, forward to the safety point, and in a new node.
+#[tokio::test]
+async fn the_migration_history_follows_a_restore() {
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let node = sqlite(&w, &c, "History").await;
+    migrate(s, &c, node, "0001_a", "create table a (id integer)").await;
+    let early = point(s, &c, node).await;
+    migrate(s, &c, node, "0002_b", "create table b (id integer)").await;
+
+    let copy = s
+        .restore_database(&c, node, request(early, Target::NewNode), "")
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, copy).await;
+    assert_eq!(applied(s, &c, copy).await, vec!["0001_a"]);
+    assert_eq!(applied(s, &c, node).await, vec!["0001_a", "0002_b"]);
+
+    s.restore_database(&c, node, request(early, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, node).await;
+    assert_eq!(applied(s, &c, node).await, vec!["0001_a"]);
+    let safety = s
+        .deps
+        .store
+        .protected_point(c.tenant, node)
+        .await
+        .unwrap()
+        .unwrap();
+    s.restore_database(&c, node, request(safety, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, node).await;
+    assert_eq!(applied(s, &c, node).await, vec!["0001_a", "0002_b"]);
+
+    // Back again: the migration really runs again, because its schema is gone.
+    s.restore_database(&c, node, request(early, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, node).await;
+    migrate(s, &c, node, "0002_b", "create table b (id integer)").await;
+    assert_eq!(applied(s, &c, node).await, vec!["0001_a", "0002_b"]);
+}
+
+/// Card MAIL-1, DATABASES-2: a column that was `secret` at the restore point is `secret` after the
+/// restore, in place and in a new node, in the store and in the manifest.
+#[tokio::test]
+async fn a_restore_never_makes_a_secret_column_personal() {
+    use ruum_dbengine::DataClass;
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let node = sqlite(&w, &c, "Secrets").await;
+    migrate(
+        s,
+        &c,
+        node,
+        "0001_users",
+        "create table users (id integer, token text)",
+    )
+    .await;
+    s.confirm_columns(
+        &c,
+        "",
+        node,
+        classes::ConfirmRequest {
+            columns: vec![classes::ConfirmItem {
+                schema: "main".into(),
+                table: "users".into(),
+                column: "token".into(),
+                class: DataClass::Secret,
+            }],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let early = point(s, &c, node).await;
+    migrate(
+        s,
+        &c,
+        node,
+        "0002_rename",
+        "alter table users rename column token to api_token",
+    )
+    .await;
+    let copy = s
+        .restore_database(&c, node, request(early, Target::NewNode), "")
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, copy).await;
+    s.restore_database(&c, node, request(early, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, node).await;
+    for id in [copy, node] {
+        let rows = s.deps.columns.list(c.tenant, id).await.unwrap();
+        let token = rows
+            .iter()
+            .find(|r| r.is_live() && r.column.column == "token")
+            .unwrap();
+        assert_eq!(classes::effective_class(token), DataClass::Secret);
+        let manifest = s.get(&c, id).await.unwrap().manifest;
+        assert_eq!(manifest["data_classes"]["main.users.token"], "secret");
+    }
+}
+
+/// The facts of a restore point on Postgres: the applied migrations and the confirmed classes of
+/// the moment, for the point's own database and tenant only; an in-place restore and a new node
+/// take the history from them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_restore_point_keeps_its_facts(pool: sqlx::PgPool) {
+    use crate::databases::tests::{row, seed_pg_database};
+    let store = PgDatabaseStore::new(pool.clone());
+    let (a, node, _) = seed_pg_database(&pool, "postgres").await;
+    let (b, _, _) = seed_pg_database(&pool, "postgres").await;
+    let db = row(a, node, EngineKind::Postgres);
+    store.insert(&db, &[]).await.unwrap();
+    let user = UserId::new();
+    let c = ctx(a, user);
+    let add = async |name: &str| -> Uuid {
+        let id = Uuid::now_v7();
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into database_migrations (id, tenant_id, node_id, name, checksum, up_sql, \
+             status, actor_kind, actor) values ($1, $2, $3, $4, $5, 'x', 'applied', 'user', $6)",
+        )
+        .bind(id)
+        .bind(a)
+        .bind(node)
+        .bind(name)
+        .bind(vec![7u8; 32])
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let save = async |reason: &str| {
+        let mark = RestorePointMark {
+            at: crate::now(),
+            wal_lsn: None,
+        };
+        store
+            .save_point(&c, node, reason, None, &mark)
+            .await
+            .unwrap()
+    };
+    let first = add("0001_a").await;
+    let early = save("before_migration").await;
+    let second = add("0002_b").await;
+    let safety = save("before_restore").await;
+    let facts = store.point_facts(a, node, early).await.unwrap();
+    assert_eq!(facts.applied, Some(vec![first]));
+    assert_eq!(facts.classes, Some(vec![]));
+    assert_eq!(
+        store.point_facts(b, node, early).await.unwrap(),
+        PointFacts::default()
+    );
+    let names = async |id: NodeId| {
+        let page = PageRequest::default();
+        let mut v: Vec<(Uuid, String)> = store
+            .list_migrations(a, id, &page)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|m| m.status == migrations::MigrationStatus::Applied)
+            .map(|m| (m.id, m.name))
+            .collect();
+        v.sort_by(|x, y| x.1.cmp(&y.1));
+        v
+    };
+    let restore = async |to: Uuid| {
+        let job = RestoreJob {
+            id: Uuid::now_v7(),
+            tenant: a,
+            source: node,
+            target: node,
+            at: crate::now(),
+            point: to,
+            before: Some(safety),
+            user,
+            publish: None,
+        };
+        store.record_restore(&c, &job, None).await.unwrap();
+        store.record_worker_outcome(&c, &job, true).await.unwrap();
+    };
+    restore(early).await;
+    assert_eq!(names(node).await, vec![(first, "0001_a".to_string())]);
+    restore(safety).await;
+    assert_eq!(
+        names(node).await,
+        vec![
+            (first, "0001_a".to_string()),
+            (second, "0002_b".to_string())
+        ]
+    );
+    // A point of an earlier release knows nothing: the history stays as it is.
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update database_restore_points set applied_migrations = null, column_classes = null \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(a)
+    .bind(early)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    restore(early).await;
+    assert_eq!(names(node).await.len(), 2);
+}

@@ -336,6 +336,18 @@ pub fn mask_email(email: &str) -> String {
     format!("{}@{domain}", first(name))
 }
 
+/// Whether a person with this role in a space (`None`: not in it) may invite people there.
+pub fn may_invite(role: Option<MemberRole>) -> bool {
+    role.is_some_and(|r| r >= MemberRole::Admin)
+}
+
+/// Whether a change of a person's role from `old` to `new` (`None`: removed) ends the open
+/// invitations that the person made: when they could invite before and cannot now (card MAIL-1,
+/// AUTH-3; provisional: all of them, also those for colleagues).
+pub fn ends_invitations(old: MemberRole, new: Option<MemberRole>) -> bool {
+    may_invite(Some(old)) && !may_invite(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

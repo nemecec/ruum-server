@@ -664,7 +664,9 @@ impl GrantStore for MemoryGrantStore {
         {
             let mut st = self.lock();
             if let Some(p) = point {
+                let id = p.id;
                 self.databases.lock().restore_points.push(p);
+                self.databases.keep_point_facts(ctx.tenant, new.node, id);
             }
             st.grants.push(g.clone());
         }
@@ -1044,6 +1046,8 @@ impl GrantStore for PgGrantStore {
                 .bind(ctx.actor.on_behalf_of.map(|u| u.0))
                 .execute(&mut *tx)
                 .await?;
+                crate::databases::backups::pg_keep_point_facts(&mut tx, ctx.tenant, new.node, id)
+                    .await?;
                 Some(id)
             }
             None => None,

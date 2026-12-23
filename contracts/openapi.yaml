@@ -769,6 +769,9 @@ paths:
         conflict` with the hint `guest_agents_over_limit` and `details.over` (`limit`
         `guest_agents`, `used`, `max`), and nothing changes: an admin or the person disables some
         agents first.
+
+        An admin or owner who becomes a member or guest may no longer invite: their open
+        invitations in this tenant end, as at `removeMember`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -815,7 +818,10 @@ paths:
         - revokes the share links that the user or the user's agents made in this tenant
           (`share_link.revoked` for each), because the user may still hold their URLs;
         - disables the user's agents in this tenant (`owner_left`) and ends their OAuth grants;
-        - revokes the user's app passwords for this tenant.
+        - revokes the user's app passwords for this tenant;
+        - ends the open invitations that the user made in this tenant, for any role and any
+          address: with one of them the person could come back. `invitations_revoked` in the
+          `member.removed` audit entry says how many.
         Grants and member links that the user made for other people stay: they were made for the
         tenant. The actor of these entries is the caller.
       parameters:
@@ -918,7 +924,8 @@ paths:
         Users only (agents and share links get `user_required`). The signed-in user joins the tenant
         with the role of the invitation. The token binds the invitation to the user who presents
         it; the email of the user does not have to match. Email grants (`addGrant` with an email)
-        to this invitation's email become grants to this user.
+        to this invitation's email become grants to this user. An invitation works only while the
+        person who made it may still invite (`admin` or `owner`); otherwise it is `not_found`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -4465,6 +4472,11 @@ paths:
         validation_failed`), so a restore never brings back the real values that a masked
         branch held during its copy. A restore into a new node keeps the pseudonym key of the
         source (decision 0004-25), and the engine installs that key in the new database.
+        The classes and the migrations follow the data: a column that a person had confirmed as
+        `secret` is `secret` after the restore, and `listDatabaseMigrations` says what the restored
+        schema holds (a migration that ran after the point is `rolled_back` in place, and missing
+        in a new node, so it can run again). A restore point made before this rule keeps no such
+        facts: its restore leaves the migrations as they are.
         Writes `database.restore_started`, and `database.restored` or
         `database.restore_failed` when it ends.
       parameters:

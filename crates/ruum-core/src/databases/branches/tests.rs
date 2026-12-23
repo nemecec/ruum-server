@@ -769,6 +769,7 @@ async fn the_row_and_the_columns_of_a_branch_are_written_together() {
     let created = crate::databases::BranchCreated {
         by: Actor::user(w.alice),
         constraints_left_out: 0,
+        masked_as: None,
     };
     let b = NodeId::new();
     DatabaseStore::insert_branch(&*store, &branch_row(b), &[], &rows, &created)
@@ -803,6 +804,120 @@ async fn the_row_and_the_columns_of_a_branch_are_written_together() {
     );
     assert!(store.get(t, c).await.unwrap().is_none());
     assert_eq!(columns.list(t, c).await.unwrap().len(), 1);
+}
+
+/// Card MAIL-1, DATABASES-4: a class that becomes stricter on the live database after the branch
+/// was made reaches the branch at once. A weaker class does not.
+#[tokio::test]
+async fn a_stricter_class_of_the_source_reaches_its_masked_branch() {
+    use ruum_dbengine::DataClass;
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let id = garden(&w).await;
+    let s = &w.s.databases;
+    let confirm = async |class: DataClass| {
+        s.confirm_columns(
+            &a,
+            "https://ruum.localhost",
+            id,
+            ConfirmRequest {
+                columns: vec![ConfirmItem {
+                    schema: "main".into(),
+                    table: "plants".into(),
+                    column: "latin_name".into(),
+                    class,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    confirm(DataClass::Normal).await;
+    let req: CreateBranch = serde_json::from_value(json!({ "name": "preview" })).unwrap();
+    let b = s.create_branch(&a, id, req).await.unwrap().value.node.id;
+    settled(&w.s, &a, b).await;
+    let branch = s.deps().store.get(w.team.id, b).await.unwrap().unwrap();
+    let class = async || {
+        let manifest = s.get(&a, b).await.unwrap().manifest;
+        manifest["data_classes"]["main.plants.latin_name"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        s.outdated_columns(w.team.id, &branch).await.unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(class().await.as_deref(), Some("normal"));
+    confirm(DataClass::Personal).await;
+    let outdated = s
+        .outdated_columns(w.team.id, &branch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outdated.len(), 1);
+    assert_eq!(outdated[0].1, DataClass::Personal);
+    assert_eq!(class().await.as_deref(), Some("personal"));
+    // The branch still holds the older values, but a second round has nothing to raise.
+    assert_eq!(s.raise_branches(w.team.id, id).await.unwrap(), 0);
+    // A class that is relaxed again does not relax the branch.
+    confirm(DataClass::Normal).await;
+    assert_eq!(class().await.as_deref(), Some("personal"));
+}
+
+/// Card MAIL-1, DATABASES-4: a column that the branch renamed is left out. The catalog sync would
+/// remove its manifest key again, so each round would write two manifest versions for ever.
+#[tokio::test]
+async fn a_column_that_the_branch_renamed_is_not_raised_again_and_again() {
+    use ruum_dbengine::DataClass;
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let id = garden(&w).await;
+    let s = &w.s.databases;
+    let confirm = async |class: DataClass| {
+        s.confirm_columns(
+            &a,
+            "https://ruum.localhost",
+            id,
+            ConfirmRequest {
+                columns: vec![ConfirmItem {
+                    schema: "main".into(),
+                    table: "plants".into(),
+                    column: "latin_name".into(),
+                    class,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    confirm(DataClass::Normal).await;
+    let req: CreateBranch = serde_json::from_value(json!({ "name": "preview" })).unwrap();
+    let b = s.create_branch(&a, id, req).await.unwrap().value.node.id;
+    settled(&w.s, &a, b).await;
+    s.apply_migration(
+        &a,
+        b,
+        crate::databases::migrations::ApplyMigration {
+            name: "0001_rename".into(),
+            up: "alter table plants rename column latin_name to botanical_name".into(),
+            approval_id: None,
+            data_classes: None,
+            dry_run: None,
+        },
+        "",
+    )
+    .await
+    .unwrap();
+    confirm(DataClass::Secret).await;
+    let branch = s.deps().store.get(w.team.id, b).await.unwrap().unwrap();
+    // The data is still outdated (no preview may use it), but there is no class to raise.
+    let outdated = s.outdated_columns(w.team.id, &branch).await.unwrap();
+    assert_eq!(outdated.unwrap().len(), 1);
+    assert_eq!(s.raise_branches(w.team.id, id).await.unwrap(), 0);
+    let manifest = s.get(&a, b).await.unwrap().manifest;
+    assert!(manifest["data_classes"]["main.plants.latin_name"].is_null());
 }
 
 /// Review D-3a 1: catalog syncs of the branch while it is made never unconfirm its copied

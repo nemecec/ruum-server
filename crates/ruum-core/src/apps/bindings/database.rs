@@ -19,6 +19,12 @@
 //! engine role is made on the branch (`view` -> `app_read`, `edit` -> `app_write`). A preview
 //! never gets a role on the live database.
 //!
+//! A branch holds the values as the classes of the live database allowed them when it was made.
+//! When a class there becomes stricter later (card MAIL-1, DATABASES-4), the branch is outdated: a
+//! new preview gets a new branch, the repair pass takes the roles of the old previews away, and
+//! they get no credential any more. An app reads the tables of its branch itself, so the lens of
+//! the branch is not enough. The branch goes to the trash with its previews, as before.
+//!
 //! # Live
 //!
 //! A publish runs the deployer check with the publisher on the live database (the source of
@@ -218,6 +224,16 @@ impl DatabaseBindings {
     /// The `databases` row of a node of the tenant.
     pub(crate) async fn row(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
         self.databases.deps().store.get(tenant, node).await
+    }
+
+    /// Whether an app may read the masked branch `row`: no class of its source became stricter
+    /// since it was made. With `known`, a branch whose masking nobody knows (made by an earlier
+    /// release) does not count as current either.
+    async fn is_current(&self, tenant: TenantId, row: &DatabaseRow, known: bool) -> Result<bool> {
+        Ok(match self.databases.outdated_columns(tenant, row).await? {
+            Some(columns) => columns.is_empty(),
+            None => !known,
+        })
     }
 
     /// The refusals of a database target after the deployer check (card B-1d): no row (not a
@@ -486,13 +502,17 @@ impl DatabaseBindings {
         tenant: TenantId,
         target: NodeId,
     ) -> Result<usize> {
-        match self.row(tenant, target).await? {
-            Some(r) if r.engine != EngineKind::Sqlite => {}
+        let current = match self.row(tenant, target).await? {
+            Some(r) if r.engine != EngineKind::Sqlite => self.is_current(tenant, &r, false).await?,
             _ => return Ok(0),
-        }
+        };
         // The role rows first, then the binding rows.
         let have = self.roles.rows_of_node(tenant, target).await?;
-        let active = Self::active_on(store, tenant, target).await?;
+        let mut active = Self::active_on(store, tenant, target).await?;
+        if !current {
+            // An outdated branch serves no app: every role on it goes (card MAIL-1).
+            active.clear();
+        }
         #[cfg(test)]
         Pause::hold(&self.pause_after_rows).await;
         let want: BTreeMap<Uuid, &BindingRow> = active
@@ -645,6 +665,7 @@ impl AppService {
                         && row.branch_of == Some(r.target)
                         && row.branch_data == Some(DataCopy::Masked)
                         && self.deployer_role(ctx, b.target_node_id).await? >= Some(Role::Edit)
+                        && db.is_current(ctx.tenant, &row, true).await?
                     {
                         reuse = Some(b.target_node_id);
                         break;
@@ -720,11 +741,16 @@ impl AppService {
             }
         };
         db.wait_ready(ctx, row.target_node_id).await?;
-        // Fail closed: the target is a masked branch of the bound database, nothing else.
-        match db.row(ctx.tenant, row.target_node_id).await? {
+        // Fail closed: the target is a masked branch of the bound database, nothing else, and it
+        // was masked with the classes of now (card MAIL-1, DATABASES-4).
+        let usable = match db.row(ctx.tenant, row.target_node_id).await? {
             Some(b) if b.branch_of == Some(r.target) && b.branch_data == Some(DataCopy::Masked) => {
+                db.is_current(ctx.tenant, &b, true).await?
             }
-            _ => return Err(branch_not_ready()),
+            _ => false,
+        };
+        if !usable {
+            return Err(branch_not_ready());
         }
         db.ensure_role(&*d.store, &row).await?;
         Ok(row)
@@ -846,6 +872,12 @@ impl AppService {
             let role = b
                 .role
                 .ok_or_else(|| Error::Internal("a database binding without a role".into()))?;
+            if b.kind == BindingKind::DatabaseBranch
+                && let Some(row) = db.row(tenant, b.target_node_id).await?
+                && !db.is_current(tenant, &row, false).await?
+            {
+                return Err(branch_not_ready());
+            }
             let creds = db
                 .roles
                 .issue_credentials(tenant, b.id, role_kind(role), Some(MAX_CREDENTIAL_LIFETIME))

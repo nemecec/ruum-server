@@ -281,6 +281,13 @@ alternative, but thousands of realms are hard to run; its newer "organizations" 
 - A user has many **identities**: Google, Microsoft, Apple, the SAML or OIDC provider of the
   employer, a passkey. Link identities only by an explicit action of the signed-in user, or by a
   verified email from a trusted provider. Automatic linking by email alone allows account takeover.
+  A link by a verified email is never silent: it writes `auth.identity_linked` in the person's
+  activity log and mails every verified address that the account is known by. When a provider
+  reports another address for a known identity, Ruum notes it on that identity
+  (`auth.identity_email_changed`); the address of the account moves only by the person's own action
+  (4.2.1).
+- A web session ends 30 days after its last use, and 90 days after the sign-in at the latest
+  (provisional); then the person signs in again. The browser's cookies follow the server's end.
 - **Enterprise SSO per tenant**: the tenant admin adds their IdP (Entra ID, Okta, Google Workspace,
   any SAML/OIDC), verifies their email domain by a DNS record, and can require SSO for that domain.
   SCIM keeps users and groups in sync and removes leavers.

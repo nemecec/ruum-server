@@ -8,8 +8,118 @@ use crate::journal::JournalEntry;
 use crate::journal::postgres::begin_tenant;
 use sqlx::Row;
 
+/// The facts beside the data at a restore point (card MAIL-1, migration 0077). A field is `None`
+/// when the point does not know it (a point of an earlier release).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PointFacts {
+    /// The classes that people had confirmed for the live columns.
+    pub classes: Option<Vec<classes::kept::KeptClass>>,
+    /// The IDs of the applied migration rows.
+    pub applied: Option<Vec<Uuid>>,
+}
+
+/// Keeps the facts of the restore point `point` with it, in the transaction that wrote its row:
+/// every writer of a `database_restore_points` row calls it.
+pub(in crate::databases) async fn pg_keep_point_facts(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+    point: Uuid,
+) -> Result<()> {
+    let rows = classes::postgres::read_rows(conn, tenant, node).await?;
+    let kept = classes::kept::kept_classes(rows.iter().filter(|r| r.is_live()));
+    sqlx::query(
+        "update database_restore_points set column_classes = $4, applied_migrations = \
+         (select coalesce(array_agg(m.id), '{}') from database_migrations m \
+          where m.tenant_id = $1 and m.node_id = $2 and m.status = 'applied') \
+         where tenant_id = $1 and node_id = $2 and id = $3",
+    )
+    .bind(tenant)
+    .bind(node)
+    .bind(point)
+    .bind(sqlx::types::Json(kept))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The facts of a restore point of `node`, in the caller's transaction; none for a point that the
+/// database does not have.
+pub(in crate::databases) async fn pg_point_facts(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+    point: Uuid,
+) -> Result<PointFacts> {
+    let row = sqlx::query(
+        "select column_classes, applied_migrations from database_restore_points \
+         where tenant_id = $1 and node_id = $2 and id = $3",
+    )
+    .bind(tenant)
+    .bind(node)
+    .bind(point)
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(PointFacts::default());
+    };
+    Ok(PointFacts {
+        classes: row
+            .try_get::<Option<sqlx::types::Json<Vec<classes::kept::KeptClass>>>, _>(
+                "column_classes",
+            )?
+            .map(|j| j.0),
+        applied: row.try_get("applied_migrations")?,
+    })
+}
+
+impl MemoryDatabaseStore {
+    /// Sets the classes that a masked branch was masked with (tests).
+    #[cfg(test)]
+    pub(crate) fn set_masked_as(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        columns: Vec<classes::kept::MaskedColumn>,
+    ) {
+        self.lock().masked_as.insert((tenant, node), columns);
+    }
+
+    /// [`pg_keep_point_facts`] in the memory store; takes its lock.
+    pub(in crate::databases) fn keep_point_facts(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        point: Uuid,
+    ) {
+        let rows = self.columns.rows_of(tenant, node);
+        let mut inner = self.lock();
+        let applied = inner
+            .migrations
+            .iter()
+            .filter(|m| {
+                m.tenant_id == tenant
+                    && m.node_id == node
+                    && m.status == migrations::MigrationStatus::Applied
+            })
+            .map(|m| m.id)
+            .collect();
+        inner.point_facts.insert(
+            point,
+            PointFacts {
+                classes: Some(classes::kept::kept_classes(
+                    rows.iter().filter(|r| r.is_live()),
+                )),
+                applied: Some(applied),
+            },
+        );
+    }
+}
+
 #[async_trait]
 pub trait BackupStore: Send + Sync {
+    /// The classes and the applied migrations of a restore point of `node` ([`PointFacts`]).
+    async fn point_facts(&self, tenant: TenantId, node: NodeId, point: Uuid) -> Result<PointFacts>;
     async fn save_point(
         &self,
         ctx: &Context,
@@ -73,6 +183,18 @@ fn newest(jobs: &[(RestoreJob, Option<bool>)], tenant: TenantId, node: NodeId) -
 
 #[async_trait]
 impl BackupStore for MemoryDatabaseStore {
+    async fn point_facts(&self, tenant: TenantId, node: NodeId, point: Uuid) -> Result<PointFacts> {
+        let inner = self.lock();
+        let ours = inner
+            .restore_points
+            .iter()
+            .any(|p| p.tenant_id == tenant && p.node_id == node && p.id == point);
+        Ok(ours
+            .then(|| inner.point_facts.get(&point).cloned())
+            .flatten()
+            .unwrap_or_default())
+    }
+
     async fn save_point(
         &self,
         ctx: &Context,
@@ -175,6 +297,24 @@ impl BackupStore for MemoryDatabaseStore {
                         m.status = migrations::MigrationStatus::RolledBack;
                     }
                 }
+                // The history follows the data (card MAIL-1, DATABASES-5), as on Postgres.
+                let known = inner
+                    .point_facts
+                    .get(&job.point)
+                    .and_then(|f| f.applied.clone());
+                if let (true, Some(applied)) = (job.source == job.target, known) {
+                    for m in &mut inner.migrations {
+                        if m.tenant_id != ctx.tenant || m.node_id != job.source {
+                            continue;
+                        }
+                        use migrations::MigrationStatus::{Applied, RolledBack};
+                        match (m.status, applied.contains(&m.id)) {
+                            (Applied, false) => m.status = RolledBack,
+                            (RolledBack, true) => m.status = Applied,
+                            _ => {}
+                        }
+                    }
+                }
             }
         } else {
             inner.restore_preparing.remove(&(ctx.tenant, job.source));
@@ -273,6 +413,13 @@ impl BackupStore for MemoryDatabaseStore {
 
 #[async_trait]
 impl BackupStore for PgDatabaseStore {
+    async fn point_facts(&self, tenant: TenantId, node: NodeId, point: Uuid) -> Result<PointFacts> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let facts = pg_point_facts(&mut tx, tenant, node, point).await?;
+        tx.commit().await?;
+        Ok(facts)
+    }
+
     async fn save_point(
         &self,
         ctx: &Context,
@@ -426,7 +573,8 @@ impl BackupStore for PgDatabaseStore {
 
     async fn forget_point(&self, tenant: TenantId, node: NodeId, id: Uuid) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        sqlx::query("update database_restore_points set dropped_at=now() where tenant_id=$1 and node_id=$2 and id=$3 and dropped_at is null")
+        // The kept classes go with the snapshot: they name the people who confirmed them.
+        sqlx::query("update database_restore_points set dropped_at=now(), column_classes=null where tenant_id=$1 and node_id=$2 and id=$3 and dropped_at is null")
             .bind(tenant).bind(node).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -492,6 +640,41 @@ impl BackupStore for PgDatabaseStore {
     }
 }
 
+/// After an in-place restore of `node` to `point`, the `applied` rows are the ones that were
+/// applied at the point (card MAIL-1, DATABASES-5), in the transaction of the outcome:
+///
+/// - a migration that ran after the point is `rolled_back`, so a publish runs it again;
+/// - a migration of the point that an earlier restore rolled back is `applied` again (a restore
+///   forward, to the safety point).
+///
+/// The rows go out before the others come back: one name has one applied row at most
+/// (`database_migrations_applied_key`). A point that does not know its migrations changes
+/// nothing.
+async fn pg_history_follows(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+    point: Uuid,
+) -> Result<()> {
+    let Some(applied) = pg_point_facts(conn, tenant, node, point).await?.applied else {
+        return Ok(());
+    };
+    for sql in [
+        "update database_migrations set status = 'rolled_back' where tenant_id = $1 \
+         and node_id = $2 and status = 'applied' and not (id = any($3))",
+        "update database_migrations set status = 'applied' where tenant_id = $1 \
+         and node_id = $2 and status = 'rolled_back' and id = any($3)",
+    ] {
+        sqlx::query(sql)
+            .bind(tenant)
+            .bind(node)
+            .bind(&applied)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// `record_restore` on Postgres; `worker`: refused once a recovery claimed the job.
 async fn pg_record_restore(
     pool: &sqlx::PgPool,
@@ -534,6 +717,9 @@ async fn pg_record_restore(
             .bind(ids)
             .execute(&mut *tx)
             .await?;
+        }
+        if ok && job.source == job.target {
+            pg_history_follows(&mut tx, ctx.tenant, job.source, job.point).await?;
         }
     } else {
         if job.source == job.target {

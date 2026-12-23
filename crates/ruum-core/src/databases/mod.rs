@@ -416,9 +416,7 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         self.insert_with_columns(row, roles, &[]).await
     }
 
-    /// [`DatabaseStore::insert`] with the first `database_columns` rows
-    /// ([`classes::first_rows`]) of a copy or a restore into a new database, in one transaction: a
-    /// catalog sync never sees the `databases` row without them.
+    /// [`DatabaseStore::insert`] with the first `database_columns` rows, in one transaction.
     async fn insert_with_columns(
         &self,
         row: &DatabaseRow,
@@ -441,6 +439,27 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         columns: &[classes::ColumnRow],
         created: &BranchCreated,
     ) -> Result<()>;
+
+    /// [`DatabaseStore::insert`] for a database that holds the data of another one (a copy, or a
+    /// restore into a new node), in one transaction with its first `database_columns` rows
+    /// ([`classes::first_rows`]: a catalog sync never sees the `databases` row without them) and
+    /// with copies of the `applied` migration rows that `history` names: a publish on the new
+    /// database then runs no migration whose schema is there already (card MAIL-1, DATABASES-5).
+    async fn insert_copy(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        history: CopiedHistory,
+    ) -> Result<()>;
+
+    /// The classes that the data of a masked branch was masked with ([`BranchCreated`]); `None`
+    /// for any other database and for a branch of a release before card MAIL-1.
+    async fn masked_as(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<Vec<classes::kept::MaskedColumn>>>;
 
     /// Deletes the `databases` row and its roles; returns the row.
     async fn delete(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>>;
@@ -547,10 +566,23 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
 /// principal pair that asked for the branch; its data are the branch's node ID, its data copy,
 /// its `branch_at` and the number of constraints the masking left out (names only in the
 /// branch's status, never here).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BranchCreated {
     pub by: crate::actor::Actor,
     pub constraints_left_out: usize,
+    /// The classes that the data of a masked branch was masked with (card MAIL-1, DATABASES-4);
+    /// stored with the branch, not in the journal. `None` for a branch that is not masked.
+    pub masked_as: Option<Vec<classes::kept::MaskedColumn>>,
+}
+
+/// Whose migrations a new database with copied data has applied ([`DatabaseStore::insert_copy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopiedHistory {
+    /// The migrations that are applied on this database now.
+    Of(NodeId),
+    /// The migrations that were applied on `source` at its restore point `point`. A point of a
+    /// release before card MAIL-1 does not know them: then no row is copied.
+    At { source: NodeId, point: uuid::Uuid },
 }
 
 impl BranchCreated {
@@ -611,6 +643,10 @@ struct MemDbInner {
     /// Restore points of every reason, including audit references after expiry.
     restore_points: Vec<access::grants::RestorePointRow>,
     dropped_points: std::collections::HashSet<uuid::Uuid>,
+    /// The classes and the applied migrations of each restore point (card MAIL-1).
+    point_facts: HashMap<uuid::Uuid, backups::PointFacts>,
+    /// The classes that each masked branch was masked with (card MAIL-1).
+    masked_as: HashMap<(TenantId, NodeId), Vec<classes::kept::MaskedColumn>>,
     restores: Vec<(backups::RestoreJob, Option<bool>)>,
     restore_preparing: std::collections::HashSet<(TenantId, NodeId)>,
     /// Restore jobs that a recovery claimed (`database_restores.recovery_claimed_at`).
@@ -892,11 +928,15 @@ impl DatabaseStore for MemoryDatabaseStore {
                 row.tenant_id,
                 source,
                 row.node_id,
+                None,
             );
         }
         inner.rows.insert(key, (row.clone(), roles.to_vec()));
         inner.nodes.entry(key).or_insert(row.engine);
         inner.branches.insert(key);
+        if let Some(m) = &created.masked_as {
+            inner.masked_as.insert(key, m.clone());
+        }
         self.journal.append(
             &created.context(row.tenant_id),
             created.entry(row, revision, crate::now()),
@@ -904,17 +944,57 @@ impl DatabaseStore for MemoryDatabaseStore {
         Ok(())
     }
 
+    async fn insert_copy(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        history: CopiedHistory,
+    ) -> Result<()> {
+        self.insert_with_columns(row, roles, columns).await?;
+        let mut inner = self.lock();
+        let (source, ids) = match history {
+            CopiedHistory::Of(source) => (source, None),
+            CopiedHistory::At { source, point } => {
+                let known = inner.point_facts.get(&point);
+                match known.and_then(|f| f.applied.clone()) {
+                    Some(ids) => (source, Some(ids)),
+                    None => return Ok(()),
+                }
+            }
+        };
+        migrations::store::mem_copy_applied(
+            &mut inner.migrations,
+            row.tenant_id,
+            source,
+            row.node_id,
+            ids.as_deref(),
+        );
+        Ok(())
+    }
+
+    async fn masked_as(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<Vec<classes::kept::MaskedColumn>>> {
+        Ok(self.lock().masked_as.get(&(tenant, node)).cloned())
+    }
+
     async fn delete(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
         let mut inner = self.lock();
         inner.restore_preparing.remove(&(tenant, node));
+        inner.masked_as.remove(&(tenant, node));
         let MemDbInner {
             restore_points,
             dropped_points,
+            point_facts,
             ..
         } = &mut *inner;
         restore_points.retain(|p| {
             if p.tenant_id == tenant && p.node_id == node {
                 dropped_points.remove(&p.id);
+                point_facts.remove(&p.id);
                 false
             } else {
                 true
@@ -1204,20 +1284,26 @@ fn database_row(r: &sqlx::postgres::PgRow) -> Result<DatabaseRow> {
 /// committed, and the branch's task (`branches::make_branch`) holds the same lock from before
 /// the engine copy until this insert. So the applied names read here are exactly the
 /// migrations whose schema changes are in the copy.
+///
+/// With `ids` the copies are of those rows, whatever their status is now: the migrations that were
+/// applied at a restore point (card MAIL-1, DATABASES-5).
 async fn copy_applied_migrations(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
     source: NodeId,
     branch: NodeId,
+    ids: Option<&[uuid::Uuid]>,
 ) -> Result<()> {
     use sqlx::Row;
     let rows = sqlx::query(
         "select name, checksum, up_sql, data_classes, error, actor_kind, actor, on_behalf_of, at \
-         from database_migrations where tenant_id = $1 and node_id = $2 and status = 'applied' \
+         from database_migrations where tenant_id = $1 and node_id = $2 \
+         and case when $3::uuid[] is null then status = 'applied' else id = any($3) end \
          order by at, name",
     )
     .bind(tenant)
     .bind(source)
+    .bind(ids)
     .fetch_all(&mut *conn)
     .await?;
     for r in rows {
@@ -1543,7 +1629,17 @@ impl DatabaseStore for PgDatabaseStore {
         };
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
         insert_database_row(&mut tx, row, roles).await?;
-        copy_applied_migrations(&mut tx, row.tenant_id, source, row.node_id).await?;
+        copy_applied_migrations(&mut tx, row.tenant_id, source, row.node_id, None).await?;
+        if let Some(m) = &created.masked_as {
+            sqlx::query(
+                "update databases set mask_plan = $3 where tenant_id = $1 and node_id = $2",
+            )
+            .bind(row.tenant_id)
+            .bind(row.node_id)
+            .bind(sqlx::types::Json(m))
+            .execute(&mut *tx)
+            .await?;
+        }
         for c in columns {
             classes::postgres::insert_row(&mut tx, row.tenant_id, row.node_id, c).await?;
         }
@@ -1571,6 +1667,53 @@ impl DatabaseStore for PgDatabaseStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn insert_copy(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        history: CopiedHistory,
+    ) -> Result<()> {
+        let tenant = row.tenant_id;
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        insert_database_row(&mut tx, row, roles).await?;
+        for c in columns {
+            classes::postgres::insert_row(&mut tx, tenant, row.node_id, c).await?;
+        }
+        match history {
+            CopiedHistory::Of(source) => {
+                copy_applied_migrations(&mut tx, tenant, source, row.node_id, None).await?;
+            }
+            CopiedHistory::At { source, point } => {
+                let facts = backups::pg_point_facts(&mut tx, tenant, source, point).await?;
+                if let Some(ids) = facts.applied {
+                    copy_applied_migrations(&mut tx, tenant, source, row.node_id, Some(&ids))
+                        .await?;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn masked_as(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<Vec<classes::kept::MaskedColumn>>> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        let plan: Option<Option<sqlx::types::Json<Vec<classes::kept::MaskedColumn>>>> =
+            sqlx::query_scalar(
+                "select mask_plan from databases where tenant_id = $1 and node_id = $2",
+            )
+            .bind(tenant)
+            .bind(node)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(plan.flatten().map(|j| j.0))
     }
 
     async fn delete(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
@@ -3741,12 +3884,25 @@ mod tests {
         let created = BranchCreated {
             by: crate::actor::Actor::user(user),
             constraints_left_out: 0,
+            masked_as: Some(vec![classes::kept::MaskedColumn {
+                schema: "public".into(),
+                table: "people".into(),
+                column: "email".into(),
+                class: ruum_dbengine::DataClass::Personal,
+            }]),
         };
         store
             .insert_branch(&b, &[], &columns, &created)
             .await
             .unwrap();
         assert!(pg_branch_at(&pool, t, branch).await.is_some());
+        // Card MAIL-1: the classes of the masking stay with the branch, for its tenant only.
+        assert_eq!(store.masked_as(t, branch).await.unwrap(), created.masked_as);
+        assert_eq!(store.masked_as(t, source).await.unwrap(), None);
+        assert_eq!(
+            store.masked_as(TenantId::new(), branch).await.unwrap(),
+            None
+        );
         // Card D-3b: the journal entry on the source, in the same transaction.
         let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
             .await

@@ -100,6 +100,8 @@ pub(crate) fn mem_insert_restore_point(
         wal_lsn: mark.wal_lsn.clone(),
         actor: ctx.actor,
     });
+    drop(inner);
+    s.keep_point_facts(ctx.tenant, node, id);
     Ok(id)
 }
 
@@ -249,21 +251,29 @@ pub(crate) fn mem_clear_lens_pending(
 
 /// The copies of the source's applied migration rows for a new branch (card D-3a, decision
 /// 0004-17), in the memory store's lock of [`super::super::DatabaseStore::insert_branch`]: a new
-/// ID each, no restore point (it stays with the source).
+/// ID each, no restore point (it stays with the source). With `ids`, the copies of those rows as
+/// applied ones, whatever their status is now (the history at a restore point, card MAIL-1).
 pub(crate) fn mem_copy_applied(
     migrations: &mut Vec<MigrationRow>,
     tenant: TenantId,
     source: NodeId,
     branch: NodeId,
+    ids: Option<&[Uuid]>,
 ) {
     let copies: Vec<MigrationRow> = migrations
         .iter()
         .filter(|m| {
-            m.tenant_id == tenant && m.node_id == source && m.status == MigrationStatus::Applied
+            m.tenant_id == tenant
+                && m.node_id == source
+                && match ids {
+                    Some(ids) => ids.contains(&m.id),
+                    None => m.status == MigrationStatus::Applied,
+                }
         })
         .map(|m| MigrationRow {
             id: Uuid::now_v7(),
             node_id: branch,
+            status: MigrationStatus::Applied,
             restore_point_id: None,
             ..m.clone()
         })
@@ -385,6 +395,7 @@ pub(crate) async fn pg_insert_restore_point(
     .bind(label)
     .execute(&mut *tx)
     .await?;
+    crate::databases::backups::pg_keep_point_facts(&mut tx, ctx.tenant, node, id).await?;
     tx.commit().await?;
     Ok(id)
 }
