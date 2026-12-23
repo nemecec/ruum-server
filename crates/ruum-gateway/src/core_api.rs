@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingAnswer,
-    AppBindingQuery, DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayMetricsReport,
-    LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
-    RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
+    AppBindingQuery, DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayActivityReport,
+    GatewayMetricsReport, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo,
+    PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 pub const CHECK_TTL: Duration = Duration::from_secs(3);
 /// How long it keeps a refusal (a cookie or token that the core does not know).
 pub const REFUSAL_TTL: Duration = Duration::from_secs(1);
+/// How long a report of activity may take (card LR-2): less than the time between two reports.
+const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most cached answers of each kind.
 pub const CACHE_MAX: usize = 50_000;
 
@@ -81,6 +83,13 @@ pub trait CoreApi: Send + Sync {
         let _ = report;
         Ok(MetricsAnswer::Stored)
     }
+
+    /// Reports the deployments whose open connections moved data (card LR-2). False when the core
+    /// could not look at every item (`503`): send them again.
+    async fn report_activity(&self, report: &GatewayActivityReport) -> CoreResult<bool> {
+        let _ = report;
+        Ok(true)
+    }
 }
 
 /// The core's answer to a metrics report (card W-3c).
@@ -99,7 +108,7 @@ pub enum MetricsAnswer {
 /// The core's internal listener over HTTP.
 pub struct HttpCore {
     base: String,
-    /// The gateway's credential for the reports of counts ([`Self::with_token`]).
+    /// The gateway's credential for its reports ([`Self::with_token`]).
     token: Option<SecretValue>,
     client: reqwest::Client,
 }
@@ -125,7 +134,8 @@ impl HttpCore {
     /// The gateway's bearer credential (the one of browser telemetry,
     /// `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`). The core takes the counts of the gateway only with
     /// it, because usage, caps and the automatic rollback follow them (independent Kimi review
-    /// of I-8, I8-01). Without it [`CoreApi::report_metrics`] fails and sends nothing.
+    /// of I-8, I8-01). Without it [`CoreApi::report_metrics`] and [`CoreApi::report_activity`]
+    /// fail and send nothing.
     pub fn with_token(mut self, token: Option<SecretValue>) -> Self {
         self.token = token;
         self
@@ -251,6 +261,27 @@ impl CoreApi for HttpCore {
             Ok(MetricsAnswer::Refused)
         } else {
             Err(CoreError(format!("/metrics: status {status}")))
+        }
+    }
+
+    async fn report_activity(&self, report: &GatewayActivityReport) -> CoreResult<bool> {
+        let Some(token) = &self.token else {
+            return Err(CoreError("/activity: no gateway credential".into()));
+        };
+        let r = self
+            .client
+            .post(format!("{}{PREFIX}/activity", self.base))
+            // The core asks its store and the runtime about each item.
+            .timeout(ACTIVITY_TIMEOUT)
+            .bearer_auth(token.expose())
+            .json(report)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("/activity: {}", e.without_url())))?;
+        match r.status() {
+            s if s.is_success() => Ok(true),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok(false),
+            s => Err(CoreError(format!("/activity: status {s}"))),
         }
     }
 }

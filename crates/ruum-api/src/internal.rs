@@ -29,7 +29,7 @@
 //!   deployment that serves now and is static has files here). The answers name only what the gateway needs: IDs, flags, the pairwise
 //!   subjects of design 9.4 and an instance's `http://<host>:<port>`, never a platform user ID or
 //!   an email. The routes that act on the gateway's own word (`telemetry`, `reports/...`,
-//!   `metrics`) take its credential (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`).
+//!   `metrics`, `activity`) take its credential (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`).
 //! - `POST /internal/runtime/v1/...`: the small internal API of the runtime API (card R-3;
 //!   `ruum_core::apps::runtime_api::wire`). Like the gateway, `ruum-runtime-api` holds no tenant
 //!   keys, no signing key and no database credential: it asks the core whether the principal
@@ -251,8 +251,9 @@ pub mod gateway {
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingQuery,
         BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse,
-        DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayMetricsReport,
-        LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
+        DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayActivityReport,
+        GatewayMetricsReport, LiveDeploymentInfo, LiveDeploymentQuery, MAX_ACTIVITY_AGE_SECS,
+        MAX_ACTIVITY_ITEMS, MAX_ACTIVITY_REPORT_BYTES, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
         RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
         StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
@@ -284,6 +285,11 @@ pub mod gateway {
     /// The most deployment samples in one gateway metrics flush.
     pub const MAX_METRICS_SAMPLES: usize =
         ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_SAMPLES;
+    /// How many items of an activity report the core looks at at a time (card LR-2), so a report
+    /// leaves the connections of the store to requests.
+    const ACTIVITY_AT_ONCE: usize = 8;
+    /// The longest the core looks at one item of an activity report.
+    const ACTIVITY_ITEM_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
     /// How far a slot start may lie in the future of the core's clock (clock skew).
     const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
 
@@ -306,6 +312,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/reports/preview"), post(reports_preview))
             .route(&format!("{PREFIX}/reports/file"), post(reports_file))
             .route(&format!("{PREFIX}/metrics"), post(metrics))
+            .route(&format!("{PREFIX}/activity"), post(activity))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -1239,6 +1246,90 @@ pub mod gateway {
         }
     }
 
+    /// The body of a report of the gateway, at most `max` bytes, as JSON.
+    async fn report_body<T: serde::de::DeserializeOwned>(
+        headers: &HeaderMap,
+        body: Body,
+        max: usize,
+    ) -> Result<T, StatusCode> {
+        if let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && len > max
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, max).await else {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+    }
+
+    /// `POST /internal/gateway/v1/activity` (card LR-2): the running instances whose open
+    /// connections moved data stay awake. Only with the gateway's credential, checked before
+    /// the body is read (`401`). `204` when every item was looked at, also when it changed
+    /// nothing; `503` when the store or the runtime did not answer for one of them.
+    async fn activity(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+        use futures::StreamExt;
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let report: GatewayActivityReport =
+            match report_body(&headers, body, MAX_ACTIVITY_REPORT_BYTES).await {
+                Ok(r) => r,
+                Err(status) => return status.into_response(),
+            };
+        if report.items.len() > MAX_ACTIVITY_ITEMS {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Some(dir) = s.services.sandboxes.clone() else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        // Each deployment once.
+        let active: std::collections::HashSet<UpstreamQuery> = report
+            .items
+            .into_iter()
+            .filter(|i| i.age_secs <= MAX_ACTIVITY_AGE_SECS)
+            .map(|i| i.of)
+            .collect();
+        let failed = futures::stream::iter(active)
+            .map(|q| {
+                let (s, dir) = (&s, &dir);
+                async move {
+                    match tokio::time::timeout(ACTIVITY_ITEM_LIMIT, still_used(s, dir, &q)).await {
+                        Ok(Ok(_)) => 0,
+                        Ok(Err(e)) => {
+                            tracing::debug!(target: "ruum::gateway_api", error = %e, "an activity item failed");
+                            1
+                        }
+                        Err(_) => 1,
+                    }
+                }
+            })
+            .buffer_unordered(ACTIVITY_AT_ONCE)
+            .fold(0usize, async |n, f| n + f)
+            .await;
+        if failed > 0 {
+            tracing::warn!(target: "ruum::gateway_api", failed, "open connections could not be reported for some apps; the gateway tries again");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        StatusCode::NO_CONTENT.into_response()
+    }
+
+    /// Keeps the running instance of `q` awake (card LR-2), unless the platform stops the app: a
+    /// usage cap, the trash, or a deployment that no longer serves.
+    async fn still_used(
+        s: &AppState,
+        dir: &ruum_core::apps::sandboxes::SandboxDirectory,
+        q: &UpstreamQuery,
+    ) -> ruum_core::Result<bool> {
+        if capped(s, q.tenant_id, q.environment) || app_in_trash(s, q.tenant_id, q.app_id).await? {
+            return Ok(false);
+        }
+        dir.active(q).await
+    }
+
     /// `POST /internal/gateway/v1/metrics` (card W-3c): stores the cumulative per-slot counts
     /// of live deployments that `ruum-gateway` reports. Only with the gateway's credential, which
     /// is checked before the body is read (`401`): the usage of a space, its caps and the
@@ -1254,20 +1345,11 @@ pub mod gateway {
         if !report_caller(&s, &headers) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
-        if let Some(len) = headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            && len > MAX_INTERNAL_METRICS_BYTES
-        {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        }
-        let Ok(bytes) = axum::body::to_bytes(body, MAX_INTERNAL_METRICS_BYTES).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        };
-        let Ok(req) = serde_json::from_slice::<GatewayMetricsReport>(&bytes) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
+        let req: GatewayMetricsReport =
+            match report_body(&headers, body, MAX_INTERNAL_METRICS_BYTES).await {
+                Ok(r) => r,
+                Err(status) => return status.into_response(),
+            };
         if req.samples.len() > MAX_METRICS_SAMPLES {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -2659,6 +2741,129 @@ mod tests {
             assert_eq!(ask(&app, &live).await, open);
             let app = routes(capped(&state, true).await);
             assert_eq!(ask(&app, &live).await, over);
+        }
+
+        /// Card LR-2: the reports of open connections. Only the gateway's credential counts, and
+        /// the limits hold. A report keeps the running instance awake, but not in a space that a
+        /// usage cap stops.
+        #[tokio::test]
+        async fn the_activity_route_keeps_a_running_app_awake() {
+            use ruum_core::identity::app_sign_in::wire::{
+                ActivityItem, GatewayActivityReport, MAX_ACTIVITY_AGE_SECS, MAX_ACTIVITY_ITEMS,
+                MAX_ACTIVITY_REPORT_BYTES,
+            };
+            use ruum_core::runtime::InstanceState;
+            const TOKEN: &str = "gw-lr2-test-token-0123456789abcdef";
+            const IDLE: std::time::Duration = std::time::Duration::from_millis(800);
+            let send = async |state: &AppState, token: &str, body: Vec<u8>| {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("{PREFIX}/activity"))
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap();
+                routes(state.clone()).oneshot(req).await.unwrap().status()
+            };
+            let report = |q: &UpstreamQuery, age_secs: u64, n: usize| {
+                let item = ActivityItem {
+                    of: q.clone(),
+                    age_secs,
+                };
+                serde_json::to_vec(&GatewayActivityReport {
+                    items: vec![item; n],
+                })
+                .unwrap()
+            };
+            let mut state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            // For the cap of the last part; it also sets a credential.
+            report_requests(&state, &q, 10).await;
+            let auth = ruum_core::telemetry::source::BrowserSourceAuthenticator::with_token(
+                SecretValue::new(TOKEN),
+            );
+            state.services.telemetry.set_browser_auth(Arc::new(auth));
+            // Without a directory there is nothing to do.
+            assert_eq!(
+                send(&state, TOKEN, report(&q, 0, 1)).await,
+                StatusCode::NO_CONTENT
+            );
+            let registry = MemoryRegistry::new();
+            let driver = Arc::new(MemoryDriver::new(
+                registry.clone(),
+                Arc::new(MemoryUsage::new()),
+            ));
+            let identity = WorkloadIdentity {
+                tenant: q.tenant_id,
+                app: q.app_id,
+                deployment: q.deployment_id,
+                environment: ruum_core::runtime::Environment::Preview,
+            };
+            let digest = OciDigest::of(b"lr2 route image");
+            registry.push(&identity, &digest);
+            let spec = move || WorkloadSpec {
+                identity,
+                kind: WorkloadKind::Service(ServiceSpec {
+                    port: 3000,
+                    health: None,
+                    idle_timeout: Some(IDLE),
+                }),
+                image: ImageRef::Oci(digest.clone()),
+                command: Vec::new(),
+                env: Vec::new(),
+                previous_secrets: Vec::new(),
+                workload_token: SecretValue::new("lr2-route-token"),
+                limits: Limits {
+                    cpu_millis: 100,
+                    memory_bytes: 1 << 26,
+                    disk_bytes: 1 << 26,
+                },
+                routes: Vec::new(),
+            };
+            let locator: Locator = Arc::new(|_: &InstanceStatus| None);
+            let dir = Arc::new(SandboxDirectory::new(
+                state.services.apps.store().clone(),
+                driver.clone(),
+                locator,
+            ));
+            state.services.sandboxes = Some(dir.clone());
+            // Sends `body` for two idle times and gives the state of a new instance after that.
+            let after = async |state: &AppState, token: &str, body: Vec<u8>, want: StatusCode| {
+                let id = driver.start(spec()).await.unwrap().id;
+                dir.register(q.tenant_id, id).await.unwrap();
+                for _ in 0..16 {
+                    tokio::time::sleep(IDLE / 8).await;
+                    assert_eq!(send(state, token, body.clone()).await, want);
+                }
+                driver.status(q.tenant_id, id).await.unwrap().state
+            };
+            let ok = StatusCode::NO_CONTENT;
+            let awake = InstanceState::Running;
+            let asleep = InstanceState::ScaledToZero;
+            assert_eq!(after(&state, TOKEN, report(&q, 0, 1), ok).await, awake);
+            // The oldest age that counts, and the same deployment as often as a report may hold.
+            let most = report(&q, MAX_ACTIVITY_AGE_SECS, MAX_ACTIVITY_ITEMS);
+            assert_eq!(after(&state, TOKEN, most, ok).await, awake);
+            for (token, body, want) in [
+                ("another", report(&q, 0, 1), StatusCode::UNAUTHORIZED),
+                ("", report(&q, 0, 1), StatusCode::UNAUTHORIZED),
+                (TOKEN, report(&q, MAX_ACTIVITY_AGE_SECS + 1, 1), ok),
+                (
+                    TOKEN,
+                    report(&q, 0, MAX_ACTIVITY_ITEMS + 1),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (TOKEN, b"{}".to_vec(), StatusCode::BAD_REQUEST),
+                (
+                    TOKEN,
+                    vec![b' '; MAX_ACTIVITY_REPORT_BYTES + 1],
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ),
+            ] {
+                assert_eq!(after(&state, token, body, want).await, asleep, "{want}");
+            }
+            let stopped = capped(&state, false).await;
+            assert_eq!(after(&stopped, TOKEN, report(&q, 0, 1), ok).await, asleep);
         }
 
         /// In a space over its cap, no new preview starts, and nothing goes live.

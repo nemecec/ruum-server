@@ -77,6 +77,13 @@
 //!   answer is `starting`. The slot's claim names the old instance, so two replicas that find it
 //!   too old at the same time still make one new instance.
 //!
+//! - **An open connection that moves data keeps its app awake** (card LR-2). A request touches the
+//!   instance only when it is routed. The gateway therefore reports, about once a minute, the
+//!   deployments whose WebSockets and long bodies moved data, and [`SandboxDirectory::active`]
+//!   touches the running instance and moves its slot's time on, as a request does. It never starts or wakes
+//!   anything. The report can reach any replica, so the shared slot names the instance, not this
+//!   process's map; the map then learns it, so this replica's sweep sees it too.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
@@ -847,6 +854,58 @@ impl SandboxDirectory {
         Ok(ok.then_some(dep))
     }
 
+    /// The gateway saw data on an open connection of `q` (card LR-2, see the module docs): its
+    /// running instance stays awake, and its slot goes on counting for the workspace limit. True
+    /// when an instance was touched. False, and nothing changes, when the deployment does not
+    /// serve or no instance of it runs: this starts and wakes nothing. An error means that the
+    /// store or the runtime did not answer, so the caller tries again.
+    ///
+    /// The caller checks what this directory does not know: the trash and the usage caps.
+    pub async fn active(&self, q: &UpstreamQuery) -> Result<bool> {
+        if self.record(q).await?.is_none() {
+            return Ok(false);
+        }
+        let inner = &self.inner;
+        let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        let (_, epoch) = inner.current(&key);
+        let Some(slot) = inner
+            .store
+            .sandbox_slot(q.tenant_id, q.deployment_id, record_env(q.environment))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(id) = slot.instance.map(InstanceId) else {
+            return Ok(false);
+        };
+        let runtime = |e: RuntimeError| Error::Internal(format!("runtime: {}", e.code()));
+        match inner.driver.status(q.tenant_id, id).await {
+            Ok(st) if !same_identity(&st, q) => {
+                tracing::warn!(
+                    target: "ruum::security",
+                    event = "sandbox.identity_mismatch",
+                    "the instance of a sandbox slot does not belong to its deployment"
+                );
+                return Ok(false);
+            }
+            Ok(st) if st.state != InstanceState::Running => return Ok(false),
+            Ok(_) => {}
+            Err(RuntimeError::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(runtime(e)),
+        }
+        match inner.driver.touch(q.tenant_id, id).await {
+            Ok(()) => {}
+            // It ended since the status.
+            Err(RuntimeError::NotFound { .. } | RuntimeError::InvalidState { .. }) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(runtime(e)),
+        }
+        inner.adopt(&key, epoch, id, slot.secrets_rev, q.app_id);
+        inner.mark_active(&key).await;
+        Ok(true)
+    }
+
     /// Where the gateway sends a request of `q` (see the module docs).
     pub async fn upstream(&self, q: &UpstreamQuery) -> Result<UpstreamAnswer> {
         let Some(row) = self.record(q).await? else {
@@ -1410,6 +1469,28 @@ impl Inner {
             slot.instance = None;
             slot.epoch += 1;
         }
+    }
+
+    /// This process learns the instance that the shared slot names (card LR-2), so its sweep sees
+    /// it too. `epoch` is from before the slot was read: when a wake or a start ended since, or one
+    /// runs now, the map knows better.
+    fn adopt(
+        &self,
+        key: &Key,
+        epoch: u64,
+        id: InstanceId,
+        secrets_rev: Option<i64>,
+        app: crate::ids::NodeId,
+    ) {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        let slot = slots.entry(*key).or_default();
+        if slot.instance == Some(id) || slot.epoch != epoch || slot.flight.is_some() {
+            return;
+        }
+        slot.instance = Some(id);
+        slot.secrets_rev = secrets_rev;
+        slot.app = Some(app);
+        slot.epoch += 1;
     }
 
     /// A running instance: touched, then located.
@@ -4149,6 +4230,181 @@ mod tests {
             assert_ne!(new, id, "{how}");
             assert_eq!(answer, ready_url(new), "{how}");
             assert_eq!(state(id).await, InstanceState::Stopped, "{how}");
+        }
+    }
+
+    /// Card LR-2: data on an open connection keeps an app awake and its place under the
+    /// workspace limit, also when the report reaches a replica that never saw the app. A report
+    /// wakes, starts and touches nothing else.
+    async fn an_active_connection_keeps_its_app_awake_across_replicas(r: Replicas) {
+        let limit = SandboxLimit {
+            max: 1,
+            active_for: Duration::from_millis(700),
+            refresh: Duration::from_millis(100),
+        };
+        let idle = Some(Duration::from_millis(500));
+        let (d1, d2) = (
+            r.replica(0, idle).with_limit(limit),
+            r.replica(1, idle).with_limit(limit),
+        );
+        let state = async |id: InstanceId| r.driver.status(r.tenant, id).await.unwrap().state;
+        let (row, other) = (r.row().await, r.row().await);
+        let (q, qo) = (query(&row, AppEnv::Preview), query(&other, AppEnv::Preview));
+        // Nothing runs yet: a report starts nothing.
+        assert!(!d2.active(&q).await.unwrap());
+        assert_eq!(r.starts(), 0);
+
+        // Three idle times without a request, reported to the other replica only.
+        assert!(matches!(
+            d1.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        let id = d1.instance_of(&q).unwrap();
+        assert_eq!(d2.instance_of(&q), None);
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(d2.active(&q).await.unwrap());
+        }
+        assert_eq!(state(id).await, InstanceState::Running);
+        // Its place is taken all the time.
+        assert_eq!(d1.upstream(&qo).await.unwrap(), UpstreamAnswer::OverLimit);
+        // That replica knows the instance now, so its sweep sees it.
+        assert_eq!(d2.instance_of(&q), Some(id));
+
+        // Names that do not fit: nothing is touched.
+        for bad in [
+            UpstreamQuery {
+                tenant_id: TenantId::new(),
+                ..q.clone()
+            },
+            UpstreamQuery {
+                app_id: NodeId::new(),
+                ..q.clone()
+            },
+            UpstreamQuery {
+                deployment_id: Uuid::now_v7(),
+                ..q.clone()
+            },
+            UpstreamQuery {
+                environment: AppEnv::Live,
+                ..q.clone()
+            },
+        ] {
+            assert!(!d2.active(&bad).await.unwrap(), "{bad:?}");
+        }
+
+        // No data any more: it sleeps, and a late report leaves it asleep and frees its place.
+        for _ in 0..300 {
+            if state(id).await == InstanceState::ScaledToZero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state(id).await, InstanceState::ScaledToZero);
+        for d in [&d1, &d2] {
+            assert!(!d.active(&q).await.unwrap());
+        }
+        assert_eq!(state(id).await, InstanceState::ScaledToZero);
+        assert_eq!(r.driver.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(r.starts(), 1);
+        tokio::time::sleep(OVER_LIMIT_CACHE + Duration::from_millis(100)).await;
+        assert!(matches!(
+            d1.upstream(&qo).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+
+        // Another replica replaced the instance that this one knows: the report goes to the new
+        // one, and the map follows the slot.
+        let second = d1.instance_of(&qo).unwrap();
+        assert!(d2.active(&qo).await.unwrap());
+        r.driver.stop(r.tenant, second).await.unwrap();
+        assert!(!d2.active(&qo).await.unwrap());
+        assert!(matches!(
+            d1.upstream(&qo).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        let third = d1.instance_of(&qo).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(d2.instance_of(&qo), Some(second));
+        assert!(d2.active(&qo).await.unwrap());
+        assert_eq!(d2.instance_of(&qo), Some(third));
+
+        // The deployment serves no more (a newer version): no report keeps it.
+        assert!(
+            r.stores[0]
+                .set_deployment_state(r.tenant, other.id, DeploymentState::Superseded)
+                .await
+                .unwrap()
+        );
+        assert!(!d2.active(&qo).await.unwrap());
+        d2.sweep().await;
+        assert_eq!(state(third).await, InstanceState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn an_active_connection_keeps_its_app_awake_in_memory() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        an_active_connection_keeps_its_app_awake_across_replicas(r).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_active_connection_keeps_its_app_awake_in_postgres(pool: sqlx::PgPool) {
+        an_active_connection_keeps_its_app_awake_across_replicas(pg_replicas(pool).await).await;
+    }
+
+    /// Two replicas over Postgres, each with a connection pool of its own.
+    async fn pg_replicas(pool: sqlx::PgPool) -> Replicas {
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::apps::store::postgres::PgAppStore;
+        let second = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let stores: Vec<Arc<dyn AppStore>> = vec![
+            Arc::new(PgAppStore::new(pool)),
+            Arc::new(PgAppStore::new(second)),
+        ];
+        Replicas::new(stores, t, u, n).await
+    }
+
+    /// The cost of a report (card LR-2): 256 active apps over Postgres, 8 at a time as the
+    /// core's route does. Run it alone with `--ignored --nocapture`.
+    #[sqlx::test(migrations = "../../migrations")]
+    #[ignore = "a measurement"]
+    async fn measure_a_report_of_256_active_apps(pool: sqlx::PgPool) {
+        use futures::StreamExt;
+        let r = pg_replicas(pool).await;
+        let limit = SandboxLimit::new(1000, Duration::from_secs(900));
+        let (d1, d2) = (
+            r.replica(0, None).with_limit(limit),
+            r.replica(1, None).with_limit(limit),
+        );
+        let mut all = Vec::new();
+        for _ in 0..256 {
+            let q = query(&r.row().await, AppEnv::Preview);
+            assert!(matches!(
+                d1.upstream(&q).await.unwrap(),
+                UpstreamAnswer::Ready { .. }
+            ));
+            all.push(q);
+        }
+        for (what, d) in [
+            ("a replica that never saw them", &d2),
+            ("the same replica again", &d2),
+        ] {
+            let t = std::time::Instant::now();
+            let n = futures::stream::iter(&all)
+                .map(|q| async { usize::from(d.active(q).await.unwrap()) })
+                .buffer_unordered(8)
+                .fold(0, async |a, b| a + b)
+                .await;
+            println!("256 active apps, {what}: {:?}", t.elapsed());
+            assert_eq!(n, 256);
         }
     }
 

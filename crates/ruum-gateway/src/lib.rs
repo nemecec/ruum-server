@@ -37,6 +37,7 @@
 //! `static_files`, `proxy`, `sandbox` (G-1b), `connections` and `own_bodies` (GW-2), `paths` and `uploads` (GATEWAY-3), `telemetry` (G-2), `reports` (G-4: the report
 //! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
+pub mod activity;
 pub mod check;
 pub mod connections;
 pub mod core_api;
@@ -156,6 +157,8 @@ pub struct Gateway {
     pub reports: reports::ReportState,
     /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
     pub metrics: metrics::DeploymentMetrics,
+    /// The deployments whose open connections move data (card LR-2).
+    pub activity: Arc<activity::Activity>,
     upstream_http: connections::Client,
 }
 
@@ -185,6 +188,7 @@ impl Gateway {
             telemetry: telemetry::TelemetryState::disabled(),
             reports: reports::ReportState::disabled(),
             metrics: metrics::DeploymentMetrics::new(),
+            activity: Arc::default(),
             upstream_http: proxy::client(&proxy),
             proxy,
             connections: connections::ConnectionConfig::default(),
@@ -267,6 +271,12 @@ impl Gateway {
         self
     }
 
+    /// Tests: another time between two reports of activity (card LR-2).
+    pub fn with_activity_every(mut self, every: std::time::Duration) -> Self {
+        self.activity = Arc::new(activity::Activity::new(every));
+        self
+    }
+
     /// The limits of the listener's connections (card GW-2).
     pub fn with_connections(mut self, connections: connections::ConnectionConfig) -> Self {
         self.connections = connections;
@@ -341,6 +351,41 @@ impl Gateway {
         self.metrics.evict(ruum_core::now());
         result.map(|()| sent)
     }
+
+    /// Tells the core which deployments moved data on open connections since the last report
+    /// (card LR-2, [`activity`]) and returns how many it took. What the core does not take waits
+    /// for the next report, until it is too old.
+    pub async fn report_activity(&self) -> core_api::CoreResult<usize> {
+        use ruum_core::identity::app_sign_in::wire::{GatewayActivityReport, MAX_ACTIVITY_ITEMS};
+        let waiting = self.activity.waiting();
+        let mut taken = 0;
+        for chunk in waiting.chunks(MAX_ACTIVITY_ITEMS) {
+            let report = GatewayActivityReport {
+                items: self.activity.items(chunk),
+            };
+            if self.core.inner().report_activity(&report).await? {
+                self.activity.taken(chunk);
+                taken += chunk.len();
+            } else {
+                tracing::warn!(target: "ruum::gateway", items = chunk.len(), "the core could not look at every open connection; they are reported again");
+            }
+        }
+        Ok(taken)
+    }
+}
+
+/// Reports the activity of open connections every [`activity::Activity::every`] (card LR-2).
+pub fn spawn_activity_reporter(gw: Arc<Gateway>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(gw.activity.every());
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = gw.report_activity().await {
+                tracing::warn!(target: "ruum::gateway", error = %e, "could not report open connections to the core");
+            }
+        }
+    })
 }
 
 /// Periodically flushes per-deployment server-side HTTP counts from `gw` to the core (card W-3c).
@@ -848,7 +893,7 @@ async fn forward_fixed(
 }
 
 /// The query of a site's sandbox: only the values the gateway resolved from the host.
-fn upstream_query(site: &Site) -> UpstreamQuery {
+pub(crate) fn upstream_query(site: &Site) -> UpstreamQuery {
     UpstreamQuery {
         tenant_id: site.resolved.tenant_id,
         app_id: site.resolved.app_id,

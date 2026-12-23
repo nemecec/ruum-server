@@ -810,11 +810,62 @@ pub mod wire {
         pub gateway_id: Uuid,
         pub samples: Vec<GatewayMetricSample>,
     }
+
+    /// The most items in one [`GatewayActivityReport`].
+    pub const MAX_ACTIVITY_ITEMS: usize = 500;
+    /// The largest [`GatewayActivityReport`] body the core takes (bytes of its JSON); a report of
+    /// [`MAX_ACTIVITY_ITEMS`] items fits.
+    pub const MAX_ACTIVITY_REPORT_BYTES: usize = 128 * 1024;
+    /// Data older than this is no reason to keep an app awake: the gateway does not send it, and
+    /// the core ignores it.
+    pub const MAX_ACTIVITY_AGE_SECS: u64 = 300;
+
+    /// Data moved on an open connection (a WebSocket or a long body) of a sandbox deployment
+    /// (card LR-2).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ActivityItem {
+        /// The deployment, as [`UpstreamQuery`] names it.
+        #[serde(flatten)]
+        pub of: UpstreamQuery,
+        /// How long ago the last data moved, in whole seconds. An age and not a time, so the
+        /// clocks of the gateway and the core may differ.
+        pub age_secs: u64,
+    }
+
+    /// `POST /activity`: the deployments whose open connections moved data since the gateway's last
+    /// report (card LR-2). It only keeps a running instance awake; it never starts or wakes one.
+    /// The core answers `204` when it looked at every item, and `503` when it could not (the
+    /// gateway sends the items again; a repeated item does no harm).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GatewayActivityReport {
+        pub items: Vec<ActivityItem>,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_activity_report_fits_its_byte_limit() {
+        let item = || wire::ActivityItem {
+            of: wire::UpstreamQuery {
+                tenant_id: TenantId(Uuid::now_v7()),
+                app_id: NodeId(Uuid::now_v7()),
+                deployment_id: Uuid::now_v7(),
+                environment: AppEnv::Preview,
+            },
+            age_secs: wire::MAX_ACTIVITY_AGE_SECS,
+        };
+        let items = std::iter::repeat_with(item).take(wire::MAX_ACTIVITY_ITEMS);
+        let report = wire::GatewayActivityReport {
+            items: items.collect(),
+        };
+        let json = serde_json::to_vec(&report).unwrap();
+        assert!(json.len() < wire::MAX_ACTIVITY_REPORT_BYTES);
+        let back: wire::GatewayActivityReport = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back, report);
+    }
 
     #[test]
     fn bindings_keep_the_deployment_only_for_previews() {
