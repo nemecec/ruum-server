@@ -13,10 +13,11 @@
 //!   a listener, which the node's kernel answers at once; and the Kubernetes API.
 //!
 //! A round tries every path at once. It holds when the allowed path connects and no refused path
-//! has answered [`QUIET`] after that. The time counts from the allowed connection, not from the
-//! start of the round: a sandbox that gets little CPU sees every answer late, the allowed one
-//! too. An answer that comes late counts against the rounds after it, and [`Held::confirm`] looks once
-//! more after the launch request.
+//! has answered [`quiet`] after that: at least [`QUIET`], and longer on a slow node or in a sandbox
+//! with little CPU, where the allowed path connects late too. An answer that comes later still
+//! counts against the rounds after it. An answer slower than all of this is taken for silence:
+//! every try has an end. The answers that count here are made by the kernel of the pod's own node,
+//! which also carries the allowed connection.
 //!
 //! The wait is before the launch request, so a pod whose policies never hold gets no secret and
 //! no token, and the driver reports its end as the platform's, not as a crash of the app (the
@@ -24,17 +25,19 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How many rounds in a row must hold.
 pub const ROUNDS: u32 = 3;
-/// How long every refused path must stay silent after the allowed one connected.
+/// How long every refused path must stay silent after the allowed one connected, at least.
 pub const QUIET: Duration = Duration::from_millis(100);
+/// And at least so many times as long as the allowed path took.
+const QUIET_TIMES: u32 = 3;
 /// How long the allowed path may take to connect.
 const ALLOWED_WITHIN: Duration = Duration::from_millis(500);
-/// How long one try of a refused path listens for an answer: a whole round.
-const REFUSED_TRY: Duration = Duration::from_millis(600);
+/// How long one try of a refused path listens for an answer: the longest round.
+const REFUSED_TRY: Duration = Duration::from_millis(2000);
 /// How long a sandbox waits, then its start fails. Not longer than the driver's `start_period`
 /// (10 s), so an app that starts late in the wait is not called unhealthy for it.
 pub const BOUND: Duration = Duration::from_secs(10);
@@ -91,26 +94,11 @@ fn default_gateway(routes: &str) -> Option<Ipv4Addr> {
 }
 
 /// The end of a wait whose policies hold.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Held {
     pub after: Duration,
     /// Why the last round that did not hold did not, if there was one.
     pub before: Option<String>,
-    /// The answers that refused paths still give to the tries of the last rounds.
-    late: Receiver<SocketAddr>,
-}
-
-impl Held {
-    /// The second look, after the launch request: when a refused path answered since the wait
-    /// ended (its try listens for [`REFUSED_TRY`]), the wait begins again. The request takes time
-    /// anyway, so a very slow answer still counts and a start gets no slower. When this second
-    /// wait fails, the pod has taken its launch, so the driver counts the end as the app's.
-    pub fn confirm(mut self, allowed: SocketAddr, wait: &Wait) -> Result<(), String> {
-        while self.late.try_recv().is_ok() {
-            self = hold(allowed, wait)?;
-        }
-        Ok(())
-    }
 }
 
 /// One line for the pod's log. `deploy/staging/ops/netpol-isolation.sh` reads it.
@@ -146,11 +134,10 @@ fn hold_with(
     let mut before = None;
     loop {
         let why = match rounds(allowed, &wait.refused, answers, end)? {
-            Ok(late) => {
+            Ok(()) => {
                 return Ok(Held {
                     after: start.elapsed(),
                     before,
-                    late,
                 });
             }
             Err(Some(why)) => why,
@@ -170,14 +157,19 @@ fn hold_with(
     }
 }
 
-/// [`ROUNDS`] rounds that end before `end`: the channel of the late answers when all held, else why
-/// one did not (`None`: the time ended).
+/// The silence that a round needs after the allowed path took `allowed_took` to connect.
+fn quiet(allowed_took: Duration) -> Duration {
+    QUIET.max(allowed_took * QUIET_TIMES)
+}
+
+/// [`ROUNDS`] rounds that end before `end`. `Err` inside: why one did not hold (`None`: the time
+/// ended).
 fn rounds(
     allowed: SocketAddr,
     refused: &[SocketAddr],
     answers: fn(SocketAddr) -> bool,
     end: Instant,
-) -> Result<Result<Receiver<SocketAddr>, Option<String>>, String> {
+) -> Result<Result<(), Option<String>>, String> {
     // One channel for all rounds: a late answer to an earlier round counts too.
     let (tx, late) = mpsc::channel();
     for _ in 0..ROUNDS {
@@ -200,18 +192,23 @@ fn rounds(
                 })
                 .map_err(|_| "cannot start the test of the network policies".to_owned())?;
         }
+        let started = Instant::now();
         if let Err(e) = TcpStream::connect_timeout(&allowed, left.min(ALLOWED_WITHIN)) {
             return Ok(Err(Some(format!(
                 "the allowed path {allowed} did not connect: {}",
                 e.kind()
             ))));
         }
+        let quiet = quiet(started.elapsed());
+        if Instant::now() + quiet > end {
+            return Ok(Err(None));
+        }
         // `tx` lives, so an error is the timeout.
-        if let Ok(path) = late.recv_timeout(QUIET) {
+        if let Ok(path) = late.recv_timeout(quiet) {
             return Ok(Err(Some(format!("the refused path {path} answered"))));
         }
     }
-    Ok(Ok(late))
+    Ok(Ok(()))
 }
 
 /// Whether `path` gives any answer: a connection, or an error other than the end of the time.
@@ -257,8 +254,7 @@ mod tests {
         assert_eq!(with_api[2..], ["10.96.0.1:443".parse().unwrap()]);
     }
 
-    /// A node that answers slowly: an answer to the first round that comes in a later one stops
-    /// the start; one that comes after the wait makes the second look wait again.
+    /// An answer to the first round that comes in a later one stops the start.
     #[test]
     fn a_slow_answer_counts() {
         let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -268,22 +264,22 @@ mod tests {
             bound: Duration::from_millis(1200),
         };
         let e = hold_with(addr, &wait, |a| {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(250));
             a.port() > 0
         })
         .unwrap_err();
         assert!(e.contains("answered"), "{e}");
-        let held = hold_with(addr, &wait, |a| {
-            std::thread::sleep(Duration::from_millis(500));
-            a.port() > 0
-        })
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        // `addr` accepts, so the wait that begins again fails.
-        assert!(held.confirm(addr, &wait).is_err());
-        let held = hold_with(addr, &wait, |_| false).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(held.confirm(addr, &wait), Ok(()));
+    }
+
+    /// Where the allowed path connects late, the refused ones get as much more time.
+    #[test]
+    fn a_slow_node_gets_more_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(quiet(ms(0)), QUIET);
+        assert_eq!(quiet(ms(20)), QUIET);
+        assert_eq!(quiet(ms(200)), ms(600));
+        assert!(ALLOWED_WITHIN + quiet(ALLOWED_WITHIN) <= REFUSED_TRY);
+        assert!(REFUSED_TRY * ROUNDS < BOUND);
     }
 
     /// The wait is over at its bound, also when the last round is slow.

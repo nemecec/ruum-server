@@ -382,9 +382,9 @@ secret.
       for the launch data, so nothing of the app runs earlier. The node's policy agent learns a new
       pod shortly after its containers start. The test is that of the build pods (three rounds in a
       row in which the pod's node and the Kubernetes API give no answer while an allowed path, here
-      the supervisor listener, connects), in rounds of 0.1 s. It adds 0.3 s to a start whose
+      the supervisor listener, connects), in rounds of 0.1 s (longer where the allowed path connects slowly). It adds 0.3 s to a start whose
       policies hold already, else the time until they do and 0.3 s (measured on a k3s with the
-      same agent, 41 starts: median 0.4 s, at most 1.1 s, and once 6 s while the allowed path did not
+      same agent, 69 starts: median 0.4 s, at most 1.1 s, and once 6 s while the allowed path did not
       connect). After 10 s the start fails as in point 7: the pod took no launch data, so the run ends as
       `killed` (the platform's end, no crash and no rollback) and the next request starts a new
       pod. The bound is the driver's `start_period`, so the wait alone never makes an app unhealthy.
