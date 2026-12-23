@@ -66,6 +66,8 @@
 //!   refused moves, one inside the other, neither shows the inner node on the way.
 //! - A node that left its old place and has no new one, or a new node whose place was refused, holds
 //!   grants, share settings and what comes below it, but no other move.
+//! - A row that was tried before also waits for the moves and the limits of later rows that were
+//!   never tried ([`later_hold`]): they are committed, so what it gives must not come first.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
@@ -81,7 +83,7 @@
 //! `ruum.tenant_id`. The functions that take a pool set `ruum.system = 'on'` (worker) or
 //! `ruum.tenant_id` (one tenant) on their own transactions.
 
-use super::batch::{Stage, Unit, WRITE_PART, last_of_each, units};
+use super::batch::{NARROWING, Stage, Unit, WRITE_PART, last_of_each, units};
 use super::{Authz, ConsistencyToken, ObjectRef, Relationship, RelationshipUpdate, SubjectRef};
 use crate::error::{Error, Result};
 use crate::ids::TenantId;
@@ -284,6 +286,14 @@ impl Hold {
         }
     }
 
+    fn join(&mut self, other: &Self) {
+        self.roles |= other.roles;
+        self.share.extend(other.share.iter().cloned());
+        self.moved.extend(other.moved.iter().cloned());
+        self.left.extend(other.left.iter().cloned());
+        self.nowhere.extend(other.nowhere.iter().cloned());
+    }
+
     /// The hold of the rows that were tried before and are not done.
     fn of<'a>(pending: impl IntoIterator<Item = &'a Pending>) -> Self {
         let mut hold = Self::default();
@@ -402,6 +412,8 @@ struct Sent {
     token: Option<ConsistencyToken>,
     /// Something of the row is in the engine now.
     progress: bool,
+    /// The engine was asked. A row that only waits takes nothing of the turn.
+    asked: bool,
     left: Vec<RelationshipUpdate>,
     refusal: Option<String>,
     /// The time was over and nothing was refused: what is left stays due.
@@ -575,6 +587,25 @@ async fn is_related(
     .await?)
 }
 
+/// Whether Postgres still has all these nodes.
+async fn all_exist(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    nodes: &HashSet<ObjectRef>,
+) -> Result<bool> {
+    let ids: Vec<uuid::Uuid> = nodes
+        .iter()
+        .filter_map(|o| o.object_id.parse().ok())
+        .collect();
+    let found: i64 =
+        sqlx::query_scalar("select count(*) from nodes where tenant_id = $1 and id = any($2)")
+            .bind(tenant.0)
+            .bind(&ids)
+            .fetch_one(conn)
+            .await?;
+    Ok(found == nodes.len() as i64)
+}
+
 /// Those of `nodes` that are below one of `above`, as Postgres has the tree.
 async fn nodes_below(
     conn: &mut PgConnection,
@@ -620,9 +651,11 @@ async fn send_move(
     // Below a node that is still elsewhere or nowhere, or with such a node or its old place below
     // it, the new place is not what Postgres says.
     let below: HashSet<_> = hold.moved.union(&hold.left).cloned().collect();
+    // When an old place is purged, Postgres does not know any more what is above it.
     let elsewhere = below_nowhere
         || (!hold.moved.is_empty()
-            && is_related(&mut *conn, tenant, &node, &hold.moved, &below).await?);
+            && (is_related(&mut *conn, tenant, &node, &hold.moved, &below).await?
+                || !all_exist(&mut *conn, tenant, &hold.left).await?));
     let missing = &hold.share;
     let guarded =
         !missing.is_empty() && is_related(&mut *conn, tenant, &node, missing, missing).await?;
@@ -704,6 +737,7 @@ async fn send(
     let mut requests = 0;
     if updates.is_empty() || (!hold.any() && updates.len() <= WRITE_PART) {
         requests += 1;
+        sent.asked = true;
         let progress = !updates.is_empty();
         match authz.write(updates.clone()).await {
             Ok(t) => {
@@ -728,6 +762,7 @@ async fn send(
             continue;
         }
         requests += 1;
+        sent.asked = true;
         match shorten_move(&mut *conn, tenant, authz, &mut all[i], turn).await? {
             Ok(t) => {
                 sent.token = Some(t);
@@ -796,6 +831,7 @@ async fn send(
             continue;
         }
         requests += 1;
+        sent.asked = true;
         let one_by_one = hold.any();
         let answer = if stage == Stage::Parent && one_by_one && is_move(first) {
             if part.len() > 1 {
@@ -940,16 +976,46 @@ async fn select_rows(
         .await?)
 }
 
-/// The newest row after `id` of each key in `names`, of the rows that were never tried. One row
-/// per key is enough, so the backlog of the tenant is not read. `None`: not found within
-/// [`OWNERS_TIME`].
+/// The most rows after a pass whose moves and limits a late try takes into account.
+const LATER_ROWS: i64 = 2000;
+
+/// What the rows after `id` that were never tried move or limit: all their `parent` updates and
+/// the touches that take rights away. `None`: too many.
+async fn later_hold(conn: &mut PgConnection, tenant: TenantId, id: i64) -> Result<Option<Hold>> {
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select jsonb_agg(u) from authz_outbox o, jsonb_array_elements(o.updates) u \
+         where o.tenant_id = $1 and o.id > $2 and o.applied_at is null and o.attempts = 0 \
+         and o.retry_at is null and (coalesce(u -> 'Touch', u -> 'Delete') ->> 'relation' = \
+         'parent' or u -> 'Touch' ->> 'relation' = any($3)) group by o.id limit $4",
+    )
+    .bind(tenant.0)
+    .bind(id)
+    .bind(&NARROWING[..])
+    .bind(LATER_ROWS + 1)
+    .fetch_all(conn)
+    .await?;
+    if rows.len() as i64 > LATER_ROWS {
+        return Ok(None);
+    }
+    let mut hold = Hold::default();
+    for row in rows {
+        let updates: Vec<RelationshipUpdate> =
+            serde_json::from_value(row).map_err(|e| Error::Internal(e.to_string()))?;
+        hold.add(&updates);
+    }
+    Ok(Some(hold))
+}
+
+/// The newest row after `id` of each key in `names`, of the rows that were never tried, and the
+/// [`later_hold`]. One row per key is enough, so the backlog of the tenant is not read. `None`:
+/// not found within [`OWNERS_TIME`].
 async fn owners(
     conn: &mut PgConnection,
     tenant: TenantId,
     id: i64,
     names: Vec<String>,
     locked: Locked,
-) -> Result<Option<Vec<Pending>>> {
+) -> Result<Option<(Vec<Pending>, Hold)>> {
     let filter = format!(
         "id in (select max(o.id) from authz_outbox o, jsonb_array_elements(o.updates) u, \
          lateral (select coalesce(u -> 'Touch', u -> 'Delete') as r) x, \
@@ -968,10 +1034,16 @@ async fn owners(
         .bind(format!("{}ms", OWNERS_TIME.as_millis()))
         .execute(&mut *conn)
         .await?;
-    match select_rows(&mut *conn, &filter, (tenant, id), names, locked).await {
-        Ok(rows) => {
+    let found = async {
+        let rows = select_rows(&mut *conn, &filter, (tenant, id), names, locked).await?;
+        Ok((rows, later_hold(&mut *conn, tenant, id).await?))
+    }
+    .await;
+    match found {
+        Ok((rows, hold)) => {
             sqlx::query(limit).bind(before).execute(&mut *conn).await?;
-            Ok(Some(rows.iter().map(Pending::read).collect::<Result<_>>()?))
+            let rows = rows.iter().map(Pending::read).collect::<Result<_>>()?;
+            Ok(hold.map(|hold| (rows, hold)))
         }
         // query_canceled: the limit of the search. The rollback also ends the setting.
         Err(e) if is_late(&e) => {
@@ -1062,9 +1134,15 @@ async fn apply_rows(
         .flat_map(|p| p.updates.iter().map(key_name))
         .collect();
     let mut blind = false;
+    // What the rows after this pass move or limit. They are committed, so a late try must not give
+    // what they take away; they were never tried, so they hold nothing else.
+    let mut beyond = Hold::default();
     if !names.is_empty() {
         match owners(&mut *conn, tenant, id, names.into_iter().collect(), locked).await? {
-            Some(later) => pending.extend(later),
+            Some((later, hold)) => {
+                pending.extend(later);
+                beyond = hold;
+            }
             None => blind = true,
         }
         pending.sort_by_key(|p| p.id);
@@ -1080,6 +1158,7 @@ async fn apply_rows(
     // only wait.
     let mut sent_one = false;
     let mut changed = true;
+    let mut soon = false;
     for i in 0..pending.len() {
         if changed {
             let now = Hold::of(&pending).any();
@@ -1101,12 +1180,21 @@ async fn apply_rows(
         if sent_one && turn.is_over() {
             break;
         }
-        sent_one = true;
         changed = true;
         // Of the older and the later rows: an older one must not give what a later one limits,
         // also when the older one is due first. [`send`] sees to the limits of the row itself.
         let (older, later) = (&pending[..i], &pending[i + 1..]);
-        let hold = Hold::of(older.iter().chain(later));
+        let tried = Hold::of(older.iter().chain(later));
+        let mut hold = tried.clone();
+        if pending[i].tried {
+            let new: Vec<_> = later.iter().filter(|p| !p.tried).collect();
+            for p in new {
+                hold.add(&p.updates);
+            }
+            hold.join(&beyond);
+            // Those rows go in this pass or the next one: then this row is due again.
+            soon |= hold != tried;
+        }
         let p = &mut pending[i];
         let updates = (std::mem::take(&mut p.updates), p.attempts);
         let sent = send(
@@ -1123,6 +1211,7 @@ async fn apply_rows(
             row: Some(p.id),
             error,
         })?;
+        sent_one |= sent.asked;
         newest = sent.token.or(newest);
         woke |= p.tried && sent.progress;
         p.updates = sent.left;
@@ -1153,6 +1242,7 @@ async fn apply_rows(
         // Now the later rows can own what is left of this one.
         settle_row(&mut pending, &owners, i);
     }
+    woke |= soon;
     woke |= held && !Hold::of(&pending).any();
     for p in pending {
         if p.end == End::Applied || !p.changed {
@@ -1559,12 +1649,16 @@ async fn tenant_turn(
             .bind(format!("{}ms", PASS_TIME.as_millis()))
             .execute(&mut *tx)
             .await?;
-        // The newest of the oldest `limit` due rows.
-        let newest: Option<i64> = sqlx::query_scalar(
-            "select max(id) from (select id from authz_outbox where tenant_id = $1 \
-                 and applied_at is null and (retry_at is null or retry_at <= now()) \
-                 order by id limit $2) p",
-        )
+        // The newest of the oldest `limit` due rows that were tried before, and of those that
+        // were not: rows that were tried can wait for one that was not, so they must never
+        // keep it out of the pass.
+        let due = "select id from authz_outbox where tenant_id = $1 and applied_at is null \
+             and (retry_at is null or retry_at <= now()) and";
+        let newest: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select max(id) from (({due} (attempts > 0 or retry_at is not null) \
+             order by id limit $2) union all \
+             ({due} attempts = 0 and retry_at is null order by id limit $2)) p",
+        )))
         .bind(tenant.0)
         .bind(limit)
         .fetch_one(&mut *tx)
@@ -2370,6 +2464,41 @@ mod tests {
         assert_eq!(all, ["node:f#editor@user:e", "node:f#parent@node:q"]);
     }
 
+    /// Kimi's re-check 12 of TREE1-RELATED-MOVE-1: the later inner move is committed, but its
+    /// process stopped before it was tried. The late try of the outer move takes it into account,
+    /// also when it is after the rows of the pass; so does the late try of a grant.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_late_try_waits_for_moves_that_were_never_tried(pool: PgPool) {
+        for limit in [1, 100] {
+            let t = tenant(&pool).await;
+            let authz = Picky::default();
+            put(
+                &pool,
+                t,
+                &[parent("f", "p"), parent("x", "f"), viewer("q", "u")],
+            )
+            .await;
+            assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+            *authz.not.lock().unwrap() = Some(("node:f#".into(), Answer::Refuse));
+            put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
+            put(&pool, t, &[viewer("f", "v")]).await;
+            assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+            put(&pool, t, &[off(parent("x", "f")), parent("x", "r")]).await;
+            authz.heal();
+            for _ in 0..12 {
+                all_due(&pool, t).await;
+                apply_pending_within(&pool, &authz, limit, Duration::ZERO)
+                    .await
+                    .unwrap();
+                assert!(!sees(&authz.inner, "x", "u").await, "limit {limit}");
+                assert!(!sees(&authz.inner, "x", "v").await, "limit {limit}");
+            }
+            assert_eq!(pending_count(&pool).await.unwrap(), 0, "limit {limit}");
+            assert!(sees(&authz.inner, "f", "u").await);
+            assert!(sees(&authz.inner, "f", "v").await);
+        }
+    }
+
     /// Two moves that the engine refused, one node inside the other: they do not wait for each
     /// other after the repair.
     #[sqlx::test(migrations = "../../migrations")]
@@ -3062,7 +3191,7 @@ mod tests {
         let t = tenant(&pool).await;
         let authz = Picky::new("node:late", Answer::Refuse);
         let late = [viewer("late", "u"), viewer("late", "v")];
-        put(&pool, t, &late).await;
+        let first = put(&pool, t, &late).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
         let other = [viewer("other", "u"), viewer("late", "w"), late[0].clone()];
         let other = put(&pool, t, &other).await;
@@ -3076,7 +3205,11 @@ mod tests {
             .execute(&mut *busy)
             .await
             .unwrap();
-        assert_eq!(apply_pending(&pool, &authz, 1).await.unwrap(), 1);
+        assert!(
+            apply_after_commit(&pool, &authz, t, &[first])
+                .await
+                .is_some()
+        );
         assert!(sees(&authz.inner, "late", "v").await);
         assert!(
             !sees(&authz.inner, "late", "u").await,
@@ -3221,8 +3354,9 @@ mod tests {
         // "Away" keeps the order and the rows as they are.
         assert_eq!(pending_stats(&pool).await.unwrap().set_aside, 0);
         authz.heal();
-        assert_eq!(apply_pending(&pool, &authz, 3).await.unwrap(), 3);
-        assert_eq!(apply_pending(&pool, &authz, 3).await.unwrap(), 1);
+        // The bound is for the rows that were tried before (one here) and for the others.
+        assert_eq!(apply_pending(&pool, &authz, 2).await.unwrap(), 3);
+        assert_eq!(apply_pending(&pool, &authz, 2).await.unwrap(), 1);
     }
 
     /// One row with more updates than SpiceDB takes in one write, and with repeats (AUTHZ-1).

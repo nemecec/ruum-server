@@ -711,3 +711,70 @@ async fn the_repair_of_a_tombstone_brings_no_place_back(pool: PgPool) {
     assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
     assert!(tuples_of(&w, app, "parent").await.is_empty());
 }
+
+/// Kimi's re-check 12 of TREE1-MOVE-SHARE-1: `n` moved from `o` to `new`, but the engine refuses
+/// that. `o` is purged, and the folder above it moves to an open place. Postgres does not know any
+/// more that this has to do with `n`; nobody can share `n` by it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_above_a_purged_old_place_gives_no_share(pool: PgPool) {
+    use crate::authz::outbox;
+    let (w, gate, s) = postgres_world(&pool).await;
+    let (m, admin) = (w.user(w.member), w.user(w.owner));
+    let top = make(&s, &m, folder(w.root, "top")).await;
+    let new = make(&s, &m, folder(w.root, "new")).await;
+    let open = make(&s, &m, folder(w.root, "open")).await;
+    let r = make(&s, &m, folder(top, "r")).await;
+    let o = make(&s, &m, folder(r, "o")).await;
+    let n = make(&s, &m, folder(o, "n")).await;
+    let off = |node: NodeId| {
+        RelationshipUpdate::Touch(
+            format!("node:{node}#editors_share_off@user:*")
+                .parse()
+                .unwrap(),
+        )
+    };
+    w.authz.write(vec![off(top), off(new)]).await.unwrap();
+    w.grant(n, Role::Edit, w.viewer).await;
+    let shares = || async {
+        w.authz
+            .check(
+                &SubjectRef::object(ObjectRef::new("user", w.viewer.to_string())),
+                "share",
+                &ObjectRef::node(n),
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    assert!(!shares().await);
+    // The gate refuses every new place under `new`: only `n` gets one.
+    let word: &'static str = Box::leak(format!("parent@node:{new}").into_boxed_str());
+    *gate.refuse.lock().unwrap() = Some(word);
+    s.move_node(&m, n, to(new, None)).await.unwrap();
+    s.trash(&m, o, None).await.unwrap();
+    s.purge(&admin, o).await.unwrap();
+    assert!(!shares().await);
+    s.move_node(&m, r, to(open, None)).await.unwrap();
+    assert!(!shares().await);
+    for round in 0..6 {
+        if round == 2 {
+            *gate.refuse.lock().unwrap() = None;
+        }
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+            .await
+            .unwrap();
+        sqlx::query("update authz_outbox set retry_at = null where tenant_id = $1")
+            .bind(w.a.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        outbox::apply_pending(&pool, &*gate, 100).await.unwrap();
+        assert!(!shares().await, "round {round}");
+    }
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+    for (node, parent) in [(n, new), (r, open)] {
+        let place = tuples_of(&w, node, "parent").await;
+        assert_eq!(place, [tuples::node_parent(node, parent)]);
+    }
+}
