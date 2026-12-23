@@ -912,8 +912,11 @@ impl SandboxDirectory {
             }
             Err(e) => return Err(runtime(e)),
         }
+        if !inner.mark_active(&key, id).await? {
+            // Cleared or replaced since the slot was read.
+            return Ok(false);
+        }
         inner.adopt(&key, epoch, id, slot.secrets_rev, q.app_id);
-        inner.mark_active(&key).await;
         Ok(true)
     }
 
@@ -1263,11 +1266,12 @@ impl Inner {
         }
     }
 
-    /// Moves the running time of the key's slot on (card LIM-1), at most once per refresh in
-    /// this process. A store error is logged; the next request tries again.
-    async fn mark_active(&self, key: &Key) {
+    /// Moves the running time of the key's slot on for its instance `id` (card LIM-1), at most
+    /// once per refresh in this process. False when the slot names another instance or none. After
+    /// an error the next call tries again.
+    async fn mark_active(&self, key: &Key, id: InstanceId) -> Result<bool> {
         let Some(limit) = self.limit else {
-            return;
+            return Ok(true);
         };
         let now = tokio::time::Instant::now();
         {
@@ -1277,18 +1281,18 @@ impl Inner {
                 .marked
                 .is_some_and(|t| now.duration_since(t) < limit.refresh)
             {
-                return;
+                return Ok(true);
             }
             slot.marked = Some(now);
         }
-        if let Err(e) = self
+        let done = self
             .store
-            .mark_sandbox_active(key.0, key.1, record_env_of(key.2), limit.active_for)
-            .await
-        {
-            tracing::warn!(target: "ruum::apps", error = %e, "could not move the running time of a sandbox slot on");
+            .mark_sandbox_active(key.0, key.1, record_env_of(key.2), id.0, limit.active_for)
+            .await;
+        if !matches!(done, Ok(true)) {
             self.set_marked(key, None);
         }
+        done
     }
 
     /// Marks the key's instance `id` idle in the shared slot (card LIM-1): it scaled to zero,
@@ -1511,8 +1515,10 @@ impl Inner {
         if let Err(e) = self.driver.touch(q.tenant_id, st.id).await {
             tracing::debug!(target: "ruum::apps", code = e.code(), "a sandbox touch failed");
         }
-        self.mark_active(&(q.tenant_id, q.deployment_id, runtime_env(q.environment)))
-            .await;
+        let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        if let Err(e) = self.mark_active(&key, st.id).await {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not move the running time of a sandbox slot on");
+        }
         match (self.locator)(st) {
             Some(u) => UpstreamAnswer::Ready { url: u.url() },
             None => {
@@ -2100,6 +2106,8 @@ mod tests {
         failing_stops: Mutex<Vec<InstanceId>>,
         /// This instance reads as starting this many times more.
         starting: Mutex<Option<(InstanceId, u32)>>,
+        /// Happens right after the next touch (card LR-2: a change by another replica).
+        after_touch: Mutex<Option<BoxFuture<'static, ()>>>,
     }
 
     impl Counting {
@@ -2119,6 +2127,7 @@ mod tests {
                 silent_warming: std::sync::atomic::AtomicBool::new(false),
                 failing_stops: Mutex::new(Vec::new()),
                 starting: Mutex::new(None),
+                after_touch: Mutex::new(None),
             }
         }
 
@@ -2208,7 +2217,12 @@ mod tests {
             self.inner.instances_of(identity).await
         }
         async fn touch(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
-            self.inner.touch(t, i).await
+            self.inner.touch(t, i).await?;
+            let then = self.after_touch.lock().unwrap().take();
+            if let Some(then) = then {
+                then.await;
+            }
+            Ok(())
         }
         async fn wake(
             &self,
@@ -4551,6 +4565,26 @@ mod tests {
         assert!(d2.active(&qo).await.unwrap());
         assert_eq!(d2.instance_of(&qo), Some(third));
 
+        // Another replica clears the slot between the touch and the mark: the empty slot holds no
+        // place, and this replica does not keep the instance.
+        tokio::time::sleep(limit.refresh * 2).await;
+        let d3 = r.replica(1, idle).with_limit(limit);
+        let (store, tenant, dep) = (r.stores[0].clone(), r.tenant, other.id);
+        *r.driver.after_touch.lock().unwrap() = Some(Box::pin(async move {
+            store
+                .clear_sandbox_instance(tenant, dep, RecordEnv::Preview, third.0)
+                .await
+                .unwrap();
+        }));
+        assert!(!d3.active(&qo).await.unwrap());
+        assert_eq!(d3.instance_of(&qo), None);
+        let slot = r.stores[0]
+            .sandbox_slot(r.tenant, other.id, RecordEnv::Preview)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((slot.instance, slot.activity), (None, None));
+
         // The deployment serves no more (a newer version): no report keeps it.
         assert!(
             r.stores[0]
@@ -4574,6 +4608,40 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn an_active_connection_keeps_its_app_awake_in_postgres(pool: sqlx::PgPool) {
         an_active_connection_keeps_its_app_awake_across_replicas(pg_replicas(pool).await).await;
+    }
+
+    /// A report whose slot cannot be written fails (card LR-2), so the gateway sends it again; the
+    /// next one is not held back by the refresh time.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_report_that_cannot_be_recorded_fails(pool: sqlx::PgPool) {
+        let r = pg_replicas(pool.clone()).await;
+        let limit = SandboxLimit::new(10, Duration::from_secs(900));
+        let (d1, d2) = (
+            r.replica(0, None).with_limit(limit),
+            r.replica(1, None).with_limit(limit),
+        );
+        let q = query(&r.row().await, AppEnv::Preview);
+        d1.upstream(&q).await.unwrap();
+        for sql in [
+            "create function lr2_fault() returns trigger language plpgsql as \
+             $$ begin raise exception 'test fault'; end $$",
+            "create trigger lr2_fault before update on sandbox_slots \
+             for each row execute function lr2_fault()",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        assert!(d2.active(&q).await.is_err());
+        assert!(d2.active(&q).await.is_err());
+        // A request is answered all the same.
+        assert!(matches!(
+            d2.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        sqlx::query("drop trigger lr2_fault on sandbox_slots")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(d2.active(&q).await.unwrap());
     }
 
     /// Two replicas over Postgres, each with a connection pool of its own.

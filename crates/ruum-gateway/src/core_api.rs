@@ -26,7 +26,8 @@ pub const CHECK_TTL: Duration = Duration::from_secs(3);
 /// How long it keeps a refusal (a cookie or token that the core does not know).
 pub const REFUSAL_TTL: Duration = Duration::from_secs(1);
 /// How long a report of activity may take (card LR-2): less than the time between two reports.
-const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
+const ACTIVITY_TIMEOUT: Duration =
+    Duration::from_secs(ruum_core::identity::app_sign_in::wire::ACTIVITY_TIMEOUT_SECS);
 /// The most cached answers of each kind.
 pub const CACHE_MAX: usize = 50_000;
 

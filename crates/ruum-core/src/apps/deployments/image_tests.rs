@@ -129,10 +129,16 @@ impl World {
                 .await
                 .unwrap()
         );
-        store
-            .mark_sandbox_active(self.team.id, id, env, Duration::from_secs(600))
-            .await
-            .unwrap();
+        let marked = store
+            .mark_sandbox_active(
+                self.team.id,
+                id,
+                env,
+                claim.pending,
+                Duration::from_secs(600),
+            )
+            .await;
+        assert!(marked.unwrap());
     }
 
     /// The deployment's sandbox no longer counts as running.
