@@ -149,6 +149,16 @@ fn masked(v6: Ipv6Addr, bits: u32) -> [u8; 16] {
     (u128::from(v6) & mask).to_be_bytes()
 }
 
+/// A keyed hash of the whole address for `tenant`, in a domain of its own: what an anonymous
+/// visitor's page reference is bound to (`super::page_ref`).
+pub(super) fn exact_key(key: &[u8; 32], tenant: TenantId, addr: IpAddr) -> [u8; 32] {
+    let text = format!(
+        "ruum-gateway report page address v1\0{tenant}\0{}",
+        addr.to_canonical()
+    );
+    *blake3::keyed_hash(key, text.as_bytes()).as_bytes()
+}
+
 /// The key of `addr`'s bucket of `prefix` for `tenant`: a keyed hash, never the address.
 /// `None` for [`Prefix::Network`] of an IPv4 address.
 pub fn bucket_key(

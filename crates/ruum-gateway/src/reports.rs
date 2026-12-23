@@ -272,7 +272,7 @@ pub struct ReportLimits {
     /// Reports per tenant from anonymous visitors of its public apps.
     pub reports_per_tenant: u32,
     /// Handoffs per client address (an IPv4 address or an IPv6 `/64`) of anonymous visitors of
-    /// an app's tenant: a fresh page cookie gives no fresh allowance (backlog T-233).
+    /// an app's tenant: a fresh page gives no fresh allowance (backlog T-233).
     pub handoffs_per_address: u32,
     /// Handoffs per IPv6 `/48` of anonymous visitors of a tenant.
     pub handoffs_per_network: u32,
@@ -770,7 +770,7 @@ fn no_store(r: &mut Response) {
 pub const PAGE_REF_SECONDS: i64 = 300;
 
 /// What a page reference is bound to: the app, the deployment, and the app session or, without
-/// one, the client address (its keyed hash). So a link with the reference of another visitor names
+/// one, the whole client address (its keyed hash; not the `/64` that a bucket counts). So a link with the reference of another visitor names
 /// no page: nobody makes a report show records that are not the reporter's (an anonymous visitor
 /// at the same address is the limit of this). `None` without a session and an address.
 fn page_ref_bound(
@@ -783,8 +783,7 @@ fn page_ref_bound(
         Some(s) => ("session", credential_key(s)),
         None => {
             let key = tokens.report_address_key();
-            let host = address::bucket_key(&key, at.tenant, addr?, address::Prefix::Host)?;
-            ("address", host)
+            ("address", address::exact_key(&key, at.tenant, addr?))
         }
     };
     let who: String = who.iter().map(|b| format!("{b:02x}")).collect();
@@ -1805,6 +1804,14 @@ mod tests {
         ] {
             assert_eq!(open(&tokens, other, None, here, &anonymous, now), None);
         }
+        // Two devices of one IPv6 network (Kimi's re-check of the fixes, finding 2).
+        let (one, two) = (
+            "2001:db8:1:1::1".parse().ok(),
+            "2001:db8:1:1::2".parse().ok(),
+        );
+        let v6 = make(None, one).unwrap();
+        assert!(open(&tokens, site, None, one, &v6, now).is_some());
+        assert!(open(&tokens, site, None, two, &v6, now).is_none());
         // A signed-in visitor's holds for the app session, wherever the person is.
         let mine = make(Some("s1"), here).unwrap();
         assert!(open(&tokens, site, Some("s1"), there, &mine, now).is_some());

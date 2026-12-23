@@ -904,7 +904,7 @@
         "button:hover{background:#27272a}"
     );
     // A form that opens a window: the press gives the gateway the page's code in a body, never in
-    // an address, and only then the gateway sets a cookie (15 minutes) for the report.
+    // an address, and the window goes on with a sealed reference to the page. No cookie is set.
     var form = document.createElement("form");
     form.method = "post";
     form.action = REPORT;

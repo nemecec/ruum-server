@@ -1173,7 +1173,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
   5 minutes after the end of the trace's proof; at most 200,000 claims, 12,500 a tenant). A report
   uses only claimed traces, so a trace without an answer is left out. The first flush decides
   (about a second), not the first request. A tenant at its share lets go the claim that ends first
-  and takes none that ends then or before, so nobody claims again what it let go. The visit store has a pool of its own (one
+  and takes none that ends then or before, so nobody claims again what it let go. A shared trace of a gateway without the claims is left out. The visit store has a pool of its own (one
   connection, a 1 s wait; the integration's fix of Kimi's final re-check of run 39), so its
   flushes, sweeps and reads never take the report state's four connections; a gateway pod
   opens at most 13 connections (8 + 4 + 1). Still per replica: the trace check of the

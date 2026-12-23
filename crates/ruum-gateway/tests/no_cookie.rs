@@ -193,6 +193,10 @@ async fn a_report_has_the_records_of_the_page_whose_button_was_pressed() {
     let second = press_report(w.gateway, &host, "", from, &other, "").await;
     assert_eq!(records(&preview(&w, &host, &first, from).await), 2);
     assert_eq!(records(&preview(&w, &host, &second, from).await), 1);
+    let (one, two) = ("2001:db8:1:1::1", "2001:db8:1:1::2");
+    let v6 = press_report(w.gateway, &host, "", one, &mine, "").await;
+    assert_eq!(records(&preview(&w, &host, &v6, one).await), 2);
+    assert_eq!(records(&preview(&w, &host, &v6, two).await), 0, "one /64");
     // Without the press there is no page, so there are no records.
     assert_eq!(records(&preview(&w, &host, "", from).await), 0);
     // Nor with a changed or a doubled reference, or with a link that somebody else sent.
