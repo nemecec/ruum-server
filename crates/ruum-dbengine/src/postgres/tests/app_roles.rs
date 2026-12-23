@@ -2012,3 +2012,62 @@ async fn a_clock_that_goes_back_does_not_change_the_order_of_versions() {
     assert_eq!(four.role_name, two.role_name);
     assert!(logs_in(&engine, &three).await, "version 3 was cut off");
 }
+
+/// Card DB-RENEW (Kimi's independent review, finding 1): a drop of the database that failed
+/// leaves its mark on both roles. The holders and their order stay behind it: the next release
+/// takes the role of the oldest version, not of the one before it, and the older password ends
+/// soon. The mark still finds both roles once the database is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_drop_keeps_who_holds_the_passwords() {
+    use crate::postgres::app_roles::{drop_marked, mark_for_drop, second_name};
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    // The newer password is on the first role, the older one on the second.
+    let three = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let second = second_name(&role.role_name);
+    assert_eq!(
+        (&three.role_name, &two.role_name),
+        (&role.role_name, &second)
+    );
+    let name = f.db().engine_name.clone();
+    let both = [role.role_name.clone(), second.clone()];
+    // Twice: a retry that fails too.
+    for _ in 0..2 {
+        mark_for_drop(&engine, &name, &both).await.expect("mark");
+    }
+    engine.suspend_app_access(f.db()).await.unwrap();
+    engine.resume_app_access(f.db()).await.unwrap();
+    let mut held = login(&engine, &three, None).await.unwrap();
+    let v4 = Uuid::now_v7();
+    let four = creds_for(&engine, &role, v4, life).await;
+    assert_eq!(four.role_name, two.role_name);
+    assert!(
+        logs_in(&engine, &three).await,
+        "the version before was cut off"
+    );
+    assert_eq!(ok(&mut held, "SELECT 1").await, "1");
+    engine
+        .end_older_app_credentials(&role.role_ref().unwrap(), v4, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let short = "SELECT rolvaliduntil < now() + interval '2 minutes' FROM pg_roles WHERE rolname = current_user";
+    assert_eq!(ok(&mut held, short).await, "t");
+    close(held).await;
+    // The marks are still there, and do nothing while the database lives.
+    let mut admin = engine.admin().await.unwrap();
+    let marks = format!(
+        "SELECT count(*) FROM pg_roles WHERE rolname IN ('{}', '{second}')
+            AND shobj_description(oid, 'pg_authid') LIKE 'ruum: dropped with {name}; ruum: app of %'",
+        role.role_name
+    );
+    assert_eq!(psql(&mut admin, &marks).await.unwrap(), "2");
+    drop(admin);
+    drop_marked(&engine, &name).await.expect("the sweep");
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+    engine.drop_database(f.db()).await.expect("the next try");
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+}

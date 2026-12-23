@@ -123,6 +123,10 @@ pub(crate) const DROP_ATTEMPTS: usize = 5;
 /// the database. It is in the shared catalog, so it outlives the database and its meta data.
 const DROPPED_WITH: &str = "ruum: dropped with ";
 
+/// Between the mark of a dropped database and the comment that the role had before
+/// ([`marked`]). A database name (`d_` + hex) never holds it.
+const KEPT: &str = "; ";
+
 /// The text before the database name in the key of [`lifecycle_lock`].
 const LIFECYCLE_KEY: &str = "ruum lifecycle ";
 
@@ -267,6 +271,23 @@ fn role_comment(tag: &str, second: bool, hold: Option<(&str, i64)>) -> String {
     }
 }
 
+/// The mark of a dropped database in a role's comment (empty: none) and the rest of the comment.
+fn mark_of(comment: &str) -> (&str, &str) {
+    if !comment.starts_with(DROPPED_WITH) {
+        return ("", comment);
+    }
+    comment.split_once(KEPT).unwrap_or((comment, ""))
+}
+
+/// The comment `rest` behind the mark `mark` ([`mark_of`]). Both stay: after a drop that failed the
+/// database lives on, and its roles still need their tenant, holder and order.
+fn marked(mark: &str, rest: &str) -> String {
+    match mark {
+        "" => rest.to_string(),
+        mark => format!("{mark}{KEPT}{rest}"),
+    }
+}
+
 /// The neutral tag of the holder of a password (a hash, as [`tenant_tag`]).
 fn holder_tag(holder: Uuid) -> String {
     let digest = Sha256::digest(format!("ruum holder {holder}").as_bytes());
@@ -300,7 +321,9 @@ async fn tenant_used(conn: &mut PgConnection, tag: &str) -> Result<i64, EngineEr
         "select coalesce(sum(rolconnlimit), 0)::int8 from pg_catalog.pg_roles
           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
             and pg_catalog.split_part(
-                  pg_catalog.shobj_description(oid, 'pg_authid'), $2, 1) = $1",
+                  pg_catalog.regexp_replace(
+                    pg_catalog.shobj_description(oid, 'pg_authid'),
+                    '^ruum: dropped with [^;]*; ', ''), $2, 1) = $1",
     )
     .persistent(false)
     .bind(tag)
@@ -331,7 +354,7 @@ async fn budget(
         "select coalesce((select sum(rolconnlimit) from pg_catalog.pg_roles
                            where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
                              and coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), '')
-                                 !~ '^ruum: app of [0-9a-f]{16} second'), 0)::int8,
+                                 !~ '^(ruum: dropped with [^;]*; )?ruum: app of [0-9a-f]{16} second'), 0)::int8,
                 (select setting::int8 from pg_catalog.pg_settings where name = 'max_connections')",
     )
     .persistent(false)
@@ -1142,7 +1165,8 @@ async fn role_for(
 /// in one transaction; after a crash in between, the next start finds the role free and goes on.
 async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), EngineError> {
     let name = ident(&role.name);
-    let base = role.comment.split(HOLDER).next().unwrap_or_default();
+    let (mark, rest) = mark_of(&role.comment);
+    let base = rest.split(HOLDER).next().unwrap_or_default();
     let mut admin = engine.admin().await?;
     run(
         &mut admin,
@@ -1152,7 +1176,7 @@ async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), Eng
              alter role {name} nologin password null valid until '-infinity';\n\
              comment on role {name} is {};\n\
              commit",
-            literal(&format!("{base}{HOLDER}{NOBODY} 0"))
+            literal(&marked(mark, &format!("{base}{HOLDER}{NOBODY} 0")))
         ),
     )
     .await?;
@@ -1346,19 +1370,17 @@ async fn credentials_locked(
     .await
     .map_err(|e| internal("read the comment of an app role", e))?
     .get(0);
-    if !before.starts_with(DROPPED_WITH) {
-        let holder = holder.map(|(h, _)| holder_tag(h));
-        let issued = ((now.unix_timestamp_nanos() / 1000) as i64).max(newest.saturating_add(1));
-        let comment = role_comment(
-            &tenant_tag(tenant),
-            row.role_name != first.role_name,
-            holder.as_deref().map(|h| (h, issued)),
-        );
-        sql.push_str(&format!(
-            "comment on role {name} is {};\n",
-            literal(&comment)
-        ));
-    }
+    let holder = holder.map(|(h, _)| holder_tag(h));
+    let issued = ((now.unix_timestamp_nanos() / 1000) as i64).max(newest.saturating_add(1));
+    let comment = role_comment(
+        &tenant_tag(tenant),
+        row.role_name != first.role_name,
+        holder.as_deref().map(|h| (h, issued)),
+    );
+    sql.push_str(&format!(
+        "comment on role {name} is {};\n",
+        literal(&marked(mark_of(&before).0, &comment))
+    ));
     sql.push_str(&format!(
         "alter role {name} {login}password {pw} valid until {until};\ncommit;",
         login = if emptied { "login " } else { "" },
@@ -1906,18 +1928,22 @@ async fn before_drop_hook(engine: &PostgresEngine) -> Result<(), EngineError> {
 /// a retried `drop_database` still finds the roles after the database and its `ruum_meta.roles`
 /// are gone ([`drop_marked`]). Only `ruum_dbhost` (with `ADMIN` on the role) can set it. A
 /// mark stays when the drop fails: it does nothing while the database exists, and taking it off
-/// could erase the mark of another process's try that dropped the database.
+/// could erase the mark of another process's try that dropped the database. What the comment said
+/// before stays behind the mark ([`marked`]).
 pub(crate) async fn mark_for_drop(
     engine: &PostgresEngine,
     database: &str,
     names: &[String],
 ) -> Result<(), EngineError> {
-    let text = literal(&format!("{DROPPED_WITH}{database}"));
+    let mark = format!("{DROPPED_WITH}{database}");
     let mut sql = String::new();
-    for name in names {
-        if can_login(engine, name).await?.is_some() {
-            sql.push_str(&format!("comment on role {} is {text};\n", ident(name)));
-        }
+    for role in role_states(engine, names).await? {
+        let (_, rest) = mark_of(&role.comment);
+        sql.push_str(&format!(
+            "comment on role {} is {};\n",
+            ident(&role.name),
+            literal(&marked(&mark, rest))
+        ));
     }
     if sql.is_empty() {
         return Ok(());
@@ -1966,13 +1992,15 @@ pub(crate) async fn drop_marked(
     let names: Vec<String> = sqlx::query(
         "select r.rolname::text from pg_catalog.pg_roles r
           where r.rolname ~ '^r_[0-9a-f]{16}$'
-            and pg_catalog.shobj_description(r.oid, 'pg_authid') = $1
+            and pg_catalog.split_part(
+                  pg_catalog.shobj_description(r.oid, 'pg_authid'), $3, 1) = $1
             and not exists (select 1 from pg_catalog.pg_database where datname = $2)
           order by 1",
     )
     .persistent(false)
     .bind(format!("{DROPPED_WITH}{database}"))
     .bind(database)
+    .bind(KEPT)
     .fetch_all(&mut *admin)
     .await
     .map_err(|e| internal("read the marked app roles of a dropped database", e))?
@@ -2293,7 +2321,16 @@ mod tests {
             assert_eq!(base.ends_with(SECOND), second, "{c}");
         }
         assert_eq!(hold_of(&tag), None);
-        assert_eq!(hold_of(&format!("{DROPPED_WITH}d_0011")), None);
+        // The mark of a dropped database and the rest do not take each other's place.
+        let mark = format!("{DROPPED_WITH}d_0011");
+        assert_eq!(hold_of(&mark), None);
+        assert_eq!(mark_of(&mark), (mark.as_str(), ""));
+        let c = role_comment(&tag, true, Some((&holder, 42)));
+        assert_eq!(mark_of(&c), ("", c.as_str()));
+        assert_eq!(marked("", &c), c);
+        let both = marked(&mark, &c);
+        assert_eq!(mark_of(&both), (mark.as_str(), c.as_str()));
+        assert_eq!(hold_of(&both), Some((holder, 42)));
         let first = neutral_name("r_");
         let second = second_name(&first);
         assert!(second.len() == 18 && second.starts_with("r_"), "{second}");
