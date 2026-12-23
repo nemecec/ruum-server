@@ -76,7 +76,8 @@ fn role_relations((role, content): Access) -> Vec<&'static str> {
 }
 
 /// The tuples of a membership change from `old` to `new` (`None` = not a member): every
-/// relation of `old` that `new` does not have is deleted, every relation of `new` is written.
+/// relation of `old` that `new` does not have is deleted, every relation of `new` is written, also
+/// when `old` has it: the outbox relies on it (`authz::outbox`, `before_newer`).
 pub fn membership(
     t: TenantId,
     u: UserId,
@@ -95,6 +96,27 @@ pub fn membership(
         out.push(RelationshipUpdate::Touch(rel(tenant(t), r, user(u))));
     }
     out
+}
+
+/// Every relation that a membership can write on the tenant (`role_relations`).
+pub const MEMBER_RELATIONS: [&str; 7] = [
+    "owner",
+    "admin",
+    "member",
+    "guest",
+    "content_viewer",
+    "content_commenter",
+    "content_editor",
+];
+
+/// The tuples of a person who leaves the tenant: every relation that a membership can have goes,
+/// each named once, not only those of the role that the row had. A delete of a tuple that is not
+/// there changes nothing, and nothing of an earlier role can stay (card TREE-1, AUTHZ-3).
+pub fn removed(t: TenantId, u: UserId) -> Vec<RelationshipUpdate> {
+    MEMBER_RELATIONS
+        .iter()
+        .map(|r| RelationshipUpdate::Delete(rel(tenant(t), r, user(u))))
+        .collect()
 }
 
 /// The tuples of a new tenant with root folder `root`, made by `owner`.
@@ -227,6 +249,33 @@ mod tests {
             None,
         ));
         assert_eq!(n, vec![format!("-tenant:{t}#member@user:{u}")]);
+    }
+
+    /// A removal names every relation that any role writes, once.
+    #[test]
+    fn a_removal_deletes_the_relations_of_every_role() {
+        let (t, u) = (TenantId::new(), UserId::new());
+        let gone = names(&removed(t, u));
+        let once: std::collections::HashSet<_> = gone.iter().collect();
+        assert_eq!(once.len(), gone.len());
+        for role in [
+            MemberRole::Owner,
+            MemberRole::Admin,
+            MemberRole::Member,
+            MemberRole::Guest,
+        ] {
+            for content in [
+                None,
+                Some(Role::View),
+                Some(Role::Comment),
+                Some(Role::Edit),
+            ] {
+                for written in names(&membership(t, u, None, Some((role, content)))) {
+                    let delete = written.replacen('+', "-", 1);
+                    assert!(gone.contains(&delete), "{delete}");
+                }
+            }
+        }
     }
 
     /// The rebuild mapping of `schema.zed` (decision 0003-1): a content role below `manage` is

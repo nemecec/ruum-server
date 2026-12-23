@@ -245,7 +245,8 @@ pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: Use
 /// Each email grant gets `grant.removed` (the email grantee); then either it becomes a grant to
 /// the user (`grant.added`, same grant ID, a `share_index` row and the tuple), or, when the user
 /// already has a direct grant on that node, the email grant is deleted and the user's grant is
-/// raised to the higher of the two roles (`grant.updated` when it changes). Returns the tuples
+/// raised to the higher of the two roles (`grant.updated` when it changes). A grant on a node in
+/// the trash stays an email grant until the node is back. Returns the tuples
 /// to write and what was bound.
 pub(crate) async fn bind_email_grants(
     conn: &mut PgConnection,
@@ -255,13 +256,27 @@ pub(crate) async fn bind_email_grants(
 ) -> Result<(Vec<RelationshipUpdate>, Bound)> {
     let t = ctx.tenant;
     let mut tuples = Vec::new();
+    // Only on live nodes, which stay live until the commit: a purge must not miss a tuple that
+    // comes meanwhile (card TREE-1). A grant on a node in the trash binds at a later sign-in,
+    // when the node was restored. The nodes before the grants, as a new grant locks them.
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "select id from nodes where tenant_id = $1 and trashed_at is null and id in \
+         (select node_id from grants where tenant_id = $1 \
+          and grantee_kind = 'email' and lower(grantee_email) = lower($2)) \
+         order by id for share",
+    )
+    .bind(t)
+    .bind(email)
+    .fetch_all(&mut *conn)
+    .await?;
     let rows = sqlx::query(
         "select id, node_id, role::text as role, created_kind, created_by, created_obo \
-         from grants where tenant_id = $1 \
+         from grants where tenant_id = $1 and node_id = any($3) \
          and grantee_kind = 'email' and lower(grantee_email) = lower($2) order by id for update",
     )
     .bind(t)
     .bind(email)
+    .bind(&live)
     .fetch_all(&mut *conn)
     .await?;
     let mut bound = Bound::default();
@@ -989,13 +1004,17 @@ impl TenantStore for PgTenantStore {
         let caller = require_user_actor(ctx)?;
         let t = ctx.tenant;
         let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first, before any role is read, as in `update_member`: a role change, a
+        // second removal and a new agent of this person wait, so the owner count is right and no
+        // tuple of a newer role stays (card TREE-1: AUTHZ-3, AUTH-4).
+        hold::lock_for_count(&mut tx, t).await?;
         let caller_role = role_in(&mut tx, t, caller)
             .await?
             .ok_or_else(|| Error::not_found("tenant"))?;
         if caller != user {
             require_role(Some(caller_role), MemberRole::Admin)?;
         }
-        let (target_role, target_content) = access_in(&mut tx, t, user)
+        let (target_role, _) = access_in(&mut tx, t, user)
             .await?
             .ok_or_else(|| Error::not_found("member"))?;
         check_removal(
@@ -1006,7 +1025,7 @@ impl TenantStore for PgTenantStore {
             owner_count(&mut tx, t).await?,
         )?;
 
-        let mut tuples = relations::membership(t, user, Some((target_role, target_content)), None);
+        let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
         // before the membership goes: then the user is no longer visible here.
         sqlx::query(

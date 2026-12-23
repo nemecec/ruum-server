@@ -16,6 +16,7 @@
 //! Writes to the graph go through the outbox ([`outbox`]): the Postgres change and its
 //! relationship updates commit together, then the updates are applied to SpiceDB.
 
+pub mod batch;
 pub mod memory;
 pub mod outbox;
 pub mod schema;
@@ -149,11 +150,20 @@ pub struct Relationship {
 }
 
 /// A change to the relationship graph.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelationshipUpdate {
     /// Create or keep.
     Touch(Relationship),
     Delete(Relationship),
+}
+
+impl RelationshipUpdate {
+    /// The relationship that the update names.
+    pub fn relationship(&self) -> &Relationship {
+        match self {
+            RelationshipUpdate::Touch(r) | RelationshipUpdate::Delete(r) => r,
+        }
+    }
 }
 
 /// A consistency token (SpiceDB ZedToken). Store it with the write and pass it to later checks
@@ -265,6 +275,11 @@ pub trait Authz: Send + Sync {
         objects: &[ObjectRef],
     ) -> Result<Vec<bool>>;
 
+    /// Writes the updates; of two updates of one relationship the last one counts. The engine
+    /// takes any number of them: it sends more than [`batch::WRITE_PART`] in several requests,
+    /// in an order that never gives a right that neither the old nor the new state gives
+    /// ([`batch`]). So a long write is not atomic; a retry of the whole write is safe. A request
+    /// that the engine refuses and will refuse again is [`Error::EngineRefused`].
     async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken>;
 
     /// The relationships whose object matches. Used to list grants.
