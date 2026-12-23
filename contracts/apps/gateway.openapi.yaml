@@ -91,7 +91,7 @@ info:
     with a sealed reference to the page in the fragment of its address, and the report page gives
     it back to the handoff (`page`). So each window has the records of its own page. The
     reference holds for 5 minutes, for the same app, deployment and app session, or without a
-    session for the same client address. So a link with the reference of somebody else names no
+    session for the same client address (all of an IPv6 address). So a link with the reference of somebody else names no
     page.
 
     Which of the app's server records belong to a page: each proxied answer to a person carries
@@ -143,8 +143,8 @@ info:
     own switch hides the button only.
 
     The handoff: the report page sets a random state in its own cookie and navigates the window
-    to `/.ruum/v1/reports/handoff?state=...` on the app origin; the gateway (never the app)
-    checks the app session or the page's cookie and redirects back to `/report/callback?code=...&state=...`
+    to `/.ruum/v1/reports/handoff?state=...&page=...` on the app origin; the gateway (never the app)
+    checks the app session and the sealed reference to the page, and redirects back to `/report/callback?code=...&state=...`
     on the platform origin; the page redeems the code (`createReportSession`, once, within 60
     seconds, only with the matching state cookie).
 

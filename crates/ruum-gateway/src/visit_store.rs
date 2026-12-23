@@ -577,6 +577,10 @@ impl VisitStore for PgVisitStore {
 struct Wire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     t: Option<String>,
+    /// The trace was claimed before this entry was written ([`VisitStore::claim`]). A trace
+    /// without it (from a gateway before the claims) is left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    c: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     r: Option<RecordId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,6 +618,7 @@ fn encode(entry: &VisitEntry) -> (TenantId, EntryKind, String) {
         ),
     };
     let wire = Wire {
+        c: t.is_some(),
         t,
         r,
         s: session.map(|h| hex(&h)),
@@ -637,7 +642,7 @@ fn decode(tenant: TenantId, kind: EntryKind, text: &str) -> Option<VisitEntry> {
     };
     match (kind, w.t, w.r) {
         (EntryKind::Trace, Some(trace_id), None)
-            if ruum_core::telemetry::is_trace_id(&trace_id) =>
+            if w.c && ruum_core::telemetry::is_trace_id(&trace_id) =>
         {
             Some(VisitEntry::Trace(VisitTrace {
                 trace_id,
@@ -1296,6 +1301,10 @@ mod tests {
         assert_eq!((tenant, kind), (s.tenant, EntryKind::Trace));
         assert_eq!(decode(s.tenant, EntryKind::Trace, &text), Some(t));
         assert_eq!(decode(s.tenant, EntryKind::Record, &text), None);
+        // The entry of a gateway that claims nothing (Kimi's re-check of the fixes, finding 1).
+        let unclaimed = text.replace("\"c\":true,", "");
+        assert_ne!(unclaimed, text);
+        assert_eq!(decode(s.tenant, EntryKind::Trace, &unclaimed), None);
         // A trace ID that is not one is left out.
         let bad = text.replace(&format!("{:032x}", 9), "not-a-trace");
         assert_eq!(decode(s.tenant, EntryKind::Trace, &bad), None);
