@@ -870,8 +870,8 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
   shared slot). When the bindings cannot be read, nothing is woken and the answer is `starting`.
 - **Running:** the sweep replaces it at an age between 20 and 23 hours. The age is fixed for each
   instance, so apps that started together are not all replaced together; at most 10 in one sweep of one
-  replica. A request that finds an instance older than 23 hours replaces it too (while the runtime
-  cannot stop it, no request goes to it). The old instance stops first (its requests have the stop
+  replica, those that it tried a short time ago last, so instances that cannot be stopped do not hold up others. A request that finds an instance older than 23 hours replaces it too (while the runtime
+  cannot stop it, no request goes to it), also when it waited for a start or a wake of that instance. The old instance stops first (its requests have the stop
   time to end), then the new one starts at once; the gateway holds new requests meanwhile. Open
   WebSockets close, and clients connect again.
 - The claim of the slot names the old instance, so several replicas make one new instance.
@@ -892,7 +892,9 @@ for both. One that names the second does not hold for the first, and `current_us
 role is not counted in the connection budget: for the time of a release a binding can hold twice its
 connection limit. A server of the release before knows none of this: during the rolling deploy that
 brings it, a start by an old server still sets the password of the first role, and an old server still
-wakes an old instance. So it goes live before the first app with a database does.
+wakes an old instance. A rollback to that release has the same problem, and its end of a binding leaves
+one of the two roles. So this goes live before the first app with a database does, and no rollback goes
+behind it after that.
 
 **Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
