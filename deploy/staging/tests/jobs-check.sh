@@ -211,6 +211,10 @@ reset; stopped; sent $((DUE + 4)) $S $DUE $R2; printf '%s trashed\n' $X >"$F/sto
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was stopped or started again' "an app that is started again meanwhile makes the check incomplete, never passed (Kimi review 8)"
 reset; printf '%s trashed\n' $X >"$F/stopped-next"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was stopped or started again' "so does an app that is stopped meanwhile"
+# Kimi review 10 of JOBS-1: every stopped app counts, however many there are.
+reset; for i in $(seq 1 30); do printf '55555555-5555-7555-8555-0000000000%02d suspended\n' "$i"; done >"$F/stopped"; sent $((DUE + 4)) 55555555-5555-7555-8555-000000000030 $DUE $R2; run
+want 1 'jobs-check: FAILED' 'the suspended app 55555555-5555-7555-8555-000000000030 got a run' "a run of the 30th stopped app fails"
+! grep -F "(n.trashed_at is not null or t.state = 'suspended')" "$F/calls" | grep -qi ' limit ' && ok "the query of the stopped apps has no limit" || bad "the query of the stopped apps cuts the list"
 reset; stopped; sent $((DUE + 4)) $X $DUE $R2; run
 want 1 'jobs-check: FAILED' "the trashed app $X got a run" "a started run of a trashed app fails, also when it has ended"
 
