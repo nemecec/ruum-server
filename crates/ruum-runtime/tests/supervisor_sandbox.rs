@@ -124,6 +124,7 @@ fn the_supervisor_holds_as_pid1_of_a_sandbox() {
         token_poll_secs: None,
         token_key: None,
         app_jwks: None,
+        visitor_env: Vec::new(),
     })
     .unwrap();
     let name = format!("ruum-sup-pid1-{}", uuid::Uuid::now_v7().simple());

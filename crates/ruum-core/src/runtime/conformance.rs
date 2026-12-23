@@ -845,20 +845,22 @@ async fn invalid_spec_refused(c: &Ctx<'_>) -> CaseResult {
         "invalid_spec",
         "a NUL byte in an environment value",
     )?;
-    let mut key_file = base.clone();
-    key_file.env = vec![EnvVar::plain(APP_JWKS_FILE_ENV, "/tmp/mine")];
-    expect_err(
-        c.driver.start(key_file).await,
-        "invalid_spec",
-        "a spec that sets RUUM_APP_JWKS_FILE",
-    )?;
-    let mut token_file = base;
-    token_file.env = vec![EnvVar::plain(TOKEN_FILE_ENV, "/tmp/mine")];
-    expect_err(
-        c.driver.start(token_file).await,
-        "invalid_spec",
-        "a spec that sets RUUM_TOKEN_FILE",
-    )
+    // What only the platform sets, as a plain value and as a secret.
+    for name in PLATFORM_ENV {
+        for var in [
+            EnvVar::plain(name, "mine"),
+            EnvVar::secret(name, SecretValue::new("mine")),
+        ] {
+            let mut spec = base.clone();
+            spec.env = vec![var];
+            expect_err(
+                c.driver.start(spec).await,
+                "invalid_spec",
+                &format!("a spec that sets {name}"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// An OCI image that is not in the registry is refused.

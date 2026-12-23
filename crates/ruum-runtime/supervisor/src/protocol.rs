@@ -116,6 +116,12 @@ pub struct Launch {
     /// variable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_jwks: Option<String>,
+    /// What the app must find in a visitor's token (Kubernetes; card APP-ENV): the platform's
+    /// variables (name, value) for this run, over every other one. Public, so they are not
+    /// redacted: a redacted `live` would spoil the app's logs. Empty from a server of an earlier
+    /// release; a supervisor of an earlier release leaves them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visitor_env: Vec<(String, String)>,
 }
 
 impl fmt::Debug for Launch {
@@ -237,6 +243,12 @@ impl Launch {
             }
             value_ok(value)?;
         }
+        for (name, value) in &self.visitor_env {
+            if !env_name_ok(name) {
+                return Err("a platform variable's name is not [A-Za-z_][A-Za-z0-9_]*".to_owned());
+            }
+            value_ok(value)?;
+        }
         for v in self.redact.iter().chain(self.token.iter()) {
             value_ok(v)?;
         }
@@ -307,6 +319,7 @@ mod tests {
             token_poll_secs: None,
             token_key: Some("ab".repeat(32)),
             app_jwks: None,
+            visitor_env: vec![("VISITOR_ENV".into(), "live".into())],
         }
     }
 
@@ -367,6 +380,11 @@ mod tests {
         let mut l = launch();
         l.argv.push("a\0b".into());
         assert!(l.check().is_err());
+        for bad in [("1BAD", "x"), ("A", "x\0y")] {
+            let mut l = launch();
+            l.visitor_env = vec![(bad.0.into(), bad.1.into())];
+            assert!(l.check().is_err(), "a bad platform variable");
+        }
         for bad in [String::new(), "x".repeat(MAX_APP_JWKS_BYTES + 1)] {
             let mut l = launch();
             l.app_jwks = Some(bad);
@@ -402,12 +420,13 @@ mod tests {
             token_poll_secs: None,
             token_key: None,
             app_jwks: Some("x".repeat(MAX_APP_JWKS_BYTES)),
+            visitor_env: Vec::new(),
         };
         assert_eq!(l.check(), Ok(()));
     }
 
     #[test]
-    fn values_cover_env_redact_and_token() {
+    fn values_cover_env_redact_and_token_and_no_platform_value() {
         let v = launch().values();
         assert_eq!(v, vec!["old", "s3cr3t", "tok"]);
     }

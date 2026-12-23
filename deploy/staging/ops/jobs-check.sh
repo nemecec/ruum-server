@@ -256,7 +256,7 @@ else
   pass "the due time $due (seconds since 1970) of the job started one run, in one runtime API pod"
   got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
   [[ "$got" == 1 ]] && pass "the app got this run once" ||
-    fail "the app got the run of the due time $due $got times in the $WATCH seconds after it, want once"
+    fail "the app got the run of the due time $due $got times in the $WATCH seconds after it, want once (an app that refuses its own job: a sandbox that a release before card APP-ENV started has no RUUM_AUDIENCE; README \"Scheduled jobs on staging\")"
 fi
 if ! row="$(next_due)"; then
   unread "could not read the queue of jobs: $(kread_err)"

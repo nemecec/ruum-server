@@ -645,7 +645,14 @@ pub fn supervise(
     if let Some(p) = &app_jwks_path {
         cmd.env(APP_JWKS_ENV, p);
     }
+    // The platform's own variables last: no value of the app replaces them (card APP-ENV).
     cmd.envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .envs(
+            launch
+                .visitor_env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -807,6 +814,7 @@ mod tests {
             token_poll_secs: None,
             token_key: None,
             app_jwks: None,
+            visitor_env: Vec::new(),
         }
     }
 
@@ -851,6 +859,22 @@ mod tests {
         assert!(out.contains("plain-visible"), "{out:?}");
         assert!(err.contains("token=<hidden secret>"), "{err:?}");
         assert!(out.contains("new=<hidden secret>"), "{out:?}");
+    }
+
+    /// Card APP-ENV: the platform's variables win over a value of the app with the same name, and
+    /// their public values stay readable in the log.
+    #[test]
+    fn the_platforms_variables_win_and_are_not_redacted() {
+        let d = tmp("visitor-env");
+        let mut l = launch(
+            "echo \"env=$VISITOR other=$OTHER\"; echo it is live",
+            &[("VISITOR", "of-the-app"), ("OTHER", "s3cr3t")],
+        );
+        l.visitor_env = vec![("VISITOR".into(), "live".into())];
+        let (code, out, _) = run(l, &d.join("none"));
+        assert_eq!(code, 0);
+        assert!(out.contains("env=live other=<hidden secret>"), "{out:?}");
+        assert!(out.contains("it is live"), "{out:?}");
     }
 
     #[test]

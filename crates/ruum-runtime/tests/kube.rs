@@ -3969,7 +3969,7 @@ async fn a_sandbox_gets_the_app_token_keys_and_their_rotation() {
         Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
     let d = w.driver_with(w.cfg.clone(), shared.clone());
     let (old, new) = (Ed25519Key::generate(), Ed25519Key::generate());
-    let keys = Arc::new(AppKeys::new(&[old.jwks()]).unwrap());
+    let keys = Arc::new(AppKeys::new("https://ruum.test", &[old.jwks()]).unwrap());
     assert!(d.set_app_keys(keys.clone()));
     assert!(!d.set_app_keys(keys.clone()), "once per driver");
     w.fake.skip_launch_once.store(true, Ordering::SeqCst);
@@ -4000,6 +4000,70 @@ async fn a_sandbox_gets_the_app_token_keys_and_their_rotation() {
     assert_eq!(ask(&bare).await, None);
     let sample = ruum_runtime::kube::sample_pod(&w.cfg).to_string();
     assert!(!sample.contains("APP_JWKS"));
+}
+
+/// Card APP-ENV: the launch answer says which visitor token the run accepts (its issuer, audience and
+/// environment), for the live app and a preview, not as a value to redact. An instance that was
+/// started without them (by the release before) gets them at its wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_names_the_visitor_tokens_the_run_accepts() {
+    use ruum_core::runtime::AppKeys;
+    use ruum_supervisor::protocol::Launch;
+    let w = world(false).await;
+    let shared: Arc<dyn ruum_runtime::kube::ledger::SealLedger> =
+        Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new());
+    let launch = async |d: &KubeDriver, id, run| {
+        let pod = ruum_runtime::kube::pod_name(id, run);
+        wait_pod_ip(&w, &pod).await;
+        let (tok, ip) = w.pod_token(&pod);
+        let raw = launch_when_ready(d, &tok, ip).await.expect("the launch");
+        serde_json::from_slice::<Launch>(&raw).unwrap()
+    };
+    let want = |id: &WorkloadIdentity| {
+        let (aud, env) = match id.environment {
+            Environment::Live => (format!("app:{}", id.app.0), "live"),
+            Environment::Preview => (
+                format!("app:{}/preview/{}", id.app.0, id.deployment),
+                "preview",
+            ),
+        };
+        vec![
+            ("RUUM_ISSUER".to_owned(), "https://ruum.test".to_owned()),
+            ("RUUM_AUDIENCE".to_owned(), aud),
+            ("RUUM_ENV".to_owned(), env.to_owned()),
+        ]
+    };
+    let new_release = || {
+        let key = ruum_core::apps::workload_tokens::Ed25519Key::generate();
+        let d = w.driver_with(w.cfg.clone(), shared.clone());
+        let keys = AppKeys::new("https://ruum.test/", &[key.jwks()]).unwrap();
+        assert!(d.set_app_keys(Arc::new(keys)));
+        d
+    };
+
+    // The release before: no names in the launch.
+    let old = w.driver(Arc::new(MemoryUsage::new()));
+    let id = identity();
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let spec = w.service(id, Some(Duration::from_secs(1)));
+    let s = old.start(spec).await.unwrap();
+    assert!(launch(&old, s.id, 1).await.visitor_env.is_empty());
+    wait_state(&old, id.tenant, s.id, |x| *x == InstanceState::ScaledToZero).await;
+    drop(old);
+    let d = new_release();
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    d.wake(id.tenant, s.id).await.unwrap();
+    let woken = launch(&d, s.id, 2).await;
+    assert_eq!(woken.visitor_env, want(&id));
+    assert!(!woken.values().iter().any(|v| v == "live"));
+
+    let preview = WorkloadIdentity {
+        environment: Environment::Preview,
+        ..id
+    };
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(preview, None)).await.unwrap();
+    assert_eq!(launch(&d, s.id, 1).await.visitor_env, want(&preview));
 }
 
 /// RUNTIME-3: the caller of a launch goes away while the record write waits, and the write then

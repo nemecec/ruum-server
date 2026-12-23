@@ -1596,6 +1596,17 @@ impl Inner {
         self.app_keys.get().map(|k| k.text().to_string())
     }
 
+    /// What a visitor's token must hold for a run of `id` (card APP-ENV). In the launch answer and
+    /// not in the pod or the record, so a wake of an instance of any release gets it.
+    fn visitor_env(&self, id: &WorkloadIdentity) -> Vec<(String, String)> {
+        self.app_keys
+            .get()
+            .iter()
+            .flat_map(|k| k.visitor_env(id))
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    }
+
     fn status_of(&self, rec: &Record, health: Health) -> InstanceStatus {
         InstanceStatus {
             id: rec.instance,
@@ -3926,6 +3937,7 @@ impl Inner {
                         token_poll_secs: Some(TOKEN_POLL_SECS),
                         token_key: Some(key),
                         app_jwks: self.app_jwks(),
+                        visitor_env: self.visitor_env(&rec.identity),
                     };
                     return serde_json::to_vec(&answer).map_err(|_| LaunchRefusal::NotReady);
                 }
@@ -4464,6 +4476,7 @@ impl RuntimeDriver for KubeDriver {
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: Some("0".repeat(TOKEN_KEY_LEN)),
             app_jwks: inner.app_jwks(),
+            visitor_env: inner.visitor_env(&spec.identity),
         }
         .check()
         .map_err(|why| RuntimeError::invalid("spec", why))?;
@@ -5354,6 +5367,7 @@ mod tests {
             token_poll_secs: Some(TOKEN_POLL_SECS),
             token_key: None,
             app_jwks: None,
+            visitor_env: Vec::new(),
         }
     }
 

@@ -62,7 +62,8 @@
 //! A driver with [`AppKeys`] puts the gateway's public app-token key set into each sandbox as the
 //! file [`APP_JWKS_FILE`], sets [`APP_JWKS_FILE_ENV`] and writes the file again when the set
 //! changes ([`app_keys`], card APP-KEYS), so an app checks its visitor without a network path to
-//! the platform.
+//! the platform. With them the driver sets what the app must find in a visitor's token
+//! ([`AppKeys::visitor_env`]: the issuer, the audience and the environment; card APP-ENV).
 //!
 //! # Logs and privacy
 //!
@@ -91,7 +92,7 @@ pub mod run_tokens;
 #[cfg(test)]
 mod tests;
 
-pub use app_keys::{APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys};
+pub use app_keys::{APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys, PLATFORM_ENV};
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
 pub use images::{ImageRegistry, ImageRepo, StoredImage};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
@@ -587,7 +588,7 @@ impl WorkloadSpec {
                     format!("{} is set twice", var.name),
                 ));
             }
-            if var.name == TOKEN_FILE_ENV || var.name == APP_JWKS_FILE_ENV {
+            if PLATFORM_ENV.contains(&var.name.as_str()) {
                 return Err(RuntimeError::invalid(
                     "env",
                     format!("{} is set by the platform", var.name),

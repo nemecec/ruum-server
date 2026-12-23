@@ -199,6 +199,7 @@ fn an_app_cannot_grow_a_file_of_the_host_past_its_limit() {
         token_poll_secs: None,
         token_key: None,
         app_jwks: None,
+        visitor_env: Vec::new(),
     })
     .unwrap();
     let mount = format!(

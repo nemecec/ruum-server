@@ -35,6 +35,9 @@ info:
     fetch `<RUUM_ISSUER>/.well-known/app-jwks.json` over HTTPS if it has a route to it (the SDK
     tries this). Without any key set, refuse every visitor. A manifest cannot set the variable.
 
+    With the key set, the runtime sets `RUUM_ISSUER`, `RUUM_AUDIENCE` and `RUUM_ENV` for each run: the
+    `iss`, `aud` and `env` that the token must have. A manifest cannot set them either.
+
     ## What the token allows
     Only what the app's bindings allow, as the `app` principal (design 9.4). Acting for a user
     needs the token exchange below; then the effective right is the user's right intersected

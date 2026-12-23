@@ -30,6 +30,9 @@
 #    release started may have no file: its supervisor image is not the live server's, and the line
 #    is BLOCKED, not a FAIL (the next start of the app gets the file). Only a file that is really
 #    absent counts so: a published set or a file that is not a set of public keys is a FAIL.
+#    And the settings of the visitor check (card APP-ENV): a process of that sandbox must have
+#    RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV, each with a value. Only these names are printed, never a
+#    value. A sandbox of an earlier release without them is BLOCKED too.
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
 #    stored), sent from another pod of the sandbox shape in ruum-apps (a stand-in that the
 #    driver never started, from the app's own image) must answer 401, and the runtime API must
@@ -290,6 +293,17 @@ has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
 # write any text into its file.
 NO_KEY_FILE=44
 JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else exit $NO_KEY_FILE; fi"
+# Whether an earlier release started the sandbox: its supervisor image is not the live server's. Exit 0
+# yes, 1 no, 2 when it cannot be read (an ERROR line is printed).
+older_sandbox() {
+  local live_sup pod_sup
+  live_sup="$(envof ruum-server server RUUM_KUBE_SUPERVISOR_IMAGE)"
+  if ! pod_sup="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.initContainers[?(@.name=="ruum-supervisor")].image}')"; then
+    unread "could not read the supervisor image of the sandbox $pod: $(kread_err)"
+    return 2
+  fi
+  [[ -n "$live_sup" && "$pod_sup" != "$live_sup" ]]
+}
 kids_of() { awk '{ printf "%s%s", (NR > 1 ? "," : ""), $1 }' <<<"$1"; }
 deadline=$(( $(date +%s) + KEYS_WAIT ))
 while :; do
@@ -323,15 +337,32 @@ case "$keys_state" in
   private) fail "the app-token key file of the sandbox $pod has a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
   other) fail "the sandbox $pod has the app-token keys $(kids_of "$have"), want the published $(kids_of "$want"), also after $KEYS_WAIT s: its app refuses visitors after a key rotation" ;;
   none)
-    live_sup="$(envof ruum-server server RUUM_KUBE_SUPERVISOR_IMAGE)"
-    if ! pod_sup="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.initContainers[?(@.name=="ruum-supervisor")].image}')"; then
-      unread "could not read the supervisor image of the sandbox $pod: $(kread_err)"
-    elif [[ -n "$live_sup" && "$pod_sup" != "$live_sup" ]]; then
+    if older_sandbox; then
       blocked "the app-token keys: an earlier release started the sandbox $pod (another supervisor image), so it has no key file; the next start of the app gets it"
-    else
+    elif [[ $? == 1 ]]; then
       fail "the sandbox $pod has no app-token key file (/var/run/ruum/app-jwks.json): its app cannot check a visitor"
     fi ;;
 esac
+
+# The settings of the visitor check (card APP-ENV). The supervisor gives them to the app's process, not
+# to the container, so the environment of a kubectl exec has none: the script looks at every process
+# whose environment it can read and answers the names of the one that has the most.
+JS_ENV='const fs=require("fs"),want=["RUUM_ISSUER","RUUM_AUDIENCE","RUUM_ENV"];let best=[];
+for(const p of fs.readdirSync("/proc")){if(!/^[0-9]+$/.test(p))continue;let e="";try{e=fs.readFileSync("/proc/"+p+"/environ","utf8")}catch(x){continue}
+const v=e.split("\0"),has=want.filter(n=>v.some(s=>s.startsWith(n+"=")&&s.length>n.length+1));if(has.length>best.length)best=has}
+console.log("visitor-env "+want.filter(n=>!best.includes(n)).join(","));'
+missing="$(in_sandbox node -e "$JS_ENV")"
+if [[ "$missing" == "visitor-env " || "$missing" == "visitor-env" ]]; then
+  pass "the app in the sandbox $pod has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV"
+elif net_error "$missing"; then
+  unread "could not look for the settings of the visitor check through kubectl exec in $pod: $missing"
+elif [[ ! "$missing" =~ ^visitor-env\ [A-Z_,]+$ ]]; then
+  fail "the settings of the visitor check could not be read in the sandbox $pod"
+elif older_sandbox; then
+  blocked "the settings of the visitor check: an earlier release started the sandbox $pod (another supervisor image), so its app has no ${missing#* }; the next start of the app gets them"
+elif [[ $? == 1 ]]; then
+  fail "the app in the sandbox $pod has no ${missing#* }: it refuses every visitor, job and app call"
+fi
 
 # 3./4. The copied token from a stand-in of the sandbox shape (the admission rules of ruum-apps:
 # gVisor, ruum-sandbox, the supervisor init container that mounts only ruum-bin, the one
