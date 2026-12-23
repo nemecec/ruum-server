@@ -42,7 +42,10 @@
 //! Each password belongs to the deployment that starts. Two versions of an app that run at the
 //! same time, for a short time after a release, have a password each
 //! ([`AppRoles::issue_credentials_for`]); once the new version has its own and is the live one,
-//! the password of the older one works for [`OLD_VERSION_KEEPS`] at most.
+//! the password of the older one works for [`OLD_VERSION_KEEPS`] at most (a start that cannot
+//! see to that fails and is tried again). A start asks once more whether its deployment may run
+//! while the engine lets no other password of the binding out ([`StillRuns`]), so a late start of
+//! a replaced version takes no password from anybody.
 //!
 //! No answer, journal entry, audit entry, stage message, log line or `Debug` output holds it.
 //!
@@ -85,7 +88,7 @@ use crate::ids::{NodeId, PrincipalId, TenantId, UserId};
 use crate::nodes::{NodeStore, OnConflict};
 use crate::providers::{DataCopy, ProviderState};
 use crate::runtime::{EnvValue, EnvVar, SecretValue};
-use ruum_dbengine::{EngineKind, RoleKind};
+use ruum_dbengine::{EngineKind, Fence, RoleKind};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -827,6 +830,12 @@ impl AppService {
         let db = self.db();
         let mut env: BTreeMap<String, EnvValue> = BTreeMap::new();
         let mut issued: Vec<(Uuid, RoleKind)> = Vec::new();
+        let fence = StillRuns {
+            store: &*d.store,
+            tenant,
+            app,
+            deployment,
+        };
         for b in &rows {
             let name = format!("RUUM_BINDING_{}", b.name.to_ascii_uppercase());
             if env.contains_key(&name) {
@@ -867,6 +876,7 @@ impl AppService {
                     b.id,
                     role_kind(role),
                     deployment,
+                    &fence,
                     db.credential_lifetime,
                 )
                 .await?;
@@ -891,20 +901,45 @@ impl AppService {
             // of a release that came after this read is newer than ours and stays whole.
             for (binding, kind) in issued {
                 let Some(db) = &db else { break };
-                if let Err(e) = db
-                    .roles
+                db.roles
                     .end_older_credentials(tenant, binding, kind, deployment, OLD_VERSION_KEEPS)
-                    .await
-                {
-                    tracing::warn!(%tenant, %binding, error = %e,
-                        "the database password of an older version keeps its own end");
-                }
+                    .await?;
             }
         }
         Ok(env
             .into_iter()
             .map(|(name, value)| EnvVar { name, value })
             .collect())
+    }
+}
+
+/// Whether a deployment may still get a password: the live one, or a preview that runs. A store
+/// that does not answer says no.
+struct StillRuns<'a> {
+    store: &'a dyn AppStore,
+    tenant: TenantId,
+    app: NodeId,
+    deployment: Uuid,
+}
+
+#[async_trait::async_trait]
+impl Fence for StillRuns<'_> {
+    async fn holds(&self) -> bool {
+        use super::super::store::DeploymentState as S;
+        let dep = self
+            .store
+            .get_deployment(self.tenant, self.app, self.deployment)
+            .await;
+        match dep {
+            Ok(Some(d)) if d.environment == Environment::Live => {
+                match self.store.get_app(self.tenant, self.app).await {
+                    Ok(Some(a)) => a.live_deployment_id == Some(self.deployment),
+                    _ => false,
+                }
+            }
+            Ok(Some(d)) => matches!(d.state, S::Pending | S::Running | S::Ready),
+            _ => false,
+        }
     }
 }
 
