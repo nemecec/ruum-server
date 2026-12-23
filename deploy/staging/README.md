@@ -723,9 +723,9 @@ second volume and more memory than the nodes have: while stg-3 is down, the data
 
 ### Turning it on (the orchestrator, after the owner's yes to the volume)
 
-1. A release that contains this code is live, with `DATA_CLUSTER=off` (the platform step checks it): a rollback from
-   the release that turns it on then goes to a server that knows the pooler. While it is on, do not go
-   back further than that (`--rollback-older`): an older server starts no app that has a database. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
+1. The live release and the one before it contain this code, with `DATA_CLUSTER=off`. The platform step checks it by
+   a label of the images: a rollback then always goes to a server that knows the pooler. While it is on, do
+   not go back further (`--rollback-older`): an older server starts no app that has a database. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
    person makes the package public once (like the other images).
 2. `deploy/staging/secrets-init.sh` (it makes `STG_PG_DATA_DBHOST_PASSWORD` and `STG_PG_DATA_POOLER_PASSWORD`).
 3. In a commit on main: `DATA_CLUSTER=on` and `DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data@sha256:...`.

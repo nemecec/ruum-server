@@ -24,7 +24,7 @@ data_cluster_on() {
 
 # data_cluster_check: before anything changes: the settings, the secrets, the image, the disk.
 data_cluster_check() {
-  local n ip vol live
+  local n ip vol
   data_cluster_on || return 0
   [[ "${DATA_POSTGRES_IMAGE:-}" =~ $RUUM_DATA_IMAGE_RE ]] ||
     die "DATA_CLUSTER is on, but DATA_POSTGRES_IMAGE of versions.env is no image of images.yml by digest (README \"The data cluster\")"
@@ -33,17 +33,35 @@ data_cluster_check() {
   for n in STG_PG_DATA_DBHOST_PASSWORD STG_PG_DATA_POOLER_PASSWORD; do
     [[ "${!n:-}" =~ ^[A-Za-z0-9]{32,}$ ]] || die "$n is missing or no 32 letters and digits (deploy/staging/secrets-init.sh makes it, secrets-push.sh sends it)"
   done
-  # The release before the one that turns the databases on must know the pooler: it is where a rollback
-  # goes (design 12.7), and an older server starts no app that has a database.
-  live="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" || die "cannot read the live release (deployment ruum/ruum-server)"
-  [[ -z "$live" ]] || printf '%s' "$live" | jq -e 'any(.spec.template.spec.volumes[]?; .name == "data-ca")' >/dev/null ||
-    die "the live release is from before card DATA-STG: release that code with DATA_CLUSTER=off first, then turn it on (README \"The data cluster\")"
+  data_cluster_releases
   # The volume of its own: without it the path would be on the disk of the platform, or missing.
   ip="$(k get node "$DATA_NODE" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')" || die "cannot read the node $DATA_NODE (DATA_NODE of versions.env)"
   vol="$(talosctl -n "$ip" get volumestatus u-ruum-data -o json </dev/null 2>/dev/null | jq -r '"\(.spec.phase) \(.spec.location)"')" || vol=""
   [[ "$vol" =~ ^ready\ /dev/[a-z0-9]+$ && "$vol" != *" /dev/sda"* ]] ||
     die "the node $DATA_NODE has no volume of its own for the data cluster (Talos: '${vol:-nothing}'): up.sh --apply makes it when DATA_CLUSTER is on (README \"The data cluster\")"
   log "data cluster: $DATA_POSTGRES_IMAGE (provenance checked) on the volume of $DATA_NODE"
+}
+
+# data_cluster_releases: the live release and the one before it, where a rollback goes (design 12.7), know
+# the pooler: an older server starts no app that has a database. The image says it (the label of
+# deploy/images/ruum-server.Dockerfile), because the chart can be newer than the image. A new cluster has no
+# release yet.
+data_cluster_releases() {
+  local rel image previous label
+  rel="$(k -n ruum get configmap ruum-release --ignore-not-found -o json)" || die "cannot read the live release (configmap ruum/ruum-release)"
+  [[ -n "$rel" ]] || return 0
+  image="$(printf '%s' "$rel" | jq -r '.data.server // ""')" && previous="$(printf '%s' "$rel" | jq -r '.data.previous // ""')" || die "cannot read the live release (configmap ruum/ruum-release)"
+  set -- "$image"
+  if [[ -n "$previous" ]]; then
+    [[ "$previous" =~ $RUUM_COMMIT_RE ]] || die "the release before the live one is not a commit"
+    set -- "$@" "ghcr.io/nemecec/ruum-server@$(ghcr_digest nemecec/ruum-server "$previous" || true)"
+  fi
+  for image in "$@"; do
+    [[ "$image" =~ $RUUM_IMAGE_RE ]] || die "cannot tell the server image of the live release or of the one before it"
+    label="$(ghcr_label "$image" space.ruum.data-cluster)" || die "cannot read the labels of $image (a registry or network error)"
+    [[ "$label" == pooler ]] ||
+      die "$image is from before card DATA-STG, and it is live or the target of a rollback: make two releases with that code and DATA_CLUSTER=off first (README \"The data cluster\")"
+  done
 }
 
 # data_cluster_secrets: before the charts: the namespace and what its pods read.
