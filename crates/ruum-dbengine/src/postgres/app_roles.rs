@@ -43,8 +43,8 @@
 //! same holder gets a new password on its own role; another holder gets the role whose password
 //! is not in use, or a second role of the same binding, made when it is first needed. With both
 //! in use the one issued longer ago is taken, so the version before the newest one keeps its
-//! own. A role that goes to another holder loses its sessions first: any role may change its own
-//! password. The caller's fence is asked under the lifecycle lock before anything changes, so a
+//! own. A role that goes to another holder is emptied first ([`empty_role`]): no login, no
+//! password, no session, since any role may change its own password. The caller's fence is asked under the lifecycle lock before anything changes, so a
 //! late start of a version that is not the live one any more takes no role. The second role is a row of the engine's list like the first, with the same kind,
 //! binding, grants, settings and end; its name comes from the name of the first
 //! ([`second_name`]), and [`list`] shows one role per binding. The holder and the time of issue
@@ -250,6 +250,9 @@ const SECOND: &str = " second";
 
 /// The text before the holder in a role's comment.
 const HOLDER: &str = " for ";
+
+/// The holder in the comment of a role between two holders ([`empty_role`]).
+const NOBODY: &str = "-";
 
 /// The comment of an app role: the tag of its tenant, whether it is the second role of its
 /// binding, and who holds its password since when ([`holder_tag`], microseconds of the
@@ -835,6 +838,9 @@ struct RoleState {
     name: String,
     comment: String,
     in_use: bool,
+    can_login: bool,
+    /// It never had a password.
+    fresh: bool,
 }
 
 impl RoleState {
@@ -857,7 +863,8 @@ async fn role_states(
     let mut admin = engine.admin().await?;
     let rows = sqlx::query(
         "select rolname::text, coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), ''),
-                coalesce(rolvaliduntil > pg_catalog.clock_timestamp(), false)
+                coalesce(rolvaliduntil > pg_catalog.clock_timestamp(), false),
+                rolcanlogin, rolvaliduntil is null
            from pg_catalog.pg_roles where rolname = any($1::text[])
           order by pg_catalog.array_position($1::text[], rolname::text)",
     )
@@ -872,6 +879,8 @@ async fn role_states(
             name: r.get(0),
             comment: r.get(1),
             in_use: r.get(2),
+            can_login: r.get(3),
+            fresh: r.get(4),
         })
         .collect())
 }
@@ -1013,15 +1022,16 @@ fn until(
 
 /// The role that a new password of `holder` goes on (see "Two roles of one binding" in the
 /// module docs), free of the sessions of any other holder; the second role is made when it is
-/// needed. `rows` are the rows of the binding, the first role first. The caller holds the
-/// lifecycle lock and `state.ops`.
+/// needed. The second value: the role was emptied and gets its login back with the password.
+/// `rows` are the rows of the binding, the first role first. The caller holds the lifecycle
+/// lock and `state.ops`.
 async fn role_for(
     engine: &PostgresEngine,
     state: &DbState,
     db: &DatabaseRef,
     rows: &[AppRow],
     holder: Uuid,
-) -> Result<AppRow, EngineError> {
+) -> Result<(AppRow, bool), EngineError> {
     let first = &rows[0];
     let names: Vec<String> = rows.iter().map(|r| r.role_name.clone()).collect();
     let states = role_states(engine, &names).await?;
@@ -1037,20 +1047,18 @@ async fn role_for(
                 .min_by_key(|s| s.issued())
                 .filter(|_| states.len() > 1)
         });
-    if let Some(s) = found
-        && !owns(s)
-        && live_sessions(engine, std::slice::from_ref(&s.name), None).await? > 0
-    {
-        // The old password first, so no session comes back.
-        let mut admin = engine.admin().await?;
-        run(
-            &mut admin,
-            "take the password of an app role back",
-            format!("alter role {} password null", ident(&s.name)),
-        )
-        .await?;
-        drop(admin);
-        end_sessions(engine, std::slice::from_ref(&s.name), None).await?;
+    let mut emptied = false;
+    if let Some(s) = found {
+        let nobody = s.hold().is_some_and(|(h, _)| h == NOBODY);
+        if !s.can_login && !nobody {
+            return Err(EngineError::PermissionDenied(
+                "app_role_suspended".to_string(),
+            ));
+        }
+        if !owns(s) && !s.fresh {
+            empty_role(engine, s).await?;
+            emptied = true;
+        }
     }
     if let Some(s) = found
         && (s.name == first.role_name || s.in_use)
@@ -1059,6 +1067,7 @@ async fn role_for(
             .iter()
             .find(|r| r.role_name == s.name)
             .cloned()
+            .map(|r| (r, emptied))
             .ok_or_else(|| EngineError::Internal("no app role to give a password".to_string()));
     }
     // The second role, made now, or not used for some time: a crash can have left it without
@@ -1092,7 +1101,38 @@ async fn role_for(
     }
     .await;
     let _ = conn.close().await;
-    result.map(|()| second)
+    result.map(|()| (second, emptied))
+}
+
+/// Takes the role `role` from its holder: no login, no password, and its sessions end. The
+/// comment says so ([`NOBODY`]), and the login comes back with the password of the next holder,
+/// in one transaction; after a crash in between, the next start finds the role free and goes on.
+async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), EngineError> {
+    let name = ident(&role.name);
+    let base = role.comment.split(HOLDER).next().unwrap_or_default();
+    let mut admin = engine.admin().await?;
+    run(
+        &mut admin,
+        "take an app role from its holder",
+        format!(
+            "begin;\n\
+             alter role {name} nologin password null valid until '-infinity';\n\
+             comment on role {name} is {};\n\
+             commit",
+            literal(&format!("{base}{HOLDER}{NOBODY} 0"))
+        ),
+    )
+    .await?;
+    drop(admin);
+    #[cfg(test)]
+    {
+        let pause = engine.empty_pause.lock().take();
+        if let Some((reached, go)) = pause {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
+    end_sessions(engine, std::slice::from_ref(&role.name), None).await
 }
 
 /// `end_older_app_credentials`: passwords of the binding that were issued to others before the
@@ -1213,7 +1253,7 @@ async fn credentials_locked(
     if can_login(engine, &first.role_name).await?.is_none() {
         return Err(EngineError::InvalidRole("no such app role".to_string()));
     }
-    let row = match holder {
+    let (row, emptied) = match holder {
         Some((h, fence)) => {
             if !fence.holds().await {
                 return Err(EngineError::PermissionDenied(
@@ -1222,16 +1262,16 @@ async fn credentials_locked(
             }
             role_for(engine, &state, role.database(), &rows, h).await?
         }
-        None => first.clone(),
+        None => (first.clone(), false),
     };
     match can_login(engine, &row.role_name).await? {
         None => return Err(EngineError::InvalidRole("no such app role".to_string())),
-        Some(false) => {
+        Some(false) if !emptied => {
             return Err(EngineError::PermissionDenied(
                 "app_role_suspended".to_string(),
             ));
         }
-        Some(true) => {}
+        Some(_) => {}
     }
     let password = new_password()?;
     let verifier = scram_verifier(&password)?;
@@ -1279,7 +1319,8 @@ async fn credentials_locked(
         ));
     }
     sql.push_str(&format!(
-        "alter role {name} password {pw} valid until {until};\ncommit;",
+        "alter role {name} {login}password {pw} valid until {until};\ncommit;",
+        login = if emptied { "login " } else { "" },
         pw = literal(&verifier),
         until = literal(&until),
     ));

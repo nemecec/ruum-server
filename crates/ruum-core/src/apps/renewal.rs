@@ -21,8 +21,13 @@
 //!
 //! **Clocks.** The clock of the data cluster ends a password; the servers' clocks make the IDs and
 //! compare the ages. The hour between the last age and the end of the password covers a
-//! difference of up to an hour ([`MAX_CLOCK_LEAD`]): a server that sees an instance of more than
-//! that in the future takes its age as unknown and replaces it.
+//! difference of up to 45 minutes ([`MAX_CLOCK_LEAD`]) and leaves the rest for the time between two
+//! sweeps and for a stop that is tried again. A server that sees an instance of more than that in
+//! the future takes its age as unknown and replaces it.
+//!
+//! **An answer that is missing.** The sweep asks whether an instance holds a password while it is
+//! young, and remembers the answer. When a server never heard one, it asks again at each sweep; at
+//! the last age ([`RenewalAges::last_due`]) it takes the answer as yes.
 
 use super::store::Environment;
 use crate::TenantId;
@@ -44,9 +49,9 @@ pub type HoldsPassword = Arc<
 /// be due at once. Provisional.
 pub const MAX_PER_SWEEP: usize = 10;
 
-/// How far ahead of a server's clock the time in an instance's ID may be: the time that a day's
-/// password has left at the last age of a replacement.
-pub const MAX_CLOCK_LEAD: Duration = Duration::from_secs(60 * 60);
+/// How far ahead of a server's clock the time in an instance's ID may be: less than the hour
+/// that a day's password has left at the last age of a replacement.
+pub const MAX_CLOCK_LEAD: Duration = Duration::from_secs(45 * 60);
 
 /// The ages at which an instance is replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +75,11 @@ impl RenewalAges {
     /// Whether the instance `id` is too old to be woken at `now`.
     pub fn wake_due(&self, id: InstanceId, now: OffsetDateTime) -> bool {
         age(id, now).is_none_or(|a| a >= self.wake)
+    }
+
+    /// Whether the instance `id` is past the last age of a replacement at `now`.
+    pub fn last_due(&self, id: InstanceId, now: OffsetDateTime) -> bool {
+        age(id, now).is_none_or(|a| a >= self.wake + self.spread)
     }
 
     /// Whether the running instance `id` is to be replaced at `now`.
@@ -125,10 +135,17 @@ mod tests {
         assert!(!ages.run_due(made(now - hour * 23 + second, 0xff), now));
         assert!(ages.run_due(made(now - hour * 23, 0xff), now));
         // A clock that is behind, and an ID without a time.
-        assert!(!ages.wake_due(made(now + hour - second, 1), now));
-        assert!(!ages.run_due(made(now + hour - second, 1), now));
-        assert!(ages.wake_due(made(now + hour + second, 1), now));
-        assert!(ages.run_due(made(now + hour + second, 1), now));
+        let lead = MAX_CLOCK_LEAD;
+        assert!(!ages.wake_due(made(now + lead - second, 1), now));
+        assert!(!ages.run_due(made(now + lead - second, 1), now));
+        assert!(ages.wake_due(made(now + lead + second, 1), now));
+        assert!(ages.run_due(made(now + lead + second, 1), now));
+        // The last age for an unknown answer; with the clock difference, two sweeps and more
+        // still fit before the password ends.
+        assert!(!ages.last_due(made(now - hour * 23 + second, 1), now));
+        assert!(ages.last_due(made(now - hour * 23, 1), now));
+        let left = hour * 24 - (ages.wake + ages.spread) - lead;
+        assert!(left >= Duration::from_secs(10 * 60), "{left:?}");
         assert!(ages.wake_due(InstanceId(Uuid::nil()), now));
         assert!(ages.run_due(InstanceId(Uuid::nil()), now));
     }

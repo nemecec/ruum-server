@@ -176,6 +176,31 @@ impl Upstream {
 /// Turns the status of a running instance into the address the gateway connects to.
 pub type Locator = Arc<dyn Fn(&InstanceStatus) -> Option<Upstream> + Send + Sync>;
 
+tokio::task_local! {
+    /// The pending ID of the claim that this start holds, while its [`SpecMaker`] runs (card
+    /// DB-RENEW): the maker of a database password asks whether the claim still stands
+    /// ([`claim_stands`]) before it takes the password of the start before.
+    static START_CLAIM: Uuid;
+}
+
+/// Whether the start that runs in this task still holds the shared slot of its deployment: no
+/// other replica took it over. True outside a start of the directory (the start checks of the
+/// deploy stages have no slot). A store error says no.
+pub(crate) async fn claim_stands(
+    store: &dyn AppStore,
+    tenant: TenantId,
+    deployment: Uuid,
+    environment: RecordEnv,
+) -> bool {
+    let Ok(pending) = START_CLAIM.try_with(|p| *p) else {
+        return true;
+    };
+    matches!(
+        store.sandbox_slot(tenant, deployment, environment).await,
+        Ok(Some(slot)) if slot.pending == Some(pending)
+    )
+}
+
 /// Builds the workload spec of a sandbox deployment, for a start (`None`: it cannot start).
 /// Async: the spec of a node22 deployment reads the plan and makes the binding environment of
 /// this start ([`crate::apps::AppService::spec_maker`], card I6-13).
@@ -988,6 +1013,8 @@ impl Inner {
         match self.holds_password(holds, &key, id, row).await {
             Some(true) => {}
             Some(false) => return false,
+            // Never heard, and no time left to ask again: as if it holds one.
+            None if ages.last_due(id, crate::now()) => {}
             None => {
                 tracing::warn!(target: "ruum::apps", tenant = %key.0, deployment = %key.1, "it is not known whether an old instance holds a database password; the next sweep asks again");
                 return false;
@@ -1684,7 +1711,7 @@ impl Inner {
             None => None,
         };
         let spec = match self.spec.as_ref() {
-            Some(f) => f(row.clone()).await,
+            Some(f) => START_CLAIM.scope(claim.pending, f(row.clone())).await,
             None => None,
         };
         let Some(spec) = spec else {
@@ -4090,9 +4117,10 @@ mod tests {
         assert_eq!(d2.upstream(&q).await.unwrap(), ready_url(id));
         let starts = r.starts();
         tokio::time::sleep(old).await;
-        for unknown in [None, Some(false)] {
-            *holds.lock().unwrap() = unknown;
-            assert_eq!((d1.sweep().await, d2.sweep().await), (0, 0), "{unknown:?}");
+        // No database; then a missing answer after that one.
+        for answer in [Some(false), None] {
+            *holds.lock().unwrap() = answer;
+            assert_eq!((d1.sweep().await, d2.sweep().await), (0, 0), "{answer:?}");
         }
         *holds.lock().unwrap() = Some(true);
         *r.driver.failing_stop.lock().unwrap() = Some(id);
@@ -4127,6 +4155,17 @@ mod tests {
         tokio::time::sleep(old).await;
         assert_eq!(d1.sweep().await, 1);
         assert_eq!(state(new).await, InstanceState::Stopped);
+        // A server that never heard an answer (it came up a moment ago) does not keep an instance
+        // past the last age.
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        d1.upstream(&q).await.unwrap();
+        let id = d1.instance_of(&q).unwrap();
+        tokio::time::sleep(old).await;
+        let late = replica(1, None);
+        assert_eq!(late.upstream(&q).await.unwrap(), ready_url(id));
+        assert_eq!(late.sweep().await, 1);
+        assert_eq!(state(id).await, InstanceState::Stopped);
     }
 
     #[tokio::test]
