@@ -280,7 +280,7 @@ fi
 # server (crates/ruum-core/src/runtime/app_keys.rs) and the SDK (sdk/node/packages/app/src/keys.ts).
 key_ids() {
   jq -r 'if (.keys | type) == "array" and (.keys | length) > 0 and (.keys | length) <= 16 and all(.keys[]; .kty == "OKP" and .crv == "Ed25519"
-      and (.alg // "EdDSA") == "EdDSA" and (.use // "sig") == "sig"
+      and (.alg == "EdDSA" or (has("alg") | not)) and (.use == "sig" or (has("use") | not)) and (has("ruum_dev") | not)
       and (.kid | type) == "string" and (.kid | test("\\A[A-Za-z0-9_-]{1,128}\\z"))
       and (.x | type) == "string" and (.x | test("\\A[A-Za-z0-9_-]{43}\\z")))
     then .keys[] | "\(.kid) \(.x)" else empty end' 2>/dev/null | sort

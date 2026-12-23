@@ -202,6 +202,8 @@ reset; rm "$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"has no app-token key file"* ]] && ok "rtapi-check: a sandbox of this release without the key file fails" || bad "rtapi-check no keys: $rc $out"
 reset; rm "$F/keys-sandbox"; echo sup@sha256:old >"$F/pod-sup"; run
 [[ $rc == 0 && "$out" == *"BLOCKED the app-token keys: an earlier release started the sandbox"* ]] && ok "rtapi-check: a sandbox of an earlier release without the key file is BLOCKED, not failed" || bad "rtapi-check old sandbox: $rc $out"
+reset; jq -c '.keys[] |= del(.alg, .use)' "$F/keys-published" >"$F/keys-next"; mv "$F/keys-next" "$F/keys-sandbox"; run
+[[ $rc == 0 && "$out" == *"has the published app-token keys"* ]] && ok "rtapi-check: a key without alg and use counts, as for the SDK" || bad "rtapi-check no alg: $rc $out"
 # Only an absent file of an earlier release is BLOCKED (independent review of APP-KEYS): bad data,
 # published or in the sandbox, fails with every supervisor.
 for sup in new old; do
@@ -215,9 +217,11 @@ for sup in new old; do
     [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"*"is not a set of Ed25519 public keys"* ]] &&
       ok "rtapi-check: the sandbox's key file '$bad_set' fails ($sup supervisor)" || bad "rtapi-check bad sandbox file '$bad_set' ($sup supervisor): $rc $out"
   done
-  # The same bad set at both places is not "the published keys".
-  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo '{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"bad","x":"x"}]}' | tee "$F/keys-published" >"$F/keys-sandbox"; run
-  [[ $rc == 1 && "$out" != *"PASS the sandbox ruum-i-smoke-1 has the published"* ]] && ok "rtapi-check: the same unusable key at both places fails ($sup supervisor)" || bad "rtapi-check same unusable key ($sup supervisor): $rc $out"
+  # A set with a key that the SDK skips, the same at both places, is not "the published keys".
+  for change in '.x = "x"' '.alg = null' '.alg = false' '.alg = "RS256"' '.use = null' '.use = false' '.use = "enc"' '.ruum_dev = true'; do
+    reset; echo "sup@sha256:$sup" >"$F/pod-sup"; jwks new old | jq -c ".keys[1] |= ($change)" | tee "$F/keys-published" >"$F/keys-sandbox"; run
+    [[ $rc == 1 && "$out" == *"FAIL the published user-token keys"* ]] && ok "rtapi-check: a key with $change at both places fails ($sup supervisor)" || bad "rtapi-check key with $change ($sup supervisor): $rc $out"
+  done
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; : >"$F/keys-sandbox"; run
   [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"* ]] && ok "rtapi-check: an empty key file fails ($sup supervisor)" || bad "rtapi-check empty file ($sup supervisor): $rc $out"
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; touch "$F/keys-error"; run
