@@ -55,6 +55,18 @@ export function changeText(c: Change): string {
       return t('apps.changes.secret.removed', { name: c.name })
     case 'runtime':
       return t('apps.changes.runtime', { from: c.from, to: c.to })
+    case 'egress.only':
+      return t('apps.changes.egress.only', { hosts: list(c.hosts) })
+    case 'egress.any':
+      return t('apps.changes.egress.any')
+    case 'egress.none':
+      return t('apps.changes.egress.none')
+    case 'job.new':
+      return t('apps.changes.job.new', { job: c.job, path: c.path, schedule: c.schedule })
+    case 'job.changed':
+      return t('apps.changes.job.changed', { job: c.job, path: c.path, schedule: c.schedule })
+    case 'job.removed':
+      return t('apps.changes.job.removed', { job: c.job })
   }
 }
 

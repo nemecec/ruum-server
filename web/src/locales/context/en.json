@@ -844,6 +844,36 @@
       "tone": "calm",
       "maxLength": 90
     },
+    "apps.changes.egress.any": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml no longer limits which internet addresses the app's server can reach.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.changes.egress.none": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml allows the app's server no internet address.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.changes.egress.only": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). The internet addresses that app.yaml allows the app's server to reach. {hosts} is a list of host names, such as api.example.com.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.job.changed": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml changes when a scheduled job runs or what it calls. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.job.new": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml adds a job that Ruum runs on a schedule. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.job.removed": {
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml no longer has the scheduled job {job}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
     "apps.changes.nothing": {
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). When nothing but the code changes.",
       "tone": "calm",

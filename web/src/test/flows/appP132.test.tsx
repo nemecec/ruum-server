@@ -113,6 +113,36 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 
+  it.each([true, false])('names the internet addresses and the jobs of the version, listed with the app: %s (card PUBLISH-2)', async (listed) => {
+    const s = appState(appIds.app)
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    const asked = {
+      ...preview,
+      id: listed ? preview.id : '0190a000-0000-7000-8000-000000000699',
+      environment: listed ? preview.environment : ('live' as const),
+      state: listed ? preview.state : ('superseded' as const),
+      manifest: { runtime: 'node22', egress: { allow: ['api.example.com'] }, jobs: { nightly: { schedule: '0 3 * * *', path: '/tasks/clean' } } },
+    }
+    s.deployments = listed ? s.deployments.map((d) => (d === preview ? asked : d)) : [...s.deployments, asked]
+    const approval = addMockAppApproval(appIds.app, { deployment_id: asked.id })
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(await within(d).findByText('Can reach only these internet addresses: api.example.com')).toBeInTheDocument()
+    expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC)')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Approve' })).toBeEnabled()
+  })
+
+  it('cannot be approved while the app.yaml of the version is not read, only denied', async () => {
+    const approval = addMockAppApproval(appIds.app, { deployment_id: '0190a000-0000-7000-8000-000000000698' })
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(await within(d).findByRole('alert')).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(within(d).getByRole('button', { name: 'Deny' })).toBeEnabled()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
   it('does not claim that nothing changes when the request does not say (an older server)', async () => {
     const approval = addMockAppApproval(appIds.app)
     delete approval.changes.roles_changed

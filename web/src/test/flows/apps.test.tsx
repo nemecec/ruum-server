@@ -360,6 +360,24 @@ describe('apps (card UI-APPS)', () => {
     expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
   })
 
+  it('names the internet addresses and the scheduled jobs at a first publish, never "Only the code is new" (card PUBLISH-2)', async () => {
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.id === appIds.preview)
+    s.liveId = null
+    s.deployments[0].manifest = {
+      runtime: 'node22',
+      egress: { allow: ['api.example.com', '*.example.org'] },
+      jobs: { nightly: { schedule: '0 3 * * *', path: '/tasks/clean' } },
+    }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    const changes = within(d).getByRole('list', { name: 'What changes' })
+    expect(within(changes).getByText('Can reach only these internet addresses: *.example.org, api.example.com')).toBeInTheDocument()
+    expect(within(changes).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC)')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
   it('asks who can see the new columns before a version with migrations goes live (DATABASES-1)', async () => {
     const s = appState(appIds.app)
     const preview = s.deployments.find((d) => d.id === appIds.preview)!

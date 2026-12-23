@@ -849,7 +849,8 @@ takes the older records of its app. A release that lost its switch then
 writes nothing more after a sweep, a newer release or the trash (`409`). Migrations, role flags and
 secret options are not in one transaction with the record. So a release looks at the record before each
 migration, and locks it while it restores a database (a sweep, a newer release and the trash wait 5
-seconds and try again later). One that lost it restores no database (the live app went on writing) and repairs nothing:
+seconds and try again later). These locks have a pool of their own (`RUN_HOLD_CONNECTIONS`), at least as
+large as that of the live switches, so releases at the same time never wait for each other there. One that lost it restores no database (the live app went on writing) and repairs nothing:
 it leaves a new record, and the sweeper puts the app right.
 
 The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
