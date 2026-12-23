@@ -189,7 +189,7 @@ impl OAuthServer for MemoryOAuthServer {
                 client_id: req.client_id.clone(),
                 audience: req.resource.clone(),
                 refresh_hash: None,
-                previous_refresh_hash: None,
+                spent_refresh: Vec::new(),
                 refresh_expires_at: None,
                 ended_at: None,
             };
@@ -294,7 +294,6 @@ impl OAuthServer for MemoryOAuthServer {
                     let refresh = secret::random_secret(REFRESH_PREFIX);
                     if let Some(g) = st.oauth_grants.get_mut(&grant_id) {
                         g.refresh_hash = Some(secret::sha256(&refresh));
-                        g.previous_refresh_hash = None;
                         g.refresh_expires_at = Some(now + time::Duration::days(REFRESH_DAYS));
                     }
                     if let Some(a) = st.agents.get_mut(&agent.id) {
@@ -330,60 +329,90 @@ impl OAuthServer for MemoryOAuthServer {
                 resource,
             } => {
                 let hash = secret::sha256(&refresh_token);
-                let (agent, audience, refresh) = {
-                    let mut st = self.area.lock();
-                    let live = st
-                        .oauth_grants
-                        .values()
-                        .find(|g| g.ended_at.is_none() && g.refresh_hash == Some(hash))
-                        .map(|g| g.id);
-                    let Some(grant_id) = live else {
-                        // Reuse of an old refresh token ends the grant.
-                        if let Some(g) = st
+                let rotated =
+                    'grant: {
+                        let mut st = self.area.lock();
+                        let live = st
                             .oauth_grants
-                            .values_mut()
-                            .find(|g| g.previous_refresh_hash == Some(hash))
+                            .values()
+                            .find(|g| g.ended_at.is_none() && g.refresh_hash == Some(hash))
+                            .map(|g| g.id);
+                        let Some(grant_id) = live else {
+                            // Reuse of any old refresh token of a live grant ends the grant.
+                            let ended = st
+                                .oauth_grants
+                                .values_mut()
+                                .find(|g| {
+                                    g.ended_at.is_none()
+                                        && g.spent_refresh.iter().any(|(h, _)| *h == hash)
+                                })
+                                .map(|g| {
+                                    g.ended_at = Some(now);
+                                    (g.agent_id, g.client_id.clone())
+                                });
+                            break 'grant Err(ended
+                                .and_then(|(id, c)| st.agents.get(&id).cloned().map(|a| (a, c))));
+                        };
+                        let g = st.oauth_grants.get(&grant_id).expect("found above");
+                        if g.client_id != client_id {
+                            return Err(OAuthError::invalid_grant(
+                                "the refresh token is for another client",
+                            ));
+                        }
+                        if g.refresh_expires_at.is_none_or(|e| e <= now) {
+                            return Err(OAuthError::invalid_grant("the refresh token has expired"));
+                        }
+                        if resource
+                            .as_deref()
+                            .is_some_and(|r| r.trim_end_matches('/') != g.audience)
                         {
-                            g.ended_at.get_or_insert(now);
+                            return Err(OAuthError::new(
+                                "invalid_target",
+                                "resource does not match the authorization",
+                                ErrorCode::ValidationFailed,
+                            ));
+                        }
+                        let agent =
+                            st.agents.get(&g.agent_id).cloned().ok_or_else(|| {
+                                OAuthError::invalid_grant("the agent does not exist")
+                            })?;
+                        crate::agents::check_live(&agent)?;
+                        let audience = g.audience.clone();
+                        let refresh = secret::random_secret(REFRESH_PREFIX);
+                        if let Some(g) = st.oauth_grants.get_mut(&grant_id) {
+                            // As the sweeper of the Postgres store.
+                            let oldest = now - time::Duration::days(REFRESH_DAYS);
+                            g.spent_refresh.retain(|(_, spent)| *spent >= oldest);
+                            g.spent_refresh.extend(g.refresh_hash.map(|h| (h, now)));
+                            g.refresh_hash = Some(secret::sha256(&refresh));
+                            g.refresh_expires_at = Some(now + time::Duration::days(REFRESH_DAYS));
+                        }
+                        if let Some(a) = st.agents.get_mut(&agent.id) {
+                            a.last_used_at = Some(now);
+                        }
+                        Ok((agent, audience, refresh))
+                    };
+                let (agent, audience, refresh) = match rotated {
+                    Ok(r) => r,
+                    Err(reused) => {
+                        if let Some((agent, oauth_client)) = reused {
+                            use crate::audit::events;
+                            self.area
+                                .record_audit(
+                                    &events::context(
+                                        agent.tenant_id,
+                                        events::agent_actor(agent.id, agent.owner_id),
+                                    ),
+                                    events::agent_oauth_reuse_detected_entry(
+                                        agent.id,
+                                        &oauth_client,
+                                        client,
+                                    ),
+                                )
+                                .await?;
                         }
                         return Err(OAuthError::invalid_grant("the refresh token is not valid"));
-                    };
-                    let g = st.oauth_grants.get(&grant_id).expect("found above");
-                    if g.client_id != client_id {
-                        return Err(OAuthError::invalid_grant(
-                            "the refresh token is for another client",
-                        ));
                     }
-                    if g.refresh_expires_at.is_none_or(|e| e <= now) {
-                        return Err(OAuthError::invalid_grant("the refresh token has expired"));
-                    }
-                    if resource
-                        .as_deref()
-                        .is_some_and(|r| r.trim_end_matches('/') != g.audience)
-                    {
-                        return Err(OAuthError::new(
-                            "invalid_target",
-                            "resource does not match the authorization",
-                            ErrorCode::ValidationFailed,
-                        ));
-                    }
-                    let agent = st
-                        .agents
-                        .get(&g.agent_id)
-                        .cloned()
-                        .ok_or_else(|| OAuthError::invalid_grant("the agent does not exist"))?;
-                    crate::agents::check_live(&agent)?;
-                    let audience = g.audience.clone();
-                    let refresh = secret::random_secret(REFRESH_PREFIX);
-                    if let Some(g) = st.oauth_grants.get_mut(&grant_id) {
-                        g.previous_refresh_hash = g.refresh_hash;
-                        g.refresh_hash = Some(secret::sha256(&refresh));
-                        g.refresh_expires_at = Some(now + time::Duration::days(REFRESH_DAYS));
-                    }
-                    if let Some(a) = st.agents.get_mut(&agent.id) {
-                        a.last_used_at = Some(now);
-                    }
-                    (agent, audience, refresh)
                 };
                 let access = MemoryAgentStore::token_for(&self.area, &agent, Some(&audience))?;
                 {

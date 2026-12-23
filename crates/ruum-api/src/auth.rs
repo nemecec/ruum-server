@@ -486,34 +486,123 @@ fn path_tenant(path: &str) -> Option<TenantId> {
         .ok()
 }
 
-/// Gives the key up when the request does not finish: the handler panicked or the client went
-/// away (the future is dropped). Without it the key would stay "running" and every retry would
-/// get `409 conflict` until it expires.
-struct AbandonOnDrop {
+/// Set by a handler as an extension of its answer: the request wrote nothing, so the idempotency
+/// layer keeps no answer and gives the key up; a retry runs again. `queryDatabase` sets it for a
+/// read and for a refused or failed statement: its answer holds data of the tenant's own database,
+/// which must not enter the platform database (card IDEMP-1, WEB-2).
+#[derive(Clone, Copy, Debug)]
+pub struct NothingWritten;
+
+/// Ends the key when the handler panics: it is given up, so a retry runs again; or it stays taken
+/// when the write is known to be committed ([`end_failed`]). A drop for another reason
+/// (the time limit of a request whose client went away, the end of the process) leaves the key
+/// taken: the write may be committed, and a retry must not write a second time (card IDEMP-1,
+/// WEB-4).
+struct EndOnPanic {
     store: std::sync::Arc<dyn ruum_core::identity::idempotency::IdempotencyStore>,
-    key: Option<ruum_core::identity::idempotency::KeyRef>,
+    key: ruum_core::identity::idempotency::KeyRef,
+    commit: ruum_core::identity::idempotency::CommitMark,
 }
 
-impl AbandonOnDrop {
-    /// The request finished; the caller stores or abandons the key itself.
-    fn disarm(&mut self) {
-        self.key = None;
-    }
-}
-
-impl Drop for AbandonOnDrop {
+impl Drop for EndOnPanic {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take()
+        if std::thread::panicking()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
-            let store = self.store.clone();
-            rt.spawn(async move {
-                if let Err(e) = store.abandon(&key).await {
-                    tracing::warn!(error = %e, "could not give up an idempotency key");
-                }
-            });
+            let (store, key) = (self.store.clone(), self.key.clone());
+            let committed = self.commit.is_set();
+            rt.spawn(async move { end_failed(&*store, &key, committed, 500).await });
         }
     }
+}
+
+/// Ends the key of a request without an answer to keep: gives it up, or, when its write is known
+/// to be committed, keeps `409 conflict` for a retry (card IDEMP-1).
+async fn end_failed(
+    store: &dyn ruum_core::identity::idempotency::IdempotencyStore,
+    key: &ruum_core::identity::idempotency::KeyRef,
+    committed: bool,
+    status: u16,
+) {
+    let ended = if committed {
+        let answer = ruum_core::identity::idempotency::failed_after_commit(status);
+        store.finish(key, &answer).await
+    } else {
+        store.abandon(key).await
+    };
+    if let Err(e) = ended {
+        tracing::warn!(error = %e, committed, "could not end an idempotency key");
+    }
+}
+
+/// How long a write with a key may still run after its client went away. Provisional: long
+/// enough for every operation of today, not measured. After it the write is stopped and its key
+/// stays taken.
+const AFTER_CLIENT_LEFT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How many writes may go on after their client went away: of one caller, and in this process.
+/// Without a limit a caller could start writes and disconnect, and each would hold its body (up to
+/// [`IDEMPOTENT_BODY_LIMIT`]) and its place in the queue for the database. A write over the limit
+/// stops when its client goes away, and its key stays taken. Provisional, not measured.
+const LEFT_WRITES_PER_CALLER: usize = 32;
+const LEFT_WRITES: usize = 256;
+
+/// The writes whose client went away, by caller.
+static LEFT: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The place of one write in [`LEFT`] while it lives.
+struct LeftWrite(uuid::Uuid);
+
+impl LeftWrite {
+    /// `None` when the caller or the process has too many.
+    fn take(caller: uuid::Uuid) -> Option<Self> {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        let own = left.get(&caller).copied().unwrap_or(0);
+        if own >= LEFT_WRITES_PER_CALLER || left.values().sum::<usize>() >= LEFT_WRITES {
+            return None;
+        }
+        left.insert(caller, own + 1);
+        Some(LeftWrite(caller))
+    }
+}
+
+impl Drop for LeftWrite {
+    fn drop(&mut self) {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = left.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                left.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// The writes that run in tasks of their own, for [`keyed_writes_done`].
+static KEYED_WRITES: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Counts one write in [`KEYED_WRITES`] while it lives.
+struct KeyedWrite;
+
+impl KeyedWrite {
+    fn start() -> Self {
+        KEYED_WRITES.send_modify(|n| *n += 1);
+        KeyedWrite
+    }
+}
+
+impl Drop for KeyedWrite {
+    fn drop(&mut self) {
+        KEYED_WRITES.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves when no write with an idempotency key runs. The server waits for it at shutdown,
+/// within its grace time: a write whose client went away has no connection that the drain sees.
+pub async fn keyed_writes_done() {
+    let _ = KEYED_WRITES.subscribe().wait_for(|n| *n == 0).await;
 }
 
 /// A write whose body the idempotency layer must not hash or store: `computeAppPseudonym`
@@ -550,10 +639,21 @@ fn keeps_no_request_hash(method: &Method, path: &str) -> bool {
 /// caller's session and claim a key on the core pool before the route's public timeout scope
 /// (`ruum_core::db_pool::with_public_core_timeouts`), without its statement and lock timeouts
 /// (Kimi re-check 3 of PUBQ-2).
+///
+/// So do all other writes that need no sign-in (`security: []` in the contract; a test compares
+/// this list with it). The layer authenticates before the handler, so an ended session in the
+/// browser would refuse a share link that anybody may open (card IDEMP-1, WEB-3).
 fn outside_idempotency(path: &str) -> bool {
     path.starts_with("/v1/platform/")
         || path.starts_with("/v1/issue-receipts/")
         || path.starts_with("/v1/public/")
+        || matches!(
+            path,
+            "/v1/share-links/resolve"
+                | "/v1/invitations/preview"
+                | "/v1/oauth/register"
+                | "/v1/oauth/token"
+        )
 }
 
 /// The idempotency layer (`Idempotency-Key`, table `idempotency_keys`). For a write with the
@@ -565,7 +665,14 @@ fn outside_idempotency(path: &str) -> bool {
 ///   one) runs without the replay guard, so a large chunked upload is never refused for its key.
 /// - A response that holds a secret shown once is not kept (see
 ///   `ruum_core::identity::idempotency::storable`); a retry gets `409 conflict`.
-/// - A handler that panics, or a client that goes away, gives the key up.
+/// - The request runs in a task of its own from the claim of the key to the stored answer. When
+///   the client goes away, or the server's request timeout ends the wait, the write still ends
+///   and stores its answer, so a retry gets that answer and writes nothing twice. The time and the
+///   number of such writes are limited ([`AFTER_CLIENT_LEFT`], [`LEFT_WRITES_PER_CALLER`]).
+/// - A server error and a handler that panics give the key up. So does an answer marked
+///   [`NothingWritten`]. But when the write is known to be committed
+///   (`ruum_core::identity::idempotency::write_committed`), the key stays taken and a retry gets
+///   `409 conflict`.
 /// - `computeAppPseudonym` and `setAppSecret` run without the replay guard
 ///   ([`keeps_no_request_hash`]).
 pub async fn idempotency(
@@ -574,9 +681,7 @@ pub async fn idempotency(
     next: axum::middleware::Next,
 ) -> Response {
     use axum::body::HttpBody as _;
-    use ruum_core::identity::idempotency::{
-        Begin, KeyRef, StoredResponse, check_key, request_hash,
-    };
+    use ruum_core::identity::idempotency::{KeyRef, check_key, request_hash};
     let Some(key) = idempotency_key(req.headers()) else {
         return next.run(req).await;
     };
@@ -655,12 +760,55 @@ pub async fn idempotency(
         actor: who.actor.actor.id.0,
         key,
     };
+    let caller = key_ref.actor;
     let store = state.services.idempotency.clone();
-    match store
-        .begin(&key_ref, parts.method.as_str(), parts.uri.path(), hash)
-        .await
-    {
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    // `here` lives as long as somebody waits for the answer.
+    let (here, gone) = tokio::sync::oneshot::channel::<()>();
+    let running = KeyedWrite::start();
+    let work = async move {
+        let _running = running;
+        let client_left = async move {
+            let _ = gone.await;
+            // Held until the write ends (then this future is dropped).
+            let Some(_left) = LeftWrite::take(caller) else {
+                return "too many writes go on without their clients";
+            };
+            tokio::time::sleep(AFTER_CLIENT_LEFT).await;
+            "it ran long after its client went away"
+        };
+        tokio::select! {
+            res = run_claimed(store, key_ref, hash, req, next) => res,
+            why = client_left => {
+                tracing::warn!(why, "stopped a write whose client went away; its key stays taken");
+                render(ApiError::new(ErrorCode::Unavailable, "the request took too long"))
+            }
+        }
+    };
+    // The task keeps the client (audit entries) and the freshness floor of the request.
+    let work = with_client(current_client(), ruum_core::authz::in_current_request(work));
+    let answer = tokio::spawn(crate::error::detached(work)).await;
+    drop(here);
+    answer.unwrap_or_else(|_| {
+        crate::error::HttpError(Error::Internal("the request was stopped".into())).into_response()
+    })
+}
+
+/// Claims `key`, runs the request and stores its answer; or gives the stored answer.
+async fn run_claimed(
+    store: std::sync::Arc<dyn ruum_core::identity::idempotency::IdempotencyStore>,
+    key: ruum_core::identity::idempotency::KeyRef,
+    hash: [u8; 32],
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use ruum_core::identity::idempotency::{Begin, CommitMark, StoredResponse, replayable};
+    // Copies: a borrow of the request over an `await` would make this future not `Send` (the
+    // body is not `Sync`), and it runs in a spawned task.
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    match store.begin(&key, method.as_str(), &path, hash).await {
         Ok(Begin::Replay(stored)) => {
+            let stored = replayable(&path, stored);
             let mut res = Response::new(axum::body::Body::from(stored.body));
             *res.status_mut() = axum::http::StatusCode::from_u16(stored.status).unwrap_or_default();
             for (k, v) in stored.headers {
@@ -678,26 +826,29 @@ pub async fn idempotency(
         Ok(Begin::Fresh) => {}
         Err(e) => return crate::error::HttpError(e).into_response(),
     }
-    let mut guard = AbandonOnDrop {
+    let commit = CommitMark::default();
+    let _guard = EndOnPanic {
         store: store.clone(),
-        key: Some(key_ref.clone()),
+        key: key.clone(),
+        commit: commit.clone(),
     };
-    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-    let res = next.run(req).await;
+    let res = commit.watch(next.run(req)).await;
     let (rparts, rbody) = res.into_parts();
     let rbytes = match axum::body::to_bytes(rbody, usize::MAX).await {
         Ok(b) => b,
-        // The body failed: the guard gives the key up.
         Err(_) => {
+            // A success that lost its body has written.
+            let committed = commit.is_set() || rparts.status.is_success();
+            end_failed(&*store, &key, committed, 500).await;
             return crate::error::HttpError(Error::Internal("the response failed".into()))
                 .into_response();
         }
     };
-    guard.disarm();
-    if rparts.status.is_server_error() {
-        if let Err(e) = store.abandon(&key_ref).await {
-            tracing::warn!(error = %e, "could not give up an idempotency key");
-        }
+    let nothing_written = rparts.extensions.get::<NothingWritten>().is_some();
+    // `nothing_written` also marks each refusal of `queryDatabase`; a known commit wins over it.
+    let failed_late = commit.is_set() && !rparts.status.is_success();
+    if rparts.status.is_server_error() || nothing_written || failed_late {
+        end_failed(&*store, &key, commit.is_set(), rparts.status.as_u16()).await;
     } else {
         let stored = StoredResponse {
             status: rparts.status.as_u16(),
@@ -710,7 +861,7 @@ pub async fn idempotency(
             body: rbytes.to_vec(),
         };
         // The store keeps no secret: a response with one is kept as `409 conflict`.
-        if let Err(e) = store.finish(&key_ref, &stored).await {
+        if let Err(e) = store.finish(&key, &stored).await {
             tracing::warn!(error = %e, "could not store an idempotent response");
         }
     }
@@ -743,6 +894,314 @@ mod tests {
         )));
         assert!(!outside_idempotency(&format!("/v1/databases/{id}/query")));
         assert!(!outside_idempotency("/v1/publications"));
+    }
+
+    /// The writes of the contract that need no sign-in (`security: []`), by a line scanner.
+    fn writes_without_sign_in() -> Vec<String> {
+        const OPENAPI: &str = include_str!("../../../contracts/openapi.yaml");
+        let (mut path, mut method) = (String::new(), "");
+        let mut found = Vec::new();
+        for line in OPENAPI.lines() {
+            if let Some(p) = line.strip_prefix("  /") {
+                path = format!("/{}", p.trim_end_matches(':'));
+            } else if let Some(m) = line
+                .strip_prefix("    ")
+                .and_then(|l| l.strip_suffix(':'))
+                .filter(|m| ["get", "put", "post", "patch", "delete"].contains(m))
+            {
+                method = m;
+            } else if line == "      security: []" && method != "get" {
+                found.push(path.clone());
+            }
+        }
+        found
+    }
+
+    /// Card IDEMP-1 (WEB-3): every write without sign-in runs outside the layer, so an ended
+    /// session never refuses it. A new public operation fails here until it is listed.
+    #[test]
+    fn writes_without_sign_in_are_outside_idempotency() {
+        let paths = writes_without_sign_in();
+        assert!(
+            paths.iter().any(|p| p == "/v1/share-links/resolve") && paths.len() >= 7,
+            "the scanner missed operations: {paths:?}"
+        );
+        for p in paths {
+            assert!(outside_idempotency(&p), "{p}");
+        }
+        assert!(!outside_idempotency("/v1/oauth/consent"));
+        assert!(!outside_idempotency("/v1/share-links"));
+    }
+
+    /// Card IDEMP-1 (WEB-4): the client goes away after the write is committed and before the
+    /// answer is stored. The write ends and stores its answer; the retry with the same key gets
+    /// that answer, and the handler wrote once.
+    #[tokio::test]
+    async fn a_client_that_goes_away_does_not_give_its_key_up() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "gone@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (committed, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let handler = {
+            let (writes, committed, release) = (writes.clone(), committed.clone(), release.clone());
+            move || async move {
+                let n = writes.fetch_add(1, Ordering::SeqCst) + 1;
+                committed.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "write": n })),
+                )
+            }
+        };
+        let things: axum::Router = axum::Router::new()
+            .route("/v1/things", axum::routing::post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                idempotency,
+            ))
+            .with_state(state);
+        let send = || {
+            let (things, cookies, csrf) = (things.clone(), cookies.clone(), csrf.clone());
+            async move {
+                call(
+                    &things,
+                    Method::POST,
+                    "/v1/things",
+                    &[
+                        ("cookie", cookies.as_str()),
+                        ("ruum-csrf", csrf.as_str()),
+                        ("idempotency-key", "gone-key-0001"),
+                    ],
+                    Some(serde_json::json!({ "name": "x" })),
+                )
+                .await
+            }
+        };
+        let first = tokio::spawn(send());
+        committed.acquire().await.unwrap().forget();
+        // The connection breaks: the future of the request is dropped.
+        first.abort();
+        assert!(first.await.is_err(), "the request was dropped");
+        // While the write still runs, a retry does not run it again.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let retry = tokio::time::timeout(std::time::Duration::from_secs(5), send())
+            .await
+            .expect("the retry does not run the handler");
+        assert_eq!(retry.status.as_u16(), 409, "{}", retry.body);
+        release.add_permits(10);
+        let mut answer = send().await;
+        for _ in 0..500 {
+            if answer.status.as_u16() != 409 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            answer = send().await;
+        }
+        assert_eq!(answer.status.as_u16(), 201, "{}", answer.body);
+        assert_eq!(answer.headers["idempotent-replayed"], "true");
+        assert_eq!(answer.body["write"], 1);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    /// One caller cannot leave more than [`LEFT_WRITES_PER_CALLER`] writes behind: the one over
+    /// the limit stops when its client goes away, and its key stays taken; the others end.
+    #[tokio::test]
+    async fn a_caller_leaves_a_limited_number_of_writes_behind() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        /// Counts a handler that was stopped before its end.
+        struct Stopped(Arc<AtomicUsize>, bool);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "many@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let (stopped, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (started, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let handler = {
+            let (stopped, ended) = (stopped.clone(), ended.clone());
+            let (started, release) = (started.clone(), release.clone());
+            move || async move {
+                let mut guard = Stopped(stopped, false);
+                started.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                guard.1 = true;
+                ended.fetch_add(1, Ordering::SeqCst);
+                "done"
+            }
+        };
+        let things: axum::Router = axum::Router::new()
+            .route("/v1/things", axum::routing::post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                idempotency,
+            ))
+            .with_state(state);
+        let send = |i: usize| {
+            let (things, cookies, csrf) = (things.clone(), cookies.clone(), csrf.clone());
+            async move {
+                let key = format!("many-key-{i:04}");
+                let headers = [
+                    ("cookie", cookies.as_str()),
+                    ("ruum-csrf", csrf.as_str()),
+                    ("idempotency-key", key.as_str()),
+                ];
+                call(&things, Method::POST, "/v1/things", &headers, None).await
+            }
+        };
+        let all = LEFT_WRITES_PER_CALLER + 1;
+        let clients: Vec<_> = (0..all).map(|i| tokio::spawn(send(i))).collect();
+        started.acquire_many(all as u32).await.unwrap().forget();
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+        for c in &clients {
+            c.abort();
+        }
+        let until = |n: Arc<AtomicUsize>, want: usize| async move {
+            for _ in 0..500 {
+                if n.load(Ordering::SeqCst) == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("{} and not {want}", n.load(Ordering::SeqCst));
+        };
+        until(stopped.clone(), 1).await;
+        release.add_permits(all);
+        until(ended.clone(), LEFT_WRITES_PER_CALLER).await;
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        // No key is free: every retry gets the stored answer or `409`.
+        for i in 0..all {
+            send(i).await;
+        }
+        assert_eq!(ended.load(Ordering::SeqCst), LEFT_WRITES_PER_CALLER);
+    }
+
+    /// A handler that panics, and an answer marked [`NothingWritten`], give the key up: the
+    /// retry runs again.
+    #[tokio::test]
+    async fn a_panic_and_nothing_written_give_the_key_up() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::error::install_panic_hook();
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "again@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let runs = runs.clone();
+            move || async move {
+                if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("the first run fails");
+                }
+                (axum::Extension(NothingWritten), "read").into_response()
+            }
+        };
+        let things: axum::Router = axum::Router::new()
+            .route("/v1/things", axum::routing::post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                idempotency,
+            ))
+            .with_state(state);
+        let headers = [
+            ("cookie", cookies.as_str()),
+            ("ruum-csrf", csrf.as_str()),
+            ("idempotency-key", "again-key-0001"),
+        ];
+        let first = call(&things, Method::POST, "/v1/things", &headers, None).await;
+        assert_eq!(first.status.as_u16(), 500);
+        // The key is given up in a task of its own.
+        let mut second = call(&things, Method::POST, "/v1/things", &headers, None).await;
+        for _ in 0..500 {
+            if second.status.as_u16() != 409 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            second = call(&things, Method::POST, "/v1/things", &headers, None).await;
+        }
+        assert_eq!(second.status.as_u16(), 200);
+        let third = call(&things, Method::POST, "/v1/things", &headers, None).await;
+        assert_eq!(third.status.as_u16(), 200);
+        assert!(third.headers.get("idempotent-replayed").is_none());
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A server error and a panic after a known commit keep the key: the retry gets `409` and
+    /// the handler does not write a second time.
+    #[tokio::test]
+    async fn a_failure_after_the_commit_keeps_the_key() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::error::install_panic_hook();
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "late@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        for panics in [false, true] {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let handler = {
+                let writes = writes.clone();
+                move || async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    ruum_core::identity::idempotency::write_committed();
+                    if panics {
+                        panic!("after the commit");
+                    }
+                    // The mark of `queryDatabase` on a failure does not free the key.
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Extension(NothingWritten),
+                    )
+                        .into_response()
+                }
+            };
+            let things: axum::Router = axum::Router::new()
+                .route("/v1/things", axum::routing::post(handler))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    idempotency,
+                ))
+                .with_state(state.clone());
+            let key = format!("late-key-{panics}");
+            let headers = [
+                ("cookie", cookies.as_str()),
+                ("ruum-csrf", csrf.as_str()),
+                ("idempotency-key", key.as_str()),
+            ];
+            let first = call(&things, Method::POST, "/v1/things", &headers, None).await;
+            assert_eq!(first.status.as_u16(), 500);
+            // After a panic the key is ended in a task of its own; until then it is "running".
+            for _ in 0..500 {
+                let retry = call(&things, Method::POST, "/v1/things", &headers, None).await;
+                assert_eq!(retry.status.as_u16(), 409, "{}", retry.body);
+                if retry.headers.contains_key("idempotent-replayed") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let retry = call(&things, Method::POST, "/v1/things", &headers, None).await;
+            assert_eq!(retry.headers["idempotent-replayed"], "true");
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

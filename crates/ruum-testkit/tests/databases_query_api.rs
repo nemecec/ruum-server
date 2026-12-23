@@ -531,3 +531,66 @@ async fn sqlite_double_quoted_words_are_names_only() {
             .await;
     }
 }
+
+/// Card IDEMP-1 (WEB-2): the idempotency layer keeps no row of a tenant's database. A read with a
+/// key runs again on a retry; a call in write mode that returned rows gives a retry `409` and no
+/// value; a write without rows is answered again and runs once.
+#[tokio::test]
+async fn query_rows_are_never_kept_for_a_retry() {
+    let t = world().await;
+    let keyed = |req: RequestSpec, key: &str| req.header("idempotency-key", key);
+    let replayed = |r: &Response| r.headers.contains_key("idempotent-replayed");
+    let select = "select id, latin_name from plants order by id";
+
+    let read = keyed(t.read(select), "query-read-0001");
+    let first = t.send(Who::MemberEdit, read.clone()).await;
+    assert_eq!(first.status.as_u16(), 200, "{}", first.text());
+    assert!(first.text().contains("Rosa canina"));
+    let again = t.send(Who::MemberEdit, read).await;
+    assert_eq!(again.status.as_u16(), 200, "{}", again.text());
+    assert!(!replayed(&again), "the rows of a read were kept");
+    assert_ne!(
+        first.json().unwrap()["query_id"],
+        again.json().unwrap()["query_id"],
+        "the retry of a read runs again"
+    );
+
+    let rows = keyed(t.write(select), "query-rows-0001");
+    let first = t.send(Who::MemberEdit, rows.clone()).await;
+    assert_eq!(first.status.as_u16(), 200, "{}", first.text());
+    // The handler says it itself: on Postgres the trigger of migration 0076 would hide a miss.
+    assert_eq!(first.headers["cache-control"], "no-store");
+    assert!(first.text().contains("Rosa canina"));
+    let again = t.send(Who::MemberEdit, rows).await;
+    assert_eq!(again.status.as_u16(), 409, "{}", again.text());
+    assert!(replayed(&again));
+    assert!(!again.text().contains("Rosa canina"));
+
+    let write = keyed(
+        t.write("update plants set common_name = 'wild rose' where id = 1"),
+        "query-write-001",
+    );
+    let first = t.send(Who::MemberEdit, write.clone()).await;
+    assert_eq!(first.status.as_u16(), 200, "{}", first.text());
+    let again = t.send(Who::MemberEdit, write).await;
+    assert!(replayed(&again), "{}", again.text());
+    assert_eq!(first.json(), again.json());
+
+    // A refused statement wrote nothing: its error is not kept either.
+    let refused = keyed(t.write("select 1; select 2"), "query-refused-1");
+    for _ in 0..2 {
+        let r = t.send(Who::MemberEdit, refused.clone()).await;
+        assert_eq!(r.status.as_u16(), 422, "{}", r.text());
+        assert!(!replayed(&r));
+    }
+    // So is a body that the extractor refuses before the handler runs.
+    let bad_body = keyed(
+        t.query(json!({ "sql": 1, "mode": "write" })),
+        "query-bad-body-1",
+    );
+    for _ in 0..2 {
+        let r = t.send(Who::MemberEdit, bad_body.clone()).await;
+        assert_eq!(r.status.as_u16(), 422, "{}", r.text());
+        assert!(!replayed(&r));
+    }
+}

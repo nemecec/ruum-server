@@ -1796,6 +1796,74 @@ pub(crate) mod tests {
         assert_eq!(bad.body["error"], "unsupported_grant_type");
     }
 
+    /// Card IDEMP-1 (AUTH-8): the answer of the consent holds the one-time code, so it says
+    /// `no-store` and the idempotency table does not keep it; a retry gets `409 conflict`.
+    #[tokio::test]
+    async fn an_oauth_code_is_never_kept_for_a_retry() {
+        let (app, oidc, _) = app();
+        let (session, csrf) = sign_in(&app, &oidc, "consent@example.test").await;
+        let cookie = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let me = [("cookie", cookie.as_str())];
+        let tenants = call(&app, Method::GET, "/v1/tenants", &me, None).await;
+        let tid = tenants.body["items"][0]["tenant"]["id"].clone();
+        let reg = call(
+            &app,
+            Method::POST,
+            "/v1/oauth/register",
+            &[],
+            Some(json!({ "client_name": "Claude", "redirect_uris": ["http://127.0.0.1:9999/cb"] })),
+        )
+        .await;
+        let client = reg.body["client_id"].as_str().unwrap();
+        let start = call(
+            &app,
+            Method::GET,
+            &format!(
+                "/v1/oauth/authorize?response_type=code&client_id={client}\
+                 &redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb\
+                 &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=s"
+            ),
+            &me,
+            None,
+        )
+        .await;
+        let location = start.headers["location"].to_str().unwrap();
+        let request = url::Url::parse("https://ruum.localhost")
+            .unwrap()
+            .join(location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "request")
+            .expect("the consent page")
+            .1
+            .into_owned();
+        let body = json!({
+            "request": request,
+            "approve": true,
+            "tenant_id": tid,
+            "new_agent": { "name": "mcp", "scope": { "subtree": null, "max_role": "view" } },
+        });
+        let headers = [
+            ("cookie", cookie.as_str()),
+            ("ruum-csrf", csrf.as_str()),
+            ("idempotency-key", "consent-key-0001"),
+        ];
+        let uri = "/v1/oauth/consent";
+        let first = call(&app, Method::POST, uri, &headers, Some(body.clone())).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        assert_eq!(first.headers["cache-control"], "no-store");
+        assert!(
+            first.body["redirect_to"]
+                .as_str()
+                .unwrap()
+                .contains("code=")
+        );
+        let retry = call(&app, Method::POST, uri, &headers, Some(body)).await;
+        assert_eq!(retry.status, StatusCode::CONFLICT, "{}", retry.body);
+        assert_eq!(retry.headers["idempotent-replayed"], "true");
+        assert!(!retry.body.to_string().contains("code="));
+    }
+
     #[tokio::test]
     async fn oauth_authorize_redirects_or_shows_400() {
         let (app, _, _) = app();

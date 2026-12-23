@@ -9,7 +9,7 @@
 //! error body, the `sqlstate` of a failed statement and the `Retry-After` header of `503
 //! database_not_ready`.
 
-use crate::auth::{JsonBody, MaybePrincipal, RequestContext};
+use crate::auth::{JsonBody, MaybePrincipal, NothingWritten, RequestContext};
 use crate::error::{ApiResult, HttpError};
 use crate::limits::{client_ip, rate_limited_response};
 use crate::routes::nodes::{path_id, to_json};
@@ -35,7 +35,11 @@ use uuid::Uuid;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/databases/{node_id}/schema", get(get_database_schema))
-        .route("/v1/databases/{node_id}/query", post(query_database))
+        .route(
+            "/v1/databases/{node_id}/query",
+            // The whole route, so a refusal of its extractors is marked too.
+            post(query_database).layer(axum::middleware::from_fn(refusals_keep_no_key)),
+        )
         .route(
             "/v1/public/tenants/{tenant_id}/databases/{node_id}/query",
             // The whole route, its extractors too (the optional sign-in looks up a session),
@@ -46,6 +50,21 @@ pub fn router() -> Router<AppState> {
             "/v1/databases/{node_id}/queries",
             get(list_database_queries),
         )
+}
+
+/// Marks every answer of `queryDatabase` that is not a success with [`NothingWritten`]: a failed
+/// statement is rolled back, and a refused request (also by an extractor: the body, the tenant,
+/// the path) ran nothing. Without it the trigger of migration 0076 would turn the stored `4xx`
+/// into `409 conflict` for the retry (card IDEMP-1, WEB-2).
+async fn refusals_keep_no_key(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut res = next.run(req).await;
+    if !res.status().is_success() {
+        res.extensions_mut().insert(NothingWritten);
+    }
+    res
 }
 
 /// Runs the public query route in [`ruum_core::db_pool::with_public_core_timeouts`]: every
@@ -99,6 +118,13 @@ pub async fn get_database_schema(
 }
 
 /// Runs one statement. `POST /v1/databases/{node_id}/query` (operationId `queryDatabase`).
+///
+/// The rows belong to the tenant's own database, so the idempotency layer keeps none of them
+/// (card IDEMP-1, WEB-2): a read, and a statement that was refused or failed
+/// ([`refusals_keep_no_key`]), gives the key up ([`NothingWritten`]); a write that returned rows
+/// says `Cache-Control: no-store`, so a retry gets `409 conflict` and does not write again. A
+/// write without rows is answered again. A call that fails after its commit (the query log) keeps
+/// the key (`ruum_core::identity::idempotency::write_committed`).
 pub async fn query_database(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
@@ -106,20 +132,30 @@ pub async fn query_database(
     JsonBody(b): JsonBody<QueryRequest>,
 ) -> ApiResult<Response> {
     let id = path_id(node)?;
-    Ok(
-        match query::query_at(
-            &state.services.databases,
-            &ctx,
-            id,
-            b,
-            &state.config.public_url,
-        )
-        .await
-        {
-            Ok(r) => Json(to_json(&r)?).into_response(),
-            Err(e) => answer(e),
-        },
+    let read = b.mode.unwrap_or(StatementMode::Read) == StatementMode::Read;
+    let result = query::query_at(
+        &state.services.databases,
+        &ctx,
+        id,
+        b,
+        &state.config.public_url,
     )
+    .await;
+    let mut res = match result {
+        Ok(r) => {
+            let mut res = Json(to_json(&r)?).into_response();
+            if !r.rows.is_empty() {
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+            res
+        }
+        Err(e) => answer(e),
+    };
+    if read {
+        res.extensions_mut().insert(NothingWritten);
+    }
+    Ok(res)
 }
 
 /// Runs one read-only SQL query against a published database's public schema (card V-1b).

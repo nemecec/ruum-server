@@ -112,7 +112,9 @@ pub(crate) struct OAuthGrantRow {
     pub client_id: String,
     pub audience: String,
     pub refresh_hash: Option<[u8; 32]>,
-    pub previous_refresh_hash: Option<[u8; 32]>,
+    /// The hashes of the spent refresh tokens of the grant and when each was spent
+    /// (`agent_oauth_spent_tokens`).
+    pub spent_refresh: Vec<([u8; 32], OffsetDateTime)>,
     pub refresh_expires_at: Option<OffsetDateTime>,
     pub ended_at: Option<OffsetDateTime>,
 }

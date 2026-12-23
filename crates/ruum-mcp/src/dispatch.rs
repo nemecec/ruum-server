@@ -1,10 +1,11 @@
 //! Runs a tool call as its REST operation through the in-process API router.
 //!
 //! The arguments become the path, the query, the headers and the body of one request, sent
-//! with the caller's token and a fresh `Idempotency-Key` for writes. The answer becomes the tool
-//! result: the JSON body on success, and on failure a result with `isError: true` that carries
-//! the Ruum error body and the HTTP status (and `retry_after`, the seconds of the `Retry-After`
-//! header, when the API sent one: an agent cannot read the headers).
+//! with the caller's token and a fresh `Idempotency-Key` for writes (not for a `queryDatabase`
+//! in read mode). The answer becomes the tool result: the JSON body on success, and on failure a
+//! result with `isError: true` that carries the Ruum error body and the HTTP status (and
+//! `retry_after`, the seconds of the `Retry-After` header, when the API sent one: an agent cannot
+//! read the headers).
 
 use crate::catalog::{BodyKind, ParamIn, ToolSpec};
 use axum::Router;
@@ -112,7 +113,7 @@ pub fn build_request(
     if let Some(t) = &caller.tenant {
         builder = builder.header(ruum_api::TENANT_HEADER, t);
     }
-    if method != Method::GET {
+    if method != Method::GET && !is_read_query(spec, &args) {
         builder = builder.header(
             ruum_api::IDEMPOTENCY_HEADER,
             format!("mcp-{}", uuid::Uuid::now_v7()),
@@ -156,6 +157,14 @@ pub fn build_request(
     builder
         .body(body)
         .map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("bad request: {e}")))
+}
+
+/// Whether the call is a `queryDatabase` in read mode (the default): it writes nothing, so it
+/// needs no `Idempotency-Key` (card IDEMP-1, WEB-2).
+fn is_read_query(spec: &ToolSpec, args: &JsonObject) -> bool {
+    let mode = args.get("body").and_then(|b| b.get("mode"));
+    spec.operation == "queryDatabase"
+        && mode.is_none_or(|m| m.is_null() || m.as_str() == Some("read"))
 }
 
 /// Refuses unknown properties and missing required ones, with a hint for the agent.
@@ -440,6 +449,24 @@ mod tests {
             build_request(&caller(), spec, args(json!({"q": "plan & co", "limit": 5}))).unwrap();
         assert_eq!(req.uri().query(), Some("q=plan+%26+co&limit=5"));
         assert!(req.headers().get(ruum_api::IDEMPOTENCY_HEADER).is_none());
+    }
+
+    /// Card IDEMP-1 (WEB-2): a query in read mode carries no key; a write does.
+    #[test]
+    fn a_read_query_has_no_idempotency_key() {
+        let c = Catalog::load();
+        let spec = c.get("query_database").unwrap();
+        let has_key = |body: Value| {
+            build_request(&caller(), spec, args(json!({"node_id": "n", "body": body})))
+                .unwrap()
+                .headers()
+                .contains_key(ruum_api::IDEMPOTENCY_HEADER)
+        };
+        assert!(!has_key(json!({"sql": "select 1"})));
+        assert!(!has_key(json!({"sql": "select 1", "mode": "read"})));
+        assert!(has_key(
+            json!({"sql": "delete from plants", "mode": "write"})
+        ));
     }
 
     #[test]

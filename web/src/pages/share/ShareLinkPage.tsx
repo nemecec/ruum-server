@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useLocation } from 'react-router'
-import { client, linkClient, RuumApiError, unwrap, type Schemas } from '../../api/client'
+import { linkClient, publicClient, RuumApiError, unwrap, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { browser } from '../../app/browser'
 import { fileTypeLabel, formatBytes, formatDate, formatWhen } from '../../components/format'
@@ -45,10 +45,13 @@ type State =
   | { step: 'failed'; error: unknown }
   | { step: 'ready'; link: Resolved }
 
-/** Opens a link: `resolveShareLink` with the token (and password) in the body. */
+/**
+ * Opens a link: `resolveShareLink` with the token (and password) in the body. It sends no
+ * credentials, so a `401` always means the password of the link, never an ended session.
+ */
 async function resolveLink(token: string, password?: string): Promise<State> {
   try {
-    const link = await unwrap(client.POST('/v1/share-links/resolve', { body: { token, ...(password ? { password } : {}) } }))
+    const link = await unwrap(publicClient.POST('/v1/share-links/resolve', { body: { token, ...(password ? { password } : {}) } }))
     return { step: 'ready', link }
   } catch (e) {
     if (e instanceof RuumApiError && e.status === 401) return { step: 'password', wrong: Boolean(password) }

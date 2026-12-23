@@ -1,5 +1,10 @@
 //! The Postgres agent store (tables `agents`, `agent_keys`) and OAuth server (`oauth_clients`,
-//! `agent_oauth_grants`, `oauth_codes`).
+//! `agent_oauth_grants`, `agent_oauth_spent_tokens`, `oauth_codes`).
+//!
+//! **Lock order** (card IDEMP-1, AUTH-7): an OAuth code, then the agent row, then the grants of
+//! the agent. Disabling an agent and removing a member update the agent first and its grants
+//! after it, so a token request and a consent take the agent row ([`lock_agent`]) before they
+//! lock a grant.
 
 use super::memory::{Relation, check_access, relation};
 use super::oauth::*;
@@ -103,6 +108,17 @@ async fn agent_in(conn: &mut PgConnection, t: TenantId, id: AgentId) -> Result<A
     .await?
     .ok_or_else(|| Error::not_found("agent"))?;
     agent_from(&r)
+}
+
+/// Locks the agent row, before any lock on a grant of the agent (the lock order in the module
+/// docs). `no key update`, as an update takes it, so foreign key checks do not wait.
+async fn lock_agent(conn: &mut PgConnection, t: TenantId, id: AgentId) -> Result<()> {
+    sqlx::query("select 1 from agents where tenant_id = $1 and id = $2 for no key update")
+        .bind(t)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 async fn caller_role(conn: &mut PgConnection, ctx: &Context) -> Result<Option<MemberRole>> {
@@ -867,7 +883,7 @@ const CLIENT_COLS: &str =
 
 impl PgOAuthServer {
     /// Issues tokens for a live grant and rotates its refresh token, in the caller's
-    /// transaction. Checks the agent.
+    /// transaction. Checks the agent. The caller holds the locks of the agent and the grant.
     /// Rotates the refresh token of `grant` and issues tokens to its agent. Writes
     /// `agent.token_issued` (`grant_type`: `authorization_code` or `refresh_token`) in the same
     /// transaction (decision 0003-4).
@@ -887,6 +903,8 @@ impl PgOAuthServer {
             .map_err(|_| OAuthError::invalid_grant("the agent does not exist"))?;
         check_live(&agent)?;
         let refresh = secret::random_secret(REFRESH_PREFIX);
+        // The trigger `agent_oauth_grants_spent_token` (migration 0077) keeps the token that this
+        // replaces, so its reuse is found however many rotations later (AUTH-2).
         sqlx::query(
             "update agent_oauth_grants set previous_refresh_hash = refresh_token_hash, \
              refresh_token_hash = $3, refresh_expires_at = now() + make_interval(days => $4), \
@@ -1035,6 +1053,8 @@ impl OAuthServer for PgOAuthServer {
         }
         let (agent, mut outbox) = match (consent.agent_id, consent.new_agent) {
             (Some(id), _) => {
+                // The agent before its grants, and no disable between the check and the grant.
+                lock_agent(&mut tx, tenant, id).await?;
                 let a = agent_in(&mut tx, tenant, id).await?;
                 if a.owner_id != user {
                     return Err(Error::not_found("agent"));
@@ -1134,7 +1154,7 @@ impl OAuthServer for PgOAuthServer {
                 let r = sqlx::query(
                     "select c.tenant_id, c.grant_id, c.code_challenge, c.redirect_uri, \
                      c.used_at, c.expires_at > now() as live, g.client_id, g.agent_id, \
-                     g.audience, g.ended_at from oauth_codes c join agent_oauth_grants g \
+                     g.audience from oauth_codes c join agent_oauth_grants g \
                      on g.tenant_id = c.tenant_id and g.id = c.grant_id \
                      where c.code_hash = $1 for update of c",
                 )
@@ -1171,7 +1191,18 @@ impl OAuthServer for PgOAuthServer {
                 let grant_client: String = r.try_get("client_id").map_err(Error::from)?;
                 let agent_id: AgentId = r.try_get("agent_id").map_err(Error::from)?;
                 let audience: String = r.try_get("audience").map_err(Error::from)?;
-                let ended: Option<OffsetDateTime> = r.try_get("ended_at").map_err(Error::from)?;
+                // The agent, then the grant (the lock order); a disable or a new consent that
+                // was first is seen here.
+                lock_agent(&mut tx, tenant, agent_id).await?;
+                let ended: Option<OffsetDateTime> = sqlx::query_scalar(
+                    "select ended_at from agent_oauth_grants \
+                     where tenant_id = $1 and id = $2 for update",
+                )
+                .bind(tenant)
+                .bind(grant)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(Error::from)?;
                 let check = (|| {
                     if !live {
                         return Err(OAuthError::invalid_grant("the code has expired"));
@@ -1233,6 +1264,19 @@ impl OAuthServer for PgOAuthServer {
             } => {
                 let hash = secret::sha256(&refresh_token);
                 let mut tx = self.area.system().await?;
+                // The agent of the grant, read without a lock; the agent is locked before the
+                // grant (the lock order), and the token is checked again under both locks.
+                let holder: Option<(TenantId, AgentId)> = sqlx::query_as(
+                    "select tenant_id, agent_id from agent_oauth_grants \
+                     where refresh_token_hash = $1 and ended_at is null",
+                )
+                .bind(&hash[..])
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(Error::from)?;
+                if let Some((tenant, agent_id)) = holder {
+                    lock_agent(&mut tx, tenant, agent_id).await?;
+                }
                 let r = sqlx::query(
                     "select tenant_id, id, client_id, agent_id, audience, \
                      refresh_expires_at > now() as live from agent_oauth_grants \
@@ -1243,15 +1287,36 @@ impl OAuthServer for PgOAuthServer {
                 .await
                 .map_err(Error::from)?;
                 let Some(r) = r else {
-                    // Reuse of an old refresh token ends the grant.
-                    sqlx::query(
-                        "update agent_oauth_grants set ended_at = coalesce(ended_at, now()) \
-                         where previous_refresh_hash = $1",
+                    // Reuse of any old refresh token of a live grant ends the grant.
+                    let ended = sqlx::query(
+                        "update agent_oauth_grants g set ended_at = now() \
+                         where g.ended_at is null and (g.previous_refresh_hash = $1 \
+                         or exists (select 1 from agent_oauth_spent_tokens s \
+                         where s.token_hash = $1 and s.tenant_id = g.tenant_id \
+                         and s.grant_id = g.id)) \
+                         returning g.tenant_id, g.agent_id, g.client_id",
                     )
                     .bind(&hash[..])
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await
                     .map_err(Error::from)?;
+                    for g in &ended {
+                        use crate::audit::events;
+                        let tenant: TenantId = g.try_get("tenant_id").map_err(Error::from)?;
+                        let agent_id: AgentId = g.try_get("agent_id").map_err(Error::from)?;
+                        let oauth_client: String = g.try_get("client_id").map_err(Error::from)?;
+                        let agent = agent_in(&mut tx, tenant, agent_id).await?;
+                        crate::audit::postgres::record_in(
+                            &mut tx,
+                            &events::context(tenant, events::agent_actor(agent_id, agent.owner_id)),
+                            events::agent_oauth_reuse_detected_entry(
+                                agent_id,
+                                &oauth_client,
+                                client,
+                            ),
+                        )
+                        .await?;
+                    }
                     tx.commit().await.map_err(Error::from)?;
                     return Err(OAuthError::invalid_grant("the refresh token is not valid"));
                 };

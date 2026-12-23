@@ -108,6 +108,18 @@ export const client = createClient<paths>({
 })
 client.use(ruumHeaders)
 
+/**
+ * The client of the operations that need no sign-in (`resolveShareLink`, `previewInvitation`): no
+ * cookies, no CSRF header, no idempotency key. With them, the server would refuse the call of a
+ * browser that still holds the cookie of an ended session (card IDEMP-1, WEB-3).
+ */
+export const publicClient = createClient<paths>({
+  baseUrl: typeof window === 'undefined' ? '' : window.location.origin,
+  credentials: 'omit',
+  headers: { Accept: 'application/json' },
+  fetch: (request: Request) => globalThis.fetch(request),
+})
+
 /** Listeners for `401 unauthenticated`, so the app can send the user to sign-in. */
 const unauthenticatedListeners = new Set<() => void>()
 
