@@ -2627,7 +2627,7 @@ async fn the_trash_ends_a_grant_that_a_running_release_wrote_late() {
 #[tokio::test]
 async fn a_publish_that_waited_while_the_app_was_trashed_is_refused() {
     use crate::apps::provider::LifecycleHook;
-    for again in [false, true] {
+    for (again, restored) in [(false, false), (true, false), (false, true), (true, true)] {
         let w = world().await;
         let app = w.app_in(&w.m(), w.projects, "Planner").await;
         let yaml = named_binding("docs", w.docs);
@@ -2668,6 +2668,13 @@ async fn a_publish_that_waited_while_the_app_was_trashed_is_refused() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!publish.is_finished());
         w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+        if restored {
+            // The whole trash passed while it waited (Kimi r11): nobody asked for a publish since.
+            w.s.nodes
+                .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+                .await
+                .unwrap();
+        }
         drop(held);
         let e = publish.await.unwrap().unwrap_err();
         assert!(e.to_string().contains("in the trash"), "{e:?}");

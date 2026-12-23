@@ -246,6 +246,16 @@ fn app_in_trash() -> Error {
     )
 }
 
+fn app_was_in_trash() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the app was in the trash while this publish waited",
+        )
+        .with_hint("publish again"),
+    )
+}
+
 pub(crate) fn live_switch_busy() -> Error {
     Error::Api(
         ApiError::new(
@@ -729,11 +739,24 @@ impl AppService {
 
     /// Refuses an app that went to the trash while the caller waited for its live switch. The trash
     /// hook ends the grants under the same switch, so either it sees what the caller wrote or
-    /// the caller sees the trash here (card PUBLISH-2, Kimi).
-    async fn refuse_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+    /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since:
+    /// a restore gives no access back, so a publish that was asked for before the trash (`since`,
+    /// or the approval of one) does not either.
+    async fn refuse_trashed(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        since: time::OffsetDateTime,
+    ) -> Result<()> {
         let ctx = super::bindings::app_ctx(tenant, app);
-        if self.deps.nodes.is_trashed(&ctx, app).await? {
-            return Err(app_in_trash());
+        let now = self.deps.nodes.is_trashed(&ctx, app).await?;
+        let trashed = now || self.deps.typed.trashed_since(tenant, app, since).await?;
+        if trashed {
+            return Err(if now {
+                app_in_trash()
+            } else {
+                app_was_in_trash()
+            });
         }
         Ok(())
     }
@@ -1025,6 +1048,7 @@ impl AppService {
                 && let Some(m) = dep.manifest.as_ref()
                 && !self.live_bindings_complete(ctx.tenant, app, m).await?
             {
+                let asked = crate::now();
                 let _switch = self.lock_live_switch(ctx.tenant, app).await?;
                 // A release that ran while this one waited (Kimi re-check of the run 13 B-1
                 // fixes): this deployment is no longer live, and syncing its manifest would
@@ -1038,7 +1062,7 @@ impl AppService {
                 if current.live_deployment_id != Some(dep.id) {
                     return Err(store::live_changed());
                 }
-                self.refuse_trashed(ctx.tenant, app).await?;
+                self.refuse_trashed(ctx.tenant, app, asked).await?;
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned, None)
@@ -1407,6 +1431,7 @@ impl AppService {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
         // that shuts down waits for it too (card PUBLISH-2).
         let _working = self.background.begin();
+        let asked = crate::now();
         let manifest = dep
             .manifest
             .clone()
@@ -1495,7 +1520,7 @@ impl AppService {
         if current.live_deployment_id != app.live_deployment_id {
             return Err(store::live_changed());
         }
-        self.refuse_trashed(ctx.tenant, app.node_id).await?;
+        self.refuse_trashed(ctx.tenant, app.node_id, asked).await?;
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
@@ -1620,6 +1645,8 @@ impl AppService {
                         })
                     })
                     .collect::<Vec<_>>();
+                // Once more: the record counts only a trash after itself.
+                self.refuse_trashed(ctx.tenant, app.node_id, asked).await?;
                 begun = Some(migrations.clone());
                 self.deps
                     .store
