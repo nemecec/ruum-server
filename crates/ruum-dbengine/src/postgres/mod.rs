@@ -711,7 +711,25 @@ impl DatabaseEngine for PostgresEngine {
         role: &RoleRef,
         valid_for: Duration,
     ) -> Result<AppCredentials, EngineError> {
-        app_roles::credentials(self, role, valid_for).await
+        app_roles::credentials(self, role, None, valid_for).await
+    }
+
+    async fn app_credentials_for(
+        &self,
+        role: &RoleRef,
+        holder: Uuid,
+        valid_for: Duration,
+    ) -> Result<AppCredentials, EngineError> {
+        app_roles::credentials(self, role, Some(holder), valid_for).await
+    }
+
+    async fn end_older_app_credentials(
+        &self,
+        role: &RoleRef,
+        holder: Uuid,
+        keep_for: Duration,
+    ) -> Result<(), EngineError> {
+        app_roles::end_older(self, role, holder, keep_for).await
     }
 
     async fn suspend_app_role(&self, role: &RoleRef) -> Result<(), EngineError> {

@@ -34,6 +34,9 @@ if (!process.env.RUUM_BINDING_DB) {
   process.exit(1);
 }
 const pool = new pg.Pool({ connectionString: process.env.RUUM_BINDING_DB, max: 5 });
+// The database can end an idle connection. Without this handler that would stop the app; the pool
+// opens a new connection for the next query.
+pool.on("error", (e) => log("warn", "an idle database connection ended with {error_code}", { error_code: e?.code ?? "unknown" }));
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);

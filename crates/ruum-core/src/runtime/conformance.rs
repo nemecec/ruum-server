@@ -460,6 +460,7 @@ pub const DRIVER_CASES: &[&str] = &[
     "image_of_another_app_refused",
     "stop",
     "scale_to_zero_and_wake",
+    "a_sleeping_instance_is_replaced",
     "touch_keeps_service_awake",
     "job_completes",
     "job_times_out",
@@ -487,6 +488,7 @@ const DRIVER_CASE_FNS: &[(&str, DriverCase)] = cases![
     image_of_another_app_refused,
     stop,
     scale_to_zero_and_wake,
+    a_sleeping_instance_is_replaced,
     touch_keeps_service_awake,
     job_completes,
     job_times_out,
@@ -970,6 +972,43 @@ async fn stop(c: &Ctx<'_>) -> CaseResult {
             "the program went on after the stop: {:?}",
             texts(&logs)
         );
+    }
+    Ok(())
+}
+
+/// What the sandbox directory does with an instance whose database password ends (card
+/// DB-RENEW): asleep, it can be stopped and never wakes again, and a new start of the same
+/// deployment runs with the values of its own spec. (A wake keeps the values of the start.)
+async fn a_sleeping_instance_is_replaced(c: &Ctx<'_>) -> CaseResult {
+    let id = new_identity(Environment::Live);
+    let program = [Step::Env("GENERATION".into()), Step::Serve];
+    let with = async |value: &str| -> Result<WorkloadSpec, CaseError> {
+        let mut spec = c.service(id, &program).await?;
+        if let WorkloadKind::Service(s) = &mut spec.kind {
+            s.idle_timeout = Some(c.timing.idle_timeout);
+        }
+        spec.env = vec![EnvVar::plain("GENERATION", value)];
+        Ok(spec)
+    };
+    let old = c.start(with("one").await?).await?;
+    c.wait_line(&old, "GENERATION=one").await?;
+    c.wait_for(&old, "scaled to zero", c.timing.idle_timeout, |x| {
+        x.state == InstanceState::ScaledToZero
+    })
+    .await?;
+    c.driver
+        .stop(id.tenant, old.id)
+        .await
+        .map_err(|e| fail(format!("stop of a sleeping instance failed: {e}")))?;
+    let new = c.start(with("two").await?).await?;
+    check!(new.id != old.id, "the new start has the old instance's ID");
+    c.wait_line(&new, "GENERATION=two").await?;
+    match c.driver.wake(id.tenant, old.id).await {
+        Ok(_) => return Err(fail("the replaced instance woke up")),
+        Err(e) => check!(
+            matches!(e.code(), "invalid_state" | "instance_not_found"),
+            "wake after the replacement: {e}"
+        ),
     }
     Ok(())
 }
