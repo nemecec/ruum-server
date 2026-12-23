@@ -4028,7 +4028,8 @@ mod tests {
     /// Card DB-RENEW: an instance with a database password is not woken once it is too old, on
     /// either path that wakes (the replica that knows it, and one that finds it in the shared
     /// slot), and a running one is replaced by the sweep. Two replicas make one replacement. An
-    /// instance without a database is woken and left alone; an unknown answer changes nothing.
+    /// instance without a database is woken and left alone. While the answer is not known, a sleeping
+    /// one is not woken, and a running one goes on until the last age only.
     async fn an_old_instance_is_replaced_across_replicas(r: Replicas) {
         let old = Duration::from_millis(1500);
         let holds: Holds = Arc::new(Mutex::new(Some(true)));
