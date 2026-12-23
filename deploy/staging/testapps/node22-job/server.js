@@ -4,7 +4,8 @@
 //
 // A real app uses `isOwnJob` of @ruum/app after the SDK has checked the token's signature. This app has
 // no dependency and does nothing with a job, so it only reads the claims: the same rule, without the
-// signature. Do not copy it.
+// signature. Nobody can send it a Ruum-User of their own (the gateway removes every incoming Ruum-*
+// header; ops/jobs-check.sh tries it), but do not copy this.
 const http = require('http');
 const crypto = require('crypto');
 const boot = crypto.randomUUID();

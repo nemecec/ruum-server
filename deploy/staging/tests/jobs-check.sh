@@ -117,6 +117,9 @@ reset; echo $((DUE + 30)) >"$F/reboot-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the test app restarted' "an app that restarts after the run makes the check incomplete, not failed"
 reset; echo $((DUE + 30)) >"$F/reboot-at"; printf '%s %s\n' $((DUE + 60)) $R1 >>"$F/runs"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the test app restarted' "and one that got the run before and after its restart never passes"
+# Kimi review 6 of JOBS-1: a rotated log no longer holds the first of two starts.
+reset; printf '%s %s\n' $((DUE + 2)) $R2 >>"$F/runs"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the app got 1 runs that the runtime API'"'"'s logs do not name' "a run in the app that no log names makes the check incomplete, never passed"
 reset; echo $((DUE + 30)) >"$F/restart-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
 reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
@@ -171,6 +174,10 @@ want 0 'jobs-check: scheduled jobs are off' 'NOTE jobs: scheduled jobs are off, 
 # No test app yet.
 reset; run ''
 want 0 "$PASSED (job app SKIPPED)" 'SKIP jobs: no RUUM_JOBS_HOST (STG_SMOKE_JOBS_HOST)' "without the test app: a clear SKIP line, no failure"
+reset; run
+grep -oE 'Ruum-User: [^ ]+' "$F/curl-calls" | cut -d. -f2 | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | openssl base64 -d -A | grep -qxF "{\"actor\":\"app\",\"env\":\"live\",\"sub\":\"app:$A\",\"aud\":\"app:$A\"}" &&
+  ok "the request from outside carries a made-up Ruum-User of the app itself" || bad "the made-up Ruum-User: $(cat "$F/curl-calls")"
+reset; run ''
 [[ ! -e "$F/curl-calls" ]] && ok "without the test app nothing is called" || bad "it called $(cat "$F/curl-calls")"
 reset; run "jobs.team.apps.ruum.test'; drop table x"
 want 1 'jobs-check: FAILED' 'is not <app>.<space>' "an odd host is refused before any query of it"

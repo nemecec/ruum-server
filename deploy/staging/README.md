@@ -1344,7 +1344,8 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   times were missed in the last 24 hours (backlog T-472); `release.sh` shows a NOTE as a warning. With
   the test app it waits for the next due time (about 3 to 9 minutes, 11 when the job does not start) and wants exactly one start of
   that due time in the logs of all runtime API pods together (`a job run starts`, with `due`), that run
-  once in the app, and the app's `403` for a request from outside to the job's path. In the test
+  once in the app, and the app's `403` for a request from outside to the job's path with a
+  made-up `Ruum-User` (the gateway removes it). In the test
   app's own space it also looks at apps with a job that are in the trash or suspended: no start of
   that due time and no new sandbox. When a runtime API pod or the test app restarts meanwhile, a part of the
   evidence is gone: the check says INCOMPLETE (exit 2), run it again.

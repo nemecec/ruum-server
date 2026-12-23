@@ -38,7 +38,8 @@ HOST="${RUUM_JOBS_HOST:-}"
 DUE_WAIT="${RUUM_JOBS_DUE_WAIT:-330}"
 RUN_WAIT="${RUUM_JOBS_RUN_WAIT:-180}"
 # While the app has no run yet: a claim whose answer got lost comes back after CLAIM_LEASE (150
-# seconds), and its run then has the same limits.
+# seconds), and its run then has the same limits. The platform may start a due time up to 10 minutes
+# late; this check wants the run in the app within these 5 minutes.
 LATE_WAIT="${RUUM_JOBS_LATE_WAIT:-300}"
 AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
 POLL="${RUUM_JOBS_POLL:-5}"
@@ -160,8 +161,13 @@ for _ in 1 2 3 4 5 6; do
   sleep "$POLL"
 done
 [[ $awake == yes ]] || { fail "https://$HOST/jobs does not answer as testapps/node22-job"; finish; }
-code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 40 -X POST "https://$HOST/jobs/tick" 2>/dev/null || true)"
-[[ "$code" == 403 ]] && pass "a request from outside to the path of the job is refused by the app (403)" ||
+# With a made-up Ruum-User of the app itself: the gateway takes it off (it removes every incoming
+# Ruum-* header) and sends its own token of the visitor, which the app refuses. The test app does
+# not check signatures, so a 200 here means that such a header reached it.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+forged="$(printf '{"alg":"EdDSA"}' | b64url).$(printf '{"actor":"app","env":"live","sub":"app:%s","aud":"app:%s"}' "$A" "$A" | b64url).eA"
+code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 40 -X POST -H "Ruum-User: $forged" "https://$HOST/jobs/tick" 2>/dev/null || true)"
+[[ "$code" == 403 ]] && pass "a request from outside to the path of the job, with a made-up Ruum-User, is refused by the app (403)" ||
   fail "a request from outside to the path of the job answered ${code:-nothing}, want the app's 403"
 
 # The stopped apps with jobs of the same space: "<app> <suspended|trashed>".
@@ -209,7 +215,7 @@ if ! pods_before="$(instances)" || [[ -z "$pods_before" ]]; then unread "could n
 # waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
 # before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
 # list.
-end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0 boot_before="$boot"
+end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0 boot_before="$boot" runs_before="$runs"
 while :; do
   app_runs || true
   at="$(date +%s)"
@@ -241,7 +247,11 @@ else
     unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"
   else
     got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
-    [[ "$got" == 1 ]] && pass "the app got this run once" || fail "the app got the run of the due time $due $got times, want once"
+    [[ "$got" == 1 ]] && pass "the app got this run once" ||
+      fail "the app got the run of the due time $due $got times in the $LATE_WAIT seconds after it, want once"
+    # A run that the app got in this time and no log names: a part of the logs is gone (rotated).
+    unknown="$(grep -vxF -f <(printf '%s\n' "${runs_before:-none}" "$(starts "$A" true)") <<<"$runs" | grep -c . || true)"
+    [[ "$unknown" == 0 ]] || unread "the app got $unknown runs that the runtime API's logs do not name, so the logs are not complete: run it again"
   fi
 fi
 if ! row="$(next_due)"; then
