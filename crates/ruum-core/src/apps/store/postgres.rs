@@ -269,7 +269,9 @@ async fn insert_release_run(
 
 /// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays
 /// locked (shared) until that write commits, so a sweep or the trash that takes or ends the record
-/// comes wholly before the write or wholly after it.
+/// comes wholly before the write or wholly after it. A trash of the app since the record began ends
+/// the fence as well: a server of the release before runs the trash hook too, and does not know
+/// the record.
 async fn hold_fence(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
@@ -279,8 +281,11 @@ async fn hold_fence(
         return Ok(());
     };
     let held: Option<i32> = sqlx::query_scalar(
-        "select 1 from app_release_runs \
-         where tenant_id = $1 and deployment_id = $2 and owner_id = $3 for share",
+        "select 1 from app_release_runs r \
+         where r.tenant_id = $1 and r.deployment_id = $2 and r.owner_id = $3 \
+         and not exists (select 1 from provider_deliveries d \
+          where d.tenant_id = $1 and d.node_id = r.app_node_id and d.hook = 'trashed' \
+          and d.created_at > r.started_at) for share of r",
     )
     .bind(tenant)
     .bind(f.deployment)

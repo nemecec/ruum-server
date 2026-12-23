@@ -2,6 +2,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="hold_fence ignores the owner"
 FILE="crates/ruum-core/src/apps/store/postgres.rs"
-PERL='s/deployment_id = \$2 and owner_id = \$3 for share/deployment_id = \$2 and \$3::uuid is not null for share/'
+PERL='s/r\.deployment_id = \$2 and r\.owner_id = \$3/r.deployment_id = \$2 and \$3::uuid is not null/'
 TESTS="-p ruum-core --lib apps::store::conformance::tests::postgres_store_filters_by_tenant_without_rls -- --exact"
 PLACEHOLDER=0

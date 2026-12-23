@@ -724,6 +724,8 @@ pub(crate) struct ApprovedRelease<'a> {
     pub id: Uuid,
     pub bound_bindings: &'a Value,
     pub migrations: Option<&'a ApprovedMigrations>,
+    /// When the person decided: a trash after that ends the approval too (card PUBLISH-2).
+    pub decided_at: Option<time::OffsetDateTime>,
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -930,6 +932,13 @@ impl AppService {
             .await?
             .ok_or_else(unusable)?;
         check_use(&a, &ctx.actor, dep.id, crate::now())?;
+        // A restore gives no access back, and neither does a decision from before the trash.
+        self.refuse_trashed(
+            ctx.tenant,
+            app.node_id,
+            a.decided_at.unwrap_or(a.created_at),
+        )
+        .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;
@@ -968,6 +977,7 @@ impl AppService {
                 id: taken.id,
                 bound_bindings: &taken.bound_bindings,
                 migrations: approved_migs.as_ref(),
+                decided_at: taken.decided_at,
             }),
             force,
             None,

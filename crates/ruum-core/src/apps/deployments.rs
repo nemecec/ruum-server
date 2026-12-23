@@ -742,7 +742,7 @@ impl AppService {
     /// the caller sees the trash here (card PUBLISH-2, Kimi). Also an app that is back since:
     /// a restore gives no access back, so a publish that was asked for before the trash (`since`,
     /// or the approval of one) does not either.
-    async fn refuse_trashed(
+    pub(super) async fn refuse_trashed(
         &self,
         tenant: TenantId,
         app: NodeId,
@@ -1431,7 +1431,9 @@ impl AppService {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
         // that shuts down waits for it too (card PUBLISH-2).
         let _working = self.background.begin();
-        let asked = crate::now();
+        let asked = approval
+            .and_then(|a| a.decided_at)
+            .unwrap_or_else(crate::now);
         let manifest = dep
             .manifest
             .clone()

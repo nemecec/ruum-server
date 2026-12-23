@@ -772,7 +772,7 @@ before it answers. When that fails, its record stays for the sweeper.
 
 An app in the trash gets nothing back, and its records end. An app that was in the trash since the
 release began gets nothing back either, also when a server of an earlier release ran the trash hook, and a
-publish that waited meanwhile is refused (`409`). The trash ends the grants at once, and
+publish that waited meanwhile is refused (`409`). A trash ends the approvals that a person gave before it. The trash ends the grants at once, and
 again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
 the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
 

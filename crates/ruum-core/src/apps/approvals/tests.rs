@@ -606,6 +606,40 @@ async fn an_approved_publish_goes_live_once_as_the_agent() {
     assert_eq!(w.live(app).await, Some(live.id));
 }
 
+/// Card PUBLISH-2 (Kimi r12, 2): a restore gives no access back, so a decision from before the trash
+/// does not count after it.
+#[tokio::test]
+async fn an_approval_from_before_a_trash_is_not_used_after_the_restore() {
+    let w = world().await;
+    let app = w.app("Back again").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.editor).await;
+    let dep = w.preview(&agent, app, site).await;
+    let yes = json!({ "decision": "approve" });
+    let before = w.ask(&agent, app, dep).await;
+    w.decide(&w.e(), app, before, yes.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    w.s.nodes
+        .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let e = w.publish(&agent, app, dep, Some(before)).await.unwrap_err();
+    assert_eq!(e.http_status(), 409, "{e:?}");
+    assert!(e.to_string().contains("in the trash"), "{e:?}");
+    assert_eq!(w.live(app).await, None);
+    assert_eq!(w.row(app, before).await.status, "approved", "not spent");
+    // A person decides again after the restore.
+    let after = w.ask(&agent, app, dep).await;
+    w.decide(&w.e(), app, after, yes).await.unwrap();
+    let done = w.publish(&agent, app, dep, Some(after)).await.unwrap();
+    assert!(matches!(done, Published::Live(_)));
+}
+
+/// Two publishes at the same time with one approval.
 #[tokio::test]
 async fn two_publishes_with_one_approval_make_one_release() {
     let w = Arc::new(world().await);
@@ -1826,6 +1860,7 @@ async fn the_release_grants_only_the_approved_binding_plan() {
             id: Uuid::nil(),
             bound_bindings: bound,
             migrations: None,
+            decided_at: None,
         }
     }
     // The approved plan passes.

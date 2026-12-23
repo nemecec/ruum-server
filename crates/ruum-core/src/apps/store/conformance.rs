@@ -7749,6 +7749,81 @@ pub(crate) mod tests {
         assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
     }
 
+    /// Card PUBLISH-2 (Kimi r12, 1): the app goes to the trash while a release runs, and a server of the
+    /// release before runs the hook, which leaves the record. The release writes nothing more.
+    /// A trash of another app or from before the record changes nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_trash_ends_the_fence_of_a_release_that_runs(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let (n, other) = (h.app_node(a, ua).await, h.app_node(a, ua).await);
+        let ca = ctx(a, ua);
+        s.insert_app(&ca, app(n, &unique("trash-run")))
+            .await
+            .unwrap()
+            .unwrap();
+        let trash = async |node: NodeId, ago: f64| {
+            let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+                .await
+                .unwrap();
+            sqlx::query(
+                "insert into provider_deliveries \
+                 (tenant_id, delivery_id, provider, hook, node_id, payload, created_at) \
+                 values ($1, $2, 'ruum.webapp', 'trashed', $3, '{}', \
+                  now() - make_interval(secs => $4))",
+            )
+            .bind(a)
+            .bind(Uuid::now_v7())
+            .bind(node)
+            .bind(ago)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        };
+        let d = Uuid::now_v7();
+        trash(n, 60.0).await;
+        s.begin_release_run(
+            &ca,
+            NewReleaseRun {
+                app_node_id: n,
+                deployment_id: d,
+                regrant_live: None,
+                migrations: Vec::new(),
+                targets: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let mine = RunFence::of_release(d);
+        trash(other, 0.0).await;
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_some());
+        trash(n, 0.0).await;
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
+        let live = NewDeployment {
+            id: d,
+            ..deployment(n, Environment::Live, DeploymentState::Live)
+        };
+        let publish = Release {
+            kind: ReleaseKind::Publish,
+            expected_live: None,
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        let e = s.release_of_run(&ca, live, publish, Some(mine)).await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        // The sweep still finds the record and ends it.
+        let taken = s.take_release_run(a, d).await.unwrap().unwrap();
+        assert!(s.end_release_run(a, n, Some(taken.fence())).await.unwrap());
+    }
+
     /// The Postgres store keeps every row in its tenant with row-level security off, so only
     /// the tenant filters of its statements hold (the mutation `apps-tenant-filter-postgres`
     /// drops one).
