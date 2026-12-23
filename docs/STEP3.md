@@ -295,8 +295,10 @@ App code runs on the same origin as the gateway's own paths. The rules that foll
   release before runs: until then such a pod still puts codes into addresses. An old gateway
   answers the new post with `404`, and a sign-in that began on an old gateway gets `400` on a new
   one, because its state shows the nonce. So while the pods change, a sign-in can fail and the
-  person starts it again. To avoid that, roll out the gateway before the platform (a new gateway works with an
-  old platform).
+  person starts it again. A new gateway works with an old platform, so the gateway first would avoid
+  it. The release does not do that (decided by the integration of run 44): `deploy-chart.sh` rolls the core and
+  the gateway in one step, and a step with only the gateway would put the new chart's settings on the old
+  core. Nobody uses staging, and people who are signed in notice nothing. Before real users: O-92.
 - **Workers from before.** A browser that has a worker at `/` from before this rule replaces it at its
   next visit to the app (it looks for a new script after a page load); that visit itself still goes
   through the old worker. A worker in a folder that an app widened to `/` with
@@ -491,8 +493,9 @@ secret.
        each other (provisional): the claim within 12 s of the request, the write within 18 s, the
        listener's request 20 s, the supervisor's launch request 25 s, a connection 30 s. At most
        1024 launches are in work at once per replica, 256 of one tenant, 512 whose tenant is not
-       known yet and 4 of one address (provisional; `429` above that). A request that finds a
-       claim younger than 23 s, without its launch in the seal, gets `503`: the claim can still
+       known yet and 4 of one address (provisional; `429` above that). After a launch that did not
+       happen come two clean-ups of 5 s at most: its registration at the egress proxy (card EGRESS-1),
+       then its claim. A request that finds a claim younger than 28 s, without its launch in the seal, gets `503`: the claim can still
        be in work and be given back. An older one gets `403`.
        A claim whose write may have gone through (a timeout, a cut answer, `500`, `502`, `504`)
        or whose answer was lost is kept and not answered again (`403`): the run ends as exited
@@ -2109,8 +2112,8 @@ which is run 38's own intended state.
    image is enough on the laptop (with its pinned version), with multi-tenancy headers.
 6. **OpenBao KV v2** for app secrets (OpenBao already runs in dev mode on the laptop; secrets of
    the laptop are lost on restart, which is fine for dev; `dev.sh seed` sets the fixture's).
-7. **App events** need no new system: they are rows in the platform's Postgres (decision 0011-4). The NATS
-   that runs unused on staging and the laptop goes away (card O-NATS, backlog O-82).
+7. **App events** need no new system: they are rows in the platform's Postgres (decision 0011-4). The
+   unused NATS is out of staging and of the laptop stack (card OPS-10, run 44; its empty volume: O-90).
 8. **A headless browser** for the post-deploy check: Playwright's Chromium (the build server has
    it for `e2e_browser.sh`).
 9. **A database pooler** (PgBouncer or pgcat) in front of the data cluster on the app networks.
@@ -3395,6 +3398,30 @@ Milestones after run 42: M1 and M2 are done. **M3**: unchanged (P-173). **M4 "re
 report parts stay 8 of 8 built, and T-451 and T-452 are fixed. The widget still waits for the rest of
 T-235, for T-492, P-202 to P-204 and P-237. R-6 and R-4 are not built, R-5 is off (O-83). The fixes of
 T-5's two reviews are on `main`; T-444, T-453 and T-484 are left.
+
+Choices of run 44 (OPS-9, OPS-10, GATEWAY-3, EGRESS-1; provisional, `docs/digests/2026-12-28-run44.md`):
+
+- **Migration 0072** (OPS-9, one new table). The release before (run 42) works with it. The permission schema has
+  the number 2: PRIV-1 of run 42 changed it after the card was built. The protection against an older server
+  begins with the release after this one.
+- **OPS-9** and **OPS-10**: `deploy/staging/README.md` ("Changing a secret", "The Postgres CA", "Zitadel's
+  administrator", "Restore test", "NATS is gone") and `scripts/buildbox/README.md` (P-256, P-257).
+- **GATEWAY-3**: see "App code on the gateway's origin" (P-258). `loginStart` for an app answers `200` with a page
+  that posts the code, and not `302`: the one contract change that is not an addition.
+- **EGRESS-1**: see "How an app runs" rule 2 and `crates/ruum-egress/README.md` (P-259). `egress.allow` works on
+  Kubernetes. On staging the internet of apps is on (`egress.control` of the chart); `ops/egress-off.sh` turns it
+  off at once.
+- **The integration** (P-260): the server counts the bytes of each egress proxy apart, over the TLS control
+  port; the check of the internet says SKIP while no test app is set, because that app can be built only when
+  the internet is on; a server image says by a label that it knows the control port, so a rollback to run 42
+  does not give the old server settings that it refuses; sandboxes say their disk use (O-86); a claim of a
+  launch counts as in work for 28 s (Kimi's re-check).
+- **Not accepted**: none.
+
+Milestones after run 44: M1 and M2 are done; with EGRESS-1, a node22 app with npm dependencies can be built
+on staging. **M3**: unchanged (P-173). **M4 "reports and more"**: the report parts stay 8 of 8 built, and no
+finding of the gateway keeps the widget off any more. It still waits for the rest of T-235, for T-492 and for
+the person (P-202 to P-204, P-237). R-6 and R-4 are not built, R-5 is off (O-83).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
