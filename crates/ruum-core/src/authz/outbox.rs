@@ -62,7 +62,8 @@
 //! - A refused *move* is a hold too: the node is still at its old place, so a grant on that place,
 //!   a share setting of the node, or a new item below the node would give more than the old and the
 //!   new state. Other moves go, if they have nothing to do with the node or its old place
-//!   ([`is_related`]); else they only leave their old place. A move waits only for older ones.
+//!   ([`is_related`]); else they only leave their old place, and are no hold any more. So of two
+//!   refused moves, one inside the other, neither shows the inner node on the way.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
@@ -451,7 +452,7 @@ fn is_move(unit: &Unit) -> bool {
 /// Whether a `parent` unit only deletes: the node is gone.
 fn ends_places(unit: &Unit) -> bool {
     let deletes = |u: &RelationshipUpdate| matches!(u, RelationshipUpdate::Delete(_));
-    unit.updates.iter().all(deletes)
+    unit.stage == Stage::Parent && unit.updates.iter().all(deletes)
 }
 
 /// The most updates of one move that stay in one request. More come from many moves of one node
@@ -460,8 +461,8 @@ const LONG_MOVE: usize = 200;
 
 /// Ends the old places of a long move in requests of their own, so that a short move is left. The
 /// node has `editors_share_off` from the first request to the move itself, because an old place
-/// can be what keeps its editors from sharing. Sends nothing more after `turn`: then the old
-/// places that are left stay in the move. The error is the engine's refusal.
+/// can be what keeps its editors from sharing. A node that is gone needs none. Sends nothing more
+/// after `turn`: then the old places that are left stay in the move. The error is the engine's refusal.
 async fn shorten_move(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -480,14 +481,17 @@ async fn shorten_move(
         .iter()
         .cloned()
         .partition(|u| matches!(u, RelationshipUpdate::Touch(_)));
+    let gone = new.is_empty();
     let mut token = None;
     let mut ended = 0;
     for part in old.chunks(WRITE_PART - 1) {
         if token.is_some() && turn.is_over() {
             break;
         }
-        let mut request = vec![RelationshipUpdate::Touch(guard.clone())];
-        request.extend(part.iter().cloned());
+        let mut request = part.to_vec();
+        if !gone {
+            request.insert(0, RelationshipUpdate::Touch(guard.clone()));
+        }
         match authz.write(request).await {
             Ok(t) => {
                 token = Some(t);
@@ -500,7 +504,7 @@ async fn shorten_move(
     // One old place stays, so it is still a move.
     let ended = ended.min(old.len().saturating_sub(1));
     unit.updates = old[ended..].iter().cloned().chain(new).collect();
-    if !share_is_off(conn, tenant, &node).await? {
+    if !gone && !share_is_off(conn, tenant, &node).await? {
         unit.updates.push(RelationshipUpdate::Delete(guard));
     }
     Ok(token.ok_or_else(|| "a move without an old place".to_string()))
@@ -557,22 +561,22 @@ async fn is_related(
 /// What is left of a move, and the token of what was written. `None`: the engine refused it all.
 type Moved = std::result::Result<(ConsistencyToken, Vec<RelationshipUpdate>), String>;
 
-/// Sends the move of one node while a refused `editors_share_off` or an older refused move holds
+/// Sends the move of one node while a refused `editors_share_off` or another refused move holds
 /// (see the module docs).
 async fn send_move(
     conn: &mut PgConnection,
     tenant: TenantId,
     authz: &dyn Authz,
     unit: &Unit,
-    (hold, older): (&Hold, &Hold),
+    hold: &Hold,
     newest: Option<&ConsistencyToken>,
 ) -> Result<Moved> {
     let node = unit.updates[0].relationship().object.clone();
     // Below a node that is still elsewhere, or with such a node or its old place below it, the new
-    // place is not what Postgres says. Older moves only: two moves never wait for each other.
-    let below: HashSet<_> = older.moved.union(&older.left).cloned().collect();
-    let elsewhere = !older.moved.is_empty()
-        && is_related(&mut *conn, tenant, &node, &older.moved, &below).await?;
+    // place is not what Postgres says.
+    let below: HashSet<_> = hold.moved.union(&hold.left).cloned().collect();
+    let elsewhere = !hold.moved.is_empty()
+        && is_related(&mut *conn, tenant, &node, &hold.moved, &below).await?;
     let missing = &hold.share;
     let guarded =
         !missing.is_empty() && is_related(&mut *conn, tenant, &node, missing, missing).await?;
@@ -583,29 +587,37 @@ async fn send_move(
             Err(e) => Err(e),
         };
     }
-    let mut refusal = "waits for the move of another node that the engine refused".to_string();
+    // With the guard the people who edit the node cannot share it, whatever the old and the new
+    // place say. It stays when Postgres has the setting on the node itself; else it goes with the
+    // rest of the row.
+    let guard = Relationship {
+        object: node.clone(),
+        relation: SHARE_OFF.into(),
+        subject: SubjectRef::object(ObjectRef::new("user", "*")),
+    };
+    let stays = share_is_off(&mut *conn, tenant, &node).await?;
+    let (mut new, old): (Vec<_>, Vec<_>) = unit
+        .updates
+        .iter()
+        .cloned()
+        .partition(|u| matches!(u, RelationshipUpdate::Touch(_)));
+    let mut request = old.clone();
     if !elsewhere {
-        let guard = Relationship {
-            object: node.clone(),
-            relation: SHARE_OFF.into(),
-            subject: SubjectRef::object(ObjectRef::new("user", "*")),
-        };
-        let mut request = unit.updates.clone();
-        request.push(RelationshipUpdate::Touch(guard.clone()));
-        match authz.write(request).await {
-            Ok(t) => {
-                // The guard stays when Postgres has the setting on the node itself; else it goes
-                // with the rest of the row.
-                let stays = share_is_off(&mut *conn, tenant, &node).await?;
-                let end = (!stays).then_some(RelationshipUpdate::Delete(guard));
-                return Ok(Ok((t, end.into_iter().collect())));
-            }
-            Err(Error::EngineRefused(m)) => refusal = m,
-            Err(e) => return Err(e),
-        }
+        // The whole move. Else the node only leaves its old place, and the move is not a hold any
+        // more: so two moves never wait for each other.
+        request.append(&mut new);
     }
-    // At least the old place goes, when it does not keep the editors of the node from sharing. The
-    // setting is one for all users, so any user shows it.
+    request.push(RelationshipUpdate::Touch(guard.clone()));
+    let refusal = match authz.write(request).await {
+        Ok(t) => {
+            new.extend((!stays).then_some(RelationshipUpdate::Delete(guard)));
+            return Ok(Ok((t, new)));
+        }
+        Err(Error::EngineRefused(m)) => m,
+        Err(e) => return Err(e),
+    };
+    // Without a guard at least the old place goes, when it does not keep the editors of the node
+    // from sharing. The setting is one for all users, so any user shows it.
     let anybody = SubjectRef::object(ObjectRef::new("user", uuid::Uuid::nil().to_string()));
     // As fresh as the last write of this pass, which Postgres does not have yet.
     let token = match newest {
@@ -618,11 +630,8 @@ async fn send_move(
     {
         return Ok(Err(refusal));
     }
-    let (new, old): (Vec<_>, Vec<_>) = unit
-        .updates
-        .iter()
-        .cloned()
-        .partition(|u| matches!(u, RelationshipUpdate::Touch(_)));
+    let touches = |u: &&RelationshipUpdate| matches!(u, RelationshipUpdate::Touch(_));
+    let new = unit.updates.iter().filter(touches).cloned().collect();
     match authz.write(old).await {
         Ok(t) => Ok(Ok((t, new))),
         Err(Error::EngineRefused(m)) => Ok(Err(m)),
@@ -634,15 +643,14 @@ async fn send_move(
 /// stage by stage and by halves, in the order of [`super::batch`]. With a `hold`, or from the
 /// moment that a touch that takes rights away is refused, sends only what cannot give more than
 /// anybody meant (see the module docs). Sends nothing more after `turn`, but always one request.
-/// `older` is the part of the hold that comes from older rows. `attempts` counts the tries
-/// before. An error means that the engine is away: nothing is known about the row, and the whole
-/// row is tried again.
+/// `attempts` counts the tries before. An error means that the engine is away: nothing is known
+/// about the row, and the whole row is tried again.
 async fn send(
     conn: &mut PgConnection,
     tenant: TenantId,
     authz: &dyn Authz,
     (updates, attempts): (Vec<RelationshipUpdate>, i32),
-    (mut hold, older): (Hold, Hold),
+    mut hold: Hold,
     turn: Turn,
     newest: Option<&ConsistencyToken>,
 ) -> Result<Sent> {
@@ -662,8 +670,15 @@ async fn send(
         }
     }
     let mut all = role_steps(units(updates));
+    // A purge of the old place of a node that is still there in the engine: what is above that
+    // place can be what keeps the editors of the node from sharing.
+    let under_moved = all.iter().filter(|u| ends_places(u)).any(|u| {
+        let node = &u.updates[0].relationship().object;
+        hold.left.contains(node) || hold.moved.contains(node)
+    });
     for i in 0..all.len() {
-        if !is_move(&all[i]) || all[i].updates.len() <= LONG_MOVE {
+        let goes = is_move(&all[i]) || (ends_places(&all[i]) && !under_moved);
+        if !goes || all[i].updates.len() <= LONG_MOVE {
             continue;
         }
         requests += 1;
@@ -709,7 +724,8 @@ async fn send(
                     Stage::TouchNarrowing | Stage::DeleteGranting => true,
                     Stage::Parent => {
                         is_move(u)
-                            || (hold.share.is_empty() && (hold.moved.is_empty() || ends_places(u)))
+                            || (hold.share.is_empty()
+                                && (hold.moved.is_empty() || (ends_places(u) && !under_moved)))
                     }
                     Stage::TouchGranting | Stage::DeleteNarrowing => false,
                 });
@@ -731,7 +747,7 @@ async fn send(
             continue;
         }
         requests += 1;
-        let one_by_one = !hold.share.is_empty() || !older.moved.is_empty();
+        let one_by_one = !hold.share.is_empty() || !hold.moved.is_empty();
         let answer = if stage == Stage::Parent && one_by_one && is_move(first) {
             if part.len() > 1 {
                 // One move after the other: each has its own guard.
@@ -741,7 +757,7 @@ async fn send(
                 continue;
             }
             let newest = sent.token.as_ref().or(newest);
-            send_move(&mut *conn, tenant, authz, first, (&hold, &older), newest).await?
+            send_move(&mut *conn, tenant, authz, first, &hold, newest).await?
         } else {
             match authz.write(flat(&part)).await {
                 Ok(t) => Ok((t, Vec::new())),
@@ -1039,7 +1055,7 @@ async fn apply_rows(
         // Of the older and the later rows: an older one must not give what a later one limits,
         // also when the older one is due first. [`send`] sees to the limits of the row itself.
         let (older, later) = (&pending[..i], &pending[i + 1..]);
-        let hold = (Hold::of(older.iter().chain(later)), Hold::of(older));
+        let hold = Hold::of(older.iter().chain(later));
         let p = &mut pending[i];
         let updates = (std::mem::take(&mut p.updates), p.attempts);
         let sent = send(
@@ -2225,6 +2241,51 @@ mod tests {
         assert!(has(&authz, "node:m", "edit", "e").await);
     }
 
+    /// While the engine refuses a move, a purge of the old place does not take the setting away
+    /// that keeps the editors of the node from sharing (Kimi's re-check 10).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_purge_of_an_old_place_gives_no_share(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        let editor = RelationshipUpdate::Touch("node:n#editor@user:e".parse().unwrap());
+        let start = [
+            share_off("r"),
+            share_off("new"),
+            parent("o", "r"),
+            parent("n", "o"),
+            viewer("o", "u"),
+            editor,
+            parent("z", "r"),
+        ];
+        put(&pool, t, &start).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("node:n#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("n", "o")), parent("n", "new")]).await;
+        put(&pool, t, &[off(parent("o", "r")), off(viewer("o", "u"))]).await;
+        // A purge that has nothing to do with it goes.
+        put(&pool, t, &[off(parent("z", "r"))]).await;
+        for _ in 0..2 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        assert!(!sees(&authz.inner, "n", "u").await, "the grants go");
+        let z = authz
+            .inner
+            .read(&ObjectRef::new("node", "z"))
+            .await
+            .unwrap();
+        assert!(z.is_empty());
+        authz.heal();
+        for _ in 0..3 {
+            all_due(&pool, t).await;
+            apply_pending(&pool, &authz, 100).await.unwrap();
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        assert!(!has(&authz, "node:n", "share", "e").await);
+        assert!(has(&authz, "node:n", "edit", "e").await);
+    }
+
     /// Two moves that the engine refused, one node inside the other: they do not wait for each
     /// other after the repair.
     #[sqlx::test(migrations = "../../migrations")]
@@ -2242,9 +2303,14 @@ mod tests {
             assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
         }
         authz.heal();
-        for _ in 0..3 {
+        // Each turn ends after one request: `n` is never seen in `f` at its new place (Kimi's
+        // TREE1-RELATED-MOVE-1).
+        for _ in 0..12 {
             all_due(&pool, t).await;
-            apply_pending(&pool, &authz, 100).await.unwrap();
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!sees(&authz.inner, "n", "u").await);
         }
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
         assert!(sees(&authz.inner, "f", "u").await);
@@ -2687,9 +2753,10 @@ mod tests {
         retry_in(&pool, t, first, None).await;
         apply_after_commit(&pool, &authz, t, &[first]).await;
         assert!(!sees(&authz.inner, "n", "u").await);
-        for _ in 0..3 {
+        // The middle row alone first, then all.
+        for limit in [1, 100, 100, 100] {
             all_due(&pool, t).await;
-            apply_pending(&pool, &authz, 1).await.unwrap();
+            apply_pending(&pool, &authz, limit).await.unwrap();
             assert!(!sees(&authz.inner, "n", "u").await);
         }
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
@@ -2825,6 +2892,26 @@ mod tests {
             .unwrap();
         let all: Vec<_> = all.iter().map(|r| r.to_string()).collect();
         assert_eq!(all, ["node:n#editor@user:e", "node:n#parent@node:last"]);
+        // The same history, and then the node is purged (Kimi's TREE1-PARENT-2).
+        put(&pool, t, &[parent("g", "p0")]).await;
+        apply_pending(&pool, &authz, 100).await.unwrap();
+        assert!(sees(&authz.inner, "g", "u").await);
+        let gone: Vec<_> = (0..1100)
+            .map(|i| off(parent("g", &format!("p{i}"))))
+            .collect();
+        put(&pool, t, &gone).await;
+        for _ in 0..4 {
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let all = authz
+            .inner
+            .read(&ObjectRef::new("node", "g"))
+            .await
+            .unwrap();
+        assert!(all.is_empty());
     }
 
     /// The cost of rows that only wait grows with their number, not with its square (that took 400
