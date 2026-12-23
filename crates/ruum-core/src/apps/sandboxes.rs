@@ -137,6 +137,10 @@ const SLOT_POLL: Duration = Duration::from_millis(250);
 /// LIM-1): a visitor who reloads a refused app costs no lock and no count for this long.
 const OVER_LIMIT_CACHE: Duration = Duration::from_secs(3);
 
+/// The shortest time between two tries of the requests of one app to move its slot's running
+/// time on, while the store does not answer (cards LIM-1 and LR-2).
+const MARK_RETRY: Duration = Duration::from_secs(1);
+
 /// The workspace limit of the directory (card LIM-1, [`SandboxDirectory::with_limit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxLimit {
@@ -452,30 +456,6 @@ impl Drop for LeaseGuard {
     }
 }
 
-/// Forgets that the running time of a slot moved on, unless the store said so (card LR-2): also when
-/// the caller gives up while the store works.
-struct MarkGuard<'a> {
-    inner: &'a Inner,
-    key: &'a Key,
-    at: tokio::time::Instant,
-    done: bool,
-}
-
-impl Drop for MarkGuard<'_> {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
-        // A mark or an admission since then stays.
-        if let Some(slot) = slots.get_mut(self.key)
-            && slot.marked == Some(self.at)
-        {
-            slot.marked = None;
-        }
-    }
-}
-
 /// The result of a wake or a start.
 #[derive(Clone, Debug)]
 enum Flight {
@@ -517,6 +497,8 @@ struct Slot {
     /// When this process last moved the slot's running time on (card LIM-1); `None` when it
     /// has not, or marked the instance idle since.
     marked: Option<tokio::time::Instant>,
+    /// When a request last tried to move it on ([`MARK_RETRY`]).
+    mark_tried: Option<tokio::time::Instant>,
     /// Until when this process answers `over_limit` for the key without asking the store
     /// ([`OVER_LIMIT_CACHE`]).
     refused_until: Option<tokio::time::Instant>,
@@ -1290,37 +1272,58 @@ impl Inner {
         }
     }
 
-    /// Moves the running time of the key's slot on for its instance `id` (card LIM-1), at most
-    /// once per refresh in this process. False when the slot names another instance or none. After
-    /// an error, and after a call that was given up while the store worked, the next call tries again.
+    /// Moves the running time of the key's slot on for its instance `id` (card LIM-1), unless the
+    /// store did so for this process within the refresh time. False when the slot names another
+    /// instance or none. Only an answer of the store counts: a write that failed, was given up or
+    /// still runs in another call holds nothing back (card LR-2).
     async fn mark_active(&self, key: &Key, id: InstanceId) -> Result<bool> {
         let Some(limit) = self.limit else {
             return Ok(true);
         };
+        if self.marked_within(key, limit.refresh) {
+            return Ok(true);
+        }
+        let now = tokio::time::Instant::now();
+        let (tenant, deployment, env) = (key.0, key.1, record_env_of(key.2));
+        let done = self
+            .store
+            .mark_sandbox_active(tenant, deployment, env, id.0, limit.active_for)
+            .await?;
+        if done {
+            self.set_marked(key, Some(now));
+        }
+        Ok(done)
+    }
+
+    /// [`Self::mark_active`] for a request, which is answered all the same: at most one try in
+    /// [`MARK_RETRY`], so the requests of a busy app do not all wait for one slow write.
+    async fn mark_requested(&self, key: &Key, id: InstanceId) {
+        let Some(limit) = self.limit else {
+            return;
+        };
+        if self.marked_within(key, limit.refresh) {
+            return;
+        }
         let now = tokio::time::Instant::now();
         {
             let mut slots = self.slots.lock().expect("sandbox slots lock");
-            let slot = slots.entry(*key).or_default();
-            if slot
-                .marked
-                .is_some_and(|t| now.duration_since(t) < limit.refresh)
-            {
-                return Ok(true);
+            let tried = &mut slots.entry(*key).or_default().mark_tried;
+            if tried.is_some_and(|t| now.duration_since(t) < MARK_RETRY.min(limit.refresh)) {
+                return;
             }
-            slot.marked = Some(now);
+            *tried = Some(now);
         }
-        let mut guard = MarkGuard {
-            inner: self,
-            key,
-            at: now,
-            done: false,
-        };
-        let done = self
-            .store
-            .mark_sandbox_active(key.0, key.1, record_env_of(key.2), id.0, limit.active_for)
-            .await;
-        guard.done = matches!(done, Ok(true));
-        done
+        if let Err(e) = self.mark_active(key, id).await {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not move the running time of a sandbox slot on");
+        }
+    }
+
+    /// Whether the store moved the running time of the key's slot on for this process within
+    /// `refresh`.
+    fn marked_within(&self, key: &Key, refresh: Duration) -> bool {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        let marked = slots.get(key).and_then(|s| s.marked);
+        marked.is_some_and(|t| t.elapsed() < refresh)
     }
 
     /// Marks the key's instance `id` idle in the shared slot (card LIM-1): it scaled to zero,
@@ -1343,9 +1346,7 @@ impl Inner {
 
     fn set_marked(&self, key: &Key, at: Option<tokio::time::Instant>) {
         let mut slots = self.slots.lock().expect("sandbox slots lock");
-        if let Some(slot) = slots.get_mut(key) {
-            slot.marked = at;
-        }
+        slots.entry(*key).or_default().marked = at;
     }
 
     /// Asks the store for a place under the workspace limit before a start or a wake (card
@@ -1544,9 +1545,7 @@ impl Inner {
             tracing::debug!(target: "ruum::apps", code = e.code(), "a sandbox touch failed");
         }
         let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
-        if let Err(e) = self.mark_active(&key, st.id).await {
-            tracing::warn!(target: "ruum::apps", error = %e, "could not move the running time of a sandbox slot on");
-        }
+        self.mark_requested(&key, st.id).await;
         match (self.locator)(st) {
             Some(u) => UpstreamAnswer::Ready { url: u.url() },
             None => {
@@ -4713,6 +4712,9 @@ mod tests {
             let slot = r.stores[0].sandbox_slot(r.tenant, row.id, RecordEnv::Preview);
             slot.await.unwrap().unwrap().activity
         };
+        let d3 = r.replica(1, None).with_limit(limit);
+        let id = d1.instance_of(&q).unwrap();
+        d3.register(r.tenant, id).await.unwrap();
         let before = version().await;
         let mut lock = pool.begin().await.unwrap();
         sqlx::query("lock table sandbox_slots in exclusive mode")
@@ -4720,11 +4722,15 @@ mod tests {
             .await
             .unwrap();
         let short = Duration::from_millis(500);
-        for _ in 0..2 {
-            let given_up = tokio::time::timeout(short, d2.active(&q)).await;
-            assert!(given_up.is_err(), "{given_up:?}");
-        }
+        // One after the other, and two at the same time (from two gateways).
+        let report = async || tokio::time::timeout(short, d2.active(&q)).await.is_err();
+        assert!(report().await);
+        assert_eq!(tokio::join!(report(), report()), (true, true));
         assert_eq!(version().await, before);
+        // Of two requests at the same time, one waits for the store.
+        let ask = async || tokio::time::timeout(short, d3.upstream(&q)).await.is_ok();
+        let (one, two) = tokio::join!(ask(), ask());
+        assert!(one ^ two, "{one} {two}");
         lock.rollback().await.unwrap();
         assert!(d2.active(&q).await.unwrap());
         assert_ne!(version().await, before);
