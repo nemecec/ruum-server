@@ -11,11 +11,12 @@ import { Actor } from '../../app/names'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
 import { formatDate, formatTime, formatWhen } from '../../components/format'
-import { t } from '../../i18n'
+import { t, tr } from '../../i18n'
 import {
   Actions,
   Badge,
   Button,
+  ButtonAnchor,
   Card,
   Code,
   Dialog,
@@ -47,6 +48,9 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
+import { approvalPowerChanges } from './changes'
+import { changeText } from './ChangeSummary'
+import { SourceFolder } from './DeploymentPage'
 
 const statusTone: Record<AppApproval['status'], BadgeTone> = {
   pending: 'warning',
@@ -205,7 +209,13 @@ function ApprovalBody({
   )
   const tfItems = unconfirmedTf.data?.items ?? []
 
+  // `null`: the request does not say, so the dialog says that instead of "nothing changes".
+  const powers = approvalPowerChanges(a.changes)
+  const previewUrl = app.previews.find((p) => p.id === a.deployment_id)?.url
   const hasChanges =
+    powers === null ||
+    powers.length > 0 ||
+    Boolean(a.changes.source) ||
     a.changes.bindings_added.length > 0 ||
     a.changes.bindings_removed.length > 0 ||
     a.changes.roles_added.length > 0 ||
@@ -306,6 +316,15 @@ function ApprovalBody({
 
       <Stack gap={2}>
         <h3>{t('apps.changes.title')}</h3>
+        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown')}</Note>}
+        {a.changes.source && (
+          <Note tone="warning">
+            {tr('apps.publish.otherFolder', {
+              folder: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.to} />,
+              live: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.from} />,
+            })}
+          </Note>
+        )}
         {!hasChanges ? (
           <Text>{t('apps.changes.nothing')}</Text>
         ) : (
@@ -332,6 +351,13 @@ function ApprovalBody({
             {a.changes.roles_added.map((role) => (
               <ListRow key={`radd-${role}`}>
                 <Text as="span">{t('apps.changes.role.new', { role })}</Text>
+              </ListRow>
+            ))}
+            {(powers ?? []).map((c, i) => (
+              <ListRow key={`power-${i}`}>
+                <Text as="span" tone={c.warn ? 'warning' : 'default'}>
+                  {changeText(c)}
+                </Text>
               </ListRow>
             ))}
             {a.changes.roles_removed.map((role) => (
@@ -419,6 +445,11 @@ function ApprovalBody({
       {Boolean(unconfirmedTf.error) && <ErrorNote error={unconfirmedTf.error} />}
 
       <Actions>
+        {previewUrl && (
+          <ButtonAnchor href={previewUrl} target="_blank" rel="noopener noreferrer">
+            {t('apps.preview.open')}
+          </ButtonAnchor>
+        )}
         {pending && canDecide ? (
           <>
             <Button onClick={onClose} disabled={busy}>

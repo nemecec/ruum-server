@@ -234,15 +234,20 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
   )
 }
 
+/** The class a person chose for one column that a publish makes or changes. */
+export type PublishClass = NonNullable<Schemas['PublishAppDeploymentRequest']['classes']>[number]
+
 /**
  * Makes a deployment live: Publish for a ready preview, Go back for an older version. `force` goes
- * back across a table change (the tables stay as they are).
+ * back across a table change (the tables stay as they are). `classes`: who may see the columns that
+ * the version makes or changes; when one is missing, the server answers `409` with the hint
+ * `classes_needed` and the columns, and nothing changes.
  */
-export async function publish(appId: string, deploymentId: string, force = false) {
+export async function publish(appId: string, deploymentId: string, force = false, classes?: PublishClass[]) {
   const res = await unwrap(
     client.POST('/v1/apps/{node_id}/deployments/{deployment_id}/publish', {
       params: { path: { node_id: appId, deployment_id: deploymentId } },
-      body: { force },
+      body: classes ? { force, classes } : { force },
     }),
   )
   return res

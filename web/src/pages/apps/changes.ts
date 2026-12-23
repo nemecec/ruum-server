@@ -6,7 +6,7 @@
 // so the person who publishes sees each such change in words before the button works.
 
 import type { Schemas } from '../../api/client'
-import type { Deployment } from './api'
+import type { AppApproval, Deployment } from './api'
 
 /**
  * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
@@ -82,6 +82,25 @@ function sameTarget(next: Deployment, live: Deployment | null, name: string, par
 
 function scopesOf(spec: Obj): string[] {
   return Array.isArray(spec.scopes) ? spec.scopes.filter((x): x is string => typeof x === 'string') : []
+}
+
+/**
+ * The new powers of roles and the other runtime that an agent's publish request names, as the lines
+ * that a person's own publish shows for them ({@link deploymentChanges}): the dialog for the less
+ * trusted publisher never says less (WEB-1). `null` when the request does not say (a server from
+ * before these fields): then the dialog must not claim that nothing changes.
+ */
+export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null {
+  if (!c.roles_changed || c.runtime === undefined || c.source === undefined) return null
+  const out: Change[] = []
+  if (c.runtime) out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
+  for (const r of c.roles_changed) {
+    if (r.grants_roles.to && !r.grants_roles.from) out.push({ sign: 'changed', warn: true, kind: 'role.grantsOn', role: r.role })
+    if (!r.grants_roles.to && r.grants_roles.from) out.push({ sign: 'changed', kind: 'role.grantsOff', role: r.role })
+    if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
+    if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
+  }
+  return out
 }
 
 /**

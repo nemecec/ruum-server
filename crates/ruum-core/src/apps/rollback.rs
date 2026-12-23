@@ -1694,6 +1694,10 @@ async fn retry_missing_issues(services: &Services, now: OffsetDateTime) -> Resul
 pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
     use futures::StreamExt;
 
+    // A server that stops begins no round, and waits for the one that runs (card PUBLISH-2).
+    let Some(_round) = services.apps.background.begin_round() else {
+        return Ok(RollbackRound::default());
+    };
     let now = crate::now();
     let watches = services
         .apps

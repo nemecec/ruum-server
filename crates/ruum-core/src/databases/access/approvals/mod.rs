@@ -61,7 +61,7 @@ use ruum_dbengine::{DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, ObjectName, Statement};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -446,9 +446,24 @@ pub fn planned_columns(
     up: &str,
     classes: &HashMap<String, DataClass>,
 ) -> Result<Vec<PlannedColumn>> {
+    planned_columns_on(engine, up, classes, &HashSet::new())
+}
+
+/// [`planned_columns`] against the live columns of the database (`existing`: the
+/// [`class_key`] of each). `CREATE TABLE IF NOT EXISTS` and `ADD COLUMN IF NOT EXISTS` do
+/// nothing to a column that is there, so such a column is not planned: a person is never asked
+/// for the class of an old column under the word "added" (DATABASES-3). A column that the same
+/// `up` drops first is left out too; it stays unconfirmed (`personal`) after the run.
+pub fn planned_columns_on(
+    engine: EngineKind,
+    up: &str,
+    classes: &HashMap<String, DataClass>,
+    existing: &HashSet<String>,
+) -> Result<Vec<PlannedColumn>> {
     let up = up.to_string();
     let classes = classes.clone();
-    let run = move || parse_planned(engine, &up, &classes);
+    let existing = existing.clone();
+    let run = move || parse_planned(engine, &up, &classes, &existing);
     match std::thread::Builder::new()
         .name("ruum-sql-plan".into())
         .stack_size(PARSE_STACK_BYTES)
@@ -498,6 +513,7 @@ fn parse_planned(
     engine: EngineKind,
     up: &str,
     classes: &HashMap<String, DataClass>,
+    existing: &HashSet<String>,
 ) -> Result<Vec<PlannedColumn>> {
     let statements = rules::parse_sql(engine, up).map_err(|_| unparsed_migration())?;
     let mut out = Vec::new();
@@ -517,11 +533,18 @@ fn parse_planned(
             decided_class: None,
         });
     };
+    // An `IF NOT EXISTS` on a column that is there changes nothing.
+    let there = |schema: &str, table: &str, column: &str| {
+        existing.contains(&class_key(schema, table, column))
+    };
     for s in &statements {
         match s {
             Statement::CreateTable(c) => {
                 let (schema, table) = schema_and_table(engine, &c.name);
                 for col in &c.columns {
+                    if c.if_not_exists && there(&schema, &table, &ident(engine, &col.name)) {
+                        continue;
+                    }
                     push(
                         &schema,
                         &table,
@@ -535,6 +558,11 @@ fn parse_planned(
                 let (schema, table) = schema_and_table(engine, &a.name);
                 for op in &a.operations {
                     match op {
+                        AlterTableOperation::AddColumn {
+                            if_not_exists: true,
+                            column_def,
+                            ..
+                        } if there(&schema, &table, &ident(engine, &column_def.name)) => {}
                         AlterTableOperation::AddColumn { column_def, .. } => push(
                             &schema,
                             &table,
@@ -1498,10 +1526,29 @@ impl DatabaseService {
             .await
     }
 
+    /// The [`class_key`] of every live column of a database, for [`planned_columns_on`].
+    pub(crate) async fn live_column_keys(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<HashSet<String>> {
+        Ok(self
+            .deps()
+            .columns
+            .list(tenant, node)
+            .await?
+            .into_iter()
+            .filter(|r| r.is_live())
+            .map(|r| class_key(&r.column.schema, &r.column.table, &r.column.column))
+            .collect())
+    }
+
     /// For D-2: a pending approval of the agent's migration `name` with `up` on real data.
     /// `planned_columns` come from parsing `up` ([`planned_columns`]; nothing runs), with the
     /// migration's `data_classes` (`classes`) as the author's suggestions: from an agent they
-    /// are never confirmed classes. Idempotent while pending (the same name and `up`).
+    /// are never confirmed classes. A column that is there already and that `up` only names
+    /// with `IF NOT EXISTS` is not planned ([`planned_columns_on`]). Idempotent while pending
+    /// (the same name and `up`).
     pub async fn request_migration(
         &self,
         ctx: &Context,
@@ -1519,7 +1566,8 @@ impl DatabaseService {
                 "/name",
             ));
         }
-        let planned = planned_columns(db.engine, up, classes)?;
+        let existing = self.live_column_keys(ctx.tenant, db.node_id).await?;
+        let planned = planned_columns_on(db.engine, up, classes, &existing)?;
         let key = self.deps().queries.keys.tenant_key(ctx.tenant).await?;
         let new = NewApproval {
             node: db.node_id,

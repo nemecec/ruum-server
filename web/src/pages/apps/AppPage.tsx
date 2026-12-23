@@ -38,12 +38,15 @@ import {
 } from '../../ui'
 import { t, tr } from '../../i18n'
 import { useApi } from '../../api/useApi'
-import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, listAppApprovals, listSecrets, manifestByPerson, publish, type App, type AppApproval, type Deployment } from './api'
+import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, listAppApprovals, listSecrets, manifestByPerson, publish, type App, type AppApproval, type Deployment, type PublishClass } from './api'
 import { AppAccessTab } from './AppAccessTab'
 import { AppApiKeysTab } from './AppApiKeysTab'
 import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
 import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote, appErrorText } from './AppError'
+import type { DataClass } from '../databases/api'
+import { ColumnChoice } from '../databases/ClassChoice'
+import { shownName } from '../databases/helpers'
 import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
@@ -418,6 +421,10 @@ export function DeploymentActions({ d, app, numbers, onChanged }: { d: Deploymen
   )
 }
 
+/** A column that the version makes or changes, as `error.details.planned_columns` lists it. */
+type NewColumn = AppApproval['changes']['planned_columns'][number]
+const newColumnKey = (c: NewColumn) => JSON.stringify([c.database_id, c.schema, c.table, c.column])
+
 /**
  * Publish a preview, or go back to an older version (copy.md 3.9, "Publish, requests and going
  * back"). The dialog is the confirmation; a person publishes at once. It shows what changes against
@@ -442,6 +449,12 @@ export function PublishDialog(props: {
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
+  // Who can see the new columns (journeys.md, DATABASES-1): the server names them when the publish
+  // does not say, and nothing goes live before the person chose. The classes in the migrations are
+  // only suggestions, whoever wrote them.
+  const [columns, setColumns] = useState<NewColumn[]>([])
+  const [colClasses, setColClasses] = useState<Record<string, DataClass>>({})
+  const changesTables = !back && Object.keys((d.manifest as { migrations?: object } | null)?.migrations ?? {}).length > 0
   const messageId = useId()
   const live = app.live_deployment
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
@@ -557,10 +570,23 @@ export function PublishDialog(props: {
     setError(undefined)
     let res: Deployment | null = null
     try {
-      const answer = await publish(app.node.id, d.id, force)
+      const classes: PublishClass[] | undefined = changesTables
+        ? columns.map((c) => ({
+            database_id: c.database_id,
+            schema: c.schema,
+            table: c.table,
+            column: c.column,
+            class: colClasses[newColumnKey(c)] ?? c.suggested_class ?? 'personal',
+          }))
+        : undefined
+      const answer = await publish(app.node.id, d.id, force, classes)
       res = 'id' in answer ? answer : null
     } catch (e) {
       setBusy(false)
+      if (e instanceof RuumApiError && e.hint === 'classes_needed' && Array.isArray(e.details?.planned_columns)) {
+        setColumns(e.details.planned_columns as NewColumn[])
+        return
+      }
       // A rollback across a table change needs `force` (publishAppDeployment).
       if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
         setForce(true)
@@ -602,6 +628,29 @@ export function PublishDialog(props: {
               live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} />,
             })}
           </Note>
+        )}
+        {columns.length > 0 && (
+          <Stack gap={2}>
+            <h3>{t('apps.approvals.columnsTitle')}</h3>
+            <Text role="status">{t('apps.publish.columnsHelp')}</Text>
+            <Text tone="muted" size="sm">
+              {t('apps.approvals.classesHelp')}
+            </Text>
+            {columns.map((c) => {
+              const key = newColumnKey(c)
+              return (
+                <ColumnChoice
+                  key={key}
+                  c={c}
+                  scope={c.database_id}
+                  agent={shownName(d.created_by.actor.display_name ?? t('actor.someone'))}
+                  value={colClasses[key] ?? c.suggested_class ?? 'personal'}
+                  disabled={busy}
+                  onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
+                />
+              )
+            })}
+          </Stack>
         )}
         <Text id={messageId}>{message}</Text>
         {(opensPublic || isPublicAfter) && (

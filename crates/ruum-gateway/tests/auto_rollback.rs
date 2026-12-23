@@ -32,7 +32,7 @@ use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
     DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
     LiveDeploymentQuery, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
-    SessionInfo, SessionRequest, UpstreamAnswer, UpstreamQuery,
+    SessionInfo, SessionRequest, UpstreamAnswer, UpstreamQuery, UpstreamTold,
 };
 use ruum_core::journal::EventType;
 use ruum_core::nodes::OnConflict;
@@ -140,12 +140,15 @@ impl CoreApi for SessionCore {
 
 struct MockSandboxes {
     answer: Mutex<UpstreamAnswer>,
+    /// The core says that the platform is at fault (card PUBLISH-2).
+    platform_fault: std::sync::atomic::AtomicBool,
 }
 
 impl MockSandboxes {
     fn new(answer: UpstreamAnswer) -> Self {
         Self {
             answer: Mutex::new(answer),
+            platform_fault: Default::default(),
         }
     }
 
@@ -158,6 +161,15 @@ impl MockSandboxes {
 impl Sandboxes for MockSandboxes {
     async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
         Ok(self.answer.lock().unwrap().clone())
+    }
+
+    async fn upstream_told(&self, q: &UpstreamQuery) -> CoreResult<UpstreamTold> {
+        Ok(UpstreamTold {
+            answer: self.upstream(q).await?,
+            platform_fault: self
+                .platform_fault
+                .load(std::sync::atomic::Ordering::SeqCst),
+        })
     }
 }
 
@@ -675,6 +687,172 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
         .unwrap()
         .unwrap();
     assert_eq!(app.live_deployment_id, Some(sc.v2_id));
+}
+
+/// RELIABILITY-6: a drained node, or a runtime that does not answer, gives five people of the
+/// workspace a `502` right after a good publish. The core says that it was the platform, so no
+/// error of the app is counted and the release stays.
+#[tokio::test]
+async fn a_platform_fault_never_counts_towards_a_rollback() {
+    let sc = setup_scene(true).await;
+    sc.sandboxes
+        .platform_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for answer in [UpstreamAnswer::Crashed, UpstreamAnswer::NotRunning] {
+        sc.sandboxes.set(answer);
+        for i in 0..5 {
+            let member = format!("member-{i}");
+            let status =
+                send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+    }
+    sc.gw.flush_metrics().await.unwrap();
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!((t.gateway_5xx, t.visitors_with_errors()), (0, 0));
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!((round.rolled_back, round.rollback_blocked), (0, 0));
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
+}
+
+/// RELIABILITY-6: the instance goes away under an address that the gateway remembers, and a request
+/// with a body finds nobody there. It counts only when the core does not say that the platform took
+/// the instance away.
+#[tokio::test]
+async fn a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
+    let other = "http://127.0.0.1:9".to_string();
+    // (the core's answer after the instance went, with the platform's fault, counted)
+    for (after, fault, counted) in [
+        (Some(UpstreamAnswer::Crashed), true, 0),
+        (Some(UpstreamAnswer::Starting), false, 0),
+        (Some(UpstreamAnswer::Ready { url: other }), false, 0),
+        (Some(UpstreamAnswer::Crashed), false, 1),
+        // The same address: the instance is there and does not listen.
+        (None, false, 1),
+    ] {
+        let sc = setup_scene(true).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(async || StatusCode::OK);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let same = UpstreamAnswer::Ready { url };
+        sc.sandboxes.set(same.clone());
+        let send = async || {
+            send_as(
+                &sc.gw,
+                &sc.host_name,
+                Method::POST,
+                "/",
+                Some("member-a"),
+                Some("a body"),
+            )
+            .await
+        };
+        assert_eq!(send().await, StatusCode::OK);
+        server.abort();
+        let _ = server.await;
+        let what = format!("{after:?} {fault}");
+        sc.sandboxes.set(after.unwrap_or(same));
+        sc.sandboxes
+            .platform_fault
+            .store(fault, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(send().await, StatusCode::BAD_GATEWAY, "{what}");
+        sc.gw.flush_metrics().await.unwrap();
+        assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{what}");
+    }
+}
+
+/// RELIABILITY-6 (Kimi r6, 4): a request without a body is sent a second time. When that finds nobody
+/// either, the core says whose fault it is.
+#[tokio::test]
+async fn a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
+    // The first address was remembered. The core names another one, which goes away too.
+    for (fault, counted) in [(true, 0), (false, 1)] {
+        let sc = setup_scene(true).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(async || StatusCode::OK);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        sc.sandboxes.set(UpstreamAnswer::Ready { url });
+        let who = Some("member-a");
+        let get = async || send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
+        assert_eq!(get().await, StatusCode::OK);
+        server.abort();
+        let _ = server.await;
+        // It takes the connection of the gateway's check and goes away.
+        let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", next.local_addr().unwrap());
+        let checked = tokio::spawn(async move { next.accept().await.is_ok() });
+        sc.sandboxes.set(UpstreamAnswer::Ready { url });
+        sc.sandboxes
+            .platform_fault
+            .store(fault, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(get().await, StatusCode::BAD_GATEWAY);
+        assert!(checked.await.unwrap(), "there was no second try");
+        sc.gw.flush_metrics().await.unwrap();
+        assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{fault}");
+    }
+}
+
+/// RELIABILITY-6 (Kimi r7, 4): no sandbox directory is the platform's fault.
+#[tokio::test]
+async fn a_gateway_without_a_sandbox_directory_blames_no_app() {
+    use ruum_gateway::sandbox::NoSandboxes;
+    let q = UpstreamQuery {
+        tenant_id: ruum_core::TenantId::new(),
+        app_id: ruum_core::NodeId::new(),
+        deployment_id: Uuid::now_v7(),
+        environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+    };
+    assert!(NoSandboxes.upstream_told(&q).await.unwrap().platform_fault);
+}
+
+/// RELIABILITY-6 (Kimi r7, 5): the core does not answer the question whose fault it is. Nobody
+/// knows, so the app is not blamed.
+#[tokio::test]
+async fn no_answer_of_the_core_blames_no_app() {
+    use ruum_gateway::sandbox::SandboxHold;
+    struct Silent(bool);
+    #[async_trait]
+    impl Sandboxes for Silent {
+        async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+            if self.0 {
+                std::future::pending::<()>().await;
+            }
+            Err(ruum_gateway::core_api::CoreError("no core".into()))
+        }
+    }
+    for hangs in [true, false] {
+        let hold = SandboxHold::new(Arc::new(Silent(hangs)), HoldConfig::default());
+        let q = UpstreamQuery {
+            tenant_id: ruum_core::TenantId::new(),
+            app_id: ruum_core::NodeId::new(),
+            deployment_id: Uuid::now_v7(),
+            environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+        };
+        let now = tokio::time::Instant::now();
+        assert!(hold.taken_away(&q, "http://127.0.0.1:9", now).await);
+    }
+}
+
+/// RELIABILITY-6 (Kimi r6, 5): an address of the core that is none is the core's mistake.
+#[tokio::test]
+async fn a_malformed_address_of_the_core_does_not_count() {
+    let sc = setup_scene(true).await;
+    sc.sandboxes.set(UpstreamAnswer::Ready {
+        url: "ftp://nowhere/path".into(),
+    });
+    let who = Some("member-a");
+    let status = send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    sc.gw.flush_metrics().await.unwrap();
+    assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, 0);
 }
 
 #[tokio::test]

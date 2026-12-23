@@ -47,6 +47,12 @@ struct Inner {
     /// The starts before a release (card RT-SEC, `app_release_starts`): app and expiry per
     /// deployment.
     release_starts: HashMap<(TenantId, Uuid), (NodeId, OffsetDateTime)>,
+    /// Until when a preview's stages have a runner (`app_deployments.run_lease_until`).
+    run_leases: HashMap<(TenantId, Uuid), OffsetDateTime>,
+    /// The releases that change the live side of an app (`app_release_runs`).
+    release_runs: HashMap<(TenantId, Uuid), ReleaseRun>,
+    /// When a record of `release_runs` was taken over (`app_release_runs.taken_at`).
+    runs_taken_at: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// What [`AppStore::release_start_compat_until`] answers (tests set it; default none).
     release_start_compat_until: Option<OffsetDateTime>,
     /// The rebuilds of lost app images (card APP-HEAL), by tenant and row ID, with the end of
@@ -54,7 +60,117 @@ struct Inner {
     image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
 }
 
+/// Calls that fail before they change anything, as a database that is out of reach.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// How many of the next calls of [`AppStore::release`] fail.
+    pub(crate) releases: std::sync::atomic::AtomicU32,
+    /// How many of the next calls of [`AppStore::grant_bindings`] fail.
+    pub(crate) grants: std::sync::atomic::AtomicU32,
+    /// How many of the next calls of [`AppStore::request_release_repair`] fail.
+    pub(crate) repairs: std::sync::atomic::AtomicU32,
+    /// Every renewal of a preview's lease fails while this is set.
+    pub(crate) renewals: std::sync::atomic::AtomicBool,
+    /// Another server holds every live switch while this is set.
+    pub(crate) switch_taken: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Faults {
+    fn hit(left: &std::sync::atomic::AtomicU32) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            Ok(_) => Err(Error::Internal("the store failed (test)".into())),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MemoryAppStore {
+    /// The lease of the preview `id` ran out.
+    pub(crate) fn expire_preview_lease(&self, tenant: TenantId, id: Uuid) {
+        let past = crate::now() - time::Duration::seconds(1);
+        self.st().run_leases.insert((tenant, id), past);
+    }
+
+    /// Moves the start of the release `deployment` back by `by`.
+    pub(crate) fn age_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        by: std::time::Duration,
+    ) {
+        let mut st = self.st();
+        let run = st.release_runs.get_mut(&(tenant, deployment));
+        run.expect("a record").started_at -= by;
+    }
+
+    /// Makes `id` a preview of the release before leases (card PUBLISH-2).
+    pub(crate) fn drop_preview_lease(&self, tenant: TenantId, id: Uuid) {
+        self.st().run_leases.remove(&(tenant, id));
+    }
+
+    /// Moves the creation of `id` back by `by`.
+    pub(crate) fn age_deployment(&self, tenant: TenantId, id: Uuid, by: std::time::Duration) {
+        let mut st = self.st();
+        let d = st.deployments.get_mut(&(tenant, id)).expect("a deployment");
+        d.created_at -= by;
+    }
+}
+
 impl Inner {
+    fn insert_release_run(&mut self, ctx: &Context, run: NewReleaseRun, owner: Uuid) -> Result<()> {
+        if !self.apps.contains_key(&(ctx.tenant, run.app_node_id)) {
+            return Err(Error::not_found("app"));
+        }
+        self.release_runs.insert(
+            (ctx.tenant, run.deployment_id),
+            ReleaseRun {
+                tenant_id: ctx.tenant,
+                app_node_id: run.app_node_id,
+                deployment_id: run.deployment_id,
+                actor: ctx.actor,
+                regrant_live: run.regrant_live,
+                migrations: run.migrations,
+                targets: run.targets,
+                owner,
+                trash_seq: run.trash_seq,
+                started_at: crate::now(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether `fence` (if any) holds ([`RunFence`]). Without the trash of the app, which only the
+    /// Postgres store sees: this store does not hold the deliveries of the nodes area. The service
+    /// looks at the trash before each release and repair.
+    fn holds(&self, tenant: TenantId, fence: Option<RunFence>) -> Result<()> {
+        let Some(f) = fence else {
+            return Ok(());
+        };
+        match self.release_runs.get(&(tenant, f.deployment)) {
+            Some(r) if r.fence() == f => Ok(()),
+            _ => Err(super::release_run_lost()),
+        }
+    }
+
+    /// The rule of [`AppStore::stale_previews`].
+    fn preview_is_stale(
+        &self,
+        d: &DeploymentRow,
+        now: OffsetDateTime,
+        unleased: Option<std::time::Duration>,
+    ) -> bool {
+        d.environment == Environment::Preview
+            && d.state.is_moving()
+            && match self.run_leases.get(&(d.tenant_id, d.id)) {
+                Some(until) => *until < now || d.expires_at.is_some_and(|t| t <= now),
+                None => unleased.is_some_and(|age| d.created_at < now - age),
+            }
+    }
+
     /// The count of a sandbox admission (card LIM-1): the tenant's limit, its other slots that
     /// run, and whether the slot `key` runs already.
     fn sandbox_count(
@@ -220,6 +336,9 @@ pub struct MemoryAppStore {
     /// How many of the next calls of [`AppStore::end_sandbox_start`] that name an instance fail
     /// before they change anything (tests; none by default).
     failing_start_ends: Mutex<u32>,
+    /// Faults of the tests of card PUBLISH-2.
+    #[cfg(test)]
+    pub(crate) faults: Faults,
     /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
     /// a possible undo run as one unit, as a Postgres transaction does.
     address_ops: tokio::sync::Mutex<()>,
@@ -243,6 +362,8 @@ impl MemoryAppStore {
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
             failing_start_ends: Mutex::new(0),
+            #[cfg(test)]
+            faults: Faults::default(),
             address_ops: tokio::sync::Mutex::new(()),
             publications: Mutex::new(None),
         }
@@ -376,6 +497,10 @@ fn insert_row(
         ));
     }
     let release = d.is_release();
+    if d.environment == Environment::Preview && d.state.is_moving() {
+        st.run_leases
+            .insert((tenant, d.id), crate::now() + super::PREVIEW_LEASE);
+    }
     Ok(DeploymentRow {
         tenant_id: tenant,
         id: d.id,
@@ -951,6 +1076,8 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, _), w| !(*t == tenant && w.app_node_id == node));
         st.release_starts
             .retain(|(t, _), (a, _)| !(*t == tenant && *a == node));
+        st.release_runs
+            .retain(|(t, _), r| !(*t == tenant && r.app_node_id == node));
         st.image_heals
             .retain(|(t, _), (h, _)| !(*t == tenant && h.app_node_id == node));
         st.apps.remove(&(tenant, node));
@@ -1560,6 +1687,7 @@ impl AppStore for MemoryAppStore {
         let row = st
             .deployments
             .get_mut(&(ctx.tenant, id))
+            .filter(|d| d.state.is_moving())
             .ok_or_else(|| Error::not_found("deployment"))?;
         row.state = DeploymentState::Failed;
         row.stages = stages.clone();
@@ -1577,7 +1705,15 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
-    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+    async fn release_of_run(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+    ) -> Result<Released> {
+        #[cfg(test)]
+        Faults::hit(&self.faults.releases)?;
         if !d.is_release() {
             return Err(Error::Internal(
                 "release() of a deployment that is not live".into(),
@@ -1585,6 +1721,7 @@ impl AppStore for MemoryAppStore {
         }
         let mut st = self.st();
         let tenant = ctx.tenant;
+        st.holds(tenant, fence)?;
         let app_row = st
             .apps
             .get(&(tenant, d.app_node_id))
@@ -1699,6 +1836,14 @@ impl AppStore for MemoryAppStore {
         _app: NodeId,
         _wait: std::time::Duration,
     ) -> Result<LiveSwitchLock> {
+        #[cfg(test)]
+        if self
+            .faults
+            .switch_taken
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::apps::deployments::live_switch_busy());
+        }
         // One process: the service's own lock serializes the switches.
         Ok(LiveSwitchLock::unheld())
     }
@@ -1928,6 +2073,191 @@ impl AppStore for MemoryAppStore {
         Ok(out)
     }
 
+    async fn renew_preview_run(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        if self
+            .faults
+            .renewals
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the store failed (test)".into()));
+        }
+        let mut st = self.st();
+        let runs = st
+            .deployments
+            .get(&(tenant, id))
+            .is_some_and(|d| d.environment == Environment::Preview && d.state.is_moving());
+        if runs {
+            st.run_leases.insert((tenant, id), crate::now() + lease);
+        }
+        Ok(runs)
+    }
+
+    async fn stale_previews(
+        &self,
+        unleased: Option<std::time::Duration>,
+        limit: u32,
+    ) -> Result<Vec<StalePreview>> {
+        let st = self.st();
+        let now = crate::now();
+        Ok(st
+            .deployments
+            .values()
+            .filter(|d| st.preview_is_stale(d, now, unleased))
+            .take(limit as usize)
+            .map(|d| StalePreview {
+                tenant_id: d.tenant_id,
+                app_node_id: d.app_node_id,
+                id: d.id,
+                stages: d.stages.clone(),
+            })
+            .collect())
+    }
+
+    async fn interrupt_preview(
+        &self,
+        ctx: &Context,
+        id: Uuid,
+        stages: &Value,
+        stage: &str,
+        unleased: Option<std::time::Duration>,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        let now = crate::now();
+        let key = (ctx.tenant, id);
+        let stale = st
+            .deployments
+            .get(&key)
+            .is_some_and(|d| st.preview_is_stale(d, now, unleased));
+        if !stale {
+            return Ok(false);
+        }
+        st.run_leases.remove(&key);
+        let row = st.deployments.get_mut(&key).expect("read above");
+        row.state = DeploymentState::Failed;
+        row.stages = stages.clone();
+        let (node, env) = (row.app_node_id, row.environment);
+        self.journal(
+            ctx,
+            node,
+            vec![(
+                EventType::AppDeploymentFailed,
+                deployment_failed_data(id, env, stage, super::INTERRUPTED),
+            )],
+            now,
+        )?;
+        Ok(true)
+    }
+
+    async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64> {
+        let st = self.st();
+        let before = crate::now() - unleased;
+        Ok(st
+            .deployments
+            .values()
+            .filter(|d| {
+                d.environment == Environment::Preview
+                    && d.state.is_moving()
+                    && !st.run_leases.contains_key(&(d.tenant_id, d.id))
+                    && d.created_at < before
+            })
+            .count() as u64)
+    }
+
+    async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        let mut st = self.st();
+        for r in st.release_runs.values_mut() {
+            if (r.tenant_id, r.app_node_id) == (ctx.tenant, run.app_node_id) {
+                r.owner = Uuid::now_v7();
+            }
+        }
+        let owner = run.deployment_id;
+        st.insert_release_run(ctx, run, owner)
+    }
+
+    async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        #[cfg(test)]
+        Faults::hit(&self.faults.repairs)?;
+        let mut st = self.st();
+        if let Some(r) = st.release_runs.get_mut(&(ctx.tenant, run.deployment_id)) {
+            r.owner = Uuid::now_v7();
+            return Ok(());
+        }
+        st.insert_release_run(ctx, run, Uuid::now_v7())
+    }
+
+    async fn disown_release_runs(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        trash_seq: i64,
+    ) -> Result<()> {
+        for r in self.st().release_runs.values_mut() {
+            if (r.tenant_id, r.app_node_id) == (tenant, app) && r.trash_seq < trash_seq {
+                r.owner = Uuid::now_v7();
+            }
+        }
+        Ok(())
+    }
+
+    async fn hold_release_run(
+        &self,
+        tenant: TenantId,
+        run: RunFence,
+    ) -> Result<Option<LiveSwitchLock>> {
+        let held = self.st().holds(tenant, Some(run)).is_ok();
+        Ok(held.then(LiveSwitchLock::unheld))
+    }
+
+    async fn end_release_run(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        run: Option<RunFence>,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        let before = st.release_runs.len();
+        st.release_runs.retain(|(t, _), r| {
+            !(*t == tenant && r.app_node_id == app && run.is_none_or(|x| x == r.fence()))
+        });
+        Ok(st.release_runs.len() < before)
+    }
+
+    async fn take_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<ReleaseRun>> {
+        let mut st = self.st();
+        let Some(r) = st.release_runs.get_mut(&(tenant, deployment)) else {
+            return Ok(None);
+        };
+        r.owner = Uuid::now_v7();
+        let r = r.clone();
+        st.runs_taken_at.insert((tenant, deployment), crate::now());
+        Ok(Some(r))
+    }
+
+    async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>> {
+        Ok(self.st().release_runs.get(&(tenant, deployment)).cloned())
+    }
+
+    async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>> {
+        let st = self.st();
+        let mut out: Vec<ReleaseRun> = st.release_runs.values().cloned().collect();
+        out.sort_by_key(|r| {
+            let taken = st.runs_taken_at.get(&(r.tenant_id, r.deployment_id));
+            (*taken.unwrap_or(&r.started_at), r.deployment_id)
+        });
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {
         let rows: Vec<StaticDeployment> = self
             .st()
@@ -2091,17 +2421,21 @@ impl AppStore for MemoryAppStore {
         Ok(LiveSwitchLock::unheld())
     }
 
-    async fn grant_bindings(
+    async fn grant_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         rows: Vec<NewBinding>,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
+        #[cfg(test)]
+        Faults::hit(&self.faults.grants)?;
         let tenant = ctx.tenant;
         let now = crate::now();
         let made: Vec<BindingRow> = {
             let mut st = self.st();
+            st.holds(tenant, fence)?;
             for r in &rows {
                 if !st.deployments.contains_key(&(tenant, r.deployment_id)) {
                     return Err(Error::not_found("deployment"));
@@ -2170,12 +2504,13 @@ impl AppStore for MemoryAppStore {
         Ok(made)
     }
 
-    async fn revoke_bindings(
+    async fn revoke_bindings_of_run(
         &self,
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         ids: &[Uuid],
         reason: RevokeReason,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
         {
@@ -2192,6 +2527,7 @@ impl AppStore for MemoryAppStore {
         let now = crate::now();
         let (ended, deletes) = {
             let mut st = self.st();
+            st.holds(tenant, fence)?;
             let mut ended = Vec::new();
             for id in ids {
                 if let Some(b) = st.bindings.get_mut(&(tenant, *id))

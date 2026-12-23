@@ -186,6 +186,35 @@ fn planned_columns_of_a_postgres_migration() {
     );
 }
 
+/// DATABASES-3: `IF NOT EXISTS` on a column that is there plans nothing; without it, or for a new
+/// column, the column is planned.
+#[test]
+fn a_column_that_is_there_is_not_planned_as_added() {
+    let existing = std::collections::HashSet::from(["public.users.email".to_string()]);
+    let plan = |up: &str| {
+        let p = planned_columns_on(EngineKind::Postgres, up, &HashMap::new(), &existing).unwrap();
+        p.into_iter().map(|c| c.column).collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(
+        plan("alter table users add column if not exists email text"),
+        none
+    );
+    assert_eq!(
+        plan("create table if not exists users (email text, phone text)"),
+        ["phone"]
+    );
+    assert_eq!(plan("alter table users add column email text"), ["email"]);
+    assert_eq!(
+        plan("alter table users add column if not exists phone text"),
+        ["phone"]
+    );
+    assert_eq!(
+        plan("alter table users alter column email type varchar(5)"),
+        ["email"]
+    );
+}
+
 #[test]
 fn planned_columns_of_a_sqlite_migration() {
     let classes = HashMap::from([("main.beds.owner".to_string(), DataClass::Secret)]);
