@@ -208,19 +208,19 @@ impl Journal for MemoryJournal {
         let Some(t) = tenants.get(&ctx.tenant) else {
             return Ok(Vec::new());
         };
-        let mut anchored: Vec<JournalEntry> = t
+        let mut anchored: Vec<(bool, JournalEntry)> = t
             .anchors
             .values()
-            .map(|a| a.clone().into_entry(ctx.tenant))
-            .filter(|e| wanted(e))
+            .map(|a| (a.slot != anchors::PARENT, a.clone().into_entry(ctx.tenant)))
+            .filter(|(_, e)| wanted(e))
             .collect();
-        anchored.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        anchored.sort_by_key(|(other, e)| (std::cmp::Reverse(e.seq), *other));
         Ok(t.entries
             .iter()
             .rev()
             .filter(|e| wanted(e))
             .cloned()
-            .chain(anchored)
+            .chain(anchored.into_iter().map(|(_, e)| e))
             .take(limit as usize)
             .map(JournalEntry::generic_if_unknown)
             .collect())

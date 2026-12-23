@@ -22,7 +22,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::TenantId;
-use crate::journal::postgres::{begin_tenant, expire_batch};
+use crate::journal::postgres::{begin_tenant, drop_purged_batch, expire_batch};
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -80,6 +80,9 @@ pub struct Counts {
     pub audit: u64,
     pub audit_clients: u64,
     pub journal: u64,
+    /// Nodes below purged folders whose kept facts (`journal_anchors`) went. A dry run counts 0:
+    /// it deletes no entry of a purge, so there is nothing to clean up after.
+    pub anchors: u64,
     pub addresses: u64,
     pub queries: u64,
     /// Spaces with at least one such row.
@@ -96,14 +99,17 @@ enum Kind {
     Audit,
     AuditClient,
     Journal,
+    /// After [`Kind::Journal`]: the facts of the nodes below purged folders.
+    Anchor,
     Address,
     Query,
 }
 
-const KINDS: [Kind; 5] = [
+const KINDS: [Kind; 6] = [
     Kind::Audit,
     Kind::AuditClient,
     Kind::Journal,
+    Kind::Anchor,
     Kind::Address,
     Kind::Query,
 ];
@@ -113,22 +119,27 @@ impl Kind {
         let days = match self {
             Kind::Audit => AUDIT_DAYS,
             Kind::AuditClient => AUDIT_CLIENT_DAYS,
-            Kind::Journal | Kind::Address => JOURNAL_DAYS,
+            Kind::Journal | Kind::Anchor | Kind::Address => JOURNAL_DAYS,
             Kind::Query => QUERY_DAYS,
         };
         now - time::Duration::days(days)
     }
 
-    /// One batch in the caller's transaction; returns the rows it changed.
+    /// One batch in the caller's transaction; returns the rows it changed, and whether there may
+    /// be more.
     async fn delete(
         self,
         conn: &mut PgConnection,
         tenant: TenantId,
         cutoff: OffsetDateTime,
         limit: i64,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
+        let full = |n: u64| (n, n >= limit.unsigned_abs());
         let sql = match self {
-            Kind::Journal => return expire_batch(conn, tenant, cutoff, limit).await,
+            Kind::Journal => {
+                return Ok(full(expire_batch(conn, tenant, cutoff, limit).await?));
+            }
+            Kind::Anchor => return drop_purged_batch(conn, tenant, limit).await,
             Kind::Audit => {
                 "delete from audit where tenant_id = $1 and id in (select id from audit \
                  where tenant_id = $1 and at < $2 order by at limit $3)"
@@ -138,10 +149,15 @@ impl Kind {
                  (select id from audit where tenant_id = $1 and at < $2 \
                   and (ip is not null or user_agent is not null) order by at limit $3)"
             }
+            // A new entry can name an old grant right now and make its address young again. The
+            // lock waits for that write, and then reads the time again. `materialized`: a locking
+            // subquery that runs twice would lock, and delete, more than `limit` rows.
             Kind::Address => {
-                "delete from journal_addresses where tenant_id = $1 and grant_id in \
-                 (select grant_id from journal_addresses where tenant_id = $1 \
-                  and last_named_at < $2 order by last_named_at limit $3)"
+                "with old as materialized (select grant_id from journal_addresses \
+                 where tenant_id = $1 and last_named_at < $2 \
+                 order by last_named_at limit $3 for update) \
+                 delete from journal_addresses a using old \
+                 where a.tenant_id = $1 and a.grant_id = old.grant_id"
             }
             Kind::Query => {
                 "delete from database_queries where tenant_id = $1 and id in \
@@ -149,13 +165,14 @@ impl Kind {
                   order by at limit $3)"
             }
         };
-        Ok(sqlx::query(sql)
+        let n = sqlx::query(sql)
             .bind(tenant.0)
             .bind(cutoff)
             .bind(limit)
             .execute(conn)
             .await?
-            .rows_affected())
+            .rows_affected();
+        Ok(full(n))
     }
 
     /// How many rows [`Kind::delete`] would change in the end, at most `cap`.
@@ -174,6 +191,7 @@ impl Kind {
                  kept as (select min(seq) as seq from oldest where at >= $2) \
                  select count(*) from oldest, kept where kept.seq is null or oldest.seq < kept.seq"
             }
+            Kind::Anchor => return Ok(0),
             Kind::Audit => {
                 "select count(*) from (select 1 from audit where tenant_id = $1 and at < $2 \
                  limit $3) x"
@@ -207,6 +225,7 @@ impl Counts {
             Kind::Audit => &mut self.audit,
             Kind::AuditClient => &mut self.audit_clients,
             Kind::Journal => &mut self.journal,
+            Kind::Anchor => &mut self.anchors,
             Kind::Address => &mut self.addresses,
             Kind::Query => &mut self.queries,
         }
@@ -312,10 +331,10 @@ async fn one(
         if !mine {
             return Ok((done, false));
         }
-        let n = kind.delete(&mut tx, tenant, cutoff, limits.batch).await?;
+        let (n, more) = kind.delete(&mut tx, tenant, cutoff, limits.batch).await?;
         tx.commit().await?;
         done += n;
-        if n < limits.batch.unsigned_abs() {
+        if !more {
             return Ok((done, false));
         }
     }
@@ -339,6 +358,7 @@ pub async fn run(pool: PgPool, mode: Mode) {
                     audit = c.audit,
                     audit_clients = c.audit_clients,
                     journal = c.journal,
+                    anchors = c.anchors,
                     addresses = c.addresses,
                     queries = c.queries,
                     tenants = c.tenants,

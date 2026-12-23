@@ -266,6 +266,107 @@ async fn a_failure_does_not_stop_the_pass(pool: PgPool) {
     }
 }
 
+/// A write names an old grant while its address goes: the address stays, because the new entry
+/// needs it (Kimi review 1 of ERASE-1).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_address_that_a_new_entry_names_stays(pool: PgPool) {
+    let now = crate::now();
+    let t = space(&pool, now, &[100]).await;
+    let mut write = begin_tenant(&pool, t).await.unwrap();
+    sqlx::query("update journal_addresses set last_named_at = $2 where tenant_id = $1")
+        .bind(t.0)
+        .bind(now)
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    let sweep = tokio::spawn({
+        let pool = pool.clone();
+        async move { pass(&pool, Mode::On, now).await.unwrap() }
+    });
+    // Until the pass waits for the row of the write.
+    loop {
+        let waits: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity \
+             where datname = current_database() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waits > 0 {
+            break;
+        }
+        assert!(!sweep.is_finished(), "the pass did not wait for the write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    write.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap().addresses, 0);
+    assert_eq!(rows(&pool, t).await[3], 1);
+}
+
+/// The nodes below a purged folder go in bounded steps, over as many passes as it takes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_purged_folder_goes_in_steps(pool: PgPool) {
+    let now = crate::now();
+    let t = space(&pool, now, &[]).await;
+    let ctx = Context {
+        tenant: t,
+        actor: Actor::user(UserId(t.0)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let folder = NodeId::new();
+    let mut tx = begin_tenant(&pool, t).await.unwrap();
+    let entry = |node: NodeId, event, data| NewEntry {
+        node_id: Some(node),
+        revision: None,
+        event,
+        data,
+    };
+    let other = NodeId::new();
+    let mut entries = vec![entry(
+        other,
+        EventType::NodeCreated,
+        json!({ "parent_id": t.0 }),
+    )];
+    for _ in 0..9 {
+        let data = json!({ "parent_id": folder });
+        entries.push(entry(NodeId::new(), EventType::NodeCreated, data));
+    }
+    entries.push(entry(folder, EventType::NodePurged, json!({})));
+    for e in entries {
+        postgres::append(&mut tx, &ctx, e).await.unwrap();
+    }
+    sqlx::query("update journal set at = $2 where tenant_id = $1")
+        .bind(t.0)
+        .bind(now - time::Duration::days(100))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let small = Limits {
+        batch: 2,
+        batches: 3,
+        count_cap: 100,
+    };
+    let mut gone = 0;
+    let mut passes = 0;
+    loop {
+        let c = pass_here(&pool, Mode::On, now, small).await.unwrap();
+        assert!(c.anchors <= 6, "{c:?}");
+        gone += c.anchors;
+        passes += 1;
+        if c.unfinished == 0 {
+            break;
+        }
+        assert!(passes < 20);
+    }
+    assert_eq!(gone, 9);
+    assert!(passes > 1);
+    // Only the node outside the folder keeps its place.
+    let left = "select count(*) from journal_anchors where tenant_id = $1";
+    assert_eq!(number(&pool, left, t.0).await, 1);
+}
+
 /// An entry with an old time behind a newer one waits, so the journal never has a gap.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_journal_goes_from_its_start_without_a_gap(pool: PgPool) {

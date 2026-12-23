@@ -10,6 +10,10 @@
 //! An anchor holds IDs, roles and kinds only: no name, no address, no actor. No answer shows one:
 //! [`super::Journal::node_entries`] is the only reader, and only the feed calls that.
 //!
+//! A purge writes one entry, on the node that was trashed. The facts of the nodes below it go too,
+//! found by their kept parents: the Postgres journal does that in steps of its own
+//! ([`super::postgres::drop_purged_batch`]), because a purged folder can hold very many nodes.
+//!
 //! This module is the rule. The two journals store the result
 //! ([`super::memory::MemoryJournal`], [`super::postgres::expire_batch`]).
 
@@ -20,7 +24,10 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-const PARENT: &str = "parent";
+/// The place of a node. When it is still the entry of the node's creation, the anchor
+/// [`MEMBER_LINK`] has the same position: the stores give this one first, and it names the target
+/// of the link too, so a lookup of one entry finds both facts.
+pub(super) const PARENT: &str = "parent";
 const MEMBER_LINK: &str = "member_link";
 const PUBLICATION: &str = "publication";
 
@@ -102,7 +109,13 @@ pub fn changes(entry: &JournalEntry) -> Vec<Change> {
     match entry.event {
         EventType::NodePurged => out.push(Change::DropTree(node)),
         e if PARENT_EVENTS.contains(&e) => {
-            let keys = ["parent_id", "new_parent_id", "old_parent_id"];
+            let keys = [
+                "parent_id",
+                "new_parent_id",
+                "old_parent_id",
+                "link_kind",
+                "link_target",
+            ];
             out.push(set(PARENT.into(), parent_after(entry), only(d, &keys)));
             if d["link_kind"].as_str() == Some("member") {
                 let data = only(d, &["link_kind", "link_target"]);

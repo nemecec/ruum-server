@@ -11,6 +11,8 @@
 --      'member_link'  the target of a member link
 --      'grant:<id>'   a grant to a user that still holds
 --      'publication'  the audience and items of a project publication
+--      'purged'       a mark: the entry of the purge went; the sweep removes the rows of the nodes
+--                     below in steps, then the mark
 --    `data` holds IDs, roles and kinds only: no name, no address and no actor. The rows of a node
 --    go when the entry of its purge goes. No answer of the API shows a row of this table.
 -- 2. `journal_addresses`: the email address of an email grantee, by the ID of the grant or of the
@@ -36,6 +38,8 @@ create table journal_anchors (
 -- The nodes below a purged folder (their rows go with it).
 create index journal_anchors_parent_idx on journal_anchors (tenant_id, parent_id)
     where parent_id is not null;
+create index journal_anchors_purged_idx on journal_anchors (tenant_id, node_id)
+    where slot = 'purged';
 
 create table journal_addresses (
     tenant_id       uuid not null references tenants (id),

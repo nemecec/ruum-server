@@ -279,16 +279,19 @@ impl Journal for PgJournal {
         // One statement, so one snapshot: an entry that the retention turns into an anchor right
         // now is in one of the two parts.
         let rows = sqlx::query(concat!(
-            "(select ",
+            "select ",
             columns!(),
-            " from journal where tenant_id = $1 and node_id = $2 and seq < $3 \
+            " from ((select ",
+            columns!(),
+            ", 0 as place from journal where tenant_id = $1 and node_id = $2 and seq < $3 \
               and type = any($4) order by seq desc limit $5) \
              union all \
              (select tenant_id, seq, node_id, null::bigint, type, 'user'::principal_kind, \
-              '00000000-0000-0000-0000-000000000000'::uuid, null::uuid, at, data \
+              '00000000-0000-0000-0000-000000000000'::uuid, null::uuid, at, data, \
+              case slot when 'parent' then 0 else 1 end \
               from journal_anchors where tenant_id = $1 and node_id = $2 and seq < $3 \
-              and type = any($4) order by seq desc limit $5) \
-             order by seq desc limit $5"
+              and type = any($4) order by seq desc, slot = 'parent' desc limit $5)) e \
+             order by seq desc, place limit $5"
         ))
         .bind(ctx.tenant.0)
         .bind(node.0)
@@ -362,6 +365,7 @@ pub(crate) async fn expire_batch(
     .await?;
     let mut last = 0;
     let mut open: BTreeMap<(NodeId, String), Option<Anchor>> = BTreeMap::new();
+    let mut purged = Vec::new();
     for row in &rows {
         let e = entry_from_row(row)?;
         if e.at >= cutoff {
@@ -376,15 +380,13 @@ pub(crate) async fn expire_batch(
                 Change::Drop { node, slot } => {
                     open.insert((node, slot), None);
                 }
-                Change::DropTree(node) => {
-                    // The tree below the node is known only with the changes before it.
-                    store_anchors(conn, tenant, std::mem::take(&mut open)).await?;
-                    drop_anchor_tree(conn, tenant, node).await?;
-                }
+                // No entry names the node after its purge, so the order inside the batch is free.
+                Change::DropTree(node) => purged.push(node.0),
             }
         }
     }
     store_anchors(conn, tenant, open).await?;
+    mark_purged(conn, tenant, &purged).await?;
     Ok(
         sqlx::query("delete from journal where tenant_id = $1 and seq <= $2")
             .bind(tenant.0)
@@ -448,22 +450,69 @@ async fn store_anchors(
     Ok(())
 }
 
-/// Deletes the anchors of a purged node and of every node below it. A purge writes one entry, on
-/// the node that was trashed, so the nodes below it are found by their kept parents.
-async fn drop_anchor_tree(conn: &mut PgConnection, tenant: TenantId, root: NodeId) -> Result<()> {
+/// Replaces the anchors of purged nodes by one mark each, for [`drop_purged_batch`]. The type of a
+/// mark is no event type, so no lookup finds it.
+async fn mark_purged(conn: &mut PgConnection, tenant: TenantId, nodes: &[Uuid]) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("delete from journal_anchors where tenant_id = $1 and node_id = any($2)")
+        .bind(tenant.0)
+        .bind(nodes)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(
-        "with recursive gone (id) as ( \
-             select $2::uuid \
-             union \
-             select a.node_id from journal_anchors a join gone g on a.parent_id = g.id \
-             where a.tenant_id = $1) \
-         delete from journal_anchors where tenant_id = $1 and node_id in (select id from gone)",
+        "insert into journal_anchors (tenant_id, node_id, slot, seq, type, at, data) \
+         select $1, n, 'purged', 0, 'purged', now(), '{}' from unnest($2::uuid[]) n",
     )
     .bind(tenant.0)
-    .bind(root.0)
+    .bind(nodes)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// One step of the cleanup below purged nodes, in the caller's transaction: at most `limit` marked
+/// nodes and `limit` nodes directly below them, which become marked nodes for the next step. A
+/// mark goes when nothing is left below it. Returns how many nodes went, and `false` when no mark
+/// is left.
+pub(crate) async fn drop_purged_batch(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    limit: i64,
+) -> Result<(u64, bool)> {
+    let marked: Vec<Uuid> = sqlx::query_scalar(
+        "select node_id from journal_anchors where tenant_id = $1 and slot = 'purged' \
+         order by node_id limit $2",
+    )
+    .bind(tenant.0)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    if marked.is_empty() {
+        return Ok((0, false));
+    }
+    let below: Vec<Uuid> = sqlx::query_scalar(
+        "select node_id from journal_anchors where tenant_id = $1 and parent_id = any($2) \
+         limit $3",
+    )
+    .bind(tenant.0)
+    .bind(&marked)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    mark_purged(conn, tenant, &below).await?;
+    if (below.len() as i64) < limit {
+        sqlx::query(
+            "delete from journal_anchors where tenant_id = $1 and slot = 'purged' \
+             and node_id = any($2)",
+        )
+        .bind(tenant.0)
+        .bind(&marked)
+        .execute(conn)
+        .await?;
+    }
+    Ok((below.len() as u64, true))
 }
 
 #[cfg(test)]

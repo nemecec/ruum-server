@@ -97,6 +97,12 @@ impl Harness for Pg {
             .unwrap()
             > 0
         {}
+        // The nodes below purged folders, in small steps.
+        while postgres::drop_purged_batch(&mut tx, tenant, 1)
+            .await
+            .unwrap()
+            .1
+        {}
         tx.commit().await.unwrap();
     }
     fn journal(&self) -> Arc<dyn Journal> {
@@ -355,6 +361,61 @@ async fn the_retention_keeps_what_the_feed_looks_up(h: &dyn Harness) {
     for node in [folder, file] {
         let left = j
             .node_entries(&ctx, node, i64::MAX, EventType::ALL, 10)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// Card ERASE-1: one entry, the creation of a member link, holds two facts (its place and its
+/// target). A lookup of one entry finds both, before and after the link moves; and the purge of a
+/// folder ends the facts of every level below it.
+async fn a_member_link_keeps_its_place_and_its_target(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    let (folder, target) = (NodeId::new(), NodeId::new());
+    // Several, so that no order of a map or a plan hides a lookup that finds the wrong one.
+    let links: Vec<NodeId> = (0..8).map(|_| NodeId::new()).collect();
+    for link in &links {
+        let mut entry = created(*link, folder);
+        entry.data["link_kind"] = json!("member");
+        entry.data["link_target"] = json!(target);
+        h.append(&ctx, entry).await;
+    }
+    let j = h.journal();
+    let check = async |place: NodeId| {
+        for link in &links {
+            assert_eq!(
+                j.last_parent(&ctx, *link, i64::MAX).await.unwrap(),
+                Some(place)
+            );
+            let made = j
+                .node_entries(&ctx, *link, i64::MAX, &[EventType::NodeCreated], 1)
+                .await
+                .unwrap();
+            assert_eq!(made[0].data["link_target"], json!(target), "{made:?}");
+        }
+    };
+    h.prune_before(t, i64::MAX).await;
+    check(folder).await;
+    let (top, middle) = (NodeId::new(), NodeId::new());
+    h.append(&ctx, created(middle, top)).await;
+    for link in &links {
+        h.append(&ctx, moved(*link, folder, middle)).await;
+    }
+    h.prune_before(t, i64::MAX).await;
+    check(middle).await;
+    let purge = NewEntry {
+        node_id: Some(top),
+        revision: None,
+        event: EventType::NodePurged,
+        data: json!({}),
+    };
+    h.append(&ctx, purge).await;
+    h.prune_before(t, i64::MAX).await;
+    for node in links.iter().chain([&middle, &top]) {
+        let left = j
+            .node_entries(&ctx, *node, i64::MAX, EventType::ALL, 10)
             .await
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
@@ -844,6 +905,7 @@ async fn run_all(h: Arc<dyn Harness>) {
     tenants_are_apart(h.as_ref()).await;
     old_cursors_expire(h.as_ref()).await;
     the_retention_keeps_what_the_feed_looks_up(h.as_ref()).await;
+    a_member_link_keeps_its_place_and_its_target(h.as_ref()).await;
     an_entry_names_the_grant_and_not_the_address(h.as_ref()).await;
     the_last_parent_comes_from_the_entries(h.as_ref()).await;
     the_last_parent_skips_entries_without_a_parent(h.as_ref()).await;
@@ -930,8 +992,6 @@ async fn postgres_a_read_during_the_retention_never_skips(pool: PgPool) {
     pause.wait().await;
     h.prune_before(t, 5).await;
     pause.wait().await;
-    match read.await.unwrap() {
-        Ok(page) => assert_eq!(page.items.first().map(|e| e.seq), Some(2)),
-        Err(e) => assert_eq!(code(e), ErrorCode::CursorExpired),
-    }
+    let e = read.await.unwrap().unwrap_err();
+    assert_eq!(code(e), ErrorCode::CursorExpired);
 }
