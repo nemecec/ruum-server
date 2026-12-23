@@ -111,6 +111,8 @@ How wave B uses it:
   keeps those editors from sharing.
   A refused move holds in the same way: the node is still at its old place, so grants, share
   settings and new items wait, and a move that has to do with it only leaves its old place.
+  A refused revocation holds grants, share settings, new items and steps to a higher role. A
+  refused place of a new item holds grants too.
 - **Turns.** One round of the worker gives each tenant about 5 seconds, also inside a long row, then
   the next one goes. A tenant that another server works on is passed over, and
   each statement for a tenant has a time limit, so very many rows delay only their own tenant.
@@ -129,7 +131,7 @@ How wave B uses it:
 - **Old damage.** `ruum-server tree-repair` compares the `parent` tuples and the roles of members
   in the engine with Postgres and prints the differences. `--apply` writes them. It changes
   relationships only. Run it with the image that serves (each command writes the schema of its
-  release to SpiceDB), first without `--apply`.
+  release to SpiceDB, unless a newer release wrote one before: card OPS-9), first without `--apply`.
 
 ## Wiring of `ruum-server`
 
