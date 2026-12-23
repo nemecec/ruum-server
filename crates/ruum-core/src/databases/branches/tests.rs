@@ -860,6 +860,11 @@ async fn a_stricter_class_of_the_source_reaches_its_masked_branch() {
     assert_eq!(class().await.as_deref(), Some("personal"));
     // The branch still holds the older values, but a second round has nothing to raise.
     assert_eq!(s.raise_branches(w.team.id, id).await.unwrap(), 0);
+    // A branch of an earlier release has no record of its masking: the manifest that it was made
+    // from says it.
+    w.handles.databases.forget_masked_as(w.team.id, b);
+    let outdated = s.outdated_columns(w.team.id, &branch).await.unwrap();
+    assert_eq!(outdated.unwrap().len(), 1);
     // A class that is relaxed again does not relax the branch.
     confirm(DataClass::Normal).await;
     assert_eq!(class().await.as_deref(), Some("personal"));

@@ -12,7 +12,7 @@ use sqlx::Row;
 /// when the point does not know it (a point of an earlier release).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PointFacts {
-    /// The classes that people had confirmed for the live columns.
+    /// The classes that people had given the live columns.
     pub classes: Option<Vec<classes::kept::KeptClass>>,
     /// The IDs of the applied migration rows.
     pub applied: Option<Vec<Uuid>>,
@@ -27,7 +27,17 @@ pub(in crate::databases) async fn pg_keep_point_facts(
     point: Uuid,
 ) -> Result<()> {
     let rows = classes::postgres::read_rows(conn, tenant, node).await?;
-    let kept = classes::kept::kept_classes(rows.iter().filter(|r| r.is_live()));
+    let manifest: Option<serde_json::Value> = sqlx::query_scalar(
+        "select convert_from(v.manifest, 'UTF8')::jsonb from typed_nodes t \
+         join versions v on v.tenant_id = t.tenant_id and v.id = t.desired_version \
+         where t.tenant_id = $1 and t.node_id = $2 and v.encoding = 'typed_manifest_v1'",
+    )
+    .bind(tenant)
+    .bind(node)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let manifest = query::manifest_classes(&manifest.unwrap_or_default());
+    let kept = classes::kept::kept_classes(rows.iter().filter(|r| r.is_live()), &manifest);
     sqlx::query(
         "update database_restore_points set column_classes = $4, applied_migrations = \
          (select coalesce(array_agg(m.id), '{}') from database_migrations m \
@@ -74,6 +84,12 @@ pub(in crate::databases) async fn pg_point_facts(
 }
 
 impl MemoryDatabaseStore {
+    /// Forgets what a masked branch was masked with, as if an earlier release had made it (tests).
+    #[cfg(test)]
+    pub(crate) fn forget_masked_as(&self, tenant: TenantId, node: NodeId) {
+        self.lock().masked_as.remove(&(tenant, node));
+    }
+
     /// Sets the classes that a masked branch was masked with (tests).
     #[cfg(test)]
     pub(crate) fn set_masked_as(
@@ -93,7 +109,19 @@ impl MemoryDatabaseStore {
         point: Uuid,
     ) {
         let rows = self.columns.rows_of(tenant, node);
+        let head = self
+            .typed
+            .live_rows(tenant, NODE_TYPE)
+            .into_iter()
+            .find(|t| t.node_id == node)
+            .map(|t| t.desired_version);
         let mut inner = self.lock();
+        let manifest = head
+            .and_then(|v| {
+                let own = inner.manifests.get(&(tenant, v)).cloned();
+                own.or_else(|| self.typed.manifest(tenant, v))
+            })
+            .unwrap_or_default();
         let applied = inner
             .migrations
             .iter()
@@ -109,6 +137,7 @@ impl MemoryDatabaseStore {
             PointFacts {
                 classes: Some(classes::kept::kept_classes(
                     rows.iter().filter(|r| r.is_live()),
+                    &query::manifest_classes(&manifest),
                 )),
                 applied: Some(applied),
             },

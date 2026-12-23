@@ -334,6 +334,7 @@ struct RestoredSync<'a> {
     node: NodeId,
     engine: EngineKind,
     kept: Vec<classes::kept::KeptClass>,
+    restorer: UserId,
     strict: crate::privacy::postgres::StrictSync,
 }
 
@@ -357,6 +358,7 @@ impl RestoredSync<'_> {
                 Some(&manifest),
                 &live,
                 &self.kept,
+                self.restorer,
                 version,
                 crate::now(),
             )
@@ -502,7 +504,9 @@ impl DatabaseService {
         Ok((row, engine))
     }
 
-    async fn lock_snapshot_source(
+    /// The migration lock of a ready database for the time of a snapshot and its row, so that the
+    /// facts of the restore point are those of the snapshot.
+    pub(in crate::databases) async fn lock_snapshot_source(
         &self,
         tenant: TenantId,
         id: NodeId,
@@ -1087,6 +1091,7 @@ impl DatabaseService {
             node: job.target,
             engine: row.engine,
             kept,
+            restorer: job.user,
             strict: crate::privacy::postgres::strict_sync(self, ctx.tenant, job.target, row.engine)
                 .await
                 .map_err(InstallFailure::changed)?,
@@ -1110,7 +1115,8 @@ impl DatabaseService {
         let facts = self.deps.store.point_facts(tenant, node, point).await?;
         let mut kept = facts.classes.unwrap_or_default();
         let today = self.deps.columns.list(tenant, node).await?;
-        kept.extend(classes::kept::kept_classes(&today));
+        let manifest = crate::privacy::postgres::head_classes(self, tenant, node).await?;
+        kept.extend(classes::kept::kept_classes(&today, &manifest));
         Ok(kept)
     }
 
