@@ -105,7 +105,11 @@ pub async fn services_with(
     let token_settings = crate::config::WorkloadTokenSettings::from_env();
     services.workload_tokens = workload_tokens(&identity.public_url, &token_settings)?;
     services.app_user_tokens = app_user_tokens(&token_settings)?;
-    services.app_keys = app_keys(&token_settings, services.app_user_tokens.as_deref())?;
+    services.app_keys = app_keys(
+        &identity.public_url,
+        &token_settings,
+        services.app_user_tokens.as_deref(),
+    )?;
     install_apps(&mut services, pool.clone(), &handles)?;
     install_issues(&mut services, pool.clone(), &handles)?;
     // The setups of `instantiateTemplate` (card L-2): `template_setups` with a pool.
@@ -1155,14 +1159,25 @@ pub fn app_user_tokens(
 /// The log line "the app key set is loaded" names the `kid`s: in a key rotation the platform
 /// step waits for it from every server pod, then for the sandboxes' next poll, before the new
 /// key signs (`deploy/staging/k8s/apply.sh`).
+///
+/// `public_url` is the issuer of every app token (`RUUM_PUBLIC_URL`, also of [`workload_tokens`]):
+/// the sandboxes get it as the `iss` to accept (card APP-ENV). The gateway's own setting must be
+/// the same origin (`deploy/staging/ops/runtime-api-check.sh` step 1).
 pub fn app_keys(
+    public_url: &str,
     settings: &crate::config::WorkloadTokenSettings,
     own: Option<&ruum_core::apps::workload_tokens::Ed25519Key>,
 ) -> anyhow::Result<Option<Arc<ruum_core::runtime::AppKeys>>> {
-    app_keys_every(settings, own, ruum_core::apps::key_files::RELOAD_EVERY)
+    app_keys_every(
+        public_url,
+        settings,
+        own,
+        ruum_core::apps::key_files::RELOAD_EVERY,
+    )
 }
 
 fn app_keys_every(
+    public_url: &str,
     settings: &crate::config::WorkloadTokenSettings,
     own: Option<&ruum_core::apps::workload_tokens::Ed25519Key>,
     every: Duration,
@@ -1188,7 +1203,9 @@ fn app_keys_every(
     if first.is_empty() {
         return Ok(None);
     }
-    let keys = Arc::new(AppKeys::new(&first).map_err(|e| anyhow::anyhow!("the app key set: {e}"))?);
+    let keys = Arc::new(
+        AppKeys::new(public_url, &first).map_err(|e| anyhow::anyhow!("the app key set: {e}"))?,
+    );
     let log = |keys: &AppKeys| {
         tracing::info!(user_kids = %keys.kids().join(","), "the app key set is loaded");
     };
@@ -1962,7 +1979,7 @@ mod workload_token_tests {
             Ed25519Key::generate(),
         );
         let every = Duration::from_millis(20);
-        let build = |own| app_keys_every(&settings, own, every).unwrap();
+        let build = |own| app_keys_every("https://ruum.test", &settings, own, every).unwrap();
         assert!(build(None).is_none(), "no key at all");
         let keys = build(Some(&own)).expect("the own key without a file");
         assert_eq!(keys.kids(), std::slice::from_ref(&own.kid));

@@ -1525,6 +1525,11 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   or the state of the space does it), so that line says SKIP. The live test
   `crates/ruum-runtime-api/tests/jobs_live.rs` covers both kinds with two real runtime API processes and
   Postgres; `tests/jobs-check.sh` tests the check offline.
+- **A running sandbox keeps the settings of its start** (card APP-ENV). An app gets `RUUM_ISSUER`,
+  `RUUM_AUDIENCE` and `RUUM_ENV` at the next start of its sandbox, without a new deployment. The test app
+  never sleeps (a job every 5 minutes, an idle time of 15), so after the first release with the card
+  delete its sandbox pod once (`ruum-apps`, the labels `ruum.tenant` and `ruum.app` of the app): the next job
+  or request starts it again.
 
 ## Recreate
 

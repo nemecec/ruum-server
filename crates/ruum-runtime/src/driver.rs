@@ -1143,6 +1143,14 @@ impl Inner {
         env.push(format!("{TOKEN_FILE_ENV}={TOKEN_FILE}"));
         if files.keys {
             env.push(format!("{APP_JWKS_FILE_ENV}={APP_JWKS_FILE}"));
+            // With the keys, what a visitor's token must hold for this run (card APP-ENV).
+            env.extend(
+                self.app_keys
+                    .get()
+                    .iter()
+                    .flat_map(|k| k.visitor_env(&spec.identity))
+                    .map(|(name, value)| format!("{name}={value}")),
+            );
         }
         if spec.routes.contains(&Route::EgressProxy) {
             let p = &self.cfg.routes[&Route::EgressProxy];
@@ -2441,6 +2449,7 @@ impl RuntimeDriver for DockerDriver {
                     token_poll_secs: None,
                     token_key: None,
                     app_jwks: None,
+                    visitor_env: Vec::new(),
                 };
                 launch
                     .check()
