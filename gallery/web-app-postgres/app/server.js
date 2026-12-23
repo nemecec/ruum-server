@@ -107,6 +107,9 @@ async function handle(req, res, user) {
     res.writeHead(303, { location: "/" });
     return res.end();
   }
+  // The path of a scheduled job (`jobs` in app.yaml) comes here too, and everybody who may use the
+  // app can call it. Its handler starts with: if (!isOwnJob(user)) return send(res, 403, ...)
+  // (`isOwnJob` from "@ruum/app"; AGENTS.md, "Scheduled jobs").
   return send(res, 404, "text/plain; charset=utf-8", "Not found.\n");
 }
 

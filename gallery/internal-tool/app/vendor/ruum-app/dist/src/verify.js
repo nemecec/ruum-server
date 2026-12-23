@@ -90,8 +90,9 @@ const isString = (v) => typeof v === "string";
 function hasOwn(o, k) {
     return Object.prototype.hasOwnProperty.call(o, k);
 }
-/** `roles` items, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
+/** `roles` items, `api`, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
 const ROLE = /^[a-z][a-z0-9_]{0,31}$/;
+const API_NAME = /^[a-z][a-z0-9_]{0,31}$/;
 const ON_BEHALF_OF = /^pairwise:[A-Za-z0-9_-]{1,64}$/;
 const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
@@ -272,6 +273,11 @@ export class UserTokenVerifier {
                 throw new RuumTokenError("bad_claims");
             }
         }
+        if (hasOwn(c, "api")) {
+            const api = c["api"];
+            if (!isString(api) || !API_NAME.test(api))
+                throw new RuumTokenError("bad_claims");
+        }
         if (hasOwn(c, "scopes")) {
             const scopes = c["scopes"];
             if (!Array.isArray(scopes) || !scopes.every(isString))
@@ -295,8 +301,39 @@ export class UserTokenVerifier {
             user.locale = c["locale"];
         if (isString(c["on_behalf_of"]))
             user.on_behalf_of = c["on_behalf_of"];
+        if (isString(c["api"]))
+            user.api = c["api"];
+        if (Array.isArray(c["scopes"]))
+            user.scopes = [...c["scopes"]];
         return user;
     }
+}
+/**
+ * Whether a verified request comes from Ruum's job scheduler: a scheduled job of this app itself
+ * (`jobs` in `app.yaml`). The path of a job is an ordinary path of the app, so whoever may use the
+ * app can call it: check this first in the handler of every job, and refuse every other caller.
+ *
+ * It reads the verified claims only: `actor` is `app`, `sub` is the app that the token is for (`aud`),
+ * and nothing says that the call came through a binding or for somebody (`api`, `scopes`,
+ * `on_behalf_of`, `chain`). A person, an agent, a partner and another app never pass. Previews
+ * run no jobs, so it is always `false` there. `false` for a missing user.
+ *
+ * @example
+ * if (url.pathname === "/jobs/report") {
+ *   if (!isOwnJob(user)) return forbidden();
+ *   await writeReport();
+ * }
+ */
+export function isOwnJob(user) {
+    const c = user?.claims;
+    if (!c)
+        return false;
+    return (c["actor"] === "app" &&
+        c["env"] === "live" &&
+        isString(c["sub"]) &&
+        CHAIN_APP.test(c["sub"]) &&
+        c["sub"] === c["aud"] &&
+        !["api", "scopes", "on_behalf_of", "chain"].some((k) => hasOwn(c, k)));
 }
 let defaultVerifier = null;
 /** One verifier (and so one key set and one refresh rate limit) per config object. */

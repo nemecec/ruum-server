@@ -73,6 +73,8 @@ fn every_gallery_template_loads_and_is_valid() {
                 "Never put a secret in the archive",
                 "approval",
                 "app-yaml.md",
+                // A job path is an ordinary path (backlog T-470).
+                "isOwnJob(user)",
             ] {
                 assert!(text.contains(must), "{}: AGENTS.md names {must}", t.slug);
             }

@@ -44,6 +44,10 @@ export interface RuumUser {
     locale?: string;
     /** The user an agent or a calling app acts for. */
     on_behalf_of?: string;
+    /** The API name when authenticated with a partner API key (`actor === "partner"`). */
+    api?: string;
+    /** Granted API scopes (`actor === "partner"` or `actor === "app"`). */
+    scopes?: string[];
     /** All claims of the token, also the ones this SDK does not know. */
     claims: Readonly<Record<string, unknown>>;
 }
@@ -101,6 +105,23 @@ export declare class UserTokenVerifier {
      */
     verify(token: unknown): Promise<RuumUser>;
 }
+/**
+ * Whether a verified request comes from Ruum's job scheduler: a scheduled job of this app itself
+ * (`jobs` in `app.yaml`). The path of a job is an ordinary path of the app, so whoever may use the
+ * app can call it: check this first in the handler of every job, and refuse every other caller.
+ *
+ * It reads the verified claims only: `actor` is `app`, `sub` is the app that the token is for (`aud`),
+ * and nothing says that the call came through a binding or for somebody (`api`, `scopes`,
+ * `on_behalf_of`, `chain`). A person, an agent, a partner and another app never pass. Previews
+ * run no jobs, so it is always `false` there. `false` for a missing user.
+ *
+ * @example
+ * if (url.pathname === "/jobs/report") {
+ *   if (!isOwnJob(user)) return forbidden();
+ *   await writeReport();
+ * }
+ */
+export declare function isOwnJob(user: RuumUser | null | undefined): boolean;
 /**
  * Verifies a `Ruum-User` token with the configuration from the environment (made on the first
  * call), or with `config` when given. Returns the user or throws {@link RuumTokenError}.

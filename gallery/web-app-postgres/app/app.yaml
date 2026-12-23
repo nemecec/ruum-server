@@ -11,3 +11,9 @@ bindings:
     role: edit
 migrations:
   db: migrations/
+# A scheduled job (cron, UTC). Everybody who may use the app can call its path, so its handler in
+# server.js must check isOwnJob(user) first: AGENTS.md, "Scheduled jobs".
+# jobs:
+#   cleanup:
+#     schedule: "0 3 * * *"
+#     path: /jobs/cleanup
