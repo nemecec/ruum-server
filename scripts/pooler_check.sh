@@ -216,7 +216,8 @@ docker exec "$id-pg" test ! -e /tmp/ran && pass "the name of a table is no comma
 yes "the same rows have the same digest" "$one" "$(digest)"
 # One row beyond the first 5000, in a column with the name that once hid the others.
 su -d "$HOSTILE" -c "set role hostile" -c "update h.people set id = -1 where id = 5999" >/dev/null
-[[ "$(digest)" != "$one" ]] && pass "one changed row changes the digest" || fail "a changed row does not change the digest"
+two="$(digest)"
+grep -qE '^[0-9a-f]{64} 6$' <<<"$two" && [[ "$two" != "$one" ]] && pass "one changed row changes the digest" || fail "a changed row does not change the digest"
 # A view in the place of a table, as when the owner swaps them after the list was read. COPY refuses it.
 no "a COPY of a view is refused" 'cannot copy from view' "$(su -d "$HOSTILE" -c 'copy h.looks to stdout' 2>&1)"
 yes "and does not run it" 0 "$(su -d "$HOSTILE" -c 'select count(*) from h.ran')"
