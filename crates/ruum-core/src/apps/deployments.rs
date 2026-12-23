@@ -936,7 +936,12 @@ impl AppService {
         let me = self.clone();
         let ctx = ctx.clone();
         // While they run, this server renews the lease that the row began with (card PUBLISH-2).
-        let (store, tenant, id) = (self.deps.store.clone(), ctx.tenant, row.id);
+        let lease = runs::PreviewLease::start(
+            self.deps.store.clone(),
+            ctx.tenant,
+            row.id,
+            self.lease_times(),
+        );
         let working = self.background.begin();
         let run = stages::Run {
             id: row.id,
@@ -952,9 +957,8 @@ impl AppService {
         };
         // The stages read what the request wrote (the freshness floor of the request).
         tokio::spawn(crate::authz::in_current_request(async move {
-            let lease = runs::PreviewLease::start(store, tenant, id).await;
-            let _held = (lease, working);
-            me.run_stages(ctx, run).await
+            let _working = working;
+            me.run_stages(ctx, run, lease).await
         }));
         Ok(view)
     }
@@ -1845,9 +1849,12 @@ impl AppService {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the secret schedules of a release could not be ended");
                 }
-                // After the last step that the sweeper would repeat.
+                // After the last step that the sweeper would repeat. Only this release's record:
+                // an earlier one that was cut off may still have migrations to tell about, and
+                // the sweeper gives nothing back for it now.
                 if synced.is_ok() {
-                    self.end_release_run(ctx.tenant, app.node_id, None).await;
+                    self.end_release_run(ctx.tenant, app.node_id, r.deployment.id)
+                        .await;
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
                 // may make the app public and a person made the deployment and wrote its
@@ -1916,9 +1923,15 @@ impl AppService {
                         "the secret options of the live release could not be put back");
                     repaired = false;
                 }
+                // The live grants that this release ended come back, as after a cut. When that
+                // fails, the record stays too.
+                if repaired && let Err(r) = self.give_back_after_failure(ctx.tenant, id).await {
+                    tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
+                        "the live grants that a failed release ended could not be given back; the sweeper tries again");
+                    repaired = false;
+                }
                 if repaired {
-                    self.end_release_run(ctx.tenant, app.node_id, Some(id))
-                        .await;
+                    self.end_release_run(ctx.tenant, app.node_id, id).await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
@@ -1931,13 +1944,12 @@ impl AppService {
         }
     }
 
-    /// Ends the record of a release (`None`: every record of the app). A record that stays by a
-    /// failure costs one needless repair.
-    async fn end_release_run(&self, tenant: TenantId, app: NodeId, deployment: Option<Uuid>) {
+    /// Ends the record of a release. A record that stays by a failure costs one needless repair.
+    async fn end_release_run(&self, tenant: TenantId, app: NodeId, deployment: Uuid) {
         if let Err(e) = self
             .deps
             .store
-            .end_release_run(tenant, app, deployment)
+            .end_release_run(tenant, app, Some(deployment))
             .await
         {
             tracing::warn!(%tenant, %app, error = %e,

@@ -457,16 +457,29 @@ pub(crate) fn spa_fallback(manifest: &Value) -> Option<String> {
 impl AppService {
     /// The stages after the `202` of a preview. Every failure ends in a `failed` deployment
     /// with `app.deployment_failed`; nothing here answers a request.
-    pub(crate) async fn run_stages(self: Arc<Self>, ctx: Context, mut run: Run) {
-        let outcome = self.stages(&ctx, &mut run).await;
+    ///
+    /// The stages stop where they are when this server loses the preview's lease (card
+    /// PUBLISH-2), and before the next stage when the preview ended meanwhile (the sweeper of
+    /// another server, a purge). What they left then ends here as in the sweeper.
+    pub(crate) async fn run_stages(
+        self: Arc<Self>,
+        ctx: Context,
+        mut run: Run,
+        mut lease: super::runs::PreviewLease,
+    ) {
+        let outcome = tokio::select! {
+            biased;
+            r = self.stages(&ctx, &mut run) => Some(r),
+            () = lease.lost() => None,
+        };
         let stored = match outcome {
-            Ok(check) => self
+            Some(Ok(check)) => self
                 .deps
                 .store
                 .finish_preview(&ctx, run.id, &run.stages, Some(&check))
                 .await
                 .map(|_| ()),
-            Err(failed) => {
+            Some(Err(failed)) if failed.0.reason != super::store::INTERRUPTED => {
                 let (e, check) = *failed;
                 set(&mut run.stages, e.stage, "failed", Some(&e));
                 skip_unfinished(&mut run.stages);
@@ -474,6 +487,10 @@ impl AppService {
                     .store
                     .fail_deployment(&ctx, run.id, &run.stages, check.as_ref(), e.stage, e.reason)
                     .await
+            }
+            None | Some(Err(_)) => {
+                self.stop_interrupted(&ctx, &mut run).await;
+                Ok(())
             }
         };
         if let Err(e) = stored {
@@ -488,23 +505,96 @@ impl AppService {
         self.notify_changed();
     }
 
-    async fn progress(&self, ctx: &Context, run: &Run) {
-        if let Err(e) = self
+    /// The end of a preview whose stages stopped half way: it fails, if nobody ended it yet, and
+    /// what the stages wrote goes.
+    async fn stop_interrupted(&self, ctx: &Context, run: &mut Run) {
+        let stage = interrupt(&mut run.stages);
+        let app = super::super::bindings::app_ctx(ctx.tenant, run.app);
+        match self
+            .deps
+            .store
+            .fail_deployment(
+                &app,
+                run.id,
+                &run.stages,
+                None,
+                stage,
+                super::store::INTERRUPTED,
+            )
+            .await
+        {
+            Err(e) if !crate::nodes::rules::is_not_found(&e) => {
+                tracing::warn!(tenant = %ctx.tenant, deployment = %run.id, error = %e,
+                    "could not end a preview whose stages stopped; the sweeper will");
+            }
+            _ => tracing::warn!(tenant = %ctx.tenant, deployment = %run.id, stage,
+                "the stages of a preview stopped: its lease was lost, or it ended meanwhile"),
+        }
+        self.after_previews_ended(&[super::store::ExpiredPreview {
+            tenant_id: ctx.tenant,
+            app_node_id: run.app,
+            id: run.id,
+        }])
+        .await;
+    }
+
+    /// The stage `bindings` in a task of its own: a run that stops half way never leaves a
+    /// branch without its row. When nobody waits for the answer any more, the rows of the ended
+    /// preview end after it.
+    async fn granted_bindings(
+        self: &Arc<Self>,
+        ctx: &Context,
+        run: &Run,
+    ) -> crate::error::Result<Vec<super::super::store::BindingRow>> {
+        let (me, ctx, working) = (self.clone(), ctx.clone(), self.background.begin());
+        let (app, id, manifest) = (run.app, run.id, run.manifest.clone());
+        let (answer, granted) = tokio::sync::oneshot::channel();
+        tokio::spawn(crate::authz::in_current_request(async move {
+            let _working = working;
+            #[cfg(test)]
+            super::super::bindings::database::Pause::hold(&me.pause_bindings_stage).await;
+            let r = me.bindings_stage(&ctx, app, id, &manifest).await;
+            if answer.send(r).is_err()
+                && let Err(e) = me.end_preview_bindings(ctx.tenant, Some(app)).await
+            {
+                tracing::warn!(tenant = %ctx.tenant, deployment = %id, error = %e,
+                    "could not end the bindings of a preview that stopped; the repair pass will");
+            }
+        }));
+        granted.await.map_err(|_| {
+            crate::error::Error::Internal("the stage `bindings` stopped".to_string())
+        })?
+    }
+
+    /// Stores the stages before the next one runs. An error when the preview ended meanwhile:
+    /// then nothing more may run for it. A store that fails does not stop the run (the lease
+    /// does, when that lasts).
+    async fn progress(&self, ctx: &Context, run: &Run) -> Result<(), StageError> {
+        let stored = self
             .deps
             .store
             .update_stages(ctx.tenant, run.id, &run.stages)
-            .await
-        {
-            tracing::warn!(tenant = %ctx.tenant, deployment = %run.id, error = %e,
-                "could not store the stages of a deployment");
-        }
+            .await;
         self.notify_changed();
+        match stored {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(StageError::new(
+                "check",
+                super::store::INTERRUPTED,
+                "the preview ended while its steps ran",
+            )),
+            Err(e) => {
+                tracing::warn!(tenant = %ctx.tenant, deployment = %run.id, error = %e,
+                    "could not store the stages of a deployment");
+                Ok(())
+            }
+        }
     }
 
     /// `image`, `start`, `check`. The check result on success; the failed stage (and the check
     /// result, when the check ran) otherwise.
     async fn stages(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         run: &mut Run,
     ) -> Result<Value, Box<(StageError, Option<Value>)>> {
@@ -513,9 +603,11 @@ impl AppService {
         let mut granted = Vec::new();
         if run.bindings {
             set(&mut run.stages, "bindings", "running", None);
-            self.progress(ctx, run).await;
+            self.progress(ctx, run)
+                .await
+                .map_err(|e| Box::new((e, None)))?;
             granted = self
-                .bindings_stage(ctx, run.app, run.id, &run.manifest)
+                .granted_bindings(ctx, run)
                 .await
                 .map_err(|e| Box::new((StageError::of_bindings(&e), None)))?;
             set(&mut run.stages, "bindings", "done", None);
@@ -524,7 +616,9 @@ impl AppService {
         // or started.
         if !run.migrations.is_empty() {
             set(&mut run.stages, "migrations", "running", None);
-            self.progress(ctx, run).await;
+            self.progress(ctx, run)
+                .await
+                .map_err(|e| Box::new((e, None)))?;
             let planned = std::mem::take(&mut run.migrations);
             self.migrations_stage(ctx, run.app, run.id, &planned, &granted)
                 .await
@@ -536,7 +630,9 @@ impl AppService {
         }
         // image
         set(&mut run.stages, "image", "running", None);
-        self.progress(ctx, run).await;
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         if run.files.is_empty() {
             let mut e = StageError::new(
                 "image",
@@ -603,21 +699,31 @@ impl AppService {
         set(&mut run.stages, "image", "done", None);
         // start
         set(&mut run.stages, "start", "running", None);
-        self.progress(ctx, run).await;
-        start_static(
-            &*self.deps.runtime,
-            tenant,
-            run.app,
-            run.id,
-            runtime::Environment::Preview,
-            written.image.clone(),
-        )
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
+        // In a task of its own: it stops the instance it started also when this run stops.
+        let (driver, app, id) = (self.deps.runtime.clone(), run.app, run.id);
+        let image = written.image.clone();
+        tokio::spawn(async move {
+            let preview = runtime::Environment::Preview;
+            start_static(&*driver, tenant, app, id, preview, image).await
+        })
         .await
+        .unwrap_or_else(|e| {
+            Err(StageError::new(
+                "start",
+                "runtime_refused",
+                format!("the static start stopped: {e}"),
+            ))
+        })
         .map_err(|e| Box::new((e, None)))?;
         set(&mut run.stages, "start", "done", None);
         // check
         set(&mut run.stages, "check", "running", None);
-        self.progress(ctx, run).await;
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         let index = match self.deps.sites.read_index(tenant, run.id).await {
             Ok(Some(i)) if i == written.index => i,
             _ => {
@@ -693,7 +799,7 @@ impl AppService {
                             "pending",
                             Some(&build_slots_busy(limit, true)),
                         );
-                        self.progress(ctx, run).await;
+                        self.progress(ctx, run).await?;
                     }
                 }
                 Err(err) => {
@@ -759,7 +865,9 @@ impl AppService {
         // build: the archive as uploaded, no secret and no binding (the builder's input has
         // no field for them).
         set(&mut run.stages, "build", "running", None);
-        self.progress(ctx, run).await;
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         // A lost build slot stops the build (another build may have its place now).
         let lost = build_slot.lost();
         let built = tokio::select! {
@@ -774,7 +882,9 @@ impl AppService {
         set(&mut run.stages, "build", "done", None);
         // image: the digest, once, on the deployment.
         set(&mut run.stages, "image", "running", None);
-        self.progress(ctx, run).await;
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         match self
             .deps
             .store
@@ -803,7 +913,9 @@ impl AppService {
         set(&mut run.stages, "image", "done", None);
         // start: running and healthy in time, then stopped (scale to zero).
         set(&mut run.stages, "start", "running", None);
-        self.progress(ctx, run).await;
+        self.progress(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         let spec = self
             .node22_check_spec(tenant, identity, &run.manifest, digest.as_str(), true)
             .await

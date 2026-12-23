@@ -2707,3 +2707,288 @@ async fn an_interrupted_preview_loses_its_grants() {
     assert_eq!(failed.data["reason"], "interrupted");
     assert_eq!(failed.actor, app_ctx(w.team.id, app).actor);
 }
+
+/// Card PUBLISH-2 (review, 1): a trash hook that finds the live switch taken, in this process or by
+/// another server, is delivered again: the delivery worker ends a trash delivery at a `409`. The
+/// next delivery ends the grant that the release wrote meanwhile and reports the app as trashed.
+#[tokio::test]
+async fn a_trash_hook_that_finds_a_release_running_is_delivered_again() {
+    use crate::apps::provider::LifecycleHook;
+    use crate::providers::HookKind;
+    use crate::providers::deliveries::{Backoff, DeliveryWorker, outcome_of};
+    use crate::providers::store::DeliveryOutcome;
+    use std::sync::atomic::Ordering::SeqCst;
+    for elsewhere in [false, true] {
+        let (w, store) = world_with_store().await;
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let dep = w
+            .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+            .await;
+        let live = w.publish(&w.m(), app, dep).await;
+        let manifest = live_manifest(&w, app).await;
+        let planned =
+            w.s.apps
+                .check_publish_bindings(&w.m(), app, live, &manifest)
+                .await
+                .unwrap();
+        let held = if elsewhere {
+            store.faults.switch_taken.store(true, SeqCst);
+            None
+        } else {
+            Some(w.s.apps.lock_live_switch(w.team.id, app).await.unwrap())
+        };
+        w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+        let mut hooks = w.s.apps.binding_hooks();
+        hooks.switch_wait = Duration::from_millis(50);
+        let e = hooks.app_trashed(w.team.id, app).await.unwrap_err();
+        let outcome = outcome_of(&e, HookKind::Trashed, 1, &Backoff::default());
+        assert!(
+            matches!(outcome, DeliveryOutcome::Retry { .. }),
+            "elsewhere {elsewhere}: {outcome:?}"
+        );
+        assert!(
+            !w.sees(app.0, w.docs).await,
+            "the first pass waits for nobody"
+        );
+        w.s.apps
+            .sync_live_bindings(&w.m(), app, live, &planned)
+            .await
+            .unwrap();
+        assert!(w.sees(app.0, w.docs).await);
+        drop(held);
+        store.faults.switch_taken.store(false, SeqCst);
+        DeliveryWorker::new(
+            w.s.typed_nodes.clone(),
+            w.s.providers.clone(),
+            Backoff::default(),
+        )
+        .run_once(100)
+        .await
+        .unwrap();
+        assert!(!w.sees(app.0, w.docs).await);
+        let row = w.s.typed_nodes.get(w.team.id, app).await.unwrap().unwrap();
+        assert_eq!(row.state, crate::providers::ProviderState::Suspended);
+        assert_eq!(row.reason.as_deref(), Some("trashed"));
+    }
+}
+
+/// Card PUBLISH-2 (Kimi r5, 1): a release that fails after it ended a grant of the live version
+/// gives it back before it answers. When that fails too, its record stays and the sweeper does it.
+/// For an agent an issue asks a person.
+#[tokio::test]
+async fn a_failed_release_gives_back_the_live_grants_that_it_ended() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (w, store) = world_with_store().await;
+    let told = Arc::new(Told::default());
+    w.s.apps.set_cut_release_notice(told.clone());
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let live = w.publish(&w.m(), app, dep).await;
+    let plain = w.ready(&w.m(), app, "runtime: static\n", w.projects).await;
+    for grant_fails in [false, true] {
+        store.faults.releases.store(1, SeqCst);
+        store.faults.grants.store(u32::from(grant_fails), SeqCst);
+        w.s.apps
+            .publish_deployment(
+                &w.m(),
+                app,
+                plain,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            store.faults.releases.load(SeqCst),
+            0,
+            "the release was written"
+        );
+        assert_eq!(live_of(&w, app).await, Some(live));
+        assert_eq!(w.sees(app.0, w.docs).await, !grant_fails);
+        let left = w.s.apps.store().release_runs(10).await.unwrap().len();
+        assert_eq!(left, usize::from(grant_fails));
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(w.sees(app.0, w.docs).await, "the live version lost access");
+        assert!(w.s.apps.store().release_runs(10).await.unwrap().is_empty());
+    }
+    assert!(told.0.lock().unwrap().is_empty());
+    // The rights of an agent end with its request.
+    let row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    let dep =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, plain)
+            .await
+            .unwrap()
+            .unwrap();
+    let agent = w.agent(w.member, None, Role::Manage).await;
+    store.faults.releases.store(1, SeqCst);
+    w.s.apps
+        .go_live_as(
+            &agent,
+            &row,
+            &dep,
+            crate::apps::store::ReleaseKind::Publish,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(!w.sees(app.0, w.docs).await);
+    assert_eq!(
+        *told.0.lock().unwrap(),
+        [CutRelease::AccessMissing(live)],
+        "nobody was asked for the access"
+    );
+}
+
+/// Card PUBLISH-2 (review, note 1): the publisher of a cut release may not give its grants any
+/// more. The repair tries for a day; then an issue asks a person.
+#[tokio::test]
+async fn a_repair_that_gives_up_asks_a_person_for_the_access() {
+    let (w, store) = world_with_store().await;
+    let told = Arc::new(Told::default());
+    w.s.apps.set_cut_release_notice(told.clone());
+    let app = w.app_in(&w.o(), w.projects, "Planner").await;
+    let dep = w
+        .ready(
+            &w.o(),
+            app,
+            &named_binding("private", w.private),
+            w.projects,
+        )
+        .await;
+    let live = w.publish(&w.o(), app, dep).await;
+    let rows = w
+        .rows(BindingQuery {
+            principal: Some(app.0),
+            active_only: true,
+            ..Default::default()
+        })
+        .await;
+    w.s.apps
+        .ends()
+        .revoke(&w.o(), &rows, RevokeReason::Dropped)
+        .await
+        .unwrap();
+    // The guest has no right on the folder.
+    let guest = ctx(w.team.id, w.guest);
+    let runs = w.s.apps.store();
+    runs.begin_release_run(
+        &guest,
+        NewReleaseRun {
+            app_node_id: app,
+            deployment_id: live,
+            regrant_live: None,
+            migrations: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert_eq!(runs.release_runs(10).await.unwrap().len(), 1);
+    assert!(told.0.lock().unwrap().is_empty());
+    store.age_release_run(w.team.id, live, Duration::from_secs(25 * 3600));
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(runs.release_runs(10).await.unwrap().is_empty());
+    assert!(!w.sees(app.0, w.private).await);
+    assert_eq!(*told.0.lock().unwrap(), [CutRelease::AccessMissing(live)]);
+}
+
+/// Waits (10 s at most) until the stages that the test paused begin, or the work ends.
+async fn soon(what: &str, f: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(10), f)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen"));
+}
+
+/// Card PUBLISH-2 (Kimi r5, 3): the stages of a preview wait while the sweeper of another server
+/// ends it. When they go on, no further stage runs, and what they wrote ends too.
+#[tokio::test]
+async fn stages_that_go_on_after_the_sweeper_ended_their_preview_leave_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (w, store) = world_with_store().await;
+    store.faults.renewals.store(true, SeqCst);
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let pause = database::Pause::arm(&w.s.apps.pause_bindings_stage);
+    let yaml = named_binding("docs", w.docs);
+    let dep = w.deploy(&w.m(), app, &yaml, w.projects).await.unwrap().id;
+    soon("the stage", pause.reached.notified()).await;
+    store.expire_preview_lease(w.team.id, dep);
+    assert_eq!(w.s.apps.sweep_previews().await.unwrap(), 1);
+    pause.go.notify_one();
+    soon("the end", w.s.apps.background_idle()).await;
+    // The grant was written after the sweep.
+    let rows = w
+        .rows(BindingQuery {
+            principal: Some(dep),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].is_active() && !w.sees(dep, w.docs).await);
+    let index = w.s.apps.sites().read_index(w.team.id, dep).await.unwrap();
+    assert!(index.is_none(), "a later stage ran for an ended preview");
+    let failed = w.entries(EventType::AppDeploymentFailed);
+    assert_eq!(failed.len(), 1, "it ended twice");
+    let d = w.settled(&w.m(), app, dep).await;
+    assert_eq!(d.state, DeploymentState::Failed);
+}
+
+/// Card PUBLISH-2 (Kimi r5, 3): a server that cannot renew the lease of a preview, or whose stages
+/// run too long, stops them by itself, before a sweeper looks, also when a stage never ends. A
+/// grant that is written then ends too.
+#[tokio::test]
+async fn a_lost_lease_stops_the_stages_of_a_preview() {
+    use crate::apps::deployments::runs::LeaseTimes;
+    use std::sync::atomic::Ordering::SeqCst;
+    let ms = Duration::from_millis;
+    for (renewals_fail, lease, run_max) in [
+        (true, ms(400), Duration::from_secs(3600)),
+        (false, Duration::from_secs(600), ms(300)),
+    ] {
+        let (w, store) = world_with_store().await;
+        store.faults.renewals.store(renewals_fail, SeqCst);
+        *w.s.apps.lease_times_override.lock().unwrap() = Some(LeaseTimes {
+            lease,
+            renew_every: ms(50),
+            run_max,
+        });
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let pause = database::Pause::arm(&w.s.apps.pause_bindings_stage);
+        let yaml = named_binding("docs", w.docs);
+        let dep = w.deploy(&w.m(), app, &yaml, w.projects).await.unwrap().id;
+        soon("the stage", pause.reached.notified()).await;
+        let mut d = None;
+        soon("the end of the preview", async {
+            d = Some(w.settled(&w.m(), app, dep).await);
+        })
+        .await;
+        let d = d.unwrap();
+        assert_eq!(d.state, DeploymentState::Failed);
+        let failed = w.entries(EventType::AppDeploymentFailed).pop().unwrap();
+        assert_eq!(failed.data["reason"], "interrupted");
+        assert_eq!(failed.data["stage"], "bindings");
+        // The stage itself ends late.
+        pause.go.notify_one();
+        soon("the end", w.s.apps.background_idle()).await;
+        let rows = w
+            .rows(BindingQuery {
+                principal: Some(dep),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].is_active() && !w.sees(dep, w.docs).await);
+    }
+}

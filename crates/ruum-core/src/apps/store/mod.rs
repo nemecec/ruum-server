@@ -1970,8 +1970,8 @@ pub trait AppStore: Send + Sync {
     /// (card PUBLISH-2). The caller holds the live switch.
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
-    /// Ends the record of `deployment`; with `None` every record of `app` (its live side follows
-    /// the live manifest now, whatever an earlier release left).
+    /// Ends the record of `deployment`; with `None` every record of `app` (the trash and the purge:
+    /// nothing is given back any more).
     async fn end_release_run(
         &self,
         tenant: TenantId,

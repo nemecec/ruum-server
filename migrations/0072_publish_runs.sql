@@ -8,19 +8,19 @@
 --
 -- `app_deployments.run_lease_until`: until when the server that runs the stages of a `pending`
 -- or `running` preview says that it still does. The row starts with a lease, and the server
--- renews it every minute; a preview
--- whose lease ran out has no runner any more (a restart), and the preview sweeper fails it.
+-- renews it every minute; a preview whose lease ran out has no runner any more (a restart), and
+-- the preview sweeper fails it.
 --
 -- `app_release_runs`: one row per publish or rollback that is changing the live side of an app.
 -- The release writes it under the app's live switch before it changes anything, and deletes it
 -- once everything follows the live manifest again. A server that stops in between leaves the
 -- row. The sweeper takes the live switch (so no release of the app runs), puts the role flags,
 -- the secret options and the live grants right and deletes the row. The actor is who published:
--- the repair grants only with that person's rights of now. `regrant_live_id`: the
--- version that was live with all its grants when the release began, or null. Only when it still
--- is live does the repair give back grants that a release ended without going live. `migrations`: what the release was about to run on live databases
--- (`[{database_id, name}]`), so a release that was cut off before it went live can say in an
--- issue which of them ran.
+-- the repair grants only with that person's rights of now. `regrant_live_id`: the version that
+-- was live with all its grants when the release began, or null. Only when it still is live does
+-- the repair give back grants that a release ended without going live. `migrations`: what the
+-- release was about to run on live databases (`[{database_id, name}]`), so a release that was cut
+-- off before it went live can say in an issue which of them ran.
 
 alter table app_deployments add column run_lease_until timestamptz;
 

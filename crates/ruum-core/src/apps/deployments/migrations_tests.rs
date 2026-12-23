@@ -3422,3 +3422,93 @@ async fn migrations_of_a_cut_release_open_one_issue() {
     assert!(body.contains(&cut.to_string()), "{body}");
     assert_eq!(w.tables(live_db).await, ["plants"], "nothing is undone");
 }
+
+/// Card PUBLISH-2 (review, 2; Kimi r5, 2): a release was cut off after its migration, and before
+/// the sweeper looks another version goes live. The issue still comes, unless that version has the
+/// migration too, and not for a release that went live itself.
+#[tokio::test]
+async fn a_publish_does_not_hide_the_migrations_of_an_earlier_cut_release() {
+    use crate::apps::store::{NewReleaseRun, RunMigration};
+    for (name, with_it, went_live) in [
+        ("without", false, false),
+        ("with", true, false),
+        ("replaced", false, true),
+    ] {
+        let w = world().await;
+        w.s.apps
+            .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+        let live_db = w.database(w.data, "Shop").await;
+        let app = w.app(w.data, "Shop app").await;
+        let store = w.s.apps.store();
+        let publish = async |yaml: &str, migrations: &[(&str, &str)]| {
+            let d = w.run(&w.a(), app, yaml, migrations, None).await;
+            assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+            let done =
+                w.s.apps
+                    .publish_deployment(
+                        &w.a(),
+                        app,
+                        d.id,
+                        PublishDeployment::default(),
+                        "https://ruum.test",
+                    )
+                    .await
+                    .unwrap();
+            match done {
+                Published::Live(d) => d.id,
+                Published::ApprovalRequired(v) => panic!("an approval: {v}"),
+            }
+        };
+        let plants = [("0001_plants.sql", PLANTS)];
+        let cut = if went_live {
+            publish(&yaml("db", live_db, "edit"), &plants).await
+        } else {
+            w.s.databases
+                .apply_migration(
+                    &w.a(),
+                    live_db,
+                    crate::databases::migrations::ApplyMigration {
+                        name: "0001_plants".into(),
+                        up: PLANTS.into(),
+                        approval_id: None,
+                        data_classes: None,
+                        dry_run: None,
+                    },
+                    "https://ruum.test",
+                )
+                .await
+                .unwrap();
+            Uuid::now_v7()
+        };
+        store
+            .begin_release_run(
+                &w.a(),
+                NewReleaseRun {
+                    app_node_id: app,
+                    deployment_id: cut,
+                    regrant_live: None,
+                    migrations: vec![RunMigration {
+                        database_id: live_db,
+                        name: "0001_plants".into(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        if with_it {
+            publish(&yaml("db", live_db, "edit"), &plants).await;
+        } else {
+            publish("runtime: static\n", &[]).await;
+        }
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+        let open =
+            w.s.issues
+                .list(&w.s, &w.a(), Default::default())
+                .await
+                .unwrap()
+                .items;
+        let want = usize::from(!with_it && !went_live);
+        assert_eq!(open.len(), want, "{name}");
+    }
+}

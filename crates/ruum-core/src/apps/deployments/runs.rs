@@ -20,6 +20,11 @@
 //! with a person's approval, and an automatic rollback has none, so their missing grants are not
 //! given here: an issue asks a person to publish the live version again ([`CutReleaseNotice`]).
 //!
+//! A release that fails gives back the live grants that it ended in the same way, before it
+//! answers. When that fails too, its record stays for the sweeper. A release ends only its own
+//! record: an earlier one that was cut off may still have migrations to tell about. When the
+//! repair gives up ([`CUT_RELEASE_TRIES_FOR`]), the same issue asks a person for the access.
+//!
 //! The live grants of a release that did not go live are given back only when the version that was
 //! live when it began still is, and had all its grants then. Grants that had ended before (a
 //! restore from the trash) wait for a person's publish, and a later release has a record of its
@@ -27,14 +32,17 @@
 //!
 //! Not repaired here: migrations that a cut release committed on a live database. A restore
 //! would also take away what the live app wrote since, so a person decides: an issue in the
-//! app's monitoring folder names them ([`CutReleaseNotice`]).
+//! app's monitoring folder names them ([`CutReleaseNotice`]), without the ones that the version
+//! which is live by then has too.
 //!
 //! # A preview ends
 //!
 //! A preview starts with a lease ([`PREVIEW_LEASE`]), and the server that runs its stages renews
-//! it ([`PreviewLease`]). The sweeper fails a preview whose lease ran out (reason `interrupted`),
-//! and the grants, files, image and secrets of it end as those of every ended preview. A running
-//! preview without a lease is from a server of the release before: the sweeper counts and logs
+//! it ([`PreviewLease`]). A server that cannot renew it stops the stages before the lease runs
+//! out, and no stage begins for a preview that ended. The sweeper fails a preview whose lease ran
+//! out (reason `interrupted`), and the grants, files, image and secrets of it end as those of
+//! every ended preview. A running preview without a lease is from a server of the release before:
+//! the sweeper counts and logs
 //! the ones older than [`PREVIEW_RUN_MAX`], and ends them only with
 //! [`super::super::AppConfig::end_old_previews`].
 
@@ -98,39 +106,82 @@ impl Drop for Working {
     }
 }
 
-/// The renewal of a preview's lease; it stops when this drops.
-pub(crate) struct PreviewLease(tokio::task::AbortHandle);
+/// The times of a preview's lease.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeaseTimes {
+    /// How long a renewal holds.
+    pub(crate) lease: Duration,
+    pub(crate) renew_every: Duration,
+    /// The longest a preview's stages may run.
+    pub(crate) run_max: Duration,
+}
 
-impl PreviewLease {
-    /// Takes the lease now and renews it every [`PREVIEW_RENEW_EVERY`], for at most
-    /// [`PREVIEW_RUN_MAX`]. A write that fails is logged: the lease before it still holds for
-    /// some renewals.
-    pub(crate) async fn start(store: Arc<dyn AppStore>, tenant: TenantId, id: Uuid) -> Self {
-        renew(&*store, tenant, id).await;
-        let task = tokio::spawn(async move {
-            let until = tokio::time::Instant::now() + PREVIEW_RUN_MAX;
-            let mut tick = tokio::time::interval(PREVIEW_RENEW_EVERY);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if tokio::time::Instant::now() >= until || !renew(&*store, tenant, id).await {
-                    return;
-                }
-            }
-        });
-        Self(task.abort_handle())
+impl Default for LeaseTimes {
+    fn default() -> Self {
+        Self {
+            lease: PREVIEW_LEASE,
+            renew_every: PREVIEW_RENEW_EVERY,
+            run_max: PREVIEW_RUN_MAX,
+        }
     }
 }
 
-/// Renews the lease; false when the preview does not run any more.
-async fn renew(store: &dyn AppStore, tenant: TenantId, id: Uuid) -> bool {
-    match store.renew_preview_run(tenant, id, PREVIEW_LEASE).await {
-        Ok(runs) => runs,
-        Err(e) => {
-            tracing::warn!(target: "ruum::apps", %tenant, deployment = %id, error = %e,
-                "could not renew the lease of a running preview; the next try is in a minute");
-            true
+/// The lease of a preview whose stages run here; the renewal stops when this drops.
+pub(crate) struct PreviewLease(tokio::task::JoinHandle<()>);
+
+impl PreviewLease {
+    /// Renews the lease that the row began with, now and then every
+    /// [`LeaseTimes::renew_every`].
+    pub(crate) fn start(
+        store: Arc<dyn AppStore>,
+        tenant: TenantId,
+        id: Uuid,
+        times: LeaseTimes,
+    ) -> Self {
+        Self(tokio::spawn(async move {
+            keep_lease(&*store, tenant, id, times).await;
+        }))
+    }
+
+    /// Resolves once this server may not run the stages any more ([`keep_lease`]). The caller
+    /// waits for it once.
+    pub(crate) async fn lost(&mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
+/// Renews the lease until the preview does not run any more, its stages ran for
+/// [`LeaseTimes::run_max`], or the renewals failed for so long that the sweeper of another server
+/// may soon end the preview. That last time is by this server's own clock, counted from before
+/// the last renewal that passed, and one renewal period early: so the stages stop before
+/// the lease runs out in the database, also when the store does not answer at all.
+async fn keep_lease(store: &dyn AppStore, tenant: TenantId, id: Uuid, times: LeaseTimes) {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+    let hold = times.lease.saturating_sub(times.renew_every);
+    let end = Instant::now() + times.run_max;
+    let mut held = Instant::now() + hold;
+    loop {
+        let at = Instant::now();
+        match timeout_at(
+            held.min(end),
+            store.renew_preview_run(tenant, id, times.lease),
+        )
+        .await
+        {
+            Ok(Ok(true)) => held = at + hold,
+            Ok(Ok(false)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!(target: "ruum::apps", %tenant, deployment = %id, error = %e,
+                    "could not renew the lease of a running preview; the next try is in a minute");
+            }
+            Err(_) => {}
+        }
+        let (next, last) = (at + times.renew_every, held.min(end));
+        sleep_until(next.min(last)).await;
+        if next >= last {
+            tracing::warn!(target: "ruum::apps", %tenant, deployment = %id,
+                "the lease of a running preview is over; its stages stop");
+            return;
         }
     }
 }
@@ -142,6 +193,19 @@ impl Drop for PreviewLease {
 }
 
 impl AppService {
+    /// The times of the leases of previews (the tests set shorter ones).
+    pub(super) fn lease_times(&self) -> LeaseTimes {
+        #[cfg(test)]
+        if let Some(times) = *self
+            .lease_times_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return times;
+        }
+        LeaseTimes::default()
+    }
+
     /// Runs `work` in a task of its own, with the freshness floor and the log span of the
     /// request, and waits for it. A caller that goes away stops waiting; the work goes on.
     pub(super) async fn to_its_end<T: Send + 'static>(
@@ -242,6 +306,10 @@ impl AppService {
                 Err(e) if old => {
                     tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
                         "gave up on the repair of a release that was cut off; a person publishes the live version again");
+                    if let Err(e) = self.tell_missing_access(&run).await {
+                        tracing::error!(target: "ruum::apps", %tenant, %app, error = %e,
+                            "could not tell about the access that a release which was cut off left missing");
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
@@ -264,35 +332,67 @@ impl AppService {
     /// The repair of one app; the caller holds its live switch.
     async fn finish_cut_release(&self, run: &ReleaseRun) -> Result<()> {
         let (tenant, app) = (run.tenant_id, run.app_node_id);
-        let store = &self.deps.store;
         self.sync_active_roles(tenant, app).await?;
-        let live = match store
+        let Some(live) = self.live_version(run).await? else {
+            return Ok(());
+        };
+        tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id,
+            went_live = live.id == run.deployment_id,
+            "a release was cut off (its server stopped); its app follows the live version again");
+        self.follow_live_secrets(&app_ctx(tenant, app), app, &live.manifest, true)
+            .await?;
+        self.give_back_live_grants(run).await
+    }
+
+    /// Gives back the live grants that a release ended before it failed: the version that was live
+    /// still is, and needs them. The caller holds the live switch. Nothing to do without a
+    /// record: the release changed nothing.
+    pub(super) async fn give_back_after_failure(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<()> {
+        match self.deps.store.release_run(tenant, deployment).await? {
+            Some(run) => self.give_back_live_grants(&run).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The live version of the app of `run` now, if it has one with a manifest.
+    async fn live_version(&self, run: &ReleaseRun) -> Result<Option<LiveVersion>> {
+        let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let store = &self.deps.store;
+        let Some(id) = store
             .get_app(tenant, app)
             .await?
             .and_then(|a| a.live_deployment_id)
-        {
-            Some(id) => store.get_deployment(tenant, app, id).await?,
-            None => None,
+        else {
+            return Ok(None);
         };
-        // The deployment that recorded the targets: the release checked those of the deployment
-        // it published, and a release that was cut before its grants has no rows of its own. The
-        // paths of the manifest could name other nodes by now.
-        let Some((live, recorded, manifest)) = live.and_then(|d| {
+        Ok(store.get_deployment(tenant, app, id).await?.and_then(|d| {
             let recorded = match d.published_from {
                 Some(from) if d.id == run.deployment_id => from,
                 _ => d.id,
             };
-            d.manifest.map(|m| (d.id, recorded, m))
-        }) else {
-            return Ok(());
+            d.manifest.map(|manifest| LiveVersion {
+                id: d.id,
+                recorded,
+                manifest,
+            })
+        }))
+    }
+
+    /// The live version when it misses grants that `run` ended or did not give yet.
+    async fn missing_access(&self, run: &ReleaseRun) -> Result<Option<LiveVersion>> {
+        let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let Some(version) = self.live_version(run).await? else {
+            return Ok(None);
         };
-        tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id,
-            went_live = live == run.deployment_id,
-            "a release was cut off (its server stopped); its app follows the live version again");
-        self.follow_live_secrets(&app_ctx(tenant, app), app, &manifest, true)
-            .await?;
-        if self.live_bindings_complete(tenant, app, &manifest).await? {
-            return Ok(());
+        if self
+            .live_bindings_complete(tenant, app, &version.manifest)
+            .await?
+        {
+            return Ok(None);
         }
         // An app in the trash gets nothing back; its hook ends the record too.
         if self
@@ -301,16 +401,27 @@ impl AppService {
             .is_trashed(&app_ctx(tenant, app), app)
             .await?
         {
-            return Ok(());
+            return Ok(None);
         }
+        let live = version.id;
         if live != run.deployment_id && run.regrant_live != Some(live) {
             tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %live,
-                "the live version misses access that the release which was cut off did not end");
-            return Ok(());
+                "the live version misses access that the release which stopped did not end");
+            return Ok(None);
         }
+        Ok(Some(version))
+    }
+
+    /// Gives the live version the grants of [`Self::missing_access`], with the rights the
+    /// publisher has now, or tells the owner that a person must.
+    async fn give_back_live_grants(&self, run: &ReleaseRun) -> Result<()> {
+        let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let Some(live) = self.missing_access(run).await? else {
+            return Ok(());
+        };
         if !run.actor.is_user() {
             return self
-                .tell_cut_release(run, CutRelease::AccessMissing(live))
+                .tell_cut_release(run, CutRelease::AccessMissing(live.id))
                 .await;
         }
         let ctx = Context {
@@ -320,10 +431,22 @@ impl AppService {
             idempotency_key: None,
         };
         let planned = self
-            .check_publish_bindings(&ctx, app, recorded, &manifest)
+            .check_publish_bindings(&ctx, app, live.recorded, &live.manifest)
             .await?;
         refuse_not_ready(&planned)?;
-        self.sync_live_bindings(&ctx, app, live, &planned).await
+        self.sync_live_bindings(&ctx, app, live.id, &planned).await
+    }
+
+    /// Tells the owner when the live version still misses access and the repair gives up, for
+    /// example because the publisher may not give it any more.
+    async fn tell_missing_access(&self, run: &ReleaseRun) -> Result<()> {
+        match self.missing_access(run).await? {
+            Some(live) => {
+                self.tell_cut_release(run, CutRelease::AccessMissing(live.id))
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// Who tells the owner about migrations of a release that was cut off (the server's issues).
@@ -332,24 +455,34 @@ impl AppService {
     }
 
     /// Tells the owner about the migrations that ran on live databases for a release that never
-    /// went live. Nothing is undone.
+    /// went live, without the ones that the version which is live now has too. Nothing is undone.
     async fn tell_cut_migrations(&self, run: &ReleaseRun) -> Result<()> {
         let (tenant, app) = (run.tenant_id, run.app_node_id);
+        let store = &self.deps.store;
         let Some(bindings) = self.db().filter(|_| !run.migrations.is_empty()) else {
             return Ok(());
         };
-        if self
-            .deps
-            .store
-            .get_app(tenant, app)
+        let Some(row) = store.get_app(tenant, app).await? else {
+            return Ok(());
+        };
+        // It has a row once it went live, also when a later release replaced it since.
+        if store
+            .get_deployment(tenant, app, run.deployment_id)
             .await?
-            .is_none_or(|a| a.live_deployment_id == Some(run.deployment_id))
+            .is_some()
         {
             return Ok(());
         }
+        let live = match row.live_deployment_id {
+            Some(id) => store.get_deployment(tenant, app, id).await?,
+            None => None,
+        }
+        .map(|d| d.migrations);
         let mut names: BTreeMap<NodeId, HashSet<&str>> = BTreeMap::new();
         for m in &run.migrations {
-            names.entry(m.database_id).or_default().insert(&m.name);
+            if !live.as_ref().is_some_and(|l| ran_for(l, m)) {
+                names.entry(m.database_id).or_default().insert(&m.name);
+            }
         }
         let mut left = Vec::new();
         for (database_id, names) in names {
@@ -384,13 +517,24 @@ impl AppService {
     }
 }
 
+/// The live version of an app, for the repair of a release that stopped.
+struct LiveVersion {
+    id: Uuid,
+    /// The deployment that recorded the targets: the release checked those of the deployment it
+    /// published, and a release that was cut before its grants has no rows of its own. The paths
+    /// of the manifest could name other nodes by now.
+    recorded: Uuid,
+    manifest: serde_json::Value,
+}
+
 /// What a release that was cut off left for a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CutRelease {
     /// It never went live, and these migrations ran, or may have run, on live databases.
     Migrations(Vec<RunMigration>),
-    /// This live version misses grants, and nobody may give them for the publisher (an agent or
-    /// an automatic rollback).
+    /// This live version misses grants that a release which stopped or failed ended, and Ruum may
+    /// not give them back: an agent or an automatic rollback released, or the publisher may not
+    /// give them any more.
     AccessMissing(Uuid),
 }
 
@@ -411,6 +555,16 @@ impl CutReleaseIssues {
     pub fn new(services: crate::Services) -> Self {
         Self { services }
     }
+}
+
+/// Whether `migrations` of a live deployment (`app_deployments.migrations`: each migration of its
+/// archive, also one that was applied before) names `m`.
+fn ran_for(migrations: &serde_json::Value, m: &RunMigration) -> bool {
+    migrations.as_array().is_some_and(|list| {
+        list.iter().any(|x| {
+            x["name"] == m.name.as_str() && x["database_id"] == m.database_id.to_string().as_str()
+        })
+    })
 }
 
 /// The fingerprint of the issue of a cut release: prefix `c` (not one of `0`, `a`, `d`, `e`, `f`,
@@ -454,7 +608,8 @@ impl CutReleaseNotice for CutReleaseIssues {
                          version did not go live, but these migrations ran, or may have run, on \
                          live databases:\n\n{list}\n\
                          Ruum did not undo them: a restore would also remove what the app wrote \
-                         since. The version that was live before still serves.\n\n\
+                         since. The app serves another version, which does not have these \
+                         migrations.\n\n\
                          Check that the app works. Then publish the version again (migrations \
                          that ran do not run twice), or restore the database from its restore \
                          point of before the migration.",
@@ -465,11 +620,13 @@ impl CutReleaseNotice for CutReleaseIssues {
             CutRelease::AccessMissing(live) => (
                 "The live version misses access after a publish stopped",
                 format!(
-                    "The server stopped in the middle of a publish by an agent or of an automatic \
-                     rollback (deployment `{}`). The live version (deployment `{live}`) does not \
-                     have all the access that its app.yaml asks for, and only a person can give \
-                     it.\n\n\
-                     Publish the live version again: that gives the missing access.",
+                    "A publish or a rollback (deployment `{}`) stopped or failed half way. The \
+                     live version (deployment `{live}`) does not have all the access that its \
+                     app.yaml asks for. Ruum could not give it back: an agent or an automatic \
+                     rollback made the change, or the person who published may not give this \
+                     access now.\n\n\
+                     A person who may give it publishes the live version again: that gives the \
+                     missing access.",
                     run.deployment_id
                 ),
             ),

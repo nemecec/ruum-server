@@ -760,18 +760,25 @@ release runs, so the release was cut off. Then the sweeper does this:
 - It gives the live grants that miss, with the rights the publisher has now. When the release did not
   go live, it does so only if the version that was live when it began still is, and had all its
   grants then. For an agent's publish and for an automatic rollback it gives no grants: an issue of
-  the app asks a person to publish the live version again.
+  the app asks a person to publish the live version again. The same issue comes when the repair
+  gives up, for example because the publisher may not give the access any more.
 - It never undoes a migration that the cut release committed. When the release did not go live, an
   issue of the app names the migrations that ran or may have run (severity `critical`, one per
-  release).
+  release). It leaves out the ones that the version which is live by then has too. A later publish
+  does not delete the record, so it does not hide the issue.
 
-An app in the trash gets nothing back. The trash ends the grants at once, and again under the live
-switch, so a release or a repair that runs at that moment leaves no grant.
+A release that fails (and is not cut off) gives back the live grants that it ended in the same way,
+before it answers. When that fails, its record stays for the sweeper.
+
+An app in the trash gets nothing back, and its records end. The trash ends the grants at once, and
+again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
+the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
 
 It tries a failed repair again for 24 hours (provisional).
 
 The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
-minute, for at most 2 hours; provisional). The sweeper ends a preview whose lease ran out as `failed`
+minute, for at most 2 hours; provisional). A server that cannot renew the lease stops the stages
+one minute before it runs out, and no stage begins for a preview that has ended. The sweeper ends a preview whose lease ran out as `failed`
 (reason and hint `interrupted`, the app as actor), and its grants, files, image and secrets end like
 those of an expired one. A running preview without a lease is from the release before. The sweeper only
 counts and logs those older than 2 hours, because their files would go; with

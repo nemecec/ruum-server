@@ -661,6 +661,12 @@ pub struct AppService {
     /// [`rollback::AUTO_RELEASE_TIMEOUT`] (the tests of a release that never ends).
     #[cfg(test)]
     auto_release_timeout_override: std::sync::Mutex<Option<std::time::Duration>>,
+    /// The times of a preview's lease instead of the default ones (the tests of a lost lease).
+    #[cfg(test)]
+    pub(crate) lease_times_override: std::sync::Mutex<Option<deployments::runs::LeaseTimes>>,
+    /// Stops the next stage `bindings` before it writes anything (card PUBLISH-2).
+    #[cfg(test)]
+    pub(crate) pause_bindings_stage: std::sync::Mutex<Option<Arc<bindings::database::Pause>>>,
 }
 
 /// Share-link bearers call no app operation (`403 user_required`).
@@ -773,6 +779,10 @@ impl AppService {
             purge_page_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             auto_release_timeout_override: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            lease_times_override: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            pause_bindings_stage: std::sync::Mutex::new(None),
         }
     }
 

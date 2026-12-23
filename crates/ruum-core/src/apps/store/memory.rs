@@ -58,8 +58,51 @@ struct Inner {
     image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
 }
 
+/// Calls that fail before they change anything, as a database that is out of reach.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// How many of the next calls of [`AppStore::release`] fail.
+    pub(crate) releases: std::sync::atomic::AtomicU32,
+    /// How many of the next calls of [`AppStore::grant_bindings`] fail.
+    pub(crate) grants: std::sync::atomic::AtomicU32,
+    /// Every renewal of a preview's lease fails while this is set.
+    pub(crate) renewals: std::sync::atomic::AtomicBool,
+    /// Another server holds every live switch while this is set.
+    pub(crate) switch_taken: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Faults {
+    fn hit(left: &std::sync::atomic::AtomicU32) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            Ok(_) => Err(Error::Internal("the store failed (test)".into())),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 impl MemoryAppStore {
+    /// The lease of the preview `id` ran out.
+    pub(crate) fn expire_preview_lease(&self, tenant: TenantId, id: Uuid) {
+        let past = crate::now() - time::Duration::seconds(1);
+        self.st().run_leases.insert((tenant, id), past);
+    }
+
+    /// Moves the start of the release `deployment` back by `by`.
+    pub(crate) fn age_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        by: std::time::Duration,
+    ) {
+        let mut st = self.st();
+        let run = st.release_runs.get_mut(&(tenant, deployment));
+        run.expect("a record").started_at -= by;
+    }
+
     /// Makes `id` a preview of the release before leases (card PUBLISH-2).
     pub(crate) fn drop_preview_lease(&self, tenant: TenantId, id: Uuid) {
         self.st().run_leases.remove(&(tenant, id));
@@ -254,6 +297,9 @@ pub struct MemoryAppStore {
     /// How many of the next calls of [`AppStore::end_sandbox_start`] that name an instance fail
     /// before they change anything (tests; none by default).
     failing_start_ends: Mutex<u32>,
+    /// Faults of the tests of card PUBLISH-2.
+    #[cfg(test)]
+    pub(crate) faults: Faults,
     /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
     /// a possible undo run as one unit, as a Postgres transaction does.
     address_ops: tokio::sync::Mutex<()>,
@@ -277,6 +323,8 @@ impl MemoryAppStore {
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
             failing_start_ends: Mutex::new(0),
+            #[cfg(test)]
+            faults: Faults::default(),
             address_ops: tokio::sync::Mutex::new(()),
             publications: Mutex::new(None),
         }
@@ -1619,6 +1667,8 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+        #[cfg(test)]
+        Faults::hit(&self.faults.releases)?;
         if !d.is_release() {
             return Err(Error::Internal(
                 "release() of a deployment that is not live".into(),
@@ -1740,6 +1790,14 @@ impl AppStore for MemoryAppStore {
         _app: NodeId,
         _wait: std::time::Duration,
     ) -> Result<LiveSwitchLock> {
+        #[cfg(test)]
+        if self
+            .faults
+            .switch_taken
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::apps::deployments::live_switch_busy());
+        }
         // One process: the service's own lock serializes the switches.
         Ok(LiveSwitchLock::unheld())
     }
@@ -1975,6 +2033,14 @@ impl AppStore for MemoryAppStore {
         id: Uuid,
         lease: std::time::Duration,
     ) -> Result<bool> {
+        #[cfg(test)]
+        if self
+            .faults
+            .renewals
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the store failed (test)".into()));
+        }
         let mut st = self.st();
         let runs = st
             .deployments
@@ -2270,6 +2336,8 @@ impl AppStore for MemoryAppStore {
         rows: Vec<NewBinding>,
     ) -> Result<Vec<BindingRow>> {
         use crate::authz::RelationshipUpdate;
+        #[cfg(test)]
+        Faults::hit(&self.faults.grants)?;
         let tenant = ctx.tenant;
         let now = crate::now();
         let made: Vec<BindingRow> = {

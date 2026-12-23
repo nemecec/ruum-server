@@ -2144,6 +2144,7 @@ impl AppService {
             nodes: self.deps().nodes.clone(),
             db: self.db_bindings.clone(),
             live_locks: self.live_locks.clone(),
+            switch_wait: TRASH_SWITCH_WAIT,
         }
     }
 }
@@ -2306,6 +2307,17 @@ pub struct BindingHooks {
     nodes: Arc<dyn crate::nodes::NodeStore>,
     db: database::DbSlot,
     live_locks: Arc<super::deployments::LiveLocks>,
+    /// [`TRASH_SWITCH_WAIT`]; the tests set a shorter one.
+    pub(crate) switch_wait: std::time::Duration,
+}
+
+/// The trash hook found the live switch of the app taken. A `503`, not the `409` of a publish: the
+/// delivery worker ends a trash delivery at a `409` and never sends it again.
+fn trash_waits_for_a_release() -> Error {
+    Error::api(
+        ErrorCode::Unavailable,
+        "a publish or a rollback of this app is running; the trash hook runs again",
+    )
 }
 
 /// How long the trash hook waits for a release of the app that runs (it is delivered again when
@@ -2327,19 +2339,25 @@ impl BindingHooks {
 impl super::provider::LifecycleHook for BindingHooks {
     /// Every active row of the app ends (`app_trashed`, the app as actor): at once, and again
     /// under the app's live switch, so a release or the repair of a cut release (card PUBLISH-2)
-    /// that ran meanwhile leaves no grant behind. A busy switch fails the hook, and it runs again.
+    /// that ran meanwhile leaves no grant behind. A busy switch fails the hook with an error that
+    /// the delivery worker retries ([`trash_waits_for_a_release`]).
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
         self.end_all(tenant, app).await?;
         let _local = tokio::time::timeout(
-            TRASH_SWITCH_WAIT,
+            self.switch_wait,
             self.live_locks.of(tenant, app).lock_owned(),
         )
         .await
-        .map_err(|_| super::deployments::live_switch_busy())?;
+        .map_err(|_| trash_waits_for_a_release())?;
         let _store = self
             .store
-            .lock_live_switch(tenant, app, TRASH_SWITCH_WAIT)
-            .await?;
+            .lock_live_switch(tenant, app, self.switch_wait)
+            .await
+            .map_err(|e| match e {
+                // The switch is taken by another server.
+                Error::Api(a) if a.code == ErrorCode::Conflict => trash_waits_for_a_release(),
+                e => e,
+            })?;
         self.end_all(tenant, app).await
     }
 
