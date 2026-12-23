@@ -33,7 +33,8 @@
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
 #      ops/error-log-check.sh, ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
-#      the real cluster; a probe that fails fails the release), ops/report-replicas-check.sh or
+#      the real cluster; a probe that fails fails the release), ops/jobs-check.sh (card JOBS-1; it may
+#      SKIP its test app, with a warning), ops/report-replicas-check.sh or
 #      ops/report-edge-check.sh (the last two need STG_SMOKE_REPORT_HOST in secrets.env;
 #      their SKIP stops the release): a check that crashed prints no FAIL line);
 #      status.sh --netpol;
@@ -666,6 +667,7 @@ skips="$(grep -E '^SKIP report (replicas|edge): ' < <(tr -d '\r' <"$out") || tru
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$' \
+  '^jobs-check: (all checks passed( \(job app SKIPPED\))?|scheduled jobs are off)$' \
   '^report replicas: all checks passed$' '^report edge: all checks passed$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
@@ -677,6 +679,16 @@ done
 if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
 fi
+# The scheduled jobs of apps (card JOBS-1): the release goes on without the test app and with jobs
+# turned off, and says so. A NOTE (jobs that nobody runs, a scheduler that is behind) is no failure.
+if grep -qx 'jobs-check: all checks passed (job app SKIPPED)' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: that a due job starts once was not tested on staging (no STG_SMOKE_JOBS_HOST; the person's step in README \"Scheduled jobs on staging\")" >&2
+fi
+if grep -qx 'jobs-check: scheduled jobs are off' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: scheduled jobs are off: an app with jobs cannot be deployed (jobs.enabled of charts/ruum, README \"Scheduled jobs on staging\")" >&2
+fi
+notes="$(grep -E '^NOTE jobs: ' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$notes" ]] || sed 's/^/WARNING: /' <<<"$notes" >&2
 # A log of the gateway that is not complete proves less, but it is no failure (an app can make the
 # gateway log a lot; card REPORT-6): the release says so.
 notes="$(grep -E '^NOTE report edge: ' < <(tr -d '\r' <"$out") || true)"

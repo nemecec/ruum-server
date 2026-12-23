@@ -1580,7 +1580,7 @@ YAML
   doc_of "$P" Cluster pg | grep -A6 'name: ruum_gateway' | grep -F 'passwordSecret: { name: pg-role-ruum-gateway }' >/dev/null && ok "CNPG makes the role ruum_gateway" || bad "CNPG does not make ruum_gateway"
   # Card RT-DEPLOY (backlog T-253, T-272): the runtime API on staging.
   echo "== the runtime API (card RT-DEPLOY): charts and network policies"
-  RTA=("${AD[@]}" --set "images.runtimeApi=$g")
+  RTA=("${AD[@]}" --set "images.runtimeApi=$g" --set jobs.scheduler=true --set jobs.accept=true)
   expect 0 "render charts/ruum with the runtime API" helm template ruum "$STG/charts/ruum" "${RTA[@]}"
   cp "$TMP/out" "$TMP/ruum-rt.yaml"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-runtime-api >"$TMP/rt.yaml"
@@ -1600,8 +1600,39 @@ YAML
   iss_rt="$(grep -oE 'name: RUUM_RUNTIME_ISSUER, value: "[^"]*"' "$TMP/rt.yaml" | sed -E 's/.*value: "([^"]*)"/\1/; s:/$::')"
   [[ -n "$iss_core" && "$iss_core" == "$iss_gw" && "$iss_core" == "$iss_rt" ]] &&
     ok "one issuer: the core's iss, RUUM_GATEWAY_ISSUER and RUUM_RUNTIME_ISSUER are $iss_core" || bad "the issuers differ: core '$iss_core', gateway '$iss_gw', runtime API '$iss_rt'"
-  ! grep -qE 'secretName:|secretKeyRef:|envFrom:' "$TMP/rt.yaml" && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
-    ok "the runtime API holds no Secret and no service account token (public key sets from a ConfigMap only)" || bad "the runtime API mounts a Secret or a token"
+  # Card JOBS-1: its one Secret is the job scheduler's credential.
+  ! grep -qE 'secretKeyRef:|envFrom:' "$TMP/rt.yaml" && [[ "$(grep -oE 'secretName: [a-z-]+' "$TMP/rt.yaml")" == "secretName: ruum-runtime-jobs" ]] && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
+    ok "the runtime API holds one Secret, the job scheduler's credential, and no service account token (public key sets from a ConfigMap)" || bad "the runtime API mounts another Secret or a token"
+  # The scheduled jobs of apps (card JOBS-1, backlog O-83): one Secret, the same file on both sides;
+  # ruum-server never takes jobs without the scheduler; one setting turns both off.
+  jobs_vol='secret: { secretName: ruum-runtime-jobs, items: [{ key: token, path: token }], defaultMode: 0440 }'
+  # jobs_of FILE: "<runtime API> <ruum-server> <ruum-release>" (1: it has the credential).
+  jobs_of() {
+    local rt srv
+    rt="$(doc_of "$1" Deployment ruum-runtime-api)" srv="$(doc_of "$1" Deployment ruum-server)"
+    printf '%s %s %s' "$(grep -cF 'name: RUUM_RUNTIME_JOBS_TOKEN_FILE' <<<"$rt" || true)" "$(grep -cF 'name: RUUM_RUNTIME_JOBS_TOKEN_FILE' <<<"$srv" || true)" \
+      "$(doc_of "$1" ConfigMap ruum-release | sed -nE 's/^  jobs: "(.*)"$/\1/p')"
+  }
+  [[ "$(jobs_of "$TMP/ruum-rt.yaml")" == "1 1 on" ]] && grep -qF "$jobs_vol" "$TMP/rt.yaml" && grep -qF "$jobs_vol" "$TMP/rt-srv.yaml" &&
+    grep -qF '{ name: RUUM_RUNTIME_JOBS_TOKEN_FILE, value: /jobs/token }' "$TMP/rt.yaml" && grep -qF '{ name: runtime-jobs, mountPath: /jobs, readOnly: true }' "$TMP/rt.yaml" &&
+    grep -qF '{ name: RUUM_RUNTIME_JOBS_TOKEN_FILE, value: /var/run/secrets/ruum-runtime-jobs/token }' "$TMP/rt-srv.yaml" && grep -qF '{ name: runtime-jobs, mountPath: /var/run/secrets/ruum-runtime-jobs, readOnly: true }' "$TMP/rt-srv.yaml" &&
+    ok "scheduled jobs on: ruum-server and the runtime API mount the one Secret ruum-runtime-jobs" || bad "scheduled jobs: $(jobs_of "$TMP/ruum-rt.yaml"), or a mount is missing"
+  [[ "$(grep -c 'secretName: ruum-runtime-jobs' "$TMP/ruum-rt.yaml")" == 2 ]] && ok "no other pod mounts ruum-runtime-jobs" || bad "another pod mounts ruum-runtime-jobs"
+  jb=0
+  while read -r want sets; do
+    # shellcheck disable=SC2086 # the settings are words
+    helm template ruum "$STG/charts/ruum" "${RTA[@]}" $sets >"$TMP/jobs.yaml" 2>&1 && [[ "$(jobs_of "$TMP/jobs.yaml")" == "${want//,/ }" ]] || { bad "scheduled jobs with $sets: $(jobs_of "$TMP/jobs.yaml"), want ${want//,/ }"; jb=1; }
+  done <<'EOF'
+0,0,off --set jobs.enabled=false
+1,0,scheduler --set jobs.accept=false
+0,0,off --set jobs.scheduler=false
+0,0,off --set runtimeApi.enabled=false
+0,0,off --set images.runtimeApi=
+EOF
+  [[ $jb == 0 ]] && ok "jobs.enabled false turns both sides off, and ruum-server never takes jobs without the scheduler"
+  helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$g" >"$TMP/jobs.yaml" && [[ "$(jobs_of "$TMP/jobs.yaml")" == "0 0 off" ]] &&
+    ok "a render without the steps of ops/deploy-chart.sh has no scheduled jobs" || bad "the chart turns scheduled jobs on by itself: $(jobs_of "$TMP/jobs.yaml")"
+  expect 1 "charts/ruum refuses a jobs setting that is not true or false" helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set-string jobs.enabled=false
   grep -qF 'replicas: 2' "$TMP/rt.yaml" && grep -qF 'maxUnavailable: 0' "$TMP/rt.yaml" && doc_of "$TMP/ruum-rt.yaml" PodDisruptionBudget ruum-runtime-api | grep -q . &&
     ok "the runtime API: two replicas, maxUnavailable 0, a disruption budget (design 12.7)" || bad "the runtime API can go below its replicas in a rollout"
   expect 1 "charts/ruum refuses one runtime API replica" helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set runtimeApi.replicas=1
@@ -3018,6 +3049,47 @@ rs_out="$(bash -c '. "$1"
   bad "steps.sh read_secrets: the telemetry credential is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
 grep -qF "4< <(printf '%s\n' \"\${STG_GATEWAY_TELEMETRY_TOKEN:-}\")" "$STG/steps.sh" &&
   ok "the platform step hands the telemetry credential to apply.sh on fd 4" || bad "the platform step does not pass the telemetry credential on fd 4"
+# Card JOBS-1 (backlog O-83): the job scheduler's credential the same way, on file descriptor 5, into
+# the Secret ruum/ruum-runtime-jobs.
+sed -n "/^# The job scheduler's credential comes on file descriptor 5/,/^fi$/p" "$STG/k8s/apply.sh" >"$TMP/jobs-fd.sh"
+sed -n '/^unset jobs_in$/,/^fi$/p' "$STG/k8s/apply.sh" | head -n 6 >>"$TMP/jobs-fd.sh"
+sed -n "/^# The credential of the job scheduler (card JOBS-1/,/^unset jobs_in$/p" "$STG/k8s/apply.sh" >"$TMP/jobs-apply.sh"
+jobs_run() { # jobs_run <value on fd 5, or -none->; JOBS_ENV=<value> also puts it in the environment
+  rm -f "$TMP"/jobs-env.* "$TMP/jobs-secret"
+  local script='
+    set -euo pipefail
+    TMP="$3"
+    die() { echo "die: $*" >&2; exit 1; }
+    secret() { env >"$TMP/jobs-env.secret"; [[ "$1 $2" == "ruum ruum-runtime-jobs" ]] || exit 9; cat >"$TMP/jobs-secret"; }
+    . "$1"
+    env >"$TMP/jobs-env.self"
+    . "$2"'
+  if [[ "$1" == -none- ]]; then
+    env jobs_in=exported-by-the-caller ${JOBS_ENV:+STG_RUNTIME_JOBS_TOKEN="$JOBS_ENV"} bash -c "$script" _ "$TMP/jobs-fd.sh" "$TMP/jobs-apply.sh" "$TMP" 5<&-
+  else
+    env jobs_in=exported-by-the-caller bash -c "$script" _ "$TMP/jobs-fd.sh" "$TMP/jobs-apply.sh" "$TMP" 5< <(printf '%s\n' "$1")
+  fi
+}
+jt="$(openssl rand -hex 24)"
+if [[ -s "$TMP/jobs-fd.sh" && -s "$TMP/jobs-apply.sh" ]] && jobs_run "$jt" >"$TMP/jobs.out" 2>&1 && grep -qx "token=$jt" "$TMP/jobs-secret"; then
+  ok "apply.sh writes the job scheduler's credential from fd 5 into ruum/ruum-runtime-jobs"
+else bad "apply.sh does not write the job scheduler's credential from fd 5"; sed 's/^/     /' "$TMP/jobs.out" | head -5; fi
+grep -lF "$jt" "$TMP"/jobs-env.* >/dev/null 2>&1 && bad "the job scheduler's credential is in a process environment" ||
+  ok "neither apply.sh nor the Secret writer has the job scheduler's credential in its environment"
+expect 1 "apply.sh refuses a run without the job scheduler's credential on fd 5" jobs_run -none-
+grep -qF 'did not come on file descriptor 5' "$TMP/out" || bad "apply.sh stopped without the job scheduler's credential for another reason"
+JOBS_ENV="$jt" expect 1 "apply.sh refuses STG_RUNTIME_JOBS_TOKEN in its environment" jobs_run -none-
+grep -qF 'is set in the environment' "$TMP/out" || bad "apply.sh stopped on the job scheduler's credential in its environment for another reason"
+expect 1 "apply.sh refuses a short credential of the job scheduler" jobs_run "short"
+grep -qF -e "$jt" "$TMP/jobs.out" "$TMP/out" && bad "the job scheduler's credential is printed"
+grep -q 'STG_RUNTIME_JOBS_TOKEN' <<<"$(sed -n '/^set -euo pipefail$/,/^HERE=/p' "$STG/k8s/apply.sh")" &&
+  ok "apply.sh reads the job scheduler's credential before its first child process" || bad "apply.sh does not read the job scheduler's credential at its top"
+rs_out="$(bash -c '. "$1"
+  printf "STG_RUNTIME_JOBS_TOKEN=%s\n__END__\n" "$2" | { read_secrets STG_RUNTIME_JOBS_TOKEN; [[ "$STG_RUNTIME_JOBS_TOKEN" == "$2" ]] && echo held; env | grep -c -e "$2" || true; }' _ "$TMP/rs.sh" "$jt")"
+[[ "$rs_out" == $'held\n0' ]] && ok "steps.sh read_secrets holds the job scheduler's credential unexported" ||
+  bad "steps.sh read_secrets: the job scheduler's credential is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
+grep -qF "5< <(printf '%s\n' \"\${STG_RUNTIME_JOBS_TOKEN:-}\")" "$STG/steps.sh" &&
+  ok "the platform step hands the job scheduler's credential to apply.sh on fd 5" || bad "the platform step does not pass the job scheduler's credential on fd 5"
 # Kimi re-check of fix/kek-hsts, finding 1: a variable that holds the KEK must not inherit a
 # caller's export (a plain assignment keeps it, a local inherits it). An env spy on PATH saves the
 # environment of every grep, tail, tr, head and openssl that lib.sh stg_secret_stream and
@@ -3249,6 +3321,7 @@ bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 echo "== image heal check (card APP-HEAL)"
 bash "$HERE/image-heal.sh" || bad "image-heal: tests/image-heal.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
+bash "$HERE/jobs-check.sh" || bad "jobs-check: tests/jobs-check.sh failed (above)"
 # Backlog T-242 (card REPORT-4): the live report headers of the edge (ops/report-headers-check.sh).
 echo "== report headers check (backlog T-242)"
 bash "$HERE/report-headers.sh" || bad "report-headers: tests/report-headers.sh failed (above)"
@@ -3394,7 +3467,7 @@ restart_case() { # restart_case <recorded kids or empty> <wanted kids> [the call
 # runtime API that logs what the ConfigMap holds. It writes one line per change to $C/events. The
 # hook runs once in the wait of step 2.
 awk '/^\[\[ -n "\$\{STG_RUUM_WORKLOAD_TOKEN_KEY:-\}" \]\]/ { on = 1 } on { print } on && /^trap - EXIT/ { exit }' "$STG/k8s/apply.sh" |
-  sed -e '/STG_GATEWAY_TELEMETRY_TOKEN/d' -e '/gwt_in/d' >"$TMP/rotation.sh"
+  sed -e '/STG_GATEWAY_TELEMETRY_TOKEN/d' -e '/gwt_in/d' -e '/STG_RUNTIME_JOBS_TOKEN/d' -e '/jobs_in/d' >"$TMP/rotation.sh"
 C="$TMP/rot-cluster"
 cat >"$TMP/rot-kubectl.sh" <<'ROTK'
 kubectl() {
@@ -3608,7 +3681,7 @@ case "$1" in
   history) echo "helm history" >>"$RB/calls"
     case "$(cat "$RB/history")" in notfound) echo 'Error: release: not found' >&2; exit 1 ;; down) echo 'Error: the server is down' >&2; exit 1 ;; *) cat "$RB/history" ;; esac ;;
   get) if [[ -n "$rev" ]]; then cat "$RB/values-$rev"; else cat "$RB/values-live"; fi ;;
-  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi, st: .deployStep} + (if .server.peerTenantAlsoInternal then {p: true} else {} end)' "$f")" >>"$RB/calls"
+  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi, st: .deployStep} + (if .server.peerTenantAlsoInternal then {p: true} else {} end) + (if .jobs == null or .jobs.scheduler == null then {} else {j: "\(.jobs.scheduler)/\(.jobs.accept)"} end)' "$f")" >>"$RB/calls"
     [[ "$f" == */values-last.json ]] && exit "$(cat "$RB/fail3c" 2>/dev/null || echo 0)"
     [[ "$f" == */values.json ]] && exit "$(cat "$RB/fail3b")"; exit 0 ;;
   rollback) echo "helm rollback $3" >>"$RB/calls"; exit "$(cat "$RB/rollback-rc")" ;;
@@ -3618,13 +3691,16 @@ printf '#!/usr/bin/env bash\nexit 0\n' >"$rb/bin/kubectl"; chmod +x "$rb/bin/hel
 awk '/^# rollout <values file> <what>/ {on=1} on && /^kubectl -n ruum get configmap ruum-release -o jsonpath=.\{\.data\.commit\}/ {exit} on' "$dc" >"$rb/part.sh"
 H2='[{"revision":40,"status":"superseded"},{"revision":41,"status":"failed"},{"revision":42,"status":"deployed"}]'
 echo '{"commit":"c-older","deployStep":""}' >"$rb/values-40"; echo '{"commit":"c-live"}' >"$rb/values-42"
-echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"old-rt"}}' >"$rb/values-live"
+echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"old-rt"}}' >"$rb/values-live"; cp "$rb/values-live" "$rb/values-live-plain"
 rbn=0
+# The scheduled jobs (card JOBS-1) stay out of these cases (JOBS unset); the ones below set JOBS (this
+# release's: true or false) and LIVE_JOBS (ruum-release).
 rbrun() { # rbrun <history> <fail3b> <rollback rc> [<lock rc> [<rollback mode> [<live rt> [<this rt>]]]]
   rbn=$((rbn + 1))
   printf '%s' "$1" >"$rb/history"; echo "$2" >"$rb/fail3b"; echo "$3" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp$rbn"
   RB="$rb" LOCK_RC="${4:-0}" RBK="${5:-0}" LRT="${6-old-rt}" TRT="${7-new-rt}" PATH="$rb/bin:$PATH" bash -c 'set -euo pipefail
-    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --argjson p "$peer_compat" --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st, server: {peerTenantAlsoInternal: \$p}}" >"$1"; }
+    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --argjson p "$peer_compat" --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st, server: {peerTenantAlsoInternal: \$p}} + (if \"${JOBS:-}\" == \"\" then {} else {jobs: {scheduler: $jobs_scheduler, accept: $jobs_accept}} end)" >"$1"; }
+    jobs="${JOBS:-false}" jobs_scheduler="${JOBS:-false}" jobs_accept="${JOBS:-false}" live_jobs="${LIVE_JOBS:-}"
     ghcr_label() { [[ "$2" == space.ruum.peer-tenant-listener ]] || return 1; case "$1" in down*) return 1 ;; before*) : ;; *) echo 8496 ;; esac; }; peer_compat=false
     ruum_lock_renew() { return "$LOCK_RC"; }
     STG=/x; tmp="$1"; holder=h; commit=c-this; rollback=$RBK; live_rtapi=$LRT; rtapi=$TRT; source "$2"' _ "$rb/tmp$rbn" "$rb/part.sh" >"$rb/out" 2>&1
@@ -3671,7 +3747,7 @@ grep -qF 'lost the deploy lock after step 3a: the new core runs next to the old 
 # A rollback to a commit from before RT-DEPLOY: first the live core without the runtime API (the
 # live release's own values), then this commit's core (review of RT-DEPLOY, 1).
 rbrun "$H2" 0 0 0 1 old-rt ''
-[[ "$(rbcalls)" == 'helm history|helm upgrade values-rtapi.json {"s":"live-server","r":"","st":"runtime-api-first"}|helm upgrade values.json {"s":"this-server","r":"","st":""}|' ]] &&
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-rtapi.json {"s":"live-server","r":"","st":"runtime-api-first","j":"false/false"}|helm upgrade values.json {"s":"this-server","r":"","st":""}|' ]] &&
   ok "a rollback: step 3a is the live core with this commit's runtime API (none before RT-DEPLOY), step 3b this core (fake helm)" || bad "the rollback order: $(rbcalls) $(cat "$rb/out")"
 rbrun "$H2" 0 0 1 1 new-rt old-rt
 grep -qF 'lost the deploy lock after step 3a: the live core runs next to the runtime API of c-this (old-rt)' "$rb/out" &&
@@ -3691,11 +3767,49 @@ rbrun "$H2" 0 0 0 0 before-rt new-rt && r1=0 || r1=1
   ok "a failed step 3c says that the release runs and what is left" || bad "a failed step 3c ($r1): $(rbcalls) $(cat "$rb/out")"
 rm "$rb/fail3c"
 rbrun "$H2" 0 0 0 1 new-rt before-rt
-[[ "$(rbcalls)" == 'helm history|helm upgrade values-peer.json {"s":"live-server","r":"old-rt","st":"peer-tenant-compat","p":true}|helm upgrade values-rtapi.json {"s":"live-server","r":"before-rt","st":"runtime-api-first","p":true}|helm upgrade values.json {"s":"this-server","r":"before-rt","st":""}|' ]] &&
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-before.json {"s":"live-server","r":"old-rt","st":"peer-tenant-compat","p":true}|helm upgrade values-rtapi.json {"s":"live-server","r":"before-rt","st":"runtime-api-first","p":true,"j":"false/false"}|helm upgrade values.json {"s":"this-server","r":"before-rt","st":""}|' ]] &&
   ok "a rollback to an older runtime API gives the live core peer/tenant on 8493 before that runtime API starts" || bad "the rollback to an older runtime API: $(rbcalls) $(cat "$rb/out")"
 rbrun "$H2" 0 0 0 0 down-rt new-rt && r1=0 || r1=1
 [[ "$r1" == 1 ]] && ! grep -q 'helm upgrade' "$rb/calls" &&
   ok "a registry error while reading the runtime API's label stops before step 3a" || bad "a registry error in step 3 ($r1): $(rbcalls)"
+# The scheduled jobs (card JOBS-1, backlog O-83): j is "<the scheduler in the runtime API>/<ruum-server
+# takes jobs>". ruum-server takes them only after a step in which this runtime API has the scheduler.
+jobs_case() { # jobs_case <what> <calls after the history> <JOBS> <LIVE_JOBS> <rbrun arguments>
+  local what="$1" want="$2" j="$3" l="$4"; shift 4
+  JOBS="$j" LIVE_JOBS="$l" rbrun "$@" || true
+  [[ "$(sed '/^helm history$/d; s/^helm upgrade values-\{0,1\}//; s/\.json {.*"j":"\(.*\)"}$/:\1/; s/\.json {.*/:-/' "$rb/calls" | sed 's/^:/full:/' | tr '\n' ' ')" == "$want " ]] && ok "$what" || bad "$what: $(rbcalls) $(cat "$rb/out")"
+}
+jobs_case "jobs go on in a deploy: the scheduler first (3a, 3b), ruum-server takes them in step 3c" \
+  "core:true/false full:true/false last:true/true" true "" "$H2" 0 0 0 0 old-rt new-rt
+jobs_case "jobs go on without a new runtime API image: two steps too" "full:true/false last:true/true" true off "$H2" 0 0 0 0 new-rt new-rt
+jobs_case "a deploy after one that stopped before step 3c takes the last step" "full:true/false last:true/true" true scheduler "$H2" 0 0 0 0 new-rt new-rt
+jobs_case "jobs that are on stay on in every step" "core:true/true full:true/true" true on "$H2" 0 0 0 0 old-rt new-rt
+jobs_case "jobs that are on: a redeploy takes one step" "full:true/true" true on "$H2" 0 0 0 0 new-rt new-rt
+# Kimi review 2 of JOBS-1, finding 1: off in the other order, also in a deploy and a redeploy.
+jobs_case "jobs go off in a deploy: ruum-server stops taking them first (3a), then the scheduler goes (3b)" "core:true/false full:false/false" false on "$H2" 0 0 0 0 old-rt new-rt
+jobs_case "jobs go off with the same runtime API: two steps too" "jobs-off:true/false full:false/false" false on "$H2" 0 0 0 0 new-rt new-rt
+jobs_case "a failed last step of that goes back to the release before the deploy" "jobs-off:true/false full:false/false helm rollback 42" false on "$H2" 1 0 0 0 new-rt new-rt
+jobs_case "jobs that are off stay off in one step" "full:false/false" false off "$H2" 0 0 0 0 new-rt new-rt
+echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"new-rt"},"jobs":{"enabled":true,"scheduler":true,"accept":true}}' >"$rb/values-live"
+jobs_case "a rollback to a runtime API without the scheduler: the live core stops taking jobs first" \
+  "before:true/false rtapi:false/false full:false/false" false on "$H2" 0 0 0 1 new-rt old-rt
+jobs_case "a rollback to a runtime API with the scheduler keeps jobs on" "rtapi:true/true full:true/true" true on "$H2" 0 0 0 1 new-rt old-rt
+cp "$rb/values-live-plain" "$rb/values-live"
+jobs_case "a failed step 3b leaves ruum-server without jobs and goes back" "core:true/false full:true/false helm rollback 42" true "" "$H2" 1 0 0 0 old-rt new-rt
+echo 1 >"$rb/fail3c"
+JOBS=true LIVE_JOBS="" rbrun "$H2" 0 0 0 0 old-rt new-rt && r1=0 || r1=1
+[[ "$r1" == 1 ]] && grep -qF 'scheduled jobs are not on: an app with jobs cannot be deployed yet (card JOBS-1); run deploy.sh again' "$rb/out" &&
+  ok "a failed step 3c says that jobs are not on" || bad "a failed step 3c of the jobs ($r1): $(cat "$rb/out")"
+rm "$rb/fail3c"
+grep -qxF 'LABEL space.ruum.job-scheduler="1"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'label="$(ghcr_label "$rtapi" space.ruum.job-scheduler)" || die' "$dc" &&
+  grep -qF 'jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept }' "$dc" && grep -qF 'live_jobs="$(kubectl -n ruum get configmap ruum-release' "$dc" &&
+  ok "the ruum-gateway image names its scheduler, and every release sets the three values of the jobs" || bad "the label or the values of the scheduled jobs are missing"
+# The setting is read from this chart's values.yaml by the script's own line.
+je="$(grep '^jobs_enabled="' "$dc")"
+printf 'runtimeApi:\n  enabled: true\njobs:\n  # enabled: no\n  enabled: false\n\negress:\n  enabled: true\n' >"$TMP/jobs-values.yaml"
+mkdir -p "$TMP/jobs-stg/charts/ruum"; cp "$TMP/jobs-values.yaml" "$TMP/jobs-stg/charts/ruum/values.yaml"
+[[ "$(STG="$TMP/jobs-stg" bash -c "$je"'; echo "$jobs_enabled"')" == false && "$(STG="$STG" bash -c "$je"'; echo "$jobs_enabled"')" =~ ^(true|false)$ ]] &&
+  ok "deploy-chart.sh reads jobs.enabled of the chart" || bad "deploy-chart.sh does not read jobs.enabled"
 grep -qxF 'LABEL space.ruum.peer-tenant-listener="8496"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'server: { peerTenantAlsoInternal: $peer }' "$dc" &&
   ok "the ruum-gateway image names the peer/tenant listener, and every release sets server.peerTenantAlsoInternal" || bad "the label or the value of the peer/tenant listener is missing"
 # The runtime API's memory limit covers the call bodies the internal gateway may hold (Kimi

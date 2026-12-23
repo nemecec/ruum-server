@@ -42,6 +42,8 @@
 #      core first, on a rollback the runtime API first (card RT-DEPLOY, backlog T-272). Next to a
 #      runtime API from before the peer/tenant listener, the core keeps that route on 8493 for
 #      those steps (card RT-SEC: one more step at the end of a deploy, at the start of a rollback).
+#      The scheduled jobs of apps (card JOBS-1; jobs.enabled of charts/ruum) go on in the same order:
+#      the runtime API's scheduler first, and in the last step ruum-server takes apps with jobs.
 #
 #   deploy-chart.sh <commit> <server-ref@sha256:...> <edge-ref@sha256:...> --expect-deployed <commit|none>
 #                   [--rollback | --rollback-older] [--backup] [--acme ISSUER] [--acme-email EMAIL] [--validate-only]
@@ -174,6 +176,17 @@ else
   die "cannot read the tag ghcr.io/nemecec/ruum-supervisor:$commit (a registry or network error); not deploying. Run deploy.sh again later"
 fi
 
+# The scheduled jobs of apps (card JOBS-1, backlog O-83): the setting is jobs.enabled of this chart, and
+# they run only with a runtime API whose image has the scheduler (its label): with an older one
+# both sides are off, so ruum-server never takes an app with jobs that nobody runs.
+jobs_enabled="$(awk '/^[^ #]/ { on = ($0 == "jobs:") } on && $1 == "enabled:" { print $2 }' "$STG/charts/ruum/values.yaml")"
+[[ "$jobs_enabled" == true || "$jobs_enabled" == false ]] || die "jobs.enabled of charts/ruum values.yaml is not true or false"
+jobs=false
+if [[ "$jobs_enabled" == true && -n "$rtapi" ]]; then
+  label="$(ghcr_label "$rtapi" space.ruum.job-scheduler)" || die "cannot read the labels of $rtapi (a registry or network error); not deploying"
+  [[ -z "$label" ]] || jobs=true
+fi
+
 tmp="$(mktemp -d "$WORK/deploy.XXXXXX")"
 holder="deploy-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 locked=0
@@ -217,6 +230,13 @@ if [[ -z "$rtapi" && -n "$live_rtapi" ]]; then
   [[ $rollback != 0 ]] ||
     die "the live release runs the runtime API ($live_rtapi), but the ruum-gateway image of $commit holds none: this deploy would remove it (calls to ruum.internal would fail). Deploy a commit whose image has it; only a rollback (--rollback) to a commit from before card RT-DEPLOY removes the runtime API"
   echo "deploy-chart: rollback to $commit, a release without the runtime API: it will be removed, and ops/runtime-api-check.sh and the netpol probe report it missing (expected for a release from before card RT-DEPLOY, not a broken deploy)" >&2
+fi
+# Whether the live ruum-server takes apps with jobs (card JOBS-1): "on", or "scheduler" (only the runtime
+# API has them, after a deploy that stopped), "off" or nothing (a release from before the card).
+live_jobs="$(kubectl -n ruum get configmap ruum-release --ignore-not-found -o jsonpath='{.data.jobs}')" ||
+  die "cannot read whether the live release runs scheduled jobs (ConfigMap ruum-release); not deploying"
+if [[ "$live_jobs" == on && $jobs == false ]]; then
+  echo "deploy-chart: scheduled jobs go OFF with this release ($([[ "$jobs_enabled" == true ]] && echo "the runtime API of $commit has no scheduler" || echo "jobs.enabled is false")): the jobs of apps that are live do not run any more, and an app with jobs cannot be deployed (409 runtime_not_ready). ops/jobs-check.sh says how many apps that are" >&2
 fi
 # The release before this one, recorded in ruum-release (a redeploy of the live commit keeps it).
 if [[ -n "$live" && "$live" != "$commit" ]]; then previous_value="$live"; else previous_value="$previous"; fi
@@ -282,10 +302,13 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step;
 # revision of a step 3a (a half-changed pair, never a target of restore_revision); a full
 # release sets it empty (--reset-then-reuse-values would keep it otherwise). The chart reads no
 # such value. peer_compat (below) goes in every values file, so no release keeps an old true.
+# So do the three values of the scheduled jobs (card JOBS-1): jobs_scheduler and jobs_accept are what
+# the runtime API and the core of the next step have (below).
 peer_compat=false
+jobs_scheduler=$jobs jobs_accept=$jobs
 values() {
-  jq -n --argjson peer "$peer_compat" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer } }
+  jq -n --argjson peer "$peer_compat" --argjson jobs_enabled "$jobs_enabled" --argjson jobs "$jobs_scheduler" --argjson jobs_accept "$jobs_accept" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer }, jobs: { enabled: ($jobs_enabled or $jobs), scheduler: $jobs, accept: $jobs_accept } }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }
@@ -308,7 +331,7 @@ rollout() {
     echo "==> warning events in ruum (the last 30):" >&2
     kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
     if [[ "${3:-}" == last ]]; then
-      die "helm upgrade ($2) failed (above); $commit runs, but its core still answers peer/tenant on 8493 too (backlog T-275); run deploy.sh again to take it away"
+      die "helm upgrade ($2) failed (above); $commit runs, but $left; run deploy.sh again"
     elif [[ "${3:-}" == first ]]; then
       die "helm upgrade ($2) failed (above); on this first install helm goes back to step 3a when its own rollback works: then the core runs and the runtime API does not (calls to ruum.internal fail closed); if helm says its rollback failed, look at helm history ruum and the pods; run deploy.sh again"
     elif [[ -n "${3:-}" ]]; then
@@ -373,28 +396,50 @@ old_peer_client() {
   label="$(ghcr_label "$1" space.ruum.peer-tenant-listener)" || die "cannot read the labels of $1 (a registry or network error); not deploying"
   [[ -z "$label" ]]
 }
+#
+# The scheduled jobs (card JOBS-1): when they go on, every step up to 3b has the scheduler in the
+# runtime API only, and step 3c lets the core take apps with jobs. A scheduler that the core does
+# not know yet gets 401 and starts nothing. When they go off, the core stops taking them first, and
+# the scheduler goes in a later step (jobs_off): in step 3a of a deploy, in a step of its own when
+# the runtime API stays the same, and before step 3a of a rollback. A release that finds them on
+# (ruum-release) and keeps them has them on in every step.
+[[ $jobs == false || "$live_jobs" == on ]] || jobs_accept=false
+jobs_off=0
+[[ $jobs == true || "$live_jobs" != on ]] || jobs_off=1
 restore=""
 if [[ "$live_rtapi" != "$rtapi" ]]; then
   restore="$(restore_revision)" || exit 1
   if [[ $rollback == 0 ]]; then
     if old_peer_client "$live_rtapi" && ! old_peer_client "$rtapi"; then peer_compat=true; fi
     echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
+    [[ $jobs_off == 0 ]] || jobs_scheduler=true
     values "$tmp/values-core.json" "$live_rtapi" core-first
     rollout "$tmp/values-core.json" "the core"
+    jobs_scheduler=$jobs
     between="the new core runs next to the old runtime API (${live_rtapi:-none}), ruum-release names this commit with runtimeApi still the old image"
   else
     echo "==> step 3a (rollback): the runtime API of $commit (${rtapi:-none: a commit from before card RT-DEPLOY}) next to the live core" >&2
     helm get values ruum --namespace ruum -o json >"$tmp/values-live.json" 2>/dev/null &&
       jq -e '.images.server | type == "string" and . != ""' "$tmp/values-live.json" >/dev/null 2>&1 ||
       die "cannot read the live release's values (helm get values ruum); not rolling back"
+    before=""
     if old_peer_client "$rtapi" && ! old_peer_client "$live_rtapi"; then
-      echo "==> before step 3a: the live core answers peer/tenant on 8493 too, for the runtime API of $commit" >&2
+      before="peer/tenant on 8493 too"
       jq '.server.peerTenantAlsoInternal = true | .deployStep = "peer-tenant-compat"' "$tmp/values-live.json" >"$tmp/values-peer.json"
-      rollout "$tmp/values-peer.json" "the live core with peer/tenant on 8493" "$restore"
-      ruum_lock_renew "$holder" || die "lost the deploy lock before step 3a: the live release runs, its core with peer/tenant on 8493 too; run deploy.sh again"
       mv "$tmp/values-peer.json" "$tmp/values-live.json"
     fi
-    jq --arg rtapi "$rtapi" '.images.runtimeApi = $rtapi | .deployStep = "runtime-api-first"' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
+    if [[ $jobs_off == 1 ]]; then
+      before="${before:+$before and }no apps with scheduled jobs"
+      jq '.jobs.accept = false | .deployStep = "jobs-off"' "$tmp/values-live.json" >"$tmp/values-jobs.json"
+      mv "$tmp/values-jobs.json" "$tmp/values-live.json"
+    fi
+    if [[ -n "$before" ]]; then
+      echo "==> before step 3a: the live core with $before, for the runtime API of $commit" >&2
+      cp "$tmp/values-live.json" "$tmp/values-before.json"
+      rollout "$tmp/values-before.json" "the live core with $before" "$restore"
+      ruum_lock_renew "$holder" || die "lost the deploy lock before step 3a: the live release runs, its core with $before; run deploy.sh again"
+    fi
+    jq --arg rtapi "$rtapi" --argjson jobs "$jobs" --argjson accept "$jobs_accept" '.images.runtimeApi = $rtapi | .jobs.scheduler = $jobs | .jobs.accept = $accept | .deployStep = "runtime-api-first"' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
     rollout "$tmp/values-rtapi.json" "the runtime API of $commit"
     between="the live core runs next to the runtime API of $commit (${rtapi:-none}), ruum-release still names the live commit"
   fi
@@ -402,14 +447,33 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
   # the steps keeps serving.
   ruum_lock_renew "$holder" || die "lost the deploy lock after step 3a: $between; run deploy.sh again"
   echo "==> step 3b: the release of $commit" >&2
+elif [[ $jobs_off == 1 ]]; then
+  restore="$(restore_revision)" || exit 1
+  echo "==> before the release: the core takes no apps with scheduled jobs, the scheduler still runs" >&2
+  jobs_scheduler=true
+  values "$tmp/values-jobs-off.json" "$rtapi" jobs-off
+  rollout "$tmp/values-jobs-off.json" "the core without scheduled jobs"
+  jobs_scheduler=false
+  ruum_lock_renew "$holder" || die "lost the deploy lock: the core of $commit runs and takes no apps with scheduled jobs, the scheduler still runs; run deploy.sh again"
 fi
 values "$tmp/values.json" "$rtapi"
 rollout "$tmp/values.json" "the release" "$restore"
+# Step 3c: what the core may do only when every runtime API is this commit's.
+left="" last=""
 if [[ $peer_compat == true ]]; then
-  ruum_lock_renew "$holder" || die "lost the deploy lock after step 3b: $commit runs, its core with peer/tenant on 8493 too (backlog T-275); run deploy.sh again to take it away"
-  echo "==> step 3c: every runtime API uses 8496 now; peer/tenant goes from 8493" >&2
+  left="its core still answers peer/tenant on 8493 too (backlog T-275)"
+  last="peer/tenant goes from 8493"
+fi
+if [[ $jobs != "$jobs_accept" ]]; then
+  left="${left:+$left, and }scheduled jobs are not on: an app with jobs cannot be deployed yet (card JOBS-1)"
+  last="${last:+$last, and }the core takes apps with scheduled jobs"
+fi
+if [[ -n "$last" ]]; then
+  ruum_lock_renew "$holder" || die "lost the deploy lock after step 3b: $commit runs, but $left; run deploy.sh again"
+  echo "==> step 3c: every runtime API is this commit's now: $last" >&2
   peer_compat=false
+  jobs_accept=$jobs
   values "$tmp/values-last.json" "$rtapi"
-  rollout "$tmp/values-last.json" "peer/tenant off 8493" last
+  rollout "$tmp/values-last.json" "$last" last
 fi
 kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.commit}{"\n"}'

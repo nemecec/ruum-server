@@ -173,7 +173,8 @@ The report widget button in `/.ruum/v1/script.js` stays **off by default**
   `Usage.apps.requests` and no automatic rollback.
 - The job scheduler runs only when `ruum-server` and `ruum-runtime-api` both have
   `RUUM_RUNTIME_JOBS_TOKEN_FILE` (one file, at least 32 bytes). Set it on both: with only the core's
-  side, apps with `jobs` deploy and no job runs.
+  side, apps with `jobs` deploy and no job runs. The live test of two runtime API processes needs only
+  `DATABASE_URL`: `cargo test -p ruum-runtime-api --test jobs_live`.
 
 ## SQLite storage
 

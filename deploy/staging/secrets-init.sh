@@ -74,4 +74,8 @@ add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"
 # server pods (Secret ruum/ruum-gateway-telemetry, k8s/apply.sh). It does not turn the report
 # widget on (reports.widgetEnabled of charts/ruum, decision P-204).
 add STG_GATEWAY_TELEMETRY_TOKEN "$(rand_alnum 48)"
+# The credential of the job scheduler (card JOBS-1, backlog O-83): the runtime API starts the
+# scheduled jobs of apps at the core with it. The same file in the server and the runtime API pods
+# (Secret ruum/ruum-runtime-jobs, k8s/apply.sh); charts/ruum jobs.enabled turns both sides on.
+add STG_RUNTIME_JOBS_TOKEN "$(rand_alnum 48)"
 echo "secrets-init: done (names only above; keep a copy of TOFU_STATE_PASSPHRASE in the password manager)"
