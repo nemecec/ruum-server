@@ -170,9 +170,9 @@ code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 40 -X POST -H "Ruum-U
 [[ "$code" == 403 ]] && pass "a request from outside to the path of the job, with a made-up Ruum-User, is refused by the app (403)" ||
   fail "a request from outside to the path of the job answered ${code:-nothing}, want the app's 403"
 
-# stopped_apps: the stopped apps with jobs of the same space: "<app> <suspended|trashed>".
+# stopped_apps: all stopped apps with jobs of the same space (the plan bounds its apps): "<app> <suspended|trashed>".
 stopped_apps() {
-  sql "select a.node_id || case when n.trashed_at is not null then ' trashed' else ' suspended' end $LIVE_JOBS and a.tenant_id = '$T' and (n.trashed_at is not null or t.state = 'suspended') order by 1 limit 20"
+  sql "select a.node_id || case when n.trashed_at is not null then ' trashed' else ' suspended' end $LIVE_JOBS and a.tenant_id = '$T' and (n.trashed_at is not null or t.state = 'suspended') order by 1"
 }
 if ! stopped="$(stopped_apps)"; then
   unread "could not list the stopped apps of the test space: $(kread_err)"; finish
