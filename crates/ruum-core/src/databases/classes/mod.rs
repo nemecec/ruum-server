@@ -919,8 +919,8 @@ pub trait ColumnStore: Send + Sync {
 
     /// Like [`ColumnStore::sync_with`] for a restored database (card MAIL-1, DATABASES-2): runs
     /// [`plan_with_manifest`] and then gives the columns the `kept` classes ([`kept::apply_kept`]) as
-    /// confirmations of the manifest version `version`, in the same transaction. Returns the
-    /// columns whose class it raised.
+    /// confirmations of the manifest version `version`, in the same transaction (`restorer`: the
+    /// person who restores). Returns the columns whose class it raised.
     #[allow(clippy::too_many_arguments)]
     async fn keep_classes(
         &self,
@@ -929,6 +929,7 @@ pub trait ColumnStore: Send + Sync {
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         kept: &[kept::KeptClass],
+        restorer: UserId,
         version: VersionId,
         now: OffsetDateTime,
     ) -> Result<Vec<(ColumnRef, DataClass)>>;
@@ -1067,12 +1068,14 @@ impl ColumnStore for MemoryColumnStore {
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         kept: &[kept::KeptClass],
+        restorer: UserId,
         version: VersionId,
         now: OffsetDateTime,
     ) -> Result<Vec<(ColumnRef, DataClass)>> {
         let mut all = self.lock();
         let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
-        let (rows, raised, _) = kept::plan_kept(&existing, manifest, live, kept, version, now);
+        let (rows, raised, _) =
+            kept::plan_kept(&existing, manifest, live, kept, restorer, version, now);
         all.insert((tenant, node), rows);
         Ok(raised)
     }
@@ -1481,12 +1484,21 @@ impl DatabaseService {
             .get(row.engine)
             .cloned()
             .ok_or_else(|| super::engine_not_available(row.engine))?;
+        // A restore, a migration or a publish holds this lock. Without it, a catalog that was read
+        // before a restore could be written after it, and would clear the classes that the restore
+        // kept (card MAIL-1, DATABASES-2). A busy database is synced by what runs on it, or later.
+        let lock = self
+            .deps
+            .store
+            .lock_migrations(tenant, node, super::migrations::SWEEP_LOCK_WAIT)
+            .await?;
         let catalog = engine.catalog(&row.database_ref()).await.map_err(|e| {
             tracing::warn!(%tenant, %node, error = %e, "could not read the catalog");
             Error::Internal("could not read the catalog of the database".into())
         })?;
         let schema = user_schema(engine.kind());
         let (_, outcome) = self.sync_catalog(tenant, node, schema, &catalog).await?;
+        drop(lock);
         if outcome.classes_changed() {
             self.deps.masking.classes_changed(tenant, node).await?;
         }

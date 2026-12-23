@@ -573,6 +573,8 @@ async fn an_outdated_branch_serves_no_preview() {
             schema: "public".into(),
             table: "customers".into(),
             column: "note".into(),
+            rel_oid: None,
+            attnum: None,
             class: ruum_dbengine::DataClass::Normal,
         }],
     );

@@ -1783,6 +1783,30 @@ async fn the_scheduled_sync_reaches_every_database() {
     );
 }
 
+/// Card MAIL-1, DATABASES-2: a sync reads and writes under the migration lock, which a restore
+/// holds, so a catalog from before a restore never clears the classes that the restore kept.
+#[tokio::test]
+async fn a_sync_leaves_a_database_alone_while_a_restore_holds_it() {
+    let (w, _rec, id) = memory_world().await;
+    let db = &w.s.databases;
+    run_sql(&w.s, w.team.id, id, &["create table t (a text)"]).await;
+    db.sync_columns(w.team.id, id).await.unwrap();
+    let lock = db
+        .deps()
+        .store
+        .lock_migrations(w.team.id, id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    run_sql(&w.s, w.team.id, id, &["create table u (b text)"]).await;
+    let e = db.sync_columns(w.team.id, id).await.unwrap_err();
+    assert_eq!(e.to_api().code.http_status(), 503);
+    let columns = &db.deps().columns;
+    assert_eq!(columns.list(w.team.id, id).await.unwrap().len(), 1);
+    drop(lock);
+    db.sync_columns(w.team.id, id).await.unwrap();
+    assert_eq!(columns.list(w.team.id, id).await.unwrap().len(), 2);
+}
+
 // ------------------------------------------------------------------------ Postgres store
 
 /// A tenant with a user, a root folder, a database node with its first manifest version and

@@ -227,8 +227,8 @@ impl DatabaseBindings {
     }
 
     /// Whether an app may read the masked branch `row`: no class of its source became stricter
-    /// since it was made. With `known`, a branch whose masking nobody knows (made by an earlier
-    /// release) does not count as current either.
+    /// since it was made. With `known`, a branch whose masking nobody knows does not count as
+    /// current either.
     async fn is_current(&self, tenant: TenantId, row: &DatabaseRow, known: bool) -> Result<bool> {
         Ok(match self.databases.outdated_columns(tenant, row).await? {
             Some(columns) => columns.is_empty(),
@@ -548,7 +548,8 @@ impl DatabaseBindings {
         let active: BTreeSet<Uuid> = Self::active_on(store, tenant, target)
             .await?
             .into_iter()
-            .filter(|b| b.kind != BindingKind::Api && b.role.is_some())
+            // An outdated branch serves no app, also not one whose role came in between.
+            .filter(|b| current && b.kind != BindingKind::Api && b.role.is_some())
             .map(|b| b.id)
             .collect();
         let late: BTreeSet<Uuid> = have

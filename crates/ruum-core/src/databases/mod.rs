@@ -3888,6 +3888,8 @@ mod tests {
                 schema: "public".into(),
                 table: "people".into(),
                 column: "email".into(),
+                rel_oid: Some(1),
+                attnum: Some(1),
                 class: ruum_dbengine::DataClass::Personal,
             }]),
         };
