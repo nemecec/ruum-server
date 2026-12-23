@@ -303,6 +303,36 @@ pub trait DatabaseEngine: Send + Sync {
         valid_for: std::time::Duration,
     ) -> Result<AppCredentials, EngineError>;
 
+    /// [`DatabaseEngine::app_credentials`] for one holder of the binding (card DB-RENEW: a
+    /// deployment of the app). A new password replaces the one that the same holder had; the
+    /// password of the holder before it keeps working, so two versions of an app do not cut
+    /// each other off during a release. A third holder takes the place of the one whose
+    /// password was issued longest ago. The returned role name can differ from
+    /// [`AppRole::role_name`]; both roles have the same rights and end together. The default
+    /// knows no holders.
+    async fn app_credentials_for(
+        &self,
+        role: &RoleRef,
+        holder: uuid::Uuid,
+        valid_for: std::time::Duration,
+    ) -> Result<AppCredentials, EngineError> {
+        let _ = holder;
+        self.app_credentials(role, valid_for).await
+    }
+
+    /// The passwords of the binding that others got before the current one of `holder` stop
+    /// working after `keep_for` at the latest. Open sessions stay. A password issued after the
+    /// one of `holder` is not touched.
+    async fn end_older_app_credentials(
+        &self,
+        role: &RoleRef,
+        holder: uuid::Uuid,
+        keep_for: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        let _ = (role, holder, keep_for);
+        Ok(())
+    }
+
     /// The app role may not log in any more, and its sessions end (its database is in the
     /// trash).
     async fn suspend_app_role(&self, role: &RoleRef) -> Result<(), EngineError>;
