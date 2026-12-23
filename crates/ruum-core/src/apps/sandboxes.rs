@@ -450,7 +450,7 @@ enum ForRenewal {
     Stopped,
     /// The instance cannot be stopped now, and serves on.
     Serve,
-    /// The instance cannot be stopped, and its password is about to end: no request goes to it.
+    /// The instance cannot be stopped, and is past the last age: no request goes to it.
     Wait,
 }
 
@@ -1002,14 +1002,13 @@ impl Inner {
     }
 
     /// Stops a running instance that is replaced before its database password ends (card
-    /// DB-RENEW). While the runtime cannot stop it, it serves until that password is about to
-    /// end.
+    /// DB-RENEW). While the runtime cannot stop it, it serves until the last age.
     async fn stop_for_renewal(&self, tenant: TenantId, id: InstanceId) -> ForRenewal {
         if self.stop_expiring(tenant, id).await {
             return ForRenewal::Stopped;
         }
         match &self.renewal {
-            Some((ages, _)) if ages.ended(id, crate::now()) => ForRenewal::Wait,
+            Some((ages, _)) if ages.last_due(id, crate::now()) => ForRenewal::Wait,
             _ => ForRenewal::Serve,
         }
     }
@@ -3872,13 +3871,12 @@ mod tests {
     async fn an_old_instance_is_replaced_across_replicas(r: Replicas) {
         let old = Duration::from_millis(1500);
         let holds: Holds = Arc::new(Mutex::new(Some(true)));
-        let ending = |n: usize, idle: Option<Duration>, end: Duration| {
+        let replica = |n: usize, idle: Option<Duration>| {
             let holds = holds.clone();
             r.replica(n, idle).with_renewal(
                 RenewalAges {
                     wake: old,
                     spread: Duration::ZERO,
-                    end,
                 },
                 Arc::new(move |_, _, _, _| {
                     let now = *holds.lock().unwrap();
@@ -3886,7 +3884,6 @@ mod tests {
                 }),
             )
         };
-        let replica = |n: usize, idle: Option<Duration>| ending(n, idle, Duration::from_secs(3600));
         let asleep = async |id: InstanceId| {
             for _ in 0..500 {
                 let st = r.driver.status(r.tenant, id).await.unwrap().state;
@@ -3975,12 +3972,15 @@ mod tests {
         }
         *holds.lock().unwrap() = Some(true);
         *r.driver.failing_stop.lock().unwrap() = Some(id);
+        // The runtime cannot stop it: past the last age no request goes to it, at a server that
+        // knows it and at one that finds it in the slot.
         d1.sweep().await;
-        assert_eq!(
-            d1.upstream(&q).await.unwrap(),
-            ready_url(id),
-            "it still runs"
-        );
+        for d in [&d1, &replica(1, None)] {
+            for _ in 0..2 {
+                assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+            }
+        }
+        assert_eq!(state(id).await, InstanceState::Running);
         *r.driver.failing_stop.lock().unwrap() = None;
         tokio::join!(d1.sweep(), d2.sweep());
         // It starts without a request, once.
@@ -4006,27 +4006,6 @@ mod tests {
         tokio::time::sleep(old).await;
         assert_eq!(d1.sweep().await, 1);
         stopped(new).await;
-        // The runtime cannot stop it and its password is about to end: no request goes to it, at
-        // the server that knows it and at one that finds it in the slot. Later it is replaced.
-        *holds.lock().unwrap() = Some(true);
-        let row = r.row().await;
-        let q = query(&row, AppEnv::Preview);
-        let knows = ending(0, None, old);
-        knows.upstream(&q).await.unwrap();
-        let id = knows.instance_of(&q).unwrap();
-        tokio::time::sleep(old).await;
-        *r.driver.failing_stop.lock().unwrap() = Some(id);
-        for d in [&knows, &ending(1, None, old)] {
-            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
-            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
-        }
-        assert_eq!(state(id).await, InstanceState::Running);
-        *r.driver.failing_stop.lock().unwrap() = None;
-        let answer = knows.upstream(&q).await.unwrap();
-        let new = knows.instance_of(&q).unwrap();
-        assert_ne!(new, id);
-        assert_eq!(answer, ready_url(new));
-        *holds.lock().unwrap() = None;
         // Never heard an answer, past the last age: the sweep replaces it, and so does a request
         // that comes before the sweep, at the server that knows it and at one that came up a
         // moment ago.
@@ -4122,7 +4101,6 @@ mod tests {
         let ages = RenewalAges {
             wake: Duration::from_secs(2),
             spread: Duration::ZERO,
-            end: Duration::from_secs(3600),
         };
         let d = r
             .replica(0, None)
