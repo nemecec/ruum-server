@@ -159,6 +159,12 @@ pub type MemoryTransfers = MemoryContentStore;
 /// One `(node, version)` content write and its journal entry.
 type ContentWritten = Written<(Node, Version)>;
 
+/// The head that a write must find ([`MemoryContentStore::commit`]), and its error when it does not.
+pub(super) struct Expected {
+    pub version: VersionId,
+    pub refused: fn() -> Error,
+}
+
 impl MemoryContentStore {
     pub fn new(deps: ContentDeps, signer: ContentSigner) -> Self {
         Self {
@@ -309,8 +315,10 @@ impl MemoryContentStore {
     }
 
     /// Makes a new head version (or merges the save into the head, when `coalesce` and the
-    /// version policy allow it) and writes the entry.
-    async fn commit(
+    /// version policy allow it) and writes the entry. With `expected`, only while that version is the
+    /// head: compared under the lock that also makes the version.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn commit(
         &self,
         ctx: &Context,
         node: Node,
@@ -318,6 +326,7 @@ impl MemoryContentStore {
         content_type: Option<String>,
         restored_from: Option<VersionId>,
         coalesce: bool,
+        expected: Option<Expected>,
     ) -> Result<ContentWritten> {
         let policy = self.policy(ctx.tenant).await;
         let now = crate::now();
@@ -325,6 +334,11 @@ impl MemoryContentStore {
             let mut st = self.lock();
             let ids = st.by_node.get(&node.id).cloned().unwrap_or_default();
             let head = ids.last().and_then(|id| st.versions.get(id)).cloned();
+            if let Some(e) = expected
+                && head.as_ref().map(|h| h.version.id) != Some(e.version)
+            {
+                return Err((e.refused)());
+            }
             let merge = coalesce
                 && restored_from.is_none()
                 && head.as_ref().is_some_and(|h| {
@@ -471,7 +485,15 @@ impl MemoryContentStore {
             return Ok(None);
         };
         let w = self
-            .commit(ctx, to, s.manifest, s.version.content_type, None, true)
+            .commit(
+                ctx,
+                to,
+                s.manifest,
+                s.version.content_type,
+                None,
+                true,
+                None,
+            )
             .await?;
         Ok(Some(w.value.1))
     }
@@ -782,10 +804,6 @@ impl Transfers for MemoryContentStore {
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
                 let unchanged = seen.is_none_or(|r| r == node.revision);
-                let head = self.lock().head(*node_id).map(|h| h.version.id);
-                if base_version.is_some() && *base_version != head {
-                    return Err(logic::version_mismatch());
-                }
                 self.commit(
                     ctx,
                     node,
@@ -793,6 +811,10 @@ impl Transfers for MemoryContentStore {
                     u.content_type.clone(),
                     None,
                     logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    base_version.map(|version| Expected {
+                        version,
+                        refused: logic::version_mismatch,
+                    }),
                 )
                 .await?
             }
@@ -817,8 +839,16 @@ impl Transfers for MemoryContentStore {
                     )
                     .await?
                     .value;
-                self.commit(ctx, node, manifest, u.content_type.clone(), None, true)
-                    .await?
+                self.commit(
+                    ctx,
+                    node,
+                    manifest,
+                    u.content_type.clone(),
+                    None,
+                    true,
+                    None,
+                )
+                .await?
             }
         };
         self.set_status(id, UploadStatus::Completed);
@@ -902,10 +932,6 @@ impl Transfers for MemoryContentStore {
         let _limits = self
             .recheck_storage(ctx.tenant, Some(node), data.len() as u64)
             .await?;
-        let head = self.lock().head(node).map(|h| h.version.id);
-        if if_version.is_some() && if_version != head {
-            return Err(logic::precondition_failed());
-        }
         self.commit(
             ctx,
             n,
@@ -913,6 +939,10 @@ impl Transfers for MemoryContentStore {
             content_type,
             None,
             logic::may_join_head(coalesce, if_version),
+            if_version.map(|version| Expected {
+                version,
+                refused: logic::precondition_failed,
+            }),
         )
         .await
     }
@@ -1034,6 +1064,7 @@ impl VersionStore for MemoryContentStore {
                 s.version.content_type,
                 Some(version),
                 true,
+                None,
             )
             .await?;
         Ok(Written {

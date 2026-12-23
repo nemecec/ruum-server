@@ -764,6 +764,45 @@ async fn a_restore_and_a_copy_mark_the_chunks() {
     assert!(fresh(b"first"));
 }
 
+/// Card FILES-SAFE (Kimi's independent review): the store compares the expected head under the lock that
+/// makes the version. Two writes that both saw the same head before cannot both follow it.
+#[tokio::test]
+async fn a_commit_compares_the_expected_head() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "if.txt"), b"first")
+        .await
+        .unwrap()
+        .value;
+    let commit = |data: &'static [u8], refused: fn() -> Error| {
+        let expected = super::memory::Expected {
+            version: v1.id,
+            refused,
+        };
+        let manifest = manifest_of(data, SMALL_CHUNKING);
+        w.store.commit(
+            &a,
+            node.clone(),
+            manifest,
+            None,
+            None,
+            false,
+            Some(expected),
+        )
+    };
+    let v2 = commit(b"second", logic::precondition_failed)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let late = commit(b"third", logic::precondition_failed).await;
+    assert_eq!(code(late), ErrorCode::PreconditionFailed);
+    let late = commit(b"third", logic::version_mismatch).await;
+    assert_eq!(code(late), ErrorCode::VersionMismatch);
+    let ids: Vec<_> = w.store.versions_of(node.id).iter().map(|v| v.id).collect();
+    assert_eq!(ids, [v1.id, v2.id]);
+}
+
 /// Card FILES-SAFE: the answer of another plugin of the chain is never the answer of the plugin that
 /// a caller names.
 #[tokio::test]

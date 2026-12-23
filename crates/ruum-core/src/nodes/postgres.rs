@@ -721,6 +721,7 @@ impl PgNodeStore {
         // Checked again with the root locked: since the sweep read it, the root may have been
         // restored and trashed again, and the plan may have a longer trash period
         // (`super::trash_sweep`). A plan that changes after this point comes after the purge.
+        let mut limit = None;
         if expired {
             let plan: Plan = sqlx::query_scalar("select plan from tenants where id = $1")
                 .bind(ctx.tenant.0)
@@ -740,9 +741,27 @@ impl PgNodeStore {
             if !due {
                 return Err(rules::trash_period_not_over());
             }
+            limit = Some(oldest);
         }
         let rows = subtree(&mut t.tx, ctx.tenant, id, false).await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.node.id.0).collect();
+        // What went to the trash before this root, on its own, keeps its own trash period: the root
+        // waits for it (`super::trash_sweep`).
+        if let Some(oldest) = limit {
+            let inner_waits: bool = sqlx::query_scalar(
+                "select exists (select 1 from nodes where tenant_id = $1 and id = any($2) \
+                 and trash_root = id and not coalesce(purge_after <= $3 and trashed_at < $4, false))",
+            )
+            .bind(ctx.tenant.0)
+            .bind(&ids)
+            .bind(crate::now())
+            .bind(oldest)
+            .fetch_one(&mut *t.tx)
+            .await?;
+            if inner_waits {
+                return Err(rules::trash_period_not_over());
+            }
+        }
         // An agent whose scope is inside the subtree does not stop the purge (card FILES-SAFE,
         // AUTHZ-6): it would block a deletion for ever when its owner is gone. The agent keeps the
         // ID of the purged folder as its scope: nothing is inside that folder any more, so the
@@ -2222,13 +2241,21 @@ impl NodeStore for PgNodeStore {
         let now = crate::now();
         let oldest = self.windows(&ctx).await?.oldest(true, now);
         // A root is its own `trash_root`; the hidden tombstones of typed nodes (module docs) have
-        // the tenant root there and no `purge_after`.
+        // the tenant root there and no `purge_after`. `waits` has the folders above each root whose
+        // own period is not over: a purge of them would take it along (`purge_root_as` refuses it),
+        // and they must not fill the places of the round.
         const DUE: &str = "select r.id, r.purge_after from nodes r where r.tenant_id = $1 \
              and r.trashed_at is not null and r.id = r.trash_root and r.parent_id is not null \
-             and r.trashed_at < $3 and r.purge_after <= $2";
+             and r.trashed_at < $3 and r.purge_after <= $2 \
+             and not exists (select 1 from waits where waits.id = r.id)";
+        const WAITS: &str = "with recursive waits(id) as ( \
+             select c.parent_id from nodes c where c.tenant_id = $1 and c.trashed_at is not null \
+             and c.trash_root = c.id and not coalesce(c.purge_after <= $2 and c.trashed_at < $3, false) \
+             union select f.parent_id from waits join nodes f on f.id = waits.id \
+             where f.tenant_id = $1 and f.trashed_at is not null)";
         let mut c = self.conn(&ctx).await?;
         let (due, nodes, bytes): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "with due as ({DUE}) select (select count(*) from due), count(n.id), \
+            "{WAITS}, due as ({DUE}) select (select count(*) from due), count(n.id), \
              coalesce(sum(n.size_bytes), 0)::bigint from nodes n \
              where n.tenant_id = $1 and n.trash_root in (select id from due)"
         )))
@@ -2247,7 +2274,7 @@ impl NodeStore for PgNodeStore {
             Vec::new()
         } else {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "with due as ({DUE}) select id from due order by purge_after, id limit $4"
+                "{WAITS}, due as ({DUE}) select id from due order by purge_after, id limit $4"
             )))
             .bind(tenant.0)
             .bind(now)

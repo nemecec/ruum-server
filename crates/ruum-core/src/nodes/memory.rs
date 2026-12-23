@@ -124,6 +124,18 @@ impl State {
             .any(|r| rules::member_target(&r.node) == Some(target))
     }
 
+    /// Whether the sweep of the expired trash may purge this root ([`super::trash_sweep`]): its trash
+    /// period is over, and so is the period of everything inside it that went to the trash before it,
+    /// on its own.
+    fn purge_is_due(&self, root: &Row, now: OffsetDateTime, oldest: OffsetDateTime) -> bool {
+        root.trash_is_over(now, oldest)
+            && self
+                .subtree(root.node.tenant_id, root.node.id, false)
+                .iter()
+                .filter_map(|n| self.rows.get(n))
+                .all(|r| r.trash_root != Some(r.node.id) || r.trash_is_over(now, oldest))
+    }
+
     /// Whether `goal` can be reached from `from` along the edges that the graph follows for
     /// `view` (`parent->view`, `collection->view`): from a node to its parent, and from the
     /// target of a live member link to the folder that holds the link. `pending` describes a
@@ -644,7 +656,7 @@ impl MemoryNodeStore {
         let (ids, name, links, typed_nodes) = {
             let st = self.st();
             let row = st.row(ctx.tenant, id)?;
-            if oldest.is_some_and(|oldest| !row.trash_is_over(now, oldest)) {
+            if oldest.is_some_and(|oldest| !st.purge_is_due(row, now, oldest)) {
                 return Err(rules::trash_period_not_over());
             }
             let ids = st.subtree(ctx.tenant, id, false);
@@ -1932,7 +1944,7 @@ impl NodeStore for MemoryNodeStore {
             let mut due: Vec<(Option<OffsetDateTime>, NodeId)> = st
                 .rows
                 .values()
-                .filter(|r| r.node.tenant_id == tenant && r.trash_is_over(now, oldest))
+                .filter(|r| r.node.tenant_id == tenant && st.purge_is_due(r, now, oldest))
                 .map(|r| (r.purge_after, r.node.id))
                 .collect();
             due.sort();

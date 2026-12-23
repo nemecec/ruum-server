@@ -1158,6 +1158,38 @@ async fn expired_trash(w: &World, b: &dyn Backend) {
         assert!(s.get(&m, n.id).await.unwrap().trashed_at.is_some());
     }
     assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), nothing);
+
+    // An item that went to the trash on its own, deep inside a folder that followed it, under a plan
+    // with a longer period: the folder waits for it. A purge by a person does not.
+    let outer = mk(b, &m, folder(w.root, "Outer")).await;
+    let middle = mk(b, &m, folder(outer.id, "Middle")).await;
+    let own = mk(b, &m, file(middle.id, "own.txt")).await;
+    s.trash(&m, own.id, None).await.unwrap();
+    s.trash(&m, outer.id, None).await.unwrap();
+    b.set_trash_times(w, own.id, now - days(62), now + days(29))
+        .await;
+    b.set_trash_times(w, outer.id, now - days(61), now - days(1))
+        .await;
+    assert_eq!(s.purge_expired(w.a, 100, true).await.unwrap(), nothing);
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), nothing);
+    assert_eq!(code(b.purge_expired_root(w, outer.id).await), "409");
+    assert!(s.get(&m, own.id).await.unwrap().trashed_at.is_some());
+    // Both periods are over: one round takes both. The folder is the older one here, so the item is
+    // gone with it.
+    b.set_trash_times(w, own.id, now - days(62), now - days(1))
+        .await;
+    b.set_trash_times(w, outer.id, now - days(61), now - days(2))
+        .await;
+    let both = ExpiredTrash {
+        due: 2,
+        nodes: 3,
+        purged: 1,
+        ..nothing
+    };
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), both);
+    for n in [&outer, &middle, &own] {
+        assert_eq!(code(s.get(&m, n.id).await), "404");
+    }
 }
 
 /// The trash by type (`listTrash` with `type`, card UI-3): typed nodes trashed on their own and

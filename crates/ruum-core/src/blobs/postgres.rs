@@ -1673,7 +1673,9 @@ impl VersionStore for PgContentStore {
         let (policy, _, _) = Self::policy(&mut tx, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, true).await?;
         check_file(&n, true)?;
-        let src = version_row(&mut tx, ctx.tenant, node, version, false).await?;
+        // Locked, so the retention (`prune`) cannot delete it, and free its chunks, before the new
+        // version that names the same chunks is there. A version that is gone is a `404`.
+        let src = version_row(&mut tx, ctx.tenant, node, version, true).await?;
         let (v, change) = Self::commit_version(
             &mut tx,
             ctx,

@@ -27,8 +27,9 @@ const DIFF_DEADLINE: Duration = Duration::from_secs(2);
 // FILES-2). Content over a limit goes to the next plugin of the fallback chain. The numbers are
 // provisional, but their memory is measured (`tests::the_cost_of_a_diff_at_the_limits`, 2026-12-23,
 // build server, unoptimised build), above the two contents: XML with an attribute on each element
-// 170 MiB, images 130 MiB, JSON objects 104 MiB, XML elements 94 MiB, JSON keys 77 MiB, lines of
-// text 24 MiB. The longest took 4.9 s (images, which have no deadline: their pixels bound them).
+// 172 MiB, images 130 MiB, JSON objects 106 MiB, XML elements 95 MiB, JSON keys 78 MiB, lines of
+// text 25 MiB, a result that fills its budget (`MAX_RESULT_BYTES`) 22 MiB and 28 MiB with its JSON
+// body. The longest took 5.2 s (images, which have no deadline: their pixels bound them).
 
 /// The most bytes of one version that the text, JSON and XML plugins read. Their models need many
 /// times the bytes of the content.
@@ -50,9 +51,19 @@ const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NODES: usize = 200_000;
 /// The most attributes of one XML element (the reader compares each name with all before it).
 const MAX_XML_ATTRIBUTES: usize = 256;
-/// The longest name in a path, in characters; a longer one is cut. A path is made for every
-/// element, so a very long name would be copied for everything below it.
+/// The longest name in a path, in bytes; a longer one is cut. A path is made for every element, so a
+/// very long name would be copied for everything below it.
 const MAX_STEP: usize = 256;
+/// The longest path of a change, in bytes. Every change has its whole path, so what is nested deeper
+/// is left out, and the result is `truncated` when something differs there.
+const MAX_PATH: usize = 4 * 1024;
+/// The most bytes of all changes of a result together, counted as [`change_bytes`] does: as they are in
+/// the JSON body. A result lives longer than the slot of its diff (it waits for a slow client), so its
+/// size must not depend on the contents. Provisional.
+pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+/// What one change counts besides its texts: its struct in memory; the names of its fields in JSON are
+/// shorter.
+const CHANGE_BYTES: usize = std::mem::size_of::<DiffChange>();
 
 /// All built-in plugins.
 pub fn builtin() -> Vec<Box<dyn DiffPlugin>> {
@@ -89,18 +100,46 @@ fn change(kind: DiffChangeKind, path: impl Into<String>) -> DiffChange {
 
 /// A name as a step of a path, cut at [`MAX_STEP`].
 fn step_name(name: &str) -> Cow<'_, str> {
-    // A character has one byte at least, so a short name needs no count.
-    if name.len() <= MAX_STEP || name.chars().count() <= MAX_STEP {
+    if name.len() <= MAX_STEP {
         return Cow::Borrowed(name);
     }
-    let mut out: String = name.chars().take(MAX_STEP).collect();
-    out.push('…');
-    Cow::Owned(out)
+    let end = (0..=MAX_STEP)
+        .rev()
+        .find(|i| name.is_char_boundary(*i))
+        .unwrap_or(0);
+    Cow::Owned(format!("{}…", &name[..end]))
 }
 
-/// The changes of a walk over two trees, with its stop rules: enough changes, or no time left.
+/// The bytes of a text inside a JSON string: a control character takes up to six.
+fn json_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// What a change counts against [`MAX_RESULT_BYTES`]: never less than its JSON.
+fn change_bytes(c: &DiffChange) -> usize {
+    let texts = [&c.path, &c.label, &c.old, &c.new, &c.change];
+    CHANGE_BYTES
+        + texts
+            .into_iter()
+            .flatten()
+            .map(|t| json_bytes(t))
+            .sum::<usize>()
+        + c.detail.iter().map(change_bytes).sum::<usize>()
+}
+
+/// The changes that a plugin found, with its stop rules: enough changes, enough bytes, or no time left.
 struct Walk {
     changes: Vec<DiffChange>,
+    /// The [`change_bytes`] of `changes`, at most [`MAX_RESULT_BYTES`].
+    bytes: usize,
+    /// A change had no room: nothing more is added.
+    full: bool,
     deadline: Instant,
     steps: u32,
     /// The walk stopped, or left something out, because of a limit.
@@ -108,19 +147,48 @@ struct Walk {
 }
 
 impl Walk {
-    fn new() -> Self {
+    fn until(deadline: Instant) -> Self {
         Self {
             changes: Vec::new(),
-            deadline: Instant::now() + DIFF_DEADLINE,
+            bytes: 0,
+            full: false,
+            deadline,
             steps: 0,
             truncated: false,
         }
     }
 
+    /// Whether the result has room for more. It takes one change more than it keeps, so `result` sees
+    /// that something is missing.
+    fn has_room(&self) -> bool {
+        !self.full && self.changes.len() <= MAX_CHANGES
+    }
+
+    /// Adds a change, when its path and the budget of the result allow it. A change that does not fit
+    /// with its detail is added without it.
+    fn push(&mut self, mut c: DiffChange) {
+        if self.full || c.path.as_ref().is_some_and(|p| p.len() > MAX_PATH) {
+            self.truncated = true;
+            return;
+        }
+        let mut bytes = change_bytes(&c);
+        if self.bytes + bytes > MAX_RESULT_BYTES && !c.detail.is_empty() {
+            c.detail = Vec::new();
+            self.truncated = true;
+            bytes = change_bytes(&c);
+        }
+        if self.bytes + bytes > MAX_RESULT_BYTES {
+            self.full = true;
+            self.truncated = true;
+            return;
+        }
+        self.bytes += bytes;
+        self.changes.push(c);
+    }
+
     /// Counts one step. `false` ends the walk.
     fn go_on(&mut self) -> bool {
-        // One change more than the result holds, so `result` sees that something is missing.
-        if self.changes.len() > MAX_CHANGES {
+        if !self.has_room() {
             return false;
         }
         self.steps = self.steps.wrapping_add(1);
@@ -275,12 +343,11 @@ fn text_diff_until(plugin: &str, old: &str, new: &str, deadline: Instant) -> Dif
     let nk = text_lines(&new);
     let ops = similar::capture_diff_slices_deadline(Algorithm::Myers, &ok, &nk, Some(deadline));
     let join = |v: &[&str]| v.join("\n");
-    let mut changes = Vec::new();
+    let mut w = Walk::until(deadline);
     // Out of time, the search ends with a rougher answer.
-    let mut truncated = Instant::now() >= deadline;
+    w.truncated = Instant::now() >= deadline;
     for op in ops {
-        // One change more than the result holds, so `result` sees that something is missing.
-        if changes.len() > MAX_CHANGES {
+        if !w.has_room() {
             break;
         }
         match op {
@@ -290,14 +357,14 @@ fn text_diff_until(plugin: &str, old: &str, new: &str, deadline: Instant) -> Dif
             } => {
                 let mut c = change(DiffChangeKind::Delete, lines_path(old_index, old_len));
                 c.old = Some(clip(&join(&ok[old_index..old_index + old_len])));
-                changes.push(c);
+                w.push(c);
             }
             DiffOp::Insert {
                 new_index, new_len, ..
             } => {
                 let mut c = change(DiffChangeKind::Insert, lines_path(new_index, new_len));
                 c.new = Some(clip(&join(&nk[new_index..new_index + new_len])));
-                changes.push(c);
+                w.push(c);
             }
             DiffOp::Replace {
                 old_index,
@@ -310,15 +377,15 @@ fn text_diff_until(plugin: &str, old: &str, new: &str, deadline: Instant) -> Dif
                 let mut c = change(DiffChangeKind::Modify, lines_path(new_index, new_len));
                 match word_detail(&o, &n, deadline) {
                     Some(detail) => c.detail = detail,
-                    None => truncated = true,
+                    None => w.truncated = true,
                 }
                 c.old = Some(clip(&o));
                 c.new = Some(clip(&n));
-                changes.push(c);
+                w.push(c);
             }
         }
     }
-    result(plugin, changes, truncated)
+    w.result(plugin)
 }
 
 impl DiffPlugin for TextPlugin {
@@ -400,6 +467,10 @@ fn json_walk(path: &str, old: &Value, new: &Value, w: &mut Walk) {
     if !w.go_on() {
         return;
     }
+    if path.len() > MAX_PATH {
+        w.truncated |= old != new;
+        return;
+    }
     match (old, new) {
         (Value::Object(a), Value::Object(b)) => {
             let keys: BTreeMap<&String, ()> = a.keys().chain(b.keys()).map(|k| (k, ())).collect();
@@ -413,12 +484,12 @@ fn json_walk(path: &str, old: &Value, new: &Value, w: &mut Walk) {
                     (Some(x), None) => {
                         let mut c = change(DiffChangeKind::Delete, p);
                         c.old = Some(json_text(x));
-                        w.changes.push(c);
+                        w.push(c);
                     }
                     (None, Some(y)) => {
                         let mut c = change(DiffChangeKind::Insert, p);
                         c.new = Some(json_text(y));
-                        w.changes.push(c);
+                        w.push(c);
                     }
                     (None, None) => {}
                 }
@@ -435,12 +506,12 @@ fn json_walk(path: &str, old: &Value, new: &Value, w: &mut Walk) {
                     (Some(x), None) => {
                         let mut c = change(DiffChangeKind::Delete, p);
                         c.old = Some(json_text(x));
-                        w.changes.push(c);
+                        w.push(c);
                     }
                     (None, Some(y)) => {
                         let mut c = change(DiffChangeKind::Insert, p);
                         c.new = Some(json_text(y));
-                        w.changes.push(c);
+                        w.push(c);
                     }
                     (None, None) => {}
                 }
@@ -451,7 +522,7 @@ fn json_walk(path: &str, old: &Value, new: &Value, w: &mut Walk) {
             let mut c = change(DiffChangeKind::Modify, path);
             c.old = Some(json_text(a));
             c.new = Some(json_text(b));
-            w.changes.push(c);
+            w.push(c);
         }
     }
 }
@@ -485,7 +556,7 @@ impl DiffPlugin for JsonPlugin {
             return Err(Error::Internal("too many JSON values to compare".into()));
         }
         let (a, b) = (parse(old)?, parse(new)?);
-        let mut w = Walk::new();
+        let mut w = Walk::until(Instant::now() + DIFF_DEADLINE);
         json_walk("$", &a, &b, &mut w);
         Ok(w.result(Self::ID))
     }
@@ -640,6 +711,10 @@ fn xml_walk(path: &str, a: &Element, b: &Element, w: &mut Walk) {
     if !w.go_on() {
         return;
     }
+    if path.len() > MAX_PATH {
+        w.truncated |= a != b;
+        return;
+    }
     let keys: BTreeMap<&String, ()> = a
         .attrs
         .keys()
@@ -653,17 +728,17 @@ fn xml_walk(path: &str, a: &Element, b: &Element, w: &mut Walk) {
                 let mut c = change(DiffChangeKind::Modify, p);
                 c.old = Some(clip(x));
                 c.new = Some(clip(y));
-                w.changes.push(c);
+                w.push(c);
             }
             (Some(x), None) => {
                 let mut c = change(DiffChangeKind::Delete, p);
                 c.old = Some(clip(x));
-                w.changes.push(c);
+                w.push(c);
             }
             (None, Some(y)) => {
                 let mut c = change(DiffChangeKind::Insert, p);
                 c.new = Some(clip(y));
-                w.changes.push(c);
+                w.push(c);
             }
             _ => {}
         }
@@ -678,7 +753,7 @@ fn xml_walk(path: &str, a: &Element, b: &Element, w: &mut Walk) {
                 None => w.truncated = true,
             }
         }
-        w.changes.push(c);
+        w.push(c);
     }
     let sa = steps(&a.children);
     let sb = steps(&b.children);
@@ -710,7 +785,7 @@ fn xml_walk(path: &str, a: &Element, b: &Element, w: &mut Walk) {
             None => {
                 let mut ch = change(DiffChangeKind::Delete, step_path(s, c));
                 ch.old = Some(xml_summary(&a.children[i]));
-                w.changes.push(ch);
+                w.push(ch);
             }
         }
     }
@@ -722,7 +797,7 @@ fn xml_walk(path: &str, a: &Element, b: &Element, w: &mut Walk) {
             let c = count(&s.0);
             let mut ch = change(DiffChangeKind::Insert, step_path(s, c));
             ch.new = Some(xml_summary(&b.children[j]));
-            w.changes.push(ch);
+            w.push(ch);
         }
     }
 }
@@ -762,7 +837,7 @@ impl DiffPlugin for XmlPlugin {
     fn diff(&self, old: &[u8], new: &[u8]) -> Result<DiffResult> {
         let a = parse_xml(old)?;
         let b = parse_xml(new)?;
-        let mut w = Walk::new();
+        let mut w = Walk::until(Instant::now() + DIFF_DEADLINE);
         xml_walk("", &a, &b, &mut w);
         Ok(w.result(Self::ID))
     }
@@ -1218,6 +1293,109 @@ mod tests {
         assert!(r.changes[0].path.as_ref().unwrap().len() < 2 * MAX_STEP);
     }
 
+    /// One chain of `levels` elements with names of `name`, and 1,001 elements inside that differ
+    /// between two values of `v`.
+    fn deep_xml(levels: usize, name: &str, v: u32) -> Vec<u8> {
+        format!(
+            "{}{}{}",
+            format!("<{name}>").repeat(levels),
+            format!("<b v='{v}'/>").repeat(MAX_CHANGES + 1),
+            format!("</{name}>").repeat(levels)
+        )
+        .into_bytes()
+    }
+
+    /// The same as [`deep_xml`] in JSON; `key` is the key as it stands in the document.
+    fn deep_json(levels: usize, key: &str, v: u32) -> Vec<u8> {
+        format!(
+            "{}[{}{v}]{}",
+            format!("{{\"{key}\":").repeat(levels),
+            format!("{v},").repeat(MAX_CHANGES),
+            "}".repeat(levels)
+        )
+        .into_bytes()
+    }
+
+    /// The JSON body of a result stays under its limit (the changes, and the few fields around them).
+    fn assert_bounded(r: &DiffResult) {
+        let body = serde_json::to_vec(r).unwrap().len();
+        assert!(body <= MAX_RESULT_BYTES + 1024, "{body} bytes");
+        let counted: usize = r.changes.iter().map(change_bytes).sum();
+        assert!(counted <= MAX_RESULT_BYTES, "{counted}");
+        assert!(body <= counted + 1024, "{body} bytes, counted {counted}");
+    }
+
+    /// Card FILES-SAFE, FILES-2 (review): every change has its whole path, so a small document with
+    /// long names, nested deep, made a result of some hundred MiB. Now a path has a limit, and what is
+    /// below it is left out.
+    #[test]
+    fn a_deep_document_makes_no_huge_result() {
+        on_a_worker_stack(|| {
+            for name in ["n".repeat(256), "\u{10400}".repeat(256)] {
+                let r = XmlPlugin
+                    .diff(&deep_xml(250, &name, 1), &deep_xml(250, &name, 2))
+                    .unwrap();
+                assert!(r.truncated);
+                assert_bounded(&r);
+                // Equal contents below the limit are no reason for `truncated`.
+                let same = deep_xml(250, &name, 1);
+                assert!(!XmlPlugin.diff(&same, &same).unwrap().truncated);
+            }
+            for key in ["\u{10400}".repeat(256), "\\u0001".repeat(256)] {
+                let r = JsonPlugin
+                    .diff(&deep_json(120, &key, 1), &deep_json(120, &key, 2))
+                    .unwrap();
+                assert!(r.truncated);
+                assert_bounded(&r);
+                let same = deep_json(120, &key, 1);
+                assert!(!JsonPlugin.diff(&same, &same).unwrap().truncated);
+            }
+            // Ordinary names at the depth limit are still compared.
+            let r = XmlPlugin
+                .diff(&deep_xml(250, "section", 1), &deep_xml(250, "section", 2))
+                .unwrap();
+            assert_eq!(r.changes.len(), MAX_CHANGES);
+            assert_bounded(&r);
+        });
+    }
+
+    /// Card FILES-SAFE, FILES-2 (review): the changes of a result have a budget of bytes together, for
+    /// each plugin, also when the paths and the texts are under their own limits.
+    #[test]
+    fn a_result_has_a_budget_of_bytes() {
+        // Paths of almost 4 KiB, 1,001 times, and long values.
+        let name = "n".repeat(250);
+        let long = "\u{10400}".repeat(MAX_TEXT);
+        let doc = |v: u32| {
+            let inner = format!("<b v='{v}{long}'/>").repeat(400);
+            format!(
+                "{}{inner}{}",
+                format!("<{name}>").repeat(16),
+                format!("</{name}>").repeat(16)
+            )
+            .into_bytes()
+        };
+        let r = XmlPlugin.diff(&doc(1), &doc(2)).unwrap();
+        assert!(r.truncated && !r.changes.is_empty());
+        assert!(r.changes.len() < 400, "{}", r.changes.len());
+        assert_bounded(&r);
+        // Control characters take six bytes each in the body.
+        let json = |v: u32| {
+            let one = format!("\"{v}{}\",", "\\u0001".repeat(300));
+            format!("[{}0]", one.repeat(MAX_CHANGES)).into_bytes()
+        };
+        let r = JsonPlugin.diff(&json(1), &json(2)).unwrap();
+        assert!(r.truncated && !r.changes.is_empty());
+        assert_bounded(&r);
+        let text = |v: u32| {
+            let block = format!("{}\nkeep\n", format!("{v}\u{1} ").repeat(MAX_TEXT / 3));
+            block.repeat(700)
+        };
+        let r = text_diff(TextPlugin::ID, &text(1), &text(2));
+        assert!(r.truncated && !r.changes.is_empty());
+        assert_bounded(&r);
+    }
+
     /// Card FILES-SAFE, FILES-2: the size of an image is read from its header. The file holds no
     /// pixels, so a plugin that decodes first fails instead of answering `truncated`.
     #[test]
@@ -1304,6 +1482,9 @@ mod tests {
                     ),
                     "</r>",
                 ),
+                "xml-deep" => deep_xml(250, &"\u{10400}".repeat(256), v),
+                "xml-long-paths" => deep_xml(15, &"n".repeat(256), v),
+                "json-deep" => deep_json(120, &"\\u0001".repeat(256), v),
                 "text-lines" => (0..MAX_LINES as u32 / 2 - 1)
                     .map(|i| format!("{}\n", i.wrapping_mul(7919 + 2 * v) % 99_991))
                     .collect::<String>()
@@ -1324,12 +1505,14 @@ mod tests {
         let before = status_mib("VmRSS");
         let start = Instant::now();
         let r = plugin.diff(&old, &new).unwrap();
+        let (took, plugin) = (start.elapsed(), status_mib("VmHWM").saturating_sub(before));
+        let body = serde_json::to_vec(&r).unwrap().len();
         println!(
-            "{case}: {} bytes a side, {} MiB above the contents, {:?}, truncated {}",
+            "{case}: {} bytes a side, {plugin} MiB above the contents, {took:?}, truncated {}, body \
+             {body} bytes, {} MiB with the body",
             old.len(),
-            status_mib("VmHWM").saturating_sub(before),
-            start.elapsed(),
-            r.truncated
+            r.truncated,
+            status_mib("VmHWM").saturating_sub(before)
         );
     }
 }

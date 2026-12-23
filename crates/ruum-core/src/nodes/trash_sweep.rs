@@ -13,6 +13,10 @@
 //! never shortens a promise. The store checks both again with the root locked, and reads the plan
 //! there: a change of the plan that commits after this check comes after the purge.
 //!
+//! An item that went to the trash on its own, before the folder around it, has a period of its own,
+//! and it can be longer (the space had a larger plan then). The folder waits until the periods of all
+//! such items inside it are over: a purge takes everything below the root.
+//!
 //! Each root is purged in a transaction of its own by [`NodeStore::purge_expired`], as
 //! `purgeNode` does it, with the platform's system principal as actor and `reason: expired` in
 //! `node.purged`. A root that fails stays, is logged, and does not stop the others. Every replica

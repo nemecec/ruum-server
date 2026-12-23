@@ -1385,6 +1385,56 @@ async fn copy_node_holds_the_chunks_of_old_files(pool: PgPool) {
     );
 }
 
+/// Card FILES-SAFE, FILES-4 (Kimi's independent review): a restore locks the version that it restores.
+/// When the retention deletes that version first, the restore answers `404` and makes no version.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restore_of_a_version_that_goes_is_a_404(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let (node, first) = upload(
+        &*h.transfers(),
+        &owner,
+        new_file(h.docs(), "restore.txt", OnConflict::Fail),
+        b"first",
+    )
+    .await
+    .unwrap();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    h.transfers()
+        .put_content(&editor, node.id, Bytes::from_static(b"second"), None, None)
+        .await
+        .unwrap();
+    let head = h.head_of(node.id).await;
+    assert_ne!(head.0, Some(first.id));
+    // The retention, as `prune` does it, not yet committed.
+    let mut prune = crate::journal::postgres::begin_tenant(&pool, owner.tenant)
+        .await
+        .unwrap();
+    sqlx::query("delete from versions where tenant_id = $1 and id = $2")
+        .bind(owner.tenant.0)
+        .bind(first.id.0)
+        .execute(&mut *prune)
+        .await
+        .unwrap();
+    let (versions, ctx) = (h.versions(), owner.clone());
+    let restore = tokio::spawn(async move { versions.restore(&ctx, node.id, first.id).await });
+    let waits = "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock')";
+    let start = std::time::Instant::now();
+    while !sqlx::query_scalar::<_, bool>(waits)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "no wait");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    prune.commit().await.unwrap();
+    assert_eq!(code(restore.await.unwrap()), ErrorCode::NotFound);
+    assert_eq!(h.head_of(node.id).await, head);
+}
+
 /// Card PLAN-2, T-314: the commit of an upload waits while the limit lock of the tenant is held
 /// (a plan change or a counted write), and then checks the storage quota again under the plan
 /// written meanwhile: an upload admitted on a larger plan is refused at its commit when the
