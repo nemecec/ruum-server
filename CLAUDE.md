@@ -34,6 +34,9 @@ them. The working method is section 18.
   database, so parallel work does not clash.
 - The tenant isolation and permission suites in `crates/ruum-testkit` must pass for every endpoint.
 - Do not change acceptance tests to make them pass. If a test looks wrong, stop and say so.
+- `git push` runs the quick checks of CI on the pushed commit (`scripts/pre-push.sh`; once per clone:
+  `scripts/pre-push.sh --install`). Fix what it reports. `--no-verify` is only for
+  a check that is wrong itself; then say so in your report.
 
 ## Writing
 

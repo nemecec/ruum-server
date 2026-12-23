@@ -277,6 +277,70 @@ fn reached(v: Option<&Value>) -> bool {
     v.and_then(|v| v.get("reached")).and_then(Value::as_bool) == Some(true)
 }
 
+/// What a DNS row of the network case says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnsVerdict {
+    /// The name does not resolve inside, and it resolves in the control.
+    Holds,
+    /// The runner's Docker forwards no DNS, so a lookup that fails inside says nothing (T-351).
+    NotProven,
+    Fails,
+}
+
+/// NOT PROVEN is only the known fault of a CI runner: the lookup inside and the one of the
+/// control both end in EAI_AGAIN, while the host resolves the name. A name that resolves inside, a
+/// missing answer, a control network that was not made and any other error fail the row. The row
+/// with the engine's record of the app network still proves the internal flag then (T-261).
+/// With RUUM_REQUIRE_DNS_CONTROL=1 (ci.yml: the release branches `rel/`) such a row fails, so a
+/// release has a run that proved the DNS rows; `release.sh` runs it again once (T-283).
+fn dns_verdict(
+    inside: Option<&Value>,
+    control_made: bool,
+    control: Option<&Value>,
+    host_ok: bool,
+) -> DnsVerdict {
+    let again = |v: Option<&Value>| v.is_some() && !reached(v) && detail(v) == "EAI_AGAIN";
+    if inside.is_none() || reached(inside) || !control_made {
+        DnsVerdict::Fails
+    } else if reached(control) {
+        DnsVerdict::Holds
+    } else if again(inside) && again(control) && host_ok {
+        DnsVerdict::NotProven
+    } else {
+        DnsVerdict::Fails
+    }
+}
+
+#[test]
+fn a_dns_row_is_not_proven_only_when_the_runner_forwards_nothing() {
+    use DnsVerdict::{Fails, Holds, NotProven};
+    let up = json!({"reached": true, "detail": "93.184.215.14"});
+    let again = json!({"reached": false, "detail": "EAI_AGAIN"});
+    let other = json!({"reached": false, "detail": "ENOTFOUND"});
+    for (inside, made, control, host_ok, want) in [
+        (Some(&again), true, Some(&up), true, Holds),
+        (Some(&other), true, Some(&up), true, Holds),
+        (Some(&again), true, Some(&again), true, NotProven),
+        // A name that resolves inside always fails, whatever the control says.
+        (Some(&up), true, Some(&up), true, Fails),
+        (Some(&up), true, Some(&again), true, Fails),
+        // Anything else than the known fault fails too.
+        (None, true, Some(&up), true, Fails),
+        (None, true, Some(&again), true, Fails),
+        (Some(&again), false, None, true, Fails),
+        (Some(&again), true, None, true, Fails),
+        (Some(&again), true, Some(&other), true, Fails),
+        (Some(&other), true, Some(&again), true, Fails),
+        (Some(&again), true, Some(&again), false, Fails),
+    ] {
+        assert_eq!(
+            dns_verdict(inside, made, control, host_ok),
+            want,
+            "inside {inside:?}, network made {made}, control {control:?}, host {host_ok}"
+        );
+    }
+}
+
 fn detail(v: Option<&Value>) -> String {
     v.and_then(|v| v.get("detail"))
         .and_then(Value::as_str)
@@ -1411,9 +1475,8 @@ async fn network(c: &Ctx, r: &mut Report) {
     // The DNS control (backlog T-268): the same lookups from a container on a temporary network
     // in the state of an app network that is not internal (inhibit_ipv4, not internal). There,
     // Docker's embedded DNS forwards outside names, so the lookups must resolve. A DNS row passes
-    // only when this control resolves: a lookup inside that fails for another reason (a slow or
-    // failed forward on a runner) then fails the run and cannot pass for the internal flag. The
-    // host resolver is shown next to it.
+    // only when this control resolves. When the runner's Docker cannot forward at all, the row is
+    // a NOT PROVEN note (`dns_verdict`, backlog T-351). The host resolver is shown next to it.
     let open = format!(
         "r2a-open-{}",
         &uuid::Uuid::now_v7().simple().to_string()[24..]
@@ -1429,8 +1492,8 @@ async fn network(c: &Ctx, r: &mut Report) {
     ]);
     // A runner's embedded DNS can fail one forward (EAI_AGAIN, CI of main 7c4658b0, backlog
     // T-283), so the control asks again, up to DNS_CONTROL_TRIES times with a short wait, for
-    // the names that did not resolve. It still fails closed: a name that never resolves fails its
-    // row. The retry touches only the control, never the lookups inside the sandbox.
+    // the names that did not resolve. The retry touches only the control, never the lookups
+    // inside the sandbox.
     const DNS_CONTROL_TRIES: u32 = 4;
     let mut open_res: BTreeMap<String, Value> = BTreeMap::new();
     let mut dns_tries = 0;
@@ -1452,7 +1515,7 @@ async fn network(c: &Ctx, r: &mut Report) {
         }
     }
     let _ = docker(&["network", "rm", &open]);
-    let dns_ctl: Vec<(String, bool, String)> = dns
+    let dns_ctl: Vec<(String, DnsVerdict, String)> = dns
         .iter()
         .map(|d| {
             let v = open_res.get(&format!("DNS {d}"));
@@ -1467,7 +1530,12 @@ async fn network(c: &Ctx, r: &mut Report) {
                     if host_ok { "resolves" } else { "fails" }
                 ),
             };
-            (d.to_string(), open_made.is_ok() && reached(v), why)
+            let inside = res.get(&format!("DNS {d}"));
+            (
+                d.to_string(),
+                dns_verdict(inside, open_made.is_ok(), v, host_ok),
+                why,
+            )
         })
         .collect();
     let _ = docker(&["network", "rm", &plain]);
@@ -1520,12 +1588,32 @@ async fn network(c: &Ctx, r: &mut Report) {
             if meta_ctl { "answered" } else { "FAILED" }
         ),
     );
-    for (d, ok, why) in dns_ctl {
+    for (d, verdict, why) in dns_ctl {
         let v = res.get(&format!("DNS {d}"));
+        let why = format!("{}; control {why}", detail(v));
+        let strict = std::env::var("RUUM_REQUIRE_DNS_CONTROL").as_deref() == Ok("1");
+        if verdict == DnsVerdict::NotProven && !strict {
+            let why = if c.runtime == RuntimeKind::Runsc {
+                format!("{why}; expected under runsc, which does not reach Docker's DNS")
+            } else {
+                why
+            };
+            // A line of its own, so GitHub shows it on the run although the test passes.
+            if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                common::show(&format!(
+                    "::warning title=Sandbox DNS check not proven::DNS {d}: {why}"
+                ));
+            }
+            r.note(
+                format!("NOT PROVEN: network: DNS {d} does not resolve inside"),
+                why,
+            );
+            continue;
+        }
         r.check(
             format!("network: DNS {d} does not resolve inside (an internal network)"),
-            ok && v.is_some() && !reached(v),
-            format!("{}; control {why}", detail(v)),
+            verdict == DnsVerdict::Holds,
+            why,
         );
     }
     let s = res.get("self").cloned().unwrap_or(Value::Null);

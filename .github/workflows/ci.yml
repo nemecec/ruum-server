@@ -140,6 +140,9 @@ jobs:
           # tables, event triggers and type functions, which only a superuser can make.
           DBHOST_CHECK_CONTAINER: postgres-data
           RUUM_PG_DUMP: /usr/lib/postgresql/17/bin/pg_dump
+          # Card CI-1: on a release branch the DNS rows of the sandbox test must be proven; elsewhere
+          # a runner whose Docker forwards no DNS gives a warning (tests/sandbox.rs, dns_verdict).
+          RUUM_REQUIRE_DNS_CONTROL: ${{ startsWith(github.ref, 'refs/heads/rel/') && '1' || '0' }}
           # host_lookup_pg fails, not skips, when it cannot act as ruum_gateway (card G-1a).
           RUUM_REQUIRE_GATEWAY_ROLE: "1"
         run: |
@@ -403,7 +406,7 @@ jobs:
       # name, the sweep that removes only what an ended run left), offline with a fake ssh and docker.
       - name: Build server scripts
         run: |
-          shellcheck -x -S warning scripts/gen-all.sh scripts/buildbox/*.sh scripts/buildbox/tests/*.sh
+          shellcheck -x -S warning scripts/gen-all.sh scripts/pre-push.sh .githooks/pre-push scripts/buildbox/*.sh scripts/buildbox/tests/*.sh
           scripts/buildbox/tests/run.sh
       # Card OPS-7: every file that the Rust images' code reads with include_str!/include_bytes!
       # is copied by their Dockerfiles' build stages (run 27's main did not build its images),

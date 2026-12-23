@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# git runs this before a push (scripts/pre-push.sh --install). It gets the refs on stdin.
+exec "$(git rev-parse --show-toplevel)/scripts/pre-push.sh" --hook "$@"
