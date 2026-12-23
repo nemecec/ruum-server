@@ -14,6 +14,7 @@
 //!
 //! Arguments after these are ignored. Every message names a step or a rule, never a value.
 
+use ruum_supervisor::policies::Wait;
 use ruum_supervisor::protocol::{EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, TERMINATION_LOG};
 use ruum_supervisor::run::{self, Options, Source};
 use std::io::Write;
@@ -106,6 +107,13 @@ fn main() {
             };
             let mut opts = Options::new(source, PathBuf::from(token_file));
             opts.init = true;
+            // Kubernetes: nothing of the app before the network policies hold (card SBX-3).
+            if matches!(opts.source, Source::Http { .. }) {
+                match Wait::of_this_pod() {
+                    Ok(w) => opts.policies = Some(w),
+                    Err(e) => fail(&format!("the launch failed: {e}")),
+                }
+            }
             opts.termination_log = Some(PathBuf::from(TERMINATION_LOG));
             let launch = match run::load(&opts) {
                 Ok(l) => l,

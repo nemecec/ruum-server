@@ -2228,6 +2228,8 @@ mod node22_pipeline {
         started: Mutex<Vec<crate::runtime::InstanceId>>,
         stopped: Mutex<Vec<crate::runtime::InstanceId>>,
         stall: std::sync::atomic::AtomicBool,
+        /// Every instance shows as ended by the platform.
+        killed: std::sync::atomic::AtomicBool,
         /// What [`RuntimeDriver::narrows_egress`] answers.
         narrows: std::sync::atomic::AtomicBool,
         /// A start takes this long before it reaches the memory driver.
@@ -2244,6 +2246,11 @@ mod node22_pipeline {
             if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
                 st.state = InstanceState::Starting;
                 st.health = crate::runtime::Health::Unknown;
+            }
+            if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                st.state = InstanceState::Exited(crate::runtime::ExitStatus::of(
+                    crate::runtime::ExitReason::Killed,
+                ));
             }
             st
         }
@@ -2402,6 +2409,7 @@ mod node22_pipeline {
             started: Mutex::default(),
             stopped: Mutex::default(),
             stall: std::sync::atomic::AtomicBool::new(false),
+            killed: std::sync::atomic::AtomicBool::new(false),
             narrows: std::sync::atomic::AtomicBool::new(false),
             start_delay: Mutex::new(Duration::ZERO),
             status_delay: Mutex::new(Duration::ZERO),
@@ -2981,6 +2989,34 @@ mod node22_pipeline {
         );
         assert_eq!(w.live(app).await, None, "nothing went live");
         assert!(driver.left_running().is_empty());
+    }
+
+    /// Card SBX-3: an instance that the platform ended before its server was healthy (its network
+    /// policies did not hold in time) fails the start as the platform's, not as a crash.
+    #[tokio::test]
+    async fn an_end_by_the_platform_is_no_crash_of_the_start() {
+        let (w, driver, _) = node22_world_with(None, Node22Settings::default()).await;
+        let app = w.app("Ended by the platform").await;
+        let src = w
+            .folder(
+                "ended src",
+                &[("app.yaml", SERVER), ("server.js", SERVER_JS)],
+            )
+            .await;
+        let p = w.preview(app, src, None).await;
+        driver
+            .killed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = w.publish(&w.m(), app, p.id).await.unwrap_err();
+        let Error::Api(e) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            e.details.as_deref().and_then(|d| d.get("reason")),
+            Some(&serde_json::json!("not_running")),
+            "{e:?}"
+        );
+        assert_eq!(w.live(app).await, None, "nothing went live");
     }
 
     /// The cap of the start before a publish bounds a slow start request too (Kimi re-check of

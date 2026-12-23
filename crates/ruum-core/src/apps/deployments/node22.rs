@@ -58,8 +58,8 @@ use super::{StageError, not_ready};
 use crate::error::{ErrorCode, Result};
 use crate::ids::TenantId;
 use crate::runtime::{
-    BuildInput, Builder, EnvValue, EnvVar, Environment, HealthCheck, ImageRef, InstanceState,
-    Limits, OciDigest, Route, RuntimeDriver, RuntimeError, SecretValue, ServiceSpec,
+    BuildInput, Builder, EnvValue, EnvVar, Environment, ExitReason, HealthCheck, ImageRef,
+    InstanceState, Limits, OciDigest, Route, RuntimeDriver, RuntimeError, SecretValue, ServiceSpec,
     WorkloadIdentity, WorkloadKind, WorkloadSpec,
 };
 use serde_json::{Value, json};
@@ -810,6 +810,15 @@ pub(crate) async fn start_and_check(
                     "start",
                     "unhealthy",
                     format!("the health check of {path} failed"),
+                ));
+            }
+            // The platform's end (a sandbox whose network policies did not hold in time, card
+            // SBX-3, a lost node), not the server's: no exit code, and no word of a crash.
+            InstanceState::Exited(exit) if exit.reason == ExitReason::Killed => {
+                break Err(StageError::new(
+                    "start",
+                    "not_running",
+                    "the platform ended the instance before the server was healthy; try again",
                 ));
             }
             InstanceState::Exited(exit) => {
