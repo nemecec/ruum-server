@@ -111,8 +111,8 @@ impl Activity {
                     last,
                 });
             }
-            // A meter takes its entry under this lock, so an entry that only the map holds
-            // gets no more data.
+            // A meter takes its entry and gives it back under this lock, so an entry that only
+            // the map holds gets no more data, and `last` above was its newest.
             waits || Arc::strong_count(seen) > 1
         });
         out.sort_by_cached_key(|_| rand::random::<u64>());
@@ -167,6 +167,18 @@ impl Meter {
             all.entry(self.of.clone()).or_default().clone()
         });
         seen.last.fetch_max(self.activity.now(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Meter {
+    /// Gives the entry back under the lock of the map: [`Activity::waiting`] never drops an entry
+    /// whose last data it has not seen.
+    fn drop(&mut self) {
+        if self.seen.get().is_some() {
+            let all = self.activity.seen.lock();
+            drop(self.seen.take());
+            drop(all);
+        }
     }
 }
 
@@ -280,6 +292,26 @@ mod tests {
         a.taken(&w);
         assert!(a.waiting().is_empty());
         assert_eq!(a.tracked(), 0);
+    }
+
+    /// A connection that ends while a report is put together keeps its entry until that is done.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_data_of_a_closing_connection_is_reported() {
+        let a = Arc::new(Activity::default());
+        let of = app();
+        let m = a.meter(of.clone());
+        tokio::time::advance(REPORT_EVERY).await;
+        m.data();
+        a.taken(&a.waiting());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let all = a.seen.lock().unwrap();
+        m.data();
+        let closing = std::thread::spawn(move || drop(m));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(Arc::strong_count(&all[&of]), 2);
+        drop(all);
+        closing.join().unwrap();
+        assert_eq!(a.waiting().len(), 1);
     }
 
     /// A core that gives these answers to the reports, in order.
