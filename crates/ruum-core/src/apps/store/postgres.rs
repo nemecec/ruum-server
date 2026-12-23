@@ -2042,23 +2042,25 @@ impl AppStore for PgAppStore {
         tenant: TenantId,
         deployment: Uuid,
         environment: Environment,
+        instance: Uuid,
         active_for: std::time::Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        sqlx::query(
+        let done = sqlx::query(
             "update sandbox_slots set active_until = greatest(coalesce(active_until, now()), \
              now() + make_interval(secs => $4)), updated_at = now() \
              where tenant_id = $1 and deployment_id = $2 \
-             and environment = $3::text::app_environment",
+             and environment = $3::text::app_environment and instance_id = $5",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(environment.as_str())
         .bind(active_for.as_secs_f64())
+        .bind(instance)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     async fn mark_sandbox_idle(

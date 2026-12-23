@@ -9,8 +9,9 @@
 //! - **Bounded.** One item per deployment and [`REPORT_EVERY`], however many connections it has and
 //!   however much they move. A [`Meter`] counts nothing in the first [`REPORT_EVERY`] of its
 //!   connection: the request that opened it has just touched the app. So ordinary short requests
-//!   cost no item and no lock. An entry goes when its last connection ended and its data is
-//!   reported, or when that data is older than [`MAX_AGE`].
+//!   cost no item and no lock. An entry goes after its last connection ended, once its data is
+//!   reported or older than [`MAX_AGE`]; so there are never more of them than open connections and
+//!   those that just ended.
 //! - **What counts.** Bytes of a request's or an answer's body, and WebSocket data frames
 //!   ([`crate::proxy::FrameTracker`]), both ways. Not ping, pong and close frames, and not the
 //!   comments and empty lines of server-sent events ([`EventLines`]): heartbeats keep the
@@ -367,7 +368,14 @@ mod tests {
         assert_eq!(a.items(&a.waiting())[0].age_secs, MAX_ACTIVITY_AGE_SECS);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(a.waiting().is_empty());
+        // The open connection keeps its entry, and its next data is reported.
+        assert_eq!(a.tracked(), 1);
         m.data();
         assert_eq!(a.waiting().len(), 1);
+        // The core never answers: the entry goes with the age of its data.
+        drop(m);
+        tokio::time::advance(MAX_AGE + Duration::from_secs(1)).await;
+        assert!(a.waiting().is_empty());
+        assert_eq!(a.tracked(), 0);
     }
 }

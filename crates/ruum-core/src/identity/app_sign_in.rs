@@ -821,6 +821,10 @@ pub mod wire {
     /// the core ignores it.
     pub const MAX_ACTIVITY_AGE_SECS: u64 = 300;
 
+    /// How long the gateway waits for the answer to a [`GatewayActivityReport`], in seconds. The
+    /// core gives up earlier and answers `503`.
+    pub const ACTIVITY_TIMEOUT_SECS: u64 = 30;
+
     /// Data moved on an open connection (a WebSocket or a long body) of a sandbox deployment
     /// (card LR-2).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

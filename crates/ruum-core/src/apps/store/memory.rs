@@ -1394,18 +1394,21 @@ impl AppStore for MemoryAppStore {
         tenant: TenantId,
         deployment: Uuid,
         environment: Environment,
+        instance: Uuid,
         active_for: std::time::Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let until = std::time::Instant::now() + active_for;
         if let Some(slot) = self
             .st()
             .sandbox_slots
             .get_mut(&(tenant, deployment, environment))
+            && slot.instance == Some(instance)
         {
             slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
             slot.activity += 1;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn mark_sandbox_idle(

@@ -900,8 +900,8 @@ does.
   runs. So a new release, the trash and a cap stop an app however busy its connections are.
 - A report can reach any server replica. The shared slot names the instance, and the replica then keeps it
   in its own map, so its sweep sees it (also for the replacement before the database password ends).
-- When the core does not answer, the gateway sends the items again with the next report, until the data
-  is 5 minutes old. An app sleeps only after about 14 minutes of failures.
+- When the core does not answer, or cannot look at every item within 20 s, the gateway sends the items
+  again with the next report, in another order, until the data is 5 minutes old. An app sleeps only after about 14 minutes of failures.
 - An item holds the age of the data, not a time, so the clocks may differ.
 - The first minute of a connection is not reported: the request that opened it touched the app. So short
   requests cost nothing. An app sleeps at most about a minute later than 15 minutes after its last data

@@ -2690,9 +2690,11 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         Admission::Full { limit: 3 }
     );
     // A mark idle of a version that changed since (another replica woke it) keeps it.
-    s.mark_sandbox_active(a, deps[2], env, long + Duration::from_secs(5))
-        .await
-        .unwrap();
+    assert!(
+        s.mark_sandbox_active(a, deps[2], env, c.pending, long + Duration::from_secs(5))
+            .await
+            .unwrap()
+    );
     s.mark_sandbox_idle(a, deps[2], env, c.pending, seen)
         .await
         .unwrap();
@@ -2712,7 +2714,14 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         .unwrap();
     assert_eq!(admit(deps[3], 3).await.unwrap(), Admission::Admitted);
     // A request moves an instance's time on (here: back to counting).
-    s.mark_sandbox_active(a, deps[2], env, long).await.unwrap();
+    // Another instance than the slot's does not (card LR-2).
+    let mark = |of: TenantId, instance| s.mark_sandbox_active(of, deps[2], env, instance, long);
+    let running = async || s.sandbox_slot(a, deps[2], env).await.unwrap().unwrap();
+    assert!(!mark(a, Uuid::now_v7()).await.unwrap());
+    assert!(!mark(TenantId::new(), c.pending).await.unwrap());
+    assert_eq!(running().await.activity, None);
+    assert!(mark(a, c.pending).await.unwrap());
+    assert!(running().await.activity.is_some());
     assert_eq!(
         s.admit_sandbox(a, Uuid::now_v7(), env, 4, long)
             .await
@@ -2725,6 +2734,7 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         s.clear_sandbox_instance(a, deps[2], env, c.pending)
             .await
             .unwrap()
+            && !mark(a, c.pending).await.unwrap()
     );
     let c2 = SlotClaim {
         pending: Uuid::now_v7(),

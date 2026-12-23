@@ -1696,14 +1696,17 @@ pub trait AppStore: Send + Sync {
     ) -> Result<Admission>;
 
     /// Moves the slot's `active_until` to `active_for` from now (never earlier): its instance
-    /// serves requests. Nothing when the slot does not exist.
+    /// `instance` is in use. False, and nothing changes, when the slot does not name that
+    /// instance (any more): a place is never held for one that was cleared or replaced since the
+    /// caller looked (card LR-2).
     async fn mark_sandbox_active(
         &self,
         tenant: TenantId,
         deployment: Uuid,
         environment: Environment,
+        instance: Uuid,
         active_for: std::time::Duration,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// The slot's instance `instance` scaled to zero, stopped or ended: it no longer counts as
     /// running. Only when the slot still names that instance and its running time is still the
