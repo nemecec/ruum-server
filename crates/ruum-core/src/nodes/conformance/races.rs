@@ -257,6 +257,12 @@ async fn postgres_a_purge_spares_a_restored_item(pool: PgPool) {
     a_purge_spares_a_restored_item(w, gate, s, true).await;
 }
 
+/// Another server on the same database and engine. The changes of one server take turns in memory
+/// (`TreeTurns`); only two servers show what the lock in the database does.
+fn other_server(pool: &PgPool, gate: &Arc<Gate>) -> Arc<dyn NodeStore> {
+    Arc::new(postgres::PgNodeStore::new(pool.clone(), gate.clone()))
+}
+
 /// Runs two changes that both wait at their first lock (the publication lock), so their checks
 /// are done, and lets them go together.
 async fn together<A, B>(
@@ -289,18 +295,19 @@ where
 /// folders still hang below the root.
 #[sqlx::test(migrations = "../../migrations")]
 async fn crossed_moves_make_no_loop(pool: PgPool) {
-    let (w, _, s) = postgres_world(&pool).await;
+    let (w, gate, s) = postgres_world(&pool).await;
+    let s2 = other_server(&pool, &gate);
     let m = w.user(w.member);
     for round in 0..4 {
         let a = make(&s, &m, folder(w.root, &format!("A{round}"))).await;
         let a1 = make(&s, &m, folder(a, "a1")).await;
         let b = make(&s, &m, folder(w.root, &format!("B{round}"))).await;
         let b1 = make(&s, &m, folder(b, "b1")).await;
-        let go = |node: NodeId, parent: NodeId| {
+        let go = |s: &Arc<dyn NodeStore>, node: NodeId, parent: NodeId| {
             let (s, m) = (s.clone(), m.clone());
             async move { code(s.move_node(&m, node, to(parent, None)).await) }
         };
-        let (x, y) = together(&pool, w.a, go(a, b1), go(b, a1)).await;
+        let (x, y) = together(&pool, w.a, go(&s, a, b1), go(&s2, b, a1)).await;
         assert!(
             matches!((x, y), ("ok", "422") | ("422", "ok")),
             "round {round}: {x} and {y}"
@@ -315,7 +322,8 @@ async fn crossed_moves_make_no_loop(pool: PgPool) {
 /// once. The access of the folder's viewers to the target ends.
 #[sqlx::test(migrations = "../../migrations")]
 async fn twin_links_trashed_at_once_end_the_access(pool: PgPool) {
-    let (w, _, s) = postgres_world(&pool).await;
+    let (w, gate, s) = postgres_world(&pool).await;
+    let s2 = other_server(&pool, &gate);
     let m = w.user(w.member);
     for round in 0..10 {
         let album = make(&s, &m, folder(w.root, &format!("Album{round}"))).await;
@@ -324,11 +332,11 @@ async fn twin_links_trashed_at_once_end_the_access(pool: PgPool) {
         let one = make(&s, &m, link(album, "one", LinkKind::Member, target)).await;
         let two = make(&s, &m, link(album, "two", LinkKind::Member, target)).await;
         assert!(w.sees(w.guest, target).await);
-        let go = |node: NodeId| {
+        let go = |s: &Arc<dyn NodeStore>, node: NodeId| {
             let (s, m) = (s.clone(), m.clone());
             async move { code(s.trash(&m, node, None).await) }
         };
-        let done = together(&pool, w.a, go(one), go(two)).await;
+        let done = together(&pool, w.a, go(&s, one), go(&s2, two)).await;
         assert_eq!(done, ("ok", "ok"), "round {round}");
         assert!(tuples_of(&w, target, "collection").await.is_empty());
         assert!(!w.sees(w.guest, target).await);
@@ -338,7 +346,8 @@ async fn twin_links_trashed_at_once_end_the_access(pool: PgPool) {
 /// Backlog T-211: a rename inside a folder and the trash of that folder do not deadlock.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_rename_move_and_a_trash_of_the_parent_do_not_deadlock(pool: PgPool) {
-    let (w, _, s) = postgres_world(&pool).await;
+    let (w, gate, s) = postgres_world(&pool).await;
+    let s2 = other_server(&pool, &gate);
     let m = w.user(w.member);
     for round in 0..4 {
         let parent = make(&s, &m, folder(w.root, &format!("P{round}"))).await;
@@ -348,7 +357,7 @@ async fn a_rename_move_and_a_trash_of_the_parent_do_not_deadlock(pool: PgPool) {
             async move { s.move_node(&m, child, to(parent, Some("new"))).await }
         };
         let trash = {
-            let (s, m) = (s.clone(), m.clone());
+            let (s, m) = (s2.clone(), m.clone());
             async move { s.trash(&m, parent, None).await }
         };
         let (moved, trashed) = together(&pool, w.a, mv, trash).await;
