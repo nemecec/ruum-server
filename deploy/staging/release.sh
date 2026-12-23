@@ -680,6 +680,10 @@ done
 if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
   echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
 fi
+# The settings of the visitor check (card APP-ENV): a sandbox that another release started may not have
+# them. That proves nothing about this release, so say it.
+unproven="$(grep -E '^BLOCKED the settings of the visitor check' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$unproven" ]] || printf 'WARNING: %s\n' "$unproven" >&2
 # The internet of apps (card EGRESS-1): the release says when it is off. On, it needs every proof
 # but one: the test app needs an npm dependency, so it can be built only after the first release
 # with the internet on. Until STG_SMOKE_EGRESS_HOST names it, the release goes on and says so.
