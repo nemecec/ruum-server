@@ -3784,6 +3784,8 @@ async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
         ("LD_PRELOAD", "/app/evil.so"),
         ("LD_LIBRARY_PATH", "/app/lib"),
         ("PATH", "/app/bin:/bin"),
+        ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
+        ("KUBERNETES_SERVICE_PORT", "1"),
         ("MODE", "plain"),
     ] {
         spec.env.push(EnvVar::plain(k, v));
@@ -3810,6 +3812,16 @@ async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
         Some("/app/lib")
     );
     assert_eq!(env.get("PATH").map(String::as_str), Some("/app/bin:/bin"));
+    // Card SBX-3: the supervisor tests the network policies with the kubelet's address of the
+    // Kubernetes API, so an app's own values of it reach only the app.
+    assert_eq!(
+        env.get("KUBERNETES_SERVICE_HOST").map(String::as_str),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        env.get("KUBERNETES_SERVICE_PORT").map(String::as_str),
+        Some("1")
+    );
     assert!(!env.contains_key("MODE"), "a plain value stays in the pod");
     let pod = w.fake.pod(NS, &pod_n).unwrap();
     let names: Vec<String> = pod["spec"]["containers"][0]["env"]
@@ -3821,6 +3833,10 @@ async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
     assert!(names.iter().any(|n| n == "MODE"), "{names:?}");
     assert!(
         !names.iter().any(|n| n == "PATH" || n.starts_with("LD_")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("KUBERNETES_")),
         "{names:?}"
     );
 }

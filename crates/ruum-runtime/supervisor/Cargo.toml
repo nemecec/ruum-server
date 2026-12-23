@@ -31,6 +31,11 @@ socket2.workspace = true
 [lib]
 path = "src/lib.rs"
 
+# It is its own supervisor process (`exec` is one of its commands), so it has its own `main`.
+[[test]]
+name = "wait_signals"
+harness = false
+
 [[bin]]
 name = "ruum-supervisor"
 path = "src/main.rs"

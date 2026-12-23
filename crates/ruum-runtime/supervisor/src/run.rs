@@ -424,7 +424,7 @@ fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
 static APP: AtomicI32 = AtomicI32::new(0);
 
 /// The signals the supervisor forwards to the app.
-fn forwarded() -> SigSet {
+pub(crate) fn forwarded() -> SigSet {
     let mut s = SigSet::empty();
     for sig in [
         Signal::SIGTERM,

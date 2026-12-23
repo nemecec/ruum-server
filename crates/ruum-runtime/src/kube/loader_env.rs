@@ -4,7 +4,7 @@
 //! SBX-2): the new run's pod is then as the pod of a new instance. The pod of a run that goes on
 //! stays as it was made: its record is not touched before the next wake. Servers of the release
 //! before read a moved record as one whose values are secret, so a rolling update and a rollback
-//! work.
+//! work. The same holds for the address of the Kubernetes API in a manifest's `env` (card SBX-3).
 
 use super::{Inner, KubeDriver, check_record_size, object_name, pod, seal};
 use pod::Record;
