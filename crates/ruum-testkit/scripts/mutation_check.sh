@@ -86,6 +86,9 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # goes to databases-query (both run `databases::query`) and reports to issues; apps-heal,
 # runtime-api and telemetry-scrub are new. **A card that adds more than about 10 mutations with a
 # new prefix gives them a shard here.**
+# Times of run 51329062752 (2026-12-23, run 45, whole jobs): core was still busy after 4 h 20 min with 97
+# mutations, because TREE-1 brought 34 for the permission outbox, and rest took 3 h 42 min. So
+# authz is a shard of its own, and nodes and tenants go from rest to core. The others took 2 h 50 min at most.
 shards="
 databases=databases
 databases-query=databases-query public
@@ -98,7 +101,8 @@ runtime=runtime
 runtime-api=runtime-api runtime-internal runtime-held
 telemetry=telemetry
 telemetry-scrub=telemetry-scrub telemetry-matcher telemetry-classes
-core=privacy feed authz agents email csrf
+core=privacy feed agents email csrf nodes tenants
+authz=authz
 issues=issues templates publication providers reports
 usage=usage jobs
 rest=
