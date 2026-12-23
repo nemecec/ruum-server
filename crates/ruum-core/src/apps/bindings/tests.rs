@@ -3034,9 +3034,15 @@ async fn a_release_whose_record_was_taken_writes_nothing_more() {
         assert_eq!(e.http_status(), 409, "{e:?}");
         assert_eq!(live_of(&w, app).await, Some(live));
         assert!(w.sees(app.0, w.docs).await, "it ended a grant");
-        // The other server's record is not the release's to end.
-        let left = store.release_runs(10).await.unwrap().len();
-        assert_eq!(left, usize::from(!trash));
+        // The other server's record is not the release's to end. Without one, the release asks for a
+        // repair, because its last write (role flags, secret options) may be too late.
+        let left = store.release_runs(10).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].regrant_live.is_none(), trash);
+        assert_ne!(left[0].fence(), run.fence());
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+        assert!(w.sees(app.0, w.docs).await);
     }
 }
 

@@ -781,8 +781,11 @@ not give the access any more. The record also stays until that issue is written.
 The live switch is a lock on a database connection, and a release does not see it when that connection
 breaks. So a record has an owner (`owner_id`): the release first, then the sweep that takes it over. The
 grants, the revocations and the switch of a release check in their own transaction that the record is
-still theirs. A release that lost its switch then writes nothing more after a sweep or the trash
-(`409`).
+still theirs, and a newer release takes the older records of its app. A release that lost its switch then
+writes nothing more after a sweep, a newer release or the trash (`409`). Migrations, role flags and
+secret options are not in one transaction with the record. So a release looks at the record before each
+database, and one that lost it restores no database (the live app went on writing) and repairs nothing:
+it leaves a new record, and the sweeper puts the app right.
 
 The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every
 minute, for at most 2 hours; provisional). A server that cannot renew the lease stops the stages
@@ -856,7 +859,7 @@ The `502` page of an instance that the platform stopped, or could not start, wak
 counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request that finds no instance
 at a remembered address (after its second try, or at once when it has a body) is counted only when the
 core still names that address or answers `crashed` or `not_running`. An address from the core that
-is malformed is not counted. The `5xx` rule needs at least 5 visitors with a server error,
+is malformed is not counted, and neither is a failure that the core gives no answer about. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the

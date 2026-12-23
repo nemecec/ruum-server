@@ -4584,7 +4584,21 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
         (Some(d3), run(d1).migrations)
     );
     assert_eq!(r.targets, run(d1).targets);
-    assert_eq!(r.fence(), RunFence::of_release(d1));
+    // A newer release took the older records, and is the owner of its own.
+    assert_ne!(r.fence(), RunFence::of_release(d1));
+    let newest = s.release_run(a, d3).await.unwrap().unwrap();
+    assert_eq!(newest.fence(), RunFence::of_release(d3));
+    // A repair is asked for once, and takes nothing from anybody.
+    s.request_release_repair(&ca, run(d1)).await.unwrap();
+    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(r.clone()));
+    let d4 = Uuid::now_v7();
+    s.request_release_repair(&ca, run(d4)).await.unwrap();
+    let asked = s.release_run(a, d4).await.unwrap().unwrap();
+    assert_ne!(asked.fence(), RunFence::of_release(d4));
+    assert_eq!(s.release_run(a, d3).await.unwrap(), Some(newest));
+    assert!(s.end_release_run(a, n, Some(asked.fence())).await.unwrap());
+    assert!(!s.end_release_run(a, n, Some(asked.fence())).await.unwrap());
+    let second = s.release_run(a, d2).await.unwrap().unwrap().fence();
     assert_eq!(
         s.release_run(a, d2).await.unwrap().unwrap().regrant_live,
         None
@@ -4592,9 +4606,7 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     assert_eq!(s.release_run(b, d1).await.unwrap(), None);
     s.end_release_run(b, n, None).await.unwrap();
     assert_eq!(mine().await.len(), 3, "another tenant ends nothing");
-    s.end_release_run(a, n, Some(RunFence::of_release(d2)))
-        .await
-        .unwrap();
+    assert!(s.end_release_run(a, n, Some(second)).await.unwrap());
     assert_eq!(mine().await, [d1, d3]);
     // A sweep takes a record over: the release that made it ends nothing and writes nothing.
     assert_eq!(s.take_release_run(b, d1).await.unwrap(), None);

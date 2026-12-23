@@ -800,6 +800,47 @@ async fn a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_faul
     }
 }
 
+/// RELIABILITY-6 (Kimi r7, 4): no sandbox directory is the platform's fault.
+#[tokio::test]
+async fn a_gateway_without_a_sandbox_directory_blames_no_app() {
+    use ruum_gateway::sandbox::NoSandboxes;
+    let q = UpstreamQuery {
+        tenant_id: ruum_core::TenantId::new(),
+        app_id: ruum_core::NodeId::new(),
+        deployment_id: Uuid::now_v7(),
+        environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+    };
+    assert!(NoSandboxes.upstream_told(&q).await.unwrap().platform_fault);
+}
+
+/// RELIABILITY-6 (Kimi r7, 5): the core does not answer the question whose fault it is. Nobody
+/// knows, so the app is not blamed.
+#[tokio::test]
+async fn no_answer_of_the_core_blames_no_app() {
+    use ruum_gateway::sandbox::SandboxHold;
+    struct Silent(bool);
+    #[async_trait]
+    impl Sandboxes for Silent {
+        async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+            if self.0 {
+                std::future::pending::<()>().await;
+            }
+            Err(ruum_gateway::core_api::CoreError("no core".into()))
+        }
+    }
+    for hangs in [true, false] {
+        let hold = SandboxHold::new(Arc::new(Silent(hangs)), HoldConfig::default());
+        let q = UpstreamQuery {
+            tenant_id: ruum_core::TenantId::new(),
+            app_id: ruum_core::NodeId::new(),
+            deployment_id: Uuid::now_v7(),
+            environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+        };
+        let now = tokio::time::Instant::now();
+        assert!(hold.taken_away(&q, "http://127.0.0.1:9", now).await);
+    }
+}
+
 /// RELIABILITY-6 (Kimi r6, 5): an address of the core that is none is the core's mistake.
 #[tokio::test]
 async fn a_malformed_address_of_the_core_does_not_count() {

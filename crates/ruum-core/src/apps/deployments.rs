@@ -1540,6 +1540,8 @@ impl AppService {
         };
         let mut auto = auto;
         let mut held = None;
+        // Set before the record of the release is written.
+        let mut begun: Option<Vec<store::RunMigration>> = None;
         let mut renewal = None;
         let mut migration_rollbacks = Vec::new();
         // An automatic release has a time limit up to its final write (Kimi round 13, finding
@@ -1616,7 +1618,8 @@ impl AppService {
                             name: name.clone(),
                         })
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                begun = Some(migrations.clone());
                 self.deps
                     .store
                     .begin_release_run(
@@ -1754,7 +1757,7 @@ impl AppService {
                     .run_live_migrations(
                         ctx,
                         app.node_id,
-                        id,
+                        run,
                         &planned,
                         &planned_migrations,
                         decided,
@@ -1865,7 +1868,10 @@ impl AppService {
                 // an earlier one that was cut off may still have migrations to tell about, and
                 // the sweeper gives nothing back for it now.
                 if synced.is_ok() {
-                    self.end_release_run(ctx.tenant, app.node_id, run).await;
+                    self.end_release_run(ctx, app.node_id, run).await;
+                } else if let Ok(false) = self.owns_release_run(ctx.tenant, run).await {
+                    self.leave_to_the_sweeper(ctx, app.node_id, Uuid::now_v7(), Vec::new())
+                        .await;
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
                 // may make the app public and a person made the deployment and wrote its
@@ -1905,6 +1911,23 @@ impl AppService {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the claim of an automatic rollback watch could not be handed back");
                 }
+                // Another server took this release over, or a newer one came (card PUBLISH-2): the
+                // app serves and writes since, so no database goes back and nothing is repaired
+                // here. Also when nobody can tell: then the record is still there.
+                let recorded = begun.is_some();
+                if let Some(migrations) = begun {
+                    let mine = self.owns_release_run(ctx.tenant, run).await;
+                    if !matches!(mine, Ok(true)) {
+                        self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
+                            .await;
+                        if index.is_some()
+                            && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
+                        {
+                            tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
+                        }
+                        return Err(e);
+                    }
+                }
                 // Restore the live databases whose migrations ran before this release failed
                 // (the hooks, the release write): the answer tells how (`details.rollback`).
                 let report = self
@@ -1936,13 +1959,16 @@ impl AppService {
                 }
                 // The live grants that this release ended come back, as after a cut. When that
                 // fails, the record stays too.
-                if repaired && let Err(r) = self.give_back_after_failure(ctx.tenant, run).await {
+                if repaired
+                    && recorded
+                    && let Err(r) = self.give_back_after_failure(ctx.tenant, run).await
+                {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the live grants that a failed release ended could not be given back; the sweeper tries again");
                     repaired = false;
                 }
-                if repaired {
-                    self.end_release_run(ctx.tenant, app.node_id, run).await;
+                if repaired && recorded {
+                    self.end_release_run(ctx, app.node_id, run).await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
@@ -1955,16 +1981,23 @@ impl AppService {
         }
     }
 
-    /// Ends the record of a release. A record that stays by a failure costs one needless repair.
-    async fn end_release_run(&self, tenant: TenantId, app: NodeId, run: store::RunFence) {
-        if let Err(e) = self
+    /// Ends the record of a release after its last write. When it is not the release's own any more,
+    /// the sweeper looks at the app again. A record that stays by a failure costs one needless
+    /// repair.
+    async fn end_release_run(&self, ctx: &Context, app: NodeId, run: store::RunFence) {
+        let ended = self
             .deps
             .store
-            .end_release_run(tenant, app, Some(run))
-            .await
-        {
-            tracing::warn!(%tenant, %app, error = %e,
-                "could not end the record of a release; the sweeper will");
+            .end_release_run(ctx.tenant, app, Some(run))
+            .await;
+        match ended {
+            Ok(true) => {}
+            Ok(false) => {
+                self.leave_to_the_sweeper(ctx, app, Uuid::now_v7(), Vec::new())
+                    .await;
+            }
+            Err(e) => tracing::warn!(tenant = %ctx.tenant, %app, error = %e,
+                "could not end the record of a release; the sweeper will"),
         }
     }
 

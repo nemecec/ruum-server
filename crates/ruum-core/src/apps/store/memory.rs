@@ -119,6 +119,27 @@ impl MemoryAppStore {
 }
 
 impl Inner {
+    fn insert_release_run(&mut self, ctx: &Context, run: NewReleaseRun, owner: Uuid) -> Result<()> {
+        if !self.apps.contains_key(&(ctx.tenant, run.app_node_id)) {
+            return Err(Error::not_found("app"));
+        }
+        self.release_runs.insert(
+            (ctx.tenant, run.deployment_id),
+            ReleaseRun {
+                tenant_id: ctx.tenant,
+                app_node_id: run.app_node_id,
+                deployment_id: run.deployment_id,
+                actor: ctx.actor,
+                regrant_live: run.regrant_live,
+                migrations: run.migrations,
+                targets: run.targets,
+                owner,
+                started_at: crate::now(),
+            },
+        );
+        Ok(())
+    }
+
     /// Whether `fence` (if any) holds ([`RunFence`]).
     fn holds(&self, tenant: TenantId, fence: Option<RunFence>) -> Result<()> {
         let Some(f) = fence else {
@@ -2145,24 +2166,24 @@ impl AppStore for MemoryAppStore {
 
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
         let mut st = self.st();
-        if !st.apps.contains_key(&(ctx.tenant, run.app_node_id)) {
-            return Err(Error::not_found("app"));
+        for r in st.release_runs.values_mut() {
+            if (r.tenant_id, r.app_node_id) == (ctx.tenant, run.app_node_id) {
+                r.owner = Uuid::now_v7();
+            }
         }
-        st.release_runs.insert(
-            (ctx.tenant, run.deployment_id),
-            ReleaseRun {
-                tenant_id: ctx.tenant,
-                app_node_id: run.app_node_id,
-                deployment_id: run.deployment_id,
-                actor: ctx.actor,
-                regrant_live: run.regrant_live,
-                migrations: run.migrations,
-                targets: run.targets,
-                owner: run.deployment_id,
-                started_at: crate::now(),
-            },
-        );
-        Ok(())
+        let owner = run.deployment_id;
+        st.insert_release_run(ctx, run, owner)
+    }
+
+    async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        let mut st = self.st();
+        if st
+            .release_runs
+            .contains_key(&(ctx.tenant, run.deployment_id))
+        {
+            return Ok(());
+        }
+        st.insert_release_run(ctx, run, Uuid::now_v7())
     }
 
     async fn end_release_run(
@@ -2170,11 +2191,13 @@ impl AppStore for MemoryAppStore {
         tenant: TenantId,
         app: NodeId,
         run: Option<RunFence>,
-    ) -> Result<()> {
-        self.st().release_runs.retain(|(t, _), r| {
+    ) -> Result<bool> {
+        let mut st = self.st();
+        let before = st.release_runs.len();
+        st.release_runs.retain(|(t, _), r| {
             !(*t == tenant && r.app_node_id == app && run.is_none_or(|x| x == r.fence()))
         });
-        Ok(())
+        Ok(st.release_runs.len() < before)
     }
 
     async fn take_release_run(

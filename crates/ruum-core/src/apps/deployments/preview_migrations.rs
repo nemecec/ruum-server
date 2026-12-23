@@ -112,7 +112,7 @@ use super::super::AppService;
 use super::super::approvals::{ApprovedMigrations, ClassItem, confirmed_by_publisher};
 use super::super::archive::{self, Limits, Unpacked};
 use super::super::bindings::{Resolved, ResolvedKind};
-use super::super::store::{BindingKind, BindingRow, DeploymentRow};
+use super::super::store::{BindingKind, BindingRow, DeploymentRow, RunFence, release_run_lost};
 use super::normal_archive_path;
 use super::stages::StageError;
 use crate::actor::Context;
@@ -1146,7 +1146,7 @@ impl AppService {
         &self,
         ctx: &Context,
         app: NodeId,
-        deployment: Uuid,
+        run: RunFence,
         resolved: &[Resolved],
         migrations: &[PlannedMigration],
         approved: Option<&ApprovedMigrations>,
@@ -1157,6 +1157,7 @@ impl AppService {
             return Ok(LiveMigrationsRun::default());
         }
         let is_user = ctx.actor.is_user();
+        let deployment = run.deployment;
         let targets = self
             .live_migration_targets(ctx, migrations, resolved)
             .await
@@ -1177,6 +1178,11 @@ impl AppService {
         let none = std::collections::HashSet::new();
 
         for (live_db, list) in targets {
+            // Another server may have taken this release over since the last batch (card
+            // PUBLISH-2): it told about the migrations that ran by then.
+            if !self.owns_release_run(ctx.tenant, run).await? {
+                return Err(release_run_lost());
+            }
             let batch: Vec<PublishMigration> = list
                 .iter()
                 .map(|m| PublishMigration {
@@ -1241,6 +1247,11 @@ impl AppService {
                     }
                 }
                 Err(batch_err) => {
+                    // A database that finished before is not restored any more once another server
+                    // took over: the live app goes on writing to it.
+                    if !rollbacks.is_empty() && !self.owns_release_run(ctx.tenant, run).await? {
+                        return Err(release_run_lost());
+                    }
                     // The failing database first (its batch restored itself), then the
                     // databases that finished, newest first.
                     let mut report: Vec<Value> = batch_err

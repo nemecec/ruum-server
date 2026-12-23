@@ -87,6 +87,10 @@ pub trait Sandboxes: Send + Sync {
     }
 }
 
+/// The least time that the core has for the question of [`SandboxHold::taken_away`]: a request that
+/// was held for long has none left.
+const RECHECK_MIN: Duration = Duration::from_secs(1);
+
 /// No sandbox directory: every deployment is `not_running` (the gateway built without one).
 pub struct NoSandboxes;
 
@@ -94,6 +98,14 @@ pub struct NoSandboxes;
 impl Sandboxes for NoSandboxes {
     async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
         Ok(UpstreamAnswer::NotRunning)
+    }
+
+    /// No directory is no fault of the app.
+    async fn upstream_told(&self, _: &UpstreamQuery) -> CoreResult<UpstreamTold> {
+        Ok(UpstreamTold {
+            answer: UpstreamAnswer::NotRunning,
+            platform_fault: true,
+        })
     }
 }
 
@@ -548,9 +560,10 @@ impl SandboxHold {
 
     /// Whether the platform took the instance at `url` away (card PUBLISH-2, RELIABILITY-6),
     /// after that address took no connection: the core says so, or names no instance or another
-    /// one. An instance that is still there but does not listen, one that the app ended itself and
-    /// that waits for its restart (`crashed`), and no answer by `deadline` are not: they count as
-    /// before. A crash that the core replaced already is counted by the watcher itself, from the
+    /// one. An instance that is still there but does not listen, and one that the app ended itself
+    /// and that waits for its restart (`crashed`), are not: they count as before. Without an
+    /// answer of the core nobody knows, and the app is not blamed. The core has until `deadline`,
+    /// but [`RECHECK_MIN`] at least. A crash that the core replaced already is counted by the watcher itself, from the
     /// record of the crash (card SANDBOX-2).
     pub async fn taken_away(
         &self,
@@ -558,6 +571,7 @@ impl SandboxHold {
         url: &str,
         deadline: tokio::time::Instant,
     ) -> bool {
+        let deadline = deadline.max(tokio::time::Instant::now() + RECHECK_MIN);
         match tokio::time::timeout_at(deadline, self.inner.upstream_told(q)).await {
             Ok(Ok(told)) => {
                 told.platform_fault
@@ -569,7 +583,7 @@ impl SandboxHold {
                         UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => false,
                     }
             }
-            _ => false,
+            _ => true,
         }
     }
 

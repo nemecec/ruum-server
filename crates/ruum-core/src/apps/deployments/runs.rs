@@ -29,7 +29,11 @@
 //! The live switch is a lock on a connection of its own, and a release does not notice when that
 //! connection breaks. So the sweeper first takes the record over, and the trash deletes it, and
 //! the writes of a release (its grants, its revocations and the switch itself) check in their
-//! own transaction that the record is still theirs ([`RunFence`]).
+//! own transaction that the record is still theirs ([`RunFence`]). A newer release takes the older
+//! records of its app the same way. Role flags, secret options and migrations are not in a
+//! transaction with the record. So a release checks it before each database, and one that
+//! lost its record restores no database and repairs nothing: it leaves a new record, and the
+//! sweeper puts the app right after the last write.
 //!
 //! The live grants of a release that did not go live are given back only when the version that was
 //! live when it began still is, and had all its grants then. Grants that had ended before (a
@@ -56,7 +60,7 @@ use super::super::AppService;
 use super::super::bindings::{app_ctx, refuse_not_ready};
 use super::super::image_gc::BUILD_DRAIN;
 use super::super::store::{
-    AppStore, ExpiredPreview, PREVIEW_LEASE, ReleaseRun, RunFence, RunMigration,
+    AppStore, ExpiredPreview, NewReleaseRun, PREVIEW_LEASE, ReleaseRun, RunFence, RunMigration,
 };
 use super::stages;
 use crate::actor::Context;
@@ -324,7 +328,7 @@ impl AppService {
                 continue;
             }
             match store.end_release_run(tenant, app, Some(run.fence())).await {
-                Ok(()) => done += 1,
+                Ok(_) => done += 1,
                 Err(e) => tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
                     "could not end the record of a repaired release; the next round tries again"),
             }
@@ -347,9 +351,42 @@ impl AppService {
         self.give_back_live_grants(run).await
     }
 
+    /// Whether the record of a release is still its own. An error counts as an answer that nobody
+    /// has: the caller then changes nothing and leaves the record to the sweeper.
+    pub(super) async fn owns_release_run(&self, tenant: TenantId, run: RunFence) -> Result<bool> {
+        let row = self.deps.store.release_run(tenant, run.deployment).await?;
+        Ok(row.is_some_and(|r| r.fence() == run))
+    }
+
+    /// The end of a release that lost its record while it ran: another server took it over, or the
+    /// trash or a newer release came. It repairs nothing itself, because the app may have a
+    /// newer version by now. What it wrote without a check of the record (role flags and secret
+    /// options) may be the last write, so a new record asks the sweeper to put the app right.
+    /// `migrations`: what the release was about to run, unless it went live.
+    pub(super) async fn leave_to_the_sweeper(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Uuid,
+        migrations: Vec<RunMigration>,
+    ) {
+        tracing::warn!(target: "ruum::apps", tenant = %ctx.tenant, %app, %deployment,
+            "a release lost its record while it ran; the sweeper puts its app right");
+        let run = NewReleaseRun {
+            app_node_id: app,
+            deployment_id: deployment,
+            regrant_live: None,
+            migrations,
+            targets: Default::default(),
+        };
+        if let Err(e) = self.deps.store.request_release_repair(ctx, run).await {
+            tracing::error!(target: "ruum::apps", tenant = %ctx.tenant, %app, %deployment, error = %e,
+                "could not ask for the repair of an app after a release lost its record");
+        }
+    }
+
     /// Gives back the live grants that a release ended before it failed: the version that was live
-    /// still is, and needs them. The caller holds the live switch. Nothing to do without a
-    /// record: the release changed nothing.
+    /// still is, and needs them. The caller holds the live switch.
     pub(super) async fn give_back_after_failure(
         &self,
         tenant: TenantId,

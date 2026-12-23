@@ -3514,3 +3514,86 @@ async fn a_publish_does_not_hide_the_migrations_of_an_earlier_cut_release() {
         assert_eq!(open.len(), want, "{name}");
     }
 }
+
+/// A hook that waits once after the migrations of a release ran.
+#[derive(Default)]
+struct WaitOnce {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for WaitOnce {
+    async fn live_changed(
+        &self,
+        _: TenantId,
+        _: NodeId,
+        _: Option<&Value>,
+        _: &Value,
+        _: &crate::actor::Actor,
+    ) -> crate::error::Result<()> {
+        self.entered.notify_one();
+        self.open.notified().await;
+        Ok(())
+    }
+}
+
+/// Card PUBLISH-2 (Kimi r7, 2): a release lost its record after its migration ran, because another
+/// server took it over and finished. It does not restore the database: the live app went on
+/// writing to it. The issue names the migration.
+#[tokio::test]
+async fn a_release_that_lost_its_record_restores_no_database() {
+    let w = world().await;
+    let live_db = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    w.s.apps
+        .set_cut_release_notice(Arc::new(super::runs::CutReleaseIssues::new(w.s.clone())));
+    let y = yaml("db", live_db, "edit");
+    let d = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let hook = Arc::new(WaitOnce::default());
+    w.s.apps.add_live_hook(hook.clone());
+    let (s, a) = (w.s.clone(), w.a());
+    let publish = tokio::spawn(async move {
+        s.apps
+            .publish_deployment(
+                &a,
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+    });
+    hook.entered.notified().await;
+    assert_eq!(w.tables(live_db).await, ["plants"]);
+    let store = w.s.apps.store();
+    let run = store.release_runs(10).await.unwrap().remove(0);
+    let taken = store.take_release_run(w.team.id, run.deployment_id).await;
+    let fence = taken.unwrap().unwrap().fence();
+    assert!(
+        store
+            .end_release_run(w.team.id, app, Some(fence))
+            .await
+            .unwrap()
+    );
+    hook.open.notify_one();
+    let e = publish.await.unwrap().unwrap_err();
+    assert_eq!(refusal(&e).0, 409, "{e:?}");
+    assert_eq!(
+        w.tables(live_db).await,
+        ["plants"],
+        "the database went back"
+    );
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    let open =
+        w.s.issues
+            .list(&w.s, &w.a(), Default::default())
+            .await
+            .unwrap()
+            .items;
+    assert_eq!(open.len(), 1);
+}

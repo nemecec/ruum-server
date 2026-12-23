@@ -220,6 +220,39 @@ const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'r
 const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
      regrant_live_id, migrations, targets, owner_id, started_at";
 
+/// Writes the record `run` with its `owner`; nothing when its deployment has one.
+async fn insert_release_run(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context,
+    run: NewReleaseRun,
+    owner: Uuid,
+) -> Result<()> {
+    let migrations = serde_json::to_value(&run.migrations)
+        .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?;
+    let targets = serde_json::to_value(&run.targets)
+        .map_err(|e| Error::Internal(format!("app_release_runs.targets: {e}")))?;
+    sqlx::query(
+        "insert into app_release_runs \
+         (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
+          regrant_live_id, migrations, targets, owner_id) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         on conflict (tenant_id, deployment_id) do nothing",
+    )
+    .bind(ctx.tenant)
+    .bind(run.deployment_id)
+    .bind(run.app_node_id)
+    .bind(ctx.actor.actor.kind)
+    .bind(ctx.actor.actor.id.0)
+    .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+    .bind(run.regrant_live)
+    .bind(migrations)
+    .bind(targets)
+    .bind(owner)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Checks `fence` in the transaction of the write that it guards ([`RunFence`]). The record stays
 /// locked (shared) until that write commits, so a sweep or the trash that takes or ends the record
 /// comes wholly before the write or wholly after it.
@@ -3039,28 +3072,30 @@ impl AppStore for PgAppStore {
     }
 
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
-        let migrations = serde_json::to_value(&run.migrations)
-            .map_err(|e| Error::Internal(format!("app_release_runs.migrations: {e}")))?;
-        let targets = serde_json::to_value(&run.targets)
-            .map_err(|e| Error::Internal(format!("app_release_runs.targets: {e}")))?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // The app's row first, as a release does, so the two never wait for each other.
+        sqlx::query("select 1 from apps where tenant_id = $1 and node_id = $2 for key share")
+            .bind(ctx.tenant)
+            .bind(run.app_node_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "insert into app_release_runs \
-             (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
-              regrant_live_id, migrations, targets, owner_id) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $2)",
+            "update app_release_runs set owner_id = gen_random_uuid() \
+             where tenant_id = $1 and app_node_id = $2",
         )
         .bind(ctx.tenant)
-        .bind(run.deployment_id)
         .bind(run.app_node_id)
-        .bind(ctx.actor.actor.kind)
-        .bind(ctx.actor.actor.id.0)
-        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-        .bind(run.regrant_live)
-        .bind(migrations)
-        .bind(targets)
         .execute(&mut *tx)
         .await?;
+        let owner = run.deployment_id;
+        insert_release_run(&mut tx, ctx, run, owner).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        insert_release_run(&mut tx, ctx, run, Uuid::now_v7()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3070,9 +3105,9 @@ impl AppStore for PgAppStore {
         tenant: TenantId,
         app: NodeId,
         run: Option<RunFence>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        sqlx::query(
+        let done = sqlx::query(
             "delete from app_release_runs where tenant_id = $1 and app_node_id = $2 \
              and ($3::uuid is null or (deployment_id = $3 and owner_id = $4))",
         )
@@ -3083,7 +3118,7 @@ impl AppStore for PgAppStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn take_release_run(

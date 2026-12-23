@@ -2034,8 +2034,14 @@ pub trait AppStore: Send + Sync {
     async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64>;
 
     /// Records that a release (the actor of `ctx`) begins to change the live side of its app
-    /// (card PUBLISH-2). The caller holds the live switch.
+    /// (card PUBLISH-2). The caller holds the live switch. The older records of the app stay, but
+    /// each gets another owner: a release that lost its switch and still runs writes nothing over
+    /// this one.
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
+
+    /// Asks the sweep to put the live side of an app right, for a release that lost its record: a
+    /// record that nobody owns yet. Nothing when `run.deployment_id` has a record.
+    async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
     /// Takes the record of `deployment` over: from now on only the fence of the returned record
     /// holds, so the release that made it, if it still runs, writes nothing more. The caller holds
@@ -2047,13 +2053,13 @@ pub trait AppStore: Send + Sync {
     ) -> Result<Option<ReleaseRun>>;
 
     /// Ends the record of `run`, if that fence still holds; with `None` every record of `app` (the
-    /// trash: nothing is given back any more).
+    /// trash: nothing is given back any more). True when it ended one.
     async fn end_release_run(
         &self,
         tenant: TenantId,
         app: NodeId,
         run: Option<RunFence>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// The record of `deployment`, if it is still there.
     async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>>;
