@@ -1053,6 +1053,9 @@ impl PgContentStore {
             // record is locked and its times are checked again, and the lock holds until the
             // object and the record are gone (card FILES-SAFE, FILES-4; `super::gc`, "Reuse").
             let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+            // The transaction is idle while the object store deletes. Without this a slow delete
+            // could lose the lock, and a write could then reuse the chunk that goes.
+            crate::db_pool::hold_while_idle(&mut tx).await?;
             let still_old: Option<i32> = sqlx::query_scalar(
                 "select 1 from chunks where tenant_id = $1 and hash = $2 and created_at < $3 \
                  and coalesce(last_marked_at, created_at) < $3 for update",
