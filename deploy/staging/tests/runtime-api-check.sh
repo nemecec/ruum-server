@@ -87,6 +87,7 @@ case "$a" in
       echo $(($(cat "$F/self-net") - 1)) >"$F/self-net"; echo "error: unexpected EOF" >&2; exit 1
     fi
     if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
+  "-n ruum-apps exec "*" -c app -- node -e "*visitor-env*) cat "$F/visitor-env" ;;
   "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
   "-n ruum get configmap ruum-runtime-api-jwks -o jsonpath={.data.user\\.json}") cat "$F/keys-published" ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
@@ -129,6 +130,7 @@ reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
     "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200"
   echo "$IMG" >"$F/release-rtapi"
+  echo 'visitor-env ' >"$F/visitor-env"
   rm -f "$F/keys-next" "$F/keys-error"; echo sup@sha256:new >"$F/pod-sup"
   jwks new old >"$F/keys-published"; jwks old new >"$F/keys-sandbox"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
@@ -227,6 +229,26 @@ for sup in new old; do
   reset; echo "sup@sha256:$sup" >"$F/pod-sup"; touch "$F/keys-error"; run
   [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"*"cannot be read"* ]] && ok "rtapi-check: a key file that cannot be read fails ($sup supervisor)" || bad "rtapi-check unreadable file ($sup supervisor): $rc $out"
 done
+
+# Card APP-ENV: the app's process has the settings of the visitor check; names only, never a value.
+reset; run
+[[ $rc == 0 && "$out" == *"PASS the app in the sandbox ruum-i-smoke-1 has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV"* ]] && ok "rtapi-check: the app has the settings of the visitor check" || bad "rtapi-check visitor env: $rc $out"
+reset; echo 'visitor-env RUUM_AUDIENCE' >"$F/visitor-env"; run
+[[ $rc == 1 && "$out" == *"FAIL the app in the sandbox ruum-i-smoke-1 has no RUUM_AUDIENCE:"* ]] && ok "rtapi-check: an app without RUUM_AUDIENCE fails" || bad "rtapi-check no audience: $rc $out"
+reset; echo 'visitor-env RUUM_ISSUER,RUUM_AUDIENCE,RUUM_ENV' >"$F/visitor-env"; echo sup@sha256:old >"$F/pod-sup"; run
+[[ $rc == 0 && "$out" == *"BLOCKED the settings of the visitor check: an earlier release started the sandbox"* ]] && ok "rtapi-check: a sandbox of an earlier release without the settings is BLOCKED, not failed" || bad "rtapi-check old sandbox env: $rc $out"
+for sup in new old; do
+  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo 'something else' >"$F/visitor-env"; run
+  [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* && "$out" != *"something else"* ]] && ok "rtapi-check: another answer about the settings fails ($sup supervisor)" || bad "rtapi-check odd env answer ($sup supervisor): $rc $out"
+done
+reset; echo 'error: unexpected EOF' >"$F/visitor-env"; run
+[[ $rc == 2 && "$out" == *"ERROR could not look for the settings of the visitor check"* ]] && ok "rtapi-check: a lost tunnel at the settings is an ERROR line" || bad "rtapi-check env net: $rc $out"
+# The script itself, on this machine's processes (Linux only: it reads /proc).
+if [[ -r /proc/self/environ ]] && command -v node >/dev/null; then
+  js="$(sed -n "/^JS_ENV='/,/'\$/p" "$CHECK")"; js="${js#JS_ENV=\'}"; js="${js%\'}"
+  got="$(env RUUM_ISSUER=value-not-for-print RUUM_AUDIENCE= RUUM_ENV=value-not-for-print node -e "$js")"
+  [[ "$got" == 'visitor-env RUUM_AUDIENCE' ]] && ok "rtapi-check: the script finds the names, takes an empty value for none and prints no value" || bad "rtapi-check env script: $got"
+fi
 
 reset; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* && "$out" != *"BLOCKED)"* && "$out" == *"forged_api: 403"* ]] &&

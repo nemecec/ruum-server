@@ -1555,6 +1555,11 @@ only from `main`, so the first release after run 34 is the first run.
   the running sandboxes, before the new key signs. The SDK reads the file again when its last read
   is 5 s old, and refuses an actor it does not know unless the app sets `allowUnknownActors`
   (provisional). A sandbox made by an earlier release gets the file at its next start.
+  With the keys the driver sets what the app must find in a token (card APP-ENV): `RUUM_ISSUER` (the
+  server's `RUUM_PUBLIC_URL`, the issuer of its own tokens), `RUUM_AUDIENCE` and `RUUM_ENV` of the run.
+  They are made at each start and not stored with the instance, so an app that was deployed before
+  gets them at its next start. On Kubernetes they come in the launch answer (`visitor_env`), not in the
+  pod. An app's own env or secret with one of these names is refused (`invalid_spec`).
   A start waits for the first result of the app's health check, as a wake does
   (`InstanceStatus::warming`): until then a visitor is held, then gets `starting`.
 - **DNS in sandboxes.** The new optional setting `RUUM_KUBE_INTERNAL_GATEWAY=host:port` makes the

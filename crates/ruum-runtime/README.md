@@ -163,7 +163,9 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   `/var/run/ruum/app-jwks.json`, named by `RUUM_APP_JWKS_FILE`: written before each run and in
   place when the set changes (a shorter set is filled with spaces, so a read never finds the end
   of the old one). On Kubernetes the supervisor writes the file from the launch and token answers
-  (`KubeDriver::set_app_keys`).
+  (`KubeDriver::set_app_keys`). With the set each run gets `RUUM_ISSUER`, `RUUM_AUDIENCE` and `RUUM_ENV`
+  (card APP-ENV, `AppKeys::visitor_env`): in the container's environment with Docker, in the launch
+  answer (`visitor_env`, not redacted, over every other variable) on Kubernetes.
 - With a token source (`DockerDriver::set_run_tokens`, card RT-TOKEN), the first start and each
   wake write a token made then before the container starts, and a running service gets a new
   token once its token is `token_renew_after` old (5 minutes). A run that scaled to zero, ended
