@@ -308,15 +308,22 @@ pub trait DatabaseEngine: Send + Sync {
     /// password of the holder before it keeps working, so two versions of an app do not cut
     /// each other off during a release. A third holder takes the place of the one whose
     /// password was issued longest ago. The returned role name can differ from
-    /// [`AppRole::role_name`]; both roles have the same rights and end together. The default
+    /// [`AppRole::role_name`]; both roles have the same rights and end together. A role that goes
+    /// to another holder loses its sessions first. `fence` says whether the holder may still get
+    /// a password: it is asked while no other password of the binding can be issued, and when it
+    /// says no, nothing changes ([`EngineError::PermissionDenied`] [`HOLDER_ENDED`]). The default
     /// knows no holders.
     async fn app_credentials_for(
         &self,
         role: &RoleRef,
         holder: uuid::Uuid,
+        fence: &dyn Fence,
         valid_for: std::time::Duration,
     ) -> Result<AppCredentials, EngineError> {
         let _ = holder;
+        if !fence.holds().await {
+            return Err(EngineError::PermissionDenied(HOLDER_ENDED.to_string()));
+        }
         self.app_credentials(role, valid_for).await
     }
 
@@ -361,10 +368,14 @@ pub trait DatabaseEngine: Send + Sync {
 /// restore point. Provisional: the person confirms it from the D-4 measurements.
 pub const DEFAULT_RESTORE_POINT_CAP: usize = 64;
 
-/// The caller's ownership of a running restore ([`DatabaseEngine::restore_in_place_keeping`]).
+/// Why [`DatabaseEngine::app_credentials_for`] refuses a holder whose fence does not hold.
+pub const HOLDER_ENDED: &str = "app_credential_holder_ended";
+
+/// The caller's ownership of a running restore ([`DatabaseEngine::restore_in_place_keeping`]), or
+/// its right to a password ([`DatabaseEngine::app_credentials_for`]).
 #[async_trait]
 pub trait Fence: Send + Sync {
-    /// Whether the caller still owns the restore.
+    /// Whether the caller still owns the restore, or may still get the password.
     async fn holds(&self) -> bool;
 }
 

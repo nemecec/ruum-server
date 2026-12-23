@@ -30,7 +30,8 @@
 //!
 //! **Bounds.** A tenant has at most [`MAX_APP_ROLES_PER_TENANT`] app roles (`plan_limit_reached`
 //! beyond). With the engine's connection limit per role (5 on Postgres) a tenant holds at most
-//! 100 connections of the data cluster, and the engine refuses any app role over the cluster's
+//! 100 connections of the data cluster (for the short time of a release a binding can hold twice
+//! its share, card DB-RENEW: 200 when all of them release at once), and the engine refuses any app role over the cluster's
 //! app budget (half of `max_connections` by default), so app roles are refused before the
 //! platform's own roles run out of connections. The bound protects the platform, not the other
 //! tenants: 100 connections may be all of the app budget (100 on a cluster with
@@ -57,7 +58,9 @@ use super::{DatabaseStore, Engines};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use async_trait::async_trait;
-use ruum_dbengine::{AppCredentials, DatabaseEngine, EngineError, EngineKind, RoleKind, RoleRef};
+use ruum_dbengine::{
+    AppCredentials, DatabaseEngine, EngineError, EngineKind, Fence, RoleKind, RoleRef,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -506,6 +509,13 @@ fn engine_problem(e: EngineError) -> Error {
             )
             .with_hint("app_connection_budget"),
         ),
+        EngineError::PermissionDenied(m) if m == ruum_dbengine::HOLDER_ENDED => Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "this deployment is not live and not a running preview",
+            )
+            .with_details(serde_json::json!({ "reason": "deployment_not_running" })),
+        ),
         EngineError::PermissionDenied(m) if m == "app_role_suspended" => Error::api(
             ErrorCode::Conflict,
             "the database is in the trash; restore it first",
@@ -677,9 +687,11 @@ impl AppRoles {
         binding: Uuid,
         kind: RoleKind,
         holder: Uuid,
+        fence: &dyn Fence,
         valid_for: Duration,
     ) -> Result<AppCredentials> {
-        self.issue(tenant, binding, kind, Some(holder), Some(valid_for))
+        let holder = Some((holder, fence));
+        self.issue(tenant, binding, kind, holder, Some(valid_for))
             .await
     }
 
@@ -705,7 +717,7 @@ impl AppRoles {
         tenant: TenantId,
         binding: Uuid,
         kind: RoleKind,
-        holder: Option<Uuid>,
+        holder: Option<(Uuid, &dyn Fence)>,
         valid_for: Option<Duration>,
     ) -> Result<AppCredentials> {
         require_app_kind(kind)?;
@@ -721,7 +733,7 @@ impl AppRoles {
         }
         let (engine, role) = self.engine_role(tenant, binding, kind).await?;
         match holder {
-            Some(h) => engine.app_credentials_for(&role, h, valid_for).await,
+            Some((h, fence)) => engine.app_credentials_for(&role, h, fence, valid_for).await,
             None => engine.app_credentials(&role, valid_for).await,
         }
         .map_err(engine_problem)

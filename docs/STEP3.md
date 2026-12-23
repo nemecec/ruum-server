@@ -857,15 +857,22 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
   at once; the gateway holds new requests meanwhile. Open WebSockets close, and clients connect again.
 - The claim of the slot names the old instance, so several replicas make one new instance.
 - An app without a database binding is never replaced for this reason.
+- The clock of the data cluster ends the password. The clocks of the servers may differ from it and
+  from each other by up to an hour (the time left at 23 hours).
 
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when
 the new version is live and has its own, the old one's works for 30 minutes at most, and the repair ends
-the sessions that remain. A third version takes the role of the oldest password. Both roles have the same
+the sessions that remain. A third version takes the role of the oldest password, whose sessions end
+first. A start asks again whether its version is the live one while no other password of the binding can
+be issued, so a late start of a replaced version takes nothing. Both roles have the same
 rights and end together with the binding. A right that the owner of the database gave by hand to the
 name of one of them does not reach the other. The second role is not counted in the connection budget:
 for the time of a release a binding can hold twice its connection limit.
+A server of the release before knows none of this: during the rolling deploy that brings it, a start by
+an old server still sets the password of the first role, and an old server still wakes an old instance.
+So it goes live before the first app with a database does.
 
 **Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after

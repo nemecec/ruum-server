@@ -1545,7 +1545,12 @@ async fn creds_for(
     valid_for: Duration,
 ) -> AppCredentials {
     engine
-        .app_credentials_for(&role.role_ref().unwrap(), holder, valid_for)
+        .app_credentials_for(
+            &role.role_ref().unwrap(),
+            holder,
+            &crate::NoFence,
+            valid_for,
+        )
         .await
         .expect("app_credentials_for")
 }
@@ -1580,7 +1585,9 @@ async fn cluster_roles(engine: &PostgresEngine, first: &str) -> String {
 
 /// Card DB-RENEW: the password of a new version of an app does not take the one of the version
 /// before it. Both read, write and see the tables of a later migration; the same version gets
-/// its new password on its own role; a third version takes the place of the oldest password.
+/// its new password on its own role; a third version takes the place of the oldest password,
+/// and the sessions of that oldest version end first (a role may change its own password).
+/// A holder whose fence does not hold changes nothing.
 /// The binding is still one role for the list, and its end takes both with their sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_versions_of_an_app_keep_a_password_each() {
@@ -1619,15 +1626,35 @@ async fn two_versions_of_an_app_keep_a_password_each() {
         last = again;
     }
     assert!(logs_in(&engine, &one).await && logs_in(&engine, &last).await);
+    struct Ended;
+    #[async_trait::async_trait]
+    impl crate::Fence for Ended {
+        async fn holds(&self) -> bool {
+            false
+        }
+    }
+    match engine
+        .app_credentials_for(&role.role_ref().unwrap(), v3, &Ended, life)
+        .await
+    {
+        Err(EngineError::PermissionDenied(m)) => assert_eq!(m, crate::HOLDER_ENDED),
+        other => panic!("a holder that ended got a password: {other:?}"),
+    }
+    assert!(logs_in(&engine, &one).await && logs_in(&engine, &last).await);
+    assert_eq!(ok(&mut held, "SELECT 1").await, "1");
     // The third version: the second one keeps its password.
     let three = creds_for(&engine, &role, v3, life).await;
     assert_eq!(three.role_name, one.role_name);
     assert!(!logs_in(&engine, &one).await);
     assert!(logs_in(&engine, &last).await && logs_in(&engine, &three).await);
+    assert!(
+        ended_within(&mut held, Duration::from_secs(1)).await,
+        "a session of the first version stayed on the role of the third"
+    );
     assert_eq!(
-        ok(&mut held, "SELECT 1").await,
+        ok(&mut s, "SELECT 1").await,
         "1",
-        "an open session stays"
+        "the second keeps its session"
     );
     // In the trash and back.
     engine.suspend_app_access(f.db()).await.unwrap();
@@ -1769,4 +1796,39 @@ async fn the_second_role_of_a_binding_needs_no_room_and_survives_a_restore() {
     }
     engine.drop_database(f.db()).await.unwrap();
     assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+}
+
+/// Card DB-RENEW (Kimi review, finding 2): a crash between the second role and its grants. The
+/// next start gives it its rights, and so does the repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_role_without_its_rights_gets_them() {
+    let Some(engine) = engine().await else { return };
+    let life = Duration::from_secs(300);
+    for repair in [false, true] {
+        let f = seeded(&engine).await;
+        let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+        creds_for(&engine, &role, Uuid::now_v7(), life).await;
+        engine.fail_second_grant.store(true, SeqCst);
+        let v2 = Uuid::now_v7();
+        engine
+            .app_credentials_for(&role.role_ref().unwrap(), v2, &crate::NoFence, life)
+            .await
+            .expect_err("the crash");
+        assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+        let second = crate::postgres::app_roles::second_name(&role.role_name);
+        if repair {
+            engine
+                .create_app_role(f.db(), RoleKind::AppWrite, role.binding)
+                .await
+                .unwrap();
+            assert_ne!(mentions(&engine, f.db(), &second).await, "0");
+        } else {
+            assert_eq!(mentions(&engine, f.db(), &second).await, "0");
+        }
+        let two = creds_for(&engine, &role, v2, life).await;
+        assert_eq!(two.role_name, second);
+        let mut s = login(&engine, &two, None).await.unwrap();
+        ok(&mut s, "INSERT INTO notes (body) VALUES ('two')").await;
+        close(s).await;
+    }
 }
