@@ -15,6 +15,7 @@ use axum::http::header::{ETAG, IF_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::journal::{ChangeInfo, Written};
 use ruum_core::nodes::{
     ChildOrder, CopyRequest, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
@@ -156,7 +157,7 @@ pub async fn create_node(
     JsonBody(b): JsonBody<NewNode>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     refuse_share_link(&ctx)?;
-    let w = state.services.nodes.create(&ctx, b).await?;
+    let w = single_write(state.services.nodes.create(&ctx, b)).await?;
     Ok((StatusCode::CREATED, node_write(&w)?))
 }
 
@@ -262,11 +263,9 @@ pub async fn rename_node(
 ) -> ApiResult<Json<Value>> {
     refuse_share_link(&ctx)?;
     let id = path_id(node)?;
-    let w = state
-        .services
-        .nodes
-        .rename(&ctx, id, b.name, b.on_conflict, if_match(&headers)?)
-        .await?;
+    let nodes = &state.services.nodes;
+    let revision = if_match(&headers)?;
+    let w = single_write(nodes.rename(&ctx, id, b.name, b.on_conflict, revision)).await?;
     Ok(node_write(&w)?)
 }
 
@@ -295,7 +294,7 @@ pub async fn move_node(
         on_conflict: b.on_conflict,
         if_revision: if_match(&headers)?,
     };
-    let w = state.services.nodes.move_node(&ctx, id, req).await?;
+    let w = single_write(state.services.nodes.move_node(&ctx, id, req)).await?;
     Ok(node_write(&w)?)
 }
 
@@ -355,7 +354,7 @@ pub async fn copy_node(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     refuse_share_link(&ctx)?;
     let id = path_id(node)?;
-    let w = state.services.nodes.copy(&ctx, id, b).await?;
+    let w = single_write(state.services.nodes.copy(&ctx, id, b)).await?;
     Ok((StatusCode::CREATED, node_write(&w)?))
 }
 
@@ -368,11 +367,8 @@ pub async fn trash_node(
 ) -> ApiResult<Json<Value>> {
     refuse_share_link(&ctx)?;
     let id = path_id(node)?;
-    let w = state
-        .services
-        .nodes
-        .trash(&ctx, id, if_match(&headers)?)
-        .await?;
+    let revision = if_match(&headers)?;
+    let w = single_write(state.services.nodes.trash(&ctx, id, revision)).await?;
     Ok(node_write(&w)?)
 }
 
@@ -413,7 +409,7 @@ pub async fn restore_node(
         on_conflict: b.on_conflict,
         if_revision: if_match(&headers)?,
     };
-    let w = state.services.nodes.restore(&ctx, id, req).await?;
+    let w = single_write(state.services.nodes.restore(&ctx, id, req)).await?;
     Ok(node_write(&w)?)
 }
 

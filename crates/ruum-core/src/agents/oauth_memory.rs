@@ -179,7 +179,7 @@ impl OAuthServer for MemoryOAuthServer {
                     && g.client_id == req.client_id
                     && g.ended_at.is_none()
                 {
-                    g.ended_at = Some(now);
+                    g.end(now);
                 }
             }
             let grant = OAuthGrantRow {
@@ -347,7 +347,7 @@ impl OAuthServer for MemoryOAuthServer {
                                         && g.spent_refresh.iter().any(|(h, _)| *h == hash)
                                 })
                                 .map(|g| {
-                                    g.ended_at = Some(now);
+                                    g.end(now);
                                     (g.agent_id, g.client_id.clone())
                                 });
                             break 'grant Err(ended
@@ -446,7 +446,7 @@ impl OAuthServer for MemoryOAuthServer {
         let mut n = 0;
         for g in st.oauth_grants.values_mut() {
             if g.tenant_id == tenant && g.agent_id == agent && g.ended_at.is_none() {
-                g.ended_at = Some(now);
+                g.end(now);
                 n += 1;
             }
         }

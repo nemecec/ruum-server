@@ -1219,6 +1219,7 @@ impl SharingStore for PgSharingStore {
         )
         .await?;
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         self.after_commit(ctx.tenant, &[ob]).await;
         let value = self.nodes.get(ctx, node).await?;
         Ok(Written { value, change })

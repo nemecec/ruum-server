@@ -1320,6 +1320,7 @@ impl Transfers for PgContentStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         if let Some(o) = outbox {
             authz::outbox::apply_after_commit(&self.pool, &*self.authz, ctx.tenant, &[o]).await;
         }
@@ -1422,6 +1423,7 @@ impl Transfers for PgContentStore {
         )
         .await?;
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         let node = self.node_response(ctx, node).await?;
         Ok(Written {
             value: (node, version),

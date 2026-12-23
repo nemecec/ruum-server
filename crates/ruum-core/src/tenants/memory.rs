@@ -555,7 +555,7 @@ impl TenantStore for MemoryTenantStore {
             for g in st.oauth_grants.values_mut() {
                 if g.tenant_id == ctx.tenant && ended.contains(&g.agent_id) && g.ended_at.is_none()
                 {
-                    g.ended_at = Some(now);
+                    g.end(now);
                 }
             }
             for p in st.app_passwords.values_mut() {

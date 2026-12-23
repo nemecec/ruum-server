@@ -21,6 +21,7 @@ use ruum_core::blobs::{
     ByteRange, Content, Disposition, Hash, MAX_CHUNK_BYTES, MAX_PUT_CONTENT_BYTES, NewUpload,
     chunking_for,
 };
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId, UploadId, VersionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -185,7 +186,7 @@ pub async fn complete_upload(
     id: Result<Path<Uuid>, PathRejection>,
 ) -> ApiResult<axum::Json<Value>> {
     let id = UploadId(path(id)?);
-    let w = state.services.transfers.complete_upload(&ctx, id).await?;
+    let w = single_write(state.services.transfers.complete_upload(&ctx, id)).await?;
     Ok(axum::Json(content_write(w)?))
 }
 
@@ -414,11 +415,16 @@ pub async fn put_content_for(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .filter(|t| !t.is_empty() && t != "application/octet-stream");
-    let w = state
-        .services
-        .transfers
-        .put_content_with(ctx, node, data, content_type, if_version, coalesce)
-        .await?;
+    let transfers = &state.services.transfers;
+    let w = single_write(transfers.put_content_with(
+        ctx,
+        node,
+        data,
+        content_type,
+        if_version,
+        coalesce,
+    ))
+    .await?;
     content_write(w)
 }
 

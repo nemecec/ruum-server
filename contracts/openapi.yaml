@@ -88,14 +88,13 @@ info:
     `409 idempotency_key_reused`.
 
     Some responses are not kept. After a write whose response holds a secret that is shown once
-    or an OAuth code, a `queryDatabase` in write mode that returned rows, or a response of more
-    than 256 KiB, a retry gets `409 conflict`: the first request ran, and the retry writes
-    nothing. A `queryDatabase` in read mode or with an error, and a request that ended with a
-    server error, keep no key: a retry runs again. When the server knows that the write was
-    committed before the error, it keeps the key, and a retry gets `409 conflict`. Operations
-    without sign-in (`security: []`)
-    ignore the key. A write goes on when its client disconnects; a retry gets `409 conflict`
-    until it ends, then its response.
+    or an OAuth code, a `queryDatabase` in write mode that returned rows or asked for an approval
+    (`202`), or a response of more than 256 KiB, a retry gets `409 conflict`: the first request
+    ran, and the retry writes nothing. A `queryDatabase` in read mode or with an error, and a
+    request that ended with a server error, keep no key: a retry runs again. When the server
+    knows that the write was committed before the error, it keeps the key, and a retry gets
+    `409 conflict`. Operations without sign-in (`security: []`) ignore the key. A write goes on
+    when its client disconnects; a retry gets `409 conflict` until it ends, then its response.
 
     ## Paging
     Lists take `cursor` and `limit` and return `{ "items": [...], "next_cursor": "..." }`.
@@ -1567,6 +1566,11 @@ paths:
       responses:
         '200':
           description: Where the browser goes next.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
           content:
             application/json:
               schema:
@@ -3887,6 +3891,13 @@ paths:
       responses:
         '200':
           description: The result.
+          headers:
+            Cache-Control:
+              description: Present when the result has rows.
+              required: false
+              schema:
+                type: string
+                const: no-store
           content:
             application/json:
               schema:

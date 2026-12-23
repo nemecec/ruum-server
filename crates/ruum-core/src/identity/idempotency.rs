@@ -89,7 +89,7 @@ pub fn secret_withheld(status: u16) -> StoredResponse {
     let error = ApiError::new(
         ErrorCode::Conflict,
         format!(
-            "the first request with this Idempotency-Key succeeded (HTTP {status}); its answer \
+            "the first request with this Idempotency-Key has ended (HTTP {status}); its answer \
              is not kept (a secret that is shown only once, rows of a database, or an answer \
              that is too large)"
         ),
@@ -160,6 +160,8 @@ pub fn failed_after_commit(status: u16) -> StoredResponse {
 tokio::task_local! {
     /// The mark of the request that runs in this task.
     static COMMITTED: Arc<AtomicBool>;
+    /// Set while the one write of the request runs ([`single_write`]).
+    static SINGLE_WRITE: ();
 }
 
 /// Whether the write of a request is known to be committed. The idempotency layer runs the
@@ -183,6 +185,24 @@ impl CommitMark {
 /// side effect that a retry may repeat. Outside [`CommitMark::watch`] it does nothing.
 pub fn write_committed() {
     let _ = COMMITTED.try_with(|c| c.store(true, Ordering::SeqCst));
+}
+
+/// Runs `f`, the store call that is the whole write of the request: the commit of the store in it
+/// ([`store_committed`]) counts as [`write_committed`]. So a failure between that commit and the
+/// answer (the read of the new row, the caller's rights) keeps the key, and a retry does not
+/// create a second item. Not for an operation of several steps, whose retry must go on with the
+/// same key. Not in tasks that `f` spawns.
+pub async fn single_write<F: Future>(f: F) -> F::Output {
+    SINGLE_WRITE.scope((), f).await
+}
+
+/// A store calls it right after the commit of a write and before any step that can fail. It does
+/// nothing outside [`single_write`], because the store does not know whether its write is the
+/// whole request.
+pub fn store_committed() {
+    if SINGLE_WRITE.try_with(|_| ()).is_ok() {
+        write_committed();
+    }
 }
 
 /// What [`IdempotencyStore::begin`] found.
@@ -451,9 +471,30 @@ mod tests {
                 assert_eq!(got, stored, "{path} {status}");
             } else {
                 assert_eq!(got.status, 409, "{path} {status}");
-                assert!(!String::from_utf8_lossy(&got.body).contains("Rosa"));
+                let text = String::from_utf8_lossy(&got.body);
+                assert!(!text.contains("Rosa"));
+                // The first request may have been refused: the text must not say it succeeded.
+                assert!(
+                    text.contains(&format!("has ended (HTTP {status})")),
+                    "{text}"
+                );
+                assert!(!text.contains("succeeded"), "{text}");
             }
         }
+    }
+
+    /// Only the commit of a store inside [`single_write`] marks the request.
+    #[tokio::test]
+    async fn only_a_single_write_marks_the_commit_of_its_store() {
+        let mark = CommitMark::default();
+        mark.watch(async { store_committed() }).await;
+        assert!(!mark.is_set(), "a step of a longer operation");
+        mark.watch(single_write(async {})).await;
+        assert!(!mark.is_set(), "nothing was committed");
+        mark.watch(single_write(async { store_committed() })).await;
+        assert!(mark.is_set());
+        // Without the idempotency layer it does nothing.
+        single_write(async { store_committed() }).await;
     }
 
     /// The answer of `createShareLink` holds the link token (`ruum_link_...`) in `token` and in

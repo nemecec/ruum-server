@@ -11,6 +11,7 @@ use axum::http::header::ETAG;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::issues::{
     CreateIssue, Issue, IssueFilter, IssueSort, IssueSource, IssueStatus, ListIssues, UpdateIssue,
 };
@@ -109,7 +110,7 @@ pub async fn create_issue(
     JsonBody(b): JsonBody<CreateIssue>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let s = &state.services;
-    let w = s.issues.create(s, &ctx, b).await?;
+    let w = single_write(s.issues.create(s, &ctx, b)).await?;
     Ok((StatusCode::CREATED, issue_write(&w)?))
 }
 

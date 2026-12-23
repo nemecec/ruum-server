@@ -501,6 +501,8 @@ impl PgNodeStore {
             Some(outbox::enqueue(&mut t.tx, ctx.tenant, &t.updates).await?)
         };
         t.tx.commit().await?;
+        // The callers read the row and the rights after this, and both can fail (card IDEMP-1).
+        crate::identity::idempotency::store_committed();
         drop(t.turn);
         if let Some(id) = ob {
             outbox::apply_after_commit(&self.pool, &*self.authz, ctx.tenant, &[id]).await;

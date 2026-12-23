@@ -15,7 +15,8 @@
 #                Idempotency-Key becomes a property in snake_case (If-Match -> if_match); a JSON
 #                request body becomes the property `body` with the body schema (required when the
 #                body is required). Ruum-Tenant comes from the agent token, and the MCP server sets
-#                a fresh Idempotency-Key for each tool call.
+#                a fresh Idempotency-Key for each tool call, except for query_database in read
+#                mode: a read writes nothing, so its call has no key.
 #   notes        (optional) where the tool differs from the REST operation.
 #
 # Untrusted text (decision 0005 B-3): when the answer of a tool can carry a field marked

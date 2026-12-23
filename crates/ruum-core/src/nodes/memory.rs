@@ -569,6 +569,8 @@ impl MemoryNodeStore {
                 data,
             },
         )?;
+        // The commit of this store: what follows (the rights, the caller's view) can fail.
+        crate::identity::idempotency::store_committed();
         Ok(ChangeInfo {
             seq: Some(e.seq),
             actor: ctx.actor,

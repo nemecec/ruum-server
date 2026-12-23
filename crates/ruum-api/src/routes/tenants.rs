@@ -16,6 +16,7 @@ use ruum_core::audit::NewAuditEntry;
 use ruum_core::audit::events::actions;
 use ruum_core::authz::Role;
 use ruum_core::identity::Authenticated;
+use ruum_core::identity::idempotency::write_committed;
 use ruum_core::tenants::{MemberRole, TenantPolicyChange, tenant_limits};
 use ruum_core::{
     ApiError, Context, Error, ErrorCode, InvitationId, PrincipalKind, TenantId, UserId,
@@ -115,6 +116,8 @@ pub async fn create_tenant(
         .tenants
         .create_team(&who.actor, body.name)
         .await?;
+    // The next read can fail; a retry with the same key must not create a second team.
+    write_committed();
     Ok((
         StatusCode::CREATED,
         Json(with_app_approval(&state, &t).await?),
@@ -212,6 +215,7 @@ pub async fn update_tenant(
         .tenants
         .update(&ctx, body.name, body.policy)
         .await?;
+    write_committed();
     Ok(Json(with_app_approval(&state, &t).await?))
 }
 

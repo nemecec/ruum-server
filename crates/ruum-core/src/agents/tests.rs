@@ -1389,6 +1389,83 @@ async fn reuse_after_rotations_of_the_previous_release_ends_the_grant(pool: sqlx
     }
 }
 
+/// Card IDEMP-1 (Kimi review): the database itself forgets spent tokens, also when only a server of
+/// the previous release runs, whose sweeper does not know the table: the old ones at a rotation,
+/// all of them at the end of the grant.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_database_forgets_spent_refresh_tokens(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let client = register_client(&a).await;
+    let agent = a
+        .agents
+        .register(&ctx(t.tenant.id, t.member.id), new_agent("mcp", None))
+        .await
+        .unwrap();
+    let code_value = approved_code(&a, &t, &client, agent.id).await;
+    let first = a
+        .oauth
+        .token(code_request(&client, &code_value))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let run = async |sql: &'static str| {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let n = sqlx::query(sql)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected();
+        tx.commit().await.unwrap();
+        n
+    };
+    let second = a
+        .oauth
+        .token(refresh_request(&client, &first))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let aged =
+        run("update agent_oauth_spent_tokens set spent_at = now() - interval '31 days'").await;
+    assert_eq!(aged, 1);
+    a.oauth
+        .token(refresh_request(&client, &second))
+        .await
+        .unwrap();
+    // The rotation deleted the aged one and kept its own.
+    let kept = run("update agent_oauth_spent_tokens set spent_at = spent_at").await;
+    assert_eq!(kept, 1);
+    // The statement of the previous release.
+    run("update agent_oauth_grants set ended_at = now() where ended_at is null").await;
+    let left = run("update agent_oauth_spent_tokens set spent_at = spent_at").await;
+    assert_eq!(left, 0);
+}
+
+/// The same for the end of a grant in the memory store.
+#[test]
+fn an_ended_grant_in_memory_forgets_its_spent_tokens() {
+    let now = crate::now();
+    let mut g = crate::identity::memory::OAuthGrantRow {
+        id: uuid::Uuid::now_v7(),
+        tenant_id: TenantId::new(),
+        agent_id: AgentId::new(),
+        client_id: "c".into(),
+        audience: "a".into(),
+        refresh_hash: None,
+        spent_refresh: vec![([1; 32], now)],
+        refresh_expires_at: None,
+        ended_at: None,
+    };
+    g.end(now);
+    assert!(g.ended_at.is_some() && g.spent_refresh.is_empty());
+}
+
 /// Waits until a statement of this test's database waits for a lock.
 async fn wait_for_a_lock_wait(pool: &sqlx::PgPool) {
     for _ in 0..1000 {

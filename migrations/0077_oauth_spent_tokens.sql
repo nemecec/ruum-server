@@ -4,12 +4,13 @@
 -- rotation back: a thief who refreshed twice was never found. This table keeps the hash of each
 -- spent token. When one comes back, the grant ends (`agent.oauth_reuse_detected`).
 --
--- Only SHA-256 hashes (decision 0001-7). The sweeper deletes the rows of ended grants, and rows
--- older than the life of a refresh token (30 days). A client that refreshes every 15 minutes has
--- about 2,900 rows.
+-- Only SHA-256 hashes (decision 0001-7). A row lives as long as its grant, and at most as long as a
+-- refresh token (30 days, `agents::oauth::REFRESH_DAYS`). A client that refreshes every 15 minutes
+-- has about 2,900 rows.
 --
--- A trigger on the grants fills the table, so the rotations of a server of the previous release are
--- kept too (during the rollout and after a rollback).
+-- Triggers on the grants fill the table and clean it, so both also hold for a server of the previous
+-- release (during the rollout and after a rollback). The sweeper of the new release takes the old
+-- rows of clients that no longer refresh.
 --
 -- Expand only (design 12.7, decision 42): the previous release does not read the table and still
 -- finds reuse one step back. `previous_refresh_hash` stays, because it reads and writes it.
@@ -22,7 +23,8 @@ create table agent_oauth_spent_tokens (
     foreign key (tenant_id, grant_id) references agent_oauth_grants (tenant_id, id)
         on delete cascade
 );
-create index agent_oauth_spent_tokens_grant_idx on agent_oauth_spent_tokens (tenant_id, grant_id);
+create index agent_oauth_spent_tokens_grant_idx
+    on agent_oauth_spent_tokens (tenant_id, grant_id, spent_at);
 create index agent_oauth_spent_tokens_spent_idx on agent_oauth_spent_tokens (spent_at);
 
 alter table agent_oauth_spent_tokens enable row level security;
@@ -37,6 +39,9 @@ begin
     insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id)
         values (old.refresh_token_hash, old.tenant_id, old.id)
         on conflict (token_hash) do nothing;
+    delete from agent_oauth_spent_tokens
+        where tenant_id = old.tenant_id and grant_id = old.id
+        and spent_at < now() - interval '30 days';
     return null;
 end
 $$;
@@ -47,7 +52,20 @@ create trigger agent_oauth_grants_spent_token
           and old.refresh_token_hash is distinct from new.refresh_token_hash)
     execute function ruum_keep_spent_refresh_token();
 
--- The one old token that each live grant knows. After the trigger: its lock keeps a rotation from
+create function ruum_drop_spent_refresh_tokens() returns trigger
+language plpgsql as $$
+begin
+    delete from agent_oauth_spent_tokens where tenant_id = new.tenant_id and grant_id = new.id;
+    return null;
+end
+$$;
+create trigger agent_oauth_grants_ended
+    after update of ended_at on agent_oauth_grants
+    for each row
+    when (old.ended_at is null and new.ended_at is not null)
+    execute function ruum_drop_spent_refresh_tokens();
+
+-- The one old token that each live grant knows. After the triggers: their lock keeps a rotation from
 -- passing between the two. Forced row-level security: the migration works on all tenants.
 select set_config('ruum.system', 'on', true);
 insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id)

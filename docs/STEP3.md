@@ -1838,12 +1838,20 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   and its key stays taken (all provisional). At shutdown the server waits for these tasks within its grace time.
 - **When a key is given up.** After a panic, a server error or an answer marked as "nothing
   written". Not when the write is known to be committed (`idempotency::write_committed`): then a
-  retry gets `409 conflict`. Today `queryDatabase` says so, because its query log comes after
-  the commit in the tenant's database; other writes with work after their commit can do the same.
+  retry gets `409 conflict`. `queryDatabase` says so, because its query log comes after
+  the commit in the tenant's database. The operations that are one write of a store say so with
+  `idempotency::single_write` (items, content, sharing, spaces, new databases and issues): their
+  stores read the row and the rights after the commit. Operations of several steps (apps,
+  deployments, templates, branches, migrations, undo) do not, because a retry must go on with the
+  same key; what they do after their last commit is a backlog row.
+- **A rollback within a day.** `replayable` is a rule of the new server. An old server gives out
+  the answers with rows or a code that an old server stored before migration 0076, to the same
+  caller with the same key, as it always did. So for 24 hours after the last old server ended,
+  prefer a fix forward to a rollback. Later no such answer is left.
 - **Operations without sign-in** (`security: []`) run outside the layer, so an ended session
   never refuses a share link. A test compares the list with the contract.
 - **Refresh tokens.** `agent_oauth_spent_tokens` (migration 0077) keeps the hash of each spent
-  token of a live grant for 30 days. A trigger on the grants fills it, so the rotations of a
+  token of a live grant for 30 days. Triggers on the grants fill and clean it, so the rotations of a
   server of the previous release count too. When one comes back, the grant ends and the tenant's audit
   log gets `agent.oauth_reuse_detected`. There is no grace time for two parallel refreshes: in
   that time a thief who refreshed first would stay unknown, because the real client drops its

@@ -119,6 +119,15 @@ pub(crate) struct OAuthGrantRow {
     pub ended_at: Option<OffsetDateTime>,
 }
 
+impl OAuthGrantRow {
+    /// Ends the grant. Its spent refresh tokens go with it, as in the Postgres store (the trigger
+    /// of migration 0077).
+    pub fn end(&mut self, now: OffsetDateTime) {
+        self.ended_at = Some(now);
+        self.spent_refresh.clear();
+    }
+}
+
 pub(crate) struct OAuthCodeRow {
     pub grant_id: Uuid,
     pub code_challenge: String,

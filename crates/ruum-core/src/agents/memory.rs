@@ -222,7 +222,7 @@ impl MemoryAgentStore {
         }
         for g in st.oauth_grants.values_mut() {
             if g.agent_id == id && g.ended_at.is_none() {
-                g.ended_at = Some(now);
+                g.end(now);
             }
         }
     }
