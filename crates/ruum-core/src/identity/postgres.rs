@@ -92,10 +92,10 @@ impl PgArea {
         self.tenant(ctx.tenant, ctx.actor.effective_user()).await
     }
 
-    /// Checks the root of an agent scope: a node of the tenant that the caller can see (card
-    /// FILES-SAFE, AUTHZ-6). A node of another tenant, an unknown ID and a node that the caller
-    /// cannot see give the same `404`. Call it before the write transaction: it takes a connection
-    /// of its own. A folder that is purged later leaves an agent that reaches nothing.
+    /// Checks the root of an agent scope: a node of the tenant. A node of another tenant and an
+    /// unknown ID give the same `404`. No foreign key does it since migration 0072 (card
+    /// FILES-SAFE, AUTHZ-6). Call it before the write transaction: it takes a connection of its own.
+    /// A folder that is purged later leaves an agent that reaches nothing.
     pub(crate) async fn check_scope_root(
         &self,
         ctx: &Context,
@@ -110,7 +110,7 @@ impl PgArea {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        if exists && scope_root_visible(self.authz.as_deref(), ctx, node).await? {
+        if exists {
             Ok(())
         } else {
             Err(Error::not_found("scope subtree"))
@@ -187,20 +187,6 @@ pub(crate) async fn audit(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-/// Whether the caller may name `node` as the root of an agent scope: it needs a `view` of its own
-/// ([`crate::authz::own_view`]: an app that is open to everyone signed in is not seen by that). True
-/// for a store without a relationship engine (tests).
-pub(crate) async fn scope_root_visible(
-    authz: Option<&dyn Authz>,
-    ctx: &Context,
-    node: crate::ids::NodeId,
-) -> Result<bool> {
-    let Some(authz) = authz else {
-        return Ok(true);
-    };
-    crate::authz::own_view(authz, &crate::authz::subject_of(ctx), node).await
 }
 
 /// The Postgres error code of a database error.

@@ -1397,31 +1397,17 @@ async fn agent_names_are_unique_per_owner(a: Area) {
     assert!(cut.name.ends_with(" (2)"));
 }
 
-/// Card FILES-SAFE, AUTHZ-6: the root of an agent scope is a node that the caller can see. A hidden
-/// node gives the same answer as an unknown ID, at each place that sets a scope.
-async fn a_scope_root_must_be_visible(a: Area) {
+/// Card FILES-SAFE, AUTHZ-6: the root of an agent scope is a node of the tenant. No foreign key says
+/// so any more. A node of another tenant gives the same answer as an unknown ID, at each place that
+/// sets a scope.
+async fn a_scope_root_must_be_a_node_of_the_tenant(a: Area) {
     let t = team(&a).await;
+    let foreign = team(&a).await.tenant.root_node_id;
     let (tid, root) = (t.tenant.id, t.tenant.root_node_id);
-    let guest = user(&a, "guest").await;
-    let (_i, token) = a
-        .tenants
-        .invite(
-            &ctx(tid, t.owner.id),
-            guest.email.clone(),
-            MemberRole::Guest,
-            None,
-        )
-        .await
-        .unwrap();
-    a.tenants
-        .accept_invitation(&Actor::user(guest.id), &token)
-        .await
-        .unwrap();
-    // The guest has no grant, so it does not see the root folder of the team.
-    let gc = ctx(tid, guest.id);
+    let mc = ctx(tid, t.member.id);
     let agent = a
         .agents
-        .register(&gc, new_agent("plain", None))
+        .register(&mc, new_agent("ok", Some(root)))
         .await
         .unwrap();
     let client = register_client(&a).await;
@@ -1431,25 +1417,14 @@ async fn a_scope_root_must_be_visible(a: Area) {
         .await
         .unwrap();
     let mut answers = Vec::new();
-    let engine = a.authz.as_ref().expect("this test needs an engine");
-    // The last round: the node is open to everyone signed in (a `signed_in` publication). That lets
-    // the guest use it, and does not show it (`authz::own_view`, card PRIV-1).
-    let everyone = crate::authz::SubjectRef::any_user();
-    let open = crate::authz::tuples::public_viewer(root, everyone);
-    for (node, publish) in [(root, false), (NodeId::new(), false), (root, true)] {
-        if publish {
-            let touch = crate::authz::RelationshipUpdate::Touch(open.clone());
-            crate::authz::Authz::write(&**engine, vec![touch])
-                .await
-                .unwrap();
-        }
-        let new = new_agent("blocker", Some(node));
-        let registered = a.agents.register(&gc, new.clone()).await.map(|_| ());
+    for node in [foreign, NodeId::new()] {
+        let new = new_agent("escape", Some(node));
+        let registered = a.agents.register(&mc, new.clone()).await.map(|_| ());
         let change = AgentUpdate {
             scope: Some(scope(Some(node), Role::View)),
             ..AgentUpdate::default()
         };
-        let updated = a.agents.update(&gc, agent.id, change).await.map(|_| ());
+        let updated = a.agents.update(&mc, agent.id, change).await.map(|_| ());
         let consent = Consent {
             request: sealed.clone(),
             approve: true,
@@ -1457,7 +1432,7 @@ async fn a_scope_root_must_be_visible(a: Area) {
             agent_id: None,
             new_agent: Some(new),
         };
-        let consented = a.oauth.consent(&Actor::user(guest.id), consent).await;
+        let consented = a.oauth.consent(&Actor::user(t.member.id), consent).await;
         for answer in [registered, updated, consented.map(|_| ())] {
             let e = answer.unwrap_err().to_api();
             assert_eq!(e.code, ErrorCode::NotFound);
@@ -1466,50 +1441,12 @@ async fn a_scope_root_must_be_visible(a: Area) {
     }
     answers.dedup();
     assert_eq!(answers.len(), 1, "{answers:?}");
-    // A member sees the root folder.
-    let mc = ctx(tid, t.member.id);
-    let agent = a
-        .agents
-        .register(&mc, new_agent("ok", Some(root)))
-        .await
-        .unwrap();
-    // The member loses the folder: no new agent on it, but the old one can still get less.
-    let object = crate::authz::ObjectRef::node(root);
-    let gone: Vec<_> = crate::authz::Authz::read(&**engine, &object)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(crate::authz::RelationshipUpdate::Delete)
-        .collect();
-    crate::authz::Authz::write(&**engine, gone).await.unwrap();
-    assert_eq!(
-        code(a.agents.register(&mc, new_agent("new", Some(root))).await),
-        ErrorCode::NotFound
-    );
-    let less = AgentUpdate {
-        scope: Some(scope(Some(root), Role::View)),
-        ..AgentUpdate::default()
-    };
-    let agent = a.agents.update(&mc, agent.id, less).await.unwrap();
-    assert_eq!(agent.scope.max_role, Role::View);
-}
-
-#[tokio::test]
-async fn memory_a_scope_root_must_be_visible() {
-    a_scope_root_must_be_visible(crate::identity::tests::memory()).await;
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn postgres_a_scope_root_must_be_visible(pool: sqlx::PgPool) {
-    let authz = std::sync::Arc::new(crate::authz::memory::MemoryAuthz::new(
-        crate::authz::schema::Schema::contract(),
-    ));
-    a_scope_root_must_be_visible(crate::identity::tests::postgres_with(pool, Some(authz))).await;
 }
 
 crate::conformance!(
     agent_names_are_unique_per_owner,
     agents_belong_to_their_owner,
+    a_scope_root_must_be_a_node_of_the_tenant,
     a_scope_subtree_stays_in_the_tenant,
     the_agent_limit_holds,
     reenabling_counts_against_the_agent_limit,

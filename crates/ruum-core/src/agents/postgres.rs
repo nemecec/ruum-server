@@ -363,8 +363,8 @@ impl AgentStore for PgAgentStore {
             let role = caller_role(&mut tx, ctx).await?;
             tx.commit().await?;
             check_access(relation(ctx, &agent, role), false)?;
-            // A root that stays the same gives nothing new: an owner who no longer sees the folder,
-            // or whose folder was purged, can still narrow the role or the time.
+            // A root that stays the same gives nothing new: an owner whose folder was purged can
+            // still narrow the role or the time.
             if agent.scope.subtree != Some(root) {
                 self.area.check_scope_root(ctx, root).await?;
             }

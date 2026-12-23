@@ -7826,8 +7826,9 @@ components:
         subtree:
           description: >-
             The folder the agent may touch. `null` means everything the user can reach in the
-            tenant. The user must see the folder (`404` otherwise). When the folder is purged, the
-            agent keeps this ID and reaches nothing until it gets another scope.
+            tenant. A folder that is not in the tenant gives `404`. When the folder is purged, the
+            agent keeps this ID and reaches no item until it gets another scope; the changes feed
+            still has the past entries of the folder that its user may see.
           oneOf:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
