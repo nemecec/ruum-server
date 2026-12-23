@@ -1346,8 +1346,8 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   that due time in the logs of all runtime API pods together (`a job run starts`, with `due`), that run
   once in the app, and the app's `403` for a request from outside to the job's path. In the test
   app's own space it also looks at apps with a job that are in the trash or suspended: no start of
-  that due time and no new sandbox. When a runtime API pod is replaced or restarts meanwhile, its log is
-  gone: the check says INCOMPLETE (exit 2), run it again.
+  that due time and no new sandbox. When a runtime API pod or the test app restarts meanwhile, a part of the
+  evidence is gone: the check says INCOMPLETE (exit 2), run it again.
 - **The test app (the person, once).** Deploy `testapps/node22-job` as a folder in the test space and
   publish it (`access: public` needs the platform's approval, as for the node22 smoke app). Put its
   host in `secrets.env`: `STG_SMOKE_JOBS_HOST=<app>.<tenant slug>.apps.staging.ruumapps.net`. Until then

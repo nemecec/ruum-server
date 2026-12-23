@@ -44,7 +44,9 @@ echo "$*" >>"$F/curl-calls"
 if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then printf '%s' "$(cat "$F/outside")"; exit 0; fi
 [[ -f "$F/app-down" ]] && exit 7
 # runs: "<time> <run>" lines; the app shows those that have come.
-jq -Rn --argjson now "$now" '{app: "ruum-node22-job", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs"
+# reboot-at: the app restarts then, and its list starts again.
+b=0; [[ ! -f "$F/reboot-at" ]] || ((now < $(cat "$F/reboot-at"))) || b="$(cat "$F/reboot-at")"
+jq -Rn --argjson now "$now" --argjson b "$b" '{app: "ruum-node22-job", boot: "b\($b)", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now and (.[0] | tonumber) >= $b) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs"
 FAKE
 cat >"$TMP/bin/kubectl" <<'FAKE'
 #!/usr/bin/env bash
@@ -110,6 +112,11 @@ want 0 "$PASSED" 'started one run' "one run of the due time passes"
 # of a pod that restarted is gone.
 reset; : >"$F/rt-log"; sent $((DUE + 152)) $A $DUE $R1; printf '%s %s\n' $((DUE + 187)) $R1 >"$F/runs"; run
 want 0 "$PASSED" 'the app got this run once' "a run that was claimed again after a lost answer passes"
+# Kimi review 5 of JOBS-1: the same for the list of an app that restarted.
+reset; echo $((DUE + 30)) >"$F/reboot-at"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the test app restarted' "an app that restarts after the run makes the check incomplete, not failed"
+reset; echo $((DUE + 30)) >"$F/reboot-at"; printf '%s %s\n' $((DUE + 60)) $R1 >>"$F/runs"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the test app restarted' "and one that got the run before and after its restart never passes"
 reset; echo $((DUE + 30)) >"$F/restart-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
 reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run

@@ -145,13 +145,14 @@ running="$(grep -c . <<<"$pods" || true)"
 [[ "$running" -ge 2 ]] && pass "$running runtime API pods run, each with the scheduler" ||
   fail "$running runtime API pods run: two are needed to prove that a due time goes to one of them"
 
-# app_runs: puts the runs the app got into $runs, one ID per line for each time. Exit 1 without the test app's answer.
-runs=""
+# app_runs: puts the runs the app got into $runs, one ID per line for each time, and the ID of its
+# process into $boot (its list is gone when it changes). Exit 1 without the test app's answer.
+runs="" boot=""
 app_runs() {
   local body
   body="$(curl -sS --max-time 40 "https://$HOST/jobs" 2>/dev/null)" || return 1
   jq -e '.app == "ruum-node22-job"' <<<"$body" >/dev/null 2>&1 || return 1
-  runs="$(jq -r '.runs[].run' <<<"$body")"
+  runs="$(jq -r '.runs[].run' <<<"$body")" boot="$(jq -r '.boot' <<<"$body")"
 }
 awake=no
 for _ in 1 2 3 4 5 6; do
@@ -172,14 +173,19 @@ fi
 next_due() {
   sql "select extract(epoch from next_due)::bigint || ' ' || extract(epoch from now())::bigint from app_jobs where tenant_id = '$T' and app_node_id = '$A' and job = 'tick'"
 }
-# starts APP FILTER: the IDs of the runs that the runtime API pods sent to APP, one line for each
-# time, whose due time passes the jq FILTER (. is the due time, $due the watched one). From their
-# logs, so runs that have ended count too.
-starts() {
+# read_log: puts the logs of all runtime API pods into $rtlog.
+rtlog=""
+read_log() {
   local log
   log="$(kread kubectl -n ruum logs -l app=ruum-runtime-api --since=15m --tail=-1 --prefix=false)" || return 1
+  rtlog="$log"
+}
+# starts APP FILTER: the IDs of the runs in $rtlog that the runtime API pods sent to APP, one line for
+# each time, whose due time passes the jq FILTER (. is the due time, $due the watched one). Runs
+# that have ended count too.
+starts() {
   jq -Rr --arg app "$1" --argjson due "$due" "fromjson? | select(type == \"object\") | .fields // {}
-    | select(.message == \"a job run starts\" and .app == \$app and ((.due // 0) | $2)) | .run" <<<"$log"
+    | select(.message == \"a job run starts\" and .app == \$app and ((.due // 0) | $2)) | .run" <<<"$rtlog"
 }
 # The due time to watch: the next one.
 due="" end=$(($(date +%s) + DUE_WAIT))
@@ -203,24 +209,25 @@ if ! pods_before="$(instances)" || [[ -z "$pods_before" ]]; then unread "could n
 # waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
 # before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
 # list.
-end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0
+end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0 boot_before="$boot"
 while :; do
   app_runs || true
   at="$(date +%s)"
-  if [[ $again == 0 ]] && ((at >= due - offset)) && first="$(starts "$A" '. == $due' | head -n 1)" &&
+  if [[ $again == 0 ]] && ((at >= due - offset)) && read_log && first="$(starts "$A" '. == $due' | head -n 1)" &&
     [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
     again=$(($(date +%s) + AGAIN_WAIT))
   fi
   ((at < end || at < again || (again == 0 && at < late))) || break
   sleep "$POLL"
 done
-if ! sent="$(starts "$A" '. == $due')"; then
-  unread "could not read the runtime API's log: $(kread_err)"; finish
-fi
+# One last read of the logs for everything below, and only then the look at the pods: the logs are
+# complete only when the pods are the same.
+if ! read_log; then unread "could not read the runtime API's log: $(kread_err)"; finish; fi
 if ! pods_after="$(instances)" || [[ -z "$pods_after" ]]; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
 if [[ "$pods_before" != "$pods_after" ]]; then
   unread "a runtime API pod was replaced or restarted while the check watched the due time $due, so the logs do not hold every start: run it again"; finish
 fi
+sent="$(starts "$A" '. == $due')"
 n="$(grep -c . <<<"$sent" || true)"
 if [[ "$n" != 1 ]]; then
   fail "the due time $due (seconds since 1970) of the job started $n runs in all runtime API pods together, want 1"
@@ -230,6 +237,8 @@ else
   pass "the due time $due (seconds since 1970) of the job started one run, in one runtime API pod"
   if ! app_runs; then
     fail "https://$HOST/jobs stopped answering"
+  elif [[ "$boot" != "$boot_before" ]]; then
+    unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"
   else
     got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
     [[ "$got" == 1 ]] && pass "the app got this run once" || fail "the app got the run of the due time $due $got times, want once"
@@ -255,11 +264,10 @@ for kind in suspended trashed; do
   while read -r id; do
     [[ "$id" =~ ^$UUID_RE$ ]] || continue
     count=$((count + 1))
-    if ! left="$(kread kubectl -n ruum-apps get pods -l "ruum.managed=ruum-runtime,ruum.tenant=$T,ruum.app=$id,ruum.env=live" -o json)" ||
-      ! sent="$(starts "$id" '. >= $due')"; then
+    if ! left="$(kread kubectl -n ruum-apps get pods -l "ruum.managed=ruum-runtime,ruum.tenant=$T,ruum.app=$id,ruum.env=live" -o json)"; then
       unread "could not look at the $kind app $id: $(kread_err)"; bad=1; continue
     fi
-    ran="$(grep -c . <<<"$sent" || true)"
+    ran="$(starts "$id" '. >= $due' | grep -c . || true)"
     pods="$(jq -r --argjson due "$due" '[.items[] | select((.metadata.creationTimestamp | fromdateiso8601) >= $due)] | length' <<<"$left" 2>/dev/null)"
     [[ "$ran" == 0 && "$pods" == 0 ]] || { fail "the $kind app $id got a run: $ran started runs, ${pods:-unknown} new sandbox pods"; bad=1; }
   done <<<"$apps"
