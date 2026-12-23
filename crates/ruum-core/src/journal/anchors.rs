@@ -1,0 +1,249 @@
+//! What stays of the journal entries that the retention deletes (card ERASE-1, decision 0011-1).
+//!
+//! The changes feed answers "who may learn about this node" from older entries: the place of a
+//! node before a trash, the grants on it, the target of a member link, the items of a publication
+//! ([`super::feed`]). Without them a guest with a share from last year would never learn that a
+//! file in it went to the trash. So the retention keeps the newest of these facts per node, the
+//! state just before the oldest kept entry, in one row per slot. The feed then gives the same
+//! answers for every entry that is kept.
+//!
+//! An anchor holds IDs, roles and kinds only: no name, no address, no actor. No answer shows one:
+//! [`super::Journal::node_entries`] is the only reader, and only the feed calls that.
+//!
+//! This module is the rule. The two journals store the result
+//! ([`super::memory::MemoryJournal`], [`super::postgres::expire_batch`]).
+
+use super::{EventType, JournalEntry, PARENT_EVENTS, parent_after};
+use crate::actor::{Actor, PrincipalKind, PrincipalRef};
+use crate::ids::{NodeId, PrincipalId, TenantId};
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+const PARENT: &str = "parent";
+const MEMBER_LINK: &str = "member_link";
+const PUBLICATION: &str = "publication";
+
+/// One kept fact of a node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    pub node: NodeId,
+    pub slot: String,
+    pub seq: i64,
+    pub event: EventType,
+    pub at: OffsetDateTime,
+    /// The folder of the node (slot `parent` only).
+    pub parent: Option<NodeId>,
+    pub data: Value,
+}
+
+impl Anchor {
+    /// The anchor as an entry for the feed's lookups, without an actor (the nil ID).
+    pub fn into_entry(self, tenant: TenantId) -> JournalEntry {
+        JournalEntry {
+            tenant_id: tenant,
+            seq: self.seq,
+            node_id: Some(self.node),
+            revision: None,
+            event: self.event,
+            actor: Actor {
+                actor: PrincipalRef {
+                    kind: PrincipalKind::User,
+                    id: PrincipalId(Uuid::nil()),
+                },
+                on_behalf_of: None,
+            },
+            at: self.at,
+            data: self.data,
+        }
+    }
+}
+
+/// What a deleted entry does to the anchors. Apply the changes of the entries in `seq` order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// The new fact of its node and slot; it replaces an older one.
+    Set(Anchor),
+    /// The fact ended (a removed grant).
+    Drop { node: NodeId, slot: String },
+    /// The node is purged: its facts go, and those of every node below it.
+    DropTree(NodeId),
+}
+
+/// Only the named keys of `data`.
+fn only(data: &Value, keys: &[&str]) -> Value {
+    let mut out = Map::new();
+    for k in keys {
+        if let Some(v) = data.get(*k) {
+            out.insert((*k).to_owned(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// What the deletion of `entry` changes in the anchors.
+pub fn changes(entry: &JournalEntry) -> Vec<Change> {
+    let Some(node) = entry.node_id else {
+        return Vec::new();
+    };
+    let set = |slot: String, parent, data| {
+        Change::Set(Anchor {
+            node,
+            slot,
+            seq: entry.seq,
+            event: entry.event,
+            at: entry.at,
+            parent,
+            data,
+        })
+    };
+    let d = &entry.data;
+    let mut out = Vec::new();
+    match entry.event {
+        EventType::NodePurged => out.push(Change::DropTree(node)),
+        e if PARENT_EVENTS.contains(&e) => {
+            let keys = ["parent_id", "new_parent_id", "old_parent_id"];
+            out.push(set(PARENT.into(), parent_after(entry), only(d, &keys)));
+            if d["link_kind"].as_str() == Some("member") {
+                let data = only(d, &["link_kind", "link_target"]);
+                out.push(set(MEMBER_LINK.into(), None, data));
+            }
+        }
+        EventType::GrantAdded | EventType::GrantUpdated | EventType::GrantRemoved => {
+            if let Some(id) = d["grant_id"].as_str() {
+                let slot = format!("grant:{id}");
+                // Only a grant to a user counts for the past (`feed::Memo::grant_states`); an
+                // address never gets an anchor.
+                if entry.event != EventType::GrantRemoved
+                    && d["grantee"]["type"].as_str() == Some("user")
+                {
+                    let mut data = only(d, &["grant_id", "role", "new_role"]);
+                    data["grantee"] = only(&d["grantee"], &["type", "id"]);
+                    out.push(set(slot, None, data));
+                } else {
+                    out.push(Change::Drop { node, slot });
+                }
+            }
+        }
+        EventType::ProjectPublicationChanged => {
+            let mut data = only(d, &["audience"]);
+            data["items"] = d["items"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|i| only(i, &["node_id", "kind"]))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+                .into();
+            out.push(set(PUBLICATION.into(), None, data));
+        }
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::UserId;
+    use serde_json::json;
+
+    fn entry(event: EventType, data: Value) -> JournalEntry {
+        JournalEntry {
+            tenant_id: TenantId::new(),
+            seq: 7,
+            node_id: Some(NodeId::new()),
+            revision: Some(1),
+            event,
+            actor: Actor::user(UserId::new()),
+            at: crate::now(),
+            data,
+        }
+    }
+
+    /// Names, addresses, labels and the actor never reach an anchor.
+    #[test]
+    fn an_anchor_holds_ids_and_roles_only() {
+        let secret = "maria.tamm";
+        let id = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let cases = [
+            entry(
+                EventType::NodeCreated,
+                json!({ "parent_id": id, "name": secret, "kind": "link", "link_kind": "member",
+                        "link_target": id, "note": secret }),
+            ),
+            entry(
+                EventType::NodeMoved,
+                json!({ "old_parent_id": id, "new_parent_id": id, "old_name": secret,
+                        "new_name": secret }),
+            ),
+            entry(
+                EventType::NodeRenamed,
+                json!({ "parent_id": id, "old_name": secret, "new_name": secret }),
+            ),
+            entry(
+                EventType::GrantAdded,
+                json!({ "grant_id": id, "role": "view", "message": secret,
+                        "grantee": { "type": "user", "id": user, "name": secret } }),
+            ),
+            entry(
+                EventType::GrantAdded,
+                json!({ "grant_id": id, "role": "view",
+                        "grantee": { "type": "email", "email": secret } }),
+            ),
+            entry(
+                EventType::ProjectPublicationChanged,
+                json!({ "audience": "signed_in", "title": secret,
+                        "items": [{ "node_id": id, "kind": "app", "name": secret }] }),
+            ),
+        ];
+        for e in cases {
+            for c in changes(&e) {
+                assert!(!format!("{c:?}").contains(secret), "{c:?}");
+                if let Change::Set(a) = c {
+                    let back = a.into_entry(e.tenant_id);
+                    assert_eq!(back.actor.actor.id.0, Uuid::nil());
+                    assert_eq!(back.actor.on_behalf_of, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_grant_and_an_email_grant_leave_no_anchor() {
+        let id = Uuid::now_v7();
+        for (event, kind) in [
+            (EventType::GrantRemoved, "user"),
+            (EventType::GrantAdded, "email"),
+            (EventType::GrantAdded, "tenant_members"),
+        ] {
+            let e = entry(
+                event,
+                json!({ "grant_id": id, "grantee": { "type": kind } }),
+            );
+            assert_eq!(
+                changes(&e),
+                vec![Change::Drop {
+                    node: e.node_id.unwrap(),
+                    slot: format!("grant:{id}")
+                }]
+            );
+        }
+    }
+
+    /// Every event that the feed looks up in the past leaves an anchor.
+    #[test]
+    fn the_events_of_the_feed_lookups_are_covered() {
+        for e in PARENT_EVENTS {
+            let c = changes(&entry(*e, json!({ "parent_id": Uuid::now_v7() })));
+            assert!(
+                matches!(&c[..], [Change::Set(a)] if a.slot == PARENT),
+                "{e:?}"
+            );
+        }
+        assert!(changes(&entry(EventType::VersionCreated, json!({}))).is_empty());
+    }
+}

@@ -425,6 +425,7 @@ proptest! {
         agent_scope in any::<Index>(),
         agent_role in role(),
         cursors in prop::collection::vec((any::<Index>(), 1u32..8), 3),
+        cut in any::<Index>(),
     ) {
         block_on(async {
             let mut run = Run::new(agent_scope, agent_role).await;
@@ -552,6 +553,38 @@ proptest! {
                         }
                         _ => {}
                     }
+                }
+            }
+
+            // The retention (card ERASE-1): after it deleted the entries up to any position, the
+            // feed says the same about every kept entry. A node that is in the trash at that
+            // position is the exception: the facts before its trash are gone, so the feed may
+            // leave its entries out, and never adds one. (A trash ends after 60 days at most, the
+            // journal is kept 90.)
+            let cut = cut.index(latest as usize + 1) as i64;
+            let mut in_trash = HashSet::new();
+            for e in all.iter().filter(|e| e.seq <= cut) {
+                match e.event {
+                    EventType::NodeTrashed => in_trash.insert(e.node_id),
+                    EventType::NodeRestored | EventType::NodePurged => in_trash.remove(&e.node_id),
+                    _ => false,
+                };
+            }
+            let mut before = Vec::new();
+            for o in 0..run.observers.len() {
+                before.push(run.follow(o, Some(cut), 1000).await);
+            }
+            run.team.h.journal.prune_before(run.team.tenant, cut + 1);
+            for (o, (items, markers)) in before.iter().enumerate() {
+                let who = run.observers[o].0;
+                let (kept, kept_markers) = run.follow(o, Some(cut), 1000).await;
+                if in_trash.is_empty() {
+                    assert_eq!(seqs(&kept), seqs(items), "{who}: entries after a cut at {cut}");
+                    assert_eq!(marks(&kept_markers), marks(markers), "{who}: markers after a cut at {cut}");
+                } else {
+                    let (items, markers) = (seqs(items), marks(markers));
+                    assert!(seqs(&kept).iter().all(|s| items.contains(s)), "{who}: more after a cut at {cut}");
+                    assert!(marks(&kept_markers).iter().all(|m| markers.contains(m)), "{who}: more markers after a cut at {cut}");
                 }
             }
         });

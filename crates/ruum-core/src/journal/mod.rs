@@ -15,6 +15,7 @@
 //! what the caller sees of a whole subtree (grants, member links, moves across visible folders,
 //! restores), the feed adds a [`ResyncMarker`] for the caller.
 
+pub mod anchors;
 pub mod feed;
 pub mod memory;
 pub mod postgres;
@@ -431,6 +432,65 @@ fn refuse_unwritable(event: EventType, read_only: &[EventType]) -> Result<()> {
     Ok(())
 }
 
+/// The ID of the grant that an entry with an email grantee names (`grant_id`, or `role_grant_id`
+/// for an app role).
+pub(crate) fn email_grant_id(data: &serde_json::Value) -> Option<uuid::Uuid> {
+    if data["grantee"]["type"].as_str() != Some("email") {
+        return None;
+    }
+    data["grant_id"]
+        .as_str()
+        .or_else(|| data["role_grant_id"].as_str())?
+        .parse()
+        .ok()
+}
+
+/// Takes the address of an email grantee out of the data of a new entry (card ERASE-1,
+/// decision 0011-1). The entry names the grant, and the journal keeps the address once, next to
+/// the entries. Both journals call this in `append`, the only way to write, so no writer can
+/// forget it.
+pub(crate) fn take_address(data: &mut serde_json::Value) -> Option<(uuid::Uuid, String)> {
+    let id = email_grant_id(data);
+    let email = data
+        .get_mut("grantee")
+        .filter(|g| g["type"].as_str() == Some("email"))?
+        .as_object_mut()?
+        .remove("email")?;
+    Some((id?, email.as_str()?.to_owned()))
+}
+
+/// Puts the kept address back into the data of `entries` (pass only
+/// those whose reader may see it). An entry of an earlier release has its address still.
+pub(crate) async fn fill_addresses<'a>(
+    journal: &dyn Journal,
+    ctx: &Context,
+    entries: impl Iterator<Item = &'a mut serde_json::Value>,
+) -> Result<()> {
+    let mut open: Vec<(uuid::Uuid, &mut serde_json::Value)> = entries
+        .filter(|d| d["grantee"].get("email").is_none())
+        .filter_map(|d| email_grant_id(d).map(|id| (id, d)))
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<uuid::Uuid> = open.iter().map(|(id, _)| *id).collect();
+    let known = journal.grant_addresses(ctx, &ids).await?;
+    put_addresses(&known, &mut open);
+    Ok(())
+}
+
+/// See [`fill_addresses`].
+pub(crate) fn put_addresses(
+    known: &std::collections::HashMap<uuid::Uuid, String>,
+    open: &mut [(uuid::Uuid, &mut serde_json::Value)],
+) {
+    for (id, data) in open {
+        if let Some(email) = known.get(id) {
+            data["grantee"]["email"] = email.clone().into();
+        }
+    }
+}
+
 /// The read side of the journal. Appending is not in this trait: it must run in the
 /// transaction of the change ([`postgres::append`], [`memory::MemoryJournal::append`]).
 #[async_trait]
@@ -454,7 +514,9 @@ pub trait Journal: Send + Sync {
 
     /// The entries on `node` with a `seq` below `before` whose type is one of `events`, newest
     /// first, at most `limit`. The changes feed uses it for nodes that are gone or trashed: the
-    /// last known parent, the grants on the node, the link fields of its creation.
+    /// last known parent, the grants on the node, the link fields of its creation. The facts that
+    /// the retention kept of deleted entries ([`anchors`]) are in the answer too, without an
+    /// actor. So never show these entries to anyone.
     async fn node_entries(
         &self,
         ctx: &Context,
@@ -463,6 +525,15 @@ pub trait Journal: Send + Sync {
         events: &[EventType],
         limit: u32,
     ) -> Result<Vec<JournalEntry>>;
+
+    /// The email addresses of email grantees, by the ID of the grant or of the app role grant.
+    /// New entries name the grant and not the address (card ERASE-1); an ID without a kept
+    /// address is not in the answer. The caller decides who may see them.
+    async fn grant_addresses(
+        &self,
+        ctx: &Context,
+        grants: &[uuid::Uuid],
+    ) -> Result<std::collections::HashMap<uuid::Uuid, String>>;
 
     /// The parent of `node` after the newest entry on it before `before` that names a parent
     /// (see [`PARENT_EVENTS`] and [`parent_after`]). The changes feed uses it for purged nodes,

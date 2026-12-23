@@ -86,6 +86,13 @@ Every change to a node writes one row to the journal in the same database transa
 - the event bus (thumbnails, search index, provider webhooks),
 - the audit log.
 
+Entries are kept for 90 days (decision 0011-1). A cursor older than the oldest kept entry gets
+`410 cursor_expired`, and the client lists the tree again. For the changes feed the server keeps the
+last place, the grants and the publication of each node (IDs and roles only, `journal_anchors`), so a
+guest with a share from last year still learns that a file in it went to the trash. An entry names an
+email grant by its ID; the address is kept once, next to the journal, until 90 days after the last
+entry that names the grant.
+
 Build this from day one. A sync client without it is very hard to add later.
 
 ### 2.6 Core tables (sketch)
@@ -2266,7 +2273,9 @@ between cells is a tenant export and import, which you need for data portability
   CSP, so an uploaded HTML file cannot run as the platform.
 - Audit log per tenant (from the journal and auth events), exportable. Kept for one year; the network
   address and browser data in it for 90 days. The journal of changes and the database query log are kept
-  for 90 days (decision 0011-1; not built yet, today nothing deletes these rows).
+  for 90 days (decision 0011-1; built by card ERASE-1, `ruum_core::retention`). It deletes only with the
+  setting `RUUM_RETENTION=on`; without it the server counts what it would delete.
+  After 90 days the audit log shows sign-ins, members, agents and keys, and no longer each file change.
 - GDPR: data processing agreement, data in the EU, export and delete per user and per tenant, opt-in
   for face grouping.
 

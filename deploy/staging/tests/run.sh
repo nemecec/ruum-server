@@ -908,6 +908,11 @@ if has helm; then
   has_line "$TMP/out" '{ name: RUUM_PLAN_DOWNGRADES, value: "paused" }' && ok "server.planDowngrades=paused pauses the plan gate" || bad "server.planDowngrades=paused does not reach RUUM_PLAN_DOWNGRADES"
   expect 1 "charts/ruum refuses a bare on (YAML true) as server.planDowngrades" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set server.planDowngrades=true
   expect 1 "charts/ruum refuses another server.planDowngrades" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set-string server.planDowngrades=maybe
+  # Card ERASE-1: nothing is deleted on staging before a person has read the counts.
+  want "$TMP/server.yaml" "the deletion of old records starts as a dry run (RUUM_RETENTION)" '{ name: RUUM_RETENTION, value: "dry-run" }'
+  expect 0 "charts/ruum renders server.retention=on" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set-string server.retention=on --show-only templates/server.yaml
+  has_line "$TMP/out" '{ name: RUUM_RETENTION, value: "on" }' && ok "server.retention=on turns the deletion on" || bad "server.retention=on does not reach RUUM_RETENTION"
+  expect 1 "charts/ruum refuses a bare on (YAML true) as server.retention" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set server.retention=true
   want "$TMP/server.yaml" "the server drains for RUUM_SHUTDOWN_GRACE_SECONDS" '{ name: RUUM_SHUTDOWN_GRACE_SECONDS, value: "35" }'
   want "$TMP/server.yaml" "a preStop pause takes the pod out of the Service before SIGTERM" "sleep: { seconds: 10 }"
   want "$TMP/server.yaml" "ruum-server has a disruption budget" "kind: PodDisruptionBudget"

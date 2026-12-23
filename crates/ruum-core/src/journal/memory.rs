@@ -3,6 +3,7 @@
 //! The in-memory stores share one `MemoryJournal` (in an `Arc`) and call
 //! [`MemoryJournal::append`] for each change.
 
+use super::anchors::{self, Anchor, Change};
 use super::{EventType, Journal, JournalEntry, NewEntry, check_cursor, encode_cursor};
 use crate::actor::Context;
 use crate::error::Result;
@@ -20,6 +21,38 @@ struct TenantJournal {
     last_seq: i64,
     /// The kept entries, oldest first.
     entries: Vec<JournalEntry>,
+    /// What stays of the dropped entries, by node and slot ([`super::anchors`]).
+    anchors: HashMap<(NodeId, String), Anchor>,
+    /// The addresses of email grantees, by grant ([`super::take_address`]).
+    addresses: HashMap<uuid::Uuid, String>,
+}
+
+impl TenantJournal {
+    fn anchor(&mut self, change: Change) {
+        match change {
+            Change::Set(a) => {
+                self.anchors.insert((a.node, a.slot.clone()), a);
+            }
+            Change::Drop { node, slot } => {
+                self.anchors.remove(&(node, slot));
+            }
+            Change::DropTree(root) => {
+                let mut gone = vec![root];
+                let mut i = 0;
+                while i < gone.len() {
+                    let below: Vec<NodeId> = self
+                        .anchors
+                        .values()
+                        .filter(|a| a.parent == Some(gone[i]) && !gone.contains(&a.node))
+                        .map(|a| a.node)
+                        .collect();
+                    gone.extend(below);
+                    i += 1;
+                }
+                self.anchors.retain(|(n, _), _| !gone.contains(n));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -58,11 +91,14 @@ impl MemoryJournal {
         .seq
     }
 
-    fn push(&self, ctx: &Context, entry: NewEntry) -> JournalEntry {
+    fn push(&self, ctx: &Context, mut entry: NewEntry) -> JournalEntry {
         let written = {
             let mut tenants = self.tenants.lock().expect("journal lock");
             let t = tenants.entry(ctx.tenant).or_default();
             t.last_seq += 1;
+            if let Some((id, email)) = super::take_address(&mut entry.data) {
+                t.addresses.insert(id, email);
+            }
             let written = JournalEntry {
                 tenant_id: ctx.tenant,
                 seq: t.last_seq,
@@ -81,12 +117,32 @@ impl MemoryJournal {
     }
 
     /// Drops the entries of the tenant with a `seq` below `seq`, as the journal retention does.
-    /// For tests of `cursor_expired`.
+    /// For tests: the running server keeps an in-memory journal for as long as it lives.
     pub fn prune_before(&self, tenant: TenantId, seq: i64) {
         let mut tenants = self.tenants.lock().expect("journal lock");
         if let Some(t) = tenants.get_mut(&tenant) {
-            t.entries.retain(|e| e.seq >= seq);
+            let kept = t.entries.iter().position(|e| e.seq >= seq);
+            let gone: Vec<_> = t.entries.drain(..kept.unwrap_or(t.entries.len())).collect();
+            for change in gone.iter().flat_map(anchors::changes) {
+                t.anchor(change);
+            }
         }
+    }
+
+    /// See [`Journal::grant_addresses`].
+    pub fn addresses(
+        &self,
+        tenant: TenantId,
+        grants: &[uuid::Uuid],
+    ) -> HashMap<uuid::Uuid, String> {
+        let tenants = self.tenants.lock().expect("journal lock");
+        let Some(t) = tenants.get(&tenant) else {
+            return HashMap::new();
+        };
+        grants
+            .iter()
+            .filter_map(|g| Some((*g, t.addresses.get(g)?.clone())))
+            .collect()
     }
 
     /// All kept entries of the tenant, oldest first. For the in-memory audit log.
@@ -145,22 +201,37 @@ impl Journal for MemoryJournal {
         events: &[EventType],
         limit: u32,
     ) -> Result<Vec<JournalEntry>> {
+        let wanted = |e: &JournalEntry| {
+            e.seq < before && e.node_id == Some(node) && events.contains(&e.event)
+        };
         let tenants = self.tenants.lock().expect("journal lock");
-        Ok(tenants
-            .get(&ctx.tenant)
-            .map(|t| {
-                t.entries
-                    .iter()
-                    .rev()
-                    .filter(|e| {
-                        e.seq < before && e.node_id == Some(node) && events.contains(&e.event)
-                    })
-                    .take(limit as usize)
-                    .cloned()
-                    .map(JournalEntry::generic_if_unknown)
-                    .collect()
-            })
-            .unwrap_or_default())
+        let Some(t) = tenants.get(&ctx.tenant) else {
+            return Ok(Vec::new());
+        };
+        let mut anchored: Vec<JournalEntry> = t
+            .anchors
+            .values()
+            .map(|a| a.clone().into_entry(ctx.tenant))
+            .filter(|e| wanted(e))
+            .collect();
+        anchored.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        Ok(t.entries
+            .iter()
+            .rev()
+            .filter(|e| wanted(e))
+            .cloned()
+            .chain(anchored)
+            .take(limit as usize)
+            .map(JournalEntry::generic_if_unknown)
+            .collect())
+    }
+
+    async fn grant_addresses(
+        &self,
+        ctx: &Context,
+        grants: &[uuid::Uuid],
+    ) -> Result<HashMap<uuid::Uuid, String>> {
+        Ok(self.addresses(ctx.tenant, grants))
     }
 
     async fn wait_for(&self, ctx: &Context, after: i64, timeout: Duration) -> Result<bool> {

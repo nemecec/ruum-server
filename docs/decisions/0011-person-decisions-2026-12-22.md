@@ -9,7 +9,8 @@ what is true today.
 1. **How long records are kept (PV-6, plan Q1).** What people did (the audit log): **one year**. The
    network address and the browser data in it: **90 days**. Changes (the journal) and database questions
    (the query log): **90 days**. This answers open question 8 of `docs/STEP2.md` for the time.
-   *Today:* no code deletes any of these rows (backlog T-453).
+   *Today:* built by card ERASE-1 (backlog T-453), in dry-run mode: the server counts the old rows and
+   deletes nothing until `RUUM_RETENTION=on`.
    Values that a person shared in a problem report are point 6.
 2. **Old versions of an app (plan Q5, T-304).** The live version and the last **10** stay available to go
    back to. Older ones stay in the history as entries, but nobody can go back to them.

@@ -45,6 +45,9 @@ RUUM_MAIL_FROM required
 RUUM_PLAN_LIMITS optional
 RUUM_PLAN_DOWNGRADES optional
 
+# The deletion of old records (config.rs, ruum-core retention.rs; card ERASE-1): on or dry-run
+RUUM_RETENTION optional
+
 # Sign-up allow-list (config.rs, ruum-api signup.rs). Required until the public launch.
 RUUM_SIGNUP_ALLOWED_EMAILS required
 RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS optional

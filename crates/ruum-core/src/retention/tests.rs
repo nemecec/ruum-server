@@ -1,0 +1,306 @@
+use super::*;
+use crate::actor::{Actor, Context};
+use crate::ids::{NodeId, UserId};
+use crate::journal::{EventType, Journal, NewEntry, postgres};
+use serde_json::json;
+
+/// `sql` as the system, with one ID and one time.
+async fn exec(pool: &PgPool, sql: &'static str, id: Uuid, at: OffsetDateTime) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(sql)
+        .bind(id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn number(pool: &PgPool, sql: &'static str, id: Uuid) -> i64 {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+/// A space with one row of each kind at each age (days).
+async fn space(pool: &PgPool, now: OffsetDateTime, ages: &[i64]) -> TenantId {
+    let tenant = TenantId::new();
+    let t = tenant.0;
+    // One transaction: a typed node and its row are checked at the commit.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for sql in [
+        "insert into tenants (id, name, kind, created_kind, created_by, created_at) \
+         values ($1, 'Test', 'team', 'user', $1, $2)",
+        "insert into users (id, tenant_id, email, display_name, created_at) \
+         values ($1, $1, 'x@example.test', 'x', $2)",
+        "insert into nodes (id, tenant_id, name, kind, type, owner_id, created_kind, created_by, \
+         updated_kind, updated_by, created_at) \
+         values ($1, $1, 'db', 'typed', 'database', $1, 'user', $1, 'user', $1, $2)",
+        "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+         content_hash, content_type, actor_kind, actor, created_at) \
+         values ($1, $1, $1, '\\x7b7d', 'typed_manifest_v1', 2, \
+         '\\x0000000000000000000000000000000000000000000000000000000000000000', \
+         'application/json', 'user', $1, $2)",
+        "insert into typed_nodes (tenant_id, node_id, type, provider, desired_version, state, \
+         generation, updated_at) values ($1, $1, 'database', 'ruum.database', $1, 'ready', 1, $2)",
+        "insert into databases (tenant_id, node_id, engine, engine_version, cluster, engine_name, \
+         extensions, size_bytes, created_at) values ($1, $1, 'postgres', '17', 'dev', \
+         'd_' || right(replace($1::text, '-', ''), 16), '{}', 0, $2)",
+    ] {
+        sqlx::query(sql)
+            .bind(t)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let ctx = Context {
+        tenant,
+        actor: Actor::user(UserId(t)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let mut ages = ages.to_vec();
+    ages.sort_by_key(|a| std::cmp::Reverse(*a));
+    for age in ages {
+        let at = now - time::Duration::days(age);
+        exec(
+            pool,
+            "insert into audit (id, tenant_id, action, actor_kind, actor, ip, user_agent, at) \
+             values (gen_random_uuid(), $1, 'auth.login', 'user', $1, '192.0.2.1', 'Browser', $2)",
+            t,
+            at,
+        )
+        .await;
+        exec(
+            pool,
+            "insert into database_queries (id, tenant_id, node_id, mode, statement, \
+             statement_hash, outcome, actor_kind, actor, at) values (gen_random_uuid(), $1, $1, \
+             'read', 'x', decode(repeat('00', 32), 'hex'), 'ok', 'user', $1, $2)",
+            t,
+            at,
+        )
+        .await;
+        let mut tx = begin_tenant(pool, tenant).await.unwrap();
+        let grant = Uuid::now_v7();
+        let e = postgres::append(
+            &mut tx,
+            &ctx,
+            NewEntry {
+                node_id: Some(NodeId(t)),
+                revision: None,
+                event: EventType::GrantAdded,
+                data: json!({ "grant_id": grant, "role": "view",
+                    "grantee": { "type": "email", "email": "guest@example.test" } }),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("update journal set at = $3 where tenant_id = $1 and seq = $2")
+            .bind(t)
+            .bind(e.seq)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update journal_addresses set last_named_at = $3 where tenant_id = $1 and grant_id = $2",
+        )
+        .bind(t)
+        .bind(grant)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    tenant
+}
+
+/// (audit rows, audit rows with an address or a browser, journal, addresses, queries).
+async fn rows(pool: &PgPool, t: TenantId) -> [i64; 5] {
+    [
+        number(pool, "select count(*) from audit where tenant_id = $1", t.0).await,
+        number(
+            pool,
+            "select count(*) from audit where tenant_id = $1 \
+             and (ip is not null or user_agent is not null)",
+            t.0,
+        )
+        .await,
+        number(
+            pool,
+            "select count(*) from journal where tenant_id = $1",
+            t.0,
+        )
+        .await,
+        number(
+            pool,
+            "select count(*) from journal_addresses where tenant_id = $1",
+            t.0,
+        )
+        .await,
+        number(
+            pool,
+            "select count(*) from database_queries where tenant_id = $1",
+            t.0,
+        )
+        .await,
+    ]
+}
+
+/// Each kind goes at its own time and not a day earlier, in every space; a dry run says the same
+/// numbers and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_record_goes_at_its_time(pool: PgPool) {
+    let now = crate::now();
+    let a = space(&pool, now, &[0, 89, 91, 364, 366]).await;
+    let b = space(&pool, now, &[1, 400]).await;
+    let fresh = space(&pool, now, &[10]).await;
+
+    // The old audit rows lose their client data with the row or alone, so a dry run counts a row
+    // over a year old in both numbers.
+    let dry = pass(&pool, Mode::DryRun, now).await.unwrap();
+    let want = Counts {
+        audit: 2,
+        audit_clients: 4,
+        journal: 4,
+        addresses: 4,
+        queries: 4,
+        tenants: 2,
+        ..Counts::default()
+    };
+    assert_eq!(dry, want);
+    assert_eq!(rows(&pool, a).await, [5, 5, 5, 5, 5]);
+    assert_eq!(rows(&pool, b).await, [2, 2, 2, 2, 2]);
+
+    let on = pass(&pool, Mode::On, now).await.unwrap();
+    assert_eq!(
+        on,
+        Counts {
+            audit_clients: 2,
+            ..want
+        }
+    );
+    assert_eq!(rows(&pool, a).await, [4, 2, 2, 2, 2]);
+    assert_eq!(rows(&pool, b).await, [1, 1, 1, 1, 1]);
+    assert_eq!(rows(&pool, fresh).await, [1, 1, 1, 1, 1]);
+    // Nothing is left to do.
+    assert_eq!(pass(&pool, Mode::On, now).await.unwrap(), Counts::default());
+    assert_eq!(
+        pass(&pool, Mode::DryRun, now).await.unwrap(),
+        Counts::default()
+    );
+}
+
+/// A long history goes in bounded steps: one pass does its share, the next goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pass_is_bounded_and_the_next_goes_on(pool: PgPool) {
+    let now = crate::now();
+    let t = space(&pool, now, &[100, 101, 102, 103, 104, 105, 5]).await;
+    let small = Limits {
+        batch: 2,
+        batches: 2,
+        count_cap: 3,
+    };
+    let dry = pass_here(&pool, Mode::DryRun, now, small).await.unwrap();
+    assert_eq!((dry.journal, dry.queries, dry.unfinished), (3, 3, 1));
+    let first = pass_here(&pool, Mode::On, now, small).await.unwrap();
+    assert_eq!((first.journal, first.queries), (4, 4));
+    assert_eq!((first.audit_clients, first.addresses), (4, 4));
+    assert_eq!(first.unfinished, 1);
+    let second = pass_here(&pool, Mode::On, now, small).await.unwrap();
+    assert_eq!((second.journal, second.queries), (2, 2));
+    assert_eq!(rows(&pool, t).await, [7, 1, 1, 1, 1]);
+}
+
+/// Another server at work in the space: this one leaves it alone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_servers_do_not_work_in_one_space(pool: PgPool) {
+    let now = crate::now();
+    let t = space(&pool, now, &[400]).await;
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ruum.retention:{t}"))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    assert_eq!(pass(&pool, Mode::On, now).await.unwrap(), Counts::default());
+    assert_eq!(rows(&pool, t).await, [1, 1, 1, 1, 1]);
+    other.rollback().await.unwrap();
+    assert_eq!(pass(&pool, Mode::On, now).await.unwrap().audit, 1);
+}
+
+/// A failure in one kind of record, in every space, stops neither the others nor the pass.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failure_does_not_stop_the_pass(pool: PgPool) {
+    let now = crate::now();
+    let (a, b) = (
+        space(&pool, now, &[400]).await,
+        space(&pool, now, &[400]).await,
+    );
+    sqlx::query("alter table journal_anchors rename to journal_anchors_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let c = pass(&pool, Mode::On, now).await.unwrap();
+    assert_eq!((c.failed, c.journal, c.audit, c.queries), (2, 0, 2, 2));
+    for t in [a, b] {
+        assert_eq!(rows(&pool, t).await, [0, 0, 1, 0, 0]);
+    }
+}
+
+/// An entry with an old time behind a newer one waits, so the journal never has a gap.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_journal_goes_from_its_start_without_a_gap(pool: PgPool) {
+    let now = crate::now();
+    let t = space(&pool, now, &[100, 99, 98, 97]).await;
+    exec(
+        &pool,
+        "update journal set at = $2 where tenant_id = $1 and seq = 2",
+        t.0,
+        now,
+    )
+    .await;
+    assert_eq!(pass(&pool, Mode::DryRun, now).await.unwrap().journal, 1);
+    assert_eq!(pass(&pool, Mode::On, now).await.unwrap().journal, 1);
+    let ctx = Context {
+        tenant: t,
+        actor: Actor::user(UserId(t.0)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let kept = postgres::PgJournal::new(pool)
+        .read(&ctx, None, 10)
+        .await
+        .unwrap();
+    let seqs: Vec<i64> = kept.items.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, [2, 3, 4]);
+}
+
+#[test]
+fn only_on_deletes() {
+    for v in [None, Some(""), Some("dry-run"), Some(" dry-run ")] {
+        assert_eq!(Mode::from_setting(v).unwrap(), Mode::DryRun, "{v:?}");
+    }
+    assert_eq!(Mode::from_setting(Some("on")).unwrap(), Mode::On);
+    for v in ["true", "ON", "yes", "off", "dry_run"] {
+        assert!(Mode::from_setting(Some(v)).is_err(), "{v}");
+    }
+}

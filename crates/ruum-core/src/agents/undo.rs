@@ -85,7 +85,15 @@ async fn after_for_time(
     let mut hi: i64 = journal.latest_seq(ctx).await?;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let page = journal.read(ctx, Some(mid), 1).await?;
+        let page = match journal.read(ctx, Some(mid), 1).await {
+            Ok(page) => page,
+            // The retention deleted the entries up to here (card ERASE-1), so they are older.
+            Err(Error::Api(a)) if a.code == ErrorCode::CursorExpired => {
+                lo = mid + 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match page.items.first() {
             Some(e) if e.at < since => lo = e.seq,
             _ => hi = mid,
@@ -292,6 +300,18 @@ fn opt_uuid(data: &Value, key: &str) -> Option<Uuid> {
         .and_then(|s| s.parse().ok())
 }
 
+/// The grantee of a removed grant. The entry names an email grant by its ID (card ERASE-1); `None`
+/// when its address is no longer kept.
+async fn grantee_of(s: &Services, ctx: &Context, data: &Value) -> Result<Option<Grantee>> {
+    let mut data = data.clone();
+    crate::journal::fill_addresses(&*s.journal, ctx, std::iter::once(&mut data)).await?;
+    let grantee = field(&data, "grantee")?;
+    if grantee["type"].as_str() == Some("email") && grantee["email"].as_str().is_none() {
+        return Ok(None);
+    }
+    json_field(&data, "grantee").map(Some)
+}
+
 /// Applies the inverse of one entry as the caller in `ctx`. `Ok(None)` when the entry has no
 /// inverse after all (for example the first version of a file).
 pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Option<ChangeInfo>> {
@@ -389,7 +409,10 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
                 .change
         }
         GrantRemoved => {
-            let grantee: Grantee = json_field(d, "grantee")?;
+            // The address is no longer kept: nobody to give the grant back to.
+            let Some(grantee) = grantee_of(s, ctx, d).await? else {
+                return Ok(None);
+            };
             let role: Role = json_field(d, "role")?;
             s.sharing
                 .add_grant(ctx, node()?, grantee, role)
@@ -419,9 +442,12 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
                 .change
         }
         AppRoleRevoked => {
+            let Some(grantee) = grantee_of(s, ctx, d).await? else {
+                return Ok(None);
+            };
             let req = crate::apps::roles::AddRoleGrant {
                 role: str_field(d, "role")?,
-                grantee: json_field(d, "grantee")?,
+                grantee,
                 notify: false,
             };
             s.apps.add_app_role_grant(ctx, node()?, req).await?.change
@@ -541,6 +567,14 @@ mod tests {
         ) -> Result<Vec<JournalEntry>> {
             Ok(Vec::new())
         }
+
+        async fn grant_addresses(
+            &self,
+            _ctx: &Context,
+            _grants: &[Uuid],
+        ) -> Result<HashMap<Uuid, String>> {
+            Ok(HashMap::new())
+        }
     }
 
     fn ctx() -> Context {
@@ -549,6 +583,37 @@ mod tests {
             actor: Actor::user(UserId::new()),
             scope: None,
             idempotency_key: None,
+        }
+    }
+
+    /// Card ERASE-1: after the retention deleted the oldest entries, the search for a time still
+    /// ends, before, at and after the oldest kept entry.
+    #[tokio::test]
+    async fn a_time_window_works_after_the_retention() {
+        let j = crate::journal::memory::MemoryJournal::default();
+        let c = ctx();
+        let entry = || crate::journal::NewEntry {
+            node_id: None,
+            revision: None,
+            event: EventType::NodeCreated,
+            data: serde_json::json!({}),
+        };
+        for _ in 0..40 {
+            j.append(&c, entry()).unwrap();
+        }
+        for oldest in [2, 21, 33, 40, 41] {
+            j.prune_before(c.tenant, oldest);
+            for since in [crate::now() - time::Duration::days(1), crate::now()] {
+                let agent = AgentId(c.actor.actor.id.0);
+                let got = entries_of(&j, &c, agent, Some(since - time::Duration::hours(1)), None)
+                    .await
+                    .unwrap();
+                assert_eq!(got.len() as i64, 41 - oldest, "oldest {oldest}");
+            }
+            // Later than every entry, also with the clock margin.
+            let late = crate::now() + time::Duration::days(1);
+            let after = after_for_time(&j, &c, late).await.unwrap();
+            assert_eq!(after, Some(40), "oldest {oldest}");
         }
     }
 
@@ -719,6 +784,34 @@ mod tests {
             "app.from_a_newer_release"
         );
         assert!(s.nodes.get(&ctx, a.id).await.unwrap().trashed_at.is_some());
+    }
+
+    /// Card ERASE-1: the entry of a removed email grant names the grant only; the undo finds the
+    /// address next to the journal, and skips the entry when the address is no longer kept.
+    #[tokio::test]
+    async fn a_removed_email_grant_comes_back_by_its_kept_address() {
+        let (s, ctx, root) = personal().await;
+        let grantee = Grantee::Email {
+            email: "guest@example.test".into(),
+        };
+        let g = s
+            .sharing
+            .add_grant(&ctx, root, grantee.clone(), Role::View)
+            .await
+            .unwrap()
+            .value;
+        s.sharing.remove_grant(&ctx, root, g.id).await.unwrap();
+        let mut e = last(&s, &ctx).await;
+        assert_eq!(e.data["grantee"], serde_json::json!({ "type": "email" }));
+        assert!(undo_last(&s, &ctx, EventType::GrantRemoved).await.is_some());
+        let back = s
+            .sharing
+            .list_grants(&ctx, root, Default::default())
+            .await
+            .unwrap();
+        assert!(back.items.iter().any(|x| x.grantee == grantee));
+        e.data["grant_id"] = serde_json::json!(Uuid::now_v7());
+        assert!(invert(&s, &ctx, &e).await.unwrap().is_none());
     }
 
     #[tokio::test]

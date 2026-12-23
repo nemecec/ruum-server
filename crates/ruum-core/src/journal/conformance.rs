@@ -82,12 +82,21 @@ impl Harness for Pg {
     }
     async fn prune_before(&self, tenant: TenantId, seq: i64) {
         let mut tx = postgres::begin_tenant(&self.0, tenant).await.unwrap();
-        sqlx::query("delete from journal where tenant_id = $1 and seq < $2")
+        // The retention itself, with entries that are old enough.
+        let old = OffsetDateTime::UNIX_EPOCH;
+        sqlx::query("update journal set at = $3 where tenant_id = $1 and seq < $2")
             .bind(tenant.0)
             .bind(seq)
+            .bind(old)
             .execute(&mut *tx)
             .await
             .unwrap();
+        let cutoff = old + time::Duration::days(1);
+        while postgres::expire_batch(&mut tx, tenant, cutoff, 2)
+            .await
+            .unwrap()
+            > 0
+        {}
         tx.commit().await.unwrap();
     }
     fn journal(&self) -> Arc<dyn Journal> {
@@ -266,6 +275,136 @@ async fn old_cursors_expire(h: &dyn Harness) {
         code(j.read(&ctx, Some(4), 10).await.unwrap_err()),
         ErrorCode::CursorExpired
     );
+}
+
+/// Card ERASE-1: the retention keeps, per node, the facts that the feed looks up.
+async fn the_retention_keeps_what_the_feed_looks_up(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    let guest = UserId::new();
+    let entry = |node: NodeId, event, data| NewEntry {
+        node_id: Some(node),
+        revision: Some(1),
+        event,
+        data,
+    };
+    let grant = |event, id: Uuid, role: &str| {
+        let data =
+            json!({ "grant_id": id, "role": role, "grantee": { "type": "user", "id": guest } });
+        (event, data)
+    };
+    let (root, folder, file) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let (held, ended) = (Uuid::now_v7(), Uuid::now_v7());
+    h.append(&ctx, created(folder, NodeId::new())).await;
+    let place = h.append(&ctx, moved(folder, NodeId::new(), root)).await;
+    h.append(&ctx, created(file, folder)).await;
+    for (event, data) in [
+        grant(EventType::GrantAdded, held, "manage"),
+        grant(EventType::GrantAdded, ended, "edit"),
+        grant(EventType::GrantRemoved, ended, "edit"),
+    ] {
+        h.append(&ctx, entry(folder, event, data)).await;
+    }
+    let last = h
+        .append(&ctx, entry(file, EventType::VersionCreated, json!({})))
+        .await;
+    h.prune_before(t, last.seq).await;
+
+    let j = h.journal();
+    assert_eq!(j.read(&ctx, None, 10).await.unwrap().items.len(), 1);
+    assert_eq!(
+        j.last_parent(&ctx, file, last.seq).await.unwrap(),
+        Some(folder)
+    );
+    assert_eq!(
+        j.last_parent(&ctx, folder, i64::MAX).await.unwrap(),
+        Some(root)
+    );
+    // The place counts from its own position, and only for its own tenant.
+    assert_eq!(j.last_parent(&ctx, folder, place.seq).await.unwrap(), None);
+    let other = user_ctx(h.tenant().await);
+    assert_eq!(j.last_parent(&other, folder, i64::MAX).await.unwrap(), None);
+    let grants = j
+        .node_entries(&ctx, folder, i64::MAX, GRANT_EVENTS, 10)
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(
+        grants[0].data,
+        json!({ "grant_id": held, "role": "manage", "grantee": { "type": "user", "id": guest } })
+    );
+    // No person and no name is in what stays.
+    let place = j
+        .node_entries(&ctx, folder, i64::MAX, PARENT_EVENTS, 10)
+        .await
+        .unwrap();
+    assert_eq!(place.len(), 1);
+    assert_eq!(place[0].actor.actor.id.0, Uuid::nil());
+    assert!(place[0].data.get("new_name").is_none());
+
+    // The purge of the folder ends all of it, for the file inside too.
+    let purge = h
+        .append(&ctx, entry(folder, EventType::NodePurged, json!({})))
+        .await;
+    h.prune_before(t, purge.seq).await;
+    assert_eq!(
+        j.last_parent(&ctx, file, i64::MAX).await.unwrap(),
+        Some(folder)
+    );
+    h.prune_before(t, purge.seq + 1).await;
+    for node in [folder, file] {
+        let left = j
+            .node_entries(&ctx, node, i64::MAX, EventType::ALL, 10)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// Card ERASE-1: an entry names the grant, and the address is kept once, next to the journal.
+async fn an_entry_names_the_grant_and_not_the_address(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    let node = NodeId::new();
+    let (by_grant, by_role) = (Uuid::now_v7(), Uuid::now_v7());
+    for (event, key, id, email) in [
+        (
+            EventType::GrantAdded,
+            "grant_id",
+            by_grant,
+            "a@example.test",
+        ),
+        (
+            EventType::AppRoleGranted,
+            "role_grant_id",
+            by_role,
+            "b@example.test",
+        ),
+    ] {
+        let written = h
+            .append(
+                &ctx,
+                NewEntry {
+                    node_id: Some(node),
+                    revision: None,
+                    event,
+                    data: json!({ key: id, "grantee": { "type": "email", "email": email } }),
+                },
+            )
+            .await;
+        assert_eq!(written.data["grantee"], json!({ "type": "email" }));
+    }
+    let j = h.journal();
+    let page = j.read(&ctx, None, 10).await.unwrap();
+    let text = serde_json::to_string(&page.items).unwrap();
+    assert!(!text.contains("example.test"), "{text}");
+    let ids = [by_grant, by_role, Uuid::now_v7()];
+    let known = j.grant_addresses(&ctx, &ids).await.unwrap();
+    assert_eq!(known.len(), 2);
+    assert_eq!(known[&by_grant], "a@example.test");
+    assert_eq!(known[&by_role], "b@example.test");
+    let other = user_ctx(h.tenant().await);
+    assert!(j.grant_addresses(&other, &ids).await.unwrap().is_empty());
 }
 
 async fn the_last_parent_comes_from_the_entries(h: &dyn Harness) {
@@ -704,6 +843,8 @@ async fn run_all(h: Arc<dyn Harness>) {
     appends_get_gapless_seqs_and_keep_both_principals(h.as_ref()).await;
     tenants_are_apart(h.as_ref()).await;
     old_cursors_expire(h.as_ref()).await;
+    the_retention_keeps_what_the_feed_looks_up(h.as_ref()).await;
+    an_entry_names_the_grant_and_not_the_address(h.as_ref()).await;
     the_last_parent_comes_from_the_entries(h.as_ref()).await;
     the_last_parent_skips_entries_without_a_parent(h.as_ref()).await;
     node_entries_filter_by_node_type_and_seq(h.as_ref()).await;
@@ -769,4 +910,28 @@ async fn postgres_concurrent_appends_do_not_collide(pool: PgPool) {
     }
     seqs.sort();
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+}
+
+/// Card ERASE-1: entries that the retention deletes between the two reads of a page give
+/// `cursor_expired`, never a page that leaves them out without a word.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_read_during_the_retention_never_skips(pool: PgPool) {
+    let h = Pg(pool.clone());
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    for _ in 0..6 {
+        h.append(&ctx, created(NodeId::new(), NodeId::new())).await;
+    }
+    let pause = Arc::new(tokio::sync::Barrier::new(2));
+    let read = tokio::spawn(postgres::tests::PAUSE.scope(pause.clone(), {
+        let (j, ctx) = (PgJournal::new(pool), ctx.clone());
+        async move { j.read(&ctx, Some(1), 10).await }
+    }));
+    pause.wait().await;
+    h.prune_before(t, 5).await;
+    pause.wait().await;
+    match read.await.unwrap() {
+        Ok(page) => assert_eq!(page.items.first().map(|e| e.seq), Some(2)),
+        Err(e) => assert_eq!(code(e), ErrorCode::CursorExpired),
+    }
 }

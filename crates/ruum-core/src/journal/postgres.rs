@@ -11,6 +11,7 @@
 //! `ruum.tenant_id` to `ctx.tenant` (or `ruum.system`), as for every other table. The read side
 //! sets it itself on its own transaction.
 
+use super::anchors::{self, Anchor, Change};
 use super::{EventType, Journal, JournalEntry, NewEntry, check_cursor, encode_cursor};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -19,6 +20,7 @@ use crate::paging::Page;
 use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use std::collections::{BTreeMap, HashMap};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -29,9 +31,10 @@ use uuid::Uuid;
 pub async fn append(
     conn: &mut PgConnection,
     ctx: &Context,
-    entry: NewEntry,
+    mut entry: NewEntry,
 ) -> Result<JournalEntry> {
     super::refuse_unknown(&entry)?;
+    let address = super::take_address(&mut entry.data);
     let seq = match next_seq(conn, ctx.tenant).await? {
         Some(seq) => seq,
         None => {
@@ -47,6 +50,19 @@ pub async fn append(
         }
     };
     let at = crate::now();
+    if let Some((grant, email)) = address {
+        sqlx::query(
+            "insert into journal_addresses (tenant_id, grant_id, email, last_named_at) \
+             values ($1, $2, $3, $4) on conflict (tenant_id, grant_id) do update \
+             set email = excluded.email, last_named_at = excluded.last_named_at",
+        )
+        .bind(ctx.tenant.0)
+        .bind(grant)
+        .bind(email)
+        .bind(at)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query(
         "insert into journal \
              (tenant_id, seq, node_id, revision, type, actor_kind, actor, on_behalf_of, at, data) \
@@ -204,6 +220,21 @@ impl Journal for PgJournal {
         limit: u32,
     ) -> Result<Page<JournalEntry>> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // The entries first, then the bounds. The retention may delete between the two reads:
+        // then the bounds say that the position is too old (`cursor_expired`). The other way
+        // round the page would miss the deleted entries without a word.
+        let rows = sqlx::query(concat!(
+            "select ",
+            columns!(),
+            " from journal where tenant_id = $1 and seq > $2 order by seq limit $3"
+        ))
+        .bind(ctx.tenant.0)
+        .bind(after.unwrap_or(0))
+        .bind(i64::from(limit.max(1)))
+        .fetch_all(&mut *tx)
+        .await?;
+        #[cfg(test)]
+        tests::between_the_reads().await;
         let (oldest, latest): (Option<i64>, Option<i64>) = sqlx::query_as(
             "select (select min(seq) from journal where tenant_id = $1), \
                     (select last_seq from journal_counters where tenant_id = $1)",
@@ -215,16 +246,6 @@ impl Journal for PgJournal {
         // With no rows kept, the next entry gets `latest + 1`.
         let oldest = oldest.unwrap_or(latest + 1);
         let after = check_cursor(after, oldest, latest)?;
-        let rows = sqlx::query(concat!(
-            "select ",
-            columns!(),
-            " from journal where tenant_id = $1 and seq > $2 order by seq limit $3"
-        ))
-        .bind(ctx.tenant.0)
-        .bind(after)
-        .bind(i64::from(limit.max(1)))
-        .fetch_all(&mut *tx)
-        .await?;
         tx.commit().await?;
         let items = rows
             .iter()
@@ -255,11 +276,19 @@ impl Journal for PgJournal {
     ) -> Result<Vec<JournalEntry>> {
         let types: Vec<&str> = events.iter().map(|e| e.as_str()).collect();
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // One statement, so one snapshot: an entry that the retention turns into an anchor right
+        // now is in one of the two parts.
         let rows = sqlx::query(concat!(
-            "select ",
+            "(select ",
             columns!(),
             " from journal where tenant_id = $1 and node_id = $2 and seq < $3 \
-              and type = any($4) order by seq desc limit $5"
+              and type = any($4) order by seq desc limit $5) \
+             union all \
+             (select tenant_id, seq, node_id, null::bigint, type, 'user'::principal_kind, \
+              '00000000-0000-0000-0000-000000000000'::uuid, null::uuid, at, data \
+              from journal_anchors where tenant_id = $1 and node_id = $2 and seq < $3 \
+              and type = any($4) order by seq desc limit $5) \
+             order by seq desc limit $5"
         ))
         .bind(ctx.tenant.0)
         .bind(node.0)
@@ -270,5 +299,188 @@ impl Journal for PgJournal {
         .await?;
         tx.commit().await?;
         rows.iter().map(entry_from_row).collect()
+    }
+
+    async fn grant_addresses(
+        &self,
+        ctx: &Context,
+        grants: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let known = addresses(&mut tx, ctx.tenant, grants).await?;
+        tx.commit().await?;
+        Ok(known)
+    }
+}
+
+/// [`Journal::grant_addresses`] in the caller's transaction.
+pub(crate) async fn addresses(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    grants: &[Uuid],
+) -> Result<HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "select grant_id, email from journal_addresses where tenant_id = $1 and grant_id = any($2)",
+    )
+    .bind(tenant.0)
+    .bind(grants)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Deletes the oldest entries of the tenant that are older than `cutoff`, at most `limit`, in the
+/// caller's transaction, and keeps what the changes feed needs of them ([`super::anchors`]).
+/// Returns how many went.
+///
+/// Only an unbroken run from the oldest entry goes. An entry with an older time behind a newer
+/// one (two servers with different clocks) waits, so the kept entries have no gap and
+/// `cursor_expired` stays exact.
+pub(crate) async fn expire_batch(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    cutoff: OffsetDateTime,
+    limit: i64,
+) -> Result<u64> {
+    // Most spaces have nothing to delete: one row answers that.
+    let oldest: Option<OffsetDateTime> =
+        sqlx::query_scalar("select at from journal where tenant_id = $1 order by seq limit 1")
+            .bind(tenant.0)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if oldest.is_none_or(|at| at >= cutoff) {
+        return Ok(0);
+    }
+    let rows = sqlx::query(concat!(
+        "select ",
+        columns!(),
+        " from journal where tenant_id = $1 order by seq limit $2"
+    ))
+    .bind(tenant.0)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut last = 0;
+    let mut open: BTreeMap<(NodeId, String), Option<Anchor>> = BTreeMap::new();
+    for row in &rows {
+        let e = entry_from_row(row)?;
+        if e.at >= cutoff {
+            break;
+        }
+        last = e.seq;
+        for change in anchors::changes(&e) {
+            match change {
+                Change::Set(a) => {
+                    open.insert((a.node, a.slot.clone()), Some(a));
+                }
+                Change::Drop { node, slot } => {
+                    open.insert((node, slot), None);
+                }
+                Change::DropTree(node) => {
+                    // The tree below the node is known only with the changes before it.
+                    store_anchors(conn, tenant, std::mem::take(&mut open)).await?;
+                    drop_anchor_tree(conn, tenant, node).await?;
+                }
+            }
+        }
+    }
+    store_anchors(conn, tenant, open).await?;
+    Ok(
+        sqlx::query("delete from journal where tenant_id = $1 and seq <= $2")
+            .bind(tenant.0)
+            .bind(last)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected(),
+    )
+}
+
+async fn store_anchors(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    open: BTreeMap<(NodeId, String), Option<Anchor>>,
+) -> Result<()> {
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (mut nodes, mut slots) = (Vec::new(), Vec::new());
+    let mut set = Vec::new();
+    for ((node, slot), anchor) in open {
+        match anchor {
+            Some(a) => set.push(a),
+            None => {
+                nodes.push(node.0);
+                slots.push(slot);
+            }
+        }
+    }
+    sqlx::query(
+        "delete from journal_anchors a using unnest($2::uuid[], $3::text[]) as d(node_id, slot) \
+         where a.tenant_id = $1 and a.node_id = d.node_id and a.slot = d.slot",
+    )
+    .bind(tenant.0)
+    .bind(&nodes)
+    .bind(&slots)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into journal_anchors (tenant_id, node_id, slot, seq, type, at, parent_id, data) \
+         select $1, * from unnest($2::uuid[], $3::text[], $4::bigint[], $5::text[], \
+                                  $6::timestamptz[], $7::uuid[], $8::jsonb[]) \
+         on conflict (tenant_id, node_id, slot) do update set seq = excluded.seq, \
+             type = excluded.type, at = excluded.at, parent_id = excluded.parent_id, \
+             data = excluded.data",
+    )
+    .bind(tenant.0)
+    .bind(set.iter().map(|a| a.node.0).collect::<Vec<_>>())
+    .bind(set.iter().map(|a| a.slot.clone()).collect::<Vec<_>>())
+    .bind(set.iter().map(|a| a.seq).collect::<Vec<_>>())
+    .bind(set.iter().map(|a| a.event.as_str()).collect::<Vec<_>>())
+    .bind(set.iter().map(|a| a.at).collect::<Vec<_>>())
+    .bind(
+        set.iter()
+            .map(|a| a.parent.map(|p| p.0))
+            .collect::<Vec<_>>(),
+    )
+    .bind(set.iter().map(|a| a.data.clone()).collect::<Vec<_>>())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes the anchors of a purged node and of every node below it. A purge writes one entry, on
+/// the node that was trashed, so the nodes below it are found by their kept parents.
+async fn drop_anchor_tree(conn: &mut PgConnection, tenant: TenantId, root: NodeId) -> Result<()> {
+    sqlx::query(
+        "with recursive gone (id) as ( \
+             select $2::uuid \
+             union \
+             select a.node_id from journal_anchors a join gone g on a.parent_id = g.id \
+             where a.tenant_id = $1) \
+         delete from journal_anchors where tenant_id = $1 and node_id in (select id from gone)",
+    )
+    .bind(tenant.0)
+    .bind(root.0)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        /// Stops a [`super::PgJournal`] read of this task between its two reads: it waits at the
+        /// barrier twice, so a test can delete in between.
+        pub(crate) static PAUSE: Arc<Barrier>;
+    }
+
+    pub(super) async fn between_the_reads() {
+        if let Ok(b) = PAUSE.try_with(Arc::clone) {
+            b.wait().await;
+            b.wait().await;
+        }
     }
 }

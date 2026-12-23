@@ -332,6 +332,8 @@ async fn main() -> anyhow::Result<()> {
     // and sessions.
     if let Some(pool) = &sweep_pool {
         tokio::spawn(ruum_core::identity::sweep::run(pool.clone(), SWEEP_EVERY));
+        // The end of old records: audit, journal and query log (card ERASE-1).
+        tokio::spawn(ruum_core::retention::run(pool.clone(), config.retention));
         // The mail outbox worker: share and invitation emails (decision 0003-3).
         let settings = ruum_core::identity::setup::IdentitySettings::from_env(&config.public_url)?;
         let mailer = ruum_core::identity::setup::mailer(&settings)?;

@@ -1220,3 +1220,48 @@ async fn a_move_out_of_a_gone_folder_shows_its_id_and_never_its_name() {
     let text = serde_json::to_string(&page).unwrap();
     assert!(!text.contains("Hidden plans"), "{text}");
 }
+
+/// An entry that a release before card ERASE-1 wrote holds the address itself. It is in the journal
+/// for up to 90 days more, and goes out without the address as before.
+#[tokio::test]
+async fn an_older_entry_with_an_address_goes_out_without_it() {
+    struct Emails(bool);
+    #[async_trait]
+    impl FeedAccess for Emails {
+        async fn can_view(&self, _: NodeId) -> Result<bool> {
+            Ok(true)
+        }
+        async fn may_see_emails(&self, _: NodeId) -> Result<bool> {
+            Ok(self.0)
+        }
+        async fn ancestors(&self, _: NodeId) -> Result<Option<Vec<NodeId>>> {
+            Ok(None)
+        }
+        async fn is_member(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn member_since(&self) -> Result<Option<OffsetDateTime>> {
+            Ok(None)
+        }
+        async fn manager_since(&self) -> Result<Option<OffsetDateTime>> {
+            Ok(None)
+        }
+    }
+    let entry = JournalEntry {
+        tenant_id: TenantId::new(),
+        seq: 1,
+        node_id: Some(NodeId::new()),
+        revision: Some(1),
+        event: EventType::GrantAdded,
+        actor: Actor::user(UserId::new()),
+        at: crate::now(),
+        data: json!({ "grant_id": Uuid::now_v7(), "role": "view",
+            "grantee": { "type": "email", "email": "guest@example.test" } }),
+    };
+    for allowed in [false, true] {
+        let shown = shown_entry(&Emails(allowed), &mut HashMap::new(), entry.clone())
+            .await
+            .unwrap();
+        assert_eq!(shown.data["grantee"].get("email").is_some(), allowed);
+    }
+}

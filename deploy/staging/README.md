@@ -1394,6 +1394,25 @@ otherwise. To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and r
 steps. Each approval change is in the changed space's audit log (`platform.app_approval_changed`,
 with the reason; the actor is the admin's user, with no IP, user agent or sign-in identity).
 
+## Old records (card ERASE-1, decision 0011-1)
+
+The server deletes the audit log after a year, the network address and browser in it after 90 days, and
+the journal, the kept addresses of email grants and the database query log after 90 days. On staging
+this starts as a **dry run**: `server.retention: "dry-run"` in `charts/ruum/values.yaml` (`RUUM_RETENTION`).
+
+To turn it on:
+
+1. Deploy, wait for a pass (one at the start of each server, then one each hour) and read the counts:
+   `kubectl -n ruum logs deploy/ruum-server | grep "retention dry run"`. The numbers are rows of all spaces:
+   `audit`, `audit_clients`, `journal`, `addresses`, `queries`; `tenants` is the spaces that have such
+   rows, `unfinished` the ones with more than a million of one kind, `failed` must be 0.
+2. Compare them with the age of the oldest space. A space younger than 90 days must have none.
+3. Turn it on only when the previous release has the card too: then the servers after a
+   rollback of one release still know what to do with a shorter journal. Set `server.retention: "on"` in a commit and deploy it.
+
+Deleted rows come back only from a database backup. A backup holds them until it expires. To
+stop the deletion, set `"dry-run"` again.
+
 ## Custom domains (card W-5; the person's checklist)
 
 Custom domains are off by default (`apps.customDomains.enabled: false` in the Helm chart and

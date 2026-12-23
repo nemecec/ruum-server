@@ -194,6 +194,30 @@ async fn records_and_lists_newest_first_with_the_journal(h: &dyn Harness) {
     assert_eq!(login.data, json!({ "method": "passkey" }));
 }
 
+/// Card ERASE-1: a journal entry names an email grant by its ID; the audit log shows the address
+/// while it is kept.
+async fn an_email_grant_shows_its_address(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let c = ctx(t, Actor::user(UserId::new()));
+    let data = json!({ "grant_id": Uuid::now_v7(), "role": "view",
+        "grantee": { "type": "email", "email": "guest@example.test" } });
+    h.append(
+        &c,
+        NewEntry {
+            node_id: Some(NodeId::new()),
+            revision: None,
+            event: EventType::GrantAdded,
+            data,
+        },
+    )
+    .await;
+    let items = all(h.log(), &c, AuditQuery::default()).await;
+    assert_eq!(
+        items[0].data["grantee"],
+        json!({ "type": "email", "email": "guest@example.test" })
+    );
+}
+
 async fn filters(h: &dyn Harness) {
     let t = h.tenant().await;
     let (u1, u2) = (UserId::new(), UserId::new());
@@ -466,6 +490,7 @@ async fn a_type_of_a_newer_release_has_the_generic_shape(h: &dyn Harness) {
 async fn run_all(h: &dyn Harness) {
     records_and_lists_newest_first_with_the_journal(h).await;
     filters(h).await;
+    an_email_grant_shows_its_address(h).await;
     pages_without_gaps_or_repeats(h).await;
     tenants_are_apart(h).await;
     the_first_use_of_a_session_is_recorded_once(h).await;
