@@ -2285,3 +2285,33 @@ async fn a_restore_on_the_postgres_engine_keeps_secret_columns_hidden() {
     }
     pg_drop(&w, &[copy, node]).await;
 }
+
+/// Card MAIL-1, DATABASES-5: a write grant takes its restore point under the migration lock, so
+/// the point never names a migration that its snapshot does not have.
+#[tokio::test]
+async fn a_write_grant_waits_for_a_running_migration() {
+    let w = world().await;
+    let node = database(&w, "Busy", sqlite()).await;
+    let agent = agent_of(&w, w.alice, Role::Edit).await;
+    let db = &w.s.databases;
+    let lock = db
+        .deps()
+        .store
+        .lock_migrations(w.team.id, node, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let c = ctx(w.team.id, w.alice);
+    let request = || CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: agent.id,
+        duration_minutes: 60,
+        reason: None,
+    };
+    let waits = db.create_grant(&c, &*w.s.agents, node, request());
+    let waited = tokio::time::timeout(Duration::from_millis(300), waits).await;
+    assert!(waited.is_err(), "the grant waits for the migration");
+    drop(lock);
+    db.create_grant(&c, &*w.s.agents, node, request())
+        .await
+        .unwrap();
+}

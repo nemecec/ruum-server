@@ -23,7 +23,7 @@ use crate::databases::query::postgres_mask::{ClassMap, stricter};
 use crate::providers::DataCopy;
 use ruum_dbengine::{MaskAs, MaskPlan};
 
-/// A class that a person confirmed, kept apart from the column store
+/// A class that a person gave, kept apart from the column store
 /// (`database_restore_points.column_classes`). Names and IDs only, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptClass {
@@ -37,9 +37,11 @@ pub struct KeptClass {
     #[serde(default)]
     pub attnum: Option<i16>,
     pub class: DataClass,
-    pub by: UserId,
-    #[serde(with = "time::serde::rfc3339")]
-    pub at: OffsetDateTime,
+    /// Who confirmed the class. `None`: only the manifest had it (`updateDatabaseManifest` takes
+    /// `data_classes` from a person); then the person who restores confirms it.
+    pub by: Option<UserId>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub at: Option<OffsetDateTime>,
     /// Nobody confirmed the column itself: it followed a parent table that is `secret` (a
     /// partition; [`ColumnRow::follows_parent`]).
     #[serde(default)]
@@ -59,11 +61,13 @@ impl KeptClass {
     }
 }
 
-/// The confirmation as `secret` that an unconfirmed column follows, of its parents or theirs.
+/// The column of the parents of `row`, or of theirs, that is `secret` and that the unconfirmed
+/// `row` follows.
 fn secret_above<'a>(
     places: &HashMap<(u32, &str), &'a ColumnRow>,
+    manifest: &HashMap<String, DataClass>,
     row: &ColumnRow,
-) -> Option<&'a Confirmation> {
+) -> Option<&'a ColumnRow> {
     if row.confirmed.is_some() || !row.follows_parent {
         return None;
     }
@@ -76,19 +80,26 @@ fn secret_above<'a>(
         let Some(parent) = places.get(&(oid, row.column.column.as_str())) else {
             continue;
         };
-        match &parent.confirmed {
-            Some(c) if c.class == DataClass::Secret => return Some(c),
-            None if parent.follows_parent => todo.extend(&parent.parents),
-            _ => {}
+        let confirmed = parent.confirmed.as_ref().map(|c| c.class);
+        let written = manifest.get(&data_class_key(&parent.column)).copied();
+        if [confirmed, written].contains(&Some(DataClass::Secret)) {
+            return Some(parent);
+        }
+        if confirmed.is_none() && parent.follows_parent {
+            todo.extend(&parent.parents);
         }
     }
     None
 }
 
-/// The confirmed classes of `rows`, and `secret` for a column that follows a secret one of its
-/// parent table: in a new database nothing follows ([`first_rows`]), so a partition of a secret
-/// column would be `personal` there.
-pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<KeptClass> {
+/// The classes that people gave the columns of `rows`: the stricter of the confirmation and the
+/// key in the head `manifest` (a live column only; the lens takes the stricter one too). And
+/// `secret` for a column that follows a secret one of its parent table: in a new database nothing
+/// follows ([`first_rows`]), so a partition of a secret column would be `personal` there.
+pub fn kept_classes<'a>(
+    rows: impl IntoIterator<Item = &'a ColumnRow>,
+    manifest: &HashMap<String, DataClass>,
+) -> Vec<KeptClass> {
     let mut rows: Vec<&ColumnRow> = rows.into_iter().collect();
     // Dropped rows first: a live row at the same place wins.
     rows.sort_by_key(|r| r.is_live());
@@ -101,17 +112,34 @@ pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<Ke
         .collect();
     rows.iter()
         .filter_map(|r| {
-            let c = r.confirmed.as_ref().or_else(|| secret_above(&places, r))?;
+            let written = manifest
+                .get(&data_class_key(&r.column))
+                .copied()
+                .filter(|_| r.is_live());
+            let own = r.confirmed.as_ref();
+            let (class, from, inherited) = match (own, written) {
+                (Some(c), Some(w)) if stricter(c.class, w) != c.class => (w, None, false),
+                (Some(c), _) => (c.class, Some(c), false),
+                (None, Some(DataClass::Secret)) => (DataClass::Secret, None, false),
+                (None, w) => match secret_above(&places, manifest, r) {
+                    Some(p) => {
+                        let secret = |c: &&Confirmation| c.class == DataClass::Secret;
+                        let from = p.confirmed.as_ref().filter(secret);
+                        (DataClass::Secret, from, true)
+                    }
+                    None => (w?, None, false),
+                },
+            };
             Some(KeptClass {
                 schema: r.column.schema.clone(),
                 table: r.column.table.clone(),
                 column: r.column.column.clone(),
                 rel_oid: r.identity.map(|i| i.rel_oid),
                 attnum: r.identity.map(|i| i.attnum),
-                class: c.class,
-                by: c.by,
-                at: c.at,
-                inherited: r.confirmed.is_none(),
+                class,
+                by: from.map(|c| c.by),
+                at: from.map(|c| c.at),
+                inherited,
             })
         })
         .collect()
@@ -127,11 +155,14 @@ pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<Ke
 ///   follows its parent table can count as `normal`, so it takes `personal` too;
 /// - a column that still follows its parent takes no class that it only inherited: the parent has it.
 ///
-/// When more than one kept class fits a column, the strictest counts. Returns what it changed.
+/// When more than one kept class fits a column, the strictest counts. `restorer` confirms a class
+/// that only the manifest had, at `now`. Returns what it changed.
 pub fn apply_kept(
     rows: &mut [ColumnRow],
     kept: &[KeptClass],
+    restorer: UserId,
     version: VersionId,
+    now: OffsetDateTime,
 ) -> Vec<(ColumnRef, DataClass)> {
     let mut raised = Vec::new();
     for row in rows.iter_mut().filter(|r| r.is_live()) {
@@ -155,8 +186,8 @@ pub fn apply_kept(
         }
         row.confirmed = Some(Confirmation {
             class: k.class,
-            by: k.by,
-            at: k.at,
+            by: k.by.unwrap_or(restorer),
+            at: k.at.unwrap_or(now),
             version,
         });
         row.unconfirmed_reason = None;
@@ -167,17 +198,19 @@ pub fn apply_kept(
 
 /// [`plan_with_manifest`] and then [`apply_kept`], for [`ColumnStore::keep_classes`]. The last value says
 /// whether the rows changed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_kept(
     existing: &[ColumnRow],
     manifest: Option<&HashMap<String, DataClass>>,
     live: &[LiveColumn],
     kept: &[KeptClass],
+    restorer: UserId,
     version: VersionId,
     now: OffsetDateTime,
 ) -> (Vec<ColumnRow>, Vec<(ColumnRef, DataClass)>, bool) {
     let p = plan_with_manifest(existing, manifest, live, now);
     let mut rows = p.rows;
-    let raised = apply_kept(&mut rows, kept, version);
+    let raised = apply_kept(&mut rows, kept, restorer, version, now);
     let changed = p.outcome.rows_changed || !raised.is_empty();
     (rows, raised, changed)
 }
@@ -199,6 +232,11 @@ pub struct MaskedColumn {
     pub schema: String,
     pub table: String,
     pub column: String,
+    /// The place of the column in the source (Postgres), which finds it after a rename there.
+    #[serde(default)]
+    pub rel_oid: Option<u32>,
+    #[serde(default)]
+    pub attnum: Option<i16>,
     pub class: DataClass,
 }
 
@@ -211,6 +249,8 @@ pub fn masked_columns(plan: &MaskPlan) -> Vec<MaskedColumn> {
             schema: p.column.schema.clone(),
             table: p.column.table.clone(),
             column: p.column.column.clone(),
+            rel_oid: p.identity.map(|i| i.rel_oid),
+            attnum: p.identity.map(|i| i.attnum),
             class: match plan.columns.iter().find(|(c, _)| *c == p.column) {
                 None => DataClass::Normal,
                 Some((_, MaskAs::Pseudonym)) => DataClass::Personal,
@@ -220,13 +260,28 @@ pub fn masked_columns(plan: &MaskPlan) -> Vec<MaskedColumn> {
         .collect()
 }
 
-/// The columns of `was` whose class is stricter `now`, with that class. A column that the source
-/// does not have any more, or that came later, is left out: a new migration on the live database
-/// does not make its branches outdated.
-fn tightened(was: &[MaskedColumn], now: &ClassMap) -> Vec<(ColumnRef, DataClass)> {
+/// The columns of `was` whose class is stricter `now`, with that class. `rows` are the columns of
+/// the source now: a column that has another name there is found by its place. A column that the
+/// source does not have any more, or that came later, is left out: a new migration on the live
+/// database does not make its branches outdated.
+fn tightened(
+    was: &[MaskedColumn],
+    rows: &[ColumnRow],
+    now: &ClassMap,
+) -> Vec<(ColumnRef, DataClass)> {
+    let places: HashMap<(u32, i16), &ColumnRef> = rows
+        .iter()
+        .filter(|r| r.is_live())
+        .filter_map(|r| r.identity.map(|i| ((i.rel_oid, i.attnum), &r.column)))
+        .collect();
     was.iter()
         .filter_map(|m| {
-            let class = now.class(&m.table, &m.column)?;
+            let (table, column) = m
+                .rel_oid
+                .zip(m.attnum)
+                .and_then(|place| places.get(&place))
+                .map_or((&m.table, &m.column), |c| (&c.table, &c.column));
+            let class = now.class(table, column)?;
             (stricter(m.class, class) != m.class).then(|| {
                 (
                     ColumnRef {
@@ -273,8 +328,8 @@ impl DatabaseService {
 
     /// The columns of the masked branch `branch` whose class on its source is stricter now than
     /// the class its data was masked with: the branch holds values of them that the class of now
-    /// does not allow. `None` when nobody knows (a branch of an earlier release, one that is not
-    /// masked, or one whose source is gone).
+    /// does not allow. `None` when nobody knows (one that is not masked, one whose source is gone,
+    /// or one of an earlier release without the manifest that it was made from).
     pub async fn outdated_columns(
         &self,
         tenant: TenantId,
@@ -284,8 +339,12 @@ impl DatabaseService {
         let (Some(source), Some(DataCopy::Masked)) = (branch.branch_of, branch.branch_data) else {
             return Ok(None);
         };
-        let Some(was) = d.store.masked_as(tenant, branch.node_id).await? else {
-            return Ok(None);
+        let was = match d.store.masked_as(tenant, branch.node_id).await? {
+            Some(was) => was,
+            None => match self.masked_as_of_template(tenant, branch.node_id).await? {
+                Some(was) => was,
+                None => return Ok(None),
+            },
         };
         // A source that is gone has no class to compare with; an error here would stop the whole
         // binding repair of the tenant.
@@ -305,7 +364,52 @@ impl DatabaseService {
             &manifest,
         )
         .await?;
-        Ok(Some(tightened(&was, &now)))
+        let rows = d.columns.list(tenant, source).await?;
+        Ok(Some(tightened(&was, &rows, &now)))
+    }
+
+    /// What a masked branch of a release before card MAIL-1 was masked with: the classes in the
+    /// manifest version of the source that it was made from, which its own manifest names
+    /// (`template`; a client cannot change it). The masking took the stricter of these and the
+    /// column store, so this never calls a branch current that is not. A column without a key was
+    /// masked as `personal` or followed its parent table; it is left out.
+    async fn masked_as_of_template(
+        &self,
+        tenant: TenantId,
+        branch: NodeId,
+    ) -> Result<Option<Vec<MaskedColumn>>> {
+        let d = &self.deps;
+        let Some(typed) = d.typed.get(tenant, branch).await? else {
+            return Ok(None);
+        };
+        let own = d.store.manifest(tenant, typed.desired_version).await?;
+        let Some(version) = own
+            .as_ref()
+            .and_then(|m| m.pointer("/template/version_id"))
+            .and_then(|v| serde_json::from_value::<VersionId>(v.clone()).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(then) = d.store.manifest(tenant, version).await? else {
+            return Ok(None);
+        };
+        let then = crate::databases::query::manifest_classes(&then);
+        let rows = d.columns.list(tenant, branch).await?;
+        Ok(Some(
+            rows.iter()
+                .filter(|r| r.is_live())
+                .filter_map(|r| {
+                    Some(MaskedColumn {
+                        schema: r.column.schema.clone(),
+                        table: r.column.table.clone(),
+                        column: r.column.column.clone(),
+                        rel_oid: None,
+                        attnum: None,
+                        class: *then.get(&data_class_key(&r.column))?,
+                    })
+                })
+                .collect(),
+        ))
     }
 
     /// Raises the classes of the masked branches of `source` to those of `source` where they
@@ -437,7 +541,7 @@ mod tests {
             ],
             v,
         );
-        let kept = kept_classes(&before);
+        let kept = kept_classes(&before, &HashMap::new());
         for (what, since) in [
             ("renamed", vec![live("id", 1, 23), live("api_token", 2, 25)]),
             ("retyped", vec![live("id", 1, 23), live("token", 2, 17)]),
@@ -446,16 +550,34 @@ mod tests {
             let changed = plan(&before, &since, now).rows;
             let without = plan(&changed, &then, now).rows;
             assert_eq!(class_of(&without, "token"), DataClass::Personal, "{what}");
-            let (rows, raised, _) = plan_kept(&changed, None, &then, &kept, v, now);
+            let (rows, raised, _) = plan_kept(&changed, None, &then, &kept, UserId::new(), v, now);
             assert_eq!(class_of(&rows, "token"), DataClass::Secret, "{what}");
             assert_eq!(raised, vec![(name("token"), DataClass::Secret)], "{what}");
             assert_eq!(class_of(&rows, "id"), DataClass::Normal, "{what}");
         }
         // Into a new node: no rows yet. The secret comes back; `normal` waits for a person.
-        let (rows, _, changed) = plan_kept(&[], None, &then, &kept, v, now);
+        let (rows, _, changed) = plan_kept(&[], None, &then, &kept, UserId::new(), v, now);
         assert!(changed);
         assert_eq!(class_of(&rows, "token"), DataClass::Secret);
         assert_eq!(class_of(&rows, "id"), DataClass::Personal);
+    }
+
+    /// A class that a person wrote only in the manifest is kept too; the person who restores
+    /// confirms it.
+    #[test]
+    fn a_secret_of_the_manifest_alone_is_kept() {
+        let (v, now, bob) = (VersionId::new(), crate::now(), UserId::new());
+        let then = vec![live("token", 2, 25)];
+        let before = plan(&[], &then, now).rows;
+        let manifest = HashMap::from([("public.users.token".to_string(), DataClass::Secret)]);
+        let kept = kept_classes(&before, &manifest);
+        let changed = plan(&before, &[live("api_token", 2, 25)], now).rows;
+        for existing in [changed.as_slice(), &[]] {
+            let (rows, _, _) = plan_kept(existing, None, &then, &kept, bob, v, now);
+            assert_eq!(class_of(&rows, "token"), DataClass::Secret);
+            let token = rows.iter().find(|r| r.column == name("token")).unwrap();
+            assert_eq!(token.confirmed.as_ref().unwrap().by, bob);
+        }
     }
 
     /// The stricter of then and now: a class that was relaxed after the point does not hold for
@@ -470,9 +592,9 @@ mod tests {
             (DataClass::Normal, DataClass::Secret, DataClass::Secret),
             (DataClass::Normal, DataClass::Normal, DataClass::Normal),
         ] {
-            let kept = kept_classes(&confirmed(&[(col.clone(), then)], v));
+            let kept = kept_classes(&confirmed(&[(col.clone(), then)], v), &HashMap::new());
             let mut rows = confirmed(&[(col.clone(), today)], v);
-            let raised = apply_kept(&mut rows, &kept, v);
+            let raised = apply_kept(&mut rows, &kept, UserId::new(), v, crate::now());
             assert_eq!(class_of(&rows, "note"), want, "{then:?} {today:?}");
             assert_eq!(raised.is_empty(), want == today);
         }
@@ -511,11 +633,11 @@ mod tests {
             r.unconfirmed_reason = None;
         }
         assert_eq!(of(&rows), (DataClass::Secret, DataClass::Secret));
-        let kept = kept_classes(&rows);
+        let kept = kept_classes(&rows, &HashMap::new());
         let fresh = first_rows(&[], None, &both, now);
-        let (new, _, _) = plan_kept(&fresh, None, &both, &kept, v, now);
+        let (new, _, _) = plan_kept(&fresh, None, &both, &kept, UserId::new(), v, now);
         assert_eq!(of(&new), (DataClass::Secret, DataClass::Secret));
-        let (same, raised, changed) = plan_kept(&rows, None, &both, &kept, v, now);
+        let (same, raised, changed) = plan_kept(&rows, None, &both, &kept, UserId::new(), v, now);
         assert!(!changed && raised.is_empty(), "{raised:?}");
         assert!(
             same.iter()
@@ -525,10 +647,11 @@ mod tests {
 
     #[test]
     fn kept_classes_read_back() {
-        let kept = kept_classes(&confirmed(
+        let rows = confirmed(
             &[(live("token", 2, 25), DataClass::Secret)],
             VersionId::new(),
-        ));
+        );
+        let kept = kept_classes(&rows, &HashMap::new());
         let json = serde_json::to_value(&kept).unwrap();
         let back: Vec<KeptClass> = serde_json::from_value(json).unwrap();
         assert_eq!(back, kept);
@@ -539,7 +662,7 @@ mod tests {
     fn a_branch_is_outdated_by_a_stricter_class_only() {
         let planned = |c: &str| PlannedColumn {
             column: name(c),
-            identity: None,
+            identity: live(c, if c == "note" { 1 } else { 9 }, 25).identity,
         };
         let was = masked_columns(&MaskPlan {
             columns: vec![
@@ -567,15 +690,23 @@ mod tests {
         now.add("users", "email", DataClass::Normal);
         now.add("users", "token", DataClass::Secret);
         now.add("users", "new", DataClass::Secret);
-        assert!(tightened(&was, &now).is_empty());
+        assert!(tightened(&was, &[], &now).is_empty());
         now.add("users", "note", DataClass::Personal);
         now.add("users", "email", DataClass::Secret);
         assert_eq!(
-            tightened(&was, &now),
+            tightened(&was, &[], &now),
             vec![
                 (name("note"), DataClass::Personal),
                 (name("email"), DataClass::Secret)
             ]
+        );
+        // The live database renamed `note`: its class is that of `remarks`.
+        let mut now = ClassMap::default();
+        now.add("users", "remarks", DataClass::Secret);
+        let rows = plan(&[], &[live("remarks", 1, 25)], crate::now()).rows;
+        assert_eq!(
+            tightened(&was, &rows, &now),
+            vec![(name("note"), DataClass::Secret)]
         );
     }
 }
