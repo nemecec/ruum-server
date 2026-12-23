@@ -200,8 +200,13 @@ impl World {
 
     /// A world whose core's in-memory services are changed by `tweak` first (card G-3c).
     pub async fn with_services(opts: Opts, tweak: Option<Tweak>) -> WorldResult<World> {
+        Self::over(AppState::in_memory(), opts, tweak).await
+    }
+
+    /// [`World::with_services`] over the services of `state` (the Postgres stores of
+    /// `ruum_testkit::backend`; card JOBS-1).
+    pub async fn over(mut state: AppState, opts: Opts, tweak: Option<Tweak>) -> WorldResult<World> {
         let issuer = Arc::new(WorkloadTokenIssuer::generate(ISSUER));
-        let mut state = AppState::in_memory();
         state.services.workload_tokens = Some(issuer.clone());
         if let Some(tweak) = &tweak {
             tweak(&mut state.services);
