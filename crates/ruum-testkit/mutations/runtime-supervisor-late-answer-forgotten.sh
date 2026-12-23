@@ -4,5 +4,5 @@
 DESCRIPTION="a late answer to a round that did not hold is forgotten"
 FILE="crates/ruum-runtime/supervisor/src/policies.rs"
 PERL='s/self\.slowest\.max\(a\.took\)/self.slowest.min(a.took)/g'
-TESTS="-p ruum-supervisor --lib a_late_answer_counts_after_a_round_that_did_not_hold"
+TESTS="-p ruum-supervisor --lib a_path_that_was_slow_once_is_heard_again"
 PLACEHOLDER=0
