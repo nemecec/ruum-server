@@ -142,7 +142,7 @@ spec:
   storage: { size: {{ $d.size }}, storageClass: ruum-data }
   resources:
     {{- toYaml $d.resources | nindent 4 }}
-  # Shared memory of parallel queries counts against the container's memory: a small bound.
+  # Shared memory counts against the container's memory: a small bound.
   ephemeralVolumesSizeLimit: { shm: 64Mi, temporaryData: 1Gi }
   affinity:
     nodeSelector: { kubernetes.io/hostname: {{ $d.node | quote }} }
@@ -158,11 +158,11 @@ spec:
       password_encryption: scram-sha-256
       # No logical decoding: a slot of a customer would keep WAL.
       wal_level: replica
-      # Not one worker per session: a query and its workers have a limit each.
-      max_worker_processes: "8"
-      max_parallel_workers: "2"
-      max_parallel_workers_per_gather: "0"
-      max_parallel_maintenance_workers: "0"
+      # No parallel workers at all: each would have a memory limit of its own, and a session may raise the
+      # other max_parallel_* settings itself (Kimi review 1 of DATA-STG, finding 1). No logical
+      # replication either, the only other user of these processes.
+      max_worker_processes: "0"
+      max_logical_replication_workers: "0"
       autovacuum_max_workers: "2"
       jit: "off"
       # The disk is small, and one instance needs no WAL for a replica.

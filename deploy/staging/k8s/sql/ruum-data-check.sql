@@ -20,7 +20,7 @@ BEGIN
   IF found IS NOT NULL THEN RAISE EXCEPTION 'databases that everybody may open: %', found; END IF;
   SELECT string_agg(name || '=' || setting, ', ') INTO found FROM pg_settings
    WHERE (name = 'ssl' AND setting <> 'on') OR (name = 'password_encryption' AND setting <> 'scram-sha-256')
-      OR (name = 'max_prepared_transactions' AND setting <> '0') OR (name = 'log_min_error_statement' AND setting <> 'panic')
+      OR (name = 'max_prepared_transactions' AND setting <> '0') OR (name = 'max_worker_processes' AND setting <> '0') OR (name = 'log_min_error_statement' AND setting <> 'panic')
       OR (name = 'log_min_messages' AND setting <> 'log') OR (name = 'jit' AND setting <> 'off');
   IF found IS NOT NULL THEN RAISE EXCEPTION 'settings that must be others: %', found; END IF;
   -- The memory limit of each process (T-401), as this session has it.

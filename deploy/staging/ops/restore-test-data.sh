@@ -16,8 +16,10 @@
 #
 # It prints counts, no name of a customer's table and no row. It changes: one row of the table
 # ruum_ops.restore_marker in the database ruum_home, one WAL switch, and the temporary cluster, which
-# it deletes. The temporary cluster needs 384 MiB of memory and, on a node's local-path disk that the
-# platform shares, as much room as the databases: over RESTORE_TEST_MAX_GB (default 5) it refuses.
+# it deletes. The temporary cluster needs 384 MiB of memory and room on a local-path disk, which the
+# platform's Postgres shares. So it goes to the node of the instance of data/pg whose disk has the most
+# free room, and only when the databases, 2 GiB of WAL and 4 GiB that must stay free fit there; over
+# RESTORE_TEST_MAX_GB (default 5) it refuses too.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
@@ -44,6 +46,15 @@ left="$(k get cluster data-restore --ignore-not-found -o name)" || die "cannot l
 size="$(q "$live" postgres "select (sum(pg_database_size(oid)) / 1048576)::int8 from pg_database")" || die "cannot read the size"
 [[ "$size" =~ ^[0-9]+$ ]] || die "the size is not a number"
 (( size < MAX_GB * 1024 )) || die "the databases hold $size MiB, more than RESTORE_TEST_MAX_GB=$MAX_GB on a disk that the platform's Postgres shares"
+
+room=0 node=""
+for p in $(kubectl -n data get pods -l cnpg.io/cluster=pg,cnpg.io/podRole=instance --field-selector=status.phase=Running -o 'jsonpath={range .items[*]}{.metadata.name}/{.spec.nodeName}{"\n"}{end}'); do
+  free="$(kubectl -n data exec "${p%%/*}" -c postgres -- df -Pm /var/lib/postgresql/data </dev/null | awk 'NR == 2 { print $4 }')" || free=""
+  [[ "$free" =~ ^[0-9]+$ ]] || die "cannot read the free room next to ${p%%/*}"
+  if (( free > room )); then room=$free node="${p#*/}"; fi
+done
+need=$((size + 2048 + 4096))
+[[ -n "$node" ]] && (( room >= need )) || die "no node has room for the restore: $need MiB needed (with what must stay free), ${room} MiB free on ${node:-no node}"
 
 marker="$(openssl rand -hex 16)"
 [[ "$marker" =~ ^[0-9a-f]{32}$ ]] || die "cannot make a marker"
@@ -75,12 +86,13 @@ cleanup() {
   k delete cluster data-restore --wait=false --ignore-not-found >/dev/null 2>&1 || log "delete it by hand: kubectl -n ruum-data delete cluster data-restore"
 }
 trap cleanup EXIT
-log "restoring $gen into ruum-data/data-restore ($size MiB)"
-k get cluster data -o json | jq --arg gen "$gen" '{
+log "restoring $gen into ruum-data/data-restore ($size MiB) on $node ($room MiB free)"
+k get cluster data -o json | jq --arg gen "$gen" --arg node "$node" '{
     apiVersion, kind, metadata: { name: "data-restore", namespace: "ruum-data" },
     spec: {
       instances: 1, enablePDB: false, imageName: .spec.imageName, enableSuperuserAccess: false,
       storage: { size: "10Gi", storageClass: "local-path" },
+      affinity: { nodeSelector: { "kubernetes.io/hostname": $node } },
       resources: { requests: { cpu: "50m", memory: "384Mi" }, limits: { memory: "768Mi" } },
       ephemeralVolumesSizeLimit: .spec.ephemeralVolumesSizeLimit,
       postgresql: { parameters: .spec.postgresql.parameters, pg_hba: ["host all all all reject"] },

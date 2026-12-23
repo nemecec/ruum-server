@@ -57,7 +57,8 @@ docker run -d --name "$id-pg" --network "$id" --network-alias "$PG_HOST" --memor
   { echo "local all all trust"; cat /hba; } >$PGDATA/pg_hba.conf
   install -m 0600 /t/pg.key /tmp/pg.key
   exec postgres -c listen_addresses="*" -c unix_socket_directories=/tmp -c ssl=on -c ssl_cert_file=/t/pg.crt \
-    -c ssl_key_file=/tmp/pg.key -c max_connections=100 -c shared_buffers=128MB' >/dev/null || die "docker run"
+    -c ssl_key_file=/tmp/pg.key -c max_connections=100 -c shared_buffers=128MB \
+    -c max_worker_processes=0 -c max_logical_replication_workers=0' >/dev/null || die "docker run"
 for _ in $(seq 1 60); do docker exec "$id-pg" pg_isready -q -h /tmp && break; sleep 1; done
 su() { docker exec -i "$id-pg" psql -h /tmp -U postgres -XAtq -v ON_ERROR_STOP=1 "$@"; }
 docker exec -e PGHOST=/tmp -e "RUUM_DBHOST_PASSWORD=$DBHOST_PW" -e "RUUM_DATA_POOLER_PASSWORD=$POOLER_PW" "$id-pg" bash /setup/10-ruum-data.sh >/dev/null || die "the set-up script failed"
@@ -131,6 +132,9 @@ yes "eight clients of a role with five connections are all served" 8 "$(cat "$T"
 start="$(su -d postgres -c 'select pg_postmaster_start_time()')"
 no "a session over its memory limit gets an error" 'out of memory' "$(app "$APP" "$DB" -c "set work_mem = '2GB'" -c "select count(*) from (select g from generate_series(1, 20000000) g order by md5(g::text)) s")"
 no "one huge value too" 'out of memory' "$(app "$APP" "$DB" -c "select length(string_agg(repeat('x', 1000000), '')) from generate_series(1, 700)")"
+# Parallel workers would each have a limit of their own; the settings that a session may change start none.
+yes "a session cannot start parallel workers" 0 "$(app "$APP" "$DB" -c "set max_parallel_workers = 8" -c "set max_parallel_workers_per_gather = 8" -c "set debug_parallel_query = on" \
+  -c "explain (analyze, costs off, timing off, summary off) select count(*) from pg_catalog.pg_class" | sed -n 's/.*Workers Launched: //p')"
 yes "Postgres did not restart" "$start" "$(su -d postgres -c 'select pg_postmaster_start_time()')"
 yes "the process is called postgres (CloudNativePG looks for it)" postgres "$(docker exec "$id-pg" cat /proc/1/comm)"
 

@@ -19,12 +19,13 @@ data_out() {
 data_paths() {
   local svc on out t s_pool s_data p_pool p_data s_pg s_srv s_spice s_api
   on="$(sed -n 's/^DATA_CLUSTER=//p' "$(dirname "${BASH_SOURCE[0]}")/../versions.env")"
+  # Off after on keeps the cluster and its Service: nothing of it is in use, and no app reaches the pooler.
+  if [[ "$on" == off ]]; then echo "SKIP the data cluster: DATA_CLUSTER is off (versions.env)"; return; fi
   if ! svc="$(kread kubectl -n ruum-data get service data-rw data-pooler --ignore-not-found -o name)"; then
     echo "FAIL the data cluster: cannot read its Services: $(kread_err)"; fail=1; return
   fi
   if [[ "$(grep -c . <<<"$svc")" != 2 ]]; then
-    if [[ "$on" == off && -z "${svc//[[:space:]]/}" ]]; then echo "SKIP the data cluster: DATA_CLUSTER is off (versions.env)"
-    else echo "FAIL the data cluster: DATA_CLUSTER is $on, and the Services data-rw and data-pooler of ruum-data are not both there"; fail=1; fi
+    echo "FAIL the data cluster: DATA_CLUSTER is '$on', and the Services data-rw and data-pooler of ruum-data are not both there"; fail=1
     return
   fi
   # Addresses: a sandbox has no DNS. The Services and the pods behind them (a policy is on the pod).

@@ -41,7 +41,7 @@ limit="$(sed -n 's/^ *app_connection_limit: \([0-9]*\),$/\1/p' "$ROOT/crates/ruu
 ini="$STG/charts/platform/files/pgbouncer.ini"
 [[ -n "$limit" ]] && grep -qxF "default_pool_size = $limit" "$ini" && grep -qxF "max_user_connections = $limit" "$ini" && ok "a pool has as many connections as an app role may have ($limit)" || bad "the pool size differs from app_connection_limit ($limit)"
 tag="$(sed -n 's/^const TENANT_TAG: &str = "\(.*\)";$/\1/p' "$ROOT/crates/ruum-dbengine/src/postgres/app_roles.rs")"
-[[ -n "$tag" ]] && grep -qF "'^$tag[0-9a-f]{16}\$'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the pooler's login function knows app roles by the engine's comment" || bad "TENANT_TAG of the engine and 10-ruum-data.sh differ"
+[[ -n "$tag" ]] && grep -qF "'^${tag}[0-9a-f]{16}\$'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the pooler's login function knows app roles by the engine's comment" || bad "TENANT_TAG of the engine and 10-ruum-data.sh differ"
 mark="$(sed -n 's/^pub(crate) const RESTORE_POINT: &str = "\(.*\)";$/\1/p' "$ROOT/crates/ruum-dbengine/src/postgres/copy.rs")"
 [[ -n "$mark" ]] && grep -qF "IS '$mark'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the set-up marks older restore points as the engine does" || bad "RESTORE_POINT of the engine and 10-ruum-data.sh differ"
 # Every setting that apply-data.sh gives ruum-server is one that the server reads.
@@ -68,6 +68,7 @@ if [[ -n "$R" ]]; then
   c="$(doc Cluster data)"
   grep -qF 'storageClass: ruum-data' <<<"$c" && grep -qF 'path: /var/mnt/ruum-data' <<<"$(doc PersistentVolume ruum-data-1)" && ok "customer data is on the volume of its own, not on local-path" || bad "the data cluster is not on its own volume"
   grep -qE 'log_min_messages: log$' <<<"$c" && grep -qE 'log_min_error_statement: panic$' <<<"$c" && grep -qE 'log_statement: none$' <<<"$c" && ok "the log holds no statement and no error of a customer" || bad "the log of Postgres can hold values of customers"
+  grep -qE 'max_worker_processes: "0"$' <<<"$c" && ok "no parallel workers: a session is one process with one memory limit" || bad "a session can start parallel workers, each with a memory limit of its own"
   grep -qF 'enableSuperuserAccess: false' <<<"$c" && ! grep -qE '^ *managed:' <<<"$c" && ok "no superuser password and no managed roles" || bad "the data cluster has a superuser password or managed roles"
   h="$(awk '/pg_hba:/ { on = 1; next } on && !/^ *- / { on = 0 } on' <<<"$c")"
   [[ "$(tail -n 1 <<<"$h" | tr -d " '-")" == hostallallallreject && "$(grep -c "'host " <<<"$h")" == 1 && "$(grep -c "'hostssl .* scram-sha-256'" <<<"$h")" == 3 ]] && ok "pg_hba.conf: TLS and SCRAM only, everything else refused" || bad "pg_hba.conf lets something else in"
@@ -179,6 +180,7 @@ done
 OPEN="$(grep -v data_out <<<"$GOOD")"; section; has "FAIL data-cluster -> 10.244.2.1:5432" "a probe out of Postgres that proves nothing fails"
 OPEN="$GOOD"; section NOSVC=1; has "FAIL the data cluster" "a missing data cluster fails with the switch on"
 SW=off; section NOSVC=1; has "SKIP the data cluster" "and is a SKIP with the switch off"; has "fail=0" "without a failure"
+section; has "SKIP the data cluster" "also when the kept cluster still has its Service (off after on)"
 grep -qF '/netpol-data.sh"' "$STG/ops/netpol-probe.sh" && ok "netpol-probe.sh runs the section" || bad "netpol-probe.sh does not run netpol-data.sh"
 
 # --- ops/data-cluster-check.sh and ops/data-app-check.sh, with a fake kubectl -------------------------
