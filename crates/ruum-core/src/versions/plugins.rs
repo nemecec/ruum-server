@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 pub const MAX_CHANGES: usize = 1000;
 /// The longest `old` or `new` text of one change, in characters.
 pub const MAX_TEXT: usize = 2000;
-/// How long one plugin may compare two contents, all its parts together (card FILES-SAFE,
-/// FILES-2). After it the plugin ends with what it has and `truncated`.
+/// How long the text, JSON and XML plugins may compare two contents, all parts together (card
+/// FILES-SAFE, FILES-2). After it the plugin ends with what it has and `truncated`. Images have no
+/// deadline: [`MAX_PIXELS`] bounds them.
 const DIFF_DEADLINE: Duration = Duration::from_secs(2);
 
 // The limits below bound the memory and the time of one diff (card FILES-SAFE, FILES-1 and
@@ -137,7 +138,7 @@ impl Walk {
     }
 }
 
-/// The result of a plugin for two equal contents: no change, and nothing is read.
+/// The result of a plugin for two equal contents: no change, without a comparison.
 pub fn equal_result(plugin: &str) -> DiffResult {
     result(plugin, Vec::new(), false)
 }
@@ -275,7 +276,8 @@ fn text_diff_until(plugin: &str, old: &str, new: &str, deadline: Instant) -> Dif
     let ops = similar::capture_diff_slices_deadline(Algorithm::Myers, &ok, &nk, Some(deadline));
     let join = |v: &[&str]| v.join("\n");
     let mut changes = Vec::new();
-    let mut truncated = false;
+    // Out of time, the search ends with a rougher answer.
+    let mut truncated = Instant::now() >= deadline;
     for op in ops {
         // One change more than the result holds, so `result` sees that something is missing.
         if changes.len() > MAX_CHANGES {
@@ -929,7 +931,7 @@ impl DiffPlugin for BinaryPlugin {
         Self::ID
     }
 
-    // The service answers from the sizes and the hashes and reads no content for it.
+    // The service answers from the sizes and the hashes and does not read the contents for it.
     fn max_bytes(&self) -> u64 {
         u64::MAX
     }
@@ -1186,6 +1188,8 @@ mod tests {
         assert_eq!(r.changes.len(), 1);
         assert!(r.changes[0].detail.is_empty());
         assert!(r.truncated);
+        // Also when no block has word changes.
+        assert!(text_diff_until(TextPlugin::ID, "a", "a\nb", Instant::now()).truncated);
     }
 
     #[test]

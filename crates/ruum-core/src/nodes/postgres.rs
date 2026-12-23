@@ -704,12 +704,6 @@ impl PgNodeStore {
         expired: bool,
         trashed_by: Option<Actor>,
     ) -> Result<ChangeInfo> {
-        // The longest trash period of the plan now (see `super::trash_sweep`).
-        let oldest = if expired {
-            Some(self.windows(ctx).await?.oldest(true, crate::now()))
-        } else {
-            None
-        };
         let mut t = self.begin(ctx).await?;
         // The relationships of every node are read from the engine below, one by one, while the
         // root is locked: minutes for a very large folder.
@@ -725,8 +719,14 @@ impl PgNodeStore {
             return Err(rules::not_discardable());
         }
         // Checked again with the root locked: since the sweep read it, the root may have been
-        // restored and trashed again.
-        if let Some(oldest) = oldest {
+        // restored and trashed again, and the plan may have a longer trash period
+        // (`super::trash_sweep`). A plan that changes after this point comes after the purge.
+        if expired {
+            let plan: Plan = sqlx::query_scalar("select plan from tenants where id = $1")
+                .bind(ctx.tenant.0)
+                .fetch_one(&mut *t.tx)
+                .await?;
+            let oldest = TrashWindows::of_plan(plan).oldest(true, crate::now());
             let due: bool = sqlx::query_scalar(
                 "select coalesce(purge_after <= $3 and trashed_at < $4, false) \
                  from nodes where tenant_id = $1 and id = $2",

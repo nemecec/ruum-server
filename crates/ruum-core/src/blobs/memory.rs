@@ -266,7 +266,32 @@ impl MemoryContentStore {
 
     /// The version `id` of the node, or the head.
     fn stored(&self, tenant: TenantId, node: NodeId, id: Option<VersionId>) -> Result<Stored> {
-        let st = self.lock();
+        Self::stored_in(&self.lock(), tenant, node, id)
+    }
+
+    /// [`Self::stored`] for a write that uses the content again (a copy, a restore): marks its
+    /// chunks under the same lock, so the version can go afterwards and the garbage collection
+    /// still leaves them ([`super::gc`], "Reuse").
+    async fn held(&self, tenant: TenantId, node: NodeId, id: Option<VersionId>) -> Result<Stored> {
+        loop {
+            {
+                let mut st = self.lock();
+                let s = Self::stored_in(&st, tenant, node, id)?;
+                let hashes = logic::distinct(&s.manifest.chunks);
+                if st.touch(tenant, &hashes, crate::now()) {
+                    return Ok(s);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn stored_in(
+        st: &State,
+        tenant: TenantId,
+        node: NodeId,
+        id: Option<VersionId>,
+    ) -> Result<Stored> {
         let s = match id {
             Some(id) => st.versions.get(&id),
             None => st.head(node),
@@ -442,10 +467,9 @@ impl MemoryContentStore {
         from: NodeId,
         to: Node,
     ) -> Result<Option<Version>> {
-        let Ok(s) = self.stored(ctx.tenant, from, None) else {
+        let Ok(s) = self.held(ctx.tenant, from, None).await else {
             return Ok(None);
         };
-        self.mark_chunks(ctx.tenant, &s.manifest.chunks).await;
         let w = self
             .commit(ctx, to, s.manifest, s.version.content_type, None, true)
             .await?;
@@ -592,6 +616,12 @@ impl MemoryContentStore {
         while !self.lock().touch(tenant, &hashes, crate::now()) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+    }
+
+    /// When the record of a chunk was marked last (for tests of the garbage collection).
+    #[cfg(test)]
+    pub(crate) fn marked_at(&self, tenant: TenantId, hash: Hash) -> OffsetDateTime {
+        self.lock().chunks[&(tenant, hash)].last_marked_at
     }
 
     /// Makes every chunk record older by `by` (for tests of the garbage collection).
@@ -989,7 +1019,7 @@ impl VersionStore for MemoryContentStore {
     ) -> Result<Written<Version>> {
         check_link_may_write(ctx)?;
         let n = self.file(ctx, node, Role::Edit).await?;
-        let s = self.stored(ctx.tenant, node, Some(version))?;
+        let s = self.held(ctx.tenant, node, Some(version)).await?;
         let w = self
             .commit(
                 ctx,

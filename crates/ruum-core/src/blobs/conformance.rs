@@ -1315,6 +1315,35 @@ async fn a_copy_uses_only_chunks_that_a_collection_leaves(pool: PgPool) {
     );
 }
 
+/// Card FILES-SAFE, FILES-4: `copyNode` itself marks the chunks of what it copies, so it copies a file
+/// that was stored long ago, and a collection afterwards leaves the content of the copy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn copy_node_holds_the_chunks_of_old_files(pool: PgPool) {
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let (node, _) = upload(
+        &*h.transfers(),
+        &owner,
+        new_file(h.docs(), "old.txt", OnConflict::Fail),
+        b"stored long ago",
+    )
+    .await
+    .unwrap();
+    h.age_chunks(time::Duration::hours(100)).await;
+    let nodes = crate::nodes::postgres::PgNodeStore::new(h.store_pool.clone(), h.authz.clone());
+    let to = crate::nodes::CopyRequest {
+        parent_id: h.docs(),
+        name: Some("copy.txt".into()),
+        on_conflict: OnConflict::Fail,
+    };
+    let copy = nodes.copy(&owner, node.id, to).await.unwrap().value;
+    assert_eq!(h.gc(time::Duration::hours(1)).await.deleted, 0);
+    assert_eq!(
+        read_all(&*h.transfers(), &owner, copy.id, None).await,
+        b"stored long ago"
+    );
+}
+
 /// Card PLAN-2, T-314: the commit of an upload waits while the limit lock of the tenant is held
 /// (a plan change or a counted write), and then checks the storage quota again under the plan
 /// written meanwhile: an upload admitted on a larger plan is refused at its commit when the

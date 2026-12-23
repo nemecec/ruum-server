@@ -1802,8 +1802,9 @@ export interface paths {
          * @description Needs `view`. Runs the best matching diff plugin (or `plugin`) and returns the one change
          *     model of design section 5.4. The fallback chain ends with the binary plugin, so a diff
          *     always has a result. Results are cached by `(plugin, hash of from, hash of to)`.
-         *     Each plugin has limits of size and time: over the size, the next plugin of the chain runs;
-         *     out of time, the result has what was found. Both set `truncated`. With `plugin`, versions
+         *     Each plugin has a limit of size: over it, the next plugin of the chain runs. The text, JSON
+         *     and XML plugins also have a limit of time: after it, the result has what was found. An image
+         *     with too many pixels gets no pixel diff. All set `truncated`. With `plugin`, versions
          *     over its size fail with `422`. A tenant's diffs run one after the other on each server.
          */
         get: operations["diffVersions"];
@@ -5279,7 +5280,7 @@ export interface components {
          *     scope: inside `subtree` only, roles up to `max_role`, until `expires_at`.
          */
         AgentScope: {
-            /** @description The folder the agent may touch. `null` means everything the user can reach in the tenant. The user must see the folder (`404` otherwise). When the folder is purged, the agent keeps this ID and reaches nothing until it gets another scope. */
+            /** @description The folder the agent may touch. `null` means everything the user can reach in the tenant. A folder that is not in the tenant gives `404`. When the folder is purged, the agent keeps this ID and reaches no item until it gets another scope; the changes feed still has the past entries of the folder that its user may see. */
             subtree: components["schemas"]["Uuid"] | null;
             /**
              * @description The highest role the agent may use. The `share` permission follows it: with `manage`

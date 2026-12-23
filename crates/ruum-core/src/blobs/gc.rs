@@ -22,6 +22,10 @@
 //! chunks are missing from the records. The marks hold for the grace period, which is much longer
 //! than any write takes ([`super::UPLOAD_HOURS`] for an upload).
 //!
+//! A server of the release before this rule does neither half. So a server waits for a rollout before
+//! its first collection (`super::setup::MAINTENANCE_AFTER`). The collection of an old server that
+//! still runs has the old fault until that server ends.
+//!
 //! A copy of a file marks and records the chunks of the source's head before its transaction, and
 //! checks in it that the marks are fresh ([`COPY_MARK_FRESH`]).
 //!

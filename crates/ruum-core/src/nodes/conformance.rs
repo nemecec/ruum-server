@@ -1144,7 +1144,7 @@ async fn expired_trash(w: &World, b: &dyn Backend) {
     assert_eq!(s.purge_expired(w.a, 0, false).await.unwrap(), due);
     assert!(s.get(&m, old.id).await.is_ok(), "nothing was deleted yet");
 
-    // A root that the sweep read as due, and that was restored and trashed again since.
+    // The purge of a root looks at the times again, whatever list it came from.
     for n in [&young, &longer] {
         assert_eq!(code(b.purge_expired_root(w, n.id).await), "409");
     }
@@ -2340,6 +2340,21 @@ async fn an_agent_scope_does_not_stop_a_purge(pool: PgPool) {
         assert_eq!(code(s.get(&agent, w.root).await), "404");
         assert_eq!(code(s.get(&agent, scope).await), "404");
         assert_eq!(code(s.create(&agent, folder(w.root, "x")).await), "404");
+        // The owner can still give the agent less; the scope root stays the purged folder.
+        let change = crate::agents::AgentUpdate {
+            scope: Some(crate::agents::AgentScope {
+                subtree: Some(scope),
+                max_role: Role::View,
+                expires_at: None,
+                budget: crate::agents::Budget::default(),
+            }),
+            ..Default::default()
+        };
+        let agents = crate::identity::tests::postgres(pool.clone()).agents;
+        let id = crate::ids::AgentId(id);
+        let agent = agents.update(&m, id, change).await.unwrap();
+        assert_eq!(agent.scope.subtree, Some(scope));
+        assert_eq!(agent.scope.max_role, Role::View);
     }
 }
 

@@ -1507,11 +1507,9 @@ pub trait AppStore: Send + Sync {
 
     /// Marks the chunks of an archive that the tenant already has, before the caller looks which
     /// of them it must store: the garbage collection then leaves them alone
-    /// (`blobs::gc`, "Reuse"; backlog S-47). The in-memory store has no chunk records.
-    async fn mark_chunks(&self, tenant: TenantId, chunks: &[crate::blobs::Hash]) -> Result<()> {
-        let _ = (tenant, chunks);
-        Ok(())
-    }
+    /// (`blobs::gc`, "Reuse"; backlog S-47). The in-memory store has no chunk records and only
+    /// notes the call.
+    async fn mark_chunks(&self, tenant: TenantId, chunks: &[crate::blobs::Hash]) -> Result<()>;
 
     /// One deployment of an app.
     async fn get_deployment(

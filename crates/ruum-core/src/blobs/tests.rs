@@ -731,6 +731,64 @@ async fn diffs_use_the_best_plugin() {
     );
 }
 
+/// Card FILES-SAFE, FILES-4: a restore and a copy use the chunks of an older version again. They
+/// mark them, so the version can go meanwhile and a garbage collection still leaves the chunks.
+#[tokio::test]
+async fn a_restore_and_a_copy_mark_the_chunks() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "r.txt"), b"first")
+        .await
+        .unwrap()
+        .value;
+    let b = w.user_with(Role::Edit, w.docs).await;
+    w.store
+        .put_content(&b, node.id, Bytes::from_static(b"second"), None, None)
+        .await
+        .unwrap();
+    let other = upload(&*w.store, &a, new_file(&w, "to.txt"), b"other")
+        .await
+        .unwrap()
+        .value
+        .0;
+    w.store.age_chunks(time::Duration::hours(100));
+    let fresh = |data: &[u8]| {
+        w.store.marked_at(w.tenant, Hash::of(data)) > crate::now() - time::Duration::hours(1)
+    };
+    assert!(!fresh(b"first") && !fresh(b"second"));
+    w.store.copy_head(&a, node.id, other).await.unwrap();
+    assert!(fresh(b"second") && !fresh(b"first"));
+    crate::versions::VersionStore::restore(&*w.store, &a, node.id, v1.id)
+        .await
+        .unwrap();
+    assert!(fresh(b"first"));
+}
+
+/// Card FILES-SAFE: the answer of another plugin of the chain is never the answer of the plugin that
+/// a caller names.
+#[tokio::test]
+async fn a_cached_fallback_is_not_the_answer_of_a_named_plugin() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let b = w.user_with(Role::Edit, w.docs).await;
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "x.json"), b"no json")
+        .await
+        .unwrap()
+        .value;
+    let v2 = w
+        .store
+        .put_content(&b, node.id, Bytes::from_static(b"also none"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let diffs = PluginDiffService::new(w.nodes.clone(), w.store.clone(), w.store.clone());
+    let r = diffs.diff(&a, node.id, v1.id, v2.id, None).await.unwrap();
+    assert_eq!(r.plugin, "text@1.0.0");
+    let named = diffs.diff(&a, node.id, v1.id, v2.id, Some("json".into()));
+    assert_eq!(code(named.await), ErrorCode::ValidationFailed);
+}
+
 /// A diff plugin for every content that waits in `diff` until the test lets it go.
 struct HeldPlugin {
     started: tokio::sync::mpsc::UnboundedSender<()>,

@@ -1084,8 +1084,14 @@ impl PgContentStore {
         })
     }
 
-    /// Runs [`PgContentStore::maintain`] for every tenant, then again every `every`.
-    pub async fn run_maintenance(self: Arc<Self>, every: std::time::Duration, grace: Duration) {
+    /// Waits `first`, runs [`PgContentStore::maintain`] for every tenant, then again every `every`.
+    pub async fn run_maintenance(
+        self: Arc<Self>,
+        first: std::time::Duration,
+        every: std::time::Duration,
+        grace: Duration,
+    ) {
+        tokio::time::sleep(first).await;
         loop {
             match self.tenants().await {
                 Ok(tenants) => {

@@ -220,6 +220,8 @@ pub struct MemoryAppStore {
     /// How many of the next calls of [`AppStore::end_sandbox_start`] that name an instance fail
     /// before they change anything (tests; none by default).
     failing_start_ends: Mutex<u32>,
+    /// The chunks of the calls of [`AppStore::mark_chunks`] (tests: this store has no chunk records).
+    marked_chunks: Mutex<Vec<crate::blobs::Hash>>,
     /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
     /// a possible undo run as one unit, as a Postgres transaction does.
     address_ops: tokio::sync::Mutex<()>,
@@ -243,6 +245,7 @@ impl MemoryAppStore {
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
             failing_start_ends: Mutex::new(0),
+            marked_chunks: Mutex::new(Vec::new()),
             address_ops: tokio::sync::Mutex::new(()),
             publications: Mutex::new(None),
         }
@@ -260,6 +263,11 @@ impl MemoryAppStore {
     /// card SANDBOX-2).
     pub fn fail_sandbox_start_ends(&self, n: u32) {
         *self.failing_start_ends.lock().expect("failing start ends") = n;
+    }
+
+    /// The chunks that [`AppStore::mark_chunks`] got, in order (tests; card FILES-SAFE).
+    pub fn marked_chunks(&self) -> Vec<crate::blobs::Hash> {
+        self.marked_chunks.lock().expect("marked chunks").clone()
     }
 
     /// Makes [`AppStore::static_deployments`] and [`AppStore::app_deployment_ids_after`] take
@@ -477,6 +485,12 @@ fn ensure(st: &mut Inner, tenant: TenantId, candidates: &[String]) -> Result<Ten
 impl AppStore for MemoryAppStore {
     fn set_raw_retention_hook(&self, hook: RawRetentionHook) {
         *self.raw_retention.lock().expect("raw retention") = Some(hook);
+    }
+
+    async fn mark_chunks(&self, _: TenantId, chunks: &[crate::blobs::Hash]) -> Result<()> {
+        let mut marked = self.marked_chunks.lock().expect("marked chunks");
+        marked.extend_from_slice(chunks);
+        Ok(())
     }
 
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>> {

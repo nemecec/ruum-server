@@ -10,8 +10,8 @@
 //!
 //! A root is due when both are over: its `purge_after`, written when it went to the trash, and the
 //! longest trash period of the tenant's plan now (`admin_restore_days`). So a change of the plan
-//! never shortens a promise. The store checks this again with the root locked: an item that was
-//! restored and trashed again is a new item of the trash.
+//! never shortens a promise. The store checks both again with the root locked, and reads the plan
+//! there: a change of the plan that commits after this check comes after the purge.
 //!
 //! Each root is purged in a transaction of its own by [`NodeStore::purge_expired`], as
 //! `purgeNode` does it, with the platform's system principal as actor and `reason: expired` in

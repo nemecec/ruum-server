@@ -275,7 +275,8 @@ const CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// A result over this size is not cached.
 const CACHE_RESULT_BYTES: usize = 1024 * 1024;
 
-type CacheKey = (String, Hash, Hash);
+/// The plugin, whether the caller named it (then no other plugin may answer), and the contents.
+type CacheKey = (String, bool, Hash, Hash);
 
 /// The cached results. When it is full it starts again.
 #[derive(Default)]
@@ -516,12 +517,12 @@ impl DiffService for PluginDiffService {
             }
         };
         let mut r = if chosen == super::plugins::BinaryPlugin::ID {
-            // The sizes and the hashes say it all: nothing is read.
+            // The sizes and the hashes say it all: no more is read than the head above.
             super::plugins::binary_result(a.size_bytes as u64, b.size_bytes as u64, equal)
         } else if equal {
             super::plugins::equal_result(&chosen)
         } else {
-            let key = (chosen, a.content_hash, b.content_hash);
+            let key = (chosen, forced.is_some(), a.content_hash, b.content_hash);
             match self.cached(&key) {
                 Some(r) => r,
                 None => {
@@ -574,7 +575,7 @@ mod tests {
 
     fn key(n: usize) -> CacheKey {
         let h = Hash::of(&n.to_be_bytes());
-        ("text@1.0.0".into(), h, h)
+        ("text@1.0.0".into(), false, h, h)
     }
 
     /// Card FILES-SAFE, FILES-2: the cache is bounded in bytes, not only in results.

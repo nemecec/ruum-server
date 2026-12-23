@@ -16,6 +16,10 @@ use std::sync::Arc;
 
 /// How often the maintenance job runs (upload expiry, retention, garbage collection).
 pub const MAINTENANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long after its start a server waits for the first maintenance: longer than a rollout. A server
+/// of the release before card FILES-SAFE does not mark the chunks that it reuses, so a collection
+/// must not run next to it (`super::gc`, "Reuse").
+pub const MAINTENANCE_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// The settings of the area, from the environment.
 #[derive(Clone, Debug)]
@@ -88,7 +92,11 @@ pub fn install_postgres(
     ));
     // Its statements read every version of a tenant (`crate::db_pool`, "Maintenance").
     tokio::spawn(crate::db_pool::with_maintenance_timeouts(
-        store.run_maintenance(MAINTENANCE_EVERY, super::gc::DEFAULT_GRACE),
+        store.run_maintenance(
+            MAINTENANCE_AFTER,
+            MAINTENANCE_EVERY,
+            super::gc::DEFAULT_GRACE,
+        ),
     ));
     Ok(())
 }
