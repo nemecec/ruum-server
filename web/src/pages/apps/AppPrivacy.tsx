@@ -26,6 +26,7 @@ const copyDays = (logDays: number) => Math.max(1, logDays - 1)
 export function noticeText(mode: Mode, rawDays: number, logDays: number): string {
   return [
     t('apps.privacy.notice.errors'),
+    t('apps.privacy.notice.signedIn'),
     ...(mode === 'full' ? [t('apps.privacy.notice.full')] : []),
     t('apps.privacy.notice.cookies'),
     ...(rawDays > 0 ? [t('apps.privacy.notice.raw', { days: Math.min(rawDays, copyDays(logDays)) })] : []),

@@ -795,6 +795,8 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     const text = await within(d).findByRole<HTMLTextAreaElement>('textbox', { name: 'Paragraph for your privacy notice' })
     expect(text.value).toMatch(/^This app runs on Ruum\. .* These records set no cookie\. .* after at most 30 days\. /)
     expect(text.value).not.toContain('If you agree')
+    // The review of CONSENT-1: records of a signed-in person are linked, in both modes.
+    expect(text.value).toContain('If you sign in, these records carry a code that stands for you and stays the same at each visit.')
     expect(within(d).getByText(/^Cookies and other storage that your app's own code sets are your responsibility\./)).toBeInTheDocument()
   })
 
@@ -826,6 +828,7 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     await user.click(within(card).getByRole('radio', { name: /^Errors, clicks and failed requests/ }))
     await user.selectOptions(within(card).getByLabelText('Encrypted copy of original details'), '7')
     expect(text.value).toContain('If you agree, Ruum also records the buttons and links you press')
+    expect(text.value).toContain('If you sign in, these records carry a code that stands for you')
     expect(text.value).toContain('keeps the original details, encrypted, for 7 days')
     expect(within(card).getByText(/^The paragraph is for the choices above\./)).toBeInTheDocument()
     await user.click(within(card).getByRole('button', { name: 'Copy Paragraph for your privacy notice' }))

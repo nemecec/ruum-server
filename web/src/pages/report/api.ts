@@ -181,9 +181,19 @@ export function clearHandoffStateCookie(): void {
   document.cookie = `${REPORT_STATE_COOKIE}=; Path=/; Secure; SameSite=Strict; Max-Age=0`
 }
 
-/** The top-level handoff URL on the app origin (`GET /.ruum/v1/reports/handoff?state=...`). */
-export function buildHandoffUrl(appOrigin: string, state: string): string {
-  return `${appOrigin}/.ruum/v1/reports/handoff?state=${encodeURIComponent(state)}`
+/**
+ * The gateway's sealed reference to the page whose button was pressed (`/report?...#page=<ref>`,
+ * card CONSENT-1). Only the gateway reads it, and it holds for this visitor only, so a crafted link
+ * names no page of somebody else. `undefined` for anything that does not look like one.
+ */
+export function readPageRef(hash: string): string | undefined {
+  return /^#page=([A-Za-z0-9_-]{40,600})$/.exec(hash)?.[1]
+}
+
+/** The top-level handoff URL on the app origin (`GET /.ruum/v1/reports/handoff?state=...&page=...`). */
+export function buildHandoffUrl(appOrigin: string, state: string, pageRef?: string): string {
+  const page = pageRef ? `&page=${encodeURIComponent(pageRef)}` : ''
+  return `${appOrigin}/.ruum/v1/reports/handoff?state=${encodeURIComponent(state)}${page}`
 }
 
 /** A short browser family and major version (avoids sending the full user-agent string). */

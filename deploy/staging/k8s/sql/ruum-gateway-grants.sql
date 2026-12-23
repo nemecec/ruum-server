@@ -9,7 +9,8 @@
 -- card W-5: active custom domains) and the nine ruum_gateway_report_* functions of the shared
 -- report state (migration 0045, card GW-SHARED: handoff codes, report sessions and limit
 -- windows of all gateway replicas) and the three ruum_gateway_visit_* functions of the shared visit
--- map (migration 0046, card REPORT-5: the traces and raw-copy locators of visits) and nothing else.
+-- map (migration 0046, card REPORT-5: the traces and raw-copy locators of visits) and
+-- ruum_gateway_trace_claim (migration 0073, card CONSENT-1: one page keeps a trace) and nothing else.
 -- CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before
@@ -69,6 +70,9 @@ BEGIN
   IF to_regprocedure('public.ruum_gateway_visit_sweep()') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_visit_sweep() TO ruum_gateway;
   END IF;
+  IF to_regprocedure('public.ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer) TO ruum_gateway;
+  END IF;
 END
 $$;
 
@@ -121,6 +125,7 @@ BEGIN
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_get(uuid, bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_sweep()')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer)')::oid, 0)
     AND has_function_privilege('ruum_gateway', p.oid, 'EXECUTE');
   IF n > 0 THEN
     RAISE EXCEPTION 'ruum_gateway may execute % other security definer functions', n;

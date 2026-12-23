@@ -35,7 +35,7 @@ info:
        was made for.
     3. Clean the request before it is forwarded (review R2):
        - remove every incoming `Ruum-*` header (a client can never send its own `Ruum-User`);
-       - remove the gateway's cookies (`__Host-ruum_app`, `__Host-ruum_page`; every `ruum` name) from `Cookie`;
+       - remove the gateway's cookies (`__Host-ruum_app`; every `ruum` name) from `Cookie`;
        - remove `Authorization` when it holds a partner key or an agent token;
        - refuse (`401`) an `Authorization` with any other Ruum secret (`ruum_agent_...`,
          `ruum_app_...`, `ruum_rt_...` and every other `ruum_..._` prefix of a secret), under any
@@ -86,16 +86,20 @@ info:
     batches (`TelemetryBatch.page`), and the code ends when the page closes or loads again. Errors
     of several pages of one person are not linked.
 
-    The press of "Report a problem" is a form (`openAppReport`) with the code in its body. Only
-    then the gateway puts the code into the cookie `__Host-ruum_page` (HttpOnly, Secure,
-    SameSite=Lax, 15 minutes; the handoff removes it), so the report finds the records of the page.
+    The press of "Report a problem" is a form (`openAppReport`) with the code in its body. It sets
+    no cookie either: a script of the app can send the form without a press. The window goes on
+    with a sealed reference to the page in the fragment of its address, and the report page gives
+    it back to the handoff (`page`). So each window has the records of its own page. The
+    reference holds for 5 minutes, for the same app, deployment and app session, or without a
+    session for the same client address. So a link with the reference of somebody else names no
+    page.
 
     Which of the app's server records belong to a page: each proxied answer to a person carries
     `Server-Timing: ruum;desc="<proof>"`, the ID of the trace that the gateway started, an end time
     (one hour) and a tag of the gateway that is bound to the app, the deployment and the app
     session. The page sends proofs back (`traces`). The gateway takes a trace only with its proof,
     never one that a client only names (review R1), and the first page that shows a proof keeps the
-    trace. An answer with a proof has `Cache-Control: private` (the gateway adds it when the app says
+    trace, on all gateway replicas: a report uses a trace only after its claim in the shared store. An answer with a proof has `Cache-Control: private` (the gateway adds it when the app says
     neither `private` nor `no-store`). An answer that the app wants kept for everybody (`public`,
     `max-age` without `private`, `Expires`), and one that a page or a frame of another origin asked
     for, carries no proof.
@@ -324,8 +328,10 @@ paths:
         The browser script's button is a form with this address and `target=_blank`. Only a form of
         the app's own origin that opens a page passes (`Sec-Fetch-Site: same-origin`,
         `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`). Keeps the traces that the page
-        proves, puts the page's code into `__Host-ruum_page`, and sends the window on to
-        `<platform origin>/report?app_origin=<this origin>`.
+        proves, and sends the window on to
+        `<platform origin>/report?app_origin=<this origin>#page=<sealed reference>`. Sets no cookie.
+        These headers do not prove that a person pressed the button; the report page only opens,
+        and the visitor sends the report there.
       security:
         - appSession: []
         - {}
@@ -344,7 +350,7 @@ paths:
                   description: Proofs of traces, separated by spaces (the first 64 count).
       responses:
         '200':
-          description: A page that sends the window on. Sets `__Host-ruum_page`.
+          description: A page that sends the window on.
         '400':
           description: Not a form of this app's own page, or no page code.
         '403':
@@ -365,7 +371,7 @@ paths:
       description: |
         Served by the gateway on the app origin; an app cannot serve or call it usefully. The
         report page of the platform origin navigates its window here. The gateway checks the app
-        session and the cookie of the page (`openAppReport`), makes a one-time code bound to the app,
+        session and the reference to the page (`openAppReport`), makes a one-time code bound to the app,
         the deployment, the session or visit and `state`, and redirects to
         `<platform origin>/report/callback?code=...&state=...`. A request with `Sec-Fetch-Mode`
         other than `navigate` is refused, so a script of the app cannot collect a code; so is a
@@ -381,6 +387,15 @@ paths:
           schema:
             type: string
             pattern: '^[A-Za-z0-9_-]{32,64}$'
+        - name: page
+          in: query
+          required: false
+          description: |
+            The sealed reference to the page from `openAppReport`. Without one that holds for this
+            visitor the report has no records.
+          schema:
+            type: string
+            maxLength: 600
       responses:
         '302':
           description: Redirect to the report page of the platform origin with the code.

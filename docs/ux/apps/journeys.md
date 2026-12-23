@@ -170,7 +170,7 @@ with a clear idea of what changes, and get back to the version before when somet
 | 2 | Reads the new columns | Publish dialog, "Who can see the new columns" | The classification review list (4.22, from `changes.planned_columns`), pre-filled with the author's classes; "Who can see the new log fields" the same for `unconfirmed_telemetry_fields`. Only shown when there are any. |
 | 3 | Reads the effect | Publish dialog | "It becomes version *13*. People using *Project tracker* get it at once. You can go back to version *12* at any time." With migrations: "Ruum records a restore point of *tracker* first. The table changes stay if you go back to version 12." (forward-only migrations). |
 | 4 | Clicks "Publish" | Publish progress (4.30 in the dialog, then the Overview) | Steps: "Updating tables", "Starting", "Trying it in a browser", "Going live". Toast "*Project tracker* is live! Version 13." with "Open app". |
-| 5 | First publish only | Publish dialog | Two extra lines: "Who can use it: people you share it with. [Share after publishing]" and the telemetry choice (copy.md 3.9: "Privacy mode (recommended)" / "Full mode") with the privacy notice paragraph and "Copy" (design 9.6). |
+| 5 | First publish only | Publish dialog | Two extra lines: "Who can use it: people you share it with. [Share after publishing]" and the choice what the live app records (copy.md, Settings: "Errors only (recommended)" / "Errors, clicks and failed requests, if the visitor agrees") with the privacy notice paragraph and "Copy" (design 9.6). |
 
 ### J18b. Liis approves her Claude's publish request
 

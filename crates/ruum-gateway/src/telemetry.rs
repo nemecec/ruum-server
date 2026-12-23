@@ -777,7 +777,6 @@ fn is_gateway_cookie_token(token: &str) -> bool {
             || lower.contains("__secure-ruum")
             || lower.contains("ruum_app=")
             || lower.contains("ruum_visit=")
-            || lower.contains("ruum_page=")
             || lower.contains("ruum_session=")
             || lower.contains("ruum_report="))
 }
@@ -1040,15 +1039,18 @@ pub(crate) fn keep_proven<'a>(
     let now = ruum_core::now().unix_timestamp();
     let key = gw.tokens.trace_proof_key();
     for proof in proofs.take(session::TRACES_PER_VISIT) {
-        if let Some(trace) = session::proven_trace(key, here, session_secret, proof, now) {
+        if let Some((trace, until)) = session::proven_trace(key, here, session_secret, proof, now) {
             let share = reports_on(gw, site);
             let visit = session::page_visit(page, session_secret);
-            gw.visits.record(&visit, session_secret, here, trace, share);
+            gw.visits
+                .record_until(&visit, session_secret, here, trace, until, share);
         }
     }
 }
 
-/// Returns `candidate` only if the page `page` proved it for this site and app session.
+/// Returns `candidate` only if the page `page` proved it for this site and app session. It does not
+/// wait for the claim of the trace in the shared visit map: the trace only labels the page's own
+/// record, and a report takes no browser record by a trace (`ruum_core::issues::app_reports`).
 fn verified_trace_id(
     gw: &Gateway,
     site: &Site,

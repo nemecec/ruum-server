@@ -99,6 +99,9 @@ pub struct UserTokenSigner {
     report_address_key: [u8; 32],
     /// The key of the trace proofs (card CONSENT-1), derived from the seed in its own domain.
     trace_proof_key: [u8; 32],
+    /// The sealing key of the page references of the report button (card CONSENT-1), derived from
+    /// the seed in its own domain.
+    page_ref_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -149,6 +152,7 @@ impl UserTokenSigner {
             ),
             report_address_key: blake3::derive_key("ruum-gateway 2026-12 report address v1", &seed),
             trace_proof_key: blake3::derive_key("ruum-gateway 2026-12 trace proof v1", &seed),
+            page_ref_key: blake3::derive_key("ruum-gateway 2026-12 report page v1", &seed),
         })
     }
 
@@ -198,6 +202,11 @@ impl UserTokenSigner {
     /// The key of the trace proofs ([`crate::session::trace_proof`]).
     pub(crate) fn trace_proof_key(&self) -> &[u8; 32] {
         &self.trace_proof_key
+    }
+
+    /// The sealing key of the page references (`crate::reports::page_ref`).
+    pub(crate) fn page_ref_key(&self) -> &[u8; 32] {
+        &self.page_ref_key
     }
 
     pub fn issuer(&self) -> &str {

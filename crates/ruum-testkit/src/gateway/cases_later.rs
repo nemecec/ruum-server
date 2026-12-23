@@ -96,8 +96,14 @@ fn page_code(c: char) -> String {
     c.to_string().repeat(43)
 }
 
-/// The press of "Report a problem" on the page `page`: a form that opens a window.
-async fn press_report(cx: &Ctx, jar: &mut super::Jar, host: &str, page: &str) -> Result<(), Fail> {
+/// The press of "Report a problem" on the page `page`: a form that opens a window. The reference to
+/// the page, for the handoff.
+async fn press_report(
+    cx: &Ctx,
+    jar: &mut super::Jar,
+    host: &str,
+    page: &str,
+) -> Result<String, Fail> {
     let req = Req::post(host, "/.ruum/v1/reports/open")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Sec-Fetch-Site", "same-origin")
@@ -112,23 +118,35 @@ async fn press_report(cx: &Ctx, jar: &mut super::Jar, host: &str, page: &str) ->
         resp.status
     );
     gw_check!(
-        jar.value(host, "__Host-ruum_page").as_deref() == Some(page),
-        "{label}: the press must keep the page in its cookie"
+        resp.set_cookies().is_empty(),
+        "{label}: the press must set no cookie"
     );
-    Ok(())
+    let text = resp.text();
+    let reference = text
+        .split_once("#page=")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .ok_or_else(|| Fail::Failed(format!("{label}: no reference to the page")))?
+        .to_string();
+    cx.secret(&reference);
+    Ok(reference)
 }
 
-/// The handoff on `host` with `jar` and `state` (a top-level navigation): the code of the
+/// The handoff on `host` with `jar`, `state` and the reference of a press (a top-level navigation): the code of the
 /// redirect to the report page of the platform origin.
 async fn handoff_code(
     cx: &Ctx,
     jar: &mut super::Jar,
     host: &str,
     state: &str,
+    page: Option<&str>,
 ) -> Result<String, Fail> {
-    let req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={state}"))
-        .header("Sec-Fetch-Mode", "navigate")
-        .header("Sec-Fetch-Dest", "document");
+    let named = page.map_or_else(String::new, |p| format!("&page={p}"));
+    let req = Req::get(
+        host,
+        &format!("/.ruum/v1/reports/handoff?state={state}{named}"),
+    )
+    .header("Sec-Fetch-Mode", "navigate")
+    .header("Sec-Fetch-Dest", "document");
     let label = req.label();
     let resp = cx.send_jar(jar, req).await?;
     gw_check!(
@@ -173,9 +191,10 @@ async fn report_session(
     cx: &Ctx,
     jar: &mut super::Jar,
     host: &str,
+    page: Option<&str>,
 ) -> Result<(String, String), Fail> {
     let state = report_state();
-    let code = handoff_code(cx, jar, host, &state).await?;
+    let code = handoff_code(cx, jar, host, &state, page).await?;
     let resp = redeem(cx, &code, &state, &state).await?;
     gw_check!(
         resp.status == 201,
@@ -822,8 +841,8 @@ pub fn cases() -> Vec<GatewayCase> {
                     let r = cx.send_jar(jar, req).await?;
                     gw_check!(r.status == 202, "{label}: expected 202, got {}", r.status);
                 }
-                press_report(&cx, &mut s.jar, &s.host, &mine).await?;
-                let session = report_session(&cx, &mut s.jar, &s.host).await?;
+                let page = press_report(&cx, &mut s.jar, &s.host, &mine).await?;
+                let session = report_session(&cx, &mut s.jar, &s.host, Some(&page)).await?;
                 // The body names visitor 2's visit and a trace: the gateway never reads them.
                 let context = json!({ "route": "/", "visit": theirs,
                     "trace_id": SENT_TRACE_ID })
@@ -878,18 +897,18 @@ pub fn cases() -> Vec<GatewayCase> {
                 let mut s = scene(&cx, true).await?;
                 // A real handoff, redeemed once.
                 let state = report_state();
-                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state, None).await?;
                 let r = redeem(&cx, &code, &state, &state).await?;
                 gw_check!(r.status == 201, "redeem: expected 201, got {}", r.status);
                 let r = redeem(&cx, &code, &state, &state).await?;
                 expect_refusal("the same code again", &r, &[400])?;
                 // Without the state cookie, or with another state: refused.
                 let state = report_state();
-                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state, None).await?;
                 let other = report_state();
                 let r = redeem(&cx, &code, &other, &other).await?;
                 expect_refusal("a code with another state", &r, &[400])?;
-                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state, None).await?;
                 let r = redeem(&cx, &code, &state, &other).await?;
                 expect_refusal("a state cookie that does not match", &r, &[400])?;
                 // An expired code (the world's code life; 60 s in production).
@@ -899,7 +918,7 @@ pub fn cases() -> Vec<GatewayCase> {
                     "the world must give the gateway a short report code life for this case \
                      (GatewayHandle::report_code_ttl, now {ttl:?})"
                 );
-                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state, None).await?;
                 tokio::time::sleep(ttl + Duration::from_millis(200)).await;
                 let r = redeem(&cx, &code, &state, &state).await?;
                 expect_refusal("an expired code", &r, &[400])?;
@@ -933,7 +952,7 @@ pub fn cases() -> Vec<GatewayCase> {
                 for title in ["t6 first report", "t6 second report"] {
                     // A new anonymous visitor each time.
                     let mut jar = super::Jar::default();
-                    let session = report_session(&cx, &mut jar, &host).await?;
+                    let session = report_session(&cx, &mut jar, &host, None).await?;
                     let r = file_report(&cx, &session, &[("description", title)]).await?;
                     gw_check!(
                         r.status == 201,

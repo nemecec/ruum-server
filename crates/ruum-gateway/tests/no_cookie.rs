@@ -1,7 +1,7 @@
 //! Card CONSENT-1: no cookie without a use. The real `ruum-gateway` listener -> the real
 //! `ruum-api` internal listener -> `ruum-core` on the in-memory services. A page, an app with a
-//! server, the browser script and the telemetry set no cookie; the press of "Report a problem"
-//! sets one for the page, and the report has the records of that page only. The same in a real
+//! server, the browser script, the telemetry and the press of "Report a problem" set no cookie, and
+//! the report has the records of the page of its window only. The same in a real
 //! browser: `web/e2e/noCookie.e2e.ts`.
 
 mod support;
@@ -9,7 +9,7 @@ mod support;
 use support::*;
 
 use ruum_core::apps::settings::{SettingsInput, TelemetryMode};
-use ruum_gateway::session::{page_cookie, random_value};
+use ruum_gateway::session::random_value;
 use ruum_testkit::gateway::token::{Expect, verify_user_token};
 use ruum_testkit::gateway::{self, Access, App, Env, GatewayWorld, Req, Resp};
 use serde_json::{Value, json};
@@ -54,27 +54,20 @@ fn press(host: &str, page: &str, traces: &str) -> Req {
         .body(format!("page={page}&traces={}", traces.replace(' ', "+")))
 }
 
-/// The handoff with `cookie`, the report session, and the preview of the report.
-async fn preview(w: &World, host: &str, cookie: Option<&str>) -> Value {
+/// The handoff with `named` (what [`press_report`] gives, or nothing) from the client address
+/// `from`, the report session, and the preview of the report.
+async fn preview(w: &World, host: &str, named: &str, from: &str) -> Value {
     let st = "s".repeat(40);
-    let mut req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
-        .header("Sec-Fetch-Mode", "navigate")
-        .header("Sec-Fetch-Dest", "document");
-    if let Some(c) = cookie {
-        req = req.header("Cookie", c);
-    }
+    let req = Req::get(
+        host,
+        &format!("/.ruum/v1/reports/handoff?state={st}{named}"),
+    )
+    .header("Sec-Fetch-Mode", "navigate")
+    .header("Sec-Fetch-Dest", "document")
+    .header("X-Forwarded-For", from);
     let h = send(w, req).await;
     assert_eq!(h.status, 302, "{}", h.text());
-    let removed: Vec<String> = h.set_cookies().iter().map(|c| c.to_string()).collect();
-    match cookie {
-        Some(_) => assert!(
-            removed.len() == 1
-                && removed[0].starts_with("__Host-ruum_page=;")
-                && removed[0].contains("Max-Age=0"),
-            "the code stands for the page now: {removed:?}"
-        ),
-        None => assert!(removed.is_empty(), "{removed:?}"),
-    }
+    assert!(h.set_cookies().is_empty(), "the handoff sets no cookie");
     let location = url::Url::parse(h.header("location").unwrap()).unwrap();
     let code = location.query_pairs().find(|(k, _)| k == "code").unwrap().1;
     let r = send(
@@ -137,20 +130,19 @@ async fn a_page_a_server_app_the_script_and_telemetry_set_no_cookie() {
 }
 
 /// What an app with a server gets for a visitor without an account: `anonymous`, no role, and an
-/// ID that is new for each request, also when the browser sends the page's cookie.
+/// ID that is new for each request. It gets no cookie with a `ruum` name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_app_gets_a_new_anonymous_id_for_each_request() {
     let w = World::new().await.unwrap();
     let (a, host, _echo) = public_app(&w, "shop", true).await;
-    let cookie = page_cookie(&random_value());
-    let cookie = cookie.split(';').next().unwrap();
+    let cookie = &format!("__Host-ruum_page={}", random_value());
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..3 {
         let r = send(&w, Req::get(&host, "/").header("Cookie", cookie)).await;
         let v = gateway::echoed("GET /", &r).unwrap();
         assert!(
             gateway::echoed_header(&v, "cookie").is_empty(),
-            "the app got the page's cookie"
+            "the app got a cookie of the gateway"
         );
         let token = gateway::echoed_header(&v, "ruum-user").remove(0);
         let claims = verify_user_token(&token, &w.gw.tokens.jwks(), &Expect::live(ISSUER, &a.id))
@@ -184,7 +176,7 @@ async fn a_report_has_the_records_of_the_page_whose_button_was_pressed() {
     let body = r.text();
     assert!(
         body.contains(&format!(
-            "url=https://{PLATFORM}/report?app_origin=https%3A%2F%2F{host}\""
+            "url=https://{PLATFORM}/report?app_origin=https%3A%2F%2F{host}#page="
         )),
         "{body}"
     );
@@ -192,16 +184,32 @@ async fn a_report_has_the_records_of_the_page_whose_button_was_pressed() {
         !body.contains(&mine),
         "the code is in no page and no address"
     );
-    assert_eq!(r.set_cookies(), vec![page_cookie(&mine).as_str()]);
-    let cookie = format!("__Host-ruum_page={mine}");
-    assert_eq!(records(&preview(&w, &host, Some(&cookie)).await), 2);
+    // Kimi's independent review of CONSENT-1, finding 2: a script of the app can send this form
+    // without a press, so the answer keeps nothing in the browser.
+    assert!(r.set_cookies().is_empty());
+    let from = "203.0.113.7";
+    // Finding 3: two windows open at once, and each has the page of its own button.
+    let first = press_report(w.gateway, &host, "", from, &mine, "").await;
+    let second = press_report(w.gateway, &host, "", from, &other, "").await;
+    assert_eq!(records(&preview(&w, &host, &first, from).await), 2);
+    assert_eq!(records(&preview(&w, &host, &second, from).await), 1);
     // Without the press there is no page, so there are no records.
-    assert_eq!(records(&preview(&w, &host, None).await), 0);
+    assert_eq!(records(&preview(&w, &host, "", from).await), 0);
+    // Nor with a changed or a doubled reference, or with a link that somebody else sent.
+    let changed = format!("{}{}", &first[..first.len() - 8], "AAAAAAAA");
+    for (named, at) in [
+        (changed.as_str(), from),
+        (&format!("{first}{second}"), from),
+        (&format!("&page={mine}"), from),
+        (&first, "198.51.100.4"),
+    ] {
+        assert_eq!(records(&preview(&w, &host, named, at).await), 0, "{named}");
+    }
 }
 
 /// Another site, a script, a frame and an app without reports choose no page for a report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_form_of_the_app_that_opens_a_window_sets_the_page() {
+async fn only_a_form_of_the_app_that_opens_a_window_names_a_page() {
     let w = World::new().await.unwrap();
     let (a, host, _) = public_app(&w, "garden", false).await;
     let page = random_value();

@@ -28,8 +28,8 @@
 //! the memory of its page; it ends when the page closes or loads again. What the page sends
 //! carries the code, and [`Visits`] maps the code to the traces and the raw copies of that page.
 //! A page proves a trace with the sealed value that the gateway put into the answer
-//! ([`trace_proof`]). Only the press of "Report a problem" puts the code into a cookie
-//! ([`PAGE_COOKIE`], 15 minutes), so the report finds the records of the page.
+//! ([`trace_proof`]). The press of "Report a problem" sets no cookie either: the window gets a
+//! sealed reference to the page (`crate::reports::page_ref`).
 
 use crate::core_api::credential_key;
 use crate::proxy::gateway_cookie;
@@ -49,10 +49,6 @@ use std::sync::Mutex;
 pub const CALLBACK_PATH: &str = "/.ruum/v1/auth/callback";
 /// The app session cookie (a session secret).
 pub const APP_COOKIE: &str = "__Host-ruum_app";
-/// The code of the page whose visitor pressed "Report a problem" (see the module docs).
-pub const PAGE_COOKIE: &str = "__Host-ruum_page";
-/// How long the browser keeps [`PAGE_COOKIE`]: as long as a report session.
-pub const PAGE_COOKIE_SECONDS: i64 = 900;
 /// The visit cookie of the releases before card CONSENT-1. Nothing sets or reads it; the gateway
 /// removes it from a browser that still has it. Drop this one release later.
 pub const OLD_VISIT_COOKIE: &str = "__Host-ruum_visit";
@@ -330,19 +326,9 @@ async fn logout(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Response {
     r
 }
 
-/// The page code in a request's [`PAGE_COOKIE`].
-pub fn page_of(headers: &HeaderMap) -> Option<String> {
-    gateway_cookie(headers, PAGE_COOKIE).filter(|v| is_page_code(v))
-}
-
 /// Whether `v` has the form of a page code: 32 random bytes as base64url.
 pub fn is_page_code(v: &str) -> bool {
     is_random_value(v)
-}
-
-/// The `Set-Cookie` of the press of "Report a problem".
-pub fn page_cookie(page: &str) -> String {
-    set_cookie(PAGE_COOKIE, page, Some(PAGE_COOKIE_SECONDS))
 }
 
 /// The `Set-Cookie` that removes [`OLD_VISIT_COOKIE`], for a browser that sent it.
@@ -440,26 +426,28 @@ pub fn trace_proof(
     format!("{trace}.{end}.{tag}")
 }
 
-/// The trace of a [`trace_proof`] that holds for `site` and `session` at `now`.
+/// The trace of a [`trace_proof`] that holds for `site` and `session` at `now`, and the end time
+/// of the proof (Unix seconds).
 pub fn proven_trace(
     key: &[u8; 32],
     site: VisitSite,
     session: Option<&str>,
     proof: &str,
     now: i64,
-) -> Option<String> {
+) -> Option<(String, i64)> {
     let mut parts = proof.split('.');
     let (Some(trace), Some(end), Some(tag), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return None;
     };
-    if !ruum_core::telemetry::is_trace_id(trace) || i64::from_str_radix(end, 16).ok()? < now {
+    let until = i64::from_str_radix(end, 16).ok()?;
+    if !ruum_core::telemetry::is_trace_id(trace) || until < now {
         return None;
     }
     let want = trace_tag(key, site, session.map(credential_key), trace, end);
     ruum_core::identity::secret::constant_time_eq(want.as_bytes(), tag.as_bytes())
-        .then(|| trace.to_owned())
+        .then(|| (trace.to_owned(), until))
 }
 
 /// The most visits [`Visits`] keeps.
@@ -558,11 +546,33 @@ impl<K> Shares<K> {
     }
 }
 
+/// Whether a trace is its visit's for every replica: the claim in the shared visit map
+/// (`crate::visit_store`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Not asked, or the store did not answer. The next showing of the proof asks again.
+    Open,
+    /// Waits in the outbox.
+    Waiting,
+    /// This visit has the trace.
+    Held,
+    /// A page that another replica saw showed the trace first.
+    Refused,
+}
+
+/// A trace of a tenant.
+type TraceKey = (ruum_core::TenantId, String);
+
+struct Owner {
+    /// The visit that showed the proof first in this replica.
+    visit: [u8; 32],
+    claim: Claim,
+}
+
 struct VisitMap {
     order: Shares<[u8; 32]>,
-    /// The visit that showed a trace's proof first.
-    owners: HashMap<String, [u8; 32]>,
-    owned: Shares<String>,
+    owners: HashMap<TraceKey, Owner>,
+    owned: Shares<TraceKey>,
     traces: HashMap<[u8; 32], VecDeque<VisitTrace>>,
     records: HashMap<[u8; 32], VecDeque<VisitRecord>>,
 }
@@ -582,13 +592,18 @@ impl Default for VisitMap {
 impl VisitMap {
     /// Whether the trace is this visit's: nobody showed it before, or this visit did.
     fn own(&mut self, tenant: ruum_core::TenantId, trace: &str, key: [u8; 32]) -> bool {
-        if let Some(owner) = self.owners.get(trace) {
-            return *owner == key;
+        let id = (tenant, trace.to_owned());
+        if let Some(owner) = self.owners.get(&id) {
+            return owner.visit == key && owner.claim != Claim::Refused;
         }
-        if let Some(old) = self.owned.push(tenant, trace.to_owned()) {
+        if let Some(old) = self.owned.push(tenant, id.clone()) {
             self.owners.remove(&old);
         }
-        self.owners.insert(trace.to_owned(), key);
+        let owner = Owner {
+            visit: key,
+            claim: Claim::Open,
+        };
+        self.owners.insert(id, owner);
         true
     }
 
@@ -617,6 +632,9 @@ pub const OUTBOX_PER_TENANT: usize = OUTBOX_MAX / 8;
 pub struct Outgoing {
     pub visit: [u8; 32],
     pub entry: VisitEntry,
+    /// The end time of a trace's proof (Unix seconds): the claim of the trace lives as long. 0 for
+    /// a locator.
+    pub until: i64,
 }
 
 /// A trace or a raw-copy locator of a visit.
@@ -647,18 +665,20 @@ struct Outbox {
 }
 
 impl Outbox {
-    fn push(&mut self, item: Outgoing) {
+    /// Whether the entry waits now.
+    fn push(&mut self, item: Outgoing) -> bool {
         if !self.on {
-            return;
+            return false;
         }
         let tenant = item.entry.tenant();
         let mine = self.per_tenant.get(&tenant).copied().unwrap_or(0);
         if self.queue.len() >= OUTBOX_MAX || mine >= OUTBOX_PER_TENANT {
             self.dropped += 1;
-            return;
+            return false;
         }
         self.per_tenant.insert(tenant, mine + 1);
         self.queue.push_back(item);
+        true
     }
 
     fn take(&mut self, n: usize) -> Vec<Outgoing> {
@@ -696,13 +716,29 @@ impl Visits {
     /// on: [`crate::telemetry::reports_on`]) and the shared visit map on, the trace also waits
     /// in the outbox; without it the trace stays in this replica's own map only (review of
     /// REPORT-5: no shared row for data that no report reads). A trace that another visit showed
-    /// first stays that visit's (in this replica): a proof copied from a cache gives nothing.
+    /// first stays that visit's: a proof copied from a cache gives nothing. In this replica that
+    /// holds at once; for all replicas the claim in the shared visit map decides, and a report
+    /// uses no trace before it ([`Visits::claimed_traces`]).
     pub fn record(
         &self,
         visit: &str,
         session: Option<&str>,
         site: VisitSite,
         trace_id: String,
+        share: bool,
+    ) {
+        let until = ruum_core::now().unix_timestamp() + TRACE_PROOF_SECONDS;
+        self.record_until(visit, session, site, trace_id, until, share);
+    }
+
+    /// [`Visits::record`] for a trace whose proof ends at `until` (Unix seconds).
+    pub fn record_until(
+        &self,
+        visit: &str,
+        session: Option<&str>,
+        site: VisitSite,
+        trace_id: String,
+        until: i64,
         share: bool,
     ) {
         let key = credential_key(visit);
@@ -719,21 +755,59 @@ impl Visits {
             m.admit(site.tenant, key);
             let list = m.traces.entry(key).or_default();
             // A page shows the proof of its document with each batch.
-            if list.contains(&trace) {
+            if !list.contains(&trace) {
+                if list.len() >= TRACES_PER_VISIT {
+                    list.pop_front();
+                }
+                list.push_back(trace.clone());
+            }
+            let id = (site.tenant, trace.trace_id.clone());
+            let Some(owner) = m.owners.get_mut(&id) else {
+                return;
+            };
+            if !share || owner.claim != Claim::Open {
                 return;
             }
-            if list.len() >= TRACES_PER_VISIT {
-                list.pop_front();
+            // Under both locks, so that an answer to the claim never comes before `Waiting`.
+            let waits = self.outbox.lock().expect("outbox lock").push(Outgoing {
+                visit: key,
+                entry: VisitEntry::Trace(trace),
+                until,
+            });
+            if waits {
+                owner.claim = Claim::Waiting;
             }
-            list.push_back(trace.clone());
         }
-        if !share {
+    }
+
+    /// Notes what the shared visit map answered to the claim of `trace` for the visit with the
+    /// hash `visit`. A refused trace leaves the visit.
+    pub(crate) fn settle(&self, visit: &[u8; 32], trace: &VisitTrace, claim: Claim) {
+        let mut m = self.inner.lock().expect("visits lock");
+        let id = (trace.site.tenant, trace.trace_id.clone());
+        let Some(owner) = m.owners.get_mut(&id).filter(|o| o.visit == *visit) else {
             return;
+        };
+        owner.claim = claim;
+        if claim == Claim::Refused
+            && let Some(list) = m.traces.get_mut(visit)
+        {
+            list.retain(|t| (t.site.tenant, &t.trace_id) != (id.0, &id.1));
         }
-        self.outbox.lock().expect("outbox lock").push(Outgoing {
-            visit: key,
-            entry: VisitEntry::Trace(trace),
-        });
+    }
+
+    /// The traces of a visit that a report may use, oldest first: with the shared visit map on,
+    /// only those whose claim holds for every replica.
+    pub fn claimed_traces(&self, visit: &str) -> Vec<VisitTrace> {
+        let mut traces = self.traces(visit);
+        if self.outbox.lock().expect("outbox lock").on {
+            let m = self.inner.lock().expect("visits lock");
+            traces.retain(|t| {
+                let owner = m.owners.get(&(t.site.tenant, t.trace_id.clone()));
+                owner.is_some_and(|o| o.claim == Claim::Held)
+            });
+        }
+        traces
     }
 
     /// Turns the outbox of the shared visit map on (card REPORT-5).
@@ -803,6 +877,7 @@ impl Visits {
             o.push(Outgoing {
                 visit: key,
                 entry: VisitEntry::Record(r),
+                until: 0,
             });
         }
     }
@@ -873,36 +948,22 @@ mod tests {
             c,
             "__Host-ruum_app=v; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=43200"
         );
-        assert!(page_cookie("v").ends_with("; Max-Age=900"));
         assert!(!c.to_ascii_lowercase().contains("domain"));
-        for n in [
-            APP_COOKIE,
-            PAGE_COOKIE,
-            OLD_VISIT_COOKIE,
-            AUTH_COOKIE,
-            CODE_COOKIE,
-        ] {
+        for n in [APP_COOKIE, OLD_VISIT_COOKIE, AUTH_COOKIE, CODE_COOKIE] {
             assert!(n.starts_with("__Host-ruum"));
             assert!(crate::proxy::gateway_cookie_name(n.as_bytes()));
         }
     }
 
     #[test]
-    fn a_page_code_comes_only_from_its_cookie_and_its_ids_hide_it() {
+    fn the_old_cookie_goes_and_the_ids_of_a_page_hide_its_code() {
         let mut h = HeaderMap::new();
-        assert_eq!(page_of(&h), None);
         assert!(remove_old_visit(&h).is_none());
         let page = random_value();
-        let cookies = format!("{PAGE_COOKIE}={page}; {OLD_VISIT_COOKIE}=x");
+        let cookies = format!("{OLD_VISIT_COOKIE}=x");
         h.insert(header::COOKIE, HeaderValue::from_str(&cookies).unwrap());
-        assert_eq!(page_of(&h), Some(page.clone()));
         let gone = remove_old_visit(&h).expect("the old cookie goes");
         assert!(gone.to_str().unwrap().ends_with("Max-Age=0"));
-        h.insert(
-            header::COOKIE,
-            HeaderValue::from_static("__Host-ruum_page=short"),
-        );
-        assert_eq!(page_of(&h), None);
         let (id, s) = (visit_id(&page), anonymous_subject(&page));
         assert!(!id.contains(&page) && !s.contains(&page));
         // One identifier for an anonymous page (T-182).
@@ -1040,6 +1101,45 @@ mod tests {
         }
         assert_eq!(m.traces(&v).len(), 1);
         assert_eq!(m.take_outgoing(10).len(), 1);
+    }
+
+    /// Kimi's independent review of CONSENT-1, finding 1: with the shared map on a report uses a
+    /// trace only after its claim, a claim that got no answer is asked again, and a refused trace
+    /// never comes back.
+    #[test]
+    fn a_report_uses_a_trace_only_after_its_claim() {
+        let m = Visits::default();
+        let (v, trace) = (random_value(), format!("{:032x}", 1));
+        let key = credential_key(&v);
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
+        let show = || m.record(&v, None, site, trace.clone(), true);
+        let trace = VisitTrace {
+            trace_id: trace.clone(),
+            session: None,
+            site,
+        };
+        show();
+        assert_eq!(m.claimed_traces(&v).len(), 1, "one replica: nobody to ask");
+        m.share();
+        show();
+        assert!(m.claimed_traces(&v).is_empty());
+        assert_eq!(m.take_outgoing(10).len(), 1);
+        show();
+        assert!(m.take_outgoing(10).is_empty(), "it waits already");
+        m.settle(&key, &trace, Claim::Open);
+        show();
+        assert_eq!(m.take_outgoing(10).len(), 1, "asked again");
+        m.settle(&credential_key("other"), &trace, Claim::Held);
+        assert!(m.claimed_traces(&v).is_empty(), "not this visit's answer");
+        m.settle(&key, &trace, Claim::Held);
+        assert_eq!(m.claimed_traces(&v).len(), 1);
+        m.settle(&key, &trace, Claim::Refused);
+        show();
+        assert!(m.traces(&v).is_empty() && m.take_outgoing(10).is_empty());
     }
 
     #[test]

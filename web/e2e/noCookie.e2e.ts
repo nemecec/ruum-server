@@ -1,7 +1,7 @@
 // No cookie without a use (card CONSENT-1), in a real browser with the real server and the real app
 // gateway of scripts/e2e_browser.sh: a plain page, and an app with the browser script in the
-// default mode, leave nothing in the browser. The press of "Report a problem" sets one cookie, and
-// the report page finds the records of that page. (An app with a server needs a sandbox, which this
+// default mode, leave nothing in the browser. The press of "Report a problem" sets no cookie either,
+// and the report page finds the records of that page. (An app with a server needs a sandbox, which this
 // stack has not: crates/ruum-gateway/tests/no_cookie.rs runs support/serverApp.ts with a proxied app.)
 import { execFileSync } from 'node:child_process'
 import { expect, test } from '@playwright/test'
@@ -67,12 +67,14 @@ test('a public app leaves nothing in the browser until the visitor reports a pro
     expect(await kept(own)).toEqual(['cookie own'])
     await other.close()
 
-    // The press sets the page's cookie, and the handoff removes it again.
+    // The press and the handoff set no cookie: the window carries the reference to the page.
+    const handoffs: string[] = []
     const names: string[] = []
     const previews: number[] = []
     context.on('response', (r) => {
       if (r.url().endsWith('/.ruum-report/v1/preview')) previews.push(r.status())
       if (!r.url().startsWith(origin)) return
+      if (r.url().includes('/reports/handoff')) handoffs.push(r.url())
       void r.headersArray().then((all) => {
         for (const h of all) if (h.name.toLowerCase() === 'set-cookie') names.push(h.value.split(';')[0].replace(/=.+/, '=...'))
       })
@@ -81,11 +83,13 @@ test('a public app leaves nothing in the browser until the visitor reports a pro
     await visitor.getByRole('button', { name: 'Report a problem' }).click()
     const report = await opened
     await expect(report.getByRole('heading', { name: `Report a problem with ${name}`, level: 1 })).toBeVisible({ timeout: 30_000 })
-    await expect.poll(() => names).toEqual(['__Host-ruum_page=...', '__Host-ruum_page='])
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]).toMatch(/&page=[A-Za-z0-9_-]{40,600}$/)
     // The two errors of this page are what the report offers.
     await expect.poll(() => previews.length, { timeout: 30_000 }).toBeGreaterThan(0)
     if (previews[0] === 200) await expect(report.getByText(/Ruum found 2 records of your visit/)).toBeVisible()
     else expect(previews[0]).toBeGreaterThanOrEqual(500)
+    expect(names).toEqual([])
     expect(await kept(visitor)).toEqual([])
   } finally {
     await edge.close()

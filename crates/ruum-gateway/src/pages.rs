@@ -214,10 +214,12 @@ pub fn too_large(look: Look) -> Response {
 /// for the redirect of a form, and would stop the visitor here (card CONSENT-1).
 pub fn go_to(look: Look, to: &str) -> Response {
     let to = escape(to);
+    // The fragment is for the next page, not for the visitor.
+    let shown = to.split('#').next().unwrap_or(&to);
     let body = format!(
         "<!doctype html><meta charset=\"utf-8\"><title>Ruum</title>\
          <meta http-equiv=\"refresh\" content=\"0;url={to}\">\
-         <p><a href=\"{to}\" rel=\"noreferrer\">{to}</a></p>"
+         <p><a href=\"{to}\" rel=\"noreferrer\">{shown}</a></p>"
     );
     let mut r = Response::new(Body::from(body));
     let h = r.headers_mut();

@@ -4,7 +4,8 @@
 // Runs on the platform origin in a top-level window so app code can never script the consent
 // step or read the reporter's personal values. Handles:
 // 1. Handoff initiation from `?app_origin=<origin>` (known Ruum app hosts proceed at once;
-//    custom domains ask confirmation so arbitrary origins are never a silent open redirect). No
+//    custom domains ask confirmation so arbitrary origins are never a silent open redirect). The
+//    fragment `#page=` goes on to the handoff unread: the gateway's sealed reference to the page. No
 //    other query parameter is read: a crafted link must not prefill facts (route, version, error
 //    reference) that would look collected by Ruum.
 // 2. Callback redemption (`/report/callback?code=...&state=...`): strips `code` and `state` from
@@ -63,6 +64,7 @@ import {
   generateHandoffState,
   HANDOFF_STATE_RE,
   previewAppReport,
+  readPageRef,
   receiptUrlForToken,
   setHandoffStateCookie,
   summarizePreviewFields,
@@ -131,11 +133,15 @@ export function ReportPage() {
     }
   }, [])
 
-  const beginHandoff = useCallback((origin: string) => {
-    const handoffState = generateHandoffState()
-    setHandoffStateCookie(handoffState)
-    browser.assign(buildHandoffUrl(origin, handoffState))
-  }, [])
+  const pageRef = readPageRef(location.hash)
+  const beginHandoff = useCallback(
+    (origin: string) => {
+      const handoffState = generateHandoffState()
+      setHandoffStateCookie(handoffState)
+      browser.assign(buildHandoffUrl(origin, handoffState, pageRef))
+    },
+    [pageRef],
+  )
 
   useEffect(() => {
     if (startedRef.current) return
