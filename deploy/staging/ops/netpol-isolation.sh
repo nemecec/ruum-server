@@ -128,6 +128,8 @@ iso_wait() {
         resources: {requests: {cpu: "250m", memory: "32Mi"}, limits: {cpu: "250m", memory: "32Mi"}}}')"
   if ! kubectl -n ruum-apps run "$name" --image="$2" --restart=Never --overrides="$spec" >/dev/null 2>"$KREAD_ERR"; then
     echo "FAIL the wait of a sandbox@$node: its pod was not made: $(kread_err)"; fail=1
+    # The API server can have made it although the answer was lost.
+    kread kubectl -n ruum-apps delete pod "$name" --ignore-not-found --wait=false >/dev/null || true
     return
   fi
   # The start of the pod (an image to pull) and at most 10 s of the wait.

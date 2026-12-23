@@ -62,7 +62,9 @@ case "$1 $2" in
     o="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     printf '%s\n' "$o" >"$S/pod-$2"
     case "$ns/$2" in
-      ruum-apps/sandbox-peer | ruum-apps/sandbox-wait-*) exit 0 ;;
+      ruum-apps/sandbox-peer) exit 0 ;;
+      # FAKE_RUN_LOST: the pod is made, but the answer is lost.
+      ruum-apps/sandbox-wait-*) [[ -z "${FAKE_RUN_LOST:-}" ]] || { echo "unexpected EOF" >&2; exit 1; } ;;
       ruum-builds/build-probe)
         for t in $(jq -r '.spec.containers[0].command[3:][]' <<<"$o"); do
           if grep -qxF "build $t" "$S/open"; then echo "$t open"; else echo "$t closed"; fi
@@ -182,6 +184,9 @@ has "FAIL the wait of a sandbox@n1: ruum-supervisor: the launch failed: the netw
 has "fail=1" "and fail the probe"
 section nowait FAKE_WAIT=
 has "FAIL the wait of a sandbox@n1: the supervisor of the live release says nothing about the network policies" "a supervisor without the wait fails"
+section runlost FAKE_RUN_LOST=1
+has "FAIL the wait of a sandbox@n1: its pod was not made" "a pod whose creation has no answer fails"
+grep -q 'delete pod sandbox-wait-n1 --ignore-not-found --wait=false' "$S/calls" && ok "netpol-isolation: and is deleted all the same" || bad "netpol-isolation: a pod whose creation has no answer stays"
 section nodriver FAKE_SUPERVISOR=
 has "SKIP the wait of the sandboxes: the live release does not run the Kubernetes driver" "a release without the driver skips the wait"
 section nonodes FAKE_NO_NODES=1

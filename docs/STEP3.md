@@ -382,7 +382,8 @@ secret.
       for the launch data, so nothing of the app runs earlier. The node's policy agent learns a new
       pod shortly after its containers start. The test is that of the build pods (three rounds in a
       row in which the pod's node and the Kubernetes API give no answer while an allowed path, here
-      the supervisor listener, connects), in rounds of 0.1 s (longer where the allowed path connects slowly). It adds 0.3 s to a start whose
+      the supervisor listener, connects), in rounds of 0.1 s (longer where the allowed path connects slowly,
+      and at least as long as the slowest answer so far took). It adds 0.3 s to a start whose
       policies hold already, else the time until they do and 0.3 s (measured on a k3s with the
       same agent, 69 starts: median 0.4 s, at most 1.1 s, and once 6 s while the allowed path did not
       connect). After 10 s the start fails as in point 7: the pod took no launch data, so the run ends as
@@ -390,6 +391,8 @@ secret.
       pod. The bound is the driver's `start_period`, so the wait alone never makes an app unhealthy.
       The first line of the pod's log says how long the wait took; `status.sh --netpol` reads it from
       a pod that is only the release's supervisor.
+      The address of the Kubernetes API is the kubelet's, never the app's (point 4). The threads of
+      the wait never take a signal that the supervisor forwards (point 6), so a stop soon after a start reaches the app.
       Starts, wakes and jobs go this way; the Docker driver has no such agent and no wait. Then it
       empties `/dev/termination-log`, reads the launch data **once** (below) and checks it:
       at most 256 values, 16 KiB per value, 256 KiB in all (the limits of `ruum-core`'s
@@ -416,7 +419,8 @@ secret.
    4. Starts the app with the merged environment (the container's plain environment, then the
       secret values, and `PATH` and `LD_*` of the manifest's `env`: these never reach the
       container's own environment, because the kubelet starts the readiness probe there, beside
-      the supervisor and without its limits; as launch data their values are redacted in the app's
+      the supervisor and without its limits; the same for the manifest's `KUBERNETES_SERVICE_HOST` and
+      `KUBERNETES_SERVICE_PORT`, because the wait of point 2 reads the kubelet's values; as launch data their values are redacted in the app's
       own log like secrets, so a very short value hides that text everywhere there), standard input from `/dev/null`, standard output and standard error as two
       pipes. No other file descriptor is inherited. The supervisor blocks the forwarded signals
       in its own threads, and a child inherits the signal mask (std's `Command` keeps it), so

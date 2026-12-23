@@ -313,9 +313,15 @@ fn fixed_bytes(rec: &Record) -> Vec<u8> {
 /// kubelet starts beside the supervisor and so without its rlimits and its redactor: with
 /// `LD_PRELOAD` or `PATH` in the manifest's `env`, app code would run there without
 /// `RLIMIT_FSIZE` (card SBX-2, S-1). So these values go to the app only, with the launch data.
+/// The same for [`KUBELET_ENV`], which steers the supervisor.
 pub(crate) fn steers_programs(name: &str) -> bool {
-    name == "PATH" || name.starts_with("LD_")
+    name == "PATH" || name.starts_with("LD_") || KUBELET_ENV.contains(&name)
 }
+
+/// The address of the Kubernetes API, which the kubelet gives every container. The supervisor tests
+/// with it that the network policies hold (card SBX-3), so an app's own values must not take its
+/// place there: an address that always answers would make every start fail as the platform's.
+const KUBELET_ENV: [&str; 2] = ["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"];
 
 /// The environment values of a spec that go only into the launch data (name, value): the secret
 /// ones and those of [`steers_programs`].

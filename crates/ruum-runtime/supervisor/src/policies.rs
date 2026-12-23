@@ -15,14 +15,18 @@
 //! A round tries every path at once. It holds when the allowed path connects and no refused path
 //! has answered [`quiet`] after that: at least [`QUIET`], and longer on a slow node or in a sandbox
 //! with little CPU, where the allowed path connects late too. An answer that comes later still
-//! counts against the rounds after it. An answer slower than all of this is taken for silence:
-//! every try has an end. The answers that count here are made by the kernel of the pod's own node,
+//! counts against the rounds after it, and from then on every round lasts at least as long as the
+//! slowest answer took: a path that answered late once is not taken for silent. Only an answer
+//! slower than all three rounds, of a path that never answered faster, is taken for silence: every
+//! try has an end. The answers that count here are made by the kernel of the pod's own node,
 //! which also carries the allowed connection.
 //!
 //! The wait is before the launch request, so a pod whose policies never hold gets no secret and
 //! no token, and the driver reports its end as the platform's, not as a crash of the app (the
 //! run's seal names no launch of the pod).
 
+use crate::run::forwarded;
+use nix::sys::signal::SigmaskHow;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::mpsc;
@@ -72,8 +76,9 @@ impl Wait {
     }
 }
 
-/// The refused paths. The app's manifest can set the two variables of the API, so the API is only
-/// one more path: the node's two, which no setting of the app moves, are always tried.
+/// The refused paths. The two variables of the API are the kubelet's: the driver keeps an app's own
+/// values of them out of the container's environment (`steers_programs` in `src/kube/pod.rs`). The
+/// node's two paths come from the route, not from a variable, and are always tried.
 fn refused(node: Ipv4Addr, api_host: &str, api_port: &str) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = NODE_PORTS.map(|p| (node, p).into()).to_vec();
     if let (Ok(ip), Ok(port)) = (api_host.parse::<IpAddr>(), api_port.parse::<u16>()) {
@@ -113,6 +118,79 @@ impl std::fmt::Display for Held {
     }
 }
 
+/// An answer of a refused path, and how long after the start of its try it came.
+struct Answer {
+    path: SocketAddr,
+    took: Duration,
+}
+
+/// The tries of the refused paths. One channel for the whole wait, so an answer counts whenever it
+/// comes, also to a try of a round that did not hold.
+struct Tries<'a> {
+    refused: &'a [SocketAddr],
+    answers: fn(SocketAddr) -> bool,
+    tx: mpsc::Sender<Answer>,
+    rx: mpsc::Receiver<Answer>,
+    /// How long the slowest answer so far took: no round is shorter.
+    slowest: Duration,
+}
+
+impl<'a> Tries<'a> {
+    fn new(refused: &'a [SocketAddr], answers: fn(SocketAddr) -> bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            refused,
+            answers,
+            tx,
+            rx,
+            slowest: Duration::ZERO,
+        }
+    }
+
+    /// Tries every refused path once, each in a thread of its own. The threads can outlive the
+    /// wait (by [`REFUSED_TRY`] at most), so they must never take a signal that the supervisor
+    /// forwards to the app: they get these signals blocked from their first moment, with the mask
+    /// of this thread, which then gets its own mask back (a `SIGTERM` during the wait ends the
+    /// supervisor).
+    fn start(&self) -> Result<(), String> {
+        let failed = || "cannot start the test of the network policies".to_owned();
+        let mask = forwarded()
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+            .map_err(|_| failed())?;
+        let started = self.refused.iter().try_for_each(|&path| {
+            let (tx, answers, start) = (self.tx.clone(), self.answers, Instant::now());
+            std::thread::Builder::new()
+                .name("policies".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    if answers(path) {
+                        let took = start.elapsed().min(REFUSED_TRY);
+                        let _ = tx.send(Answer { path, took });
+                    }
+                })
+                .map(drop)
+        });
+        mask.thread_set_mask().map_err(|_| failed())?;
+        started.map_err(|_| failed())
+    }
+
+    /// The first answer within `quiet`.
+    fn answer(&mut self, quiet: Duration) -> Option<SocketAddr> {
+        // `tx` lives, so an error is the timeout.
+        let a = self.rx.recv_timeout(quiet).ok()?;
+        self.slowest = self.slowest.max(a.took);
+        Some(a.path)
+    }
+
+    /// Takes the answers that came since the last round. They fail no new round, because it asks
+    /// each path again, but it listens as long as the slowest of them took.
+    fn between(&mut self) {
+        for a in self.rx.try_iter() {
+            self.slowest = self.slowest.max(a.took);
+        }
+    }
+}
+
 /// Waits until [`ROUNDS`] rounds in a row held. `Err` says which path was wrong last when
 /// `wait.bound` has passed.
 pub fn hold(allowed: SocketAddr, wait: &Wait) -> Result<Held, String> {
@@ -132,8 +210,10 @@ fn hold_with(
     let end = start + wait.bound;
     let mut pause = PAUSE.0;
     let mut before = None;
+    let mut tries = Tries::new(&wait.refused, answers);
     loop {
-        let why = match rounds(allowed, &wait.refused, answers, end)? {
+        tries.between();
+        let why = match rounds(allowed, &mut tries, end)? {
             Ok(()) => {
                 return Ok(Held {
                     after: start.elapsed(),
@@ -166,12 +246,9 @@ fn quiet(allowed_took: Duration) -> Duration {
 /// ended).
 fn rounds(
     allowed: SocketAddr,
-    refused: &[SocketAddr],
-    answers: fn(SocketAddr) -> bool,
+    tries: &mut Tries<'_>,
     end: Instant,
 ) -> Result<Result<(), Option<String>>, String> {
-    // One channel for all rounds: a late answer to an earlier round counts too.
-    let (tx, late) = mpsc::channel();
     for _ in 0..ROUNDS {
         // The time for the allowed path, so that the round is over at `end`.
         let left = end
@@ -180,18 +257,7 @@ fn rounds(
         if left.is_zero() {
             return Ok(Err(None));
         }
-        for &path in refused {
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name("policies".into())
-                .stack_size(64 * 1024)
-                .spawn(move || {
-                    if answers(path) {
-                        let _ = tx.send(path);
-                    }
-                })
-                .map_err(|_| "cannot start the test of the network policies".to_owned())?;
-        }
+        tries.start()?;
         let started = Instant::now();
         if let Err(e) = TcpStream::connect_timeout(&allowed, left.min(ALLOWED_WITHIN)) {
             return Ok(Err(Some(format!(
@@ -199,12 +265,11 @@ fn rounds(
                 e.kind()
             ))));
         }
-        let quiet = quiet(started.elapsed());
+        let quiet = quiet(started.elapsed()).max(tries.slowest);
         if Instant::now() + quiet > end {
             return Ok(Err(None));
         }
-        // `tx` lives, so an error is the timeout.
-        if let Ok(path) = late.recv_timeout(quiet) {
+        if let Some(path) = tries.answer(quiet) {
             return Ok(Err(Some(format!("the refused path {path} answered"))));
         }
     }
@@ -222,6 +287,7 @@ fn answered(path: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_default_gateway_is_read_from_the_routes() {
@@ -241,7 +307,7 @@ mod tests {
         }
     }
 
-    /// The app's manifest can set the variables of the Kubernetes API: the node's paths stay.
+    /// The node's paths do not depend on the variables of the Kubernetes API.
     #[test]
     fn the_nodes_paths_are_always_tried() {
         let node = Ipv4Addr::new(10, 42, 0, 1);
@@ -269,6 +335,32 @@ mod tests {
         })
         .unwrap_err();
         assert!(e.contains("answered"), "{e}");
+    }
+
+    /// One path answers at once in the first rounds and is silent then; another one always needs
+    /// longer than three rounds. Its answers belong to rounds that did not hold, and still count,
+    /// and the later rounds are long enough to hear it again (Kimi round 4 of SBX-3).
+    #[test]
+    fn a_late_answer_counts_after_a_round_that_did_not_hold() {
+        static QUICK: AtomicUsize = AtomicUsize::new(0);
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (quick, slow): (SocketAddr, SocketAddr) = (
+            "192.0.2.1:1".parse().unwrap(),
+            "192.0.2.1:2".parse().unwrap(),
+        );
+        let wait = Wait {
+            refused: vec![quick, slow],
+            bound: Duration::from_millis(5000),
+        };
+        let e = hold_with(open.local_addr().unwrap(), &wait, |a| {
+            if a.port() == 1 {
+                return QUICK.fetch_add(1, Ordering::SeqCst) < 2;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            true
+        })
+        .unwrap_err();
+        assert!(e.contains(&format!("{slow} answered")), "{e}");
     }
 
     /// Where the allowed path connects late, the refused ones get as much more time.
