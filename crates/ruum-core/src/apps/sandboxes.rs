@@ -71,7 +71,10 @@
 //!   the driver says it scaled to zero, stopped or ended ([`AppStore::mark_sandbox_idle`]). The
 //!   time an admission or a mark gives is the instance's idle time plus one refresh and a
 //!   margin, so an instance that scaled to zero without anyone seeing it stops counting soon
-//!   after; an instance that still runs never stops counting while requests reach it.
+//!   after; an instance that still runs never stops counting while requests reach it. When the
+//!   store could not be written for so long that the time ended, the instance gets a place again
+//!   only when the workspace has a free one; without one, a request is answered all the same, and
+//!   an open connection does not keep the instance awake (card LR-2).
 //!
 //! - **No instance outlives its database password** (card DB-RENEW, [`crate::apps::renewal`]).
 //!   With [`SandboxDirectory::with_renewal`], both places that wake (a request here, and the
@@ -874,14 +877,15 @@ impl SandboxDirectory {
     /// The gateway saw data on an open connection of `q` (card LR-2, see the module docs): its
     /// running instance stays awake, and its slot goes on counting for the workspace limit. True
     /// when an instance was touched. False, and nothing changes, when the deployment does not
-    /// serve or no instance of it runs: this starts and wakes nothing. An error means that the
-    /// store or the runtime did not answer, so the caller tries again.
+    /// serve, no instance of it runs, its instance is past the last age of its database password,
+    /// or its place ran out and the workspace is full: this starts and wakes nothing. An error
+    /// means that the store or the runtime did not answer, so the caller tries again.
     ///
     /// The caller checks what this directory does not know: the trash and the usage caps.
     pub async fn active(&self, q: &UpstreamQuery) -> Result<bool> {
-        if self.record(q).await?.is_none() {
+        let Some(row) = self.record(q).await? else {
             return Ok(false);
-        }
+        };
         let inner = &self.inner;
         let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
         let (_, epoch) = inner.current(&key);
@@ -910,10 +914,15 @@ impl SandboxDirectory {
             Err(RuntimeError::NotFound { .. }) => return Ok(false),
             Err(e) => return Err(runtime(e)),
         }
+        // No request goes to it any more (card DB-RENEW). When it cannot be stopped, it ends after its
+        // idle time, so a report must not keep it awake.
+        if inner.past_last_age(&key, id, &row).await {
+            return Ok(false);
+        }
         // The place first: an instance whose place cannot be recorded is not kept awake, or it would
         // run on when the workspace limit no longer counts it.
         if !inner.mark_active(&key, id).await? {
-            // Cleared or replaced since the slot was read.
+            // Cleared or replaced since the slot was read, or its place is taken.
             return Ok(false);
         }
         inner.adopt(&key, epoch, id, slot.secrets_rev, q.app_id);
@@ -1273,7 +1282,7 @@ impl Inner {
 
     /// Moves the running time of the key's slot on for its instance `id` (card LIM-1), unless the
     /// store did so for this process within the refresh time. False when the slot names another
-    /// instance or none. Only an answer of the store counts: a write that failed, was given up or
+    /// instance or none, or when its time ran out and the workspace has no free place. Only an answer of the store counts: a write that failed, was given up or
     /// still runs in another call holds nothing back (card LR-2).
     async fn mark_active(&self, key: &Key, id: InstanceId) -> Result<bool> {
         let Some(limit) = self.limit else {
@@ -1286,12 +1295,19 @@ impl Inner {
         let (tenant, deployment, env) = (key.0, key.1, record_env_of(key.2));
         let done = self
             .store
-            .mark_sandbox_active(tenant, deployment, env, id.0, limit.active_for)
+            .mark_sandbox_active(tenant, deployment, env, id.0, limit.max, limit.active_for)
             .await?;
-        if done {
-            self.set_marked(key, Some(now));
+        match done {
+            Some(crate::apps::store::Admission::Admitted) => {
+                self.set_marked(key, Some(now));
+                Ok(true)
+            }
+            Some(crate::apps::store::Admission::Full { limit }) => {
+                tracing::info!(target: "ruum::apps", %tenant, %deployment, limit, "a running sandbox lost its place in a full workspace");
+                Ok(false)
+            }
+            None => Ok(false),
         }
-        Ok(done)
     }
 
     /// [`Self::mark_active`] for a request, which is answered all the same: at most one try in
@@ -2113,6 +2129,7 @@ mod tests {
         inner: MemoryDriver,
         starts: AtomicUsize,
         wakes: AtomicUsize,
+        touches: AtomicUsize,
         hold_first: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -2142,6 +2159,7 @@ mod tests {
                 inner: MemoryDriver::new(registry, Arc::new(MemoryUsage::new())),
                 starts: AtomicUsize::new(0),
                 wakes: AtomicUsize::new(0),
+                touches: AtomicUsize::new(0),
                 hold_first: std::sync::atomic::AtomicBool::new(false),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
@@ -2247,6 +2265,7 @@ mod tests {
             self.inner.instances_of(identity).await
         }
         async fn touch(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
+            self.touches.fetch_add(1, Ordering::SeqCst);
             self.inner.touch(t, i).await
         }
         async fn wake(
@@ -4701,6 +4720,104 @@ mod tests {
             d1.upstream(&qo).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
+        assert_eq!(state().await, InstanceState::ScaledToZero);
+    }
+
+    /// Card LR-2 (independent Kimi review, finding 2): the place of a running app ended (its slot
+    /// could not be written for a while) and another app has it. A report does not take it back
+    /// over the limit and does not touch the app; with a free place it does.
+    async fn a_report_takes_no_place_over_the_limit(r: Replicas) {
+        let limit = SandboxLimit {
+            max: 1,
+            active_for: Duration::from_millis(1500),
+            refresh: Duration::from_millis(100),
+        };
+        let (d1, d2) = (
+            r.replica(0, None).with_limit(limit),
+            r.replica(1, None).with_limit(limit),
+        );
+        let (row, other) = (r.row().await, r.row().await);
+        let (q, qo) = (query(&row, AppEnv::Preview), query(&other, AppEnv::Preview));
+        let counts = async || {
+            let slot = r.stores[0].sandbox_slot(r.tenant, row.id, RecordEnv::Preview);
+            slot.await.unwrap().unwrap().activity
+        };
+        let ready = |a: UpstreamAnswer| matches!(a, UpstreamAnswer::Ready { .. });
+        assert!(ready(d1.upstream(&q).await.unwrap()));
+        let before = counts().await;
+        tokio::time::sleep(limit.active_for + Duration::from_millis(100)).await;
+        assert!(ready(d1.upstream(&qo).await.unwrap()));
+        let ended = counts().await;
+        let touches = r.driver.touches.load(Ordering::SeqCst);
+        for d in [&d1, &d2] {
+            assert!(!d.active(&q).await.unwrap());
+        }
+        assert_eq!(r.driver.touches.load(Ordering::SeqCst), touches);
+        assert_eq!(counts().await, ended, "the place was taken back");
+        // The other one ends: the next report has a place again.
+        let second = d1.instance_of(&qo).unwrap();
+        r.driver.stop(r.tenant, second).await.unwrap();
+        tokio::time::sleep(limit.active_for + Duration::from_millis(100)).await;
+        assert!(d2.active(&q).await.unwrap());
+        assert_eq!(r.driver.touches.load(Ordering::SeqCst), touches + 1);
+        assert!(counts().await.is_some() && counts().await != before);
+        assert_eq!(d1.upstream(&qo).await.unwrap(), UpstreamAnswer::OverLimit);
+    }
+
+    #[tokio::test]
+    async fn a_report_takes_no_place_over_the_limit_in_memory() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        a_report_takes_no_place_over_the_limit(r).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_report_takes_no_place_over_the_limit_in_postgres(pool: sqlx::PgPool) {
+        a_report_takes_no_place_over_the_limit(pg_replicas(pool).await).await;
+    }
+
+    /// Card LR-2 (independent Kimi review, finding 1): an instance past the last age of its database
+    /// password that the runtime cannot stop gets no request, and the data on its open
+    /// connections does not keep it awake.
+    #[tokio::test]
+    async fn a_report_keeps_no_instance_past_the_last_age_awake() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        let old = Duration::from_secs(3);
+        let ages = RenewalAges {
+            wake: old,
+            spread: Duration::ZERO,
+        };
+        let replica = |n: usize| {
+            r.replica(n, Some(Duration::from_secs(2)))
+                .with_renewal(ages, Arc::new(|_, _, _, _| Box::pin(async { Some(true) })))
+        };
+        let (d1, d2) = (replica(0), replica(1));
+        let q = query(&r.row().await, AppEnv::Preview);
+        d1.upstream(&q).await.unwrap();
+        let id = d1.instance_of(&q).unwrap();
+        *r.driver.failing_stop.lock().unwrap() = Some(id);
+        // Young: a report keeps it awake.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(d2.active(&q).await.unwrap());
+        }
+        tokio::time::sleep(old - Duration::from_millis(1500)).await;
+        let state = async || r.driver.status(r.tenant, id).await.unwrap().state;
+        assert_eq!(state().await, InstanceState::Running);
+        assert!(!matches!(
+            d1.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        for _ in 0..50 {
+            assert!(!d2.active(&q).await.unwrap());
+            if state().await == InstanceState::ScaledToZero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(state().await, InstanceState::ScaledToZero);
     }
 

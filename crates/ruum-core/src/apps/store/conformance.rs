@@ -2690,10 +2690,13 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         Admission::Full { limit: 3 }
     );
     // A mark idle of a version that changed since (another replica woke it) keeps it.
-    assert!(
-        s.mark_sandbox_active(a, deps[2], env, c.pending, long + Duration::from_secs(5))
+    // Its time still runs, so it keeps its place, also over a lowered limit.
+    let longer = long + Duration::from_secs(5);
+    assert_eq!(
+        s.mark_sandbox_active(a, deps[2], env, c.pending, 1, longer)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(Admission::Admitted)
     );
     s.mark_sandbox_idle(a, deps[2], env, c.pending, seen)
         .await
@@ -2715,10 +2718,24 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
     assert_eq!(admit(deps[3], 3).await.unwrap(), Admission::Admitted);
     // A request moves an instance's time on (here: back to counting).
     // Another instance than the slot's does not (card LR-2).
-    let mark = |of: TenantId, instance| s.mark_sandbox_active(of, deps[2], env, instance, long);
+    let mark_at = |of: TenantId, instance, limit: u32| {
+        s.mark_sandbox_active(of, deps[2], env, instance, limit, long)
+    };
+    let mark = async |of: TenantId, instance| {
+        mark_at(of, instance, 4)
+            .await
+            .map(|m| m == Some(Admission::Admitted))
+    };
     let running = async || s.sandbox_slot(a, deps[2], env).await.unwrap().unwrap();
     assert!(!mark(a, Uuid::now_v7()).await.unwrap());
     assert!(!mark(TenantId::new(), c.pending).await.unwrap());
+    assert_eq!(mark_at(a, Uuid::now_v7(), 4).await.unwrap(), None);
+    assert_eq!(running().await.activity, None);
+    // Its time ended and another deployment has its place: at the limit it gets none back.
+    assert_eq!(
+        mark_at(a, c.pending, 3).await.unwrap(),
+        Some(Admission::Full { limit: 3 })
+    );
     assert_eq!(running().await.activity, None);
     assert!(mark(a, c.pending).await.unwrap());
     assert!(running().await.activity.is_some());

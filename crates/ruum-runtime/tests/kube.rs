@@ -1833,6 +1833,46 @@ async fn a_woken_pod_redacts_the_earlier_tokens() {
     d.stop(id.tenant, s.id).await.unwrap();
 }
 
+/// A touch says that it worked only when the record holds it (card LR-2, independent Kimi review,
+/// finding 3): a process that does not hold the instance has no other place for it. Another
+/// writer that came first is no failure: the touch is tried again on the new record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_touch_that_is_not_recorded_is_an_error() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let spec = w.service(id, Some(Duration::from_secs(60)));
+    let s = d.start(spec).await.unwrap();
+    wait_running(&d, id.tenant, s.id).await;
+    let other = w.quiet_driver();
+    let last = || {
+        let cm = w.record(s.id);
+        let rec: serde_json::Value =
+            serde_json::from_str(cm["data"]["record"].as_str().unwrap()).unwrap();
+        rec["last_touch_ms"].as_i64().unwrap()
+    };
+    let old = last() - 30_000;
+    let refuse = |n: u32, code: u16| *w.fake.refuse_touches.lock().unwrap() = (n, code);
+    for (code, name) in [(409, "conflicts"), (500, "faults")] {
+        w.change_record(s.id, |r| r["last_touch_ms"] = old.into())
+            .await;
+        refuse(1000, code);
+        let e = other.touch(id.tenant, s.id).await.unwrap_err();
+        assert!(matches!(e, RuntimeError::Unavailable { .. }), "{name}: {e}");
+        assert_eq!(last(), old, "{name}");
+        // A wake of an instance that runs does not need the touch.
+        let woken = other.wake(id.tenant, s.id).await;
+        assert!(woken.is_ok(), "{name}: {woken:?}");
+        refuse(0, 0);
+    }
+    w.change_record(s.id, |r| r["last_touch_ms"] = old.into())
+        .await;
+    refuse(1, 409);
+    other.touch(id.tenant, s.id).await.unwrap();
+    assert!(last() > old, "the touch was lost to another writer");
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
 /// A token rotation seals the new token into the record; the supervisor gets it at its next
 /// token request (the conformance suite checks that the app reads it, redacted). An older seal
 /// put back by a writer of the record is refused (S-89 rollback).

@@ -135,10 +135,14 @@ impl World {
                 id,
                 env,
                 claim.pending,
+                u32::MAX,
                 Duration::from_secs(600),
             )
             .await;
-        assert!(marked.unwrap());
+        assert_eq!(
+            marked.unwrap(),
+            Some(crate::apps::store::Admission::Admitted)
+        );
     }
 
     /// The deployment's sandbox no longer counts as running.

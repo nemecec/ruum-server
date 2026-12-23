@@ -4693,33 +4693,45 @@ impl RuntimeDriver for KubeDriver {
             };
         }
         let inner = &self.inner;
-        let (mut rec, rv) = inner.record(tenant, instance).await?;
-        if !matches!(rec.kind, KindRec::Service { .. }) {
-            return Err(state_err("touch", &rec.state));
-        }
-        match rec.state {
-            InstanceState::Running | InstanceState::Starting => {}
-            InstanceState::ScaledToZero => return Ok(()),
-            s => return Err(state_err("touch", &s)),
-        }
-        let now = pod::now_ms();
-        if let Some(l) = inner.local(instance) {
-            l.st.lock().expect("local lock").touched_ms = now;
-        }
-        // The record holds the touch for the other processes, written at most every quarter of
-        // the idle timeout (so their idle check never runs ahead of a visited service).
-        if let KindRec::Service {
-            idle_timeout_ms: Some(idle),
-            ..
-        } = rec.kind
-        {
-            let every = (idle as i64 / 4).clamp(1, 30_000);
-            if now - rec.last_touch_ms >= every {
-                rec.last_touch_ms = now;
-                let _ = inner.put(&rec, &rv).await;
+        // The record holds the touch for the other processes, and for this one when it does not hold
+        // the instance. So a touch that did not reach the record is an error, never a success: the
+        // report of an open connection comes again then (card LR-2).
+        for _ in 0..4 {
+            let (mut rec, rv) = inner.record(tenant, instance).await?;
+            if !matches!(rec.kind, KindRec::Service { .. }) {
+                return Err(state_err("touch", &rec.state));
             }
+            match rec.state {
+                InstanceState::Running | InstanceState::Starting => {}
+                InstanceState::ScaledToZero => return Ok(()),
+                s => return Err(state_err("touch", &s)),
+            }
+            let now = pod::now_ms();
+            if let Some(l) = inner.local(instance) {
+                l.st.lock().expect("local lock").touched_ms = now;
+            }
+            let KindRec::Service {
+                idle_timeout_ms: Some(idle),
+                ..
+            } = rec.kind
+            else {
+                return Ok(());
+            };
+            // Written at most every quarter of the idle timeout (so the idle check of the other
+            // processes never runs ahead of a visited service).
+            let every = (idle as i64 / 4).clamp(1, 30_000);
+            if now - rec.last_touch_ms < every {
+                return Ok(());
+            }
+            rec.last_touch_ms = now;
+            if inner.put(&rec, &rv).await? {
+                return Ok(());
+            }
+            // Somebody changed the record since it was read: look again.
         }
-        Ok(())
+        Err(RuntimeError::Unavailable {
+            reason: "the instance record changes too often".to_owned(),
+        })
     }
 
     async fn wake(
@@ -4748,7 +4760,11 @@ impl RuntimeDriver for KubeDriver {
             }
             match rec.state {
                 InstanceState::Running | InstanceState::Starting => {
-                    self.touch(tenant, instance).await?;
+                    // It runs already: a touch that could not be recorded does not fail the wake.
+                    match self.touch(tenant, instance).await {
+                        Ok(()) | Err(RuntimeError::Unavailable { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
                     // Observed, not the bare record: another process may have woken a new run,
                     // and the gateway's address must be this run's.
                     return self.status(tenant, instance).await;
