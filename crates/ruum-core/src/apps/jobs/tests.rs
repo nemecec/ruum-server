@@ -170,6 +170,134 @@ async fn a_record_waits_for_the_logs() {
     assert_eq!(logs().await.len(), 1);
 }
 
+/// Backlog T-473: a panic in a round of the writer ends that round, not the writer.
+#[tokio::test]
+async fn a_panic_does_not_end_the_writer_of_records() {
+    use crate::usage::{UsageEvent, UsageSink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct PanicsOnce(AtomicUsize);
+    #[async_trait::async_trait]
+    impl UsageSink for PanicsOnce {
+        async fn record(&self, _: UsageEvent) -> Result<()> {
+            assert!(self.0.fetch_add(1, Ordering::SeqCst) > 0, "a test panic");
+            Ok(())
+        }
+    }
+    let mut s = Services::in_memory();
+    let keys = (*s.tenant_keys).clone();
+    let meter = Arc::new(PanicsOnce(AtomicUsize::new(0)));
+    let logs = crate::telemetry::query::TelemetryService::memory(keys, meter.clone(), None);
+    s.telemetry = Arc::new(logs);
+    let mut store = store::MemoryJobStore::default();
+    store.record_retry = Duration::from_millis(50);
+    let store = Arc::new(store);
+    let token = SecretValue::new("a".repeat(MIN_TOKEN_BYTES));
+    s.set_app_jobs(AppJobs::new(store.clone(), token).unwrap());
+    let (tenant, app, slot) = (TenantId::new(), NodeId::new(), crate::now());
+    let job = SyncJob {
+        job: "j".into(),
+        schedule: "*/5 * * * *".into(),
+        first_due: slot,
+    };
+    let dep = Uuid::now_v7();
+    store.sync(tenant, app, dep, &[job]).await.unwrap();
+    let due = store.due(slot, 1, 1, None).await.unwrap().0.remove(0);
+    let next = slot + time::Duration::minutes(5);
+    let record = no_run(&due, slot, "missed", None);
+    let kept = store.advance(&due, next, false, Some(&record)).await;
+    assert!(kept.unwrap());
+    let writer = tokio::spawn(JobService::new(&s).publish_forever());
+    let jobs = s.app_jobs.clone().unwrap();
+    for _ in 0..100 {
+        if meter.0.load(Ordering::SeqCst) > 1 {
+            break;
+        }
+        jobs.records.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!writer.is_finished(), "the panic ended the writer");
+    assert_eq!(
+        meter.0.load(Ordering::SeqCst),
+        2,
+        "the record was not tried again"
+    );
+    writer.abort();
+}
+
+/// Backlog T-473: a record that the logs refuse a few times costs the app one record.
+#[tokio::test]
+async fn a_record_that_is_tried_again_is_metered_once() {
+    use crate::telemetry::memory::MemoryTelemetryStore;
+    use crate::telemetry::{ClassifiedBatch, TelemetryFilter, TelemetryStore, query, raw_copy};
+    use crate::usage::{Charged, MemoryUsageSink, Meter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Refuses(AtomicUsize, MemoryTelemetryStore);
+    #[async_trait::async_trait]
+    impl TelemetryStore for Refuses {
+        async fn write(&self, i: &SourceIdentity, b: ClassifiedBatch) -> Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Err(Error::Internal("the logs are down".into()));
+            }
+            self.1.write(i, b).await
+        }
+        async fn raw_record(
+            &self,
+            t: TenantId,
+            a: NodeId,
+            r: &raw_copy::RecordId,
+        ) -> Result<Option<String>> {
+            self.1.raw_record(t, a, r).await
+        }
+        async fn read(&self, t: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
+            self.1.read(t, f).await
+        }
+    }
+    let s = Services::in_memory();
+    let usage = Arc::new(MemoryUsageSink::default());
+    let logs = query::TelemetryService::new(
+        Arc::new(Refuses(AtomicUsize::new(0), MemoryTelemetryStore::new())),
+        Arc::new(crate::telemetry::classes::MemoryFieldStore::new(None)),
+        (*s.tenant_keys).clone(),
+        usage.clone(),
+    );
+    let source = SourceIdentity {
+        tenant: TenantId::new(),
+        app: NodeId::new(),
+        deployment: Uuid::now_v7(),
+        environment: crate::runtime::Environment::Live,
+    };
+    let record = JobRecord {
+        deployment: source.deployment,
+        job: "j".into(),
+        run: Some(Uuid::now_v7()),
+        slot: crate::now(),
+        outcome: "succeeded".into(),
+        reason: None,
+        status: Some(200),
+        duration_ms: Some(1),
+    };
+    let total = || {
+        usage.total(
+            source.tenant,
+            source.app,
+            Charged::App,
+            Meter::TelemetryBytes,
+        )
+    };
+    for _ in 0..3 {
+        assert!(
+            logs.record_job(source, &record, crate::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(total(), 0, "a refused record was metered");
+    }
+    logs.record_job(source, &record, crate::now())
+        .await
+        .unwrap();
+    assert!(total() > 0, "the record was not metered");
+}
+
 /// Kimi re-check of R-5, finding 2: logs that hang hold up neither a claim nor the end of a run,
 /// and one round of a slower process does not move a cursor back.
 #[tokio::test]
