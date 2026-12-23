@@ -3,6 +3,7 @@
  *
  * - {@link verifyUserToken} and {@link UserTokenVerifier}: the check of the `Ruum-User` token.
  * - {@link ruumUser} (Express) and {@link withRuumUser} (`node:http`): put the verified user on the request.
+ * - {@link isOwnJob}: whether a request is a scheduled job of the app itself.
  * - {@link readWorkloadToken} and {@link runtimeFetch}: the app's own token for `ruum.internal`.
  *
  * Dev mode is in `@ruum/app/dev` and the `ruum-dev-token` CLI.
@@ -17,6 +18,7 @@ export {
   RuumTokenError,
   UserTokenVerifier,
   configFromEnv,
+  isOwnJob,
   verifyUserToken,
   type RefusalReason,
   type RuumUser,

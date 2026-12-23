@@ -4,7 +4,7 @@ Three small packages for apps that run on Ruum (card O-5, `docs/STEP3.md`):
 
 | Package | What it does |
 |---|---|
-| `@ruum/app` | Checks the `Ruum-User` token that the gateway sends with every request. Helpers for Express and `node:http`. Reads the app's workload token for `ruum.internal`. Dev mode and the `ruum-dev-token` CLI. |
+| `@ruum/app` | Checks the `Ruum-User` token that the gateway sends with every request. Tells a scheduled job from a person (`isOwnJob`). Helpers for Express and `node:http`. Reads the app's workload token for `ruum.internal`. Dev mode and the `ruum-dev-token` CLI. |
 | `@ruum/log` | Structured logs: message templates with named fields, one JSON object per line on stdout. |
 | `@ruum/eslint-plugin` | The lint rule `ruum/no-secret-log-fields`. |
 
@@ -115,6 +115,40 @@ gateway still sends a token for them (`sub: anonymous:<visit>`), so the header i
 The user object: `sub`, `tenant`, `roles`, `node_roles`, `actor`, `actorKnown`, `anonymous`, and
 when present `name`, `email`, `locale`, `on_behalf_of`, plus `claims` (all claims, read-only).
 Do not keep your own copy of roles: the gateway makes a new token for each request.
+
+### Scheduled jobs: check the caller
+
+A job (`jobs` in `app.yaml`) is a `POST` without a body from Ruum's scheduler to a path of the app.
+**That path is an ordinary path: everybody who may use the app can call it.** So the handler of each
+job must check that the call comes from the scheduler, with `isOwnJob(user)`:
+
+```js
+import http from "node:http";
+import { isOwnJob, withRuumUser } from "@ruum/app";
+
+http.createServer(withRuumUser(async (req, res, user) => {
+  if (req.method === "POST" && req.url === "/jobs/report") {
+    if (!isOwnJob(user)) {
+      res.statusCode = 403;
+      return res.end();
+    }
+    await writeReport();
+    return res.end("ok"); // a 2xx answer: the run succeeded
+  }
+  // ...
+})).listen(8080);
+```
+
+`isOwnJob` is `true` only for a verified token whose `actor` is `app` and whose `sub` is this app itself
+(the value of `aud`), without `api`, `scopes`, `on_behalf_of` and `chain`. It is `false` for people,
+agents, visitors, partners and other apps. `user.actor === "app"` alone is not enough: other apps
+have it too. Previews run no jobs, so it is always `false` in a preview and in dev mode. To
+test the work of a job, put it in a function of its own and call that function.
+
+A run ends at the job's timeout (60 s when the job names none), and the platform starts a due time
+at most once: a run that failed or got lost is not repeated. Code that works on after the timeout is not
+stopped, and the next run may overlap with it. So write a job that does what is left to do, not
+one that counts on every run.
 
 ### What the check refuses, and why
 

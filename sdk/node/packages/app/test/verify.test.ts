@@ -8,6 +8,7 @@ import {
   RuumTokenError,
   UserTokenVerifier,
   configFromEnv,
+  isOwnJob,
   verifyUserToken,
   type RefusalReason,
   type VerifierConfig,
@@ -432,4 +433,47 @@ test("a missing RUUM_ISSUER, RUUM_AUDIENCE or RUUM_ENV is a start-up error", () 
   assert.throws(() => new UserTokenVerifier({ issuer: ISSUER, audience: LIVE_A, env: "live", jwksFile: "/nonexistent/jwks.json" }), RuumConfigError);
   // https issuer without a file: the key set URL; nothing is fetched at start.
   assert.ok(new UserTokenVerifier({ issuer: ISSUER, audience: LIVE_A, env: "live" }));
+});
+
+// ----------------------------------------------------------------- scheduled jobs (backlog T-470)
+
+/** The claims that the core signs for a job (`crates/ruum-core/src/apps/jobs/mod.rs` `user_token`). */
+const jobClaims = (over: Record<string, unknown> = {}): Record<string, unknown> =>
+  claims({ sub: LIVE_A, actor: "app", roles: [], node_roles: {}, ...over });
+
+test("isOwnJob knows the scheduler's call", async () => {
+  assert.equal(isOwnJob(await verifier().verify(token(jobClaims()))), true);
+});
+
+test("isOwnJob refuses everybody else who may call the path of a job", async () => {
+  const v = verifier();
+  const others: [string, Record<string, unknown>][] = [
+    ["a person", claims()],
+    ["a person with every role", claims({ roles: ["admin", "app"] })],
+    ["an agent", claims({ actor: "agent", on_behalf_of: "pairwise:owner1" })],
+    ["a visitor", claims({ sub: "anonymous:v1", actor: "anonymous", roles: [] })],
+    ["a partner", claims({ sub: "partner:k1", actor: "partner", api: "orders", scopes: ["read"] })],
+    ["another app", jobClaims({ sub: `app:${APP_B}`, api: "orders", scopes: ["read"] })],
+    ["another app without its api", jobClaims({ sub: `app:${APP_B}` })],
+    ["the app through a binding to itself", jobClaims({ api: "orders" })],
+    ["the app with scopes", jobClaims({ scopes: [] })],
+    ["the app for a person", jobClaims({ on_behalf_of: "pairwise:visitor1" })],
+    ["the app in a chain", jobClaims({ chain: [`app:${APP_B}`] })],
+    ["the app's subject with another actor", jobClaims({ actor: "user" })],
+    ["an actor of a later step", jobClaims({ actor: "scheduler" })],
+  ];
+  for (const [who, c] of others) {
+    assert.equal(isOwnJob(await v.verify(token(c))), false, who);
+  }
+  const preview = jobClaims({ aud: PREVIEW_A, env: "preview" });
+  assert.equal(isOwnJob(await previewVerifier().verify(token(preview))), false, "a preview runs no jobs");
+});
+
+test("isOwnJob reads the verified claims, not what the app changed, and refuses no user", async () => {
+  const user = await verifier().verify(token(claims()));
+  user.actor = "app";
+  user.sub = LIVE_A;
+  assert.equal(isOwnJob(user), false);
+  assert.equal(isOwnJob(undefined), false);
+  assert.equal(isOwnJob(null), false);
 });
