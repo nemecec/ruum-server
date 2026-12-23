@@ -241,8 +241,15 @@ async fn held_locks_outlive_the_idle_limit(_o: PgPoolOptions, connect: PgConnect
     drop((live, sites, migration, role, groups));
 }
 
-/// An authz engine that takes longer to read a node's relationships than the idle limit.
-struct Slow(std::sync::Arc<dyn crate::authz::Authz>);
+/// An authz engine that takes longer to read a node's relationships than the idle limit. During
+/// its first read somebody restores the node and trashes it again.
+struct Slow {
+    engine: std::sync::Arc<dyn crate::authz::Authz>,
+    nodes: std::sync::Arc<dyn crate::nodes::NodeStore>,
+    ctx: Context,
+    node: NodeId,
+    reads: std::sync::atomic::AtomicUsize,
+}
 
 #[async_trait::async_trait]
 impl crate::authz::Authz for Slow {
@@ -253,7 +260,9 @@ impl crate::authz::Authz for Slow {
         object: &crate::authz::ObjectRef,
         at_least: Option<&crate::authz::ConsistencyToken>,
     ) -> Result<bool> {
-        self.0.check(subject, permission, object, at_least).await
+        self.engine
+            .check(subject, permission, object, at_least)
+            .await
     }
     async fn check_bulk(
         &self,
@@ -261,20 +270,26 @@ impl crate::authz::Authz for Slow {
         permission: &str,
         objects: &[crate::authz::ObjectRef],
     ) -> Result<Vec<bool>> {
-        self.0.check_bulk(subject, permission, objects).await
+        self.engine.check_bulk(subject, permission, objects).await
     }
     async fn write(
         &self,
         updates: Vec<crate::authz::RelationshipUpdate>,
     ) -> Result<crate::authz::ConsistencyToken> {
-        self.0.write(updates).await
+        self.engine.write(updates).await
     }
     async fn read(
         &self,
         object: &crate::authz::ObjectRef,
     ) -> Result<Vec<crate::authz::Relationship>> {
         tokio::time::sleep(PAST_IDLE).await;
-        self.0.read(object).await
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.nodes
+                .restore(&self.ctx, self.node, Default::default())
+                .await?;
+            self.nodes.trash(&self.ctx, self.node, None).await?;
+        }
+        self.engine.read(object).await
     }
     async fn find(
         &self,
@@ -284,14 +299,15 @@ impl crate::authz::Authz for Slow {
         subject: &crate::authz::SubjectRef,
         limit: u32,
     ) -> Result<Vec<crate::authz::Relationship>> {
-        self.0
+        self.engine
             .find(object_type, object_id, relation, subject, limit)
             .await
     }
 }
 
-/// The purge of a folder reads the relationships of each node from the engine inside its
-/// transaction; a slow engine does not end it half way.
+/// The purge of a folder reads the relationships of each node from the engine before its
+/// transaction, and those of a node that changed meanwhile again inside it (card TREE-1); a slow
+/// engine does not end it half way.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_purge_outlives_the_idle_limit(_o: PgPoolOptions, connect: PgConnectOptions) {
     let second = Duration::from_secs(10);
@@ -322,11 +338,17 @@ async fn a_purge_outlives_the_idle_limit(_o: PgPoolOptions, connect: PgConnectOp
         .value
         .id;
     s.nodes.trash(&c, folder, None).await.unwrap();
-    let slow = crate::nodes::postgres::PgNodeStore::new(
-        pool.clone(),
-        std::sync::Arc::new(Slow(s.authz.clone())),
-    );
-    crate::nodes::NodeStore::purge(&slow, &c, folder)
+    let slow = std::sync::Arc::new(Slow {
+        engine: s.authz.clone(),
+        nodes: s.nodes.clone(),
+        ctx: c.clone(),
+        node: folder,
+        reads: Default::default(),
+    });
+    let store = crate::nodes::postgres::PgNodeStore::new(pool.clone(), slow.clone());
+    crate::nodes::NodeStore::purge(&store, &c, folder)
         .await
         .expect("the purge ends");
+    let reads = slow.reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reads, 2, "once before the transaction and once in it");
 }
