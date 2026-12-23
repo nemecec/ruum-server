@@ -67,6 +67,7 @@ struct NodeRow {
     size_bytes: i64,
     trashed: bool,
     owner_id: Uuid,
+    revision: i64,
 }
 
 fn hash_of(bytes: Vec<u8>) -> Result<Hash> {
@@ -185,7 +186,7 @@ async fn node_row(
 ) -> Result<NodeRow> {
     let sql = format!(
         "select id, name, kind, type, head_version, size_bytes, trashed_at is not null as trashed, \
-         owner_id from nodes where tenant_id = $1 and id = $2{}",
+         owner_id, revision from nodes where tenant_id = $1 and id = $2{}",
         if lock { " for update" } else { "" }
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -205,6 +206,7 @@ async fn node_row(
         size_bytes: row.try_get("size_bytes")?,
         trashed: row.try_get("trashed")?,
         owner_id: row.try_get("owner_id")?,
+        revision: row.try_get("revision")?,
     })
 }
 
@@ -880,6 +882,7 @@ impl PgContentStore {
                 size_bytes: 0,
                 trashed: false,
                 owner_id: owner,
+                revision: 1,
             },
             outbox,
         ))
@@ -1325,7 +1328,12 @@ impl Transfers for PgContentStore {
         Ok(())
     }
 
-    async fn complete_upload(&self, ctx: &Context, id: UploadId) -> Result<ContentWritten> {
+    async fn complete_upload_since(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+    ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let up = self.own_upload(&mut tx, ctx, id).await?;
@@ -1424,7 +1432,10 @@ impl Transfers for PgContentStore {
                     coalesce,
                     base_version,
                     ..
-                } => logic::may_join_head(*coalesce, *base_version),
+                } => {
+                    logic::may_join_head(*coalesce, *base_version)
+                        && seen.is_none_or(|r| r == n.revision)
+                }
                 UploadTarget::NewFile { .. } => true,
             },
             &policy,

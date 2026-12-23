@@ -471,6 +471,17 @@ pub trait Transfers: Send + Sync {
         &self,
         ctx: &Context,
         id: UploadId,
+    ) -> Result<crate::journal::Written<(Node, Version)>> {
+        self.complete_upload_since(ctx, id, None).await
+    }
+    /// [`Self::complete_upload`] for a caller that saw the file at the node revision `seen` before the
+    /// content came: when the file changed since, the save does not join the head version, so
+    /// the change stays in the history. Looked at when the version is made, not before.
+    async fn complete_upload_since(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
     ) -> Result<crate::journal::Written<(Node, Version)>>;
     async fn abort_upload(&self, ctx: &Context, id: UploadId) -> Result<()>;
     /// Opens a version (the head version when `version` is `None`) for reading. Needs `view`.

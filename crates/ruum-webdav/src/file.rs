@@ -381,13 +381,7 @@ impl Writer {
             Target::Existing(n) => UploadTarget::NewVersion {
                 node_id: n.id,
                 base_version: None,
-                // `dav-server` checks `If-Match` before the body is read. A save that came
-                // meanwhile must stay in the history, so this one does not join it (card
-                // FILES-SAFE, FILES-5). The revision changes with every save, also a joined one.
-                coalesce: self.may_join && {
-                    let now = self.s.nodes.get(&self.ctx, n.id).await;
-                    now.map_err(|e| fs_error(&e))?.revision == n.revision
-                },
+                coalesce: self.may_join,
             },
             Target::New { parent, name } => UploadTarget::NewFile {
                 parent_id: parent.id,
@@ -423,7 +417,14 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            t.complete_upload(&self.ctx, upload.id)
+            // `dav-server` checks `If-Match` before the body is read. A save that came meanwhile
+            // must stay in the history, so this one does not join it (card FILES-SAFE, FILES-5).
+            // The revision changes with every save, also a joined one.
+            let seen = match &self.target {
+                Target::Existing(n) => Some(n.revision),
+                Target::New { .. } => None,
+            };
+            t.complete_upload_since(&self.ctx, upload.id, seen)
                 .await
                 .map_err(|e| fs_error(&e))
         }

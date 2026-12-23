@@ -742,7 +742,12 @@ impl Transfers for MemoryContentStore {
         Ok(())
     }
 
-    async fn complete_upload(&self, ctx: &Context, id: UploadId) -> Result<ContentWritten> {
+    async fn complete_upload_since(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+    ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let u = self.own_upload(ctx, id)?;
         if u.status != UploadStatus::Open {
@@ -776,6 +781,7 @@ impl Transfers for MemoryContentStore {
                 coalesce,
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
+                let unchanged = seen.is_none_or(|r| r == node.revision);
                 let head = self.lock().head(*node_id).map(|h| h.version.id);
                 if base_version.is_some() && *base_version != head {
                     return Err(logic::version_mismatch());
@@ -786,7 +792,7 @@ impl Transfers for MemoryContentStore {
                     manifest,
                     u.content_type.clone(),
                     None,
-                    logic::may_join_head(*coalesce, *base_version),
+                    logic::may_join_head(*coalesce, *base_version) && unchanged,
                 )
                 .await?
             }

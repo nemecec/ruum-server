@@ -99,6 +99,8 @@ trait Harness: Send + Sync {
     async fn events(&self) -> Vec<EventType>;
     async fn head_of(&self, node: NodeId) -> (Option<VersionId>, i64);
     async fn gc(&self, grace: time::Duration) -> GcReport;
+    /// The revision of a node.
+    async fn revision_of(&self, node: NodeId) -> i64;
     /// Makes every chunk record older by `by`.
     async fn age_chunks(&self, by: time::Duration);
     /// Makes a new empty file in `Docs` and runs `copy_head` from `from` to it (what `copyNode`
@@ -587,6 +589,30 @@ async fn preconditions_stop_lost_updates(h: &dyn Harness) {
     assert_eq!(read_all(&*t, &owner, node.id, None).await, b"D");
     // A save without a precondition still joins the head.
     assert_eq!(put(b"F", None).await.unwrap().id, d.id);
+
+    // A caller that saw the file before its upload (WebDAV): the save joins the head only when the
+    // file is as it was, also when another save came after `createUpload` and kept the version ID.
+    let any = || UploadTarget::NewVersion {
+        node_id: node.id,
+        base_version: None,
+        coalesce: true,
+    };
+    for (between, joins) in [(None, true), (Some(&b"H"[..]), false)] {
+        let seen = h.revision_of(node.id).await;
+        let up = t.create_upload(&owner, request(any(), b"G")).await.unwrap();
+        for hash in &up.missing {
+            let data = Bytes::from_static(b"G");
+            t.put_chunk(&owner, up.id, *hash, data).await.unwrap();
+        }
+        if let Some(data) = between {
+            assert_eq!(put(data, None).await.unwrap().id, d.id);
+        }
+        let w = t.complete_upload_since(&owner, up.id, Some(seen)).await;
+        assert_eq!(w.unwrap().value.1.id == d.id, joins);
+    }
+    let kept = h.versions().get(&owner, node.id, d.id).await.unwrap();
+    assert_eq!(kept.content_hash, Hash::of(b"H"), "it stays in the history");
+    assert_eq!(read_all(&*t, &owner, node.id, None).await, b"G");
 }
 
 /// Card FILES-SAFE, FILES-11: a new file gets its name in NFC, whatever form the client sent, and
@@ -805,6 +831,14 @@ impl Harness for MemoryHarness {
             .collect_garbage(self.0.tenant, grace)
             .await
             .unwrap()
+    }
+    async fn revision_of(&self, node: NodeId) -> i64 {
+        self.0
+            .nodes
+            .get(&self.0.owner_ctx(), node)
+            .await
+            .unwrap()
+            .revision
     }
     async fn age_chunks(&self, by: time::Duration) {
         self.0.store.age_chunks(by);
@@ -1192,6 +1226,13 @@ impl Harness for PgHarness {
     async fn gc(&self, grace: time::Duration) -> GcReport {
         self.store
             .collect_garbage(self.tenant, grace)
+            .await
+            .unwrap()
+    }
+    async fn revision_of(&self, node: NodeId) -> i64 {
+        sqlx::query_scalar("select revision from nodes where id = $1")
+            .bind(node.0)
+            .fetch_one(&self.pool)
             .await
             .unwrap()
     }
