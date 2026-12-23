@@ -2166,6 +2166,59 @@ async fn a_hold_follows_a_smaller_plan() {
     assert_eq!(raw.hold_until(w.team.id, issues[1]), None);
 }
 
+/// CONSENT-1 next to PRIV-2 (integration of run 45): the copies are in the log records, which go by
+/// the plan. So a new report holds and shows its copies no longer than that, with a removed field
+/// (no hold, the app's own retention) and without one.
+#[tokio::test]
+async fn a_new_report_shows_its_copies_no_longer_than_the_plan_keeps_them() {
+    use crate::telemetry::retention::holds_for;
+    use crate::tenants::Plan;
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let store = w.s.apps.store();
+    let row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    let mut settings = row.settings.clone();
+    settings.raw_copy_days = 7;
+    store
+        .update_settings(&w.o(), app, &row.settings, &settings, json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    let hold = w.s.tenants.hold_limits(w.team.id).await.unwrap();
+    let entry = crate::audit::NewAuditEntry::new("platform.plan_changed");
+    w.s.tenants
+        .set_plan_audited(&w.m(), hold, Plan::Free, None, entry)
+        .await
+        .unwrap();
+    for removes in [false, true] {
+        let visit = Uuid::now_v7().simple().to_string();
+        let mut report = t231_report(&w, &visit, "abcdefghijklmnopqrstuv");
+        report.reporter_member = true;
+        if removes {
+            report.choices.insert("phone".into(), FieldChoice::Remove);
+        }
+        let filed =
+            w.s.issues
+                .file_report(&w.s, w.team.id, app, report)
+                .await
+                .unwrap();
+        let issue = filed.issue.value.node.id;
+        let row = w.s.issues.store().report_full(w.team.id, issue).await;
+        let row = row.unwrap().unwrap();
+        let shown = row.raw_copy_hold_until.expect("the copy is there");
+        // The row's own time is a moment after the hold's.
+        assert!(
+            shown <= row.created_at + holds_for(Plan::Free),
+            "removes {removes}: {}",
+            shown - row.created_at
+        );
+        let held = raw.hold_until(w.team.id, issue);
+        assert_eq!(held, (!removes).then_some(shown), "removes {removes}");
+    }
+}
+
 /// Backlog T-200 (Kimi finding 2 on X-2): `Debug` of report rows, revealed values, decisions and
 /// the reveal mail never prints an e-mail address or a revealed value (`tracing`'s `?value`,
 /// assertion messages).

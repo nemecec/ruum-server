@@ -259,6 +259,9 @@ async fn a_record_that_is_tried_again_is_metered_once() {
         async fn read(&self, t: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
             self.1.read(t, f).await
         }
+        async fn expire_logs(&self, t: TenantId, before: OffsetDateTime) -> Result<()> {
+            self.1.expire_logs(t, before).await
+        }
     }
     let s = Services::in_memory();
     let usage = Arc::new(MemoryUsageSink::default());

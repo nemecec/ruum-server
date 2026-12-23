@@ -250,17 +250,17 @@ async fn a_report_attaches_only_the_records_of_the_preview() {
         )
         .await
         .unwrap();
-    let (cookies, _) = signed_in(&w, &u, &host).await;
+    let (cookies, visit, page) = signed_in(&w, &u, &host).await;
     let browse = |order: &str| {
         Req::post(&host, "/.ruum/v1/telemetry")
             .header("Cookie", &cookies)
             .json(
-                &json!({ "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
+                &json!({ "page": page, "events": [{ "kind": "error", "at": "2026-01-01T00:00:00Z",
                 "template": "Cannot save {order}", "fields": { "order": order } }] }),
             )
     };
     assert_eq!(send(&w, browse("seen-42")).await.status, 202);
-    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let (report, csrf) = report_session(&w, &host, &cookies, &page).await;
     let p = send(
         &w,
         Req::get(PLATFORM, "/.ruum-report/v1/preview")
@@ -270,6 +270,7 @@ async fn a_report_attaches_only_the_records_of_the_preview() {
     .await;
     let id = p.json().unwrap()["records"][0]["id"].clone();
     assert_eq!(send(&w, browse("unseen-43")).await.status, 202);
+    assert_eq!(w.gw.visits.records(&visit).len(), 2, "the page has both");
     let filed = file(
         &w,
         &report,

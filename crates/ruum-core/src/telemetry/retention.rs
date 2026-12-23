@@ -154,6 +154,14 @@ mod tests {
         ) -> Result<Option<String>> {
             unreachable!()
         }
+        async fn raw_record_source(
+            &self,
+            _: TenantId,
+            _: NodeId,
+            _: &crate::telemetry::raw_copy::RecordId,
+        ) -> Result<Option<SourceIdentity>> {
+            unreachable!()
+        }
         async fn read(&self, _: TenantId, _: &TelemetryFilter) -> Result<ClassifiedBatch> {
             unreachable!()
         }
