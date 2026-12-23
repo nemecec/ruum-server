@@ -723,7 +723,9 @@ second volume and more memory than the nodes have: while stg-3 is down, the data
 
 ### Turning it on (the orchestrator, after the owner's yes to the volume)
 
-1. A release that contains this code is live. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
+1. A release that contains this code is live, with `DATA_CLUSTER=off` (the platform step checks it): a rollback from
+   the release that turns it on then goes to a server that knows the pooler. While it is on, do not go
+   back further than that (`--rollback-older`): an older server starts no app that has a database. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
    person makes the package public once (like the other images).
 2. `deploy/staging/secrets-init.sh` (it makes `STG_PG_DATA_DBHOST_PASSWORD` and `STG_PG_DATA_POOLER_PASSWORD`).
 3. In a commit on main: `DATA_CLUSTER=on` and `DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data@sha256:...`.
@@ -736,8 +738,8 @@ second volume and more memory than the nodes have: while stg-3 is down, the data
 6. `deploy/staging/status.sh --netpol` and `--checks`: both have a part for the data cluster.
 7. The test app and the restore test (below).
 
-**Off again**: `DATA_CLUSTER=off` and the platform step. ruum-server has no databases then; the cluster, the pooler's
-data and the volume stay (`helm.sh/resource-policy: keep`), and `up.sh` refuses a plan that would delete
+**Off again**: `DATA_CLUSTER=off` and the platform step. ruum-server has no databases then, and the pooler goes; the
+cluster, its network policies, its backups and the volume stay (`helm.sh/resource-policy: keep`), and `up.sh` refuses a plan that would delete
 the volume. To remove them for good is a decision of its own: `kubectl -n ruum-data delete cluster data`, the
 PersistentVolume `ruum-data-1`, then the volume with `check-plan.sh --allow-delete`.
 

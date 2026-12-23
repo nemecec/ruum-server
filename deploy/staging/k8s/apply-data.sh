@@ -24,7 +24,7 @@ data_cluster_on() {
 
 # data_cluster_check: before anything changes: the settings, the secrets, the image, the disk.
 data_cluster_check() {
-  local n ip vol
+  local n ip vol live
   data_cluster_on || return 0
   [[ "${DATA_POSTGRES_IMAGE:-}" =~ $RUUM_DATA_IMAGE_RE ]] ||
     die "DATA_CLUSTER is on, but DATA_POSTGRES_IMAGE of versions.env is no image of images.yml by digest (README \"The data cluster\")"
@@ -33,6 +33,11 @@ data_cluster_check() {
   for n in STG_PG_DATA_DBHOST_PASSWORD STG_PG_DATA_POOLER_PASSWORD; do
     [[ "${!n:-}" =~ ^[A-Za-z0-9]{32,}$ ]] || die "$n is missing or no 32 letters and digits (deploy/staging/secrets-init.sh makes it, secrets-push.sh sends it)"
   done
+  # The release before the one that turns the databases on must know the pooler: it is where a rollback
+  # goes (design 12.7), and an older server starts no app that has a database.
+  live="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" || die "cannot read the live release (deployment ruum/ruum-server)"
+  [[ -z "$live" ]] || printf '%s' "$live" | jq -e 'any(.spec.template.spec.volumes[]?; .name == "data-ca")' >/dev/null ||
+    die "the live release is from before card DATA-STG: release that code with DATA_CLUSTER=off first, then turn it on (README \"The data cluster\")"
   # The volume of its own: without it the path would be on the disk of the platform, or missing.
   ip="$(k get node "$DATA_NODE" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')" || die "cannot read the node $DATA_NODE (DATA_NODE of versions.env)"
   vol="$(talosctl -n "$ip" get volumestatus u-ruum-data -o json </dev/null 2>/dev/null | jq -r '"\(.spec.phase) \(.spec.location)"')" || vol=""
@@ -77,7 +82,7 @@ data_cluster_setup() {
     cat "$STG/../dev/postgres-data/initdb/10-ruum-data.sh"
   } | k -n "$RUUM_DATA_NS" exec -i "$primary" -c postgres -- bash -c '
       IFS= read -r RUUM_DBHOST_PASSWORD; IFS= read -r RUUM_DATA_POOLER_PASSWORD
-      export RUUM_DBHOST_PASSWORD RUUM_DATA_POOLER_PASSWORD
+      export RUUM_DBHOST_PASSWORD RUUM_DATA_POOLER_PASSWORD RUUM_DATA_SKIP_CLOSED=1
       script="$(cat)"; exec bash -c "$script" </dev/null' >/dev/null ||
     die "the set-up of the data cluster failed (10-ruum-data.sh)"
   k -n "$RUUM_DATA_NS" exec -i "$primary" -c postgres -- psql -XAtq -d postgres -v ON_ERROR_STOP=1 -f - <"$HERE/sql/ruum-data-check.sql" >/dev/null ||

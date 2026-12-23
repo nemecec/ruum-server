@@ -86,7 +86,9 @@ other="$(sql "select datname from pg_database where datname ~ '^d_[0-9a-f]{16}\$
 cluster="$(kread --nonempty kubectl -n ruum-data get service data-rw -o 'jsonpath={.spec.clusterIP}')" || cluster=""
 s="$(ask "$live" GET "/isolation?cluster=${cluster//[^0-9.]/}&other=${other//[^a-z0-9_]/}")" || s=""
 lines="$(jq -r 'to_entries[] | "\(.value) \(.key)"' <<<"$s" 2>/dev/null | LC_ALL=C tr -cd "A-Za-z0-9 _.'\n")" || lines=""
-if [[ "$(grep -c . <<<"$lines")" -lt 9 ]]; then bad "the app's isolation test did not run ($(kread_err))"; else
+# 8 lines that need nothing, one for the address of Postgres, one for another database when there is one.
+want=9; [[ -z "${other//[[:space:]]/}" ]] || want=10
+if [[ "$(grep -c . <<<"$lines")" != "$want" ]] || ! grep -q 'Postgres without the pooler$' <<<"$lines"; then bad "the app's isolation test did not try everything ($(kread_err))"; else
   while read -r result what; do
     [[ "$result" == refused ]] && pass "the app does not reach: $what" || bad "the app reaches: $what"
   done <<<"$lines"

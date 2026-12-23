@@ -19,6 +19,9 @@ T="$(mktemp -d)"
 failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
+# yes TEXT WANT GOT; no TEXT PATTERN GOT (the login or statement was refused for this reason).
+yes() { [[ "$3" == "$2" ]] && pass "$1" || fail "$1: $(tail -n 2 <<<"$3" | cut -c1-200)"; }
+no() { grep -Eq -- "$2" <<<"$3" && pass "$1" || fail "$1: $(tail -n 2 <<<"$3" | cut -c1-200)"; }
 cleanup() {
   docker rm -f -v "$id-pg" "$id-pooler" "$id-app" >/dev/null 2>&1
   docker network rm "$id" >/dev/null 2>&1
@@ -80,6 +83,16 @@ for e in postgis vector; do
   dbhost -d "$DB" -c "create extension $e" >/dev/null && pass "ruum_dbhost creates the extension $e" || fail "the extension $e"
 done
 
+# On a cluster that serves (RUUM_DATA_SKIP_CLOSED=1) the set-up leaves a closed database alone.
+dbhost -d postgres -c "alter database $OTHER allow_connections false"
+seen="$(su -d postgres -c "select xmin from pg_database where datname = '$OTHER'")"
+docker exec -e PGHOST=/tmp -e RUUM_DATA_SKIP_CLOSED=1 -e "RUUM_DBHOST_PASSWORD=$DBHOST_PW" -e "RUUM_DATA_POOLER_PASSWORD=$POOLER_PW" "$id-pg" bash /setup/10-ruum-data.sh >/dev/null &&
+  [[ "$(su -d postgres -c "select xmin from pg_database where datname = '$OTHER'")" == "$seen" ]] && pass "the set-up does not touch a closed database of a cluster that serves" || fail "the set-up opened a closed database"
+dbhost -d postgres -c "alter database $OTHER allow_connections true"
+# A copy (a restore point) never has the CONNECT rights of its source.
+dbhost -d postgres -c "create database d_00000000000000cc template $DB"
+yes "an app role has no CONNECT on a copy of its database" f "$(su -d postgres -c "select d.datacl::text ~ '$APP' from (select coalesce(datacl, '{}') datacl from pg_database where datname = 'd_00000000000000cc') d")"
+
 docker run -d --name "$id-pooler" --network "$id" --network-alias "$APP_HOST" --read-only \
   -v "$FILES/pgbouncer.ini:/etc/ruum-pooler/pgbouncer.ini:ro" -v "$T/auth:/etc/ruum-pooler/auth:ro" -v "$T/tls:/etc/ruum-pooler/tls:ro" \
   --entrypoint pgbouncer "$POOLER_IMAGE" /etc/ruum-pooler/pgbouncer.ini >/dev/null || die "docker run (the pooler)"
@@ -90,9 +103,6 @@ app() {
     "$id-pg" psql -h "${HOST:-$APP_HOST}" -U "$role" -d "$db" -XAtq -v ON_ERROR_STOP=1 "$@" 2>&1
 }
 for _ in $(seq 1 30); do app "$APP" "$DB" -c 'select 1' >/dev/null && break; sleep 1; done
-# yes TEXT WANT GOT; no TEXT PATTERN GOT (the login or statement was refused for this reason).
-yes() { [[ "$3" == "$2" ]] && pass "$1" || fail "$1: $(tail -n 2 <<<"$3" | cut -c1-200)"; }
-no() { grep -Eq -- "$2" <<<"$3" && pass "$1" || fail "$1: $(tail -n 2 <<<"$3" | cut -c1-200)"; }
 
 yes "an app logs in through the pooler as its own role, TLS verify-full" "$APP|$DB" "$(app "$APP" "$DB" -c 'select session_user, current_database()')"
 yes "the pooler's own connection to Postgres has TLS" t "$(app "$APP" "$DB" -c 'select ssl from pg_stat_ssl where pid = pg_backend_pid()')"

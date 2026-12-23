@@ -61,10 +61,12 @@ if [[ -n "$R" ]]; then
   # doc KIND NAME: one rendered object.
   doc() { awk -v k="kind: $1" -v n="$2" 'function out() { if (d ~ "\n" k "\n" && (d ~ "name: " n "[,\n ]")) printf "%s", d; d = "\n" } /^---/ { out(); next } { d = d $0 "\n" } END { out() }' "$R/on.yaml"; }
   keep=0
-  for o in "Cluster data" "PersistentVolume ruum-data-1" "StorageClass ruum-data" "ObjectStore data-backup" "Certificate ruum-data-ca"; do
+  for o in "Cluster data" "PersistentVolume ruum-data-1" "StorageClass ruum-data" "ObjectStore data-backup" "Certificate ruum-data-ca" \
+    "NetworkPolicy default-deny" "NetworkPolicy data-clients" "NetworkPolicy data-operator" "NetworkPolicy data-egress"; do
     grep -qF 'helm.sh/resource-policy: keep' <<<"$(doc ${o% *} "${o#* }")" && keep=$((keep + 1)) || bad "${o} would be deleted with the switch off"
   done
-  [[ $keep == 5 ]] && ok "nothing that holds data goes with the switch off (resource-policy keep)"
+  [[ $keep == 9 ]] && ok "nothing that holds data goes with the switch off, nor the policies around it (resource-policy keep)"
+  grep -qF 'resource-policy' <<<"$(doc NetworkPolicy sandboxes-to-data-pooler)" && bad "the sandboxes' way to the pooler stays with the switch off" || ok "the sandboxes' way goes with the switch off"
   c="$(doc Cluster data)"
   grep -qF 'storageClass: ruum-data' <<<"$c" && grep -qF 'path: /var/mnt/ruum-data' <<<"$(doc PersistentVolume ruum-data-1)" && ok "customer data is on the volume of its own, not on local-path" || bad "the data cluster is not on its own volume"
   grep -qE 'log_min_messages: log$' <<<"$c" && grep -qE 'log_min_error_statement: panic$' <<<"$c" && grep -qE 'log_statement: none$' <<<"$c" && ok "the log holds no statement and no error of a customer" || bad "the log of Postgres can hold values of customers"
@@ -103,6 +105,7 @@ apply() { # apply FUNCTION [VAR=VALUE...]: runs it with fakes; $OUT, the calls i
         printf "k %s\n" "$*" >>"$CALLS"
         case "$*" in
           *"get node "*) echo 10.20.1.13 ;;
+          *"get deployment ruum-server"*) [[ -z "${LIVE-new}" ]] || echo "{\"spec\":{\"template\":{\"spec\":{\"volumes\":[{\"name\":\"$([[ "${LIVE-new}" == new ]] && echo data-ca || echo pg-ca)\"}]}}}}" ;;
           *currentPrimary*) echo "${FAKE_PRIMARY-data-1}" ;;
           *"get secret data-server-tls"*) base64 <"$CA" ;;
           *"wait --for=condition=Ready"*) [[ -z "${FAKE_NOT_READY:-}" ]] ;;
@@ -121,7 +124,8 @@ apply() { # apply FUNCTION [VAR=VALUE...]: runs it with fakes; $OUT, the calls i
 }
 apply data_cluster_check
 [[ $RC == 0 ]] && ok "the check passes with the image, the secrets and the volume" || bad "the check fails: $OUT"
-for v in "DATA_POSTGRES_IMAGE=" "DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data:main" "FAKE_UNSIGNED=1" "STG_PG_DATA_DBHOST_PASSWORD=" "STG_PG_DATA_POOLER_PASSWORD=short" \
+apply data_cluster_check LIVE=; [[ $RC == 0 ]] && ok "and on a new cluster without a release" || bad "the check fails on a new cluster: $OUT"
+for v in "LIVE=old" "DATA_POSTGRES_IMAGE=" "DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data:main" "FAKE_UNSIGNED=1" "STG_PG_DATA_DBHOST_PASSWORD=" "STG_PG_DATA_POOLER_PASSWORD=short" \
   "FAKE_VOL=" "FAKE_VOL=waiting /dev/sdb1" "FAKE_VOL=ready /dev/sda6" "FAKE_VOL=ready null" "DATA_CLUSTER=" "DATA_CLUSTER=yes"; do
   apply data_cluster_check "$v"
   [[ $RC != 0 && "$OUT" == *DIE* ]] && ! grep -qE 'apply|create|secret ' "$TMP/calls" && ok "stops before any change: ${v:0:60}" || bad "goes on with $v: $OUT"
@@ -130,6 +134,7 @@ apply data_cluster_setup
 [[ $RC == 0 && "$(grep -nE '^(backup|secret)' "$TMP/calls" | cut -d: -f2-)" == "backup ruum-data/data --wal-only"$'\n'"secret ruum ruum-data-cluster" ]] && ok "ruum-server gets the address last, after the roles, the checks and the first archived WAL" || bad "the order of the set-up: $(cat "$TMP/calls") $OUT"
 s="$(cat "$TMP/calls.ruum.ruum-data-cluster" 2>/dev/null)"
 grep -qE '^RUUM_DBHOST_URL=postgres://ruum_dbhost:d+@data-rw\.ruum-data\.svc\.cluster\.local:5432/postgres\?sslmode=verify-full&sslrootcert=/data-ca/ca\.crt$' <<<"$s" && grep -qx 'RUUM_APP_DB_SSLMODE=verify-full' <<<"$s" && ok "both ways are verify-full" || bad "a connection without a checked certificate"
+grep -qF 'RUUM_DATA_SKIP_CLOSED=1' "$TMP/calls" && ok "the set-up leaves databases that the engine closed alone" || bad "the set-up opens closed databases while customers work"
 grep -qE 'd{40}|p{40}' "$TMP/calls" && bad "a password is in an argument of kubectl" || ok "no password is in an argument of kubectl"
 [[ "$OUT" != *dddddddd* && "$OUT" != *pppppppp* ]] && ok "no password is printed" || bad "a password is printed"
 for v in FAKE_NOT_READY FAKE_SETUP_FAILS FAKE_CHECK_FAILS FAKE_NO_BACKUP; do
@@ -203,7 +208,7 @@ case "$all" in
   *"ruum.env=preview"*) printf '%b' "${PREVIEW_PODS-preview-1\n}" ;;
   *"exec live-1"*"/state"*) echo "${LIVE_STATE:-{\"rows\":20,\"pseudonyms\":0,\"clear\":20,\"sslmode\":\"verify-full\",\"ca\":true\}}" ;;
   *"exec live-1"*"/delete"*) echo '{"rows":0,"pseudonyms":0,"clear":0,"sslmode":"verify-full","ca":true}' ;;
-  *"exec live-1"*"/isolation"*) jq -cn --arg o "${LEAK:-}" '[range(9) | {key: "thing \(.)", value: "refused"}] | from_entries | if $o != "" then .[$o] = "OPEN" else . end' ;;
+  *"exec live-1"*"/isolation"*) jq -cn --argjson n "$([[ "$all" == *other=d_* ]] && echo 9 || echo 8)" --argjson c "$([[ "$all" == *cluster=1* ]] && echo true || echo false)" --arg o "${LEAK:-}" '[range($n) | {key: "thing \(.)", value: "refused"}] | from_entries | if $c then .["Postgres without the pooler"] = "refused" else . end | if $o != "" then .[$o] = "OPEN" else . end' ;;
   *"exec live-1"*"/memory"*) echo "{\"query\":\"${MEMORY:-refused}\"}" ;;
   *"exec preview-1"*"/state"*) echo "${PREVIEW_STATE:-{\"rows\":20,\"pseudonyms\":20,\"clear\":0\}}" ;;
   *pg_postmaster_start_time*) if [[ -n "${RESTARTS:-}" ]]; then date +%N; else echo then; fi ;;
@@ -211,7 +216,7 @@ case "$all" in
   *"app=data-pooler"*) printf '10.244.2.2\n' ;;
   *pg_stat_activity*) echo d_00000000000000aa ;;
   *pg_database*) echo "${OTHER_DB-d_00000000000000bb}" ;;
-  *"service data-rw"*) printf 10.96.2.1 ;;
+  *"service data-rw"*) printf '%s' "${DATA_IP-10.96.2.1}" ;;
   *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
 esac
 EOF
@@ -229,7 +234,7 @@ APP=0190f0f0-0000-7000-8000-000000000002
 run data-app-check.sh --app "$APP"
 [[ $RC == 0 ]] && has "all checks passed" "the test app passes" || bad "the test app: $OUT"
 for v in "LIVE_PODS=" 'LIVE_PODS=live-1\nlive-2\n' 'LIVE_STATE={"error":"ECONNREFUSED"}' 'LIVE_STATE={"rows":20,"clear":20,"sslmode":"prefer","ca":false}' 'LIVE_STATE={"rows":20,"clear":0,"sslmode":"verify-full","ca":true}' \
-  "LEAK=the database postgres" "MEMORY=OPEN" "RESTARTS=1" "FROM=10.244.9.9" 'PREVIEW_STATE={"rows":20,"pseudonyms":19,"clear":1}' 'PREVIEW_STATE={"rows":0,"pseudonyms":0,"clear":0}'; do
+  "DATA_IP=" "LEAK=the database postgres" "MEMORY=OPEN" "RESTARTS=1" "FROM=10.244.9.9" 'PREVIEW_STATE={"rows":20,"pseudonyms":19,"clear":1}' 'PREVIEW_STATE={"rows":0,"pseudonyms":0,"clear":0}'; do
   run data-app-check.sh "$v" --app "$APP"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the test app's check fails with ${v:0:60}" || bad "the test app's check passes with $v: $OUT"
 done

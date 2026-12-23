@@ -36,7 +36,10 @@
 #   for any other role. PgBouncer asks it at every login (charts/platform/files/pgbouncer.ini).
 # - A restore point is marked with a comment on its database (the engine does it for new ones since
 #   card DATA-STG), so the engine opens a closed database only when it is one (backlog D5-13).
-# staging runs this same file (deploy/staging/k8s/apply-data.sh).
+# staging runs this same file (deploy/staging/k8s/apply-data.sh) while customers work, with
+# RUUM_DATA_SKIP_CLOSED=1: a closed database is then left alone. It is a restore point or a copy, made from a
+# database that has the rules already, or a live one that the engine drains at this moment: this
+# script would close it again after the engine opened it.
 set -euo pipefail
 
 # The volatile functions: revoked from PUBLIC, given to ruum_dbhost WITH GRANT OPTION. The list
@@ -169,6 +172,7 @@ psql -v ON_ERROR_STOP=1 -X -q -At --username "${POSTGRES_USER:-postgres}" --dbna
        WHERE datname NOT IN ('postgres', 'template0', 'template1') ORDER BY datname" |
 while IFS='|' read -r db open; do
   [[ -n $db ]] || continue
+  [[ $open == t || "${RUUM_DATA_SKIP_CLOSED:-}" != 1 ]] || continue
   qdb="$(printf '%s' "$db" | sed 's/"/""/g')"
   if [[ $open != t ]]; then
     psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \

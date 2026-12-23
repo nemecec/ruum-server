@@ -74,7 +74,7 @@ NAMES="select md5(string_agg(n, ',' order by n collate \"C\")) || ' ' || count(*
 # query given as text; format quotes the names.
 TABLES="select coalesce(md5(string_agg(t, ',' order by t collate \"C\")), 'empty') || ' ' || count(*) from (
   select format('%I.%I', n.nspname, c.relname) || ' ' || (xpath('/row/c/text()', query_to_xml(format(
-    'select max(n) || '':'' || md5(string_agg(h, '''' order by h)) c from (select md5(format(''%%s'', ruum_row)) h, count(*) over () n from %I.%I ruum_row order by 1 limit 5000) s',
+    'select coalesce(max(n), 0) || '':'' || coalesce(md5(string_agg(h, '''' order by h)), ''empty'') c from (select md5(format(''%%s'', ruum_row)) h, count(*) over () n from %I.%I ruum_row order by 1 limit 5000) s',
     n.nspname, c.relname), false, true, '')))[1]::text t
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_') s"
