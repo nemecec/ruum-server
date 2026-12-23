@@ -261,7 +261,6 @@ rollout undo deployment/NAME`). Then run the step again.
 | `STG_SPICEDB_PRESHARED_KEY` | SpiceDB restarts right before ruum-server; permission checks fail in between |
 | `STG_GATEWAY_TOKEN_KEY`, `STG_RUUM_WORKLOAD_TOKEN_KEY` | rotated with an overlap (card RT-SEC) |
 | Registry passwords (`STG_REGISTRY_*`) | delete the Secret `ruum-registry/ruum-registry-auth` first. The pull password is also in the nodes' Talos configuration: run `up.sh --apply` too |
-| `STG_NATS_RUUM_PASSWORD` | not restarted by the step, and nothing uses NATS yet: `tool.sh kubectl -n nats rollout restart statefulset/nats` |
 | Google, Microsoft | `ops/zitadel-bootstrap.sh apply` (through `up.sh --apply`); a refused update stops it |
 | **Never**: `STG_RUUM_LOCAL_KEK`, `STG_ZITADEL_MASTERKEY`, `STG_RCLONE_CRYPT_PASSWORD`, `STG_RCLONE_CRYPT_SALT` | what they encrypt becomes unreadable |
 

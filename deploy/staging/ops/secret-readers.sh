@@ -14,7 +14,7 @@
 # restarts again at the next run. No record (the first run with this file): one restart.
 # A Secret that Helm manages is left out: the chart that owns it rolls its own pods.
 # A Deployment that names no Secret (ruum-runtime-api today: public keys in a ConfigMap) needs no
-# record. NATS is not in the list: it is a StatefulSet, and nothing uses it yet (README).
+# record.
 
 RUUM_READ_SECRETS=ruum.space/read-secrets
 # namespace/deployment, in the order of the restarts: SpiceDB right before ruum-server, so a new
