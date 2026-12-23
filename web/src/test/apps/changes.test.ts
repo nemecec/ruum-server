@@ -73,11 +73,16 @@ describe('deploymentChanges (resolved targets)', () => {
 describe('deploymentChanges (runtime, card APP-2)', () => {
   it('says when a version from another folder runs on another runtime', () => {
     const next = dep({ manifest: { runtime: 'node22', bindings: { garden: { node: '../garden.db', role: 'edit' } } } })
-    expect(deploymentChanges(next, dep({ environment: 'live' }))).toEqual([{ sign: 'changed', warn: true, kind: 'runtime', from: 'static', to: 'node22' }])
+    expect(deploymentChanges(next, dep({ environment: 'live' }))).toEqual([
+      { sign: 'changed', warn: true, kind: 'runtime', from: 'static', to: 'node22' },
+      // A server without an allow list reaches every address (card PUBLISH-2).
+      { sign: 'changed', warn: true, kind: 'egress.any' },
+    ])
   })
 
   it('says nothing about the runtime before the first publish', () => {
-    expect(deploymentChanges(dep({ manifest: { runtime: 'node22' }, bindings: [] }), null)).toEqual([])
+    // Only the line about its internet access (card PUBLISH-2).
+    expect(deploymentChanges(dep({ manifest: { runtime: 'node22' }, bindings: [] }), null)).toEqual([{ sign: 'added', warn: true, kind: 'egress.any' }])
   })
 })
 
@@ -89,8 +94,14 @@ describe('deploymentChanges (internet addresses and scheduled jobs, card PUBLISH
   it('shows both at the first publish', () => {
     expect(deploymentChanges(server({ egress: { allow: ['b.example', 'a.example'] }, jobs: { nightly } }), null)).toEqual([
       { sign: 'added', warn: false, kind: 'egress.only', hosts: ['a.example', 'b.example'] },
-      { sign: 'added', kind: 'job.new', job: 'nightly', schedule: '0 3 * * *', path: '/tasks/clean' },
+      { sign: 'added', kind: 'job.new', job: 'nightly', schedule: '0 3 * * *', path: '/tasks/clean', seconds: 60 },
     ])
+  })
+
+  it('shows a server that may reach every address, at the first publish and after a site without a server', () => {
+    expect(egressAndJobChanges(server({}), null)).toEqual([{ sign: 'added', warn: true, kind: 'egress.any' }])
+    const site = dep({ manifest: { runtime: 'static' }, bindings: [] })
+    expect(egressAndJobChanges(server({}), site)).toEqual([{ sign: 'changed', warn: true, kind: 'egress.any' }])
   })
 
   it('shows another list, no address and no limit any more, and says nothing for the same list', () => {
@@ -113,10 +124,16 @@ describe('deploymentChanges (internet addresses and scheduled jobs, card PUBLISH
     const live = server({ jobs: { nightly, weekly: nightly } })
     expect(egressAndJobChanges(live, live)).toEqual([])
     expect(egressAndJobChanges(server({ jobs: { nightly: { ...nightly, schedule: '0 4 * * *' } } }), live)).toEqual([
-      { sign: 'changed', kind: 'job.changed', job: 'nightly', schedule: '0 4 * * *', path: '/tasks/clean' },
+      { sign: 'changed', kind: 'job.changed', job: 'nightly', schedule: '0 4 * * *', path: '/tasks/clean', seconds: 60 },
       { sign: 'removed', kind: 'job.removed', job: 'weekly' },
     ])
     expect(egressAndJobChanges(server({ jobs: { nightly: { ...nightly, path: '/x' }, weekly: nightly } }), live)).toHaveLength(1)
+    // The time limit counts too; without one it is 60 seconds.
+    const limit = (timeout_seconds: number) => server({ jobs: { nightly: { ...nightly, timeout_seconds }, weekly: nightly } })
+    expect(egressAndJobChanges(limit(60), live)).toEqual([])
+    expect(egressAndJobChanges(limit(900), live)).toEqual([
+      { sign: 'changed', kind: 'job.changed', job: 'nightly', schedule: '0 3 * * *', path: '/tasks/clean', seconds: 900 },
+    ])
   })
 
   it('does not know without a parsed app.yaml', () => {

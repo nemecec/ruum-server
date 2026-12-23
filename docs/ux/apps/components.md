@@ -138,7 +138,8 @@ icon and words (never a colour alone): added (+), removed (−, warning style), 
 - Secrets: "*STRIPE_KEY* has no value yet." (danger).
 - Internet addresses: "Can reach only these internet addresses: *api.example.com*" / "Can reach
   every internet address" (warning style).
-- Scheduled jobs: "New scheduled job *nightly*: calls *path* on the schedule *cron* (cron, UTC)" /
+- Scheduled jobs: "New scheduled job *nightly*: calls *path* on the schedule *cron* (cron, UTC), for at most
+  *60 seconds*" /
   "No longer runs the scheduled job *nightly*".
 - Nothing: "Nothing changes in access, roles or tables. Only the code is new."
 

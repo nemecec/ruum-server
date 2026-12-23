@@ -128,7 +128,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
     expect(await within(d).findByText('Can reach only these internet addresses: api.example.com')).toBeInTheDocument()
-    expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC)')).toBeInTheDocument()
+    expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
     expect(within(d).getByRole('button', { name: 'Approve' })).toBeEnabled()
   })

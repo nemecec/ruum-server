@@ -29,7 +29,7 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'runtime'; from: string; to: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'egress.only'; hosts: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'egress.any' | 'egress.none' }
-  | { sign: ChangeSign; warn?: boolean; kind: 'job.new' | 'job.changed'; job: string; schedule: string; path: string }
+  | { sign: ChangeSign; warn?: boolean; kind: 'job.new' | 'job.changed'; job: string; schedule: string; path: string; seconds: number }
   | { sign: ChangeSign; warn?: boolean; kind: 'job.removed'; job: string }
 
 type Obj = Record<string, unknown>
@@ -108,10 +108,19 @@ export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null
   return out
 }
 
-/** The hosts of `egress.allow`, sorted; `null` when every host is allowed, or for a site without a server. */
-function allowedHosts(m: Obj): string[] | null {
-  const allow = m.runtime !== 'static' && isObj(m.egress) ? m.egress.allow : undefined
-  return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : null
+/**
+ * Where the server of `m` may connect: the hosts of `egress.allow` (sorted), or `'any'` without that
+ * list. `null` for a site without a server, or without a version.
+ */
+function serverReach(m: Obj | null): string[] | 'any' | null {
+  if (!m || m.runtime === 'static') return null
+  const allow = isObj(m.egress) ? m.egress.allow : undefined
+  return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : 'any'
+}
+
+/** The time limit of one run of a job, in seconds (`DEFAULT_TIMEOUT` of the core's jobs when app.yaml has none). */
+function jobSeconds(spec: Obj): number {
+  return typeof spec.timeout_seconds === 'number' ? spec.timeout_seconds : 60
 }
 
 /**
@@ -126,20 +135,21 @@ export function egressAndJobChanges(next: Deployment, live: Deployment | null): 
   const before = (live?.manifest ?? {}) as Obj
   const out: Change[] = []
 
-  const hosts = allowedHosts(now)
-  const oldHosts = allowedHosts(before)
-  if (hosts && !same(hosts, oldHosts)) {
+  const reach = serverReach(now)
+  const oldReach = serverReach(live ? before : null)
+  if (reach && !same(reach, oldReach)) {
     const sign = live ? 'changed' : 'added'
-    out.push(hosts.length ? { sign, warn: oldHosts !== null, kind: 'egress.only', hosts } : { sign, kind: 'egress.none' })
+    if (reach === 'any') out.push({ sign, warn: true, kind: 'egress.any' })
+    else if (reach.length) out.push({ sign, warn: Array.isArray(oldReach), kind: 'egress.only', hosts: reach })
+    else out.push({ sign, kind: 'egress.none' })
   }
-  if (!hosts && oldHosts && now.runtime !== 'static') out.push({ sign: 'changed', warn: true, kind: 'egress.any' })
 
   const oldJobs = new Map(entries(before.jobs))
   const newJobs = new Map(entries(now.jobs))
   for (const [job, spec] of newJobs) {
     const old = oldJobs.get(job)
-    if (old && old.schedule === spec.schedule && old.path === spec.path) continue
-    out.push({ sign: old ? 'changed' : 'added', kind: old ? 'job.changed' : 'job.new', job, schedule: String(spec.schedule), path: String(spec.path) })
+    if (old && old.schedule === spec.schedule && old.path === spec.path && jobSeconds(old) === jobSeconds(spec)) continue
+    out.push({ sign: old ? 'changed' : 'added', kind: old ? 'job.changed' : 'job.new', job, schedule: String(spec.schedule), path: String(spec.path), seconds: jobSeconds(spec) })
   }
   for (const job of oldJobs.keys()) if (!newJobs.has(job)) out.push({ sign: 'removed', kind: 'job.removed', job })
   return out
