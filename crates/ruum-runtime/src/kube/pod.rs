@@ -870,49 +870,6 @@ pub(crate) enum PodView {
     Terminating,
 }
 
-/// Whether the cluster ends the pod: it is being deleted, the kubelet evicted it, or a
-/// disruption (a node drain, a preemption, a taint, the pod garbage collector) targets it.
-fn removed_by_the_cluster(pod: &Value) -> bool {
-    pod.pointer("/metadata/deletionTimestamp").is_some()
-        || pod.pointer("/status/reason").and_then(Value::as_str) == Some("Evicted")
-        || disruption_of(pod).is_some()
-}
-
-/// The condition of a disruption that targets the pod.
-fn disruption_of(pod: &Value) -> Option<&Value> {
-    pod.pointer("/status/conditions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|c| {
-            c.get("type").and_then(Value::as_str) == Some("DisruptionTarget")
-                && c.get("status").and_then(Value::as_str) == Some("True")
-        })
-}
-
-/// Whether the container had ended before the cluster began to end the pod: then its end is its
-/// own, also when the pod goes later (a finished job, a crash before a drain). The deletion was
-/// asked for `deletionGracePeriodSeconds` before `deletionTimestamp`; a disruption began with its
-/// condition. The first of both counts. `false` when the times do not say so.
-fn ended_before_its_removal(pod: &Value, terminated: &Value) -> bool {
-    let at = |v: Option<&Value>| {
-        v.and_then(Value::as_str).and_then(|s| {
-            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-        })
-    };
-    let grace = pod
-        .pointer("/metadata/deletionGracePeriodSeconds")
-        .and_then(Value::as_i64);
-    let deletion = at(pod.pointer("/metadata/deletionTimestamp"))
-        .zip(grace)
-        .map(|(deleted, grace)| deleted - time::Duration::seconds(grace));
-    let disruption = disruption_of(pod).and_then(|c| at(c.get("lastTransitionTime")));
-    let began = deletion.into_iter().chain(disruption).min();
-    match (at(terminated.get("finishedAt")), began) {
-        (Some(finished), Some(began)) => finished < began,
-        _ => false,
-    }
-}
-
 pub(crate) fn view(pod: &Value) -> PodView {
     let phase = pod
         .pointer("/status/phase")
@@ -933,20 +890,12 @@ pub(crate) fn view(pod: &Value) -> PodView {
         if reason == "OOMKilled" {
             return PodView::Ended(ExitStatus::of(ExitReason::OutOfMemory));
         }
-        // The cluster ended it, whatever code the container gave on its `SIGTERM` (W3C-F3): no
-        // crash of the app, so no automatic rollback.
-        if removed_by_the_cluster(pod) && !ended_before_its_removal(pod, t) {
-            return PodView::Ended(ExitStatus::of(ExitReason::Killed));
-        }
         return match t.get("exitCode").and_then(Value::as_i64) {
             Some(code) => PodView::Ended(ExitStatus::completed(code as i32)),
             None => PodView::Ended(ExitStatus::of(ExitReason::Killed)),
         };
     }
     match phase {
-        "Succeeded" if removed_by_the_cluster(pod) => {
-            return PodView::Ended(ExitStatus::of(ExitReason::Killed));
-        }
         "Succeeded" => return PodView::Ended(ExitStatus::completed(0)),
         "Failed" => return PodView::Ended(ExitStatus::of(ExitReason::Killed)),
         _ => {}
@@ -1031,81 +980,6 @@ mod tests {
             ] },
         });
         assert_eq!(view(&pod), PodView::Terminating);
-    }
-
-    /// W3C-F3 (card W-3p): a pod that the cluster removes ended by the cluster's doing, with any
-    /// exit code; without such a mark the code is the app's own.
-    #[test]
-    fn a_pod_that_the_cluster_removes_is_killed_with_any_code() {
-        let pod = |meta: Value, status: Value, reason: &str, code: i64| {
-            let mut p = json!({
-                "metadata": meta,
-                "status": { "phase": "Failed", "containerStatuses": [{ "name": CONTAINER,
-                    "state": { "terminated": { "exitCode": code, "reason": reason,
-                        "finishedAt": "2026-12-22T10:00:10Z" } } }] },
-            });
-            for (k, v) in status.as_object().unwrap() {
-                p["status"][k] = v.clone();
-            }
-            p
-        };
-        let ended = |p: &Value| match view(p) {
-            PodView::Ended(e) => e,
-            other => panic!("{other:?}"),
-        };
-        // Asked at 10:00:05 with 30 s of grace.
-        let deleted = json!({ "deletionTimestamp": "2026-12-22T10:00:35Z",
-            "deletionGracePeriodSeconds": 30 });
-        let disrupted = json!({ "conditions": [
-            { "type": "Ready", "status": "False" },
-            { "type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI" },
-        ] });
-        for code in [0, 1, 137, 143] {
-            for (meta, status) in [
-                (deleted.clone(), json!({})),
-                (json!({}), json!({ "reason": "Evicted" })),
-                (json!({}), disrupted.clone()),
-            ] {
-                let p = pod(meta, status, "Error", code);
-                assert_eq!(ended(&p), ExitStatus::of(ExitReason::Killed), "{p}");
-            }
-            // The app's own end.
-            let own = pod(json!({}), json!({}), "Error", code);
-            assert_eq!(ended(&own), ExitStatus::completed(code as i32));
-            let off = pod(
-                json!({}),
-                json!({ "conditions": [{ "type": "DisruptionTarget", "status": "False" }] }),
-                "Error",
-                code,
-            );
-            assert_eq!(ended(&off), ExitStatus::completed(code as i32));
-            // It had ended before the deletion was asked for: still its own end.
-            let before = pod(
-                json!({ "deletionTimestamp": "2026-12-22T10:05:00Z",
-                    "deletionGracePeriodSeconds": 30 }),
-                json!({}),
-                "Error",
-                code,
-            );
-            assert_eq!(ended(&before), ExitStatus::completed(code as i32));
-            // The same with a disruption: its condition says when it began.
-            for (began, want) in [
-                ("2026-12-22T10:00:05Z", ExitStatus::of(ExitReason::Killed)),
-                ("2026-12-22T10:05:00Z", ExitStatus::completed(code as i32)),
-            ] {
-                let p = pod(
-                    json!({}),
-                    json!({ "reason": "Evicted", "conditions": [{ "type": "DisruptionTarget",
-                        "status": "True", "lastTransitionTime": began }] }),
-                    "Error",
-                    code,
-                );
-                assert_eq!(ended(&p), want, "{p}");
-            }
-        }
-        // Memory stays the app's, also on a pod that goes.
-        let oom = pod(deleted, json!({}), "OOMKilled", 137);
-        assert_eq!(ended(&oom), ExitStatus::of(ExitReason::OutOfMemory));
     }
 
     #[test]

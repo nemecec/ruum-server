@@ -548,8 +548,10 @@ impl SandboxHold {
 
     /// Whether the platform took the instance at `url` away (card PUBLISH-2, RELIABILITY-6),
     /// after that address took no connection: the core says so, or names no instance or another
-    /// one. An instance that is still there but does not listen, one that the app ended itself,
-    /// and no answer by `deadline` are not: they count as before.
+    /// one. An instance that is still there but does not listen, one that the app ended itself and
+    /// that waits for its restart (`crashed`), and no answer by `deadline` are not: they count as
+    /// before. A crash that the core replaced already is counted by the watcher itself, from the
+    /// record of the crash (card SANDBOX-2).
     pub async fn taken_away(
         &self,
         q: &UpstreamQuery,

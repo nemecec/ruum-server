@@ -752,7 +752,7 @@ version run in a task of their own, so a closed tab or the request limit of the 
 seconds, `408`) ends only the wait for the answer. A server that shuts down waits for these tasks
 and for the stages of previews within its grace time. For a server that stops anyway, a release
 writes a record under the live switch before it changes the live side (`app_release_runs`,
-migration 0054) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
+migration 0072) and deletes it at its end. The preview sweeper (every 5 minutes, and at the
 start of a server) takes the live switch of each app with a record. When it gets the switch, no
 release runs, so the release was cut off. Then the sweeper does this:
 
@@ -836,12 +836,11 @@ internal route; a visitor is a person the workspace admitted or a partner key, a
 visitors and signed-in outsiders together are one visitor; a request with a body never counts a
 gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
-`TimedOut`) and failed health checks. A pod that the cluster removes (a deletion, an eviction, a
-node drain) reads as `Killed` with any exit code, unless its container ended before that began.
+`TimedOut`; "Restart after an end" says which end is whose) and failed health checks.
 The `502` page of an instance that the platform stopped, or could not start, wake or read, is not
 counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request with a body that finds
-no instance at a remembered address is counted only when the core still names that address or says
-that the app ended itself. The `5xx` rule needs at least 5 visitors with a server error,
+no instance at a remembered address is counted only when the core still names that address or
+answers `crashed`. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
 crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the
