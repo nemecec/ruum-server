@@ -418,6 +418,24 @@ pub struct PublishAuth<'a> {
     pub allowed_new: &'a HashSet<String>,
     /// A person's publish: `manage` on the database, checked again before anything runs.
     pub require_manage: bool,
+    /// Asked before each migration and before a failed batch is restored (card PUBLISH-2).
+    pub guard: Option<&'a dyn PublishGuard>,
+}
+
+/// Whether a publish may still act on its live databases. When another server took it over, the live
+/// app goes on writing, so no further migration runs and a failed batch is not restored.
+#[async_trait::async_trait]
+pub trait PublishGuard: Send + Sync + std::fmt::Debug {
+    async fn holds(&self) -> bool;
+}
+
+impl PublishAuth<'_> {
+    async fn holds(&self) -> bool {
+        match self.guard {
+            Some(g) => g.holds().await,
+            None => true,
+        }
+    }
 }
 
 /// What a publish's run left behind for its caller ([`DatabaseService::run_publish_batch`]).
@@ -1255,6 +1273,11 @@ impl DatabaseService {
                     ErrorCode::StatementTimeout,
                     "the migrations of the publish ran past their time budget",
                 ))
+            } else if !auth.holds().await {
+                Err(Error::api(
+                    ErrorCode::Conflict,
+                    "another server took this publish over",
+                ))
             } else {
                 self.run_one_locked(
                     &run,
@@ -1284,8 +1307,8 @@ impl DatabaseService {
                             undo.push(id);
                         }
                     }
-                    let restore = if !applied_ids.is_empty() || trace.touched == EngineTouch::Maybe
-                    {
+                    let changed = !applied_ids.is_empty() || trace.touched == EngineTouch::Maybe;
+                    let restore = if changed && auth.holds().await {
                         let r = self
                             .restore_after_failed_publish(
                                 ctx,

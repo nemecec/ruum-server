@@ -31,7 +31,7 @@
 //! the writes of a release (its grants, its revocations and the switch itself) check in their
 //! own transaction that the record is still theirs ([`RunFence`]). A newer release takes the older
 //! records of its app the same way. Role flags, secret options and migrations are not in a
-//! transaction with the record. So a release checks it before each database, and one that
+//! transaction with the record. So a release checks it before each migration ([`RunGuard`]), and one that
 //! lost its record restores no database and repairs nothing: it leaves a new record, and the
 //! sweeper puts the app right after the last write.
 //!
@@ -205,6 +205,67 @@ impl Drop for PreviewLease {
     }
 }
 
+/// Tells a release whether its record is still its own, for the steps that cannot check it in their
+/// own transaction. Once it is not, or nobody can tell, the answer stays no: the release then
+/// changes nothing more and leaves the record to the sweeper.
+pub(crate) struct RunGuard {
+    store: Arc<dyn AppStore>,
+    tenant: TenantId,
+    pub(super) run: RunFence,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for RunGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunGuard").field("run", &self.run).finish()
+    }
+}
+
+impl RunGuard {
+    pub(super) fn new(store: Arc<dyn AppStore>, tenant: TenantId, run: RunFence) -> Self {
+        Self {
+            store,
+            tenant,
+            run,
+            lost: Default::default(),
+        }
+    }
+
+    pub(super) async fn holds(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        const TRIES: u32 = 3;
+        if self.lost.load(SeqCst) {
+            return false;
+        }
+        for attempt in 1..=TRIES {
+            match self
+                .store
+                .release_run(self.tenant, self.run.deployment)
+                .await
+            {
+                Ok(Some(r)) if r.fence() == self.run => return true,
+                Ok(_) => break,
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", tenant = %self.tenant, deployment = %self.run.deployment, error = %e, attempt,
+                        "a release could not read its record");
+                    if attempt < TRIES {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+        self.lost.store(true, SeqCst);
+        false
+    }
+}
+
+#[async_trait]
+impl crate::databases::migrations::PublishGuard for RunGuard {
+    async fn holds(&self) -> bool {
+        RunGuard::holds(self).await
+    }
+}
+
 impl AppService {
     /// The times of the leases of previews (the tests set shorter ones).
     pub(super) fn lease_times(&self) -> LeaseTimes {
@@ -328,7 +389,18 @@ impl AppService {
                 continue;
             }
             match store.end_release_run(tenant, app, Some(run.fence())).await {
-                Ok(_) => done += 1,
+                Ok(true) => done += 1,
+                // Another sweep took the record meanwhile (this one lost its switch), so the last
+                // write of role flags may be this one's, for a version that is not live any more.
+                Ok(false) => {
+                    self.leave_to_the_sweeper(
+                        &app_ctx(tenant, app),
+                        app,
+                        Uuid::now_v7(),
+                        Vec::new(),
+                    )
+                    .await;
+                }
                 Err(e) => tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
                     "could not end the record of a repaired release; the next round tries again"),
             }
@@ -349,13 +421,6 @@ impl AppService {
         self.follow_live_secrets(&app_ctx(tenant, app), app, &live.manifest, true)
             .await?;
         self.give_back_live_grants(run).await
-    }
-
-    /// Whether the record of a release is still its own. An error counts as an answer that nobody
-    /// has: the caller then changes nothing and leaves the record to the sweeper.
-    pub(super) async fn owns_release_run(&self, tenant: TenantId, run: RunFence) -> Result<bool> {
-        let row = self.deps.store.release_run(tenant, run.deployment).await?;
-        Ok(row.is_some_and(|r| r.fence() == run))
     }
 
     /// The end of a release that lost its record while it ran: another server took it over, or the
@@ -595,7 +660,7 @@ pub trait CutReleaseNotice: Send + Sync {
 }
 
 /// The server's [`CutReleaseNotice`]: an issue in the app's monitoring folder with the app as
-/// actor, once per release and kind (its fingerprint). It holds a copy of the services as
+/// actor, once per release and content (its fingerprint). It holds a copy of the services as
 /// [`super::super::image_heal::IssueNotice`] does; set it once they are complete.
 pub struct CutReleaseIssues {
     services: crate::Services,
@@ -618,15 +683,18 @@ fn ran_for(migrations: &serde_json::Value, m: &RunMigration) -> bool {
 }
 
 /// The fingerprint of the issue of a cut release: prefix `c` (not one of `0`, `a`, `d`, `e`, `f`,
-/// the other issues of the platform), 32 lower-case hex characters.
+/// the other issues of the platform), 32 lower-case hex characters. Another list of migrations is
+/// another issue: a release that lost its record can finish one more after the first issue.
 fn cut_fingerprint(deployment: Uuid, what: &CutRelease) -> String {
     let kind = match what {
-        CutRelease::Migrations(_) => "migrations",
-        CutRelease::AccessMissing(_) => "access",
-        CutRelease::NotRepaired => "not_repaired",
+        CutRelease::Migrations(left) => left.iter().fold("migrations".to_string(), |k, m| {
+            format!("{k}\0{}\0{}", m.database_id, m.name)
+        }),
+        CutRelease::AccessMissing(_) => "access".into(),
+        CutRelease::NotRepaired => "not_repaired".into(),
     };
     let digest =
-        blake3::hash(format!("ruum.cut_release.v1\0{kind}\0{deployment}").as_bytes()).to_hex();
+        blake3::hash(format!("ruum.cut_release.v1\0{deployment}\0{kind}").as_bytes()).to_hex();
     format!("c{}", &digest.as_str()[..31])
 }
 

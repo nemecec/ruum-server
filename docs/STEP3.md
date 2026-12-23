@@ -764,7 +764,7 @@ release runs, so the release was cut off. Then the sweeper does this:
   names, never on what a path of `app.yaml` names by then.
 - It never undoes a migration that the cut release committed. When the release did not go live, an
   issue of the app names the migrations that ran or may have run (severity `critical`, one per
-  release). It leaves out the ones that the version which is live by then has too. A later publish
+  release and list). It leaves out the ones that the version which is live by then has too. A later publish
   does not delete the record, so it does not hide the issue.
 
 A release that fails (and is not cut off) gives back the live grants that it ended in the same way,
@@ -784,7 +784,7 @@ grants, the revocations and the switch of a release check in their own transacti
 still theirs, and a newer release takes the older records of its app. A release that lost its switch then
 writes nothing more after a sweep, a newer release or the trash (`409`). Migrations, role flags and
 secret options are not in one transaction with the record. So a release looks at the record before each
-database, and one that lost it restores no database (the live app went on writing) and repairs nothing:
+migration and before each restore, and one that lost it restores no database (the live app went on writing) and repairs nothing:
 it leaves a new record, and the sweeper puts the app right.
 
 The stages of a preview run under a lease (`app_deployments.run_lease_until`, 10 minutes, renewed every

@@ -112,8 +112,9 @@ use super::super::AppService;
 use super::super::approvals::{ApprovedMigrations, ClassItem, confirmed_by_publisher};
 use super::super::archive::{self, Limits, Unpacked};
 use super::super::bindings::{Resolved, ResolvedKind};
-use super::super::store::{BindingKind, BindingRow, DeploymentRow, RunFence, release_run_lost};
+use super::super::store::{BindingKind, BindingRow, DeploymentRow, release_run_lost};
 use super::normal_archive_path;
+use super::runs::RunGuard;
 use super::stages::StageError;
 use crate::actor::Context;
 use crate::authz::{self, Role};
@@ -1146,7 +1147,7 @@ impl AppService {
         &self,
         ctx: &Context,
         app: NodeId,
-        run: RunFence,
+        guard: &RunGuard,
         resolved: &[Resolved],
         migrations: &[PlannedMigration],
         approved: Option<&ApprovedMigrations>,
@@ -1157,7 +1158,7 @@ impl AppService {
             return Ok(LiveMigrationsRun::default());
         }
         let is_user = ctx.actor.is_user();
-        let deployment = run.deployment;
+        let deployment = guard.run.deployment;
         let targets = self
             .live_migration_targets(ctx, migrations, resolved)
             .await
@@ -1180,7 +1181,7 @@ impl AppService {
         for (live_db, list) in targets {
             // Another server may have taken this release over since the last batch (card
             // PUBLISH-2): it told about the migrations that ran by then.
-            if !self.owns_release_run(ctx.tenant, run).await? {
+            if !guard.holds().await {
                 return Err(release_run_lost());
             }
             let batch: Vec<PublishMigration> = list
@@ -1207,6 +1208,7 @@ impl AppService {
             let auth = PublishAuth {
                 allowed_new: allowed.get(&live_db.node_id).unwrap_or(&none),
                 require_manage: is_user,
+                guard: Some(guard),
             };
             let batch_res = db_bindings
                 .databases
@@ -1247,9 +1249,9 @@ impl AppService {
                     }
                 }
                 Err(batch_err) => {
-                    // A database that finished before is not restored any more once another server
-                    // took over: the live app goes on writing to it.
-                    if !rollbacks.is_empty() && !self.owns_release_run(ctx.tenant, run).await? {
+                    // No database is restored any more once another server took over: the live app
+                    // goes on writing to it.
+                    if !guard.holds().await {
                         return Err(release_run_lost());
                     }
                     // The failing database first (its batch restored itself), then the

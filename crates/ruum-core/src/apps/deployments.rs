@@ -1517,6 +1517,7 @@ impl AppService {
         let id = Uuid::now_v7();
         // Every write of this release to the live side needs its record (card PUBLISH-2).
         let run = store::RunFence::of_release(id);
+        let guard = runs::RunGuard::new(self.deps.store.clone(), ctx.tenant, run);
         // The new live deployment serves the same files: a copy of the index. The old live
         // deployment keeps serving until the store switches.
         // Under the tenant's site lock (shared): the garbage collection never deletes a file
@@ -1757,7 +1758,7 @@ impl AppService {
                     .run_live_migrations(
                         ctx,
                         app.node_id,
-                        run,
+                        &guard,
                         &planned,
                         &planned_migrations,
                         decided,
@@ -1869,7 +1870,7 @@ impl AppService {
                 // the sweeper gives nothing back for it now.
                 if synced.is_ok() {
                     self.end_release_run(ctx, app.node_id, run).await;
-                } else if let Ok(false) = self.owns_release_run(ctx.tenant, run).await {
+                } else if !guard.holds().await {
                     self.leave_to_the_sweeper(ctx, app.node_id, Uuid::now_v7(), Vec::new())
                         .await;
                 }
@@ -1915,18 +1916,17 @@ impl AppService {
                 // app serves and writes since, so no database goes back and nothing is repaired
                 // here. Also when nobody can tell: then the record is still there.
                 let recorded = begun.is_some();
-                if let Some(migrations) = begun {
-                    let mine = self.owns_release_run(ctx.tenant, run).await;
-                    if !matches!(mine, Ok(true)) {
-                        self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
-                            .await;
-                        if index.is_some()
-                            && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
-                        {
-                            tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
-                        }
-                        return Err(e);
+                if let Some(migrations) = begun
+                    && !guard.holds().await
+                {
+                    self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
+                        .await;
+                    if index.is_some()
+                        && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
+                    {
+                        tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
                     }
+                    return Err(e);
                 }
                 // Restore the live databases whose migrations ran before this release failed
                 // (the hooks, the release write): the answer tells how (`details.rollback`).

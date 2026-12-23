@@ -1610,6 +1610,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &none,
                     require_manage: false,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1631,6 +1632,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &none,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1672,6 +1674,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1736,6 +1739,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1776,6 +1780,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -1809,6 +1814,7 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 PublishAuth {
                     allowed_new: &allowed,
                     require_manage: true,
+                    guard: None,
                 },
                 publish,
                 deadline,
@@ -3422,6 +3428,101 @@ async fn migrations_of_a_cut_release_open_one_issue() {
     assert!(!body.contains("0002_beds"), "{body}");
     assert!(body.contains(&cut.to_string()), "{body}");
     assert_eq!(w.tables(live_db).await, ["plants"], "nothing is undone");
+    // The release still ran and finished its second migration after that issue (Kimi r8, 3).
+    w.s.databases
+        .apply_migration(
+            &w.a(),
+            live_db,
+            crate::databases::migrations::ApplyMigration {
+                name: "0002_beds".into(),
+                up: BEDS.into(),
+                approval_id: None,
+                data_classes: None,
+                dry_run: None,
+            },
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    let open = issues().await;
+    assert_eq!(open.len(), 2);
+    let mut told = false;
+    for i in open {
+        let got = w.s.issues.get(&w.s, &w.a(), i.node.id).await.unwrap();
+        told |= got.content.body.contains("0002_beds");
+    }
+    assert!(told, "the second migration was not told");
+}
+
+/// Card PUBLISH-2 (Kimi r8, 1): another server takes a publish over while its batch runs. No further
+/// migration runs, and a batch that fails then is not restored.
+#[tokio::test]
+async fn a_batch_of_a_publish_that_was_taken_over_stops_and_restores_nothing() {
+    use crate::databases::migrations::{PublishAuth, PublishGuard, PublishMigration, PublishOf};
+    /// The answers, last one first; `true` when there are none left.
+    #[derive(Debug)]
+    struct Answers(std::sync::Mutex<Vec<bool>>);
+    #[async_trait::async_trait]
+    impl PublishGuard for Answers {
+        async fn holds(&self) -> bool {
+            self.0.lock().unwrap().pop().unwrap_or(true)
+        }
+    }
+    let second_ran = "0002_beds";
+    for (answers, tables, ran, restored) in [
+        // Before the second migration.
+        (vec![false, false, true], vec!["plants"], false, false),
+        // The second one fails, and then the publish is not its own any more.
+        (vec![false, true, true], vec!["plants"], true, false),
+        // Control: the batch goes back.
+        (vec![], vec![], true, true),
+    ] {
+        let w = world().await;
+        let live = w.database(w.data, "Shop").await;
+        let store = &w.s.databases.deps().store;
+        let row = store.get(w.team.id, live).await.unwrap().unwrap();
+        let batch =
+            [("0001_plants", PLANTS), (second_ran, FAILS)].map(|(name, up)| PublishMigration {
+                name: name.into(),
+                up: up.into(),
+                data_classes: Default::default(),
+            });
+        let names = batch.iter().map(|m| m.name.clone()).collect();
+        let guard = Answers(std::sync::Mutex::new(answers));
+        let e =
+            w.s.databases
+                .run_publish_batch(
+                    &w.a(),
+                    &row,
+                    &batch,
+                    false,
+                    true,
+                    None,
+                    PublishAuth {
+                        allowed_new: &names,
+                        require_manage: true,
+                        guard: Some(&guard),
+                    },
+                    PublishOf {
+                        app_id: live,
+                        deployment_id: Uuid::now_v7(),
+                    },
+                    std::time::Instant::now() + Duration::from_secs(60),
+                )
+                .await
+                .unwrap_err();
+        assert_eq!(e.index, 1);
+        assert_eq!(w.tables(live).await, tables);
+        let tried = w
+            .migrations(live)
+            .await
+            .iter()
+            .any(|m| m.name == second_ran);
+        assert_eq!(tried, ran);
+        assert_eq!(e.restore.is_some_and(|r| r.restored()), restored);
+    }
 }
 
 /// Card PUBLISH-2 (review, 2; Kimi r5, 2): a release was cut off after its migration, and before
