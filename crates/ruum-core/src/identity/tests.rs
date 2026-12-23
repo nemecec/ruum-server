@@ -220,6 +220,11 @@ impl NodeStore for Roots {
 
 /// The in-memory area, with a node store that knows the tenant roots.
 pub(crate) fn memory() -> Area {
+    memory_with_area().0
+}
+
+/// [`memory`] and the state behind it.
+pub(crate) fn memory_with_area() -> (Area, Arc<memory::MemoryArea>) {
     let roots = Arc::new(Roots::default());
     let mailer = Arc::new(MemoryMailer::default());
     let tokens: Arc<dyn TokenIssuer> = Arc::new(memory::MemoryTokenIssuer::default());
@@ -237,17 +242,18 @@ pub(crate) fn memory() -> Area {
         audit: Some(audit.clone()),
         ..memory::MemoryDeps::default()
     }));
-    Area {
+    let stores = Area {
         tenants: Arc::new(crate::tenants::memory::MemoryTenantStore::new(area.clone())),
         identity: Arc::new(memory::MemoryIdentityStore::new(area.clone())),
         agents: Arc::new(crate::agents::memory::MemoryAgentStore::new(area.clone())),
-        oauth: Arc::new(crate::agents::oauth::MemoryOAuthServer::new(area)),
+        oauth: Arc::new(crate::agents::oauth::MemoryOAuthServer::new(area.clone())),
         tokens,
         mailer,
         audit,
         pool: None,
         authz: Some(authz),
-    }
+    };
+    (stores, area)
 }
 
 /// The Postgres area on a test database.
@@ -1188,6 +1194,73 @@ mod idempotency_tests {
                 assert_eq!(v["error"]["code"], "conflict", "{label}");
             }
         }
+    }
+
+    /// The step before a rollback within a day (docs/STEP3.md, "A rollback within a day"): one
+    /// statement sends the answers from before migration 0076 through its trigger, so an old
+    /// server has no rows and no code to give out. The keys stay taken.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_step_before_a_rollback_withholds_old_answers(pool: sqlx::PgPool) {
+        let step3 = include_str!("../../../../docs/STEP3.md");
+        let step = "update idempotency_keys set response_body = response_body where response_body is not null";
+        assert!(step3.contains(step), "docs/STEP3.md has another statement");
+        let a = super::postgres(pool.clone());
+        let u = super::user(&a, "idem-back").await;
+        let mut conn = pool.acquire().await.unwrap();
+        for sql in [
+            "select set_config('ruum.system', 'on', false)",
+            "alter table idempotency_keys disable trigger idempotency_keys_answer",
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        let query = format!("/v1/databases/{}/query", uuid::Uuid::now_v7());
+        for (key, path, body) in [
+            ("back-key-rows", query.as_str(), r#"{"rows":[["Rosa"]]}"#),
+            (
+                "back-key-code",
+                "/v1/oauth/consent",
+                r#"{"redirect_to":"x?code=Rosa"}"#,
+            ),
+            ("back-key-node", "/v1/nodes", r#"{"node":"Rosa"}"#),
+        ] {
+            sqlx::query(
+                "insert into idempotency_keys (tenant_id, actor, key, method, path, \
+                 request_hash, expires_at, status_code, response_headers, response_body) \
+                 values ($1, $2, $3, 'POST', $4, '\\x00', now() + interval '1 day', 200, '[]', $5)",
+            )
+            .bind(u.home_tenant_id)
+            .bind(u.id)
+            .bind(key)
+            .bind(path)
+            .bind(body.as_bytes())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        for sql in [
+            "alter table idempotency_keys enable trigger idempotency_keys_answer",
+            step,
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        let rows: Vec<(String, i16, Vec<u8>)> = sqlx::query_as(
+            "select key, status_code, response_body from idempotency_keys order by key",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let got: Vec<(&str, i16, bool)> = rows
+            .iter()
+            .map(|(k, s, b)| (k.as_str(), *s, String::from_utf8_lossy(b).contains("Rosa")))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("back-key-code", 409, false),
+                ("back-key-node", 200, true),
+                ("back-key-rows", 409, false),
+            ]
+        );
     }
 
     /// The row of a `createShareLink` answer holds no `ruum_link_` token, and neither does the

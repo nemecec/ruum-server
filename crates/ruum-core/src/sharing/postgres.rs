@@ -739,6 +739,7 @@ impl SharingStore for PgSharingStore {
             Some(outbox::enqueue(&mut tx, ctx.tenant, &updates).await?)
         };
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         if notified {
             crate::mailing::outbox::wake();
         }
@@ -811,6 +812,7 @@ impl SharingStore for PgSharingStore {
             None => None,
         };
         tx.commit().await?;
+        crate::identity::idempotency::store_committed();
         if let Some(id) = ob {
             self.after_commit(ctx.tenant, &[id]).await;
         }

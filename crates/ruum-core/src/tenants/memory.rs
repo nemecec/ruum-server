@@ -86,6 +86,7 @@ impl TenantStore for MemoryTenantStore {
             }
             MemoryArea::insert_tenant(&mut st, TenantKind::Team, Plan::Team, name, owner)
         };
+        crate::identity::idempotency::store_committed();
         self.area.relate(tuples).await?;
         if let Some(hook) = self.area.root_hook() {
             hook.root_created(&tenant, owner);
@@ -212,6 +213,7 @@ impl TenantStore for MemoryTenantStore {
             }
             (t.clone(), tuples)
         };
+        crate::identity::idempotency::store_committed();
         self.area.relate(tuples).await?;
         self.area
             .audit(

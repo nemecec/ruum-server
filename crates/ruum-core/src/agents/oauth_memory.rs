@@ -249,8 +249,10 @@ impl OAuthServer for MemoryOAuthServer {
                     let grant_id = row.grant_id;
                     if row.used_at.is_some() {
                         // A replayed code ends the grant (RFC 6749, section 4.1.2).
-                        if let Some(g) = st.oauth_grants.get_mut(&grant_id) {
-                            g.ended_at.get_or_insert(now);
+                        if let Some(g) = st.oauth_grants.get_mut(&grant_id)
+                            && g.ended_at.is_none()
+                        {
+                            g.end(now);
                         }
                         return Err(OAuthError::invalid_grant("the code was already used"));
                     }

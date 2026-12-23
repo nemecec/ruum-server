@@ -711,22 +711,20 @@ impl Transfers for MemoryContentStore {
                 name,
                 on_conflict,
             } => {
-                let node = self
-                    .deps
-                    .nodes
-                    .create(
-                        ctx,
-                        NewNode {
-                            parent_id: *parent_id,
-                            name: name.clone(),
-                            kind: NodeKind::File,
-                            node_type: u.content_type.clone(),
-                            link: None,
-                            on_conflict: *on_conflict,
-                        },
-                    )
-                    .await?
-                    .value;
+                // Without its content the upload is not done: a retry must go on.
+                let node = crate::identity::idempotency::step(self.deps.nodes.create(
+                    ctx,
+                    NewNode {
+                        parent_id: *parent_id,
+                        name: name.clone(),
+                        kind: NodeKind::File,
+                        node_type: u.content_type.clone(),
+                        link: None,
+                        on_conflict: *on_conflict,
+                    },
+                ))
+                .await?
+                .value;
                 self.commit(ctx, node, manifest, u.content_type.clone(), None, true)
                     .await?
             }

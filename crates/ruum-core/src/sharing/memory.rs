@@ -437,6 +437,7 @@ impl SharingStore for MemorySharingStore {
                 });
             }
         }
+        crate::identity::idempotency::store_committed();
         if let Some(subject) = Self::grant_subject(ctx.tenant, &grant.grantee) {
             self.authz
                 .write(vec![RelationshipUpdate::Touch(tuples::grant(
@@ -489,6 +490,7 @@ impl SharingStore for MemorySharingStore {
                 i.role = role;
             }
         }
+        crate::identity::idempotency::store_committed();
         if let Some(subject) = Self::grant_subject(ctx.tenant, &old.grantee) {
             self.authz
                 .write(tuples::change_grant(node, old.role, role, subject))
@@ -781,6 +783,7 @@ impl SharingStore for MemorySharingStore {
             .editors_can_share
             .insert((ctx.tenant, node), editors_can_share)
             .flatten();
+        crate::identity::idempotency::store_committed();
         self.authz
             .write(tuples::editors_can_share(node, editors_can_share))
             .await?;
@@ -790,7 +793,6 @@ impl SharingStore for MemorySharingStore {
             EventType::NodeSharingUpdated,
             json!({ "old_editors_can_share": old, "new_editors_can_share": editors_can_share }),
         )?;
-        crate::identity::idempotency::store_committed();
         let node = self.nodes.get(ctx, node).await?;
         Ok(Written {
             value: node,
