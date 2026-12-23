@@ -27,6 +27,22 @@ describe('share link visitor (/s#token)', () => {
     expect(children.headers.get('Authorization')).toMatch(/^Bearer /)
   })
 
+  // Card IDEMP-1 (WEB-3): the cookies of an ended session must not refuse a public link.
+  it('sends no session headers and no idempotency key when it opens a link', async () => {
+    document.cookie = 'ruum_csrf=old-session'
+    try {
+      const seen = recordRequests()
+      renderApp('/s#demo-folder')
+      expect(await screen.findByRole('heading', { name: 'Documents', level: 1 })).toBeInTheDocument()
+      const resolve = seen.find((r) => r.path === '/v1/share-links/resolve')!
+      for (const name of ['Idempotency-Key', 'Ruum-Csrf', 'Ruum-Tenant', 'Authorization']) {
+        expect(resolve.headers.get(name)).toBeNull()
+      }
+    } finally {
+      document.cookie = 'ruum_csrf=; Max-Age=0'
+    }
+  })
+
   it('asks for the password of a link that has one', async () => {
     db.signedIn = false
     const { user } = renderApp('/s#demo-locked')

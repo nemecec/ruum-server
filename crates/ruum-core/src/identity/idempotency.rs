@@ -15,7 +15,12 @@
 //! token, an OAuth client secret, an invitation token, a share link token), or that says
 //! `Cache-Control: no-store` (for example the share-link access token of `resolveShareLink`),
 //! is never kept: the stores keep [`secret_withheld`] in its place, so a retry gets
-//! `409 conflict` and the secret is never in the database (decision 0001-7: only SHA-256).
+//! `409 conflict` and the secret is never in the database (decision 0001-7: only SHA-256). The
+//! same holds for an answer larger than [`MAX_STORED_BODY`], so no caller can fill the platform
+//! database that all tenants share with stored answers (card IDEMP-1, WEB-2).
+//!
+//! The trigger `idempotency_keys_answer` (migration 0060) keeps the rows of a tenant's database,
+//! OAuth codes and large answers out of the table also for a server of the previous release.
 
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::identity::secret;
@@ -30,6 +35,10 @@ use uuid::Uuid;
 
 /// How long a key is kept.
 pub const KEY_HOURS: i64 = 24;
+
+/// The largest response body that is kept for a retry (256 KiB). Provisional: chosen from the
+/// review of WEB-2, not measured. Migration 0060 has the same number.
+pub const MAX_STORED_BODY: usize = 256 * 1024;
 
 /// A stored response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +67,11 @@ pub fn body_holds_secret(body: &[u8]) -> bool {
     })
 }
 
-/// Whether a response must not be kept: it holds a secret, or says `Cache-Control: no-store`.
+/// Whether a response must not be kept: it is larger than [`MAX_STORED_BODY`], holds a secret, or
+/// says `Cache-Control: no-store`.
 pub fn must_not_store(response: &StoredResponse) -> bool {
-    body_holds_secret(&response.body)
+    response.body.len() > MAX_STORED_BODY
+        || body_holds_secret(&response.body)
         || response.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("cache-control") && v.to_ascii_lowercase().contains("no-store")
         })
@@ -73,12 +84,13 @@ pub fn secret_withheld(status: u16) -> StoredResponse {
         ErrorCode::Conflict,
         format!(
             "the first request with this Idempotency-Key succeeded (HTTP {status}); its answer \
-             held a secret that is shown only once, so it is not kept"
+             is not kept (a secret that is shown only once, rows of a database, or an answer \
+             that is too large)"
         ),
     )
     .with_hint(
-        "list the resource to find what the first request made; if its secret is lost, revoke \
-         it and make a new one with a new key",
+        "read the resource to find what the first request did; if a secret is lost, revoke it \
+         and make a new one with a new key",
     );
     StoredResponse {
         status: 409,
@@ -320,6 +332,16 @@ mod tests {
         assert_eq!(kept.status, 409);
         let plain = resp(r#"{"id":"x"}"#, vec![("content-type", "application/json")]);
         assert_eq!(storable(&plain), plain);
+    }
+
+    /// Card IDEMP-1 (WEB-2): an answer over the size limit is not kept; one at the limit is.
+    #[test]
+    fn a_large_answer_is_withheld() {
+        let at_the_limit = resp(&"x".repeat(MAX_STORED_BODY), vec![]);
+        assert_eq!(storable(&at_the_limit), at_the_limit);
+        let kept = storable(&resp(&"x".repeat(MAX_STORED_BODY + 1), vec![]));
+        assert_eq!(kept.status, 409);
+        assert!(kept.body.len() < 1024);
     }
 
     /// The answer of `createShareLink` holds the link token (`ruum_link_...`) in `token` and in

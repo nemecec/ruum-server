@@ -1767,6 +1767,25 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   deleted digest. A drop that fails after the delete makes the script ask for the rebuild
   itself.
 
+### Idempotency keys and refresh tokens (IDEMP-1, run 43)
+
+- **What the table keeps.** `idempotency_keys` holds no rows of a tenant's database, no OAuth
+  code and no answer over 256 KiB (provisional, not measured). A `queryDatabase` in read mode or
+  with an error gives its key up; in write mode an answer with rows is kept as `409 conflict`.
+  The trigger of migration 0060 holds the same rule for a server of the previous release, and
+  0061 cleans the rows from before.
+- **A client that goes away.** A write with a key runs in a task of its own, from the claim of
+  the key to the stored answer. A broken connection or the request timeout ends only the wait.
+  The task may run 10 more minutes (provisional); after that it is stopped and the key stays
+  taken. At shutdown the server waits for these tasks within its grace time. Only a panic, a
+  server error or an answer marked as "nothing written" gives a key up.
+- **Operations without sign-in** (`security: []`) run outside the layer, so an ended session
+  never refuses a share link. A test compares the list with the contract.
+- **Refresh tokens.** `agent_oauth_spent_tokens` (migration 0062) keeps the hash of each spent
+  token of a live grant for 30 days. When one comes back, the grant ends and the tenant's audit
+  log gets `agent.oauth_reuse_detected`.
+- **Lock order.** An OAuth code, then the agent row, then the grants of the agent, everywhere.
+
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
 - An app's database bindings use the app role kinds that step 2 reserved (decision 0004-32),

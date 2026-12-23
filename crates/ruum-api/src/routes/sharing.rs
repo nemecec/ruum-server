@@ -555,6 +555,55 @@ mod tests {
         assert!(!stored.contains(&token));
     }
 
+    /// Card IDEMP-1 (WEB-3): a share link without a password opens in a browser that still holds
+    /// the cookie of an ended session, also with an `Idempotency-Key`.
+    #[tokio::test]
+    async fn a_share_link_opens_with_an_ended_session() {
+        use crate::routes::auth::tests::{call, sign_in};
+        use axum::http::Method;
+        use ruum_core::identity::memory::MemoryOidcClient;
+        use std::sync::Arc;
+
+        let mut s = ruum_core::Services::in_memory();
+        let oidc = Arc::new(MemoryOidcClient::default());
+        s.oidc = oidc.clone();
+        let app = crate::router(AppState::new(s, crate::ApiConfig::default()));
+        let (session, csrf) = sign_in(&app, &oidc, "mari@example.test").await;
+        let cookie = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let mut headers = vec![("cookie", cookie.as_str()), ("ruum-csrf", csrf.as_str())];
+        let tenants = call(&app, Method::GET, "/v1/tenants", &headers, None).await;
+        let tenant = &tenants.body["items"][0]["tenant"];
+        let tid = tenant["id"].as_str().unwrap();
+        let root = tenant["root_node_id"].as_str().unwrap();
+        headers.push(("ruum-tenant", tid));
+        let made = call(
+            &app,
+            Method::POST,
+            &format!("/v1/nodes/{root}/share-links"),
+            &headers,
+            Some(json!({ "role": "view" })),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let token = made.body["share_link"]["token"].as_str().unwrap();
+        headers.pop();
+        let out = call(&app, Method::POST, "/v1/auth/logout", &headers, None).await;
+        assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+        let me = call(&app, Method::GET, "/v1/me", &headers, None).await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "the session has ended");
+        headers.push(("idempotency-key", "resolve-key-0001"));
+        let opened = call(
+            &app,
+            Method::POST,
+            "/v1/share-links/resolve",
+            &headers,
+            Some(json!({ "token": token })),
+        )
+        .await;
+        assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+        assert!(opened.body["access_token"].is_string());
+    }
+
     /// Email grants that bind (decision 0003-2) over HTTP, on the in-memory services: a share
     /// by email answers `notified`; the next sign-in binds it and makes the person a guest; a
     /// guest's share to a signed-in person waits for the 60-second throttle of `getMe`, which

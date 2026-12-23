@@ -290,6 +290,27 @@ impl<F: Future> Future for InRequest<F> {
     }
 }
 
+/// The part of a request that runs in a task of its own (`crate::auth::idempotency`): it stays
+/// marked as inside a request and in the request's span, and a panic becomes [`panic_response`]
+/// on the thread that has its location. Without this the panic hook would print the message of
+/// the panic, which can hold names and values (card IDEMP-1).
+pub(crate) fn detached<F>(work: F) -> impl Future<Output = Response> + Send + 'static
+where
+    F: Future<Output = Response> + Send + 'static,
+{
+    use futures::FutureExt as _;
+    let span = tracing::Span::current();
+    InRequest {
+        inner: Box::pin(async move {
+            match std::panic::AssertUnwindSafe(work).catch_unwind().await {
+                Ok(res) => res,
+                Err(payload) => panic_response(payload),
+            }
+        }),
+    }
+    .instrument(span)
+}
+
 /// Middleware: runs the request in a span with its method and route template (never the path's
 /// values), so the log line of an error names the operation, with panics marked as inside a
 /// request ([`install_panic_hook`]); and replaces a `5xx` answer that did not come from
@@ -720,6 +741,50 @@ mod tests {
         assert!(is_reference(v["error"]["reference"].as_str().unwrap()));
         assert!(!v.to_string().contains("Missing"), "{v}");
         assert!(log.text().contains("unhandled"));
+    }
+
+    /// Card IDEMP-1 (WEB-4): a panic in the task of a request keeps its message out of the log,
+    /// and its line has the location and the route.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panic_in_the_task_of_a_request_keeps_its_message_out_of_the_log() {
+        use tower::ServiceExt;
+        install_panic_hook();
+        let (log, _guard) = capture();
+        let app: axum::Router = axum::Router::new()
+            .route(
+                "/v1/things/{id}",
+                axum::routing::post(|| async {
+                    tokio::spawn(super::detached(async {
+                        if true {
+                            panic!("no such person: \"kati\"");
+                        }
+                        "".into_response()
+                    }))
+                    .await
+                    .unwrap()
+                }),
+            )
+            .layer(axum::middleware::from_fn(request_span));
+        let res = app
+            .oneshot(
+                axum::http::Request::post("/v1/things/7")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 500);
+        let v = json_of(res).await;
+        let r = v["error"]["reference"].as_str().unwrap().to_string();
+        let text = log.text();
+        assert!(!text.contains("kati"), "{text}");
+        let line = text.lines().find(|l| l.contains(&r)).unwrap();
+        assert!(line.contains("kind=\"panic\""), "{line}");
+        assert!(
+            line.contains("location=crates/ruum-api/src/error.rs:"),
+            "{line}"
+        );
+        assert!(line.contains("/v1/things/{id}"), "{line}");
     }
 
     /// A database error of a tenant's own schema: its table and constraint names are the

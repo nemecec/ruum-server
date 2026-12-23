@@ -17,7 +17,9 @@
 //!    `agent_oauth_grants`; a one-time code goes back to the client.
 //! 5. The client gets tokens at `POST /v1/oauth/token` (`authorization_code` with the PKCE
 //!    verifier, then `refresh_token`). Access tokens live 15 minutes (`typ` `agent`, `aud` = the
-//!    resource). Refresh tokens rotate; reuse of an old one ends the grant.
+//!    resource). Refresh tokens rotate; reuse of any old one ends the grant, however many
+//!    rotations later (table `agent_oauth_spent_tokens`), and writes
+//!    `agent.oauth_reuse_detected`.
 //!
 //! Disabling the agent, or removing its user from the tenant, ends its grants.
 

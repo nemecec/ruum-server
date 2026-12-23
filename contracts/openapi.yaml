@@ -87,6 +87,14 @@ info:
     within 24 hours returns the first response. The same key with another body fails with
     `409 idempotency_key_reused`.
 
+    Some responses are not kept. After a write whose response holds a secret that is shown once
+    or an OAuth code, a `queryDatabase` in write mode that returned rows, or a response of more
+    than 256 KiB, a retry gets `409 conflict`: the first request ran, and the retry writes
+    nothing. A `queryDatabase` in read mode or with an error, and a request that ended with a
+    server error, keep no key: a retry runs again. Operations without sign-in (`security: []`)
+    ignore the key. A write goes on when its client disconnects; a retry gets `409 conflict`
+    until it ends, then its response.
+
     ## Paging
     Lists take `cursor` and `limit` and return `{ "items": [...], "next_cursor": "..." }`.
     `next_cursor` is `null` on the last page. Cursors are opaque.
