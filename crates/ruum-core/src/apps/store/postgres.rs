@@ -3155,6 +3155,7 @@ impl AppStore for PgAppStore {
             tokio::time::timeout(super::RUN_HELD_WAIT, begin_tenant(self.lock_pool(), tenant))
                 .await
                 .map_err(|_| Error::Internal("no connection to hold a release record".into()))??;
+        wait_for_held_runs(&mut tx).await?;
         match hold_fence(&mut tx, tenant, Some(run)).await {
             Ok(()) => Ok(Some(LiveSwitchLock::held(Box::new(tx)))),
             Err(Error::Api(a)) if a.code == ErrorCode::Conflict => Ok(None),

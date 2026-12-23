@@ -243,7 +243,7 @@ impl std::fmt::Debug for RunGuard {
 }
 
 impl RunGuard {
-    pub(super) fn new(store: Arc<dyn AppStore>, tenant: TenantId, run: RunFence) -> Self {
+    pub(crate) fn new(store: Arc<dyn AppStore>, tenant: TenantId, run: RunFence) -> Self {
         Self {
             store,
             tenant,
@@ -252,35 +252,21 @@ impl RunGuard {
         }
     }
 
-    pub(super) async fn holds(&self) -> bool {
-        self.ask(false).await.is_some()
+    /// The whole fence: the record is still the release's own, and the app was not in the trash.
+    pub(crate) async fn holds(&self) -> bool {
+        self.hold().await.is_some()
     }
 
     /// [`Self::holds`], and no other server takes the record until the answer drops. For the restore
     /// of a live database: once another server repairs, the live app's writes must stay.
     pub(super) async fn hold(&self) -> Option<LiveSwitchLock> {
-        self.ask(true).await
-    }
-
-    async fn ask(&self, lock: bool) -> Option<LiveSwitchLock> {
         use std::sync::atomic::Ordering::SeqCst;
         const TRIES: u32 = 3;
         if self.lost.load(SeqCst) {
             return None;
         }
         for attempt in 1..=TRIES {
-            let answer = if lock {
-                self.store.hold_release_run(self.tenant, self.run).await
-            } else {
-                self.store
-                    .release_run(self.tenant, self.run.deployment)
-                    .await
-                    .map(|r| {
-                        r.filter(|r| r.fence() == self.run)
-                            .map(|_| LiveSwitchLock::unheld())
-                    })
-            };
-            match answer {
+            match self.store.hold_release_run(self.tenant, self.run).await {
                 Ok(Some(answer)) => return Some(answer),
                 Ok(None) => break,
                 Err(e) => {
@@ -476,8 +462,14 @@ impl AppService {
     /// After a repair, whether it passed or not: when another server took the record of `run`
     /// meanwhile, this repair may have written last, so it asks for one more.
     async fn repair_again_when_taken(&self, run: &ReleaseRun) {
-        let guard = RunGuard::new(self.deps.store.clone(), run.tenant_id, run.fence());
-        if !guard.holds().await {
+        // Only the owner: a record that is still ours stays when the repair failed, also when the
+        // app is in the trash, and the next round takes it.
+        let now = self
+            .deps
+            .store
+            .release_run(run.tenant_id, run.deployment_id)
+            .await;
+        if now.is_ok_and(|r| r.is_none_or(|r| r.owner != run.owner)) {
             let ctx = app_ctx(run.tenant_id, run.app_node_id);
             self.leave_to_the_sweeper(&ctx, run.app_node_id, Uuid::now_v7(), Vec::new())
                 .await;

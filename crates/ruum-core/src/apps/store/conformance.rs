@@ -7817,7 +7817,13 @@ pub(crate) mod tests {
         .unwrap();
         let mine = RunFence::of_release(d);
         assert!(s.hold_release_run(a, mine).await.unwrap().is_some());
+        // What a publish asks before each migration (Kimi r15).
+        let store: std::sync::Arc<dyn AppStore> =
+            std::sync::Arc::new(PgAppStore::new(pool.clone()));
+        let guard = crate::apps::deployments::runs::RunGuard::new(store, a, mine);
+        assert!(guard.holds().await);
         late.commit().await.unwrap();
+        assert!(!guard.holds().await);
         assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
         // A trash of another app changes nothing.
         let d2 = Uuid::now_v7();
