@@ -184,10 +184,15 @@ async fn an_app_keeps_its_database_over_sleep_a_long_run_and_a_release() {
         .expect("a login after the sleep");
 
     // A long run: replaced while its password still works, and an open session stays.
-    // (Only the sweeps here stop it, so while it runs its password must work.)
     let begun = std::time::Instant::now();
-    while runtime.status(w.team.id, id).await.unwrap().state == InstanceState::Running {
-        assert!(logs_in(&second).await, "the running app lost its database");
+    let runs =
+        async || runtime.status(w.team.id, id).await.unwrap().state == InstanceState::Running;
+    while runs().await {
+        // The replacement goes on in the background: it stops the instance first.
+        assert!(
+            logs_in(&second).await || !runs().await,
+            "the running app lost its database"
+        );
         assert!(begun.elapsed() < LIFETIME, "never replaced");
         tokio::time::sleep(Duration::from_millis(100)).await;
         tokio::join!(d1.sweep(), d2.sweep());

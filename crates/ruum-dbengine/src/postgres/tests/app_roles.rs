@@ -1903,3 +1903,112 @@ async fn live_sessions_of(engine: &PostgresEngine, role: &str) -> String {
     .await
     .unwrap()
 }
+
+/// Card DB-RENEW (Kimi's fresh review, finding 3): what the owner of the database gave to the
+/// role of the binding by hand (a right, a row policy) holds for both versions of the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_versions_have_the_rights_that_the_owner_added() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let other = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    let name = lens::ident(&role.role_name);
+    f.migrate(&format!(
+        "GRANT UPDATE (body) ON notes TO {name}; \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY one ON notes TO {name} USING (body = 'first')"
+    ))
+    .await
+    .unwrap();
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    assert_ne!(one.role_name, two.role_name);
+    for c in [&one, &two] {
+        let mut s = login(&engine, c, None).await.unwrap();
+        assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "1");
+        ok(&mut s, "UPDATE notes SET body = body").await;
+        // It is no way into the other role.
+        assert_eq!(
+            refused(
+                &mut s,
+                &format!("SET ROLE {}", lens::ident(&other.role_name))
+            )
+            .await,
+            "42501"
+        );
+        close(s).await;
+    }
+    let mut s = login(&engine, &two, None).await.unwrap();
+    assert_eq!(refused(&mut s, &format!("SET ROLE {name}")).await, "42501");
+    assert_eq!(
+        refused(&mut s, &format!("ALTER ROLE {name} PASSWORD 'x'")).await,
+        "42501"
+    );
+    close(s).await;
+    // Another binding has none of it.
+    let c = creds_for(&engine, &other, Uuid::now_v7(), life).await;
+    let mut s = login(&engine, &c, None).await.unwrap();
+    assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "0");
+    assert_eq!(
+        refused(&mut s, "UPDATE notes SET body = body").await,
+        "42501"
+    );
+    close(s).await;
+    engine
+        .drop_app_role(&role.role_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+}
+
+/// Card DB-RENEW (Kimi's fresh review, finding 2): the order of the passwords does not follow a
+/// clock that goes back. The password of version 2 was issued by a clock an hour ahead; version 4
+/// still takes the place of version 2, not the one of version 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_that_goes_back_does_not_change_the_order_of_versions() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let mut admin = engine.admin().await.unwrap();
+    let comment = psql(
+        &mut admin,
+        &format!(
+            "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = '{}'",
+            two.role_name
+        ),
+    )
+    .await
+    .unwrap();
+    let (base, issued) = comment.rsplit_once(' ').unwrap();
+    let ahead = issued.parse::<i64>().unwrap() + 3_600_000_000;
+    psql(
+        &mut admin,
+        &format!(
+            "COMMENT ON ROLE {} IS {}",
+            lens::ident(&two.role_name),
+            lens::literal(&format!("{base} {ahead}"))
+        ),
+    )
+    .await
+    .unwrap();
+    drop(admin);
+    let v3 = Uuid::now_v7();
+    let three = creds_for(&engine, &role, v3, life).await;
+    assert_eq!(three.role_name, one.role_name);
+    // The live version 3 ends the older password, whatever the clock said.
+    engine
+        .end_older_app_credentials(&role.role_ref().unwrap(), v3, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mut s = login(&engine, &two, None).await.unwrap();
+    let short = "SELECT rolvaliduntil < now() + interval '2 minutes' FROM pg_roles WHERE rolname = current_user";
+    assert_eq!(ok(&mut s, short).await, "t");
+    close(s).await;
+    let four = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    assert_eq!(four.role_name, two.role_name);
+    assert!(logs_in(&engine, &three).await, "version 3 was cut off");
+}

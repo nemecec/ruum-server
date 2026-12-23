@@ -60,15 +60,20 @@ pub struct RenewalAges {
     pub wake: Duration,
     /// A running instance is replaced at most this long after [`Self::wake`].
     pub spread: Duration,
+    /// From this age an instance that cannot be stopped gets no request any more: a little
+    /// before its password ends.
+    pub end: Duration,
 }
 
 impl RenewalAges {
     /// The ages for passwords that live for `lifetime`: 20 hours and 3 more for 24 hours, so a
-    /// running instance has at least an hour left when it is replaced. Provisional.
+    /// running instance has at least an hour left when it is replaced, and 23 hours 30 minutes as
+    /// the end. Provisional.
     pub fn for_lifetime(lifetime: Duration) -> Self {
         Self {
             wake: lifetime * 5 / 6,
             spread: lifetime / 8,
+            end: lifetime * 47 / 48,
         }
     }
 
@@ -80,6 +85,11 @@ impl RenewalAges {
     /// Whether the instance `id` is past the last age of a replacement at `now`.
     pub fn last_due(&self, id: InstanceId, now: OffsetDateTime) -> bool {
         age(id, now).is_none_or(|a| a >= self.wake + self.spread)
+    }
+
+    /// Whether the password of the instance `id` ends about `now`, or has ended.
+    pub fn ended(&self, id: InstanceId, now: OffsetDateTime) -> bool {
+        age(id, now).is_none_or(|a| a >= self.end)
     }
 
     /// Whether the running instance `id` is to be replaced at `now`.
@@ -144,6 +154,8 @@ mod tests {
         // still fit before the password ends.
         assert!(!ages.last_due(made(now - hour * 23 + second, 1), now));
         assert!(ages.last_due(made(now - hour * 23, 1), now));
+        assert!(!ages.ended(made(now - hour * 47 / 2 + second, 1), now));
+        assert!(ages.ended(made(now - hour * 47 / 2, 1), now));
         let left = hour * 24 - (ages.wake + ages.spread) - lead;
         assert!(left >= Duration::from_secs(10 * 60), "{left:?}");
         assert!(ages.wake_due(InstanceId(Uuid::nil()), now));

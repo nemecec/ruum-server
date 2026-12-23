@@ -59,6 +59,28 @@ The Ruum runtime sets these variables in the app's sandbox:
 A missing `RUUM_ISSUER`, `RUUM_AUDIENCE` or `RUUM_ENV` is a start-up error (`RuumConfigError`).
 The SDK never falls back to "accept every token".
 
+## The database, restarts and releases
+
+A binding to a database gives the app `RUUM_BINDING_<NAME>`, a connection URL. Nothing has to be renewed
+by the app, but it must bear a restart:
+
+- **Read the URL once, at the start.** It does not change while the app runs. Its password lives for a
+  day, and Ruum starts a busy app again about once a day, before the password ends. Requests wait for
+  the new start. Keep nothing in memory that must survive it.
+- **Let clients of a WebSocket or a stream connect again** after a close, with a short random wait.
+- **Give the pool an error handler.** Without one, an idle connection that ends stops a Node app:
+
+  ```js
+  const pool = new pg.Pool({ connectionString: process.env.RUUM_BINDING_DB, max: 5 });
+  pool.on("error", () => {}); // the pool opens a new connection for the next query
+  ```
+
+- **After a publish the old and the new version can run at the same time** for a short time, each with a
+  database role of its own. Do not write the role name of the URL into a migration, a grant or a row
+  policy, and use a lock in the database for work that only one of them may do.
+
+More: `docs/STEP3.md`, "The database password of an instance".
+
 ## Check the visitor (`@ruum/app`)
 
 With Express:

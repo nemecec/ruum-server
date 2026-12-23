@@ -870,7 +870,8 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
   shared slot). When the bindings cannot be read, nothing is woken and the answer is `starting`.
 - **Running:** the sweep replaces it at an age between 20 and 23 hours. The age is fixed for each
   instance, so apps that started together are not all replaced together; at most 10 in one sweep of one
-  replica. A request that finds an instance older than 23 hours replaces it too. The old instance stops
+  replica. A request that finds an instance older than 23 hours replaces it too (while the runtime
+  cannot stop it, it gets requests until 23 hours 30 minutes, and none after). The old instance stops
   first (its requests have the stop time to end), then the new one starts at once; the gateway holds new
   requests meanwhile. Open WebSockets close, and clients connect again.
 - The claim of the slot names the old instance, so several replicas make one new instance.
@@ -883,14 +884,15 @@ to a deployment, and a binding has a second role that is made when a new version
 password of the old one still works. The start of the new version leaves the old one its password; when
 the new version is live and has its own, the old one's works for 30 minutes at most, and the repair ends
 the sessions that remain. A third version takes the role of the oldest password, whose sessions end
-first. A start asks again whether its version is the live one, and whether no other server took the start
-over, while no other password of the binding can be issued. So a late start takes nothing. Both roles have the same
-rights and end together with the binding. A right that the owner of the database gave by hand to the
-name of one of them does not reach the other. The second role is not counted in the connection budget:
-for the time of a release a binding can hold twice its connection limit.
-A server of the release before knows none of this: during the rolling deploy that brings it, a start by
-an old server still sets the password of the first role, and an old server still wakes an old instance.
-So it goes live before the first app with a database does.
+first. A start asks again whether its version is the live one, and whether no other server took the
+start over, while no other password of the binding can be issued. So a late start takes nothing. Both
+roles have the same rights and end together with the binding: the second one inherits from the first
+one, so a right or a row policy that the owner of the database gave to the name of the first one holds
+for both. One that names the second does not hold for the first, and `current_user` differs. The second
+role is not counted in the connection budget: for the time of a release a binding can hold twice its
+connection limit. A server of the release before knows none of this: during the rolling deploy that
+brings it, a start by an old server still sets the password of the first role, and an old server still
+wakes an old instance. So it goes live before the first app with a database does.
 
 **Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
