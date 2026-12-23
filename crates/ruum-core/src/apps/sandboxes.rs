@@ -458,6 +458,10 @@ struct Slot {
     /// Until when this process starts nothing for the key and answers `starting`: its last
     /// start failed ([`RestartPolicy::platform`], card SANDBOX-2).
     failed_until: Option<tokio::time::Instant>,
+    /// Whether the instance holds a database password, as this process last heard (card
+    /// DB-RENEW): the sweep asks while the instance is young, so an answer that is missing
+    /// later does not keep it running past the end of its password.
+    holds: Option<(InstanceId, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -919,6 +923,24 @@ impl Inner {
         Ok(go)
     }
 
+    /// Whether the instance `id` holds a database password (card DB-RENEW): asked now, else as
+    /// this process last heard. `None`: never heard.
+    async fn holds_password(
+        &self,
+        holds: &HoldsPassword,
+        key: &Key,
+        id: InstanceId,
+        row: &DeploymentRow,
+    ) -> Option<bool> {
+        let now = holds(key.0, row.app_node_id, key.1, record_env_of(key.2)).await;
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        let slot = slots.entry(*key).or_default();
+        if let Some(now) = now {
+            slot.holds = Some((id, now));
+        }
+        slot.holds.filter(|(i, _)| *i == id).map(|(_, h)| h)
+    }
+
     /// Whether the instance `id` that scaled to zero is too old to be woken, since its database
     /// password ends (card DB-RENEW). `None`: not known, so it is not woken now.
     async fn too_old_to_wake(
@@ -929,7 +951,7 @@ impl Inner {
     ) -> Option<bool> {
         match &self.renewal {
             Some((ages, holds)) if self.spec.is_some() && ages.wake_due(id, crate::now()) => {
-                holds(key.0, row.app_node_id, key.1, record_env_of(key.2)).await
+                self.holds_password(holds, key, id, row).await
             }
             _ => Some(false),
         }
@@ -948,11 +970,28 @@ impl Inner {
         let Some((ages, holds)) = &self.renewal else {
             return false;
         };
-        if self.spec.is_none()
-            || !ages.run_due(id, crate::now())
-            || holds(key.0, row.app_node_id, key.1, record_env_of(key.2)).await != Some(true)
-        {
+        if self.spec.is_none() {
             return false;
+        }
+        if !ages.run_due(id, crate::now()) {
+            // Asked once while there is time.
+            let heard = {
+                let slots = self.slots.lock().expect("sandbox slots lock");
+                let slot = slots.get(&key).and_then(|s| s.holds);
+                slot.is_some_and(|(i, _)| i == id)
+            };
+            if !heard {
+                self.holds_password(holds, &key, id, row).await;
+            }
+            return false;
+        }
+        match self.holds_password(holds, &key, id, row).await {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                tracing::warn!(target: "ruum::apps", tenant = %key.0, deployment = %key.1, "it is not known whether an old instance holds a database password; the next sweep asks again");
+                return false;
+            }
         }
         let (current, epoch) = self.current(&key);
         // Replaced since the sweep read the map.
@@ -4050,7 +4089,6 @@ mod tests {
         let id = d1.instance_of(&q).unwrap();
         assert_eq!(d2.upstream(&q).await.unwrap(), ready_url(id));
         let starts = r.starts();
-        assert_eq!(d1.sweep().await, 0, "young");
         tokio::time::sleep(old).await;
         for unknown in [None, Some(false)] {
             *holds.lock().unwrap() = unknown;
@@ -4084,6 +4122,11 @@ mod tests {
             assert_eq!(d.sweep().await, 0, "the new one is young");
         }
         assert_eq!(r.starts(), starts + 1);
+        // Heard while it was young: an answer that is missing now does not keep it running.
+        *holds.lock().unwrap() = None;
+        tokio::time::sleep(old).await;
+        assert_eq!(d1.sweep().await, 1);
+        assert_eq!(state(new).await, InstanceState::Stopped);
     }
 
     #[tokio::test]

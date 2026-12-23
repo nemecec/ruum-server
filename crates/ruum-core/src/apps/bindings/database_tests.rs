@@ -1699,6 +1699,7 @@ async fn a_release_leaves_the_old_version_its_password_for_a_short_time() {
     };
     let late = w.s.apps.binding_env_for_start(w.team.id, app, *first).await;
     assert_eq!(late.unwrap_err().http_status(), 409);
+    assert!(connect(old).await.is_ok(), "the late start took a password");
     let mut conns = [connect(old).await.unwrap(), connect(new).await.unwrap()];
     // How long each password works, as the cluster has it, in minutes.
     let mut left = Vec::new();
@@ -1729,6 +1730,46 @@ async fn a_release_leaves_the_old_version_its_password_for_a_short_time() {
             "a password outlived its binding"
         );
     }
+}
+
+/// Card DB-RENEW (Kimi review, finding 1): the start of a version that was replaced after its
+/// first check gets no password and takes none, so the next release still leaves the version
+/// before it its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_start_of_a_replaced_version_takes_no_password() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = pg_world(engine).await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let release = async || {
+        let dep = w
+            .ready(&w.a(), app, &bound("shop", live, "edit"), None)
+            .await;
+        w.publish(&w.a(), app, dep).await
+    };
+    let start = async |dep: Uuid| {
+        let env = w.s.apps.binding_env_for_start(w.team.id, app, dep).await?;
+        Ok::<_, Error>(secret_of(&env, &format!("RUUM_{}_SHOP", "BINDING")))
+    };
+    let v0 = start(release().await).await.unwrap();
+    let first = release().await;
+    let db = w.db();
+    let pause = Pause::arm(&db.pause_after_live_check);
+    let (late, v2) = tokio::join!(start(first), async {
+        pause.reached.notified().await;
+        let v2 = start(release().await).await.unwrap();
+        pause.go.notify_one();
+        v2
+    });
+    let late = late.unwrap_err();
+    assert_eq!(late.http_status(), 409, "{late:?}");
+    assert!(connect(&v0).await.is_ok(), "the late start took a password");
+    let v3 = start(release().await).await.unwrap();
+    assert!(connect(&v2).await.is_ok(), "the release cut version 2 off");
+    assert!(connect(&v3).await.is_ok());
+    assert!(connect(&v0).await.is_err());
 }
 
 /// The tenant share that `scripts/dev.sh env` sets for the dev data cluster
