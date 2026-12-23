@@ -917,14 +917,16 @@ pub trait ColumnStore: Send + Sync {
         self.sync_with(tenant, node, None, live, now).await
     }
 
-    /// Like [`ColumnStore::sync`] for a restored database (card MAIL-1, DATABASES-2): runs
-    /// [`plan`] and then gives the columns the `kept` classes ([`kept::apply_kept`]) as
+    /// Like [`ColumnStore::sync_with`] for a restored database (card MAIL-1, DATABASES-2): runs
+    /// [`plan_with_manifest`] and then gives the columns the `kept` classes ([`kept::apply_kept`]) as
     /// confirmations of the manifest version `version`, in the same transaction. Returns the
     /// columns whose class it raised.
+    #[allow(clippy::too_many_arguments)]
     async fn keep_classes(
         &self,
         tenant: TenantId,
         node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         kept: &[kept::KeptClass],
         version: VersionId,
@@ -1057,10 +1059,12 @@ impl ColumnStore for MemoryColumnStore {
         Ok((p.rows, p.outcome))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn keep_classes(
         &self,
         tenant: TenantId,
         node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         kept: &[kept::KeptClass],
         version: VersionId,
@@ -1068,7 +1072,7 @@ impl ColumnStore for MemoryColumnStore {
     ) -> Result<Vec<(ColumnRef, DataClass)>> {
         let mut all = self.lock();
         let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
-        let (rows, raised, _) = kept::plan_kept(&existing, live, kept, version, now);
+        let (rows, raised, _) = kept::plan_kept(&existing, manifest, live, kept, version, now);
         all.insert((tenant, node), rows);
         Ok(raised)
     }

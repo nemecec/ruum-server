@@ -40,6 +40,10 @@ pub struct KeptClass {
     pub by: UserId,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// Nobody confirmed the column itself: it followed a parent table that is `secret` (a
+    /// partition; [`ColumnRow::follows_parent`]).
+    #[serde(default)]
+    pub inherited: bool,
 }
 
 impl KeptClass {
@@ -55,11 +59,49 @@ impl KeptClass {
     }
 }
 
-/// The confirmed classes of `rows`.
+/// The confirmation as `secret` that an unconfirmed column follows, of its parents or theirs.
+fn secret_above<'a>(
+    places: &HashMap<(u32, &str), &'a ColumnRow>,
+    row: &ColumnRow,
+) -> Option<&'a Confirmation> {
+    if row.confirmed.is_some() || !row.follows_parent {
+        return None;
+    }
+    let mut todo = row.parents.clone();
+    let mut seen = HashSet::new();
+    while let Some(oid) = todo.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let Some(parent) = places.get(&(oid, row.column.column.as_str())) else {
+            continue;
+        };
+        match &parent.confirmed {
+            Some(c) if c.class == DataClass::Secret => return Some(c),
+            None if parent.follows_parent => todo.extend(&parent.parents),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The confirmed classes of `rows`, and `secret` for a column that follows a secret one of its
+/// parent table: in a new database nothing follows ([`first_rows`]), so a partition of a secret
+/// column would be `personal` there.
 pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<KeptClass> {
-    rows.into_iter()
+    let mut rows: Vec<&ColumnRow> = rows.into_iter().collect();
+    // Dropped rows first: a live row at the same place wins.
+    rows.sort_by_key(|r| r.is_live());
+    let places: HashMap<(u32, &str), &ColumnRow> = rows
+        .iter()
         .filter_map(|r| {
-            let c = r.confirmed.as_ref()?;
+            r.identity
+                .map(|i| ((i.rel_oid, r.column.column.as_str()), *r))
+        })
+        .collect();
+    rows.iter()
+        .filter_map(|r| {
+            let c = r.confirmed.as_ref().or_else(|| secret_above(&places, r))?;
             Some(KeptClass {
                 schema: r.column.schema.clone(),
                 table: r.column.table.clone(),
@@ -69,6 +111,7 @@ pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<Ke
                 class: c.class,
                 by: c.by,
                 at: c.at,
+                inherited: r.confirmed.is_none(),
             })
         })
         .collect()
@@ -80,7 +123,9 @@ pub fn kept_classes<'a>(rows: impl IntoIterator<Item = &'a ColumnRow>) -> Vec<Ke
 /// - a confirmed column takes the stricter of its class and the kept one, because the data is as
 ///   old as the kept class;
 /// - an unconfirmed column takes `secret` only. It counts as `personal`, so a kept `personal` or
-///   `normal` would add nothing, or make it weaker than a person who saw the change would.
+///   `normal` would add nothing, or make it weaker than a person who saw the change would. One that
+///   follows its parent table can count as `normal`, so it takes `personal` too;
+/// - a column that still follows its parent takes no class that it only inherited: the parent has it.
 ///
 /// When more than one kept class fits a column, the strictest counts. Returns what it changed.
 pub fn apply_kept(
@@ -90,7 +135,8 @@ pub fn apply_kept(
 ) -> Vec<(ColumnRef, DataClass)> {
     let mut raised = Vec::new();
     for row in rows.iter_mut().filter(|r| r.is_live()) {
-        let Some(k) = kept.iter().filter(|k| k.is_of(row)).reduce(|a, b| {
+        let fits = |k: &&KeptClass| k.is_of(row) && !(k.inherited && row.follows_parent);
+        let Some(k) = kept.iter().filter(fits).reduce(|a, b| {
             if stricter(a.class, b.class) == a.class {
                 a
             } else {
@@ -101,6 +147,7 @@ pub fn apply_kept(
         };
         let raise = match &row.confirmed {
             Some(c) => stricter(c.class, k.class) != c.class,
+            None if row.follows_parent => k.class != DataClass::Normal,
             None => k.class == DataClass::Secret,
         };
         if !raise {
@@ -118,16 +165,17 @@ pub fn apply_kept(
     raised
 }
 
-/// [`plan`] and then [`apply_kept`], for [`ColumnStore::keep_classes`]. The last value says
+/// [`plan_with_manifest`] and then [`apply_kept`], for [`ColumnStore::keep_classes`]. The last value says
 /// whether the rows changed.
 pub(super) fn plan_kept(
     existing: &[ColumnRow],
+    manifest: Option<&HashMap<String, DataClass>>,
     live: &[LiveColumn],
     kept: &[KeptClass],
     version: VersionId,
     now: OffsetDateTime,
 ) -> (Vec<ColumnRow>, Vec<(ColumnRef, DataClass)>, bool) {
-    let p = plan(existing, live, now);
+    let p = plan_with_manifest(existing, manifest, live, now);
     let mut rows = p.rows;
     let raised = apply_kept(&mut rows, kept, version);
     let changed = p.outcome.rows_changed || !raised.is_empty();
@@ -209,13 +257,10 @@ impl DatabaseService {
                 let mut changed = false;
                 for (column, class) in columns {
                     let key = data_class_key(column);
-                    // A missing key counts as `personal`.
-                    let now = dc
-                        .get(&key)
-                        .and_then(Value::as_str)
-                        .and_then(parse_class)
-                        .unwrap_or(DataClass::Personal);
-                    if stricter(now, *class) != now {
+                    // A missing key counts as `personal`, except for a column that follows its
+                    // parent table, so a missing key is written too.
+                    let now = dc.get(&key).and_then(Value::as_str).and_then(parse_class);
+                    if now.is_none_or(|now| stricter(now, *class) != now) {
                         dc.insert(key, Value::String(class_name(*class).into()));
                         changed = true;
                     }
@@ -341,6 +386,7 @@ mod tests {
                 type_oid,
                 definition: None,
             }),
+            parents: Vec::new(),
         }
     }
 
@@ -400,13 +446,13 @@ mod tests {
             let changed = plan(&before, &since, now).rows;
             let without = plan(&changed, &then, now).rows;
             assert_eq!(class_of(&without, "token"), DataClass::Personal, "{what}");
-            let (rows, raised, _) = plan_kept(&changed, &then, &kept, v, now);
+            let (rows, raised, _) = plan_kept(&changed, None, &then, &kept, v, now);
             assert_eq!(class_of(&rows, "token"), DataClass::Secret, "{what}");
             assert_eq!(raised, vec![(name("token"), DataClass::Secret)], "{what}");
             assert_eq!(class_of(&rows, "id"), DataClass::Normal, "{what}");
         }
         // Into a new node: no rows yet. The secret comes back; `normal` waits for a person.
-        let (rows, _, changed) = plan_kept(&[], &then, &kept, v, now);
+        let (rows, _, changed) = plan_kept(&[], None, &then, &kept, v, now);
         assert!(changed);
         assert_eq!(class_of(&rows, "token"), DataClass::Secret);
         assert_eq!(class_of(&rows, "id"), DataClass::Personal);
@@ -430,6 +476,51 @@ mod tests {
             assert_eq!(class_of(&rows, "note"), want, "{then:?} {today:?}");
             assert_eq!(raised.is_empty(), want == today);
         }
+    }
+
+    /// A partition follows a secret column of its table. In a new database nothing follows, so the
+    /// partition keeps the class itself; in place it goes on to follow.
+    #[test]
+    fn a_partition_of_a_secret_column_stays_secret() {
+        let v = VersionId::new();
+        let now = crate::now();
+        let parent = live("token", 1, 25);
+        let mut part = live("token", 1, 25);
+        part.column.table = "users_1".into();
+        part.identity.as_mut().unwrap().rel_oid = 200;
+        part.parents = vec![100];
+        let both = vec![parent, part.clone()];
+        let mut rows = plan(&[], &both, now).rows;
+        let of = |rows: &[ColumnRow]| {
+            let class = |table: &str| {
+                resolved_classes(rows, None)
+                    .into_iter()
+                    .find(|(c, _)| c.table == table)
+                    .unwrap()
+                    .1
+            };
+            (class("users"), class("users_1"))
+        };
+        for r in rows.iter_mut().filter(|r| r.parents.is_empty()) {
+            r.confirmed = Some(Confirmation {
+                class: DataClass::Secret,
+                by: UserId::new(),
+                at: now,
+                version: v,
+            });
+            r.unconfirmed_reason = None;
+        }
+        assert_eq!(of(&rows), (DataClass::Secret, DataClass::Secret));
+        let kept = kept_classes(&rows);
+        let fresh = first_rows(&[], None, &both, now);
+        let (new, _, _) = plan_kept(&fresh, None, &both, &kept, v, now);
+        assert_eq!(of(&new), (DataClass::Secret, DataClass::Secret));
+        let (same, raised, changed) = plan_kept(&rows, None, &both, &kept, v, now);
+        assert!(!changed && raised.is_empty(), "{raised:?}");
+        assert!(
+            same.iter()
+                .any(|r| r.column == part.column && r.follows_parent && r.confirmed.is_none())
+        );
     }
 
     #[test]

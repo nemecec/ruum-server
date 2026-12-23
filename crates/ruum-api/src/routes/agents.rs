@@ -184,7 +184,7 @@ pub async fn oauth_authorize(
         .oauth
         .start_authorization(AuthorizationRequest {
             client_id,
-            redirect_uri,
+            redirect_uri: redirect_uri.clone(),
             code_challenge: challenge,
             state: q.state.clone(),
             resource,
