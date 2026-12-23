@@ -28,7 +28,8 @@
 #    member, within KEYS_WAIT seconds (a rotation reaches a running sandbox in about 2 minutes).
 #    Only public values are read; a message names kids, never a key. A sandbox that an earlier
 #    release started may have no file: its supervisor image is not the live server's, and the line
-#    is BLOCKED, not a FAIL (the next start of the app gets the file).
+#    is BLOCKED, not a FAIL (the next start of the app gets the file). Only a file that is really
+#    absent counts so: a published set or a file that is not a set of public keys is a FAIL.
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
 #    stored), sent from another pod of the sandbox shape in ruum-apps (a stand-in that the
 #    driver never started, from the app's own image) must answer 401, and the runtime API must
@@ -281,6 +282,9 @@ key_ids() {
     then .keys[] | "\(.kid) \(.x)" else empty end' 2>/dev/null | sort
 }
 has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
+# The file of the sandbox, or NO_KEY_FILE when there is none; any other error is its own text.
+NO_KEY_FILE='ruum-check: no key file'
+JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else echo '$NO_KEY_FILE'; fi"
 kids_of() { awk '{ printf "%s%s", (NR > 1 ? "," : ""), $1 }' <<<"$1"; }
 deadline=$(( $(date +%s) + KEYS_WAIT ))
 while :; do
@@ -290,13 +294,16 @@ while :; do
   fi
   if has_private <<<"$want"; then keys_state=published-private; break; fi
   want="$(key_ids <<<"$want")"
-  file="$(in_sandbox cat /var/run/ruum/app-jwks.json)"
+  [[ -n "$want" ]] || { keys_state=published-invalid; break; }
+  file="$(in_sandbox sh -c "$JWKS_CAT")"
   if net_error "$file"; then keys_state=net; break; fi
   if has_private <<<"$file"; then keys_state=private; break; fi
-  have="$(key_ids <<<"$file")"
-  [[ -n "$want" && "$have" == "$want" ]] && { keys_state=same; break; }
   # No file: only a new start brings one, so there is nothing to wait for.
-  [[ -n "$have" ]] || { keys_state=none; break; }
+  [[ "$file" != "$NO_KEY_FILE" ]] || { keys_state=none; break; }
+  have="$(key_ids <<<"$file")"
+  # The supervisor renames a complete file into place, so a bad one is never half written.
+  [[ -n "$have" ]] || { keys_state=invalid; break; }
+  [[ "$have" == "$want" ]] && { keys_state=same; break; }
   (( $(date +%s) < deadline )) || { keys_state=other; break; }
   sleep 10
 done
@@ -305,6 +312,8 @@ case "$keys_state" in
   unread) unread "could not read the published user-token keys (ConfigMap ruum/ruum-runtime-api-jwks): $(kread_err)" ;;
   net) unread "could not read the app-token keys through kubectl exec in $pod: $file" ;;
   published-private) fail "the published user-token keys (ConfigMap ruum/ruum-runtime-api-jwks) have a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
+  published-invalid) fail "the published user-token keys (user.json of the ConfigMap ruum/ruum-runtime-api-jwks) are not a set of Ed25519 public keys: run the platform step (k8s/apply.sh) again" ;;
+  invalid) fail "the app-token key file of the sandbox $pod (/var/run/ruum/app-jwks.json) cannot be read or is not a set of Ed25519 public keys: its app cannot check a visitor" ;;
   private) fail "the app-token key file of the sandbox $pod has a private member: rotate STG_GATEWAY_TOKEN_KEY" ;;
   other) fail "the sandbox $pod has the app-token keys $(kids_of "$have"), want the published $(kids_of "$want"), also after $KEYS_WAIT s: its app refuses visitors after a key rotation" ;;
   none)
@@ -314,7 +323,7 @@ case "$keys_state" in
     elif [[ -n "$live_sup" && "$pod_sup" != "$live_sup" ]]; then
       blocked "the app-token keys: an earlier release started the sandbox $pod (another supervisor image), so it has no key file; the next start of the app gets it"
     else
-      fail "the sandbox $pod has no readable app-token key file (/var/run/ruum/app-jwks.json): its app cannot check a visitor"
+      fail "the sandbox $pod has no app-token key file (/var/run/ruum/app-jwks.json): its app cannot check a visitor"
     fi ;;
 esac
 

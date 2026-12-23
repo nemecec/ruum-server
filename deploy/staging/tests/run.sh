@@ -3537,6 +3537,16 @@ wait_case deployment.apps/ruum-runtime-api "$one_pod" True "$(line NEW)" w:NEW "
 [[ "$u1$u2$u3$u4" == 1100 ]] &&
   ok "k8s/apply.sh waits for every ruum-server pod to have a new user-token key for the sandboxes" ||
   bad "k8s/apply.sh: the wait for the sandboxes' keys at the core is wrong (results $u1$u2$u3$u4, want 1100)"
+# Without the runtime API's Deployment the core still counts (independent review of APP-KEYS): the
+# chart renders the core first, and that core gives the sandboxes their keys.
+wait_case "" '{"items":[]}' True "" u:NEW "$(app_line OLD)" app-user-published && n1=0 || n1=1
+wait_case "" '{"items":[]}' True "" u:NEW "$(app_line "NEW,OLD")" app-user-published && n2=0 || n2=1
+wait_case "" '{"items":[]}' True "" w:NEW "$(line OLD)" workload-key && n3=0 || n3=1
+wait_case "" '{"items":[]}' True "" w:NEW "$(line "OLD,NEW")" workload-key && n4=0 || n4=1
+wait_case "" '{"items":[]}' True "" u:NEW "" workload-key && n5=0 || n5=1
+[[ "$n1$n2$n3$n4$n5" == 10100 ]] &&
+  ok "k8s/apply.sh waits for the core's keys also while the runtime API has no Deployment" ||
+  bad "k8s/apply.sh: the wait for the core without a runtime API is wrong (results $n1$n2$n3$n4$n5, want 10100)"
 # Then the time of the sandboxes' next poll, only for a user-token key and such a core.
 sandbox_wait() { # sandbox_wait <core's volume> <kid>...: the seconds it sleeps, or none
   ( vol="$1"; shift
