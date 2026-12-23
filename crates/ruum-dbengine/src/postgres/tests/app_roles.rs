@@ -1832,3 +1832,74 @@ async fn a_second_role_without_its_rights_gets_them() {
         close(s).await;
     }
 }
+
+/// Card DB-RENEW (Kimi review 2, finding 2): while a role goes from an old version to a new one,
+/// the old one cannot stay: its password logs in no more, a password that its open session sets
+/// does not either, and the session ends. A crash in the middle is no obstacle for the next
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_changes_hands_without_the_old_holder() {
+    let Some(engine) = engine().await else { return };
+    let engine = Arc::new(engine);
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let v3 = Uuid::now_v7();
+    for crash in [true, false] {
+        let mut held = if crash {
+            Some(login(&engine, &one, None).await.unwrap())
+        } else {
+            None
+        };
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        *engine.empty_pause.lock() = Some((reached.clone(), go.clone()));
+        let start = {
+            let (engine, role) = (engine.clone(), role.clone());
+            tokio::spawn(async move { creds_for(&engine, &role, v3, life).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), reached.notified())
+            .await
+            .expect("the role is emptied");
+        let own = "a-password-of-the-old-version";
+        if let Some(held) = &mut held {
+            let name = lens::ident(&one.role_name);
+            ok(held, &format!("ALTER ROLE {name} PASSWORD '{own}'")).await;
+        }
+        for password in [one.expose_password(), own] {
+            match login_as(&engine, &one.role_name, password, &one.database).await {
+                Ok(_) => panic!("the old version logged in to a role that changes hands"),
+                Err(e) => assert!(["28000", "28P01"].contains(&code(&e).as_str()), "{e}"),
+            }
+        }
+        if crash {
+            start.abort();
+            let _ = start.await;
+            continue;
+        }
+        go.notify_one();
+        let three = start.await.unwrap();
+        assert_eq!(three.role_name, one.role_name);
+        assert!(logs_in(&engine, &three).await && logs_in(&engine, &two).await);
+        for password in [one.expose_password(), own] {
+            match login_as(&engine, &one.role_name, password, &one.database).await {
+                Ok(_) => panic!("the old version came back"),
+                Err(e) => assert_eq!(code(&e), "28P01", "{e}"),
+            }
+        }
+        assert_eq!(live_sessions_of(&engine, &one.role_name).await, "0");
+    }
+}
+
+/// The open sessions of a role.
+async fn live_sessions_of(engine: &PostgresEngine, role: &str) -> String {
+    let mut admin = engine.admin().await.unwrap();
+    psql(
+        &mut admin,
+        &format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}'"),
+    )
+    .await
+    .unwrap()
+}
