@@ -13,8 +13,8 @@
 # value. The record is written only after the restart finished, so a step that stopped in between
 # restarts again at the next run. No record (the first run with this file): one restart.
 # A Secret that Helm manages is left out: the chart that owns it rolls its own pods.
-# A Deployment that names no Secret (ruum-runtime-api today: public keys in a ConfigMap) needs no
-# record.
+# A Deployment that names no Secret needs no record. ruum-runtime-api names one since card JOBS-1
+# (ruum-runtime-jobs); its public keys are in a ConfigMap.
 
 RUUM_READ_SECRETS=ruum.space/read-secrets
 # namespace/deployment, in the order of the restarts: SpiceDB right before ruum-server, so a new

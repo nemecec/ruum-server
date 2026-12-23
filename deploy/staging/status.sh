@@ -4,7 +4,8 @@
 #   deploy/staging/status.sh            resources by label and their monthly price, nodes, pods,
 #                                       backups, deployed commit
 #   deploy/staging/status.sh --checks   also the smoke checks (ops/smoke.sh, ops/smoke-apps.sh,
-#                                       ops/runtime-api-check.sh of card RT-DEPLOY),
+#                                       ops/runtime-api-check.sh of card RT-DEPLOY,
+#                                       ops/jobs-check.sh of card JOBS-1),
 #                                       Zitadel drift, the object storage check (ruum-server
 #                                       storage-check in the server pod: writes, reads back and
 #                                       deletes one blob and one static file of a random tenant)
@@ -64,6 +65,11 @@ if [[ "${1:-}" == --checks ]]; then
   bash "$STG_HERE/tool.sh" env RUUM_EGRESS_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
     RUUM_EGRESS_APP_HOST="$(rtapi_setting STG_SMOKE_EGRESS_HOST)" \
     bash "$STG_HERE/ops/egress-check.sh" || true
+  # The scheduled jobs of apps (card JOBS-1, backlog T-468): a due job starts once with two runtime API
+  # pods. STG_SMOKE_JOBS_HOST is the host of testapps/node22-job (a host name, not a secret); without
+  # it the part with the app SKIPs. With it the check waits for the next due time (up to 11 minutes).
+  bash "$STG_HERE/tool.sh" env RUUM_JOBS_HOST="$(rtapi_setting STG_SMOKE_JOBS_HOST)" \
+    bash "$STG_HERE/ops/jobs-check.sh" || true
   # The report handoff across the two gateway replicas (card GW-SHARED, backlog T-326): a code
   # of one pod works once on the other, both orders, and a frame gets none. STG_SMOKE_REPORT_HOST
   # is the host of a public live app (a host name, not a secret); without it the check SKIPs.

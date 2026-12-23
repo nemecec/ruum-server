@@ -44,6 +44,17 @@ if { : <&4; } 2>/dev/null; then
   IFS= read -r -u 4 gwt_in || true
   exec 4<&-
 fi
+# The job scheduler's credential comes on file descriptor 5 (card JOBS-1), as the gateway's on 4.
+if [[ -n "${STG_RUNTIME_JOBS_TOKEN+x}" ]]; then
+  printf 'error: %s\n' "STG_RUNTIME_JOBS_TOKEN is set in the environment; it must come on file descriptor 5 (steps.sh platform)" >&2
+  exit 1
+fi
+unset jobs_in
+jobs_in=""
+if { : <&5; } 2>/dev/null; then
+  IFS= read -r -u 5 jobs_in || true
+  exec 5<&-
+fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STG="$(cd "$HERE/.." && pwd)"
 # shellcheck source=../versions.env
@@ -483,6 +494,15 @@ printf 'database-url=postgres://ruum_gateway:%s@pg-rw.data.svc.cluster.local:543
   die "STG_GATEWAY_TELEMETRY_TOKEN is not 32 to 128 letters and digits (deploy/staging/secrets-init.sh makes it)"
 printf 'token=%s\n' "$gwt_in" | secret ruum ruum-gateway-telemetry
 unset gwt_in
+# The credential of the job scheduler (card JOBS-1, backlog O-83): one file in the server and in the
+# runtime API pods (RUUM_RUNTIME_JOBS_TOKEN_FILE in both). It turns nothing on: that is jobs.enabled of
+# charts/ruum. The value came on fd 5 (jobs_in, above).
+[[ -n "$jobs_in" ]] ||
+  die "STG_RUNTIME_JOBS_TOKEN did not come on file descriptor 5 (deploy/staging/secrets-init.sh makes it; secrets-push.sh platform sends it)"
+[[ "$jobs_in" =~ ^[A-Za-z0-9]{32,128}$ ]] ||
+  die "STG_RUNTIME_JOBS_TOKEN is not 32 to 128 letters and digits (deploy/staging/secrets-init.sh makes it)"
+printf 'token=%s\n' "$jobs_in" | secret ruum ruum-runtime-jobs
+unset jobs_in
 # The gateway holds no object store key (decision 0008-4): the core signs short-lived links to
 # static files. A Secret ruum/ruum-gateway-s3 of an earlier release goes.
 k -n ruum delete secret ruum-gateway-s3 --ignore-not-found >/dev/null

@@ -92,4 +92,8 @@ elif [[ "$have" != 3 ]]; then
   echo "secrets-init: $FILE has only $have of STG_EGRESS_CONTROL_CA, _PROXY and _CLIENT, which belong together: delete them and run this again" >&2
   exit 1
 fi
+# The credential of the job scheduler (card JOBS-1, backlog O-83): the runtime API starts the
+# scheduled jobs of apps at the core with it. The same file in the server and the runtime API pods
+# (Secret ruum/ruum-runtime-jobs, k8s/apply.sh); charts/ruum jobs.enabled turns both sides on.
+add STG_RUNTIME_JOBS_TOKEN "$(rand_alnum 48)"
 echo "secrets-init: done (names only above; keep a copy of TOFU_STATE_PASSPHRASE in the password manager)"

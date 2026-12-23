@@ -5,6 +5,8 @@
 # sandboxes. The runtime driver writes this Service's address into each sandbox's /etc/hosts
 # (RUUM_KUBE_INTERNAL_GATEWAY of ruum-server; sandboxes have no DNS).
 # - The binary comes from the ruum-gateway image (deploy/images/ruum-gateway.Dockerfile).
+# - With jobs.enabled it runs the scheduled jobs of apps (card JOBS-1): its one Secret is the
+#   scheduler's credential at the core (ruum-runtime-jobs).
 # - It holds no private key: the public key sets of workload tokens and of the gateway's user
 #   tokens are the ConfigMap ruum-runtime-api-jwks (k8s/apply.sh, from the seeds).
 # - The caller network check is on (RUUM_RUNTIME_CALLER_NETWORK, the literal core; checked by
@@ -89,6 +91,10 @@ spec:
             - { name: RUUM_RUNTIME_USER_JWKS_FILE, value: /keys/user.json }
             # Card RT-GATE: never another value here (tests/runtime-network.sh).
             - { name: RUUM_RUNTIME_CALLER_NETWORK, value: core }
+            {{- if include "ruum.jobsScheduler" . }}
+            # The scheduled jobs of apps (card JOBS-1): the same file as ruum-server's.
+            - { name: RUUM_RUNTIME_JOBS_TOKEN_FILE, value: /jobs/token }
+            {{- end }}
           ports:
             - { name: runtime, containerPort: 8495 }
           readinessProbe:
@@ -107,9 +113,16 @@ spec:
           {{- include "ruum.restricted" . | nindent 10 }}
           volumeMounts:
             - { name: keys, mountPath: /keys, readOnly: true }
+            {{- if include "ruum.jobsScheduler" . }}
+            - { name: runtime-jobs, mountPath: /jobs, readOnly: true }
+            {{- end }}
       volumes:
         - name: keys
           configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }, { key: user.json, path: user.json }] }
+        {{- if include "ruum.jobsScheduler" . }}
+        - name: runtime-jobs
+          secret: { secretName: ruum-runtime-jobs, items: [{ key: token, path: token }], defaultMode: 0440 }
+        {{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

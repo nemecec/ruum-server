@@ -236,6 +236,19 @@ runtimeApi:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { memory: 768Mi }
 
+# The scheduled jobs of apps (card JOBS-1, backlog O-83; docs/STEP3.md "Scheduled jobs as built").
+jobs:
+  # The one setting. true: ruum-server takes manifests with `jobs`, and the runtime API runs them; both
+  # mount the Secret ruum-runtime-jobs. false: both sides off; a manifest with `jobs` is refused
+  # (409 runtime_not_ready), and the jobs of apps that are live already do not run
+  # (ops/jobs-check.sh says how many apps that are). It needs the runtime API.
+  enabled: true
+  # Set by ops/deploy-chart.sh in every step, never by hand: whether this step's runtime API image has
+  # the scheduler, and whether ruum-server takes jobs yet (only in the last step, when the scheduler
+  # runs). So no app deploys with jobs that nobody runs, and a render without them has both off.
+  scheduler: false
+  accept: false
+
 # The egress proxy (card R-2e, crates/ruum-egress): the only way from a sandbox to the internet.
 # Only pods of ruum-apps reach it (charts/platform networkpolicies.yaml).
 egress:

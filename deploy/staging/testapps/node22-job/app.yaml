@@ -1,0 +1,13 @@
+# The app of the check of scheduled jobs (card JOBS-1, ops/jobs-check.sh; README "Scheduled jobs on
+# staging"). No dependency. Public, so the check needs no sign-in: GET /jobs answers which runs of
+# the job this instance got.
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: public
+jobs:
+  tick:
+    schedule: "*/5 * * * *"
+    path: /jobs/tick
+    timeout_seconds: 30
