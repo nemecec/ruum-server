@@ -31,8 +31,9 @@ info:
     this), without a network path to the platform. When the keys rotate, the runtime writes the
     file again while the app runs, and the new key is in the file before a token is signed with
     it. So read the file again (the SDK does, at most every 5 s), and keep the last good set when
-    a read fails. When the variable is not set, this instance gives no key set: refuse every
-    visitor. A manifest cannot set the variable.
+    a read fails. When the variable is not set, this instance gives no key set. The app may then
+    fetch `<RUUM_ISSUER>/.well-known/app-jwks.json` over HTTPS if it has a route to it (the SDK
+    tries this). Without any key set, refuse every visitor. A manifest cannot set the variable.
 
     ## What the token allows
     Only what the app's bindings allow, as the `app` principal (design 9.4). Acting for a user

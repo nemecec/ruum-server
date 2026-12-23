@@ -2411,7 +2411,9 @@ Goal:        Logging helpers and the SDK for Node (`@ruum/log`, `@ruum/app`): me
 May change:  sdk/node/ (new folder).
 Done when:   the SDK checks iss, aud, typ, env and exp against RUUM_ISSUER, RUUM_AUDIENCE and
              RUUM_ENV, refuses another app's and a preview's token, and accepts a token with an
-             extra claim and an unknown actor; the lint rule finds a secret field in a log call.
+             extra claim (an unknown actor was accepted too; since card APP-KEYS it is refused
+             unless the app sets `allowUnknownActors`); the lint rule finds a secret field in a
+             log call.
              Publishing to npm is a person's step.
 After:       G-1a
 ```

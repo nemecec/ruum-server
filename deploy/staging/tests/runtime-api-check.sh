@@ -71,6 +71,15 @@ case "$a" in
     if [[ -s "$F/img-empty" ]] && (( $(cat "$F/img-empty") > 0 )); then echo $(($(cat "$F/img-empty") - 1)) >"$F/img-empty"; exit 0; fi
     echo "$FAKE_IMG" ;;
   "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
+  "-n ruum-apps exec "*" -c app -- sh -c "*app-jwks.json*)
+    # keys-error: the file is there, but cat cannot read it.
+    [[ ! -f "$F/keys-error" ]] || { echo "cat: can't open '/var/run/ruum/app-jwks.json': Permission denied" >&2; echo "command terminated with exit code 1" >&2; exit 1; }
+    # The check's own command runs here, on the fake's file.
+    script="${a##*-- sh -c }"
+    sh -c "${script//\/var\/run\/ruum\/app-jwks.json/$F/keys-sandbox}"; rc=$?
+    # keys-next: the file of the sandbox after its next poll.
+    [[ ! -f "$F/keys-next" ]] || mv "$F/keys-next" "$F/keys-sandbox"
+    exit "$rc" ;;
   "-n ruum-apps exec "*" -c app -- sh -c "*)
     # self-net: how many of the next own requests lose the tunnel (card OPS-8).
     if [[ -s "$F/self-net" ]] && (( $(cat "$F/self-net") > 0 )); then
@@ -79,11 +88,6 @@ case "$a" in
     if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
   "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
   "-n ruum get configmap ruum-runtime-api-jwks -o jsonpath={.data.user\\.json}") cat "$F/keys-published" ;;
-  "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/app-jwks.json")
-    [[ -f "$F/keys-sandbox" ]] || { echo "cat: can't open '/var/run/ruum/app-jwks.json': No such file or directory" >&2; echo "command terminated with exit code 1" >&2; exit 1; }
-    cat "$F/keys-sandbox"
-    # keys-next: the file of the sandbox after its next poll.
-    [[ ! -f "$F/keys-next" ]] || mv "$F/keys-next" "$F/keys-sandbox" ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
     echo "$a" >>"$F/token-read"
     [[ -f "$F/token-fail" ]] && exit 1
@@ -124,7 +128,7 @@ reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
     "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200"
   echo "$IMG" >"$F/release-rtapi"
-  rm -f "$F/keys-next"; echo sup@sha256:new >"$F/pod-sup"
+  rm -f "$F/keys-next" "$F/keys-error"; echo sup@sha256:new >"$F/pod-sup"
   jwks new old >"$F/keys-published"; jwks old new >"$F/keys-sandbox"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
   printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
@@ -194,11 +198,25 @@ reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-sandbox
 reset; jwks new old | jq -c '.keys[1].d = "fake-private-part"' >"$F/keys-published"; run
 [[ $rc == 1 && "$out" == *"the published user-token keys"*"have a private member"* && "$out" != *"fake-private-part"* ]] && ok "rtapi-check: a private member in the published keys fails and is not printed" || bad "rtapi-check published private: $rc $out"
 reset; rm "$F/keys-sandbox"; run
-[[ $rc == 1 && "$out" == *"has no readable app-token key file"* ]] && ok "rtapi-check: a sandbox of this release without the key file fails" || bad "rtapi-check no keys: $rc $out"
+[[ $rc == 1 && "$out" == *"has no app-token key file"* ]] && ok "rtapi-check: a sandbox of this release without the key file fails" || bad "rtapi-check no keys: $rc $out"
 reset; rm "$F/keys-sandbox"; echo sup@sha256:old >"$F/pod-sup"; run
 [[ $rc == 0 && "$out" == *"BLOCKED the app-token keys: an earlier release started the sandbox"* ]] && ok "rtapi-check: a sandbox of an earlier release without the key file is BLOCKED, not failed" || bad "rtapi-check old sandbox: $rc $out"
-reset; echo '{"keys":[]}' >"$F/keys-published"; run
-[[ $rc == 1 ]] && ok "rtapi-check: an empty published set never passes" || bad "rtapi-check empty published: $rc $out"
+# Only an absent file of an earlier release is BLOCKED (independent review of APP-KEYS): bad data,
+# published or in the sandbox, fails with every supervisor.
+for sup in new old; do
+  for bad_set in '{"keys":[]}' 'not json' '{"keys":[{"kty":"RSA","kid":"kid-new","n":"x"}]}'; do
+    reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo "$bad_set" >"$F/keys-published"; rm "$F/keys-sandbox"; run
+    [[ $rc == 1 && "$out" == *"FAIL the published user-token keys"*"are not a set of Ed25519 public keys"* ]] &&
+      ok "rtapi-check: the published set '$bad_set' fails ($sup supervisor)" || bad "rtapi-check bad published set '$bad_set' ($sup supervisor): $rc $out"
+    reset; echo "sup@sha256:$sup" >"$F/pod-sup"; echo "$bad_set" >"$F/keys-sandbox"; run
+    [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"*"is not a set of Ed25519 public keys"* ]] &&
+      ok "rtapi-check: the sandbox's key file '$bad_set' fails ($sup supervisor)" || bad "rtapi-check bad sandbox file '$bad_set' ($sup supervisor): $rc $out"
+  done
+  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; : >"$F/keys-sandbox"; run
+  [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"* ]] && ok "rtapi-check: an empty key file fails ($sup supervisor)" || bad "rtapi-check empty file ($sup supervisor): $rc $out"
+  reset; echo "sup@sha256:$sup" >"$F/pod-sup"; touch "$F/keys-error"; run
+  [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"*"cannot be read"* ]] && ok "rtapi-check: a key file that cannot be read fails ($sup supervisor)" || bad "rtapi-check unreadable file ($sup supervisor): $rc $out"
+done
 
 reset; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* && "$out" != *"BLOCKED)"* && "$out" == *"forged_api: 403"* ]] &&

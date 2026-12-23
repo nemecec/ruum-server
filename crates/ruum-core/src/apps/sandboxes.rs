@@ -102,9 +102,11 @@ use uuid::Uuid;
 pub const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// A wake or a start in the background gives up after this long.
 pub const FLIGHT_LIMIT: Duration = Duration::from_secs(60);
-/// How long one flight waits for the first result of a health check (backlog P-91). Below
-/// [`FLIGHT_LIMIT`]; the next request goes on waiting, until the driver has a result.
-const HEALTH_WAIT: Duration = Duration::from_secs(30);
+/// How long after its begin a flight still waits for the first result of a health check (backlog
+/// P-91). It counts from the begin of the flight, not of the health check: a slow start uses the
+/// same time, and a flight that reaches [`FLIGHT_LIMIT`] loses its started instance. The next
+/// request goes on waiting, until the driver has a result.
+const HEALTH_UNTIL: Duration = Duration::from_secs(FLIGHT_LIMIT.as_secs() - 5);
 /// How often a starting instance is polled.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a replica's start holds the shared slot (card I6-15) before another replica may
@@ -1217,7 +1219,9 @@ impl Inner {
         let me = self.clone();
         let row = row.clone();
         let task = tokio::spawn(async move {
-            let (out, started) = tokio::time::timeout(FLIGHT_LIMIT, me.run(key, action, &row))
+            let warm_by = tokio::time::Instant::now() + HEALTH_UNTIL;
+            let run = me.run(key, action, &row, warm_by);
+            let (out, started) = tokio::time::timeout(FLIGHT_LIMIT, run)
                 .await
                 .unwrap_or((Flight::NotRunning, None));
             me.land(&key, started, row.app_node_id);
@@ -1244,14 +1248,18 @@ impl Inner {
         slot.flight = None;
     }
 
-    /// Waits while an instance is starting, and then at most [`HEALTH_WAIT`] for the first result
-    /// of its health check (backlog P-91).
-    async fn settle(&self, tenant: TenantId, mut st: InstanceStatus) -> Flight {
-        let mut warm_by = None;
+    /// Waits while an instance is starting, and then until `warm_by` ([`HEALTH_UNTIL`] of the
+    /// flight) for the first result of its health check (backlog P-91). So an instance that runs
+    /// always ends the flight with its status, however long its start took.
+    async fn settle(
+        &self,
+        tenant: TenantId,
+        mut st: InstanceStatus,
+        warm_by: tokio::time::Instant,
+    ) -> Flight {
         loop {
             if st.warming {
-                let by = *warm_by.get_or_insert_with(|| tokio::time::Instant::now() + HEALTH_WAIT);
-                if tokio::time::Instant::now() >= by {
+                if tokio::time::Instant::now() >= warm_by {
                     break;
                 }
             } else if st.state != InstanceState::Starting {
@@ -1276,6 +1284,7 @@ impl Inner {
         key: Key,
         action: Action,
         row: &DeploymentRow,
+        warm_by: tokio::time::Instant,
     ) -> (Flight, Option<(InstanceId, Option<i64>)>) {
         let tenant = key.0;
         // A start is admitted in `acquire`, only when it really starts or wakes an instance:
@@ -1288,12 +1297,12 @@ impl Inner {
         }
         match action {
             Action::Wake(id) => match self.driver.wake(tenant, id).await {
-                Ok(st) => (self.settle(tenant, st).await, None),
+                Ok(st) => (self.settle(tenant, st, warm_by).await, None),
                 // Its image is gone: a new start instead (card APP-HEAL), which uses the
                 // digest the deployment names now or has the image rebuilt.
                 Err(RuntimeError::ImageNotFound { .. }) => {
                     if self.stop_imageless(tenant, id).await {
-                        self.acquire(key, Some(id), row).await
+                        self.acquire(key, Some(id), row, warm_by).await
                     } else {
                         (self.note_lost(&key, row, HEALING_CACHE), None)
                     }
@@ -1304,10 +1313,10 @@ impl Inner {
                 }
             },
             Action::Poll(id) => match self.driver.status(tenant, id).await {
-                Ok(st) => (self.settle(tenant, st).await, None),
+                Ok(st) => (self.settle(tenant, st, warm_by).await, None),
                 Err(_) => (Flight::NotRunning, None),
             },
-            Action::Start(dead) => self.acquire(key, dead, row).await,
+            Action::Start(dead) => self.acquire(key, dead, row, warm_by).await,
         }
     }
 
@@ -1318,6 +1327,7 @@ impl Inner {
         key: Key,
         mut dead: Option<InstanceId>,
         row: &DeploymentRow,
+        warm_by: tokio::time::Instant,
     ) -> Outcome {
         let tenant = key.0;
         let mut abandoned: Option<InstanceId> = None;
@@ -1335,13 +1345,16 @@ impl Inner {
                 abandoned: abandoned.map(|i| i.0),
             };
             let slot = match self.claim_slot(&key, claim).await {
-                Ok(None) => return self.start_claimed(key, claim, row).await,
+                Ok(None) => return self.start_claimed(key, claim, row, warm_by).await,
                 Ok(Some(slot)) => slot,
                 Err(refused) => return (refused, None),
             };
             if let Some(id) = slot.instance.map(InstanceId) {
                 // Another replica's instance (or one this process does not know yet).
-                match self.use_instance(key, id, slot.secrets_rev, row).await {
+                match self
+                    .use_instance(key, id, slot.secrets_rev, row, warm_by)
+                    .await
+                {
                     Some(out) => return out,
                     None => {
                         dead = Some(id);
@@ -1413,6 +1426,7 @@ impl Inner {
         id: InstanceId,
         rev: Option<i64>,
         row: &DeploymentRow,
+        warm_by: tokio::time::Instant,
     ) -> Option<Outcome> {
         let tenant = key.0;
         let st = match self.driver.status(tenant, id).await {
@@ -1440,7 +1454,7 @@ impl Inner {
                     return Some((refused, None));
                 }
                 match self.driver.wake(tenant, id).await {
-                    Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
+                    Ok(st) => (self.settle(tenant, st, warm_by).await, Some((id, rev))),
                     // Its image is gone (card APP-HEAL): stopped, so the slot may replace it.
                     Err(RuntimeError::ImageNotFound { .. }) => {
                         if self.stop_imageless(tenant, id).await {
@@ -1455,7 +1469,7 @@ impl Inner {
                 }
             }
             InstanceState::Running | InstanceState::Starting => {
-                (self.settle(tenant, st).await, Some((id, rev)))
+                (self.settle(tenant, st, warm_by).await, Some((id, rev)))
             }
             InstanceState::Exited(exit) => match self.may_replace(&key, id, exit).await {
                 Ok(true) => return None,
@@ -1469,7 +1483,13 @@ impl Inner {
     }
 
     /// The start of a claimed slot: the instance gets the claim's pending ID.
-    async fn start_claimed(&self, key: Key, claim: SlotClaim, row: &DeploymentRow) -> Outcome {
+    async fn start_claimed(
+        &self,
+        key: Key,
+        claim: SlotClaim,
+        row: &DeploymentRow,
+        warm_by: tokio::time::Instant,
+    ) -> Outcome {
         let (tenant, deployment, env) = key;
         let renv = record_env_of(env);
         let mut guard = LeaseGuard {
@@ -1559,7 +1579,7 @@ impl Inner {
         {
             Ok(true) => {
                 guard.armed = false;
-                (self.settle(tenant, st).await, Some((started, rev)))
+                (self.settle(tenant, st, warm_by).await, Some((started, rev)))
             }
             Ok(false) => {
                 guard.armed = false;
@@ -1707,6 +1727,10 @@ mod tests {
         failing_starts: std::sync::atomic::AtomicBool,
         /// A stop of this instance fails (a runtime error).
         failing_stop: Mutex<Option<InstanceId>>,
+        /// From its first status on, an instance is `starting` for the first time and then
+        /// `warming` until the second one (tokio's clock, which a test can pause).
+        slow: Mutex<Option<(Duration, Duration)>>,
+        slow_since: Mutex<Option<tokio::time::Instant>>,
     }
 
     impl Counting {
@@ -1721,7 +1745,24 @@ mod tests {
                 ignore_ids: std::sync::atomic::AtomicBool::new(false),
                 failing_starts: std::sync::atomic::AtomicBool::new(false),
                 failing_stop: Mutex::new(None),
+                slow: Mutex::new(None),
+                slow_since: Mutex::new(None),
             }
+        }
+
+        fn slowed(&self, mut st: InstanceStatus) -> InstanceStatus {
+            if let Some((starting, warming)) = *self.slow.lock().unwrap() {
+                let now = tokio::time::Instant::now();
+                let since = *self.slow_since.lock().unwrap().get_or_insert(now);
+                let age = now - since;
+                st.warming = age >= starting && age < warming;
+                st.state = if age < starting {
+                    InstanceState::Starting
+                } else {
+                    InstanceState::Running
+                };
+            }
+            st
         }
     }
 
@@ -1755,14 +1796,17 @@ mod tests {
             if self.ignore_ids.load(Ordering::SeqCst) {
                 return self.inner.start(spec).await;
             }
-            self.inner.start_as(spec, id).await
+            self.inner
+                .start_as(spec, id)
+                .await
+                .map(|st| self.slowed(st))
         }
         async fn status(
             &self,
             t: TenantId,
             i: InstanceId,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
-            self.inner.status(t, i).await
+            self.inner.status(t, i).await.map(|st| self.slowed(st))
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
             if *self.failing_stop.lock().unwrap() == Some(i) {
@@ -2835,6 +2879,49 @@ mod tests {
                 ),
                 "{steps}"
             );
+        }
+    }
+
+    /// Review of APP-KEYS: a start that takes most of a flight leaves its health check less time,
+    /// never an answer `not running`: the flight ends with the instance, so the slot keeps it and
+    /// the next request waits for the same one.
+    #[tokio::test]
+    async fn a_slow_start_and_a_slow_health_check_are_never_not_running() {
+        for starting in [35, 57] {
+            let w = world().await;
+            let (a, owner) = w.tenant_app("acme").await;
+            let row = w
+                .deployment(
+                    &a,
+                    owner,
+                    RecordEnv::Preview,
+                    DeploymentState::Ready,
+                    "node22",
+                )
+                .await;
+            let q = query(&row, AppEnv::Preview);
+            let spec: SpecMaker = Arc::new(|row: DeploymentRow| {
+                let spec = Some(checked_spec(identity_of(&row), &["serve"]));
+                Box::pin(async move { spec })
+            });
+            // A request that waits for the whole flight sees its outcome.
+            let d = w.directory(Some(spec)).with_wait(FLIGHT_LIMIT * 2);
+            *w.driver.slow.lock().unwrap() =
+                Some((Duration::from_secs(starting), Duration::from_secs(100)));
+            tokio::time::pause();
+            assert_eq!(
+                d.upstream(&q).await.unwrap(),
+                UpstreamAnswer::Starting,
+                "running after {starting} s, no health result yet"
+            );
+            let id = d.instance_of(&q).expect("the slot keeps the instance");
+            assert!(matches!(
+                d.upstream(&q).await.unwrap(),
+                UpstreamAnswer::Ready { .. }
+            ));
+            assert_eq!(d.instance_of(&q), Some(id));
+            assert_eq!(w.driver.starts.load(Ordering::SeqCst), 1);
+            tokio::time::resume();
         }
     }
 

@@ -326,8 +326,10 @@ pods_lack() {
 # runtime_api_lacks <w:kid or u:kid>...: prints what is missing until the runtime API accepts each
 # kid (w: the workload key, u: the user-token key) and the core each kid it uses; nothing when
 # they do. The core uses a user-token key for the sandboxes only when its Deployment has the volume
-# app-user-published (a release before card APP-KEYS has not). No Deployment ruum-runtime-api lacks
-# nothing (nothing checks these tokens), and neither does a core without the workload key.
+# app-user-published (a release before card APP-KEYS has not). Without the Deployment
+# ruum-runtime-api only the core counts: it can run first (ops/deploy-chart.sh), and it already
+# checks workload tokens and gives the sandboxes the user-token keys. A core without the volumes,
+# or no core at all, lacks nothing.
 runtime_api_lacks() {
   local dep kid all=() workload=() user=()
   for kid in "$@"; do
@@ -337,8 +339,7 @@ runtime_api_lacks() {
   done
   dep="$(k -n ruum get deployment ruum-runtime-api --ignore-not-found -o name)" ||
     die "cannot read the Deployment ruum/ruum-runtime-api; the old keys keep signing"
-  [[ -n "$dep" ]] || return 0
-  pods_lack ruum-runtime-api 'the key sets are loaded' "${all[@]}"
+  [[ -z "$dep" ]] || pods_lack ruum-runtime-api 'the key sets are loaded' "${all[@]}"
   [[ ${#workload[@]} -gt 0 || ${#user[@]} -gt 0 ]] || return 0
   dep="$(k -n ruum get deployment ruum-server --ignore-not-found -o json)" ||
     die "cannot read the Deployment ruum/ruum-server; the old keys keep signing"

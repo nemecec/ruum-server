@@ -54,4 +54,5 @@ uuid.workspace = true
 proptest.workspace = true
 # `#[sqlx::test]` (one database per test) needs the `macros` feature. No `query!` macros are used.
 sqlx = { workspace = true, features = ["macros"] }
-tokio.workspace = true
+# `test-util`: a paused clock for the minute limits of a sandbox start (card APP-KEYS).
+tokio = { workspace = true, features = ["test-util"] }
