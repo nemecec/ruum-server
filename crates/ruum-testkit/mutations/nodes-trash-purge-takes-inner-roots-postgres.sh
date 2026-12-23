@@ -4,6 +4,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="the Postgres purge takes an inner item before its time"
 FILE="crates/ruum-core/src/nodes/postgres.rs"
-PERL='s/if inner_waits \{/if inner_waits \&\& false {/'
+PERL='s/trash_is_over\(&mut t\.tx, ctx\.tenant, &ids, oldest\)/trash_is_over(\&mut t.tx, ctx.tenant, \&ids[..1], oldest)/'
 TESTS="-p ruum-core --lib nodes::conformance::postgres_stores_conform -- --exact"
 PLACEHOLDER=0

@@ -1323,6 +1323,9 @@ mod tests {
         let counted: usize = r.changes.iter().map(change_bytes).sum();
         assert!(counted <= MAX_RESULT_BYTES, "{counted}");
         assert!(body <= counted + 1024, "{body} bytes, counted {counted}");
+        let path = |c: &DiffChange| c.path.as_ref().map_or(0, String::len);
+        let longest = r.changes.iter().map(path).max().unwrap_or(0);
+        assert!(longest <= 4096, "a path of {longest} bytes");
     }
 
     /// Card FILES-SAFE, FILES-2 (review): every change has its whole path, so a small document with

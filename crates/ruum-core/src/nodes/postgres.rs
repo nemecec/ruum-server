@@ -320,6 +320,26 @@ async fn subtree(
         .collect()
 }
 
+/// Whether the trash period of every root of the trash among `ids` is over: its `purge_after`, and the
+/// period of the plan (`oldest`).
+async fn trash_is_over(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    ids: &[Uuid],
+    oldest: OffsetDateTime,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select not exists (select 1 from nodes where tenant_id = $1 and id = any($2) \
+         and trash_root = id and not coalesce(purge_after <= $3 and trashed_at < $4, false))",
+    )
+    .bind(tenant.0)
+    .bind(ids)
+    .bind(crate::now())
+    .bind(oldest)
+    .fetch_one(conn)
+    .await?)
+}
+
 fn from_micros(t: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(t) * 1000)
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
@@ -721,46 +741,23 @@ impl PgNodeStore {
         // Checked again with the root locked: since the sweep read it, the root may have been
         // restored and trashed again, and the plan may have a longer trash period
         // (`super::trash_sweep`). A plan that changes after this point comes after the purge.
-        let mut limit = None;
-        if expired {
+        let limit = if expired {
             let plan: Plan = sqlx::query_scalar("select plan from tenants where id = $1")
                 .bind(ctx.tenant.0)
                 .fetch_one(&mut *t.tx)
                 .await?;
-            let oldest = TrashWindows::of_plan(plan).oldest(true, crate::now());
-            let due: bool = sqlx::query_scalar(
-                "select coalesce(purge_after <= $3 and trashed_at < $4, false) \
-                 from nodes where tenant_id = $1 and id = $2",
-            )
-            .bind(ctx.tenant.0)
-            .bind(id.0)
-            .bind(crate::now())
-            .bind(oldest)
-            .fetch_one(&mut *t.tx)
-            .await?;
-            if !due {
-                return Err(rules::trash_period_not_over());
-            }
-            limit = Some(oldest);
-        }
+            Some(TrashWindows::of_plan(plan).oldest(true, crate::now()))
+        } else {
+            None
+        };
         let rows = subtree(&mut t.tx, ctx.tenant, id, false).await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.node.id.0).collect();
-        // What went to the trash before this root, on its own, keeps its own trash period: the root
-        // waits for it (`super::trash_sweep`).
-        if let Some(oldest) = limit {
-            let inner_waits: bool = sqlx::query_scalar(
-                "select exists (select 1 from nodes where tenant_id = $1 and id = any($2) \
-                 and trash_root = id and not coalesce(purge_after <= $3 and trashed_at < $4, false))",
-            )
-            .bind(ctx.tenant.0)
-            .bind(&ids)
-            .bind(crate::now())
-            .bind(oldest)
-            .fetch_one(&mut *t.tx)
-            .await?;
-            if inner_waits {
-                return Err(rules::trash_period_not_over());
-            }
+        // Also what went to the trash before this root, on its own, inside it: it keeps its own trash
+        // period, and the root waits for it (`super::trash_sweep`).
+        if let Some(oldest) = limit
+            && !trash_is_over(&mut t.tx, ctx.tenant, &ids, oldest).await?
+        {
+            return Err(rules::trash_period_not_over());
         }
         // An agent whose scope is inside the subtree does not stop the purge (card FILES-SAFE,
         // AUTHZ-6): it would block a deletion for ever when its owner is gone. The agent keeps the
