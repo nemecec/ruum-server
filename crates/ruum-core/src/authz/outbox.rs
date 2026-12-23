@@ -61,9 +61,11 @@
 //!
 //! - A refused *move* is a hold too: the node is still at its old place, so a grant on that place,
 //!   a share setting of the node, or a new item below the node would give more than the old and the
-//!   new state. Other moves go, if they have nothing to do with the node or its old place
-//!   ([`is_related`]); else they only leave their old place, and are no hold any more. So of two
+//!   new state. Purges keep their `parent` deletes. Other moves go, if they have nothing to do with
+//!   the node or its old place ([`is_related`]); else they only leave their old place. So of two
 //!   refused moves, one inside the other, neither shows the inner node on the way.
+//! - A node that left its old place and has no new one, or a new node whose place was refused, holds
+//!   grants, share settings and what comes below it, but no other move.
 //!
 //! The previous release does not know `retry_at`. It tries a row that is set aside again and
 //! holds the later rows back, as it always did; it never applies them out of order.
@@ -235,6 +237,9 @@ struct Hold {
     /// than the old and the new state give.
     moved: HashSet<ObjectRef>,
     left: HashSet<ObjectRef>,
+    /// The nodes that have no place in the engine yet: they left the old one, or they are new.
+    /// What their new place takes away is not there yet.
+    nowhere: HashSet<ObjectRef>,
 }
 
 impl Hold {
@@ -249,8 +254,20 @@ impl Hold {
             })
             .map(|u| &u.relationship().object)
             .collect();
+        let old: HashSet<&ObjectRef> = updates
+            .iter()
+            .filter(|u| {
+                matches!(
+                    (Key::of(u), u),
+                    (Key::Place(_), RelationshipUpdate::Delete(_))
+                )
+            })
+            .map(|u| &u.relationship().object)
+            .collect();
+        self.nowhere
+            .extend(new.difference(&old).map(|node| (*node).clone()));
         for u in updates {
-            // A delete and a touch: a move. A new node is nowhere yet, a purged one is gone.
+            // A delete and a touch: a move. A purged node is gone.
             if let (Key::Place(node), RelationshipUpdate::Delete(old)) = (Key::of(u), u)
                 && new.contains(&node)
             {
@@ -277,7 +294,7 @@ impl Hold {
     }
 
     fn any(&self) -> bool {
-        self.roles || !self.share.is_empty() || !self.moved.is_empty()
+        self.roles || !self.share.is_empty() || !self.moved.is_empty() || !self.nowhere.is_empty()
     }
 }
 
@@ -558,6 +575,34 @@ async fn is_related(
     .await?)
 }
 
+/// Those of `nodes` that are below one of `above`, as Postgres has the tree.
+async fn nodes_below(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    nodes: impl Iterator<Item = &ObjectRef>,
+    above: &HashSet<ObjectRef>,
+) -> Result<HashSet<ObjectRef>> {
+    let ids = |o: &ObjectRef| o.object_id.parse::<uuid::Uuid>().ok();
+    let nodes: HashMap<uuid::Uuid, &ObjectRef> = nodes.filter_map(|o| Some((ids(o)?, o))).collect();
+    if nodes.is_empty() || above.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let below: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "with recursive up(start, id) as ( \
+             select id, parent_id from nodes where tenant_id = $1 and id = any($2) \
+             union \
+             select up.start, n.parent_id from up join nodes n on n.id = up.id \
+             where n.tenant_id = $1) \
+         select distinct start from up where id = any($3)",
+    )
+    .bind(tenant.0)
+    .bind(nodes.keys().copied().collect::<Vec<_>>())
+    .bind(above.iter().filter_map(ids).collect::<Vec<_>>())
+    .fetch_all(conn)
+    .await?;
+    Ok(below.iter().map(|id| nodes[id].clone()).collect())
+}
+
 /// What is left of a move, and the token of what was written. `None`: the engine refused it all.
 type Moved = std::result::Result<(ConsistencyToken, Vec<RelationshipUpdate>), String>;
 
@@ -568,15 +613,16 @@ async fn send_move(
     tenant: TenantId,
     authz: &dyn Authz,
     unit: &Unit,
-    hold: &Hold,
+    (hold, below_nowhere): (&Hold, bool),
     newest: Option<&ConsistencyToken>,
 ) -> Result<Moved> {
     let node = unit.updates[0].relationship().object.clone();
-    // Below a node that is still elsewhere, or with such a node or its old place below it, the new
-    // place is not what Postgres says.
+    // Below a node that is still elsewhere or nowhere, or with such a node or its old place below
+    // it, the new place is not what Postgres says.
     let below: HashSet<_> = hold.moved.union(&hold.left).cloned().collect();
-    let elsewhere = !hold.moved.is_empty()
-        && is_related(&mut *conn, tenant, &node, &hold.moved, &below).await?;
+    let elsewhere = below_nowhere
+        || (!hold.moved.is_empty()
+            && is_related(&mut *conn, tenant, &node, &hold.moved, &below).await?);
     let missing = &hold.share;
     let guarded =
         !missing.is_empty() && is_related(&mut *conn, tenant, &node, missing, missing).await?;
@@ -603,8 +649,8 @@ async fn send_move(
         .partition(|u| matches!(u, RelationshipUpdate::Touch(_)));
     let mut request = old.clone();
     if !elsewhere {
-        // The whole move. Else the node only leaves its old place, and the move is not a hold any
-        // more: so two moves never wait for each other.
+        // The whole move. Else the node only leaves its old place, and other moves do not wait for
+        // it any more: so two moves never wait for each other.
         request.append(&mut new);
     }
     request.push(RelationshipUpdate::Touch(guard.clone()));
@@ -670,14 +716,14 @@ async fn send(
         }
     }
     let mut all = role_steps(units(updates));
-    // A purge of the old place of a node that is still there in the engine: what is above that
-    // place can be what keeps the editors of the node from sharing.
-    let under_moved = all.iter().filter(|u| ends_places(u)).any(|u| {
-        let node = &u.updates[0].relationship().object;
-        hold.left.contains(node) || hold.moved.contains(node)
-    });
+    // The nodes whose new place is below a node that is nowhere. They wait for it: it goes before
+    // what is below it, so no two wait for each other.
+    let places = all.iter().filter(|u| u.stage == Stage::Parent);
+    let objects = places.map(|u| &u.updates[0].relationship().object);
+    let below_nowhere = nodes_below(&mut *conn, tenant, objects, &hold.nowhere).await?;
     for i in 0..all.len() {
-        let goes = is_move(&all[i]) || (ends_places(&all[i]) && !under_moved);
+        let goes = is_move(&all[i])
+            || (ends_places(&all[i]) && hold.share.is_empty() && hold.moved.is_empty());
         if !goes || all[i].updates.len() <= LONG_MOVE {
             continue;
         }
@@ -722,10 +768,13 @@ async fn send(
             let (go, wait): (Vec<Unit>, Vec<Unit>) =
                 part.into_iter().partition(|u| match u.stage {
                     Stage::TouchNarrowing | Stage::DeleteGranting => true,
+                    // A purge waits for every refused move, not only for one that has to do with
+                    // it: what is below the purged node in the engine only, Postgres cannot say.
                     Stage::Parent => {
                         is_move(u)
                             || (hold.share.is_empty()
-                                && (hold.moved.is_empty() || (ends_places(u) && !under_moved)))
+                                && hold.moved.is_empty()
+                                && !below_nowhere.contains(&u.updates[0].relationship().object))
                     }
                     Stage::TouchGranting | Stage::DeleteNarrowing => false,
                 });
@@ -747,7 +796,7 @@ async fn send(
             continue;
         }
         requests += 1;
-        let one_by_one = !hold.share.is_empty() || !hold.moved.is_empty();
+        let one_by_one = hold.any();
         let answer = if stage == Stage::Parent && one_by_one && is_move(first) {
             if part.len() > 1 {
                 // One move after the other: each has its own guard.
@@ -757,7 +806,9 @@ async fn send(
                 continue;
             }
             let newest = sent.token.as_ref().or(newest);
-            send_move(&mut *conn, tenant, authz, first, &hold, newest).await?
+            let node = &first.updates[0].relationship().object;
+            let hold = (&hold, below_nowhere.contains(node));
+            send_move(&mut *conn, tenant, authz, first, hold, newest).await?
         } else {
             match authz.write(flat(&part)).await {
                 Ok(t) => Ok((t, Vec::new())),
@@ -2249,33 +2300,27 @@ mod tests {
         let authz = Picky::default();
         let editor = RelationshipUpdate::Touch("node:n#editor@user:e".parse().unwrap());
         let start = [
-            share_off("r"),
+            share_off("root"),
             share_off("new"),
             parent("o", "r"),
             parent("n", "o"),
             viewer("o", "u"),
             editor,
-            parent("z", "r"),
+            parent("r", "root"),
         ];
         put(&pool, t, &start).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
         *authz.not.lock().unwrap() = Some(("node:n#parent".into(), Answer::Refuse));
         put(&pool, t, &[off(parent("n", "o")), parent("n", "new")]).await;
         put(&pool, t, &[off(parent("o", "r")), off(viewer("o", "u"))]).await;
-        // A purge that has nothing to do with it goes.
-        put(&pool, t, &[off(parent("z", "r"))]).await;
+        // Then what was above the old place. Postgres does not know any more that `n` is below it.
+        put(&pool, t, &[off(parent("r", "root"))]).await;
         for _ in 0..2 {
             all_due(&pool, t).await;
             apply_pending(&pool, &authz, 100).await.unwrap();
         }
         assert!(!has(&authz, "node:n", "share", "e").await);
         assert!(!sees(&authz.inner, "n", "u").await, "the grants go");
-        let z = authz
-            .inner
-            .read(&ObjectRef::new("node", "z"))
-            .await
-            .unwrap();
-        assert!(z.is_empty());
         authz.heal();
         for _ in 0..3 {
             all_due(&pool, t).await;
@@ -2284,6 +2329,45 @@ mod tests {
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
         assert!(!has(&authz, "node:n", "share", "e").await);
         assert!(has(&authz, "node:n", "edit", "e").await);
+    }
+
+    /// Kimi's TREE1-DETACH-SHARE-1: a folder left its old place and waits for an inner move. A later
+    /// row ends its own share setting. That waits until the folder is at its new place.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_node_without_a_place_keeps_its_share_setting(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = Picky::default();
+        let editor = RelationshipUpdate::Touch("node:f#editor@user:e".parse().unwrap());
+        let start = [
+            parent("f", "p"),
+            parent("x", "f"),
+            share_off("f"),
+            share_off("q"),
+            editor,
+        ];
+        put(&pool, t, &start).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::Refuse));
+        put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
+        put(&pool, t, &[off(parent("x", "f")), parent("x", "r")]).await;
+        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+        put(&pool, t, &[off(share_off("f"))]).await;
+        authz.heal();
+        for _ in 0..12 {
+            all_due(&pool, t).await;
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!has(&authz, "node:f", "share", "e").await);
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let all = authz
+            .inner
+            .read(&ObjectRef::new("node", "f"))
+            .await
+            .unwrap();
+        let all: Vec<_> = all.iter().map(|r| r.to_string()).collect();
+        assert_eq!(all, ["node:f#editor@user:e", "node:f#parent@node:q"]);
     }
 
     /// Two moves that the engine refused, one node inside the other: they do not wait for each

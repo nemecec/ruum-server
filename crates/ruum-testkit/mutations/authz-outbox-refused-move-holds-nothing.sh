@@ -2,6 +2,6 @@
 # place of a node that Postgres has elsewhere.
 DESCRIPTION="a refused move holds no grant and no share setting"
 FILE="crates/ruum-core/src/authz/outbox.rs"
-PERL='s/self\.roles \|\| !self\.share\.is_empty\(\) \|\| !self\.moved\.is_empty\(\)/self.roles || !self.share.is_empty()/'
+PERL='s/self\.moved\.insert\(node\);//'
 TESTS="-p ruum-core --lib authz::outbox::tests::a_refused_move_gives_nothing_at_the_old_place -- --exact"
 PLACEHOLDER=0

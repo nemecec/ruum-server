@@ -444,6 +444,21 @@ async fn the_repair_ends_old_damage(pool: PgPool) {
         !updates.contains(&&same),
         "the differences only: {updates:?}"
     );
+    // The older row about the place is a refused move for the outbox, so grants wait for it.
+    for _ in 0..2 {
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+            .await
+            .unwrap();
+        sqlx::query("update authz_outbox set retry_at = null where tenant_id = $1")
+            .bind(w.a.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        crate::authz::outbox::apply_pending(&pool, &*w.authz, 100)
+            .await
+            .unwrap();
+    }
     let all = w.authz.all();
     assert!(!all.iter().any(|r| r.subject == old("guest").subject));
     assert_eq!(
