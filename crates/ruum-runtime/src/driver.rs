@@ -2334,6 +2334,7 @@ impl RuntimeDriver for DockerDriver {
                     file_size_limit: None,
                     token_poll_secs: None,
                     token_key: None,
+                    db_ca: None,
                 };
                 launch
                     .check()

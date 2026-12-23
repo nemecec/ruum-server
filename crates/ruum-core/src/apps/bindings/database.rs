@@ -33,7 +33,7 @@
 //! [`super::super::AppService::binding_env_for_start`] is the one function that the start stage
 //! of a code-running workload calls (card W-2n): `RUUM_BINDING_<NAME>` is
 //! `postgres://<role>:<password>@<host>:<port>/<database>?sslmode=<mode>`, an
-//! [`EnvValue::Secret`] (the drivers pass it at start only and redact it from the logs). A
+//! [`EnvValue::Secret`] (on staging with `&sslrootcert=`, the CA of the pooler; the drivers pass it at start only and redact it from the logs). A
 //! password lives 24 hours ([`MAX_CREDENTIAL_LIFETIME`]) and is issued at each start and each
 //! wake from zero; an instance that runs longer needs a renewal (provisional B1D-D3, card B-1e).
 //! No answer, journal entry, audit entry, stage message, log line or `Debug` output holds it.
@@ -120,6 +120,10 @@ pub struct DatabaseBindings {
     pub branch_wait: Duration,
     /// The `sslmode` of the connection URLs (`RUUM_APP_DB_SSLMODE`).
     pub sslmode: String,
+    /// The CA file inside the sandbox that the connection URLs name (`sslrootcert`, card DATA-STG):
+    /// [`crate::runtime::DB_CA_FILE`] when the runtime driver gives the sandboxes the pooler's CA
+    /// (`RUUM_KUBE_POOLER_CA_FILE` is set).
+    pub ca_file: Option<&'static str>,
     /// Serializes, in this process, the choice of a preview's branch (and the write of its
     /// row) with the trash of a branch that no active row uses. Another replica can still
     /// trash a branch that a new preview of the same draft just chose: that preview then fails
@@ -180,16 +184,16 @@ impl DatabaseBindings {
             .filter(|n| *n > 0)
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_BRANCH_WAIT);
-        let sslmode = std::env::var("RUUM_APP_DB_SSLMODE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| SSLMODES.contains(&v.as_str()))
-            .unwrap_or_else(|| DEFAULT_SSLMODE.to_string());
+        let sslmode = sslmode_of(std::env::var("RUUM_APP_DB_SSLMODE").ok().as_deref());
+        let ca_file = std::env::var("RUUM_KUBE_POOLER_CA_FILE")
+            .is_ok_and(|v| !v.trim().is_empty())
+            .then_some(crate::runtime::DB_CA_FILE);
         Self {
             roles,
             databases,
             branch_wait,
             sslmode,
+            ca_file,
             branch_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_next_row: std::sync::atomic::AtomicBool::new(false),
@@ -840,7 +844,7 @@ impl AppService {
                 .roles
                 .issue_credentials(tenant, b.id, role_kind(role), Some(MAX_CREDENTIAL_LIFETIME))
                 .await?;
-            let url = format!("{}?sslmode={}", creds.expose_url(), db.sslmode);
+            let url = binding_url(&creds.expose_url(), &db.sslmode, db.ca_file);
             env.insert(name, EnvValue::Secret(SecretValue::new(url)));
         }
         // The live principal is shared by every release: a publish between the check above
@@ -864,6 +868,32 @@ impl AppService {
     }
 }
 
+/// The `sslmode` of the setting `RUUM_APP_DB_SSLMODE`. A value that is none stands for the strictest
+/// one, with a log line: a typing error never sends a password over a connection without TLS (backlog
+/// B1D-11).
+fn sslmode_of(setting: Option<&str>) -> String {
+    match setting.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_SSLMODE.to_string(),
+        Some(v) if SSLMODES.contains(&v) => v.to_string(),
+        Some(_) => {
+            tracing::error!(
+                "RUUM_APP_DB_SSLMODE is not an sslmode ({}); apps get verify-full",
+                SSLMODES.join(", ")
+            );
+            "verify-full".to_string()
+        }
+    }
+}
+
+/// The connection URL of a database binding. `ca_file` is a path of the platform, without a character
+/// that a query string changes.
+fn binding_url(credentials: &str, sslmode: &str, ca_file: Option<&str>) -> String {
+    let ca = ca_file
+        .map(|f| format!("&sslrootcert={f}"))
+        .unwrap_or_default();
+    format!("{credentials}?sslmode={sslmode}{ca}")
+}
+
 /// `409 conflict`: the deployment runs no workload that may start.
 fn not_running() -> Error {
     Error::Api(
@@ -873,4 +903,32 @@ fn not_running() -> Error {
         )
         .with_details(json!({ "reason": "deployment_not_running" })),
     )
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_sslmode_is_the_strictest_one() {
+        assert_eq!(sslmode_of(None), "prefer");
+        assert_eq!(sslmode_of(Some(" ")), "prefer");
+        assert_eq!(sslmode_of(Some("require ")), "require");
+        assert_eq!(sslmode_of(Some("verify_full")), "verify-full");
+        assert_eq!(sslmode_of(Some("off")), "verify-full");
+    }
+
+    #[test]
+    fn the_url_names_the_ca_file_of_the_sandbox() {
+        let c = "postgres://r_a:p@db.ruum.internal:5432/d_b";
+        assert_eq!(
+            binding_url(c, "verify-full", Some(crate::runtime::DB_CA_FILE)),
+            "postgres://r_a:p@db.ruum.internal:5432/d_b?sslmode=verify-full\
+             &sslrootcert=/var/run/ruum/db-ca.crt"
+        );
+        assert_eq!(
+            binding_url(c, "prefer", None),
+            format!("{c}?sslmode=prefer")
+        );
+    }
 }

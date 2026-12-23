@@ -61,6 +61,11 @@ pub const MIN_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 /// before [`Launch::file_size_limit`], during a rolling update or after a rollback): 256 MiB, the
 /// default disk limit of an app (Kimi review of SBX-2, finding 1).
 pub const DEFAULT_FILE_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+/// The file of the public CA certificate of the database pooler, next to the token file (card
+/// DATA-STG).
+pub const DB_CA_NAME: &str = "db-ca.crt";
+/// The largest CA file the supervisor writes.
+pub const MAX_DB_CA_BYTES: usize = 16 * 1024;
 /// The most arguments of the app's command, and their bytes in all.
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -104,6 +109,11 @@ pub struct Launch {
     /// can read it. `None` from a server of an earlier release.
     #[serde(default)]
     pub token_key: Option<String>,
+    /// The CA certificate (PEM, public) that the app checks the database pooler with (Kubernetes;
+    /// card DATA-STG): the supervisor writes it next to the token file ([`DB_CA_NAME`]), where the
+    /// URL of a database binding names it. Only for a sandbox with the pooler route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_ca: Option<String>,
 }
 
 impl fmt::Debug for Launch {
@@ -237,6 +247,13 @@ impl Launch {
                 "the token key is not {TOKEN_KEY_LEN} lowercase hex digits"
             ));
         }
+        if self
+            .db_ca
+            .as_ref()
+            .is_some_and(|c| c.is_empty() || c.len() > MAX_DB_CA_BYTES)
+        {
+            return Err("the CA of the database pooler is empty or too large".to_owned());
+        }
         if self.pids_limit.is_some_and(|p| p < 8) {
             return Err("a PID limit below 8 cannot run the supervisor".to_owned());
         }
@@ -282,6 +299,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: None,
             token_key: Some("ab".repeat(32)),
+            db_ca: None,
         }
     }
 
@@ -341,6 +359,15 @@ mod tests {
         let mut l = launch();
         l.argv.push("a\0b".into());
         assert!(l.check().is_err());
+        for (ca, ok) in [
+            (String::new(), false),
+            ("x".repeat(MAX_DB_CA_BYTES), true),
+            ("x".repeat(MAX_DB_CA_BYTES + 1), false),
+        ] {
+            let mut l = launch();
+            l.db_ca = Some(ca);
+            assert_eq!(l.check().is_ok(), ok);
+        }
         for bad in [
             "",
             "AB".repeat(32).as_str(),
@@ -370,6 +397,7 @@ mod tests {
             file_size_limit: None,
             token_poll_secs: None,
             token_key: None,
+            db_ca: None,
         };
         assert_eq!(l.check(), Ok(()));
     }

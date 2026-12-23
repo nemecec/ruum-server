@@ -403,3 +403,35 @@ async fn the_lens_of_a_parent_is_as_strict_as_its_descendants() {
         assert!(plain.contains('@'), "{sql}: {plain}");
     }
 }
+
+/// Backlog T-401: the private memory of one session has a hard limit in the cluster (RLIMIT_DATA,
+/// `ruum-data-entrypoint.sh` and `deploy/images/ruum-postgres-data/postgres`). A statement that
+/// raises `work_mem` and sorts in memory, and one that builds a huge value, end with "out of
+/// memory"; another session of the cluster goes on, and the postmaster did not restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_session_cannot_take_the_memory_of_the_cluster() {
+    let Some(engine) = engine().await else { return };
+    let f = vector_fixture(&engine).await;
+    let mut other = engine.admin().await.unwrap();
+    let started = "SELECT pg_catalog.pg_postmaster_start_time()::text";
+    let before = psql(&mut other, started).await.unwrap();
+    let state = engine.resolve(f.db()).await.unwrap();
+    let (mut conn, _) = engine
+        .pool(&state, RoleKind::Owner)
+        .open(&engine)
+        .await
+        .unwrap();
+    // The session may ask for any work_mem: the limit does not depend on a setting.
+    psql(&mut conn, "SET work_mem = '2GB'").await.unwrap();
+    for sql in [
+        "SELECT count(*) FROM (SELECT g FROM generate_series(1, 20000000) g ORDER BY md5(g::text)) s",
+        "SELECT length(string_agg(repeat('x', 1000000), '')) FROM generate_series(1, 700)",
+    ] {
+        let err = psql(&mut conn, sql).await.expect_err(sql);
+        assert!(err.contains("out of memory"), "{sql}: {err}");
+        // The same session works on.
+        assert_eq!(psql(&mut conn, "SELECT 1").await.unwrap(), "1");
+    }
+    close(conn).await;
+    assert_eq!(psql(&mut other, started).await.unwrap(), before);
+}

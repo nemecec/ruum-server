@@ -93,6 +93,14 @@ pub use run_tokens::{RunTokens, renewal_due};
 /// (`contracts/apps/runtime.openapi.yaml`).
 pub const TOKEN_FILE: &str = "/var/run/ruum/token";
 
+/// Where a sandbox with the pooler route finds the public CA certificate of the database pooler
+/// (card DATA-STG). The URL of a database binding names it (`sslrootcert`).
+pub const DB_CA_FILE: &str = "/var/run/ruum/db-ca.crt";
+
+/// The host name of the database pooler inside a sandbox, in its `/etc/hosts` and in the pooler's
+/// certificate (card DATA-STG).
+pub const POOLER_ALIAS: &str = "db.ruum.internal";
+
 /// The environment variable that holds [`TOKEN_FILE`] (`RUUM_TOKEN_FILE`). The platform sets it
 /// inside the sandbox; a spec that sets it is [`RuntimeError::InvalidSpec`].
 ///

@@ -198,6 +198,7 @@ fn an_app_cannot_grow_a_file_of_the_host_past_its_limit() {
         file_size_limit: Some(LIMIT),
         token_poll_secs: None,
         token_key: None,
+        db_ca: None,
     })
     .unwrap();
     let mount = format!(

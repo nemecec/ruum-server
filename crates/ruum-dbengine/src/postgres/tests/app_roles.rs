@@ -1183,6 +1183,90 @@ async fn another_database_cannot_block_the_drop() {
         .expect("restore B");
 }
 
+/// Backlog D5-13 (S-88): B's owner names the step 2 roles of A in a grant and a policy, also in a
+/// restore point of B. `drop_database` of A still leaves none of its roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_database_cannot_keep_the_platform_roles() {
+    let Some(engine) = engine().await else { return };
+    let a = seeded(&engine).await;
+    let b = seeded(&engine).await;
+    let state = engine.resolve(a.db()).await.unwrap();
+    let names: Vec<String> = state
+        .meta
+        .roles
+        .iter()
+        .map(|r| r.role_name.clone())
+        .collect();
+    assert_eq!(names.len(), 7);
+    let list = names
+        .iter()
+        .map(|n| lens::ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    b.migrate(&format!(
+        "GRANT SELECT ON notes TO {list}; \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY theirs ON notes FOR SELECT TO {list} USING (true);"
+    ))
+    .await
+    .expect("B names A's platform roles");
+    engine.create_restore_point(b.db()).await.unwrap();
+    engine.drop_database(a.db()).await.expect("drop A");
+    for name in &names {
+        assert_eq!(role_count(&engine, name).await, "0", "{name}");
+    }
+}
+
+/// Backlog D5-13 (review-d5-2 N1): a live database that a drain closed is never opened to strip a
+/// role out of it. The drop waits, then says "not ready", and the database stays closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strip_never_opens_a_live_database_that_is_closed() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let b = seeded(&engine).await;
+    let a = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    b.migrate(&format!(
+        "GRANT SELECT ON notes TO {}",
+        lens::ident(&a.role_name)
+    ))
+    .await
+    .expect("B names A's app role");
+    let name = b.db().engine_name.clone();
+    // Whoever opens and closes it again is seen: the catalog row of B gets a new version.
+    let mut admin = engine.admin().await.unwrap();
+    let xmin = format!("SELECT xmin::text FROM pg_database WHERE datname = '{name}'");
+    ok(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+            lens::ident(&name)
+        ),
+    )
+    .await;
+    let before = psql(&mut admin, &xmin).await.unwrap();
+    assert!(matches!(
+        engine.drop_app_role(&a.role_ref().unwrap()).await,
+        Err(EngineError::NotReady)
+    ));
+    assert_eq!(
+        psql(&mut admin, &xmin).await.unwrap(),
+        before,
+        "the row of the database changed: somebody opened it"
+    );
+    ok(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+            lens::ident(&name)
+        ),
+    )
+    .await;
+    engine
+        .drop_app_role(&a.role_ref().unwrap())
+        .await
+        .expect("the retry after the drain");
+}
+
 /// The connection limit of a role (empty when it is gone).
 async fn conn_limit(engine: &PostgresEngine, name: &str) -> String {
     let mut admin = engine.admin().await.unwrap();
@@ -1419,6 +1503,7 @@ async fn a_mark_on_a_live_database_takes_nothing() {
         &engine,
         &name,
         std::slice::from_ref(&role.role_name),
+        &[],
     )
     .await
     .expect("mark");

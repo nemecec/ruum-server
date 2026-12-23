@@ -254,6 +254,11 @@ impl GallerySettings {
 ///   the `/etc/hosts` of a sandbox that calls or serves a bound API, under `ruum.internal` and
 ///   each binding name (`<binding>.<api>.ruum.internal`). Without it a spec with that route is
 ///   refused (fails closed);
+/// - `RUUM_KUBE_POOLER` (card DATA-STG, backlog D5-4): the Service of the database pooler as
+///   `host:port`. A sandbox with a database binding gets its address in `/etc/hosts` as
+///   `db.ruum.internal` (`RUUM_DATA_APP_HOST` names the same). Without it such an app does not start
+///   (fails closed). `RUUM_KUBE_POOLER_CA_FILE`: the pooler's public CA certificate (PEM), which
+///   such a sandbox gets as a file; the URL of the binding names it.
 /// - `RUUM_KUBE_SPLIT_LOG_STREAMS` (`on` or `off`, default `off`): read standard output and
 ///   standard error apart (the API server's feature gate `PodLogsQuerySplitStreams`).
 /// - `RUUM_KUBE_EPHEMERAL_STORAGE` (`on` or `off`, default `off`; card SBX-2): the sandbox pods
@@ -305,6 +310,10 @@ pub struct KubeSettings {
     pub egress_proxy: Option<(String, u16)>,
     /// `RUUM_KUBE_INTERNAL_GATEWAY` (card RT-DEPLOY): the runtime API's Service.
     pub internal_gateway: Option<(String, u16)>,
+    /// `RUUM_KUBE_POOLER` (card DATA-STG): the database pooler's Service.
+    pub pooler: Option<(String, u16)>,
+    /// `RUUM_KUBE_POOLER_CA_FILE` (card DATA-STG).
+    pub pooler_ca_file: Option<PathBuf>,
     /// `RUUM_KUBE_EGRESS_CONTROL` and its files (card EGRESS-1); `None`: no internet.
     pub egress_control: Option<EgressControl>,
     pub split_log_streams: bool,
@@ -555,6 +564,12 @@ impl RuntimeSettings {
         };
         let egress_proxy = service_at("RUUM_KUBE_EGRESS_PROXY")?;
         let internal_gateway = service_at("RUUM_KUBE_INTERNAL_GATEWAY")?;
+        let pooler = service_at("RUUM_KUBE_POOLER")?;
+        let pooler_ca_file = get("RUUM_KUBE_POOLER_CA_FILE").map(PathBuf::from);
+        anyhow::ensure!(
+            pooler.is_some() || pooler_ca_file.is_none(),
+            "RUUM_KUBE_POOLER_CA_FILE needs RUUM_KUBE_POOLER"
+        );
         // `host:port` and nothing else: there is no form without TLS, so the control token never
         // crosses a network in clear.
         let egress_control = match (
@@ -676,6 +691,8 @@ impl RuntimeSettings {
             registry,
             egress_proxy,
             internal_gateway,
+            pooler,
+            pooler_ca_file,
             egress_control,
             split_log_streams,
             ephemeral_storage,
@@ -948,6 +965,23 @@ mod tests {
             bad.push(("RUUM_KUBE_INTERNAL_GATEWAY", v));
             assert!(runtime(&bad).is_err(), "RUUM_KUBE_INTERNAL_GATEWAY={v}");
         }
+        // The database pooler (card DATA-STG).
+        assert_eq!((&k.pooler, &k.pooler_ca_file), (&None, &None));
+        let mut db = ok.clone();
+        db.push(("RUUM_KUBE_POOLER_CA_FILE", "/data-ca/ca.crt"));
+        assert!(runtime(&db).is_err(), "a CA without a pooler");
+        db.push((
+            "RUUM_KUBE_POOLER",
+            "data-pooler.ruum-data.svc.cluster.local:5432",
+        ));
+        let RuntimeSettings::Kubernetes(kd) = runtime(&db).unwrap() else {
+            panic!("not kubernetes");
+        };
+        assert_eq!(
+            kd.pooler,
+            Some(("data-pooler.ruum-data.svc.cluster.local".to_owned(), 5432))
+        );
+        assert_eq!(kd.pooler_ca_file, Some(PathBuf::from("/data-ca/ca.crt")));
         assert!(!k.split_log_streams);
         assert!(!k.ephemeral_storage, "off until the release after SBX-2");
         assert_eq!(k.supervisor_listen.port(), 8091);

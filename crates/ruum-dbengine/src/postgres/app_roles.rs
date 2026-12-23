@@ -103,6 +103,10 @@ pub(crate) const DROP_ATTEMPTS: usize = 5;
 /// the database. It is in the shared catalog, so it outlives the database and its meta data.
 const DROPPED_WITH: &str = "ruum: dropped with ";
 
+/// After the name of the database in the comment on one of its step 2 roles (backlog D5-13), so
+/// the app roles go first.
+const PLATFORM_ROLE: &str = " (platform)";
+
 /// The text before the database name in the key of [`lifecycle_lock`].
 const LIFECYCLE_KEY: &str = "ruum lifecycle ";
 
@@ -1414,21 +1418,28 @@ async fn before_drop_hook(engine: &PostgresEngine) -> Result<(), EngineError> {
     r
 }
 
-/// Marks the app roles `names` of `database`, which `drop_database` is about to drop: a comment
+/// Marks the roles `names` of `database`, which `drop_database` is about to drop: a comment
 /// on each role names the database ([`DROPPED_WITH`]). The comment is in the shared catalog, so
 /// a retried `drop_database` still finds the roles after the database and its `ruum_meta.roles`
 /// are gone ([`drop_marked`]). Only `ruum_dbhost` (with `ADMIN` on the role) can set it. A
 /// mark stays when the drop fails: it does nothing while the database exists, and taking it off
-/// could erase the mark of another process's try that dropped the database.
+/// could erase the mark of another process's try that dropped the database. `platform` holds the
+/// step 2 roles of the database: another database's owner can name them in a grant too (backlog
+/// D5-13), so they go the same way.
 pub(crate) async fn mark_for_drop(
     engine: &PostgresEngine,
     database: &str,
     names: &[String],
+    platform: &[EngineRole],
 ) -> Result<(), EngineError> {
-    let text = literal(&format!("{DROPPED_WITH}{database}"));
     let mut sql = String::new();
-    for name in names {
+    let marks = names
+        .iter()
+        .map(|n| (n, ""))
+        .chain(platform.iter().map(|r| (&r.role_name, PLATFORM_ROLE)));
+    for (name, kind) in marks {
         if can_login(engine, name).await?.is_some() {
+            let text = literal(&format!("{DROPPED_WITH}{database}{kind}"));
             sql.push_str(&format!("comment on role {} is {text};\n", ident(name)));
         }
     }
@@ -1467,7 +1478,7 @@ async fn release_connections(engine: &PostgresEngine, names: &[String]) -> Resul
     first.map_or(Ok(()), Err)
 }
 
-/// Drops the app roles that an earlier `drop_database` of `database` marked and could not drop
+/// Drops the roles that a `drop_database` of `database` marked
 /// ([`mark_for_drop`]), once `database` is gone: no login (a resume of another replica may have
 /// let it in again), out of the budget, then [`drop_orphans`]. While the database exists a
 /// mark does nothing.
@@ -1479,13 +1490,14 @@ pub(crate) async fn drop_marked(
     let names: Vec<String> = sqlx::query(
         "select r.rolname::text from pg_catalog.pg_roles r
           where r.rolname ~ '^r_[0-9a-f]{16}$'
-            and pg_catalog.shobj_description(r.oid, 'pg_authid') = $1
+            and pg_catalog.shobj_description(r.oid, 'pg_authid') in ($1, $1 || $3)
             and not exists (select 1 from pg_catalog.pg_database where datname = $2)
-          order by 1",
+          order by pg_catalog.shobj_description(r.oid, 'pg_authid') = $1 desc, 1",
     )
     .persistent(false)
     .bind(format!("{DROPPED_WITH}{database}"))
     .bind(database)
+    .bind(PLATFORM_ROLE)
     .fetch_all(&mut *admin)
     .await
     .map_err(|e| internal("read the marked app roles of a dropped database", e))?
@@ -1534,9 +1546,10 @@ pub(crate) async fn refuse_logins(
 /// default privileges; the role owns nothing there (it cannot connect), and the call fails
 /// closed if it does. A database the engine does not manage (not a neutral name or
 /// not owned by `ruum_dbhost`) is an error. A closed database is waited for 2 seconds (a
-/// drain is short); one that stays closed is opened for the strip and closed again if it is a
-/// restore point of another database (`ruum_meta.ident` says `snapshot`), else the call fails
-/// with `NotReady` (try again).
+/// drain is short); one that stays closed is opened for the strip and closed again only when its
+/// mark says that it is a restore point ([`super::copy::RESTORE_POINT`], checked again inside).
+/// Any other one is a live database that its own drain closed: it is never touched (backlog D5-13,
+/// review-d5-2 N1), and the call fails with `NotReady` (try again).
 async fn strip_elsewhere(
     engine: &PostgresEngine,
     database: &str,
@@ -1546,17 +1559,25 @@ async fn strip_elsewhere(
         let mut admin = engine.admin().await?;
         let row = sqlx::query(
             "select d.datallowconn, d.datdba = (select oid from pg_catalog.pg_roles
-                                                  where rolname = current_user)
+                                                  where rolname = current_user),
+                    coalesce(pg_catalog.shobj_description(d.oid, 'pg_database') = $2, false)
                from pg_catalog.pg_database d where d.datname = $1",
         )
         .persistent(false)
         .bind(database)
+        .bind(super::copy::RESTORE_POINT)
         .fetch_optional(&mut *admin)
         .await
         .map_err(|e| internal("read a database that names the app role", e))?;
-        Ok::<_, EngineError>(row.map(|r| (r.get::<bool, _>(0), r.get::<bool, _>(1))))
+        Ok::<_, EngineError>(row.map(|r| {
+            (
+                r.get::<bool, _>(0),
+                r.get::<bool, _>(1),
+                r.get::<bool, _>(2),
+            )
+        }))
     };
-    let Some((mut open, ours)) = read().await? else {
+    let Some((mut open, ours, mut restore_point)) = read().await? else {
         return Ok(());
     };
     if !ours || !super::is_db_name(database) {
@@ -1570,11 +1591,14 @@ async fn strip_elsewhere(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         match read().await? {
-            Some((o, _)) => open = o,
+            Some((o, _, p)) => (open, restore_point) = (o, p),
             None => return Ok(()),
         }
     }
     let opened = !open;
+    if opened && !restore_point {
+        return Err(EngineError::NotReady);
+    }
     if opened {
         set_allow_connections(engine, database, true).await?;
     }

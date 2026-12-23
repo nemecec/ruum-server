@@ -30,6 +30,13 @@
 #   RUUM_DATA_KEEP_SETTING_READERS=1 (PUBLIC keeps current_setting where it still has it), and
 #   once more without it after the previous release is gone. The laptop stack, CI and the build
 #   server run the server of the same tree, so they run it without.
+# - The pooler (card DATA-STG, backlog D5-4), only with RUUM_DATA_POOLER_PASSWORD: the role
+#   ruum_pooler may log in to postgres and run one function, ruum_pooler.login(name). It answers the
+#   SCRAM verifier of an app role that may log in now and whose password has not ended, and nothing
+#   for any other role. PgBouncer asks it at every login (charts/platform/files/pgbouncer.ini).
+# - A restore point is marked with a comment on its database (the engine does it for new ones since
+#   card DATA-STG), so the engine opens a closed database only when it is one (backlog D5-13).
+# staging runs this same file (deploy/staging/k8s/apply-data.sh).
 set -euo pipefail
 
 # The volatile functions: revoked from PUBLIC, given to ruum_dbhost WITH GRANT OPTION. The list
@@ -108,6 +115,36 @@ GRANT CONNECT ON DATABASE postgres TO ruum_dbhost;
 GRANT SET ON PARAMETER temp_file_limit TO ruum_dbhost;
 SQL
 
+if [[ -n "${RUUM_DATA_POOLER_PASSWORD:-}" ]]; then
+  psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \
+    -v pooler_pw="$RUUM_DATA_POOLER_PASSWORD" <<'SQL'
+SET search_path = pg_catalog, pg_temp;
+SET client_min_messages = warning;
+SELECT 'CREATE ROLE ruum_pooler'
+  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ruum_pooler') \gexec
+SELECT format('ALTER ROLE ruum_pooler LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 10 PASSWORD %L', :'pooler_pw') \gexec
+GRANT CONNECT ON DATABASE postgres TO ruum_pooler;
+CREATE SCHEMA IF NOT EXISTS ruum_pooler;
+REVOKE ALL ON SCHEMA ruum_pooler FROM PUBLIC;
+GRANT USAGE ON SCHEMA ruum_pooler TO ruum_pooler;
+-- Only app roles: the comment is the engine's (TENANT_TAG in crates/ruum-dbengine/src/postgres/
+-- app_roles.rs), and only a role with ADMIN on the app role (ruum_dbhost) can write it. The engine
+-- replaces it when it drops the role's database, so such a role gets no answer either.
+CREATE OR REPLACE FUNCTION ruum_pooler.login(name pg_catalog.text, OUT uname pg_catalog.text, OUT phash pg_catalog.text)
+  RETURNS SETOF pg_catalog.record LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT a.rolname::text, a.rolpassword FROM pg_authid a
+   WHERE a.rolname::text = login.name
+     AND a.rolname::text ~ '^r_[0-9a-f]{16}$'
+     AND a.rolcanlogin AND NOT a.rolsuper
+     AND a.rolvaliduntil > now()
+     AND a.rolpassword LIKE 'SCRAM-SHA-256$%'
+     AND shobj_description(a.oid, 'pg_authid') ~ '^ruum: app of [0-9a-f]{16}$'
+$$;
+REVOKE ALL ON FUNCTION ruum_pooler.login(pg_catalog.text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ruum_pooler.login(pg_catalog.text) TO ruum_pooler;
+SQL
+fi
+
 psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname template1 \
   -c "SET search_path = pg_catalog, pg_temp" -c "$REVOKE_SQL"
 psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname template1 <<'SQL'
@@ -143,6 +180,14 @@ while IFS='|' read -r db open; do
   psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname "$db" \
     -c "SET search_path = pg_catalog, pg_temp" -c "$GRANT_OWNER_SQL"
   if [[ $open != t ]]; then
+    # A restore point made before card DATA-STG has no mark (RESTORE_POINT in postgres/copy.rs).
+    if [[ "$(psql -v ON_ERROR_STOP=1 -X -q -At --username "${POSTGRES_USER:-postgres}" --dbname "$db" \
+      -c "SET search_path = pg_catalog, pg_temp" -c "SELECT to_regclass('ruum_meta.ident') IS NOT NULL")" == t ]] &&
+      [[ "$(psql -v ON_ERROR_STOP=1 -X -q -At --username "${POSTGRES_USER:-postgres}" --dbname "$db" \
+        -c "SET search_path = pg_catalog, pg_temp" -c "SELECT state FROM ruum_meta.ident WHERE id = 1")" == snapshot ]]; then
+      psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \
+        -c "COMMENT ON DATABASE \"$qdb\" IS 'ruum: restore point'"
+    fi
     psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \
       -c "ALTER DATABASE \"$qdb\" ALLOW_CONNECTIONS false"
   fi
