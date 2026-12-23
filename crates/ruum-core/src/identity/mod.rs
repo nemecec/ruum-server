@@ -75,6 +75,20 @@ pub const LOGIN_COOKIE: &str = "ruum_login";
 pub const LOGIN_COOKIE_PREFIX: &str = "ruum_login_";
 /// How long a web session lives without use.
 pub const SESSION_DAYS: i64 = 30;
+/// How long a web session lives at most, counted from its sign-in, however often it is used (card
+/// MAIL-1, AUTH-6). After it the person signs in again. Provisional: the person confirms it.
+pub const SESSION_MAX_DAYS: i64 = 90;
+
+/// When a session that started at `created_at` and is used at `now` ends: [`SESSION_DAYS`] after
+/// this use, but never later than [`SESSION_MAX_DAYS`] after its start.
+pub fn session_expiry(created_at: OffsetDateTime, now: OffsetDateTime) -> OffsetDateTime {
+    (now + time::Duration::days(SESSION_DAYS)).min(session_last_day(created_at))
+}
+
+/// The absolute end of a session that started at `created_at`.
+pub fn session_last_day(created_at: OffsetDateTime) -> OffsetDateTime {
+    created_at + time::Duration::days(SESSION_MAX_DAYS)
+}
 /// How often a session row records its last use, at most.
 pub const SESSION_TOUCH_SECONDS: i64 = 300;
 /// The visible prefix of WebDAV app passwords (decision 0001-7).
@@ -398,6 +412,13 @@ pub trait IdentityStore: Send + Sync {
     /// identity is unknown links to an existing user only when its email is verified and equal
     /// to the verified email of that user; otherwise it makes a new user. An unverified email
     /// that a verified user already has is kept on the new user, but not as verified.
+    ///
+    /// A new link to an existing user is never silent (card MAIL-1, AUTH-1; design 4.2.1): it
+    /// writes `auth.identity_linked` in the user's home tenant and mails a notice to every
+    /// verified address of the account ([`notice_addresses`]), in the transaction of the link. A
+    /// known identity whose address changed at the provider gets the new address on its own row,
+    /// with `auth.identity_email_changed`; the address of the user (`users.email`) does not move
+    /// (backlog A-33).
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User>;
     async fn get_user(&self, id: UserId) -> Result<User>;
     /// The user with this verified email, if any.
@@ -536,6 +557,41 @@ pub trait IdentityStore: Send + Sync {
         secret: &str,
         client: &crate::audit::events::ClientInfo,
     ) -> Result<Authenticated>;
+}
+
+/// The audit action of an identity linked to an existing account by its verified address.
+pub const IDENTITY_LINKED: &str = "auth.identity_linked";
+/// The audit action of a known identity whose address changed at the identity provider.
+pub const IDENTITY_EMAIL_CHANGED: &str = "auth.identity_email_changed";
+
+/// Where the notice of a new link goes: the account's verified address and the verified address
+/// of each identity that the account had before the link, each once. After an address moved to
+/// another person, the account's stored address is that person's; the address that the owner's own
+/// identity has now still reaches the owner.
+pub(crate) fn notice_addresses(user: &User, before: &[Identity]) -> Vec<String> {
+    let mut to: Vec<String> = Vec::new();
+    let own = user.email_verified.then_some(user.email.as_str());
+    let linked = before
+        .iter()
+        .filter(|i| i.email_verified)
+        .filter_map(|i| i.email.as_deref());
+    for address in own.into_iter().chain(linked) {
+        if !address.is_empty() && !to.iter().any(|t| t.eq_ignore_ascii_case(address)) {
+            to.push(address.to_string());
+        }
+    }
+    to
+}
+
+/// The address and its state that a login gives a known identity, when they differ from the
+/// stored ones. A login without an address changes nothing.
+pub(crate) fn changed_address<'a>(
+    login: &'a VerifiedLogin,
+    stored: Option<&str>,
+    stored_verified: bool,
+) -> Option<&'a str> {
+    let email = login.email.as_deref().filter(|e| !e.is_empty())?;
+    (stored != Some(email) || stored_verified != login.email_verified).then_some(email)
 }
 
 /// A web session checks for email grants to bind at most once in this many seconds

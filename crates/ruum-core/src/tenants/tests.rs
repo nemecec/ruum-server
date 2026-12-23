@@ -1680,11 +1680,177 @@ async fn a_paused_agent_of_a_removed_person_stays_off(a: Area) {
     );
 }
 
+/// Card MAIL-1, AUTH-3: the open invitations of an admin end when the admin is removed, leaves or
+/// is demoted, so nobody comes back through an invitation of their own. The invitations of others
+/// stay, and so do those of an owner who becomes an admin (they may still invite).
+async fn a_removed_or_demoted_admin_leaves_no_open_invitation(a: Area) {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Removed,
+        Left,
+        Demoted,
+    }
+    for end in [End::Removed, End::Left, End::Demoted] {
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let eve = t.member.id;
+        a.tenants
+            .update_member(&oc, eve, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let ec = ctx(tid, eve);
+        let second = user(&a, "eve-private").await;
+        let (_, own) = a
+            .tenants
+            .invite(&ec, second.email.clone(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let colleague = user(&a, "colleague").await;
+        let (kept, of_owner) = a
+            .tenants
+            .invite(&oc, colleague.email.clone(), MemberRole::Member, None)
+            .await
+            .unwrap();
+        match end {
+            End::Removed => a.tenants.remove_member(&oc, eve).await.unwrap(),
+            End::Left => a.tenants.remove_member(&ec, eve).await.unwrap(),
+            End::Demoted => {
+                a.tenants
+                    .update_member(&oc, eve, MemberRole::Member, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        // The list shows the owner's invitation only, and Eve's does not work.
+        let open = a
+            .tenants
+            .list_invitations(&oc, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(
+            open.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![kept.id],
+            "{end:?}"
+        );
+        assert_eq!(
+            code(
+                a.tenants
+                    .accept_invitation(&Actor::user(second.id), &own)
+                    .await
+            ),
+            ErrorCode::NotFound,
+            "{end:?}"
+        );
+        assert_eq!(a.tenants.role_of(tid, second.id).await.unwrap(), None);
+        a.tenants
+            .accept_invitation(&Actor::user(colleague.id), &of_owner)
+            .await
+            .unwrap();
+        // The audit entry says how many ended.
+        let action = match end {
+            End::Demoted => "member.role_changed",
+            _ => "member.removed",
+        };
+        let entry = crate::identity::tests::audit_actions(&a, tid)
+            .await
+            .into_iter()
+            .rfind(|e| e.action == action)
+            .unwrap();
+        assert_eq!(entry.data["invitations_revoked"], 1, "{end:?}");
+    }
+}
+
+/// Card MAIL-1, AUTH-3, the second guard: an invitation that is still open although its inviter
+/// may no longer invite (committed during the removal, or left by the previous release) does not
+/// work.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_invitation_needs_an_inviter_who_may_invite(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+    a.tenants
+        .update_member(&oc, t.member.id, MemberRole::Admin, None)
+        .await
+        .unwrap();
+    let guest = user(&a, "second").await;
+    let (inv, token) = a
+        .tenants
+        .invite(
+            &ctx(tid, t.member.id),
+            guest.email.clone(),
+            MemberRole::Admin,
+            None,
+        )
+        .await
+        .unwrap();
+    a.tenants.remove_member(&oc, t.member.id).await.unwrap();
+    // As if the invitation had been committed right after the removal.
+    let mut c = system(&pool).await;
+    sqlx::query("update invitations set revoked_at = null where id = $1")
+        .bind(inv.id)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    drop(c);
+    assert_eq!(
+        code(
+            a.tenants
+                .accept_invitation(&Actor::user(guest.id), &token)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    assert_eq!(a.tenants.role_of(tid, guest.id).await.unwrap(), None);
+}
+
+/// Card MAIL-1, AUTH-3: an accept takes the limit lock before the invitation row, as a demotion
+/// does (`update_member`), so the two never wait for each other in a circle.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_accept_holds_no_invitation_while_it_waits(pool: sqlx::PgPool) {
+    use std::time::Duration;
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+    let guest = user(&a, "waiting").await;
+    let (inv, token) = a
+        .tenants
+        .invite(&oc, guest.email.clone(), MemberRole::Member, None)
+        .await
+        .unwrap();
+    // The steps of a demotion: the limit lock, and then the invitations.
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "set local ruum.system = 'on'",
+        "set local lock_timeout = '2s'",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    hold::lock_for_count(&mut tx, tid).await.unwrap();
+    let (tenants, who) = (a.tenants.clone(), Actor::user(guest.id));
+    let accept = tokio::spawn(async move { tenants.accept_invitation(&who, &token).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!accept.is_finished(), "the accept waits for the limit lock");
+    sqlx::query("update invitations set revoked_at = now() where id = $1")
+        .bind(inv.id)
+        .execute(&mut *tx)
+        .await
+        .expect("the waiting accept does not hold the invitation");
+    tx.commit().await.unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(10), accept)
+        .await
+        .expect("the accept goes on")
+        .unwrap();
+    assert_eq!(code(accepted), ErrorCode::NotFound);
+    assert_eq!(a.tenants.role_of(tid, guest.id).await.unwrap(), None);
+}
+
 crate::conformance!(
     a_paused_agent_of_a_removed_person_stays_off,
     a_removed_person_keeps_no_role_in_the_graph,
     two_owners_who_leave_at_once_leave_one,
     a_removed_person_gets_no_live_agent,
+    a_removed_or_demoted_admin_leaves_no_open_invitation,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,

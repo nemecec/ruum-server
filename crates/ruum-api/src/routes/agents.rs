@@ -203,6 +203,14 @@ pub async fn oauth_authorize(
     );
     if signed_in {
         found(&consent_path)
+    } else if !super::auth::sign_in_can_return_to(&state, &consent_path)? {
+        // The sign-in keeps the whole request in a cookie, and a browser drops one that is too
+        // long: the client hears it now, instead of a sign-in that fails each time (card
+        // MAIL-1, AUTH-11).
+        back(
+            "invalid_request",
+            "state and redirect_uri are too long for a sign-in; send a shorter state",
+        )
     } else {
         let login = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("return_to", &consent_path)

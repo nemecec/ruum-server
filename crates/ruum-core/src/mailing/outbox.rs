@@ -15,15 +15,24 @@
 //! - invitation mail: sends only while the invitation is pending (not accepted, revoked or
 //!   expired). It mints a new token at the send (`invitation_tokens`), so no token is ever
 //!   stored in the outbox; a failed send takes the token back.
+//! - identity notice (card MAIL-1): sends while the account exists.
 //! - sends; on success sets `sent_at` and clears `payload`. On failure it retries after 1, 5
 //!   and 30 minutes, then every hour, and gives up 24 hours after the row was made
 //!   (`given_up_at`, `payload` cleared).
+//! - a row that this release cannot read (an unknown kind, or a payload of another shape) is set
+//!   aside for 10 minutes and given up after 24 hours; it never stops the rows behind it (card
+//!   MAIL-1, RELIABILITY-2).
+//!
+//! The mailer ends each send within its own limit
+//! ([`crate::tenants::mail::SMTP_SEND_LIMIT`]), because the send runs in the transaction that
+//! holds the row lock. The worker logs a warning while the oldest unsent mail is older than
+//! [`WAITING_WARN_MINUTES`].
 //!
 //! [`clean`] (run by the worker every 10 minutes) deletes sent, given-up and dropped rows after
 //! [`KEEP_DAYS`] days, the token rows of invitations that ended [`KEEP_DAYS`] days ago (the
 //! invitation row keeps its state), and rate counter windows older than a day.
 
-use super::{InvitationFields, IssueRevealFields, ShareFields};
+use super::{IdentityLinkedFields, InvitationFields, IssueRevealFields, ShareFields};
 use crate::error::{Error, Result};
 use crate::identity::secret;
 use crate::ids::TenantId;
@@ -40,6 +49,9 @@ use uuid::Uuid;
 pub const KEEP_DAYS: i32 = 7;
 /// The worker gives up on a row this many hours after it was made.
 pub const GIVE_UP_HOURS: i64 = 24;
+/// The worker warns while a mail waits longer than this (checked with the clean-up). Provisional
+/// (card MAIL-1): longer than the first two retries.
+pub const WAITING_WARN_MINUTES: i64 = 15;
 /// The most rows one round sends.
 const ROUND_LIMIT: usize = 50;
 
@@ -65,6 +77,9 @@ pub enum Queued {
         issue_node_id: Uuid,
         fields: IssueRevealFields,
     },
+    IdentityLinked {
+        fields: IdentityLinkedFields,
+    },
 }
 
 /// Writes a mail row in the caller's transaction (which has set `ruum.tenant_id`). `sender` is
@@ -87,6 +102,7 @@ pub async fn queue(
             issue_node_id,
             fields,
         } => ("issue_reveal", Some(*issue_node_id), None, json(fields)?),
+        Queued::IdentityLinked { fields } => ("identity_linked", None, None, json(fields)?),
     };
     sqlx::query(
         "insert into mail_outbox (tenant_id, id, kind, to_email, node_id, invitation_id, \
@@ -163,7 +179,8 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         // The row lock guards the send below: an idle limit would let a slow mail go out twice.
         crate::db_pool::hold_while_idle(&mut tx).await?;
         let Some(row) = sqlx::query(
-            "select tenant_id, id, kind, to_email, node_id, invitation_id, payload, attempts, \
+            "select tenant_id, id, kind, to_email, node_id, invitation_id, sender_user_id, \
+             payload, attempts, \
              created_at < now() - make_interval(hours => $1) as too_old \
              from mail_outbox where sent_at is null and given_up_at is null \
              and dropped_at is null and next_attempt_at <= now() \
@@ -181,6 +198,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         let to: String = row.try_get("to_email")?;
         let node: Option<Uuid> = row.try_get("node_id")?;
         let invitation: Option<Uuid> = row.try_get("invitation_id")?;
+        let sender: Option<Uuid> = row.try_get("sender_user_id")?;
         let payload: Option<serde_json::Value> = row.try_get("payload")?;
         let attempts: i32 = row.try_get("attempts")?;
         let too_old: bool = row.try_get("too_old")?;
@@ -189,37 +207,32 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         // that knows it, not dropped (Kimi review of X-2, finding 2). After GIVE_UP_HOURS (for
         // example after a rollback) the row is given up like a failed one and its payload is
         // deleted, so it does not wait for ever (review of X-2, note N2).
-        if !matches!(kind.as_str(), "share" | "invitation" | "issue_reveal") {
-            if too_old {
-                sqlx::query(
-                    "update mail_outbox set given_up_at = now(), payload = null, \
-                     last_error = 'a mail kind this release does not know' where id = $1",
-                )
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                tracing::warn!(mail = %id, kind = %kind, "gave up on a mail of an unknown kind");
-                round.given_up += 1;
-                continue;
-            }
-            sqlx::query(
-                "update mail_outbox set next_attempt_at = now() + interval '10 minutes' \
-                 where id = $1",
+        if !matches!(
+            kind.as_str(),
+            "share" | "invitation" | "issue_reveal" | "identity_linked"
+        ) {
+            set_aside(
+                &mut tx,
+                id,
+                too_old,
+                "a mail kind this release does not know",
             )
-            .bind(id)
-            .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            round.given_up += usize::from(too_old);
             continue;
         }
         let alive = match (kind.as_str(), node, invitation) {
             ("share", Some(n), _) => share_alive(&mut tx, tenant, n, &to).await?,
             ("invitation", _, Some(i)) => invitation_pending(&mut tx, i).await?,
             ("issue_reveal", Some(n), _) => issue_reveal_alive(&mut tx, tenant, n, &to).await?,
+            ("identity_linked", _, _) => match sender {
+                Some(user) => account_alive(&mut tx, user).await?,
+                None => false,
+            },
             _ => false,
         };
-        if !alive || payload.is_none() {
+        let Some(payload) = payload.filter(|_| alive) else {
             sqlx::query("update mail_outbox set dropped_at = now(), payload = null where id = $1")
                 .bind(id)
                 .execute(&mut *tx)
@@ -227,25 +240,24 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
             tx.commit().await?;
             round.dropped += 1;
             continue;
-        }
-        let payload = payload.unwrap_or_default();
+        };
+        // A payload that does not read (another release wrote it, or the row is damaged) must
+        // not stop the rows behind it: an error here would end every round of every server at
+        // this row, for ever (card MAIL-1, RELIABILITY-2).
+        let Some(content) = Content::read(&kind, node, invitation, payload) else {
+            set_aside(&mut tx, id, too_old, "a payload this release cannot read").await?;
+            tx.commit().await?;
+            round.given_up += usize::from(too_old);
+            continue;
+        };
         // The send, inside a savepoint for the token of an invitation: a failed send takes the
         // token back.
         let mut sp = sqlx::Connection::begin(&mut *tx).await?;
-        let mail = match (kind.as_str(), node, invitation) {
-            ("share", Some(n), _) => {
-                let fields: ShareFields = serde_json::from_value(payload)
-                    .map_err(|e| Error::Internal(format!("mail_outbox payload: {e}")))?;
-                fields.render(&to, public_url, tenant, n)
-            }
-            ("issue_reveal", Some(_), _) => {
-                let fields: IssueRevealFields = serde_json::from_value(payload)
-                    .map_err(|e| Error::Internal(format!("mail_outbox payload: {e}")))?;
-                fields.render(&to)
-            }
-            (_, _, Some(i)) => {
-                let fields: InvitationFields = serde_json::from_value(payload)
-                    .map_err(|e| Error::Internal(format!("mail_outbox payload: {e}")))?;
+        let mail = match content {
+            Content::Share(n, fields) => fields.render(&to, public_url, tenant, n),
+            Content::IssueReveal(fields) => fields.render(&to),
+            Content::IdentityLinked(fields) => fields.render(&to, public_url),
+            Content::Invitation(i, fields) => {
                 let token = secret::random_secret(INVITATION_PREFIX);
                 sqlx::query(
                     "insert into invitation_tokens (tenant_id, invitation_id, token_hash) \
@@ -258,7 +270,6 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
                 .await?;
                 fields.render(&to, &accept_url(public_url, &token))
             }
-            _ => unreachable!("checked above"),
         };
         match mailer.send(mail).await {
             Ok(()) => {
@@ -304,6 +315,94 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         tx.commit().await?;
     }
     Ok(round)
+}
+
+/// The fields of a row that this release knows.
+enum Content {
+    Share(Uuid, ShareFields),
+    Invitation(Uuid, InvitationFields),
+    IssueReveal(IssueRevealFields),
+    IdentityLinked(IdentityLinkedFields),
+}
+
+impl Content {
+    /// The fields of a row, or `None` when the payload does not read as its kind. The reason is
+    /// left out on purpose: the text of a `serde_json` error can hold a value of the payload.
+    fn read(
+        kind: &str,
+        node: Option<Uuid>,
+        invitation: Option<Uuid>,
+        payload: serde_json::Value,
+    ) -> Option<Self> {
+        match (kind, node, invitation) {
+            ("share", Some(n), _) => serde_json::from_value(payload)
+                .ok()
+                .map(|f| Content::Share(n, f)),
+            ("invitation", _, Some(i)) => serde_json::from_value(payload)
+                .ok()
+                .map(|f| Content::Invitation(i, f)),
+            ("issue_reveal", _, _) => serde_json::from_value(payload)
+                .ok()
+                .map(Content::IssueReveal),
+            ("identity_linked", _, _) => serde_json::from_value(payload)
+                .ok()
+                .map(Content::IdentityLinked),
+            _ => None,
+        }
+    }
+}
+
+/// Sets a row aside that this release cannot send: the next try is in 10 minutes (another
+/// release may know it), or the row is given up when it is `too_old`.
+async fn set_aside(conn: &mut PgConnection, id: Uuid, too_old: bool, why: &str) -> Result<()> {
+    if too_old {
+        sqlx::query(
+            "update mail_outbox set given_up_at = now(), payload = null, last_error = $2 \
+             where id = $1",
+        )
+        .bind(id)
+        .bind(why)
+        .execute(conn)
+        .await?;
+        tracing::warn!(mail = %id, why, "gave up on a mail");
+    } else {
+        sqlx::query(
+            "update mail_outbox set next_attempt_at = now() + interval '10 minutes', \
+             last_error = $2 where id = $1",
+        )
+        .bind(id)
+        .bind(why)
+        .execute(conn)
+        .await?;
+        tracing::warn!(mail = %id, why, "a mail was set aside");
+    }
+    Ok(())
+}
+
+/// The minutes that the oldest unsent mail has waited (0: none waits).
+pub async fn oldest_waiting_minutes(pool: &PgPool) -> Result<i64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await?;
+    let minutes: i64 = sqlx::query_scalar(
+        "select coalesce(floor(extract(epoch from now() - min(created_at)) / 60), 0)::bigint \
+         from mail_outbox where sent_at is null and given_up_at is null and dropped_at is null",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(minutes)
+}
+
+/// The account of an identity notice still exists.
+async fn account_alive(conn: &mut PgConnection, user: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from users where id = $1 and deleted_at is null)",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// The node is live and a grant on it still exists for the recipient: an email grant for the
@@ -429,6 +528,14 @@ pub async fn run_worker(
                 Ok(c) if c != Cleaned::default() => tracing::info!(?c, "mail outbox clean-up"),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "the mail outbox clean-up failed"),
+            }
+            // Silence must be visible: a relay that never takes the mail gives only retries.
+            match oldest_waiting_minutes(&pool).await {
+                Ok(minutes) if minutes >= WAITING_WARN_MINUTES => {
+                    tracing::warn!(minutes, "the oldest unsent mail waits too long")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "the age of the mail outbox is not known"),
             }
         }
         let _ = tokio::time::timeout(every, WAKE.notified()).await;

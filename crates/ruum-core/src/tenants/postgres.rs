@@ -224,6 +224,25 @@ async fn node_revision(conn: &mut PgConnection, t: TenantId, node: Uuid) -> Resu
     )
 }
 
+/// Ends the open invitations that `user` made in `tenant`, in the caller's transaction. Returns
+/// how many. Their queued mails are dropped by the outbox, which sends only for a pending one.
+async fn revoke_invitations_of(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "update invitations set revoked_at = now() where tenant_id = $1 \
+         and coalesce(created_obo, created_by) = $2 and accepted_at is null \
+         and revoked_at is null",
+    )
+    .bind(tenant)
+    .bind(user)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Switches a transaction that started as a system lookup to tenant `t` and `user`, so the
 /// writes that follow are under the row-level security of that tenant.
 pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: UserId) -> Result<()> {
@@ -972,6 +991,13 @@ impl TenantStore for PgTenantStore {
             .bind(content)
             .execute(&mut *tx)
             .await?;
+            // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
+            // AUTH-3).
+            let ended = if rules::ends_invitations(old.0, Some(new.0)) {
+                revoke_invitations_of(&mut tx, ctx.tenant, user).await?
+            } else {
+                0
+            };
             outbox = enqueue(
                 &mut tx,
                 ctx.tenant,
@@ -990,6 +1016,7 @@ impl TenantStore for PgTenantStore {
                     "new_role": new.0,
                     "old_content_role": old.1,
                     "new_content_role": new.1,
+                    "invitations_revoked": ended,
                 }),
             )
             .await?;
@@ -1165,6 +1192,10 @@ impl TenantStore for PgTenantStore {
             crate::apps::roles::postgres::remove_user_grants(&mut tx, ctx, user).await?;
         tuples.extend(role_tuples);
 
+        // The open invitations that the person made: with one of them they could come back, also
+        // as an admin (card MAIL-1, AUTH-3).
+        let invitations = revoke_invitations_of(&mut tx, t, user).await?;
+
         let outbox = enqueue(&mut tx, t, &tuples).await?;
         audit(
             &mut tx,
@@ -1179,6 +1210,7 @@ impl TenantStore for PgTenantStore {
                 "share_links_revoked": links.len(),
                 "app_role_grants_removed": roles_removed,
                 "agents_disabled": agents,
+                "invitations_revoked": invitations,
             }),
         )
         .await?;
@@ -1388,23 +1420,36 @@ impl TenantStore for PgTenantStore {
         let mut tx = self.area.system().await?;
         // A token works only while its invitation is pending: revoked, expired (and accepted
         // by someone else, below) invitations end all their tokens (decision 0003-3).
-        let r = sqlx::query(crate::sql!(
-            "select {INVITATION_COLS}, accepted_by from invitations where id = \
+        let hash = secret::sha256(token.trim());
+        let t: TenantId = sqlx::query_scalar(
+            "select tenant_id from invitations where id = \
              (select invitation_id from invitation_tokens where token_hash = $1) \
+             and revoked_at is null and expires_at > now()",
+        )
+        .bind(&hash[..])
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::not_found("invitation"))?;
+        leave_system(&mut tx, t, user).await?;
+        // The limit lock before the membership is read: a change of this membership, another
+        // new member or a plan change waits, so the count check below sees the current role
+        // (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4). It also comes before the lock
+        // of the invitation row: `update_member` holds the limit lock when it ends the
+        // invitations of a demoted admin, and the other order is a deadlock (card MAIL-1).
+        let plan = hold::lock_for_count(&mut tx, t).await?;
+        // Read under both locks: the invitation may have ended during the wait.
+        let r = sqlx::query(crate::sql!(
+            "select {INVITATION_COLS}, accepted_by from invitations where tenant_id = $2 \
+             and id = (select invitation_id from invitation_tokens where token_hash = $1) \
              and revoked_at is null and expires_at > now() for update"
         ))
-        .bind(&secret::sha256(token.trim())[..])
+        .bind(&hash[..])
+        .bind(t)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::not_found("invitation"))?;
         let inv = invitation_from(&r)?;
         let accepted_by: Option<UserId> = r.try_get("accepted_by")?;
-        let t = inv.tenant_id;
-        leave_system(&mut tx, t, user).await?;
-        // The limit lock before the membership is read: a change of this membership, another
-        // new member or a plan change waits, so the count check below sees the current role
-        // (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4).
-        let plan = hold::lock_for_count(&mut tx, t).await?;
         if inv.accepted_at.is_some() {
             if accepted_by != Some(user) {
                 return Err(Error::Api(
@@ -1417,6 +1462,17 @@ impl TenantStore for PgTenantStore {
                 .map_err(|_| Error::not_found("invitation"))?;
             tx.commit().await?;
             return Ok(m);
+        }
+        // The inviter must still be allowed to invite (card MAIL-1, AUTH-3): an invitation that
+        // was committed while its inviter was removed or demoted, or that a server of the
+        // previous release left open, does not work. A removal that runs at the same time waits
+        // for the invitation row, or this call waits for it and finds the invitation ended.
+        let inviter = match inv.invited_by.effective_user() {
+            Some(u) => role_in(&mut tx, t, u).await?,
+            None => None,
+        };
+        if !rules::may_invite(inviter) {
+            return Err(Error::not_found("invitation"));
         }
         let current = access_in(&mut tx, t, user).await?;
         let old = current.map(|c| c.0);
