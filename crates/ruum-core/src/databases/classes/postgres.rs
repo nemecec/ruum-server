@@ -248,6 +248,7 @@ impl ColumnStore for PgColumnStore {
         &self,
         tenant: TenantId,
         node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         kept: &[KeptClass],
         version: VersionId,
@@ -256,7 +257,7 @@ impl ColumnStore for PgColumnStore {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
         lock_database(&mut tx, tenant, node).await?;
         let existing = read_rows(&mut tx, tenant, node).await?;
-        let (rows, raised, changed) = plan_kept(&existing, live, kept, version, now);
+        let (rows, raised, changed) = plan_kept(&existing, manifest, live, kept, version, now);
         if changed {
             replace_rows(&mut tx, tenant, node, &rows).await?;
         }

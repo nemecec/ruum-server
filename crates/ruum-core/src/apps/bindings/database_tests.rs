@@ -611,10 +611,9 @@ async fn an_outdated_branch_serves_no_preview() {
             .binding_env_for_start(w.team.id, app, first)
             .await
             .unwrap_err();
-    assert_eq!(
-        e.to_api().hint.as_deref(),
-        Some("database_branch_not_ready")
-    );
+    let e = e.to_api();
+    assert_eq!(e.hint.as_deref(), Some("database_branch_not_ready"));
+    assert!(e.message.contains("stricter class"), "{}", e.message);
     let second = w.ready(&w.a(), app, &yaml, Some("feature")).await;
     let fresh = w.active_of(second).await[0].target_node_id;
     assert_ne!(fresh, branch, "the outdated branch is not reused");
