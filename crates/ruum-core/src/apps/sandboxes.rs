@@ -910,20 +910,19 @@ impl SandboxDirectory {
             Err(RuntimeError::NotFound { .. }) => return Ok(false),
             Err(e) => return Err(runtime(e)),
         }
-        match inner.driver.touch(q.tenant_id, id).await {
-            Ok(()) => {}
-            // It ended since the status.
-            Err(RuntimeError::NotFound { .. } | RuntimeError::InvalidState { .. }) => {
-                return Ok(false);
-            }
-            Err(e) => return Err(runtime(e)),
-        }
+        // The place first: an instance whose place cannot be recorded is not kept awake, or it would
+        // run on when the workspace limit no longer counts it.
         if !inner.mark_active(&key, id).await? {
             // Cleared or replaced since the slot was read.
             return Ok(false);
         }
         inner.adopt(&key, epoch, id, slot.secrets_rev, q.app_id);
-        Ok(true)
+        match inner.driver.touch(q.tenant_id, id).await {
+            Ok(()) => Ok(true),
+            // It ended since the status; the sweep frees its place.
+            Err(RuntimeError::NotFound { .. } | RuntimeError::InvalidState { .. }) => Ok(false),
+            Err(e) => Err(runtime(e)),
+        }
     }
 
     /// Where the gateway sends a request of `q` (see the module docs).
@@ -2133,8 +2132,8 @@ mod tests {
         failing_stops: Mutex<Vec<InstanceId>>,
         /// This instance reads as starting this many times more.
         starting: Mutex<Option<(InstanceId, u32)>>,
-        /// Happens right after the next touch (card LR-2: a change by another replica).
-        after_touch: Mutex<Option<BoxFuture<'static, ()>>>,
+        /// Happens right after the next status (card LR-2: a change by another replica).
+        after_status: Mutex<Option<BoxFuture<'static, ()>>>,
     }
 
     impl Counting {
@@ -2154,7 +2153,7 @@ mod tests {
                 silent_warming: std::sync::atomic::AtomicBool::new(false),
                 failing_stops: Mutex::new(Vec::new()),
                 starting: Mutex::new(None),
-                after_touch: Mutex::new(None),
+                after_status: Mutex::new(None),
             }
         }
 
@@ -2225,6 +2224,10 @@ mod tests {
                 *left -= 1;
                 st.state = InstanceState::Starting;
             }
+            let then = self.after_status.lock().unwrap().take();
+            if let Some(then) = then {
+                then.await;
+            }
             Ok(st)
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
@@ -2244,12 +2247,7 @@ mod tests {
             self.inner.instances_of(identity).await
         }
         async fn touch(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
-            self.inner.touch(t, i).await?;
-            let then = self.after_touch.lock().unwrap().take();
-            if let Some(then) = then {
-                then.await;
-            }
-            Ok(())
+            self.inner.touch(t, i).await
         }
         async fn wake(
             &self,
@@ -4592,12 +4590,12 @@ mod tests {
         assert!(d2.active(&qo).await.unwrap());
         assert_eq!(d2.instance_of(&qo), Some(third));
 
-        // Another replica clears the slot between the touch and the mark: the empty slot holds no
+        // Another replica clears the slot between the status and the mark: the empty slot holds no
         // place, and this replica does not keep the instance.
         tokio::time::sleep(limit.refresh * 2).await;
         let d3 = r.replica(1, idle).with_limit(limit);
         let (store, tenant, dep) = (r.stores[0].clone(), r.tenant, other.id);
-        *r.driver.after_touch.lock().unwrap() = Some(Box::pin(async move {
+        *r.driver.after_status.lock().unwrap() = Some(Box::pin(async move {
             store
                 .clear_sandbox_instance(tenant, dep, RecordEnv::Preview, third.0)
                 .await
@@ -4644,24 +4642,40 @@ mod tests {
     }
 
     /// A report whose slot cannot be written fails (card LR-2), so the gateway sends it again; the
-    /// next one is not held back by the refresh time.
+    /// next one is not held back by the refresh time. Such reports keep nothing awake: the app does
+    /// not run on beside another one that got its place.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_report_that_cannot_be_recorded_fails(pool: sqlx::PgPool) {
         let r = pg_replicas(pool.clone()).await;
-        let limit = SandboxLimit::new(10, Duration::from_secs(900));
+        let limit = SandboxLimit {
+            max: 1,
+            active_for: Duration::from_millis(1500),
+            refresh: Duration::from_millis(100),
+        };
+        let idle = Some(Duration::from_secs(1));
         let (d1, d2) = (
-            r.replica(0, None).with_limit(limit),
-            r.replica(1, None).with_limit(limit),
+            r.replica(0, idle).with_limit(limit),
+            r.replica(1, idle).with_limit(limit),
         );
-        let q = query(&r.row().await, AppEnv::Preview);
+        let (row, other) = (r.row().await, r.row().await);
+        let (q, qo) = (query(&row, AppEnv::Preview), query(&other, AppEnv::Preview));
         d1.upstream(&q).await.unwrap();
+        let id = d1.instance_of(&q).unwrap();
+        // Only the slot of this app cannot be written.
+        let trigger = format!(
+            "create trigger lr2_fault before update on sandbox_slots for each row \
+             when (old.deployment_id = '{}') execute function lr2_fault()",
+            row.id
+        );
         for sql in [
             "create function lr2_fault() returns trigger language plpgsql as \
              $$ begin raise exception 'test fault'; end $$",
-            "create trigger lr2_fault before update on sandbox_slots \
-             for each row execute function lr2_fault()",
+            trigger.as_str(),
         ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         assert!(d2.active(&q).await.is_err());
         assert!(d2.active(&q).await.is_err());
@@ -4670,11 +4684,24 @@ mod tests {
             d2.upstream(&q).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
-        sqlx::query("drop trigger lr2_fault on sandbox_slots")
-            .execute(&pool)
-            .await
-            .unwrap();
+        let set = async |sql: &'static str| sqlx::query(sql).execute(&pool).await.unwrap();
+        set("alter table sandbox_slots disable trigger lr2_fault").await;
         assert!(d2.active(&q).await.unwrap());
+        // The fault stays, and so do the reports: the app sleeps, and only then another one runs.
+        set("alter table sandbox_slots enable trigger lr2_fault").await;
+        tokio::time::sleep(limit.refresh * 2).await;
+        let state = async || r.driver.status(r.tenant, id).await.unwrap().state;
+        for _ in 0..18 {
+            assert!(!matches!(d2.active(&q).await, Ok(true)));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(state().await, InstanceState::ScaledToZero);
+        set("alter table sandbox_slots disable trigger lr2_fault").await;
+        assert!(matches!(
+            d1.upstream(&qo).await.unwrap(),
+            UpstreamAnswer::Ready { .. }
+        ));
+        assert_eq!(state().await, InstanceState::ScaledToZero);
     }
 
     /// Two replicas over Postgres, each with a connection pool of its own.
