@@ -712,7 +712,7 @@ async fn the_repair_of_a_tombstone_brings_no_place_back(pool: PgPool) {
     outbox::enqueue(&mut tx, w.a, &step(1, 2)).await.unwrap();
     outbox::enqueue(&mut tx, w.a, &purge).await.unwrap();
     sqlx::query(
-        "update authz_outbox set last_error = 'refused: test' where tenant_id = $1 and id = $2",
+        "update authz_outbox set attempts = 1, last_error = 'refused: test' where tenant_id = $1 and id = $2",
     )
     .bind(w.a.0)
     .bind(first)
