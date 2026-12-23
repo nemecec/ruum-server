@@ -92,7 +92,7 @@ pub mod run_tokens;
 #[cfg(test)]
 mod tests;
 
-pub use app_keys::{APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys, PLATFORM_ENV};
+pub use app_keys::{APP_JWKS_FILE, APP_JWKS_FILE_ENV, AppKeys};
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
 pub use images::{ImageRegistry, ImageRepo, StoredImage};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
@@ -588,7 +588,7 @@ impl WorkloadSpec {
                     format!("{} is set twice", var.name),
                 ));
             }
-            if PLATFORM_ENV.contains(&var.name.as_str()) {
+            if app_keys::PLATFORM_ENV.contains(&var.name.as_str()) {
                 return Err(RuntimeError::invalid(
                     "env",
                     format!("{} is set by the platform", var.name),

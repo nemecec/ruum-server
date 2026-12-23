@@ -845,11 +845,13 @@ async fn invalid_spec_refused(c: &Ctx<'_>) -> CaseResult {
         "invalid_spec",
         "a NUL byte in an environment value",
     )?;
-    // What only the platform sets, as a plain value and as a secret.
-    for name in PLATFORM_ENV {
+    // What only the platform sets, as a plain value and as a secret. The names are written out: a
+    // name that leaves `PLATFORM_ENV` must fail here.
+    for name in ["TOKEN_FILE", "APP_JWKS_FILE", "ISSUER", "AUDIENCE", "ENV"] {
+        let name = format!("RUUM_{name}");
         for var in [
-            EnvVar::plain(name, "mine"),
-            EnvVar::secret(name, SecretValue::new("mine")),
+            EnvVar::plain(&name, "mine"),
+            EnvVar::secret(&name, SecretValue::new("mine")),
         ] {
             let mut spec = base.clone();
             spec.env = vec![var];
