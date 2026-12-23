@@ -540,6 +540,45 @@ async fn end_failed(
 /// stays taken.
 const AFTER_CLIENT_LEFT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// How many writes may go on after their client went away: of one caller, and in this process.
+/// Without a limit a caller could start writes and disconnect, and each would hold its body (up to
+/// [`IDEMPOTENT_BODY_LIMIT`]) and its place in the queue for the database. A write over the limit
+/// stops when its client goes away, and its key stays taken. Provisional, not measured.
+const LEFT_WRITES_PER_CALLER: usize = 32;
+const LEFT_WRITES: usize = 256;
+
+/// The writes whose client went away, by caller.
+static LEFT: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The place of one write in [`LEFT`] while it lives.
+struct LeftWrite(uuid::Uuid);
+
+impl LeftWrite {
+    /// `None` when the caller or the process has too many.
+    fn take(caller: uuid::Uuid) -> Option<Self> {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        let own = left.get(&caller).copied().unwrap_or(0);
+        if own >= LEFT_WRITES_PER_CALLER || left.values().sum::<usize>() >= LEFT_WRITES {
+            return None;
+        }
+        left.insert(caller, own + 1);
+        Some(LeftWrite(caller))
+    }
+}
+
+impl Drop for LeftWrite {
+    fn drop(&mut self) {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = left.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                left.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// The writes that run in tasks of their own, for [`keyed_writes_done`].
 static KEYED_WRITES: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
@@ -628,7 +667,8 @@ fn outside_idempotency(path: &str) -> bool {
 ///   `ruum_core::identity::idempotency::storable`); a retry gets `409 conflict`.
 /// - The request runs in a task of its own from the claim of the key to the stored answer. When
 ///   the client goes away, or the server's request timeout ends the wait, the write still ends
-///   and stores its answer, so a retry gets that answer and writes nothing twice.
+///   and stores its answer, so a retry gets that answer and writes nothing twice. The time and the
+///   number of such writes are limited ([`AFTER_CLIENT_LEFT`], [`LEFT_WRITES_PER_CALLER`]).
 /// - A server error and a handler that panics give the key up. So does an answer marked
 ///   [`NothingWritten`]. But when the write is known to be committed
 ///   (`ruum_core::identity::idempotency::write_committed`), the key stays taken and a retry gets
@@ -720,6 +760,7 @@ pub async fn idempotency(
         actor: who.actor.actor.id.0,
         key,
     };
+    let caller = key_ref.actor;
     let store = state.services.idempotency.clone();
     let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     // `here` lives as long as somebody waits for the answer.
@@ -729,12 +770,17 @@ pub async fn idempotency(
         let _running = running;
         let client_left = async move {
             let _ = gone.await;
+            // Held until the write ends (then this future is dropped).
+            let Some(_left) = LeftWrite::take(caller) else {
+                return "too many writes go on without their clients";
+            };
             tokio::time::sleep(AFTER_CLIENT_LEFT).await;
+            "it ran long after its client went away"
         };
         tokio::select! {
             res = run_claimed(store, key_ref, hash, req, next) => res,
-            () = client_left => {
-                tracing::warn!("stopped a write long after its client went away; its key stays taken");
+            why = client_left => {
+                tracing::warn!(why, "stopped a write whose client went away; its key stays taken");
                 render(ApiError::new(ErrorCode::Unavailable, "the request took too long"))
             }
         }
@@ -962,6 +1008,88 @@ mod tests {
         assert_eq!(answer.headers["idempotent-replayed"], "true");
         assert_eq!(answer.body["write"], 1);
         assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    /// One caller cannot leave more than [`LEFT_WRITES_PER_CALLER`] writes behind: the one over
+    /// the limit stops when its client goes away, and its key stays taken; the others end.
+    #[tokio::test]
+    async fn a_caller_leaves_a_limited_number_of_writes_behind() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        /// Counts a handler that was stopped before its end.
+        struct Stopped(Arc<AtomicUsize>, bool);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "many@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let (stopped, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (started, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let handler = {
+            let (stopped, ended) = (stopped.clone(), ended.clone());
+            let (started, release) = (started.clone(), release.clone());
+            move || async move {
+                let mut guard = Stopped(stopped, false);
+                started.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                guard.1 = true;
+                ended.fetch_add(1, Ordering::SeqCst);
+                "done"
+            }
+        };
+        let things: axum::Router = axum::Router::new()
+            .route("/v1/things", axum::routing::post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                idempotency,
+            ))
+            .with_state(state);
+        let send = |i: usize| {
+            let (things, cookies, csrf) = (things.clone(), cookies.clone(), csrf.clone());
+            async move {
+                let key = format!("many-key-{i:04}");
+                let headers = [
+                    ("cookie", cookies.as_str()),
+                    ("ruum-csrf", csrf.as_str()),
+                    ("idempotency-key", key.as_str()),
+                ];
+                call(&things, Method::POST, "/v1/things", &headers, None).await
+            }
+        };
+        let all = LEFT_WRITES_PER_CALLER + 1;
+        let clients: Vec<_> = (0..all).map(|i| tokio::spawn(send(i))).collect();
+        started.acquire_many(all as u32).await.unwrap().forget();
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+        for c in &clients {
+            c.abort();
+        }
+        let until = |n: Arc<AtomicUsize>, want: usize| async move {
+            for _ in 0..500 {
+                if n.load(Ordering::SeqCst) == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("{} and not {want}", n.load(Ordering::SeqCst));
+        };
+        until(stopped.clone(), 1).await;
+        release.add_permits(all);
+        until(ended.clone(), LEFT_WRITES_PER_CALLER).await;
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        // No key is free: every retry gets the stored answer or `409`.
+        for i in 0..all {
+            send(i).await;
+        }
+        assert_eq!(ended.load(Ordering::SeqCst), LEFT_WRITES_PER_CALLER);
     }
 
     /// A handler that panics, and an answer marked [`NothingWritten`], give the key up: the

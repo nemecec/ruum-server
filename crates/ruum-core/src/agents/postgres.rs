@@ -884,21 +884,8 @@ impl PgOAuthServer {
             .map_err(|_| OAuthError::invalid_grant("the agent does not exist"))?;
         check_live(&agent)?;
         let refresh = secret::random_secret(REFRESH_PREFIX);
-        // Every spent token of a live grant is kept, so that its reuse is found however many
-        // rotations later (AUTH-2). The previous one too: a server of the release before does
-        // not write this table.
-        sqlx::query(
-            "insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id) \
-             select h, g.tenant_id, g.id from agent_oauth_grants g \
-             cross join lateral unnest(array[g.refresh_token_hash, g.previous_refresh_hash]) h \
-             where g.tenant_id = $1 and g.id = $2 and h is not null \
-             on conflict (token_hash) do nothing",
-        )
-        .bind(tenant)
-        .bind(grant)
-        .execute(&mut *conn)
-        .await
-        .map_err(Error::from)?;
+        // The trigger `agent_oauth_grants_spent_token` (migration 0074) keeps the token that this
+        // replaces, so its reuse is found however many rotations later (AUTH-2).
         sqlx::query(
             "update agent_oauth_grants set previous_refresh_hash = refresh_token_hash, \
              refresh_token_hash = $3, refresh_expires_at = now() + make_interval(days => $4), \

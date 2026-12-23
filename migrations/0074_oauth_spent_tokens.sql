@@ -8,10 +8,11 @@
 -- older than the life of a refresh token (30 days). A client that refreshes every 15 minutes has
 -- about 2,900 rows.
 --
--- Expand only (design 12.7, decision 42): the previous release does not read or write the table
--- and still finds reuse one step back. `previous_refresh_hash` stays: both releases write it, and
--- this release copies it into the table at the next rotation, so one rotation by a server of the
--- previous release is not lost.
+-- A trigger on the grants fills the table, so the rotations of a server of the previous release are
+-- kept too (during the rollout and after a rollback).
+--
+-- Expand only (design 12.7, decision 42): the previous release does not read the table and still
+-- finds reuse one step back. `previous_refresh_hash` stays, because it reads and writes it.
 
 create table agent_oauth_spent_tokens (
     token_hash  bytea primary key check (length(token_hash) = 32),
@@ -29,3 +30,28 @@ alter table agent_oauth_spent_tokens force row level security;
 create policy tenant_isolation on agent_oauth_spent_tokens
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());
+
+create function ruum_keep_spent_refresh_token() returns trigger
+language plpgsql as $$
+begin
+    insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id)
+        values (old.refresh_token_hash, old.tenant_id, old.id)
+        on conflict (token_hash) do nothing;
+    return null;
+end
+$$;
+create trigger agent_oauth_grants_spent_token
+    after update of refresh_token_hash on agent_oauth_grants
+    for each row
+    when (old.refresh_token_hash is not null
+          and old.refresh_token_hash is distinct from new.refresh_token_hash)
+    execute function ruum_keep_spent_refresh_token();
+
+-- The one old token that each live grant knows. After the trigger: its lock keeps a rotation from
+-- passing between the two. Forced row-level security: the migration works on all tenants.
+select set_config('ruum.system', 'on', true);
+insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id)
+    select previous_refresh_hash, tenant_id, id from agent_oauth_grants
+    where previous_refresh_hash is not null and ended_at is null
+    on conflict (token_hash) do nothing;
+select set_config('ruum.system', '', true);

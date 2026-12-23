@@ -342,7 +342,10 @@ impl OAuthServer for MemoryOAuthServer {
                             let ended = st
                                 .oauth_grants
                                 .values_mut()
-                                .find(|g| g.ended_at.is_none() && g.spent_refresh.contains(&hash))
+                                .find(|g| {
+                                    g.ended_at.is_none()
+                                        && g.spent_refresh.iter().any(|(h, _)| *h == hash)
+                                })
                                 .map(|g| {
                                     g.ended_at = Some(now);
                                     (g.agent_id, g.client_id.clone())
@@ -377,7 +380,10 @@ impl OAuthServer for MemoryOAuthServer {
                         let audience = g.audience.clone();
                         let refresh = secret::random_secret(REFRESH_PREFIX);
                         if let Some(g) = st.oauth_grants.get_mut(&grant_id) {
-                            g.spent_refresh.extend(g.refresh_hash);
+                            // As the sweeper of the Postgres store.
+                            let oldest = now - time::Duration::days(REFRESH_DAYS);
+                            g.spent_refresh.retain(|(_, spent)| *spent >= oldest);
+                            g.spent_refresh.extend(g.refresh_hash.map(|h| (h, now)));
                             g.refresh_hash = Some(secret::sha256(&refresh));
                             g.refresh_expires_at = Some(now + time::Duration::days(REFRESH_DAYS));
                         }

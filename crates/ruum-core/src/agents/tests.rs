@@ -1343,6 +1343,52 @@ async fn reuse_of_any_old_refresh_token_ends_the_grant(a: Area) {
     assert_eq!(found[0].data["client_id"], client.client_id.as_str());
 }
 
+/// Card IDEMP-1 (AUTH-2): the rotations of a server of the previous release, which does not know
+/// the table of the spent tokens, count too (the trigger of migration 0074).
+#[sqlx::test(migrations = "../../migrations")]
+async fn reuse_after_rotations_of_the_previous_release_ends_the_grant(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let client = register_client(&a).await;
+    let agent = a
+        .agents
+        .register(&ctx(t.tenant.id, t.member.id), new_agent("mcp", None))
+        .await
+        .unwrap();
+    let code_value = approved_code(&a, &t, &client, agent.id).await;
+    let first = a
+        .oauth
+        .token(code_request(&client, &code_value))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let mut last = String::new();
+    for _ in 0..2 {
+        last = crate::identity::secret::random_secret(REFRESH_PREFIX);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // The statement of the previous release.
+        sqlx::query(
+            "update agent_oauth_grants set previous_refresh_hash = refresh_token_hash, \
+             refresh_token_hash = $2 where agent_id = $1",
+        )
+        .bind(agent.id)
+        .bind(&crate::identity::secret::sha256(&last)[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for token in [&first, &last] {
+        let e = a.oauth.token(refresh_request(&client, token)).await;
+        assert_eq!(e.unwrap_err().error, "invalid_grant");
+    }
+}
+
 /// Waits until a statement of this test's database waits for a lock.
 async fn wait_for_a_lock_wait(pool: &sqlx::PgPool) {
     for _ in 0..1000 {
