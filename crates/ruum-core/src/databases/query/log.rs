@@ -22,6 +22,7 @@ use crate::privacy::HiddenValue;
 use async_trait::async_trait;
 use ruum_dbengine::StatementMode;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -216,6 +217,14 @@ pub trait QueryLogStore: Send + Sync {
         filter: &LogFilter,
         page: PageRequest,
     ) -> Result<Page<QueryLogEntry>>;
+
+    /// How many query log entries used each grant of `grant_ids` on `node` (card A-2W, U2A-4).
+    async fn count_by_grants(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        grant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u64>>;
 }
 
 // ------------------------------------------------------------------------------- cursors
@@ -311,6 +320,29 @@ impl QueryLogStore for MemoryQueryLog {
         items.sort_by_key(|e| std::cmp::Reverse((e.at, e.id)));
         items.truncate(limit + 1);
         Ok(page_of(items, limit))
+    }
+
+    async fn count_by_grants(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        grant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u64>> {
+        let mut out = HashMap::new();
+        if grant_ids.is_empty() {
+            return Ok(out);
+        }
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        for e in rows.iter() {
+            if e.tenant_id == tenant
+                && e.node_id == node
+                && let Some(gid) = e.grant_id
+                && grant_ids.contains(&gid)
+            {
+                *out.entry(gid).or_insert(0) += 1;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -452,6 +484,34 @@ impl QueryLogStore for PgQueryLog {
             .map(entry_from_row)
             .collect::<Result<Vec<_>>>()?;
         Ok(page_of(items, limit))
+    }
+
+    async fn count_by_grants(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        grant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u64>> {
+        let mut out = HashMap::new();
+        if grant_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "select grant_id, count(*) from database_queries \
+             where tenant_id = $1 and node_id = $2 and grant_id = any($3) \
+             group by grant_id",
+        )
+        .bind(tenant)
+        .bind(node)
+        .bind(grant_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for (gid, count) in rows {
+            out.insert(gid, u64::try_from(count).unwrap_or(0));
+        }
+        Ok(out)
     }
 }
 
@@ -665,6 +725,16 @@ pub mod conformance {
         );
         assert!(json.get("statement_hash").is_none());
         assert!(json.get("sqlstate").is_none());
+
+        // Grant use counts (U2A-4): empty and unknown grant IDs return empty map cleanly.
+        assert!(store.count_by_grants(a, a1, &[]).await.unwrap().is_empty());
+        assert!(
+            store
+                .count_by_grants(a, a1, &[Uuid::now_v7()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -731,15 +801,33 @@ mod tests {
             agent: PrincipalId(Uuid::now_v7()),
             other: UserId::new(),
         };
-        conformance::run(
-            &store,
+        let (a, a1, a2, b, b1) = (
             TenantId::new(),
             NodeId::new(),
             NodeId::new(),
             TenantId::new(),
             NodeId::new(),
-            &people,
-        )
-        .await;
+        );
+        conformance::run(&store, a, a1, a2, b, b1, &people).await;
+
+        // Grant use counts isolate by tenant and node (U2A-4).
+        let g1 = Uuid::now_v7();
+        let g2 = Uuid::now_v7();
+        let now = OffsetDateTime::now_utc();
+        for (tenant, node, gid) in [
+            (a, a1, g1),
+            (a, a1, g1),
+            (a, a1, g2),
+            (a, a2, g1),
+            (b, b1, g1),
+        ] {
+            let mut e = conformance::entry(tenant, node, Actor::user(people.user), StatementMode::Write, now);
+            e.grant_id = Some(gid);
+            store.insert(&e).await.unwrap();
+        }
+        let counts = store.count_by_grants(a, a1, &[g1, g2]).await.unwrap();
+        assert_eq!(counts.get(&g1), Some(&2));
+        assert_eq!(counts.get(&g2), Some(&1));
+        assert!(store.count_by_grants(b, a1, &[g1]).await.unwrap().is_empty());
     }
 }

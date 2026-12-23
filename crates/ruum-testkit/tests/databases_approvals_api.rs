@@ -12,7 +12,10 @@
 
 mod common;
 
-use common::api::{Engine, db_path, engine, items};
+use common::api::{
+    Engine, approval_of, db_path, decide as decide_on, engine, garden, give_grant, items,
+    query_body, set_scope, write as write_sql,
+};
 use common::{Case, Ctx, Fail};
 use ruum_core::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use ruum_testkit::client::RequestSpec;
@@ -578,6 +581,260 @@ fn cases() -> Vec<Case> {
                 check!(err["hint"] == "/classes", "the pointer: {err}");
                 let still = cx.ok(Who::Member, get(&cx, &fx), &[200]).await?;
                 check!(still["status"] == "pending", "the request changed: {still}");
+                Ok(())
+            }
+        ),
+        case!(
+            "a_comment_with_nul_is_refused_with_422",
+            ["decideDatabaseApproval", "getDatabaseApproval"],
+            "W3B-8 and P-123: a decision comment holding U+0000 returns 422 validation_failed \
+             with pointer /comment on both memory and Postgres, and leaves the request pending",
+            |cx| {
+                let fx = fixture_request(&cx);
+                let req = RequestSpec::post(db_path(
+                    cx.a().database,
+                    &format!("/approvals/{fx}/decision"),
+                ))
+                .tenant(cx.a().id)
+                .json(json!({ "decision": "approve", "comment": "ok\0bad" }));
+                let err = cx
+                    .refused(Who::Member, req, 422, &["validation_failed"])
+                    .await?;
+                check!(err["hint"] == "/comment", "the pointer: {err}");
+                let still = cx.ok(Who::Member, get(&cx, &fx), &[200]).await?;
+                check!(still["status"] == "pending", "the request changed: {still}");
+                Ok(())
+            }
+        ),
+        case!(
+            "statement_approval_lifecycle_tables_and_grant_usage",
+            [
+                "getDatabase",
+                "createDatabase",
+                "applyDatabaseMigration",
+                "queryDatabase",
+                "updateAgent",
+                "createDatabaseAccessGrant",
+                "listDatabaseAccessGrants",
+                "decideDatabaseApproval",
+                "getDatabaseApproval",
+            ],
+            "card A-2W (U2A-9, U2A-2, U2A-4, P-36): an agent's destructive statement returns 202 \
+             with tables, estimated_rows and requested_by.on_behalf_of_display_name; works once \
+             for exactly that statement, parameters, agent and database; another database gives \
+             404; denied gives 409; the write_live grant reports restore_point_at and use_count",
+            |cx| {
+                let g = garden(&cx, "a2w lifecycle").await?;
+                let other = garden(&cx, "a2w other db").await?;
+                set_scope(&cx, Who::Agent, Some(cx.a().projects), "manage").await?;
+                let grant_id = give_grant(&cx, &g.id, "write_live", Who::Agent).await?;
+                give_grant(&cx, &other.id, "write_live", Who::Agent).await?;
+
+                // 1. UPDATE without WHERE with a bound parameter -> 202 with tables, row count,
+                // hidden param and principal display names.
+                let upd_sql = format!("update plants set name = {}", g.engine.param(1));
+                let asked = cx
+                    .ok(
+                        Who::Agent,
+                        query_body(
+                            &cx,
+                            &g.id,
+                            json!({ "sql": upd_sql, "params": ["Tulip"], "mode": "write" }),
+                        ),
+                        &[202],
+                    )
+                    .await?;
+                let a = &asked["approval"];
+                let aid = approval_of(&asked)?;
+                check!(a["subject"] == "statement", "subject: {a}");
+                check!(a["tables"] == json!(["plants"]), "tables: {a}");
+                check!(a["estimated_rows"] == 1, "estimated_rows: {a}");
+                check!(
+                    a["requested_by"]["on_behalf_of_display_name"].is_string(),
+                    "missing on_behalf_of_display_name: {a}"
+                );
+                check!(!asked.to_string().contains("Tulip"), "raw param leaked: {a}");
+
+                // Pending approval does not run.
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({
+                            "sql": upd_sql,
+                            "params": ["Tulip"],
+                            "mode": "write",
+                            "approval_id": aid,
+                        }),
+                    ),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+
+                // Approve as Member (the agent's user).
+                cx.ok(
+                    Who::Member,
+                    decide_on(&cx, &g.id, &aid, "approve", None),
+                    &[200],
+                )
+                .await?;
+
+                // Wrong database -> 404; wrong params -> 409; wrong statement -> 409.
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &other.id,
+                        json!({
+                            "sql": upd_sql,
+                            "params": ["Tulip"],
+                            "mode": "write",
+                            "approval_id": aid,
+                        }),
+                    ),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({
+                            "sql": upd_sql,
+                            "params": ["Lily"],
+                            "mode": "write",
+                            "approval_id": aid,
+                        }),
+                    ),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({
+                            "sql": "delete from t1",
+                            "mode": "write",
+                            "approval_id": aid,
+                        }),
+                    ),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+
+                // Exact statement + params + agent + database runs once (200), then 409 on replay.
+                let ran = cx
+                    .ok(
+                        Who::Agent,
+                        query_body(
+                            &cx,
+                            &g.id,
+                            json!({
+                                "sql": upd_sql,
+                                "params": ["Tulip"],
+                                "mode": "write",
+                                "approval_id": aid,
+                            }),
+                        ),
+                        &[200],
+                    )
+                    .await?;
+                check!(ran["rows_affected"] == 1, "update ran: {ran}");
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({
+                            "sql": upd_sql,
+                            "params": ["Tulip"],
+                            "mode": "write",
+                            "approval_id": aid,
+                        }),
+                    ),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+
+                // 2. Denied request cannot run (`409`).
+                let del_asked = cx
+                    .ok(Who::Agent, write_sql(&cx, &g.id, "delete from t2"), &[202])
+                    .await?;
+                let del_id = approval_of(&del_asked)?;
+                cx.ok(
+                    Who::Member,
+                    decide_on(&cx, &g.id, &del_id, "deny", None),
+                    &[200],
+                )
+                .await?;
+                cx.refused(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({ "sql": "delete from t2", "mode": "write", "approval_id": del_id }),
+                    ),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+
+                // 3. Schema change by agent: 202 (`tables`, `estimated_rows: null`) -> approve -> 200.
+                let ddl = "alter table t3 add column note text";
+                let ddl_asked = cx.ok(Who::Agent, write_sql(&cx, &g.id, ddl), &[202]).await?;
+                check!(
+                    ddl_asked["approval"]["tables"] == json!(["t3"])
+                        && ddl_asked["approval"]["estimated_rows"].is_null(),
+                    "ddl approval: {ddl_asked}"
+                );
+                let ddl_id = approval_of(&ddl_asked)?;
+                cx.ok(
+                    Who::Member,
+                    decide_on(&cx, &g.id, &ddl_id, "approve", None),
+                    &[200],
+                )
+                .await?;
+                cx.ok(
+                    Who::Agent,
+                    query_body(
+                        &cx,
+                        &g.id,
+                        json!({ "sql": ddl, "mode": "write", "approval_id": ddl_id }),
+                    ),
+                    &[200],
+                )
+                .await?;
+
+                // 4. U2A-4: `listDatabaseAccessGrants` reports `restore_point_at` and `use_count`.
+                let grants = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(db_path(&g.id, "/access-grants?active=true"))
+                            .tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                let grant = items(&grants)
+                    .into_iter()
+                    .find(|gr| gr["id"] == json!(grant_id))
+                    .ok_or_else(|| Fail::Failed(format!("grant {grant_id} not listed: {grants}")))?;
+                check!(
+                    grant["restore_point_at"].is_string(),
+                    "write_live grant missing restore_point_at: {grant}"
+                );
+                check!(
+                    grant["use_count"].as_u64().is_some_and(|n| n >= 2),
+                    "expected use_count >= 2: {grant}"
+                );
                 Ok(())
             }
         ),

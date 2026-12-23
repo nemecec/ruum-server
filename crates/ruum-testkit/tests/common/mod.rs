@@ -65,26 +65,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Card P-3 added the typed-node rules to the node stores (decisions 0004-6, 0004-7 and
 /// 0004-18) and removed its entries. The branch cases (cards D-3 and D-3b) left the list when
 /// D-2 landed after D-3b (backlog T-77): with migrations and masked and full branches they run.
-pub const PENDING: &[(&str, &str)] = &[
-    // Card D-2 removed the planned marks of the migration operations; these cases also need
-    // the work of other cards.
-    (
-        "order_of_checks_for_a_destructive_statement",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "an_approval_never_replaces_write_live",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "who_decides_an_approval",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "waiting_for_you_across_the_tenant",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-];
+pub const PENDING: &[(&str, &str)] = &[];
 
 /// Why a case stopped.
 #[derive(Debug)]

@@ -14,6 +14,7 @@ pub mod error;
 pub mod ids;
 pub mod paging;
 pub mod services;
+pub mod text;
 
 pub mod agents;
 pub mod apps;

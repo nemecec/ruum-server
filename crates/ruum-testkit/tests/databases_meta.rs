@@ -63,16 +63,17 @@ fn planned_cases_are_reported_as_planned() {
         Some(Outcome::Planned(vec!["queryDatabase".into()]))
     );
     assert_eq!(gate("x", &["getNode"], fake), None);
-    let (blocked, reason) = PENDING[0];
-    assert_eq!(
-        gate(blocked, &["getNode"], fake),
-        Some(Outcome::Blocked(reason))
-    );
-    assert_eq!(
-        gate(blocked, &["queryDatabase"], fake),
-        Some(Outcome::Planned(vec!["queryDatabase".into()])),
-        "planned wins over blocked"
-    );
+    if let Some(&(blocked, reason)) = PENDING.first() {
+        assert_eq!(
+            gate(blocked, &["getNode"], fake),
+            Some(Outcome::Blocked(reason))
+        );
+        assert_eq!(
+            gate(blocked, &["queryDatabase"], fake),
+            Some(Outcome::Planned(vec!["queryDatabase".into()])),
+            "planned wins over blocked"
+        );
+    }
 }
 
 /// Planned and blocked cases never fail a group; a failure always does; a `501` fails only

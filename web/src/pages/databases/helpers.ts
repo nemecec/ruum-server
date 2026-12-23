@@ -136,10 +136,19 @@ export function mainReason(a: Approval): string {
   return order.find((r) => a.reasons.includes(r as Approval['reasons'][number])) ?? 'other'
 }
 
-/** "delete every row of a table in garden" (copy.md 3.8, "What, by reason"). */
+/** "delete every row of plants in garden" or "delete every row of a table in garden" (copy.md 3.8, U2A-2). */
 export function requestWhat(a: Approval, dbName: string): string {
+  const reason = mainReason(a)
+  const tables = (a.tables ?? []).map((name) => shownName(name)).filter(Boolean)
+  if (a.subject === 'statement' && tables.length > 0) {
+    return t('database.request.whatTables', {
+      reason,
+      tables: tables.join(', '),
+      db: dbName,
+    })
+  }
   return t('database.request.what', {
-    reason: mainReason(a),
+    reason,
     db: dbName,
     migration: shownName(a.migration_name ?? ''),
     kind: a.grant_request?.kind ?? 'write_live',

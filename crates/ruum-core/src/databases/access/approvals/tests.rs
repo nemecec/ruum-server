@@ -272,6 +272,7 @@ fn sample(
         status,
         migration_name: None,
         statement: Some("delete from t".into()),
+        tables: Vec::new(),
         planned_columns: Vec::new(),
         grant_kind: None,
         grant_minutes: None,
@@ -511,6 +512,7 @@ fn the_grant(s: &Setup, kind: GrantKind, at: OffsetDateTime) -> NewGrant {
         starts_at: at,
         expires_at: at + time::Duration::minutes(60),
         restore_point: None,
+        approval_id: None,
     }
 }
 
@@ -578,26 +580,25 @@ async fn conformance(
     assert_eq!(write_live, 1);
 
     // The decision of a grant request writes the grant in its transaction. A decision that the
-    // row refuses (a comment over 500 characters breaks a constraint of the row) writes no
-    // grant and leaves the request pending.
-    let refused = store
-        .decide(
-            &user,
-            authz,
-            s.node,
-            g1.id,
-            Decision {
-                comment: Some("x".repeat(501)),
-                grant: Some(the_grant(&s, GrantKind::ReadPersonal, t0)),
-                ..approve()
-            },
-            t0,
-        )
-        .await;
-    assert!(
-        refused.is_err(),
-        "the row refuses a comment over 500 characters"
-    );
+    // row refuses (a comment over 500 characters or holding NUL) writes no grant and leaves the
+    // request pending (W3B-8, P-123).
+    for bad_comment in ["x".repeat(501), "ok\0bad".to_string()] {
+        let refused = store
+            .decide(
+                &user,
+                authz,
+                s.node,
+                g1.id,
+                Decision {
+                    comment: Some(bad_comment),
+                    grant: Some(the_grant(&s, GrantKind::ReadPersonal, t0)),
+                    ..approve()
+                },
+                t0,
+            )
+            .await;
+        assert!(refused.is_err(), "the row refuses an invalid comment");
+    }
     let live = grants
         .live(s.tenant, s.node, s.agent, GrantKind::ReadPersonal, t0)
         .await
@@ -2085,4 +2086,118 @@ async fn postgres_approval_store_filters_by_tenant_without_rls(pool: sqlx::PgPoo
         store.get(a, node, st.id).await.unwrap().unwrap().status,
         ApprovalStatus::Pending
     );
+}
+
+/// W3B-8, P-123, P-36 and U2A-2 on the service: NUL in `comment` and `reason` return `422`
+/// with their JSON pointer; an approved grant request records `approval_id` in
+/// `database.grant_created` on memory too; `request_statement` fills `tables`.
+#[tokio::test]
+async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tables() {
+    let w = world().await;
+    let node = database(&w, "garden").await;
+    let alice = ctx(w.team.id, w.alice);
+    let alices = agent_of(&w, w.alice, Role::Edit, None).await;
+    let ac = agent_ctx(&alices);
+    let db = &w.s.databases;
+
+    // NUL in grant request reason -> 422 /reason.
+    let err = db
+        .request_grant(
+            &ac,
+            &*w.s.agents,
+            node,
+            RequestGrant {
+                kind: GrantKind::ReadPersonal,
+                duration_minutes: 30,
+                reason: Some("bad\0reason".into()),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(err.hint.as_deref(), Some("/reason"));
+
+    // Create a valid grant request, then try deciding with NUL in comment -> 422 /comment.
+    let (req_a, created) = db
+        .request_grant(
+            &ac,
+            &*w.s.agents,
+            node,
+            RequestGrant {
+                kind: GrantKind::ReadPersonal,
+                duration_minutes: 30,
+                reason: Some("read emails".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(created);
+    let err = db
+        .decide_approval(
+            &alice,
+            &*w.s.agents,
+            node,
+            req_a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: Some("ok\0nul".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(err.hint.as_deref(), Some("/comment"));
+    // Request stayed pending.
+    assert_eq!(
+        db.get_approval(&alice, node, req_a.id).await.unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    // Approve it cleanly: memory store writes `approval_id` into `database.grant_created` (P-36).
+    let decided = db
+        .decide_approval(
+            &alice,
+            &*w.s.agents,
+            node,
+            req_a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: Some("fine".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let grant_id = decided.grant_id.expect("grant created");
+    let entries = w.handles.journal.entries(w.team.id);
+    let grant_event = entries
+        .iter()
+        .find(|e| {
+            e.event == EventType::DatabaseGrantCreated
+                && e.data["grant_id"] == json!(grant_id)
+        })
+        .expect("grant_created journal entry");
+    assert_eq!(grant_event.data["approval_id"], json!(req_a.id));
+
+    // Statement approval carries parsed `tables` (U2A-2), also when read back via `get_approval`.
+    let row = db.deps().store.get(w.team.id, node).await.unwrap().unwrap();
+    let (st, _) = db
+        .request_statement(
+            &ac,
+            &row,
+            "DELETE FROM plants",
+            &[],
+            &[ApprovalReason::DeleteWithoutWhere],
+            Some(4),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st.tables, vec!["plants".to_string()]);
+    let fetched = db.get_approval(&alice, node, st.id).await.unwrap();
+    assert_eq!(fetched.tables, vec!["plants".to_string()]);
+    assert_eq!(fetched.view("https://ruum.test", crate::now())["tables"], json!(["plants"]));
 }

@@ -182,6 +182,15 @@ pub struct DatabaseAccessGrant {
     pub revoked_on_behalf_of: Option<UserId>,
     /// `write_live`: the restore point recorded before the grant started.
     pub restore_point_id: Option<Uuid>,
+    /// When the restore point `restore_point_id` was recorded (`write_live`, card A-2W, U2A-4).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub restore_point_at: Option<OffsetDateTime>,
+    /// How many queries ran under this grant (from the query log, card A-2W, U2A-4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -215,6 +224,8 @@ pub struct NewGrant {
     pub expires_at: OffsetDateTime,
     /// `write_live`: the restore point the engine recorded before (required for that kind).
     pub restore_point: Option<RestorePointMark>,
+    /// The approval that made this grant (`subject: grant`), if any (backlog P-36).
+    pub approval_id: Option<Uuid>,
 }
 
 /// A row of `database_restore_points` (D-4 lists them later and keeps this shape).
@@ -283,14 +294,14 @@ pub fn agent_subject(agent: AgentId) -> SubjectRef {
 }
 
 /// The `data` of `database.grant_created`.
-fn created_data(g: &DatabaseAccessGrant) -> Value {
+fn created_data(g: &DatabaseAccessGrant, approval_id: Option<Uuid>) -> Value {
     json!({
         "grant_id": g.id,
         "kind": g.kind.as_str(),
         "agent_id": g.agent_id,
         "expires_at": rfc3339(g.expires_at),
         "restore_point_id": g.restore_point_id,
-        "approval_id": null,
+        "approval_id": approval_id,
     })
 }
 
@@ -654,6 +665,8 @@ impl GrantStore for MemoryGrantStore {
             revoked_by: None,
             revoked_on_behalf_of: None,
             restore_point_id: point.as_ref().map(|p| p.id),
+            restore_point_at: point.as_ref().map(|p| p.at),
+            use_count: None,
             created_at: micros(new.starts_at),
         };
         authz
@@ -674,7 +687,7 @@ impl GrantStore for MemoryGrantStore {
                 node_id: Some(g.node_id),
                 revision: Some(revision),
                 event: EventType::DatabaseGrantCreated,
-                data: created_data(&g),
+                data: created_data(&g, new.approval_id),
             },
         )?;
         Ok(Written {
@@ -852,12 +865,92 @@ impl PgGrantStore {
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
+
+    /// Writes a grant in the caller's transaction (`conn` must have the tenant set): takes the
+    /// tuple lock, inserts the restore point row (for `write_live`), the grant row, the
+    /// `database.grant_created` journal entry (with `new.approval_id`) and the authz outbox row.
+    /// Used by both [`GrantStore::create`] and `PgApprovalStore::decide` (backlog P-36).
+    pub(crate) async fn create_in(
+        conn: &mut sqlx::PgConnection,
+        ctx: &Context,
+        granted_by: UserId,
+        revision: i64,
+        new: &NewGrant,
+    ) -> Result<(DatabaseAccessGrant, crate::journal::JournalEntry, i64)> {
+        lock_tuple(conn, ctx.tenant, new.node, new.agent, new.kind).await?;
+        let point = match &new.restore_point {
+            Some(m) => {
+                let id = Uuid::now_v7();
+                sqlx::query(
+                    "insert into database_restore_points (id, tenant_id, node_id, reason, at, \
+                     wal_lsn, actor_kind, actor, on_behalf_of) \
+                     values ($1, $2, $3, 'before_write_grant', $4, $5::pg_lsn, $6, $7, $8)",
+                )
+                .bind(id)
+                .bind(ctx.tenant.0)
+                .bind(new.node.0)
+                .bind(micros(m.at))
+                .bind(m.wal_lsn.as_deref())
+                .bind(ctx.actor.actor.kind)
+                .bind(ctx.actor.actor.id.0)
+                .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+                .execute(&mut *conn)
+                .await?;
+                Some(id)
+            }
+            None => None,
+        };
+        let id = Uuid::now_v7();
+        let row = sqlx::query(concat!(
+            "insert into database_access_grants (id, tenant_id, node_id, kind, agent_id, \
+             granted_by, reason, starts_at, expires_at, restore_point_id, created_at) \
+             values ($1, $2, $3, $4::database_grant_kind, $5, $6, $7, $8, $9, $10, $8) \
+             returning ",
+            grant_columns!()
+        ))
+        .bind(id)
+        .bind(ctx.tenant.0)
+        .bind(new.node.0)
+        .bind(new.kind.as_str())
+        .bind(new.agent.0)
+        .bind(granted_by.0)
+        .bind(new.reason.as_deref())
+        .bind(micros(new.starts_at))
+        .bind(micros(new.expires_at))
+        .bind(point)
+        .fetch_one(&mut *conn)
+        .await?;
+        let g = grant_of(&row)?;
+        let e = crate::journal::postgres::append(
+            conn,
+            ctx,
+            NewEntry {
+                node_id: Some(g.node_id),
+                revision: Some(revision),
+                event: EventType::DatabaseGrantCreated,
+                data: created_data(&g, new.approval_id),
+            },
+        )
+        .await?;
+        let ob = crate::authz::outbox::enqueue(
+            conn,
+            ctx.tenant,
+            &[RelationshipUpdate::Touch(tuple(
+                g.node_id, g.kind, g.agent_id,
+            ))],
+        )
+        .await?;
+        Ok((g, e, ob))
+    }
 }
 
 macro_rules! grant_columns {
     () => {
         "id, tenant_id, node_id, kind::text as kind, agent_id, granted_by, reason, starts_at, \
          expires_at, revoked_at, revoked_kind, revoked_by, revoked_obo, restore_point_id, \
+         (select rp.at from database_restore_points rp \
+          where rp.tenant_id = database_access_grants.tenant_id \
+            and rp.id = database_access_grants.restore_point_id) as restore_point_at, \
          created_at"
     };
 }
@@ -889,6 +982,8 @@ fn grant_of(r: &sqlx::postgres::PgRow) -> Result<DatabaseAccessGrant> {
         },
         revoked_on_behalf_of: r.try_get::<Option<Uuid>, _>("revoked_obo")?.map(UserId),
         restore_point_id: r.try_get("restore_point_id")?,
+        restore_point_at: r.try_get("restore_point_at")?,
+        use_count: None,
         created_at: r.try_get("created_at")?,
     })
 }
@@ -1024,70 +1119,8 @@ impl GrantStore for PgGrantStore {
             .effective_user()
             .ok_or_else(Error::user_required)?;
         let mut tx = crate::sharing::postgres::begin(&self.pool, ctx).await?;
-        lock_tuple(&mut tx, ctx.tenant, new.node, new.agent, new.kind).await?;
         let revision = node_revision(&mut tx, ctx.tenant, new.node).await?;
-        let point = match &new.restore_point {
-            Some(m) => {
-                let id = Uuid::now_v7();
-                sqlx::query(
-                    "insert into database_restore_points (id, tenant_id, node_id, reason, at, \
-                     wal_lsn, actor_kind, actor, on_behalf_of) \
-                     values ($1, $2, $3, 'before_write_grant', $4, $5::pg_lsn, $6, $7, $8)",
-                )
-                .bind(id)
-                .bind(ctx.tenant.0)
-                .bind(new.node.0)
-                .bind(micros(m.at))
-                .bind(m.wal_lsn.as_deref())
-                .bind(ctx.actor.actor.kind)
-                .bind(ctx.actor.actor.id.0)
-                .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-                .execute(&mut *tx)
-                .await?;
-                Some(id)
-            }
-            None => None,
-        };
-        let id = Uuid::now_v7();
-        let row = sqlx::query(concat!(
-            "insert into database_access_grants (id, tenant_id, node_id, kind, agent_id, \
-             granted_by, reason, starts_at, expires_at, restore_point_id, created_at) \
-             values ($1, $2, $3, $4::database_grant_kind, $5, $6, $7, $8, $9, $10, $8) \
-             returning ",
-            grant_columns!()
-        ))
-        .bind(id)
-        .bind(ctx.tenant.0)
-        .bind(new.node.0)
-        .bind(new.kind.as_str())
-        .bind(new.agent.0)
-        .bind(granted_by.0)
-        .bind(new.reason.as_deref())
-        .bind(micros(new.starts_at))
-        .bind(micros(new.expires_at))
-        .bind(point)
-        .fetch_one(&mut *tx)
-        .await?;
-        let g = grant_of(&row)?;
-        let e = crate::journal::postgres::append(
-            &mut tx,
-            ctx,
-            NewEntry {
-                node_id: Some(g.node_id),
-                revision: Some(revision),
-                event: EventType::DatabaseGrantCreated,
-                data: created_data(&g),
-            },
-        )
-        .await?;
-        let ob = crate::authz::outbox::enqueue(
-            &mut tx,
-            ctx.tenant,
-            &[RelationshipUpdate::Touch(tuple(
-                g.node_id, g.kind, g.agent_id,
-            ))],
-        )
-        .await?;
+        let (g, e, ob) = Self::create_in(&mut tx, ctx, granted_by, revision, &new).await?;
         tx.commit().await?;
         crate::authz::outbox::apply_after_commit(&self.pool, authz, ctx.tenant, &[ob]).await;
         Ok(Written {
@@ -1262,11 +1295,13 @@ impl GrantStore for PgGrantStore {
         let rows = sqlx::query(concat!(
             "select ",
             grant_columns!(),
-            " from database_access_grants g where g.revoked_at is null and g.expires_at <= $1 \
-             and g.expires_at > $2 and not exists (select 1 from journal j \
-                 where j.tenant_id = g.tenant_id and j.node_id = g.node_id \
-                 and j.type = 'database.grant_revoked' and j.data->>'grant_id' = g.id::text) \
-             order by g.expires_at, g.id limit $3"
+            " from database_access_grants where revoked_at is null and expires_at <= $1 \
+             and expires_at > $2 and not exists (select 1 from journal j \
+                 where j.tenant_id = database_access_grants.tenant_id \
+                 and j.node_id = database_access_grants.node_id \
+                 and j.type = 'database.grant_revoked' \
+                 and j.data->>'grant_id' = database_access_grants.id::text) \
+             order by expires_at, id limit $3"
         ))
         .bind(at)
         .bind(at - time::Duration::days(SWEEP_WINDOW_DAYS))
@@ -1427,9 +1462,7 @@ impl DatabaseService {
                 "/duration_minutes",
             ));
         }
-        if req.reason.as_ref().is_some_and(|r| r.chars().count() > 500) {
-            return Err(validation("reason has at most 500 characters", "/reason"));
-        }
+        crate::text::check_optional_free_text(req.reason.as_deref(), "reason", "/reason", 500)?;
         if db.trashed_at.is_some() {
             return Err(in_trash());
         }
@@ -1455,7 +1488,7 @@ impl DatabaseService {
         // Both kinds need a ready database: the grant row refers to its `databases` row (a
         // foreign key), so a database that is still provisioning, or whose create failed, gets
         // the same `409` on both backends instead of a `500` on Postgres (review A-1 R-3).
-        self.ready_database(ctx.tenant, node).await?;
+        let row = self.ready_database(ctx.tenant, node).await?;
         let restore_point = match req.kind {
             GrantKind::ReadPersonal => None,
             GrantKind::WriteLive => {
@@ -1472,6 +1505,7 @@ impl DatabaseService {
                 Some(self.restore_point_before_grant(ctx.tenant, node).await?)
             }
         };
+        let cleanup_mark = restore_point.clone();
         let new = NewGrant {
             node,
             kind: req.kind,
@@ -1480,11 +1514,39 @@ impl DatabaseService {
             starts_at: now,
             expires_at: now + time::Duration::minutes(req.duration_minutes),
             restore_point,
+            approval_id: None,
         };
-        let mut w = d.grants.create(ctx, &*d.authz, new).await?;
-        self.fill_grant_names(ctx.tenant, std::slice::from_mut(&mut w.value))
+        let mut w = match d.grants.create(ctx, &*d.authz, new).await {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some(mark) = cleanup_mark {
+                    self.drop_orphaned_restore_point(&row, &mark).await;
+                }
+                return Err(e);
+            }
+        };
+        self.fill_grant_names(ctx.tenant, node, std::slice::from_mut(&mut w.value))
             .await;
         Ok(w)
+    }
+
+    /// Best-effort cleanup of an engine restore point whose metadata write did not commit
+    /// (backlog P-36: two racing approvals or a failed grant insert).
+    pub(crate) async fn drop_orphaned_restore_point(
+        &self,
+        row: &DatabaseRow,
+        mark: &RestorePointMark,
+    ) {
+        if let Some(engine) = self.deps().engines.get(row.engine)
+            && let Err(e) = engine.drop_restore_point(&row.database_ref(), mark).await
+        {
+            tracing::warn!(
+                tenant = %row.tenant_id,
+                node = %row.node_id,
+                error = %e,
+                "failed to drop orphaned restore point after grant write failed"
+            );
+        }
     }
 
     /// The `databases` row of a ready database, else `409` "not ready".
@@ -1536,7 +1598,7 @@ impl DatabaseService {
             live_at: active.then(crate::now),
         };
         let mut p = d.grants.list(ctx.tenant, node, filter, page).await?;
-        self.fill_grant_names(ctx.tenant, &mut p.items).await;
+        self.fill_grant_names(ctx.tenant, node, &mut p.items).await;
         Ok(p)
     }
 
@@ -1580,7 +1642,7 @@ impl DatabaseService {
             .grants
             .revoke(ctx, &*d.authz, node, id, cause, crate::now())
             .await?;
-        self.fill_grant_names(ctx.tenant, std::slice::from_mut(&mut w.value))
+        self.fill_grant_names(ctx.tenant, node, std::slice::from_mut(&mut w.value))
             .await;
         Ok(w)
     }
@@ -1638,9 +1700,14 @@ impl DatabaseService {
         Ok(round)
     }
 
-    /// Fills `agent_display_name` and `granted_by_display_name` with the resolver of decision
-    /// 0003-5 (names of the tenant only). Names are optional: a failed lookup leaves them out.
-    async fn fill_grant_names(&self, tenant: TenantId, grants: &mut [DatabaseAccessGrant]) {
+    /// Fills `agent_display_name`, `granted_by_display_name` (decision 0003-5) and `use_count`
+    /// (card A-2W, U2A-4). Names and counts are optional: a failed lookup leaves them out.
+    async fn fill_grant_names(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        grants: &mut [DatabaseAccessGrant],
+    ) {
         if grants.is_empty() {
             return;
         }
@@ -1652,13 +1719,30 @@ impl DatabaseService {
         ids.dedup();
         match self.deps().tenants.principal_names(tenant, &ids).await {
             Ok(names) => {
-                for g in grants {
+                for g in grants.iter_mut() {
                     g.agent_display_name = names.get(&g.agent_id.0).map(|n| n.display_name.clone());
                     g.granted_by_display_name =
                         names.get(&g.granted_by.0).map(|n| n.display_name.clone());
                 }
             }
             Err(e) => tracing::warn!(%tenant, error = %e, "grant names: lookup failed"),
+        }
+        let grant_ids: Vec<Uuid> = grants.iter().map(|g| g.id).collect();
+        match self
+            .deps()
+            .queries
+            .log
+            .count_by_grants(tenant, node, &grant_ids)
+            .await
+        {
+            Ok(counts) => {
+                for g in grants.iter_mut() {
+                    g.use_count = Some(counts.get(&g.id).copied().unwrap_or(0));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%tenant, %node, error = %e, "grant use counts: lookup failed");
+            }
         }
     }
 }
@@ -1801,6 +1885,7 @@ mod tests {
             starts_at: start,
             expires_at: start + time::Duration::minutes(minutes),
             restore_point: mark,
+            approval_id: None,
         }
     }
 
@@ -2649,6 +2734,7 @@ mod tests {
                         at: now,
                         wal_lsn: None,
                     }),
+                    approval_id: None,
                 },
             )
             .await
@@ -2715,6 +2801,7 @@ mod tests {
                         at: now,
                         wal_lsn: None,
                     }),
+                    approval_id: None,
                 },
             )
             .await
@@ -2767,6 +2854,7 @@ mod tests {
                 at: now,
                 wal_lsn: None,
             }),
+            approval_id: None,
         };
         let counts = || async {
             (
@@ -2850,6 +2938,7 @@ mod tests {
                 starts_at: now,
                 expires_at: now + time::Duration::minutes(60),
                 restore_point: None,
+                approval_id: None,
             };
             let c = ctx(t, u);
             let g1 = store.create(&c, &authz, mk()).await.unwrap().value;
@@ -2897,6 +2986,7 @@ mod tests {
                 starts_at: now,
                 expires_at: now + time::Duration::minutes(60),
                 restore_point: None,
+                approval_id: None,
             }
         };
         let (rounds, mut lost) = (20, 0);

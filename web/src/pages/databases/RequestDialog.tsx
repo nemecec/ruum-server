@@ -122,9 +122,12 @@ function RequestBody(props: {
   // The agent's text holds characters that are not seen: they show as markers, and a note says so.
   const hidden =
     [a.statement, a.grant_request?.reason].some((x) => hasHidden(x)) ||
-    [a.requested_by.actor.display_name, a.migration_name, ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type])].some((x) =>
-      hasHidden(x, true),
-    )
+    [
+      a.requested_by.actor.display_name,
+      a.migration_name,
+      ...(a.tables ?? []),
+      ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
+    ].some((x) => hasHidden(x, true))
 
   async function send(decision: 'approve' | 'deny') {
     if (sending.current) return
@@ -243,7 +246,10 @@ function RequestBody(props: {
       )}
       {!pending && <DecidedNote a={a} me={me.user.display_name} meId={props.meId} />}
       {pending && decide.ok === false && <Note>{t(decide.key, decide.values)}</Note>}
-      <ErrorNote error={error} />
+      <ErrorNote
+        error={error}
+        text={error instanceof RuumApiError && error.status === 409 ? t('database.review.conflict') : undefined}
+      />
 
       {pending && decide.ok ? (
         <>

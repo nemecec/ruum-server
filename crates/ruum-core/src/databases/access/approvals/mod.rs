@@ -248,6 +248,9 @@ pub struct DatabaseApproval {
     /// The normalized statement (no literals), or the migration's `up` as sent; `None` for a
     /// grant request. Responses show a migration's `up` through [`shown_statement`] only.
     pub statement: Option<String>,
+    /// The relation names that a statement touches (`subject: statement`), parsed from
+    /// `statement` (card A-2W, U2A-2). Empty for other subjects.
+    pub tables: Vec<String>,
     pub planned_columns: Vec<PlannedColumn>,
     pub grant_kind: Option<GrantKind>,
     pub grant_minutes: Option<i32>,
@@ -331,6 +334,7 @@ impl DatabaseApproval {
             "subject": self.subject,
             "status": self.status_at(at),
             "statement": self.statement,
+            "tables": self.tables,
             "migration_name": self.migration_name,
             "planned_columns": self.planned_columns.iter().map(PlannedColumn::view).collect::<Vec<_>>(),
             "grant_request": grant_request,
@@ -983,6 +987,12 @@ fn reads_full_up(ctx: &Context, role: Option<Role>) -> bool {
 /// The `type` of each planned column follows the same rule ([`shown_type`]; backlog S-31,
 /// Kimi review D-2, 5): a type modifier or an enum label can hold a quoted literal.
 pub(crate) fn shown_statement(a: &mut DatabaseApproval, engine: Option<EngineKind>, full: bool) {
+    if a.subject == ApprovalSubject::Statement {
+        if let (Some(engine), Some(stmt)) = (engine, a.statement.as_deref()) {
+            a.tables = rules::statement_tables(engine, stmt);
+        }
+        return;
+    }
     if a.subject != ApprovalSubject::Migration || full {
         return;
     }
@@ -1054,13 +1064,12 @@ impl DatabaseService {
                 "/duration_minutes",
             ));
         }
-        if req
-            .reason
-            .as_ref()
-            .is_some_and(|r| r.chars().count() > TEXT_MAX_CHARS)
-        {
-            return Err(validation("reason has at most 500 characters", "/reason"));
-        }
+        crate::text::check_optional_free_text(
+            req.reason.as_deref(),
+            "reason",
+            "/reason",
+            TEXT_MAX_CHARS,
+        )?;
         if db.trashed_at.is_some() {
             return Err(in_trash());
         }
@@ -1119,13 +1128,12 @@ impl DatabaseService {
             .await?
             .ok_or_else(approval_not_found)?;
         let approve = req.decision == DecisionKind::Approve;
-        if req
-            .comment
-            .as_ref()
-            .is_some_and(|c| c.chars().count() > TEXT_MAX_CHARS)
-        {
-            return Err(validation("comment has at most 500 characters", "/comment"));
-        }
+        crate::text::check_optional_free_text(
+            req.comment.as_deref(),
+            "comment",
+            "/comment",
+            TEXT_MAX_CHARS,
+        )?;
         // The contract says `minItems: 1`: a decision without classes leaves `classes` out
         // (decision 0004-40 i).
         if req.classes.as_ref().is_some_and(Vec::is_empty) {
@@ -1177,6 +1185,7 @@ impl DatabaseService {
             return Err(not_pending());
         }
         // An approved grant request: the rules of createDatabaseAccessGrant again, now.
+        let mut orphan_restore: Option<(DatabaseRow, ruum_dbengine::RestorePointMark)> = None;
         let grant = match (approve, grant_agent) {
             (true, Some(agent)) => {
                 let kind = a
@@ -1227,7 +1236,9 @@ impl DatabaseService {
                                 .with_hint("give the agent the scope edit first"),
                             ));
                         }
-                        Some(self.restore_point_before_approved_grant(&row).await?)
+                        let mark = self.restore_point_before_approved_grant(&row).await?;
+                        orphan_restore = Some((row.clone(), mark.clone()));
+                        Some(mark)
                     }
                 };
                 Some(NewGrant {
@@ -1238,6 +1249,7 @@ impl DatabaseService {
                     starts_at: now,
                     expires_at: now + time::Duration::minutes(minutes),
                     restore_point,
+                    approval_id: Some(id),
                 })
             }
             _ => None,
@@ -1260,10 +1272,19 @@ impl DatabaseService {
             },
             grant,
         };
-        let mut w = d
+        let mut w = match d
             .approvals
             .decide(ctx, &*d.authz, node, id, decision, now)
-            .await?;
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some((row, mark)) = orphan_restore {
+                    self.drop_orphaned_restore_point(&row, &mark).await;
+                }
+                return Err(e);
+            }
+        };
         self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut w.value))
             .await;
         let engine = self.engine_of(ctx.tenant, node).await;
@@ -1336,7 +1357,10 @@ impl DatabaseService {
                         next_cursor: next,
                     });
                 }
-                if a.subject == ApprovalSubject::Migration {
+                if matches!(
+                    a.subject,
+                    ApprovalSubject::Migration | ApprovalSubject::Statement
+                ) {
                     let engine = match engines.get(&a.node_id) {
                         Some(e) => *e,
                         None => {
@@ -1439,8 +1463,8 @@ impl DatabaseService {
                 "a statement approval needs a reason".into(),
             ));
         }
-        let normalized = rules::analyze(db.engine, sql).normalized;
-        if normalized == UNPARSED {
+        let analysis = rules::analyze(db.engine, sql);
+        if analysis.normalized == UNPARSED {
             return Err(Error::Api(
                 ApiError::new(
                     ErrorCode::StatementNotAllowed,
@@ -1454,7 +1478,7 @@ impl DatabaseService {
             node: db.node_id,
             subject: ApprovalSubject::Statement,
             migration_name: None,
-            statement: Some(normalized),
+            statement: Some(analysis.normalized),
             planned_columns: Vec::new(),
             grant_kind: None,
             grant_minutes: None,
@@ -1464,7 +1488,15 @@ impl DatabaseService {
             reasons: reasons.to_vec(),
             estimated_rows,
         };
-        self.deps().approvals.request(ctx, new, crate::now()).await
+        let (mut a, created) = self
+            .deps()
+            .approvals
+            .request(ctx, new, crate::now())
+            .await?;
+        a.tables = analysis.tables;
+        self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut a))
+            .await;
+        Ok((a, created))
     }
 
     /// For the query path (card A-2w): uses the approval `approval_id` for this statement once.
@@ -1617,10 +1649,12 @@ impl DatabaseService {
         node: NodeId,
         items: &mut [DatabaseApproval],
     ) -> Result<()> {
-        if !items
-            .iter()
-            .any(|a| a.subject == ApprovalSubject::Migration)
-        {
+        if !items.iter().any(|a| {
+            matches!(
+                a.subject,
+                ApprovalSubject::Migration | ApprovalSubject::Statement
+            )
+        }) {
             return Ok(());
         }
         let full = if ctx.actor.is_user() {

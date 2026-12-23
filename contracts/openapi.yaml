@@ -10353,6 +10353,18 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
+        restore_point_at:
+          description: >-
+            When the restore point `restore_point_id` was recorded (`write_live`). Absent when the
+            grant has no restore point.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        use_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: How many queries ran under this grant (from the query log).
         created_at:
           $ref: '#/components/schemas/Timestamp'
     DatabaseAccessGrantPage:
@@ -10455,6 +10467,15 @@ components:
           x-ruum-content-trust: untrusted
           type: [string, 'null']
           description: 'The statement, normalized (every literal replaced by `$L1`, `$L2`, ..., comments removed); for a migration, the `up` as sent to a person with `manage` on the database and normalized for everyone else (decision 0004-40); `null` for a grant request.'
+        tables:
+          type: array
+          description: >-
+            The tables or views that the statement touches (`subject: statement`), from the
+            server's parser, in order of appearance without duplicates. Untrusted names. Empty for
+            other subjects or when no relation is named.
+          items:
+            x-ruum-content-trust: untrusted
+            type: string
         migration_name:
           x-ruum-content-trust: untrusted
           type: [string, 'null']

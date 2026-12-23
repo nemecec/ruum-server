@@ -1157,6 +1157,27 @@ After:       Q-1, A-1, K-1, C-2
 ```
 
 ```markdown
+ID:          A-2w
+Goal:        Wire statement approvals into `queryDatabase` (split from A-2; backlog M-30, U2A-9,
+             T-32): destructive statements (`DROP`, `TRUNCATE`, `DELETE` or `UPDATE` without
+             `WHERE`) and schema changes of agents return `202` with a pending `DatabaseApproval`
+             (with `estimated_rows` from read-only `count(*)` and `tables` from the parser), and
+             run once with `approval_id` after a person approves.
+May change:  crates/ruum-core/src/databases/query/, crates/ruum-core/src/databases/access/,
+             crates/ruum-api/src/routes/databases/query.rs, contracts/openapi.yaml (additive
+             `tables`, `restore_point_at`, `use_count`), web/src/pages/databases/,
+             crates/ruum-testkit/.
+Done when:   a DELETE or UPDATE without WHERE, TRUNCATE, DROP or schema change by an agent returns
+             `202` instead of `501`; nothing runs without an approval; an approval works once for
+             exactly that statement, parameters, agent and database within 15 minutes; `write_live`
+             and rights are checked first every time; `WAIT_A2W` in `privacy.rs` and the A-2w
+             entries in `tests/common/mod.rs` are removed and pass on Postgres and memory; a
+             comment with NUL returns `422` on both stores (W3B-8, P-123); `IF NOT EXISTS` in a
+             migration approval cannot downgrade an existing column (DATABASES-3).
+After:       A-2, Q-2
+```
+
+```markdown
 ID:          M-1
 Goal:        The 20 MCP tools and `ruum db ...` in the CLI.
 May change:  crates/ruum-mcp/, crates/ruum-cli/.

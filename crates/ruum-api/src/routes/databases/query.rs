@@ -18,7 +18,7 @@ use axum::Router;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, FromRequestParts, Json, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use ruum_core::databases::engine::StatementMode;
@@ -98,7 +98,9 @@ pub async fn get_database_schema(
     )
 }
 
-/// Runs one statement. `POST /v1/databases/{node_id}/query` (operationId `queryDatabase`).
+/// Runs one statement. `POST /v1/databases/{node_id}/query` (operationId `queryDatabase`):
+/// `200` with the result, or `202` with a pending approval for an agent's destructive statement
+/// or schema change (card A-2W).
 pub async fn query_database(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
@@ -116,7 +118,14 @@ pub async fn query_database(
         )
         .await
         {
-            Ok(r) => Json(to_json(&r)?).into_response(),
+            Ok(query::QueryAnswer::Ran(r)) => Json(to_json(&r)?).into_response(),
+            Ok(query::QueryAnswer::Approval(a)) => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "approval": a.view(&state.config.public_url, ruum_core::now()),
+                })),
+            )
+                .into_response(),
             Err(e) => answer(e),
         },
     )

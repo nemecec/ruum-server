@@ -288,7 +288,9 @@ describe('request dialog', () => {
     const d = await dialog('Review the change from Claude Desktop')
     databaseState().approvals[0].status = 'expired'
     await user.click(within(d).getByRole('button', { name: 'Approve' }))
-    expect(await within(d).findByRole('alert')).toHaveTextContent('This changed while you were working on it.')
+    expect(await within(d).findByRole('alert')).toHaveTextContent(
+      "This request was already decided or has ended. Your decision wasn't saved.",
+    )
     expect(await within(d).findByText('This request has ended. Claude Desktop can ask again.')).toBeInTheDocument()
     expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
     expect(decisions(seen)).toHaveLength(1)
@@ -614,5 +616,24 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     await user.click(within(d).getByRole('button', { name: 'Give access for 1 hour' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     expect(writes(seen).map((r) => r.body)).toEqual([{ kind: 'write_live', agent_id: ids.agentClaude, duration_minutes: 60 }])
+  })
+
+  it('names the touched tables on a statement request and marks hidden characters in table names (U2A-2)', async () => {
+    const s = databaseState()
+    ;(s.approvals[0] as { tables?: string[] }).tables = ['plants\u200B']
+    renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect(within(d).getByText(/wants to delete every row of plants\u27E8U\+200B\u27E9 in garden\./)).toBeInTheDocument()
+    expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
+  })
+
+  it('shows the grant restore point time and use count when the server sends them (U2A-4)', async () => {
+    const s = databaseState()
+    const g = s.grants[0] as { restore_point_at?: string | null; use_count?: number }
+    g.restore_point_at = '2026-11-12T10:15:00Z'
+    g.use_count = 4
+    renderApp(access)
+    const now = await screen.findByRole('region', { name: 'Access now' })
+    expect(await within(now).findByText(/Used 4 times/)).toBeInTheDocument()
   })
 })

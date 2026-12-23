@@ -102,8 +102,23 @@ impl Pg {
         }
     }
 
-    async fn run(&self, c: &Context, r: QueryRequest) -> std::result::Result<QueryResult, Error> {
+    async fn run_answer(&self, c: &Context, r: QueryRequest) -> std::result::Result<QueryAnswer, Error> {
         query_at(&self.w.s.databases, c, self.db, r, "https://ruum.test").await
+    }
+
+    async fn run(&self, c: &Context, r: QueryRequest) -> std::result::Result<QueryResult, Error> {
+        match self.run_answer(c, r).await? {
+            QueryAnswer::Ran(res) => Ok(res),
+            QueryAnswer::Approval(a) => panic!("unexpected approval {}", a.id),
+        }
+    }
+
+    async fn pending_approval(&self, c: &Context, r: QueryRequest) -> DatabaseApproval {
+        let text = r.sql.clone();
+        match self.run_answer(c, r).await {
+            Ok(QueryAnswer::Approval(a)) => a,
+            other => panic!("{text}: expected pending approval, got {other:?}"),
+        }
     }
 
     async fn ok(&self, c: &Context, r: QueryRequest) -> QueryResult {
@@ -703,16 +718,45 @@ async fn agent_writes_need_a_grant_and_never_touch_a_restricted_column() {
         .refused(&agent, write("update people set nick = email where id = 1"))
         .await;
     assert!(hint.unwrap().contains("give=read_personal"));
-    // Destructive statements never run at once (approvals are card A-2).
-    for text in [
-        "delete from orders",
-        "update orders set amount = 0",
-        "truncate orders",
-        "drop table orders",
-        "alter table orders add column extra text",
+    // Destructive statements and schema changes never run at once (card A-2W: pending approval,
+    // nothing runs).
+    for (text, want_reason, want_rows) in [
+        (
+            "delete from orders",
+            ApprovalReason::DeleteWithoutWhere,
+            Some((PEOPLE + 1) as i64),
+        ),
+        (
+            "update orders set amount = 0",
+            ApprovalReason::UpdateWithoutWhere,
+            Some((PEOPLE + 1) as i64),
+        ),
+        (
+            "truncate orders",
+            ApprovalReason::Truncate,
+            Some((PEOPLE + 1) as i64),
+        ),
+        ("drop table orders", ApprovalReason::Drop, None),
+        (
+            "alter table orders add column extra text",
+            ApprovalReason::SchemaChange,
+            None,
+        ),
     ] {
-        let (status, code, _) = pg.refused(&agent, write(text)).await;
-        assert_eq!((status, code.as_str()), (501, "not_implemented"), "{text}");
+        let a = pg.pending_approval(&agent, write(text)).await;
+        assert_eq!(
+            a.subject,
+            crate::databases::access::approvals::ApprovalSubject::Statement,
+            "{text}"
+        );
+        assert_eq!(
+            a.status,
+            crate::databases::access::approvals::ApprovalStatus::Pending,
+            "{text}"
+        );
+        assert_eq!(a.reasons, vec![want_reason], "{text}");
+        assert_eq!(a.tables, vec!["orders".to_string()], "{text}");
+        assert_eq!(a.estimated_rows, want_rows, "{text}");
     }
     assert_eq!(
         pg.count(&pg.alice(), "select count(*) from orders").await,
@@ -2685,7 +2729,7 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             DataClass::Personal
         };
         assert_eq!(class("office"), office, "{what}");
-        let r = query_at(
+        let QueryAnswer::Ran(r) = query_at(
             s,
             &pg.agent(),
             node,
@@ -2693,7 +2737,10 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             "https://ruum.test",
         )
         .await
-        .unwrap();
+        .unwrap()
+        else {
+            panic!("expected query result");
+        };
         assert_eq!(r.rows.len(), 1, "{what}");
         let all = serde_json::to_string(&r.rows).unwrap();
         assert!(!all.contains("carol"), "{what}: {all}");
@@ -3037,5 +3084,146 @@ async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest(
         );
         engine.drop_database(&row.database_ref()).await.unwrap();
     }
+    pg.drop().await;
+}
+
+/// Card A-2W on the Postgres data cluster: destructive DML (`UPDATE`/`DELETE` without `WHERE`,
+/// `TRUNCATE`) and schema changes (`ALTER TABLE`, `DROP TABLE`) by an agent wait for a person's
+/// approval (`202`, nothing runs), bind the exact statement, parameters, agent and database,
+/// work once, and never bypass `write_live`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_statement_approvals_end_to_end_on_postgres() {
+    use crate::databases::access::approvals::{
+        ApprovalStatus, ApprovalSubject, DecideRequest, DecisionKind,
+    };
+    let Some(pg) = setup().await else { return };
+    let alice = pg.alice();
+    let agent = pg.agent();
+    let other_agent = register_agent(&pg.w, pg.w.alice).await;
+    let other_scope = other_agent.scope.as_scope();
+    let other_ctx = pg.agent_ctx(other_agent.id, &other_scope);
+    pg.grant(GrantKind::WriteLive).await;
+    pg.grant_to(other_agent.id, GrantKind::WriteLive).await;
+
+    let approve = |id: Uuid| {
+        let s = pg.w.s.databases.clone();
+        let agents = pg.w.s.agents.clone();
+        let a = alice.clone();
+        let db = pg.db;
+        async move {
+            s.decide_approval(
+                &a,
+                &*agents,
+                db,
+                id,
+                DecideRequest {
+                    decision: DecisionKind::Approve,
+                    comment: Some("approved in A-2W test".into()),
+                    classes: None,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+        }
+    };
+
+    // 1. UPDATE without WHERE with a bound parameter: 202 with hidden parameter, nothing ran.
+    let mut upd = write("update orders set label = $1");
+    upd.params = vec![json!("batch-a")];
+    let pending = pg.pending_approval(&agent, upd.clone()).await;
+    assert_eq!(pending.subject, ApprovalSubject::Statement);
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    assert_eq!(pending.reasons, vec![ApprovalReason::UpdateWithoutWhere]);
+    assert_eq!(pending.tables, vec!["orders".to_string()]);
+    assert_eq!(pending.estimated_rows, Some(PEOPLE as i64));
+    assert_eq!(
+        pending.params,
+        vec![json!({ "$ruum": "hidden", "class": "personal" })]
+    );
+    assert_eq!(
+        pg.count(&alice, "select count(*) from orders where label = 'batch-a'")
+            .await,
+        json!(0)
+    );
+
+    // Pending approval does not run.
+    let mut with_id = upd.clone();
+    with_id.approval_id = Some(pending.id);
+    assert_eq!(pg.refused(&agent, with_id.clone()).await.0, 409);
+
+    approve(pending.id).await;
+
+    // Different parameter, different SQL, different agent all fail and do not spend it.
+    let mut bad_param = with_id.clone();
+    bad_param.params = vec![json!("batch-b")];
+    assert_eq!(pg.refused(&agent, bad_param).await.0, 409);
+    let mut bad_sql = write("update orders set amount = 0");
+    bad_sql.approval_id = Some(pending.id);
+    assert_eq!(pg.refused(&agent, bad_sql).await.0, 409);
+    assert_eq!(pg.refused(&other_ctx, with_id.clone()).await.0, 404);
+
+    // Exact statement + exact params + exact agent runs once.
+    let ran = pg.ok(&agent, with_id.clone()).await;
+    assert_eq!(ran.rows_affected, Some(PEOPLE as i64));
+    assert_eq!(
+        pg.count(&alice, "select count(*) from orders where label = 'batch-a'")
+            .await,
+        json!(PEOPLE)
+    );
+    // Second use fails with 409.
+    assert_eq!(pg.refused(&agent, with_id).await.0, 409);
+
+    // 2. Schema change (ALTER TABLE): 202, approved -> runs through owner migration path and
+    // syncs the new column as unconfirmed (`personal`).
+    let alter = write("alter table orders add column extra text");
+    let a = pg.pending_approval(&agent, alter.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::SchemaChange]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, None);
+    approve(a.id).await;
+    let mut alter_ok = alter;
+    alter_ok.approval_id = Some(a.id);
+    pg.ok(&agent, alter_ok).await;
+    let cols = pg
+        .w
+        .s
+        .databases
+        .deps()
+        .columns
+        .list(pg.w.team.id, pg.db)
+        .await
+        .unwrap();
+    let extra = cols
+        .iter()
+        .find(|c| c.column.table == "orders" && c.column.column == "extra")
+        .expect("new column synced");
+    assert_eq!(extra.confirmed_class, None);
+
+    // 3. TRUNCATE: 202 with row estimate, approved -> runs and empties table.
+    let trunc = write("truncate orders");
+    let a = pg.pending_approval(&agent, trunc.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::Truncate]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, Some(PEOPLE as i64));
+    approve(a.id).await;
+    let mut trunc_ok = trunc;
+    trunc_ok.approval_id = Some(a.id);
+    pg.ok(&agent, trunc_ok).await;
+    assert_eq!(pg.count(&alice, "select count(*) from orders").await, json!(0));
+
+    // 4. DROP TABLE: 202, approved -> drops the table.
+    let drop_tbl = write("drop table orders");
+    let a = pg.pending_approval(&agent, drop_tbl.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::Drop]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, None);
+    approve(a.id).await;
+    let mut drop_ok = drop_tbl;
+    drop_ok.approval_id = Some(a.id);
+    pg.ok(&agent, drop_ok).await;
+    let s = schema(&pg.w.s.databases, &alice, pg.db).await.unwrap();
+    assert!(!s.tables.iter().any(|t| t.name == "orders"));
+
     pg.drop().await;
 }

@@ -15,17 +15,17 @@ use super::{
     ApprovalFilter, ApprovalReason, ApprovalStatus, ApprovalStore, ApprovalSubject,
     DatabaseApproval, Decision, NewApproval, PENDING_HOURS, PlannedColumn, Take,
     approval_not_found, check_take, decided, decided_data, micros, not_pending, page_of,
-    parse_cursor, rfc3339,
+    parse_cursor,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
-use crate::authz::{Authz, RelationshipUpdate};
-use crate::databases::access::grants::{GrantKind, NewGrant, tuple};
+use crate::authz::Authz;
+use crate::databases::access::grants::{GrantKind, NewGrant, PgGrantStore};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::journal::{ChangeInfo, EventType, NewEntry, Written};
 use crate::paging::{Page, PageRequest};
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -77,6 +77,7 @@ fn approval_of(r: &sqlx::postgres::PgRow) -> Result<DatabaseApproval> {
         status: ApprovalStatus::parse(&status)?,
         migration_name: r.try_get("migration_name")?,
         statement: r.try_get("statement")?,
+        tables: Vec::new(),
         planned_columns: serde_json::from_value::<Vec<PlannedColumn>>(planned)
             .map_err(|e| Error::Internal(format!("planned_columns: {e}")))?,
         grant_kind: kind.as_deref().map(grant_kind).transpose()?,
@@ -159,9 +160,10 @@ async fn locked(
     approval_of(&row)
 }
 
-/// Writes the grant of an approved grant request in the caller's transaction, as card A-1's
-/// store does (the same tuple lock, rows, journal entry and outbox row), with `approval_id` in
-/// `database.grant_created`. Returns the grant ID and the outbox row.
+/// Writes the grant of an approved grant request in the caller's transaction via card A-1's
+/// [`PgGrantStore::create_in`] (the same tuple lock, rows, journal entry and outbox row), with
+/// `approval_id` in `database.grant_created` (backlog P-36). Returns the grant ID and the outbox
+/// row.
 async fn write_grant(
     conn: &mut sqlx::PgConnection,
     ctx: &Context,
@@ -170,84 +172,12 @@ async fn write_grant(
     g: &NewGrant,
     approval: Uuid,
 ) -> Result<(Uuid, i64)> {
-    // The key of card A-1's `lock_tuple`, so this write is serialized with its revokes.
-    advisory_lock(
-        conn,
-        format!(
-            "database_access_grant:{}:{}:{}:{}",
-            ctx.tenant.0,
-            g.node.0,
-            g.agent.0,
-            g.kind.as_str()
-        ),
-    )
-    .await?;
-    let point = match &g.restore_point {
-        Some(m) => {
-            let id = Uuid::now_v7();
-            sqlx::query(
-                "insert into database_restore_points (id, tenant_id, node_id, reason, at, \
-                 wal_lsn, actor_kind, actor, on_behalf_of) \
-                 values ($1, $2, $3, 'before_write_grant', $4, $5::pg_lsn, $6, $7, $8)",
-            )
-            .bind(id)
-            .bind(ctx.tenant.0)
-            .bind(g.node.0)
-            .bind(micros(m.at))
-            .bind(m.wal_lsn.as_deref())
-            .bind(ctx.actor.actor.kind)
-            .bind(ctx.actor.actor.id.0)
-            .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-            .execute(&mut *conn)
-            .await?;
-            Some(id)
-        }
-        None => None,
-    };
-    let id = Uuid::now_v7();
-    let expires_at = micros(g.expires_at);
-    sqlx::query(
-        "insert into database_access_grants (id, tenant_id, node_id, kind, agent_id, \
-         granted_by, reason, starts_at, expires_at, restore_point_id, created_at) \
-         values ($1, $2, $3, $4::database_grant_kind, $5, $6, $7, $8, $9, $10, $8)",
-    )
-    .bind(id)
-    .bind(ctx.tenant.0)
-    .bind(g.node.0)
-    .bind(g.kind.as_str())
-    .bind(g.agent.0)
-    .bind(granted_by.0)
-    .bind(g.reason.as_deref())
-    .bind(micros(g.starts_at))
-    .bind(expires_at)
-    .bind(point)
-    .execute(&mut *conn)
-    .await?;
-    crate::journal::postgres::append(
-        conn,
-        ctx,
-        NewEntry {
-            node_id: Some(g.node),
-            revision: Some(revision),
-            event: EventType::DatabaseGrantCreated,
-            data: json!({
-                "grant_id": id,
-                "kind": g.kind.as_str(),
-                "agent_id": g.agent,
-                "expires_at": rfc3339(expires_at),
-                "restore_point_id": point,
-                "approval_id": approval,
-            }),
-        },
-    )
-    .await?;
-    let ob = crate::authz::outbox::enqueue(
-        conn,
-        ctx.tenant,
-        &[RelationshipUpdate::Touch(tuple(g.node, g.kind, g.agent))],
-    )
-    .await?;
-    Ok((id, ob))
+    let mut grant = g.clone();
+    if grant.approval_id.is_none() {
+        grant.approval_id = Some(approval);
+    }
+    let (created, _, ob) = PgGrantStore::create_in(conn, ctx, granted_by, revision, &grant).await?;
+    Ok((created.id, ob))
 }
 
 impl PgApprovalStore {

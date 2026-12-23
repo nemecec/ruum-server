@@ -2016,9 +2016,11 @@ impl DatabaseService {
                 }
             }
         }
+        // DATABASES-3: confirm only columns this migration actually added or reset, never an
+        // existing untouched column matched by `IF NOT EXISTS`.
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
-            .filter(|(c, _)| live.contains(c) && (run.decided.is_none() || mine.contains(c)))
+            .filter(|(c, _)| live.contains(c) && mine.contains(c))
             .collect();
         if let Some(user) = decider
             && !decided.is_empty()
