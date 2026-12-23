@@ -112,6 +112,10 @@ const MAX_REFUSALS: usize = 20;
 /// their turn; the rest stays due. One request is always sent. Provisional: not measured.
 const PASS_TIME: Duration = Duration::from_secs(5);
 
+/// How much longer a pass goes on while it met only rows that wait, so that it comes to the rows
+/// that they wait for. Provisional: not measured.
+const WAIT_TIME: Duration = Duration::from_secs(5);
+
 /// The longest search for the later rows that own what a row tried before still wants
 /// ([`owners`]). Provisional: not measured.
 const OWNERS_TIME: Duration = Duration::from_secs(2);
@@ -428,6 +432,11 @@ struct Turn {
 }
 
 impl Turn {
+    /// Also a pass over rows that only wait ends: they ask the database.
+    fn waited_too_long(self) -> bool {
+        self.started.elapsed() >= self.time + WAIT_TIME
+    }
+
     fn is_over(self) -> bool {
         self.started.elapsed() >= self.time
     }
@@ -1177,7 +1186,7 @@ async fn apply_rows(
         if (p.parked && !woke) || (blind && p.tried) {
             continue;
         }
-        if sent_one && turn.is_over() {
+        if (sent_one && turn.is_over()) || turn.waited_too_long() {
             break;
         }
         changed = true;
@@ -1651,13 +1660,17 @@ async fn tenant_turn(
             .await?;
         // The newest of the oldest `limit` due rows that were tried before, and of those that
         // were not: rows that were tried can wait for one that was not, so they must never
-        // keep it out of the pass.
+        // keep it out of the pass. When there are more new rows than the limit, the pass ends at
+        // the last new one: it reads all rows up to its end, and no row goes before an older new
+        // one.
         let due = "select id from authz_outbox where tenant_id = $1 and applied_at is null \
              and (retry_at is null or retry_at <= now()) and";
         let newest: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select max(id) from (({due} (attempts > 0 or retry_at is not null) \
-             order by id limit $2) union all \
-             ({due} attempts = 0 and retry_at is null order by id limit $2)) p",
+            "select case when n.rows = $2 then n.last else greatest(n.last, t.last) end from \
+             (select count(*) as rows, max(id) as last from \
+              ({due} attempts = 0 and retry_at is null order by id limit $2) p) n, \
+             (select max(id) as last from \
+              ({due} (attempts > 0 or retry_at is not null) order by id limit $2) p) t",
         )))
         .bind(tenant.0)
         .bind(limit)
@@ -2497,6 +2510,41 @@ mod tests {
             assert!(sees(&authz.inner, "f", "u").await);
             assert!(sees(&authz.inner, "f", "v").await);
         }
+    }
+
+    /// Kimi's TREE1-PASS-LIMIT-1: a row that was tried is later than more new rows than a pass
+    /// takes. The pass keeps its bound, and the later row does not go before them.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_tried_row_does_not_stretch_the_pass(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = MemoryAuthz::default();
+        for i in 0..4 {
+            put(&pool, t, &[viewer(&format!("n{i}"), "u")]).await;
+        }
+        let last = put(&pool, t, &[off(viewer("n3", "u"))]).await;
+        let mut tx = ttx(&pool, t).await;
+        sqlx::query("update authz_outbox set attempts = 1 where tenant_id = $1 and id = $2")
+            .bind(t.0)
+            .bind(last)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(apply_pending(&pool, &authz, 2).await.unwrap(), 2);
+        assert_eq!(apply_pending(&pool, &authz, 2).await.unwrap(), 2);
+        assert_eq!(apply_pending(&pool, &authz, 2).await.unwrap(), 1);
+        assert!(!sees(&authz, "n3", "u").await, "the revocation is the last");
+    }
+
+    /// Kimi's TREE1-WAIT-TURN-1: a pass that met only rows that wait ends too.
+    #[test]
+    fn a_pass_over_waiting_rows_ends() {
+        let ago = |seconds| Turn {
+            started: Instant::now() - Duration::from_secs(seconds),
+            time: PASS_TIME,
+        };
+        assert!(ago(6).is_over() && !ago(6).waited_too_long());
+        assert!(ago(11).waited_too_long());
     }
 
     /// Two moves that the engine refused, one node inside the other: they do not wait for each
