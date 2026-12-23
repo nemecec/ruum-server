@@ -27,14 +27,13 @@
 //! person. The repair grants on the nodes that the record names, never on what a path names now.
 //!
 //! The live switch is a lock on a connection of its own, and a release does not notice when that
-//! connection breaks. So the sweeper first takes the record over, and the trash deletes it, and
-//! the writes of a release (its grants, its revocations and the switch itself) check in their
-//! own transaction that the record is still theirs ([`RunFence`]). A newer release takes the older
-//! records of its app the same way. Role flags, secret options and migrations are not in a
-//! transaction with the record. So a release checks the record before each migration, and holds it
-//! while it restores a database ([`RunGuard`]). One that lost its record restores no database and
-//! repairs nothing: it leaves a new record, and the sweeper puts the app right after the last
-//! write.
+//! connection breaks. So the sweeper first takes the record over, and a trash of the app or a newer
+//! release ends the right of the record as well. The writes of a release (its grants, its
+//! revocations and the switch itself) check in their own transaction that they may still write
+//! ([`RunFence`]). Role flags, secret options and migrations are not in a transaction with the
+//! record. So a release checks the record before each migration, and holds it while it restores a
+//! database ([`RunGuard`]). One that lost its record restores no database and repairs nothing: it
+//! leaves a new record, and the sweeper puts the app right after the last write.
 //!
 //! The live grants of a release that did not go live are given back only when the version that was
 //! live when it began still is, and had all its grants then. Grants that had ended before (a
@@ -469,9 +468,16 @@ impl AppService {
             .store
             .release_run(run.tenant_id, run.deployment_id)
             .await;
-        if now.is_ok_and(|r| r.is_none_or(|r| r.owner != run.owner)) {
+        let next = match now {
+            Ok(Some(r)) if r.owner == run.owner => None,
+            Ok(_) => Some(Uuid::now_v7()),
+            // Nobody can tell. The same record again, if it is still there: so a store that fails for
+            // long does not make a new one in each round.
+            Err(_) => Some(run.deployment_id),
+        };
+        if let Some(deployment) = next {
             let ctx = app_ctx(run.tenant_id, run.app_node_id);
-            self.leave_to_the_sweeper(&ctx, run.app_node_id, Uuid::now_v7(), Vec::new())
+            self.leave_to_the_sweeper(&ctx, run.app_node_id, deployment, Vec::new())
                 .await;
         }
     }
@@ -582,7 +588,7 @@ impl AppService {
         {
             return Ok(None);
         }
-        // An app in the trash gets nothing back; its hook ends the record too. Also after a
+        // An app in the trash gets nothing back. Also after a
         // restore: then a person publishes again. A server of the release before this record
         // existed may have run that hook, so the record can still be here.
         if self
@@ -660,9 +666,13 @@ impl AppService {
     async fn tell_cut_migrations(&self, run: &ReleaseRun) -> Result<()> {
         let (tenant, app) = (run.tenant_id, run.app_node_id);
         let store = &self.deps.store;
-        let Some(bindings) = self.db().filter(|_| !run.migrations.is_empty()) else {
+        if run.migrations.is_empty() {
             return Ok(());
-        };
+        }
+        // Without the databases nobody knows what ran: the record waits for a server that has them.
+        let bindings = self.db().ok_or_else(|| {
+            Error::Internal("the databases of a release that was cut off are not available".into())
+        })?;
         let Some(row) = store.get_app(tenant, app).await? else {
             return Ok(());
         };

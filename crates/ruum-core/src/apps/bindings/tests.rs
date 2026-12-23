@@ -3327,3 +3327,44 @@ async fn a_cut_release_from_before_a_trash_gives_nothing_back() {
     assert_eq!(w.publish(&w.m(), app, live).await, live);
     assert!(w.sees(app.0, w.docs).await);
 }
+
+/// Card PUBLISH-2 (Kimi r16, 2): the trash hook comes late. The app is back, and a person gave the access
+/// again: that stays. What is from before the trash ends.
+#[tokio::test]
+async fn a_late_trash_hook_leaves_what_a_person_gave_after_the_restore() {
+    use crate::providers::deliveries::{Backoff, DeliveryWorker};
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let dep = w
+        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+        .await;
+    let first = w.publish(&w.m(), app, dep).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+    w.s.nodes
+        .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Another binding, so its row is new.
+    let next = w
+        .ready(
+            &w.m(),
+            app,
+            &named_binding("work", w.guest_work),
+            w.projects,
+        )
+        .await;
+    assert_ne!(w.publish(&w.m(), app, next).await, first);
+    assert!(w.sees(dep, w.docs).await, "a preview from before the trash");
+    DeliveryWorker::new(
+        w.s.typed_nodes.clone(),
+        w.s.providers.clone(),
+        Backoff::default(),
+    )
+    .run_once(100)
+    .await
+    .unwrap();
+    assert!(!w.sees(dep, w.docs).await);
+    assert!(w.sees(app.0, w.guest_work).await, "the new access is gone");
+}

@@ -2074,8 +2074,8 @@ pub trait AppStore: Send + Sync {
         run: RunFence,
     ) -> Result<Option<LiveSwitchLock>>;
 
-    /// Ends the record of `run`, if that fence still holds; with `None` every record of `app` (the
-    /// trash: nothing is given back any more). True when it ended one.
+    /// Ends the record of `run`, if that owner still has it; with `None` every record of `app`. True
+    /// when it ended one.
     async fn end_release_run(
         &self,
         tenant: TenantId,

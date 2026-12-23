@@ -2393,7 +2393,32 @@ impl super::provider::LifecycleHook for BindingHooks {
     /// that ran meanwhile leaves no grant behind. A busy switch fails the hook with an error that
     /// the delivery worker retries ([`trash_waits_for_a_release`]).
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        self.end_all(tenant, app).await?;
+        self.end_at_trash(tenant, app, None).await
+    }
+
+    async fn app_trashed_at(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        at: time::OffsetDateTime,
+    ) -> Result<()> {
+        self.end_at_trash(tenant, app, Some(at)).await
+    }
+
+    /// Nothing comes back by itself (see the module docs).
+    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl BindingHooks {
+    async fn end_at_trash(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        at: Option<time::OffsetDateTime>,
+    ) -> Result<()> {
+        self.end_all(tenant, app, at).await?;
         let _local = tokio::time::timeout(
             self.switch_wait,
             self.live_locks.of(tenant, app).lock_owned(),
@@ -2409,36 +2434,47 @@ impl super::provider::LifecycleHook for BindingHooks {
                 Error::Api(a) if a.code == ErrorCode::Conflict => trash_waits_for_a_release(),
                 e => e,
             })?;
-        self.end_all(tenant, app).await
+        self.end_all(tenant, app, at).await
     }
 
-    /// Nothing comes back by itself (see the module docs).
-    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl BindingHooks {
-    /// Ends the records of releases and every active row of the app.
-    async fn end_all(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        // After a restore a person grants again (see the module docs), so the repair of a
-        // release that was cut off must not (card PUBLISH-2).
-        self.store.end_release_run(tenant, app, None).await?;
+    /// Ends the active rows of the app. When the app is back already, only those from before the
+    /// trash `at`: the later ones are of a publish after the restore. A release from before the
+    /// trash writes none after it ([`super::store::RunFence`]), and its record stays for the sweeper,
+    /// which gives nothing back and tells about its migrations (card PUBLISH-2).
+    async fn end_all(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        at: Option<time::OffsetDateTime>,
+    ) -> Result<()> {
+        let until = match self.nodes.is_trashed(&app_ctx(tenant, app), app).await {
+            Ok(false) => at,
+            Ok(true) => None,
+            // Purged since.
+            Err(e) if crate::nodes::rules::is_not_found(&e) => None,
+            Err(e) => return Err(e),
+        };
+        let mut after = None;
         for _ in 0..PAGES_PER_CALL {
-            let rows = self
+            let mut rows = self
                 .store
                 .list_bindings(
                     tenant,
                     &BindingQuery {
                         app: Some(app),
                         active_only: true,
+                        after,
                         limit: ROWS_PER_QUERY,
                         ..Default::default()
                     },
                 )
                 .await?;
-            if rows.is_empty() {
+            let Some(last) = rows.last() else {
                 return Ok(());
+            };
+            after = Some(last.id);
+            if let Some(until) = until {
+                rows.retain(|b| b.created_at <= until);
             }
             revoke_grouped(&self.ends(), tenant, &rows, RevokeReason::AppTrashed).await?;
         }
