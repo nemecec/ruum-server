@@ -90,4 +90,10 @@ test('a public app leaves nothing in the browser until the visitor reports a pro
   } finally {
     await edge.close()
   }
+
+  // Ben's plan has room for three apps, and other specs make theirs.
+  const trashed = await api(page, 'POST', `/v1/nodes/${appId}/trash`, { tenant })
+  expect(trashed.status, JSON.stringify(trashed.body)).toBeLessThan(300)
+  const purged = await api(page, 'DELETE', `/v1/nodes/${appId}`, { tenant })
+  expect(purged.status, JSON.stringify(purged.body)).toBeLessThan(300)
 })

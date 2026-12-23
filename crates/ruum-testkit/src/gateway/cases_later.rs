@@ -794,7 +794,7 @@ pub fn cases() -> Vec<GatewayCase> {
             "A report attaches only the records of the page whose button was pressed, never a \
              visit or trace that the client only names; the press sets the only cookie",
             "gateway.openapi.yaml /.ruum-report/v1/reports and \"Visits\"; decision 0006-15",
-            ["createReportSession", "createAppReport"],
+            ["openAppReport", "createReportSession", "createAppReport"],
             |cx| {
                 let mut s = scene(&cx, true).await?;
                 let other = cx.world.seed_user(&s.tenant, "toomas").await?;
