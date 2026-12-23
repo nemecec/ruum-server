@@ -163,6 +163,7 @@ fn spec_of(row: &DeploymentRow) -> WorkloadSpec {
             disk_bytes: 64 << 20,
         },
         routes: Vec::new(),
+        egress_allow: None,
     }
 }
 
