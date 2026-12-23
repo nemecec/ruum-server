@@ -1202,6 +1202,12 @@ impl TelemetryService {
         target: SourceIdentity,
         batch: super::ClassifiedBatch,
     ) -> Result<()> {
+        self.meter(target, batch.byte_size()).await?;
+        self.store.write(&target, batch).await
+    }
+
+    /// Meters `bytes` of telemetry that the platform writes for the app.
+    async fn meter(&self, target: SourceIdentity, bytes: usize) -> Result<()> {
         self.usage
             .record(crate::usage::UsageEvent {
                 tenant: target.tenant,
@@ -1209,16 +1215,19 @@ impl TelemetryService {
                 deployment: None,
                 charged: crate::usage::Charged::App,
                 meter: crate::usage::Meter::TelemetryBytes,
-                quantity: i64::try_from(batch.byte_size()).unwrap_or(i64::MAX),
+                quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
                 at: crate::now(),
             })
             .await?;
-        self.store.write(&target, batch).await
+        Ok(())
     }
 
     /// Writes the platform's record of a job's due time, which ended at `at`, into the app's
-    /// logs (card R-5, `apps::jobs`), metered as [`Self::record_app_api_call`]. The values are the platform's own,
-    /// and the job's name, which the manifest schema limits to `[a-z0-9_]`.
+    /// logs (card R-5, `apps::jobs`). The caller tries again until it is written, so it is metered
+    /// after the write: a try that the logs refused costs the app nothing (backlog T-473). When the
+    /// metering fails, the caller tries again too, so no record stays unmetered. A record that is
+    /// written twice, because the caller could not delete its row, is metered twice. The values are the
+    /// platform's own, and the job's name, which the manifest schema limits to `[a-z0-9_]`.
     pub async fn record_job(
         &self,
         target: SourceIdentity,
@@ -1276,7 +1285,9 @@ impl TelemetryService {
             metrics: Vec::new(),
             spans: Vec::new(),
         };
-        self.write_metered(target, batch).await
+        let bytes = batch.byte_size();
+        self.store.write(&target, batch).await?;
+        self.meter(target, bytes).await
     }
 
     /// The store the reads go to.
