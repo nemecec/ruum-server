@@ -70,7 +70,9 @@
 //! - **No instance outlives its database password** (card DB-RENEW, [`crate::apps::renewal`]).
 //!   With [`SandboxDirectory::with_renewal`], both places that wake (a request here, and the
 //!   slot's instance of another replica) stop an instance that is too old and start a new one
-//!   instead, and the sweep replaces a running one before its password ends. Only for an app
+//!   instead, and the sweep replaces a running one before its password ends (a request does it
+//!   when no sweep came in time; while the store does not answer, nothing is stopped, and no
+//!   request is sent to an instance either). Only for an app
 //!   with a database binding; while that cannot be read, an old instance is not woken and the
 //!   answer is `starting`. The slot's claim names the old instance, so two replicas that find it
 //!   too old at the same time still make one new instance.
@@ -841,6 +843,14 @@ impl SandboxDirectory {
                         return Ok(UpstreamAnswer::NotRunning);
                     }
                     Ok(st) => match st.state {
+                        // Past the last age (no sweep came in time): no request goes to an
+                        // instance whose database password ends (card DB-RENEW).
+                        InstanceState::Running
+                            if self.inner.past_last_age(&key, id, &row).await
+                                && self.inner.stop_expiring(q.tenant_id, id).await =>
+                        {
+                            Action::Start(Some(id))
+                        }
                         InstanceState::Running => return Ok(self.inner.ready(q, &st).await),
                         InstanceState::Starting => Action::Poll(id),
                         InstanceState::ScaledToZero => Action::Wake(id),
@@ -966,6 +976,17 @@ impl Inner {
                 self.holds_password(holds, key, id, row).await
             }
             _ => Some(false),
+        }
+    }
+
+    /// Whether the running instance `id` is past the last age of a replacement and may hold a
+    /// database password: not known counts as yes (card DB-RENEW).
+    async fn past_last_age(&self, key: &Key, id: InstanceId, row: &DeploymentRow) -> bool {
+        match &self.renewal {
+            Some((ages, holds)) if self.spec.is_some() && ages.last_due(id, crate::now()) => {
+                self.holds_password(holds, key, id, row).await != Some(false)
+            }
+            _ => false,
         }
     }
 
@@ -1609,6 +1630,12 @@ impl Inner {
                         (Flight::NotRunning, None)
                     }
                 }
+            }
+            InstanceState::Running
+                if self.past_last_age(&key, id, row).await
+                    && self.stop_expiring(tenant, id).await =>
+            {
+                return None;
             }
             InstanceState::Running | InstanceState::Starting => {
                 (self.settle(tenant, st).await, Some((id, rev)))
@@ -3932,17 +3959,29 @@ mod tests {
         tokio::time::sleep(old).await;
         assert_eq!(d1.sweep().await, 1);
         assert_eq!(state(new).await, InstanceState::Stopped);
-        // A server that never heard an answer (it came up a moment ago) does not keep an instance
-        // past the last age.
-        let row = r.row().await;
-        let q = query(&row, AppEnv::Preview);
-        d1.upstream(&q).await.unwrap();
-        let id = d1.instance_of(&q).unwrap();
-        tokio::time::sleep(old).await;
-        let late = replica(1, None);
-        assert_eq!(late.upstream(&q).await.unwrap(), ready_url(id));
-        assert_eq!(late.sweep().await, 1);
-        assert_eq!(state(id).await, InstanceState::Stopped);
+        // Never heard an answer, past the last age: the sweep replaces it, and so does a request
+        // that comes before the sweep, at the server that knows it and at one that came up a
+        // moment ago.
+        for how in ["sweep", "request", "another server"] {
+            let row = r.row().await;
+            let q = query(&row, AppEnv::Preview);
+            d1.upstream(&q).await.unwrap();
+            let id = d1.instance_of(&q).unwrap();
+            tokio::time::sleep(old).await;
+            let server = match how {
+                "another server" => replica(1, None),
+                _ => d1.clone(),
+            };
+            if how == "sweep" {
+                server.sweep().await;
+            } else {
+                let answer = server.upstream(&q).await.unwrap();
+                let new = server.instance_of(&q).unwrap();
+                assert_ne!(new, id, "{how}");
+                assert_eq!(answer, ready_url(new), "{how}");
+            }
+            assert_eq!(state(id).await, InstanceState::Stopped, "{how}");
+        }
     }
 
     #[tokio::test]
