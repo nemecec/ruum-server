@@ -186,7 +186,7 @@ async fn node_row(
 ) -> Result<NodeRow> {
     let sql = format!(
         "select id, name, kind, type, head_version, size_bytes, trashed_at is not null as trashed, \
-         owner_id, revision from nodes where tenant_id = $1 and id = $2{}",
+         revision, owner_id from nodes where tenant_id = $1 and id = $2{}",
         if lock { " for update" } else { "" }
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
