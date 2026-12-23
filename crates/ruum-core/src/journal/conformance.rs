@@ -367,6 +367,68 @@ async fn the_retention_keeps_what_the_feed_looks_up(h: &dyn Harness) {
     }
 }
 
+/// Card ERASE-1: what the feed asks about the time before and in the trash stays while the node is
+/// in the trash, also when a grant changes meanwhile, and goes with the restore.
+async fn the_retention_keeps_the_access_before_a_trash(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    let (node, folder, id, guest) = (NodeId::new(), NodeId::new(), Uuid::now_v7(), UserId::new());
+    let entry = |event, data| NewEntry {
+        node_id: Some(node),
+        revision: Some(1),
+        event,
+        data,
+    };
+    let grant = |role: &str| json!({ "grant_id": id, "role": role, "grantee": { "type": "user", "id": guest } });
+    // A member link: its place before the trash and its target have the same position.
+    let mut link = created(node, folder);
+    link.data["link_kind"] = json!("member");
+    link.data["link_target"] = json!(folder);
+    h.append(&ctx, link).await;
+    let added = h
+        .append(&ctx, entry(EventType::GrantAdded, grant("view")))
+        .await;
+    let place = json!({ "parent_id": folder });
+    let trash = h
+        .append(&ctx, entry(EventType::NodeTrashed, place.clone()))
+        .await;
+    let up = h
+        .append(&ctx, entry(EventType::GrantUpdated, grant("manage")))
+        .await;
+    h.append(&ctx, entry(EventType::GrantRemoved, grant("manage")))
+        .await;
+    let j = h.journal();
+    // In one deletion or in several, the answers are those of the whole journal.
+    for cut in [trash.seq, trash.seq + 1, up.seq + 1, i64::MAX] {
+        h.prune_before(t, cut).await;
+        let was = j.last_parent(&ctx, node, trash.seq).await.unwrap();
+        assert_eq!(was, Some(folder), "{cut}");
+        let grants = j
+            .node_entries(&ctx, node, i64::MAX, GRANT_EVENTS, 10)
+            .await
+            .unwrap();
+        let states: Vec<_> = grants
+            .iter()
+            .filter(|e| e.event != EventType::GrantRemoved)
+            .map(|e| (e.seq, e.data["role"].as_str().unwrap()))
+            .collect();
+        assert_eq!(states, [(up.seq, "manage"), (added.seq, "view")], "{cut}");
+    }
+    h.append(&ctx, entry(EventType::NodeRestored, place)).await;
+    h.prune_before(t, i64::MAX).await;
+    let left = j
+        .node_entries(&ctx, node, i64::MAX, PARENT_EVENTS, 10)
+        .await
+        .unwrap();
+    // The restore, and the target of the link.
+    assert_eq!(left.len(), 2, "{left:?}");
+    let grants = j
+        .node_entries(&ctx, node, i64::MAX, GRANT_EVENTS, 10)
+        .await
+        .unwrap();
+    assert!(grants.is_empty(), "{grants:?}");
+}
+
 /// Card ERASE-1: one entry, the creation of a member link, holds two facts (its place and its
 /// target). A lookup of one entry finds both, before and after the link moves; and the purge of a
 /// folder ends the facts of every level below it.
@@ -905,6 +967,7 @@ async fn run_all(h: Arc<dyn Harness>) {
     tenants_are_apart(h.as_ref()).await;
     old_cursors_expire(h.as_ref()).await;
     the_retention_keeps_what_the_feed_looks_up(h.as_ref()).await;
+    the_retention_keeps_the_access_before_a_trash(h.as_ref()).await;
     a_member_link_keeps_its_place_and_its_target(h.as_ref()).await;
     an_entry_names_the_grant_and_not_the_address(h.as_ref()).await;
     the_last_parent_comes_from_the_entries(h.as_ref()).await;

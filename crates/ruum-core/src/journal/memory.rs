@@ -3,7 +3,7 @@
 //! The in-memory stores share one `MemoryJournal` (in an `Arc`) and call
 //! [`MemoryJournal::append`] for each change.
 
-use super::anchors::{self, Anchor, Change};
+use super::anchors::{self, Change, Facts};
 use super::{EventType, Journal, JournalEntry, NewEntry, check_cursor, encode_cursor};
 use crate::actor::Context;
 use crate::error::Result;
@@ -22,36 +22,29 @@ struct TenantJournal {
     /// The kept entries, oldest first.
     entries: Vec<JournalEntry>,
     /// What stays of the dropped entries, by node and slot ([`super::anchors`]).
-    anchors: HashMap<(NodeId, String), Anchor>,
+    anchors: Facts,
     /// The addresses of email grantees, by grant ([`super::take_address`]).
     addresses: HashMap<uuid::Uuid, String>,
 }
 
 impl TenantJournal {
     fn anchor(&mut self, change: Change) {
-        match change {
-            Change::Set(a) => {
-                self.anchors.insert((a.node, a.slot.clone()), a);
-            }
-            Change::Drop { node, slot } => {
-                self.anchors.remove(&(node, slot));
-            }
-            Change::DropTree(root) => {
-                let mut gone = vec![root];
-                let mut i = 0;
-                while i < gone.len() {
-                    let below: Vec<NodeId> = self
-                        .anchors
-                        .values()
-                        .filter(|a| a.parent == Some(gone[i]) && !gone.contains(&a.node))
-                        .map(|a| a.node)
-                        .collect();
-                    gone.extend(below);
-                    i += 1;
-                }
-                self.anchors.retain(|(n, _), _| !gone.contains(n));
-            }
+        let Change::DropTree(root) = change else {
+            return anchors::apply(&mut self.anchors, change);
+        };
+        let mut gone = vec![root];
+        let mut i = 0;
+        while i < gone.len() {
+            let below: Vec<NodeId> = self
+                .anchors
+                .values()
+                .filter(|a| a.parent == Some(gone[i]) && !gone.contains(&a.node))
+                .map(|a| a.node)
+                .collect();
+            gone.extend(below);
+            i += 1;
         }
+        self.anchors.retain(|(n, _), _| !gone.contains(n));
     }
 }
 
@@ -211,7 +204,12 @@ impl Journal for MemoryJournal {
         let mut anchored: Vec<(bool, JournalEntry)> = t
             .anchors
             .values()
-            .map(|a| (a.slot != anchors::PARENT, a.clone().into_entry(ctx.tenant)))
+            .map(|a| {
+                (
+                    !a.slot.starts_with(anchors::PARENT),
+                    a.clone().into_entry(ctx.tenant),
+                )
+            })
             .filter(|(_, e)| wanted(e))
             .collect();
         anchored.sort_by_key(|(other, e)| (std::cmp::Reverse(e.seq), *other));

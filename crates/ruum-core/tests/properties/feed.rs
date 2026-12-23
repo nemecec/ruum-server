@@ -30,7 +30,8 @@ use ruum_core::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use ruum_core::authz::{Role, Scope};
 use ruum_core::journal::feed::{ChangesPage, ChangesQuery, ServicesAccess, list_changes};
 use ruum_core::journal::{
-    Access, EventType, JournalEntry, ResyncMarker, decode_cursor, parent_before,
+    Access, EventType, GRANT_EVENTS, JournalEntry, PARENT_EVENTS, ResyncMarker, decode_cursor,
+    parent_before,
 };
 use ruum_core::nodes::{
     ChildOrder, CopyRequest, LinkKind, MoveRequest, NodeKind, OnConflict, RestoreRequest,
@@ -557,18 +558,23 @@ proptest! {
             }
 
             // The retention (card ERASE-1): after it deleted the entries up to any position, the
-            // feed says the same about every kept entry. A node that is in the trash at that
-            // position (itself, or below such a node at some time) is the exception: the facts
-            // before its trash are gone, so the feed may leave its entries out, and never adds one. (A trash ends after 60 days at most, the
-            // journal is kept 90.)
+            // feed says the same about every kept entry. One exception: a node is in the trash at
+            // that position (itself, or below such a node at some time), and since that trash the
+            // place or a grant of another node on its path changed. The state before the change is
+            // gone, so the feed may leave an entry out, and never adds one. (A trash ends after 60
+            // days at most, the journal is kept 90.)
             let cut = cut.index(latest as usize + 1) as i64;
-            let mut in_trash = HashSet::new();
+            let mut in_trash = HashMap::new();
             for e in all.iter().filter(|e| e.seq <= cut) {
                 match e.event {
-                    EventType::NodeTrashed => in_trash.insert(e.node_id),
-                    EventType::NodeRestored | EventType::NodePurged => in_trash.remove(&e.node_id),
-                    _ => false,
-                };
+                    EventType::NodeTrashed => {
+                        in_trash.insert(e.node_id, e.seq);
+                    }
+                    EventType::NodeRestored | EventType::NodePurged => {
+                        in_trash.remove(&e.node_id);
+                    }
+                    _ => {}
+                }
             }
             let mut before = Vec::new();
             for o in 0..run.observers.len() {
@@ -587,9 +593,6 @@ proptest! {
                     let mut near: Vec<NodeId> = node.into_iter().collect();
                     let mut i = 0;
                     while i < near.len() {
-                        if in_trash.contains(&Some(near[i])) {
-                            return true;
-                        }
                         for p in run.parents.get(&near[i]).into_iter().flatten() {
                             if !near.contains(p) {
                                 near.push(*p);
@@ -597,7 +600,18 @@ proptest! {
                         }
                         i += 1;
                     }
-                    false
+                    near.iter().any(|x| {
+                        in_trash.get(&Some(*x)).is_some_and(|trash| {
+                            all.iter().any(|e| {
+                                e.seq > *trash
+                                    && e.seq <= cut
+                                    && e.node_id != Some(*x)
+                                    && e.node_id.is_some_and(|n| near.contains(&n))
+                                    && (PARENT_EVENTS.contains(&e.event)
+                                        || GRANT_EVENTS.contains(&e.event))
+                            })
+                        })
+                    })
                 };
                 for seq in was.iter().filter(|s| !is.contains(s)) {
                     assert!(excepted(*seq), "{who}: entry {seq} is missing after a cut at {cut}");

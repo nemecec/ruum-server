@@ -5,6 +5,15 @@
 -- deliveries of a node.
 --
 -- Expand only (design 12.7, decision 42): the previous release writes the entry before its
--- deliveries in one transaction and does not need the constraint. The statement takes a short
--- exclusive lock on both tables and reads no rows.
+-- deliveries in one transaction and does not need the constraint.
+--
+-- Locks: dropping the constraint needs both tables for this step alone. The step reads no rows, but
+-- first it waits for the open transactions on both tables, and new reads and writes of them wait
+-- behind it. A change of a typed node writes its journal entry and then its deliveries, so the step
+-- locks in the same order: `alter table` alone would take them the other way round, and the
+-- person's change would end with `deadlock detected`. The delivery worker holds its row while it
+-- calls a provider (up to 30 s). So each of the two waits ends after 5 s (provisional): then the step
+-- fails, nothing has changed, the old release goes on, and the step can run again.
+set local lock_timeout = '5s';
+lock table journal, provider_deliveries in access exclusive mode;
 alter table provider_deliveries drop constraint provider_deliveries_tenant_id_seq_fkey;

@@ -439,3 +439,110 @@ fn only_on_deletes() {
         assert!(Mode::from_setting(Some(v)).is_err(), "{v}");
     }
 }
+
+/// Migration `..._provider_deliveries_without_journal_fk`, by its content: its number may change.
+async fn drop_the_delivery_key(pool: PgPool) -> sqlx::Result<()> {
+    let migrator = sqlx::migrate!("../../migrations");
+    let step = migrator
+        .iter()
+        .find(|m| {
+            let sql = m.sql.as_str();
+            sql.contains("drop constraint provider_deliveries_tenant_id_seq_fkey")
+        })
+        .expect("the migration");
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(step.sql.clone()).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// The tables as the release before that migration has them.
+async fn with_the_delivery_key(pool: &PgPool) {
+    sqlx::query(
+        "alter table provider_deliveries add constraint provider_deliveries_tenant_id_seq_fkey \
+         foreign key (tenant_id, seq) references journal (tenant_id, seq)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+const DELIVERY: &str = "insert into provider_deliveries (tenant_id, delivery_id, provider, hook, \
+     node_id, seq, target_node_id, payload) values ($1, gen_random_uuid(), 'ruum.database', \
+     'copied', $1, $2, $1, '{}')";
+
+/// A change of a typed node is between its journal entry and its delivery when the migration
+/// starts: the change goes through (review of ERASE-1; the other order of the locks ended it with
+/// a deadlock).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_migration_waits_for_a_change_of_a_typed_node(pool: PgPool) {
+    let t = space(&pool, crate::now(), &[]).await;
+    with_the_delivery_key(&pool).await;
+    let ctx = Context {
+        tenant: t,
+        actor: Actor::user(UserId(t.0)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let mut write = begin_tenant(&pool, t).await.unwrap();
+    let entry = NewEntry {
+        node_id: Some(NodeId(t.0)),
+        revision: None,
+        event: EventType::NodeCopied,
+        data: json!({}),
+    };
+    let seq = postgres::append(&mut write, &ctx, entry).await.unwrap().seq;
+    let step = tokio::spawn(drop_the_delivery_key(pool.clone()));
+    loop {
+        let waits: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity \
+             where datname = current_database() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waits > 0 {
+            break;
+        }
+        assert!(!step.is_finished(), "the migration did not wait");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sqlx::query(DELIVERY)
+        .bind(t.0)
+        .bind(seq)
+        .execute(&mut *write)
+        .await
+        .expect("the change of the person goes through");
+    write.commit().await.unwrap();
+    step.await.unwrap().unwrap();
+    // Without the key a delivery needs no entry.
+    let mut tx = begin_tenant(&pool, t).await.unwrap();
+    sqlx::query(DELIVERY)
+        .bind(t.0)
+        .bind(seq + 100)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+}
+
+/// A delivery worker holds its row during a long call of a provider: the migration gives up and
+/// changes nothing, and it can run again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_migration_gives_up_behind_a_long_delivery(pool: PgPool) {
+    let t = space(&pool, crate::now(), &[1]).await;
+    with_the_delivery_key(&pool).await;
+    let mut worker = begin_tenant(&pool, t).await.unwrap();
+    sqlx::query(DELIVERY)
+        .bind(t.0)
+        .bind(1_i64)
+        .execute(&mut *worker)
+        .await
+        .unwrap();
+    let step = tokio::time::timeout(Duration::from_secs(60), drop_the_delivery_key(pool.clone()))
+        .await
+        .expect("the migration has a limit for its wait");
+    let e = step.unwrap_err();
+    let code = e.as_database_error().and_then(|e| e.code());
+    assert_eq!(code.as_deref(), Some("55P03"), "{e}");
+    worker.commit().await.unwrap();
+    drop_the_delivery_key(pool).await.unwrap();
+}

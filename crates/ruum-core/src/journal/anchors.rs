@@ -7,6 +7,12 @@
 //! state just before the oldest kept entry, in one row per slot. The feed then gives the same
 //! answers for every entry that is kept.
 //!
+//! For a node in the trash the feed also asks for the past: who had access just before the trash,
+//! and who could restore the node since. So while a node is in the trash, a fact that a later one
+//! replaces or ends stays, in a slot of its own ([`apply`]). A restore ends that. What changes
+//! meanwhile on a folder above the node (its place, its grants) is not kept this way: then the
+//! feed may leave out an entry about the node, and it never adds one.
+//!
 //! An anchor holds IDs, roles and kinds only: no name, no address, no actor. No answer shows one:
 //! [`super::Journal::node_entries`] is the only reader, and only the feed calls that.
 //!
@@ -21,6 +27,7 @@ use super::{EventType, JournalEntry, PARENT_EVENTS, parent_after};
 use crate::actor::{Actor, PrincipalKind, PrincipalRef};
 use crate::ids::{NodeId, PrincipalId, TenantId};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -30,6 +37,10 @@ use uuid::Uuid;
 pub(super) const PARENT: &str = "parent";
 const MEMBER_LINK: &str = "member_link";
 const PUBLICATION: &str = "publication";
+/// The slot of a grant, before its ID.
+const GRANT: &str = "grant:";
+/// Between a slot and the position of an earlier fact of it ([`apply`]).
+const EARLIER: char = '@';
 
 /// One kept fact of a node.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +50,7 @@ pub struct Anchor {
     pub seq: i64,
     pub event: EventType,
     pub at: OffsetDateTime,
-    /// The folder of the node (slot `parent` only).
+    /// The folder of the node (slot `parent` only; an earlier place has it in `data`).
     pub parent: Option<NodeId>,
     pub data: Value,
 }
@@ -75,6 +86,39 @@ pub enum Change {
     Drop { node: NodeId, slot: String },
     /// The node is purged: its facts go, and those of every node below it.
     DropTree(NodeId),
+}
+
+/// The kept facts, by node and slot.
+pub type Facts = HashMap<(NodeId, String), Anchor>;
+
+/// Applies one change to the facts. The facts of the change's node must all be there. A
+/// [`Change::DropTree`] ends the facts of its own node only; the nodes below are the store's work.
+pub(super) fn apply(facts: &mut Facts, change: Change) {
+    let (node, slot, new) = match change {
+        Change::Set(a) => (a.node, a.slot.clone(), Some(a)),
+        Change::Drop { node, slot } => (node, slot, None),
+        Change::DropTree(node) => return facts.retain(|(n, _), _| *n != node),
+    };
+    let in_trash = facts
+        .get(&(node, PARENT.to_owned()))
+        .is_some_and(|p| p.event == EventType::NodeTrashed);
+    let place = new.as_ref().filter(|_| slot == PARENT).map(|a| a.event);
+    if place == Some(EventType::NodeRestored) {
+        facts.retain(|(n, s), _| *n != node || !s.contains(EARLIER));
+    }
+    // The place before the trash, and each state of a grant before and in the trash.
+    let keep = place == Some(EventType::NodeTrashed) || (in_trash && slot.starts_with(GRANT));
+    let key = (node, slot);
+    if let Some(mut old) = facts.remove(&key)
+        && keep
+    {
+        old.slot = format!("{}{EARLIER}{}", old.slot, old.seq);
+        old.parent = None;
+        facts.insert((node, old.slot.clone()), old);
+    }
+    if let Some(a) = new {
+        facts.insert(key, a);
+    }
 }
 
 /// Only the named keys of `data`.
@@ -124,7 +168,7 @@ pub fn changes(entry: &JournalEntry) -> Vec<Change> {
         }
         EventType::GrantAdded | EventType::GrantUpdated | EventType::GrantRemoved => {
             if let Some(id) = d["grant_id"].as_str() {
-                let slot = format!("grant:{id}");
+                let slot = format!("{GRANT}{id}");
                 // Only a grant to a user counts for the past (`feed::Memo::grant_states`); an
                 // address never gets an anchor.
                 if entry.event != EventType::GrantRemoved
@@ -245,6 +289,56 @@ mod tests {
                 }]
             );
         }
+    }
+
+    /// While a node is in the trash, its place before the trash and every state of its grants stay;
+    /// before the trash and after a restore only the newest does.
+    #[test]
+    fn the_facts_before_a_trash_stay_until_the_restore() {
+        let (node, folder, user) = (NodeId::new(), NodeId::new(), Uuid::now_v7());
+        let id = Uuid::now_v7();
+        let mut facts = Facts::new();
+        let mut seq = 0;
+        let mut add = |facts: &mut Facts, event, data| {
+            seq += 1;
+            let mut e = entry(event, data);
+            (e.node_id, e.seq) = (Some(node), seq);
+            for c in changes(&e) {
+                apply(facts, c);
+            }
+            let mut slots: Vec<_> = facts.keys().map(|(_, s)| s.clone()).collect();
+            slots.sort();
+            slots
+        };
+        let grant = |role: &str| json!({ "grant_id": id, "role": role, "grantee": { "type": "user", "id": user } });
+        let place = json!({ "parent_id": folder });
+        let g = format!("grant:{id}");
+        add(&mut facts, EventType::NodeCreated, place.clone());
+        add(&mut facts, EventType::GrantAdded, grant("view"));
+        assert_eq!(
+            add(&mut facts, EventType::GrantUpdated, grant("edit")),
+            [g.clone(), "parent".into()]
+        );
+        add(&mut facts, EventType::NodeTrashed, place.clone());
+        add(&mut facts, EventType::GrantUpdated, grant("manage"));
+        assert_eq!(
+            add(&mut facts, EventType::GrantRemoved, grant("manage")),
+            [
+                format!("{g}@3"),
+                format!("{g}@5"),
+                "parent".into(),
+                "parent@1".into()
+            ]
+        );
+        // Only the slot `parent` names the folder in the column (a check of the table).
+        assert!(
+            facts
+                .values()
+                .all(|a| a.parent.is_none() || a.slot == PARENT)
+        );
+        assert_eq!(add(&mut facts, EventType::NodeRestored, place), ["parent"]);
+        // The longest slot fits the column (64).
+        assert!(format!("{g}@{}", i64::MAX).len() <= 64);
     }
 
     /// Every event that the feed looks up in the past leaves an anchor.

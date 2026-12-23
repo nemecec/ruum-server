@@ -11,7 +11,7 @@
 //! `ruum.tenant_id` to `ctx.tenant` (or `ruum.system`), as for every other table. The read side
 //! sets it itself on its own transaction.
 
-use super::anchors::{self, Anchor, Change};
+use super::anchors::{self, Anchor, Change, Facts};
 use super::{EventType, Journal, JournalEntry, NewEntry, check_cursor, encode_cursor};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -20,7 +20,7 @@ use crate::paging::Page;
 use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -288,9 +288,9 @@ impl Journal for PgJournal {
              union all \
              (select tenant_id, seq, node_id, null::bigint, type, 'user'::principal_kind, \
               '00000000-0000-0000-0000-000000000000'::uuid, null::uuid, at, data, \
-              case slot when 'parent' then 0 else 1 end \
+              case when slot like 'parent%' then 0 else 1 end \
               from journal_anchors where tenant_id = $1 and node_id = $2 and seq < $3 \
-              and type = any($4) order by seq desc, slot = 'parent' desc limit $5)) e \
+              and type = any($4) order by seq desc, slot like 'parent%' desc limit $5)) e \
              order by seq desc, place limit $5"
         ))
         .bind(ctx.tenant.0)
@@ -364,7 +364,7 @@ pub(crate) async fn expire_batch(
     .fetch_all(&mut *conn)
     .await?;
     let mut last = 0;
-    let mut open: BTreeMap<(NodeId, String), Option<Anchor>> = BTreeMap::new();
+    let mut changes = Vec::new();
     let mut purged = Vec::new();
     for row in &rows {
         let e = entry_from_row(row)?;
@@ -372,20 +372,24 @@ pub(crate) async fn expire_batch(
             break;
         }
         last = e.seq;
-        for change in anchors::changes(&e) {
-            match change {
-                Change::Set(a) => {
-                    open.insert((a.node, a.slot.clone()), Some(a));
-                }
-                Change::Drop { node, slot } => {
-                    open.insert((node, slot), None);
-                }
-                // No entry names the node after its purge, so the order inside the batch is free.
-                Change::DropTree(node) => purged.push(node.0),
-            }
-        }
+        changes.extend(anchors::changes(&e));
     }
-    store_anchors(conn, tenant, open).await?;
+    let nodes: BTreeSet<Uuid> = changes
+        .iter()
+        .map(|c| match c {
+            Change::Set(a) => a.node.0,
+            Change::Drop { node, .. } | Change::DropTree(node) => node.0,
+        })
+        .collect();
+    let before = facts(conn, tenant, &nodes.into_iter().collect::<Vec<_>>()).await?;
+    let mut after = before.clone();
+    for change in changes {
+        if let Change::DropTree(node) = &change {
+            purged.push(node.0);
+        }
+        anchors::apply(&mut after, change);
+    }
+    store_anchors(conn, tenant, &before, after).await?;
     mark_purged(conn, tenant, &purged).await?;
     Ok(
         sqlx::query("delete from journal where tenant_id = $1 and seq <= $2")
@@ -397,24 +401,54 @@ pub(crate) async fn expire_batch(
     )
 }
 
+/// The kept facts of `nodes`, without the marks of purged nodes.
+async fn facts(conn: &mut PgConnection, tenant: TenantId, nodes: &[Uuid]) -> Result<Facts> {
+    if nodes.is_empty() {
+        return Ok(Facts::new());
+    }
+    let rows = sqlx::query(
+        "select node_id, slot, seq, type, at, parent_id, data from journal_anchors \
+         where tenant_id = $1 and node_id = any($2) and slot <> 'purged'",
+    )
+    .bind(tenant.0)
+    .bind(nodes)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let a = Anchor {
+                node: NodeId(row.try_get("node_id")?),
+                slot: row.try_get("slot")?,
+                seq: row.try_get("seq")?,
+                event: EventType::from_wire(&row.try_get::<String, _>("type")?),
+                at: row.try_get("at")?,
+                parent: row.try_get::<Option<Uuid>, _>("parent_id")?.map(NodeId),
+                data: row.try_get("data")?,
+            };
+            Ok(((a.node, a.slot.clone()), a))
+        })
+        .collect()
+}
+
+/// Writes the difference between the facts `before` and `after`.
 async fn store_anchors(
     conn: &mut PgConnection,
     tenant: TenantId,
-    open: BTreeMap<(NodeId, String), Option<Anchor>>,
+    before: &Facts,
+    after: Facts,
 ) -> Result<()> {
-    if open.is_empty() {
+    let (nodes, slots): (Vec<Uuid>, Vec<String>) = before
+        .keys()
+        .filter(|k| !after.contains_key(k))
+        .map(|(node, slot)| (node.0, slot.clone()))
+        .unzip();
+    let set: Vec<Anchor> = after
+        .into_iter()
+        .filter(|(k, a)| before.get(k) != Some(a))
+        .map(|(_, a)| a)
+        .collect();
+    if nodes.is_empty() && set.is_empty() {
         return Ok(());
-    }
-    let (mut nodes, mut slots) = (Vec::new(), Vec::new());
-    let mut set = Vec::new();
-    for ((node, slot), anchor) in open {
-        match anchor {
-            Some(a) => set.push(a),
-            None => {
-                nodes.push(node.0);
-                slots.push(slot);
-            }
-        }
     }
     sqlx::query(
         "delete from journal_anchors a using unnest($2::uuid[], $3::text[]) as d(node_id, slot) \

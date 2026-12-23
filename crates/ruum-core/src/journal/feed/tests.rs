@@ -1265,3 +1265,53 @@ async fn an_older_entry_with_an_address_goes_out_without_it() {
         assert_eq!(shown.data["grantee"].get("email").is_some(), allowed);
     }
 }
+
+/// Kimi's independent review of ERASE-1: a guest who saw a node before its trash gets the entry of
+/// the purge, also when the retention deleted the entries before it and a sign-in changed the
+/// guest's grant while the node was in the trash.
+#[tokio::test]
+async fn a_purge_reaches_who_had_access_before_the_trash_after_the_retention() {
+    for on_folder in [false, true] {
+        for changed in [
+            None,
+            Some(EventType::GrantUpdated),
+            Some(EventType::GrantRemoved),
+        ] {
+            // A change on the folder above, during the trash of the node, is the stated limit.
+            if on_folder && changed.is_some() {
+                continue;
+            }
+            let fake = Fake::default();
+            let w = world(&fake);
+            let (folder, node) = (NodeId::new(), NodeId::new());
+            w.created(folder, w.secret);
+            w.created(node, folder);
+            let g = grant(json!({ "type": "user", "id": w.user }));
+            let on = if on_folder { folder } else { node };
+            w.add(Some(on), EventType::GrantAdded, g.clone());
+            let theirs = NodeId::new();
+            w.created(theirs, w.secret);
+            w.add(Some(theirs), EventType::NodeTrashed, trashed(w.secret));
+            let mut cut = w.add(Some(node), EventType::NodeTrashed, trashed(folder));
+            if let Some(event) = changed {
+                cut = w.add(Some(node), event, g);
+            }
+            // Access that begins after the trash still shows nothing.
+            let late = grant(json!({ "type": "user", "id": w.user }));
+            cut = cut.max(w.add(Some(theirs), EventType::GrantAdded, late));
+            w.add(Some(theirs), EventType::NodePurged, purged());
+            let purge = w.add(Some(node), EventType::NodePurged, purged());
+            let query = ChangesQuery {
+                after: Some(cut),
+                ..Default::default()
+            };
+            assert_eq!(seqs(&w.feed(&fake, query.clone()).await), [purge]);
+            w.journal.prune_before(w.ctx.tenant, cut + 1);
+            assert_eq!(
+                seqs(&w.feed(&fake, query).await),
+                [purge],
+                "{on_folder} {changed:?}"
+            );
+        }
+    }
+}

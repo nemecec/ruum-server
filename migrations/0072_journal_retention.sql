@@ -10,6 +10,8 @@
 --      'parent'       where the node is (and whether it is in the trash)
 --      'member_link'  the target of a member link
 --      'grant:<id>'   a grant to a user that still holds
+--      '<slot>@<seq>' an earlier 'parent' or 'grant:<id>' of a node that is in the trash: the feed
+--                     asks who had access before the trash. A restore removes these rows
 --      'publication'  the audience and items of a project publication
 --      'purged'       a mark: the entry of the purge went; the sweep removes the rows of the nodes
 --                     below in steps, then the mark
