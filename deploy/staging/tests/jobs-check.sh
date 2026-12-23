@@ -112,7 +112,7 @@ reset; run
 want 0 "$PASSED" 'started one run' "one run of the due time passes"
 [[ "$out" == *"PASS jobs: the app got this run once"* && "$out" == *"SKIP jobs: no suspended app"* && "$out" == *"SKIP jobs: no trashed app"* && "$out" == *"refused by the app (403)"* ]] &&
   ok "it names the app's run, the refused outside call and the kinds of stopped apps that are not there" || bad "the lines of a good run: $out"
-(($(cat "$F/now") >= DUE + 180)) && ok "it looks for a second run until no replica can still start one" || bad "it stopped at $(cat "$F/now"), too early for a second run"
+(($(cat "$F/now") >= DUE + 290)) && ok "it looks for a second run until no replica can still start one" || bad "it stopped at $(cat "$F/now"), too early for a second run"
 # Kimi review 4 of JOBS-1: a claim whose answer got lost starts its run after 150 seconds; and the log
 # of a pod that restarted is gone.
 reset; : >"$F/rt-log"; sent $((DUE + 152)) $A $DUE $R1; printf '%s %s\n' $((DUE + 187)) $R1 >"$F/runs"; run
@@ -135,13 +135,23 @@ reset; echo $((DUE + 60)) >"$F/rotate-at"; stopped; sent $((DUE + 4)) $S $DUE $R
 want 1 'jobs-check: FAILED' "the suspended app $S got a run" "so does the start of a suspended app"
 reset; echo $((DUE + 30)) >"$F/restart-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
-reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
+reset; printf '%s %s\n' $((DUE + 285)) $R1 $((DUE + 300)) $R1 >"$F/runs"; run
 want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "it watches 20 seconds more after a run that came late"
 reset; sent $((DUE + 14)) $A $DUE $R2; printf '%s %s\n' $((DUE + 14)) $R2 >>"$F/runs"; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run of the due time fails"
 # Kimi review 3 of JOBS-1: a second replica may still wake the app when the first run has ended.
 reset; sent $((DUE + 85)) $A $DUE $R2; printf '%s %s\n' $((DUE + 85)) $R2 >>"$F/runs"; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run long after the first one fails"
+# The run of the next due time, which starts while the check ends: the app is read before the logs, so
+# each run that it names is in them.
+reset; sent $((DUE + 280)) $A $((DUE + 300)) $R2; printf '%s %s\n' $((DUE + 281)) $R2 >>"$F/runs"; run
+want 0 "$PASSED" 'the app got this run once' "a run of the next due time changes nothing"
+last_app="$(grep -n '/jobs$' "$F/curl-calls" | wc -l)"; [[ "$last_app" -gt 1 ]] &&
+  awk '/^if ! app_runs; then fail/ { a = NR } /^if ! read_log; then unread/ { l = NR } /^if ! pods_after=/ { p = NR } END { exit !(a && a < l && l < p) }' "$CHECK" &&
+  ok "the last reads come in the order app, logs, pods" || bad "the last reads are in another order"
+# Kimi review 13 of JOBS-1: also when the first run came late.
+reset; : >"$F/rt-log"; sent $((DUE + 150)) $A $DUE $R1; sent $((DUE + 220)) $A $DUE $R2; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 220)) $R2 >"$F/runs"; run
+want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "a second run after a late first one fails"
 reset; sent $((DUE + 14)) $A $DUE $R1; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "the same run from two pods fails"
 reset; printf '%s %s\n' $((DUE + 9)) $R1 >>"$F/runs"; run
