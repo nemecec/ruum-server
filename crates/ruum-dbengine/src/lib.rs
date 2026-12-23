@@ -274,7 +274,8 @@ pub trait DatabaseEngine: Send + Sync {
     //
     // The role of an app binding (`app_read`, `app_write`; decisions 0004-14 and 0004-32): one
     // LOGIN role per (database, kind, binding), lens `base`, `CONNECT` on its own database only,
-    // no right in the Ruum schemas (no `ruum_mask`, decision 0006-3), never a member of a role.
+    // no right in the Ruum schemas (no `ruum_mask`, decision 0006-3), never a member
+    // of a role (the second role of a binding inherits from the first one).
     // The engine keeps its own list of them with the database (Postgres: `ruum_meta.roles`), so
     // trash, restore, purge and copies find them without the platform's rows. A copy never
     // carries them: `copy_database`, `restore_into_new` and a restore point make no app role and

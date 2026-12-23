@@ -444,6 +444,16 @@ enum Flight {
     Later,
 }
 
+/// The answer of [`Inner::stop_for_renewal`].
+enum ForRenewal {
+    /// The instance is stopped: a new one starts.
+    Stopped,
+    /// The instance cannot be stopped now, and serves on.
+    Serve,
+    /// The instance cannot be stopped, and its password is about to end: no request goes to it.
+    Wait,
+}
+
 type SharedFlight = Shared<BoxFuture<'static, Flight>>;
 
 #[derive(Default)]
@@ -484,6 +494,9 @@ struct Slot {
 enum Action {
     Wake(InstanceId),
     Poll(InstanceId),
+    /// Replace a running instance before its database password ends (card DB-RENEW): the stop is
+    /// part of the flight, so it never joins a flight that would not start the new one.
+    Renew(InstanceId),
     /// Use the shared slot's instance, or start one (card I6-15). With the instance that this
     /// process found stopped or gone: the slot may replace it.
     Start(Option<InstanceId>),
@@ -639,8 +652,8 @@ impl SandboxDirectory {
     /// that is gone (card I6-13; Kimi I6-13, finding 1); and, with [`Self::with_secret_changes`],
     /// an instance that started before a change of its app's secrets (card W-4). The record decides, as for a request.
     /// With [`Self::with_renewal`], a running instance whose database password ends soon is
-    /// stopped and a new one starts at once (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep.
-    /// The count of stopped instances. It sweeps the keys this process holds (instances it
+    /// replaced in the background (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep.
+    /// The count of stopped instances, with those that are being replaced. It sweeps the keys this process holds (instances it
     /// started or took from the shared slot) and, for each, the live instances whose ID the
     /// slot replaced, and every live instance of a deployment that no longer serves (card
     /// I6-15). A key nobody holds any more (its replicas restarted) is not swept: its instance
@@ -843,13 +856,11 @@ impl SandboxDirectory {
                         return Ok(UpstreamAnswer::NotRunning);
                     }
                     Ok(st) => match st.state {
-                        // Past the last age (no sweep came in time): no request goes to an
-                        // instance whose database password ends (card DB-RENEW).
+                        // No sweep came in time (card DB-RENEW).
                         InstanceState::Running
-                            if self.inner.past_last_age(&key, id, &row).await
-                                && self.inner.stop_expiring(q.tenant_id, id).await =>
+                            if self.inner.past_last_age(&key, id, &row).await =>
                         {
-                            Action::Start(Some(id))
+                            Action::Renew(id)
                         }
                         InstanceState::Running => return Ok(self.inner.ready(q, &st).await),
                         InstanceState::Starting => Action::Poll(id),
@@ -990,10 +1001,23 @@ impl Inner {
         }
     }
 
-    /// Replaces the running instance `id` when its database password ends soon (card DB-RENEW):
-    /// stopped, and a new one starts in the background through the key's flight, so the
-    /// requests of now wait for the same start. False when it is not due, or not stopped (the
-    /// next sweep tries again).
+    /// Stops a running instance that is replaced before its database password ends (card
+    /// DB-RENEW). While the runtime cannot stop it, it serves until that password is about to
+    /// end.
+    async fn stop_for_renewal(&self, tenant: TenantId, id: InstanceId) -> ForRenewal {
+        if self.stop_expiring(tenant, id).await {
+            return ForRenewal::Stopped;
+        }
+        match &self.renewal {
+            Some((ages, _)) if ages.ended(id, crate::now()) => ForRenewal::Wait,
+            _ => ForRenewal::Serve,
+        }
+    }
+
+    /// Replaces the running instance `id` when its database password ends soon (card DB-RENEW), in
+    /// the background: the key's flight stops it and starts a new one, so the requests of now
+    /// wait for the same start. False when it is not due, or when another flight of the key runs
+    /// (the next sweep tries again, as after a stop that fails).
     async fn renew_running(
         self: &Arc<Self>,
         key: Key,
@@ -1028,14 +1052,16 @@ impl Inner {
                 return false;
             }
         }
-        let (current, epoch) = self.current(&key);
-        // Replaced since the sweep read the map.
-        if current != Some(id) || !self.stop_expiring(key.0, id).await {
-            return false;
-        }
-        let _started = self
-            .clone()
-            .flight(key, epoch, Action::Start(Some(id)), row);
+        let epoch = {
+            let slots = self.slots.lock().expect("sandbox slots lock");
+            match slots.get(&key) {
+                Some(slot) if slot.instance == Some(id) && slot.flight.is_none() => slot.epoch,
+                // Replaced since the sweep read the map, or woken, polled or replaced now.
+                _ => return false,
+            }
+        };
+        // A flight that began since then runs instead; this one's result is for its requests.
+        let _flight = self.clone().flight(key, epoch, Action::Renew(id), row);
         true
     }
 
@@ -1478,6 +1504,14 @@ impl Inner {
                 Ok(st) => (self.settle(tenant, st).await, None),
                 Err(_) => (Flight::NotRunning, None),
             },
+            Action::Renew(id) => match self.stop_for_renewal(tenant, id).await {
+                ForRenewal::Stopped => self.acquire(key, Some(id), row).await,
+                ForRenewal::Wait => (Flight::Later, None),
+                ForRenewal::Serve => match self.driver.status(tenant, id).await {
+                    Ok(st) => (Flight::Status(Box::new(st)), None),
+                    Err(_) => (Flight::Later, None),
+                },
+            },
             Action::Start(dead) => self.acquire(key, dead, row).await,
         }
     }
@@ -1631,13 +1665,14 @@ impl Inner {
                     }
                 }
             }
-            InstanceState::Running
-                if self.past_last_age(&key, id, row).await
-                    && self.stop_expiring(tenant, id).await =>
-            {
-                return None;
-            }
             InstanceState::Running | InstanceState::Starting => {
+                if st.state == InstanceState::Running && self.past_last_age(&key, id, row).await {
+                    match self.stop_for_renewal(tenant, id).await {
+                        ForRenewal::Serve => {}
+                        ForRenewal::Stopped => return None,
+                        ForRenewal::Wait => return Some((Flight::Later, Some((id, rev)))),
+                    }
+                }
                 (self.settle(tenant, st).await, Some((id, rev)))
             }
             InstanceState::Exited(exit) => match self.may_replace(&key, id, exit).await {
@@ -3836,12 +3871,13 @@ mod tests {
     async fn an_old_instance_is_replaced_across_replicas(r: Replicas) {
         let old = Duration::from_millis(1500);
         let holds: Holds = Arc::new(Mutex::new(Some(true)));
-        let replica = |n: usize, idle: Option<Duration>| {
+        let ending = |n: usize, idle: Option<Duration>, end: Duration| {
             let holds = holds.clone();
             r.replica(n, idle).with_renewal(
                 RenewalAges {
                     wake: old,
                     spread: Duration::ZERO,
+                    end,
                 },
                 Arc::new(move |_, _, _, _| {
                     let now = *holds.lock().unwrap();
@@ -3849,6 +3885,7 @@ mod tests {
                 }),
             )
         };
+        let replica = |n: usize, idle: Option<Duration>| ending(n, idle, Duration::from_secs(3600));
         let asleep = async |id: InstanceId| {
             for _ in 0..500 {
                 let st = r.driver.status(r.tenant, id).await.unwrap().state;
@@ -3860,6 +3897,15 @@ mod tests {
             panic!("the instance never slept");
         };
         let state = async |id: InstanceId| r.driver.status(r.tenant, id).await.unwrap().state;
+        let stopped = async |id: InstanceId| {
+            for _ in 0..500 {
+                if state(id).await == InstanceState::Stopped {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the instance was not stopped");
+        };
         let wakes = || r.driver.wakes.load(Ordering::SeqCst);
         let idle = Some(Duration::from_millis(100));
 
@@ -3928,7 +3974,7 @@ mod tests {
         }
         *holds.lock().unwrap() = Some(true);
         *r.driver.failing_stop.lock().unwrap() = Some(id);
-        assert_eq!(d1.sweep().await, 0);
+        d1.sweep().await;
         assert_eq!(
             d1.upstream(&q).await.unwrap(),
             ready_url(id),
@@ -3958,7 +4004,28 @@ mod tests {
         *holds.lock().unwrap() = None;
         tokio::time::sleep(old).await;
         assert_eq!(d1.sweep().await, 1);
-        assert_eq!(state(new).await, InstanceState::Stopped);
+        stopped(new).await;
+        // The runtime cannot stop it and its password is about to end: no request goes to it, at
+        // the server that knows it and at one that finds it in the slot. Later it is replaced.
+        *holds.lock().unwrap() = Some(true);
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        let knows = ending(0, None, old);
+        knows.upstream(&q).await.unwrap();
+        let id = knows.instance_of(&q).unwrap();
+        tokio::time::sleep(old).await;
+        *r.driver.failing_stop.lock().unwrap() = Some(id);
+        for d in [&knows, &ending(1, None, old)] {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        }
+        assert_eq!(state(id).await, InstanceState::Running);
+        *r.driver.failing_stop.lock().unwrap() = None;
+        let answer = knows.upstream(&q).await.unwrap();
+        let new = knows.instance_of(&q).unwrap();
+        assert_ne!(new, id);
+        assert_eq!(answer, ready_url(new));
+        *holds.lock().unwrap() = None;
         // Never heard an answer, past the last age: the sweep replaces it, and so does a request
         // that comes before the sweep, at the server that knows it and at one that came up a
         // moment ago.
@@ -3980,8 +4047,42 @@ mod tests {
                 assert_ne!(new, id, "{how}");
                 assert_eq!(answer, ready_url(new), "{how}");
             }
-            assert_eq!(state(id).await, InstanceState::Stopped, "{how}");
+            stopped(id).await;
         }
+        // A flight of the key runs when the sweep comes (Kimi's fresh review, finding 1): the
+        // instance is not stopped under it, and the sweep after it replaces it, without a request.
+        *holds.lock().unwrap() = Some(true);
+        let own = replica(0, None);
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        own.upstream(&q).await.unwrap();
+        let id = own.instance_of(&q).unwrap();
+        tokio::time::sleep(old).await;
+        let key = (r.tenant, row.id, Environment::Preview);
+        let set = |f: Option<SharedFlight>| {
+            let mut slots = own.inner.slots.lock().unwrap();
+            slots.get_mut(&key).unwrap().flight = f;
+        };
+        let st = r.driver.status(r.tenant, id).await.unwrap();
+        let poll = async move { Flight::Status(Box::new(st)) }.boxed().shared();
+        set(Some(poll));
+        assert_eq!(own.sweep().await, 0);
+        assert_eq!(
+            state(id).await,
+            InstanceState::Running,
+            "stopped under a poll"
+        );
+        set(None);
+        let starts = r.starts();
+        assert_eq!(own.sweep().await, 1);
+        stopped(id).await;
+        for _ in 0..500 {
+            if r.starts() > starts {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(r.starts(), starts + 1, "stopped without a new start");
     }
 
     #[tokio::test]
@@ -4020,6 +4121,7 @@ mod tests {
         let ages = RenewalAges {
             wake: Duration::from_secs(2),
             spread: Duration::ZERO,
+            end: Duration::from_secs(3600),
         };
         let d = r
             .replica(0, None)
@@ -4030,6 +4132,14 @@ mod tests {
         }
         tokio::time::sleep(ages.wake).await;
         assert_eq!(d.sweep().await, MAX_PER_SWEEP);
+        // All of them have landed: the new ones are young.
+        for _ in 0..100 {
+            if r.starts() == 2 * MAX_PER_SWEEP + 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(d.sweep().await, 2);
     }
 
