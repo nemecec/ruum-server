@@ -854,9 +854,9 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - **Running:** the sweep replaces it at an age between 20 and 23 hours. The age is fixed for each
   instance, so apps that started together are not all replaced together; at most 10 in one sweep of one
   replica. A request that finds an instance older than 23 hours replaces it too (while the runtime
-  cannot stop it, it gets requests until 23 hours 30 minutes, and none after). The old instance stops
-  first (its requests have the stop time to end), then the new one starts at once; the gateway holds new
-  requests meanwhile. Open WebSockets close, and clients connect again.
+  cannot stop it, no request goes to it). The old instance stops first (its requests have the stop
+  time to end), then the new one starts at once; the gateway holds new requests meanwhile. Open
+  WebSockets close, and clients connect again.
 - The claim of the slot names the old instance, so several replicas make one new instance.
 - An app without a database binding is never replaced for this reason.
 - The clock of the data cluster ends the password. The clocks of the servers may differ from it and
