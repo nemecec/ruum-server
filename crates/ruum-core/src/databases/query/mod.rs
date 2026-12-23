@@ -1316,6 +1316,8 @@ async fn run(
         )
         .await
         .map_err(|e| engine_problem(e, manage))?;
+        // What follows can fail; a retry with the same key must not run the change again.
+        crate::identity::idempotency::write_committed();
         sync.columns().finish().await?;
         return Ok(Ran::empty(grant_id));
     }
@@ -1341,6 +1343,10 @@ async fn run(
         .execute(&role, &key, &request)
         .await
         .map_err(|e| engine_problem(e, manage))?;
+    if engine_mode == StatementMode::Write {
+        // The query log comes after it and can fail (card IDEMP-1, WEB-4).
+        crate::identity::idempotency::write_committed();
+    }
     let view = Shape {
         engine,
         lens: lens_of(kind),

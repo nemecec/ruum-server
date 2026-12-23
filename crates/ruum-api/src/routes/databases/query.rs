@@ -54,7 +54,7 @@ pub fn router() -> Router<AppState> {
 
 /// Marks every answer of `queryDatabase` that is not a success with [`NothingWritten`]: a failed
 /// statement is rolled back, and a refused request (also by an extractor: the body, the tenant,
-/// the path) ran nothing. Without it the trigger of migration 0060 would turn the stored `4xx`
+/// the path) ran nothing. Without it the trigger of migration 0073 would turn the stored `4xx`
 /// into `409 conflict` for the retry (card IDEMP-1, WEB-2).
 async fn refusals_keep_no_key(
     req: axum::extract::Request,
@@ -121,8 +121,10 @@ pub async fn get_database_schema(
 ///
 /// The rows belong to the tenant's own database, so the idempotency layer keeps none of them
 /// (card IDEMP-1, WEB-2): a read, and a statement that was refused or failed
-/// ([`refusals_keep_no_key`]), gives the key up ([`NothingWritten`]); a write that returned rows says `Cache-Control: no-store`, so a retry
-/// gets `409 conflict` and does not write again. A write without rows is answered again.
+/// ([`refusals_keep_no_key`]), gives the key up ([`NothingWritten`]); a write that returned rows
+/// says `Cache-Control: no-store`, so a retry gets `409 conflict` and does not write again. A
+/// write without rows is answered again. A call that fails after its commit (the query log) keeps
+/// the key (`ruum_core::identity::idempotency::write_committed`).
 pub async fn query_database(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,

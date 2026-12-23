@@ -558,7 +558,7 @@ async fn query_rows_are_never_kept_for_a_retry() {
     let rows = keyed(t.write(select), "query-rows-0001");
     let first = t.send(Who::MemberEdit, rows.clone()).await;
     assert_eq!(first.status.as_u16(), 200, "{}", first.text());
-    // The handler says it itself: on Postgres the trigger of migration 0060 would hide a miss.
+    // The handler says it itself: on Postgres the trigger of migration 0073 would hide a miss.
     assert_eq!(first.headers["cache-control"], "no-store");
     assert!(first.text().contains("Rosa canina"));
     let again = t.send(Who::MemberEdit, rows).await;

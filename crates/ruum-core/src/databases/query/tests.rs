@@ -1102,6 +1102,55 @@ async fn postgres_log_rls_refuses_another_tenants_row(pool: sqlx::PgPool) {
     assert!(r.is_err(), "RLS let tenant B write a row of tenant A");
 }
 
+/// A query log that takes nothing.
+struct BrokenLog;
+
+#[async_trait::async_trait]
+impl QueryLogStore for BrokenLog {
+    async fn insert(&self, _entry: &QueryLogEntry) -> Result<()> {
+        Err(Error::Internal("the log is gone".into()))
+    }
+
+    async fn list(
+        &self,
+        _tenant: TenantId,
+        _node: NodeId,
+        _filter: &LogFilter,
+        _page: PageRequest,
+    ) -> Result<crate::Page<QueryLogEntry>> {
+        Err(Error::Internal("the log is gone".into()))
+    }
+}
+
+/// Card IDEMP-1 (WEB-4): a write or a schema change whose log entry fails says that it is
+/// committed, so its idempotency key is not given up; a read and a failed write do not.
+#[tokio::test]
+async fn a_failure_after_the_commit_marks_the_write() {
+    use crate::identity::idempotency::CommitMark;
+    let q = setup().await;
+    let mut deps = q.w.s.databases.deps().clone();
+    deps.queries.log = Arc::new(BrokenLog);
+    let svc = DatabaseService::new(deps);
+    for (req, committed) in [
+        (
+            write("update plants set name = 'Wild rose' where id = 1"),
+            true,
+        ),
+        (write("create table pots (id integer primary key)"), true),
+        (
+            write("insert into plants (id, name) values (1, 'Twice')"),
+            false,
+        ),
+        (sql("select name from plants"), false),
+    ] {
+        let mark = CommitMark::default();
+        let sql = req.sql.clone();
+        let r = mark.watch(query(&svc, &q.alice(), q.db, req)).await;
+        assert!(matches!(r, Err(Error::Internal(_))), "{sql}: {r:?}");
+        assert_eq!(mark.is_set(), committed, "{sql}");
+    }
+}
+
 // ------------------------------------------------------------- the Postgres engine
 
 /// On the Postgres engine (`RUUM_DBHOST_URL`): a viewer's filter on a `secret` column compares

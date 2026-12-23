@@ -1105,10 +1105,9 @@ mod idempotency_tests {
         assert!(!String::from_utf8_lossy(&r.body).contains(&secret));
     }
 
-    /// Card IDEMP-1 (WEB-2, AUTH-8): migration 0060 keeps the rows of a tenant's database, OAuth
-    /// codes and large answers out of the table, also when a server of the previous release
-    /// writes them; migration 0061 cleans the rows from before it. No row goes: each key stays
-    /// taken.
+    /// Card IDEMP-1 (WEB-2, AUTH-8): the trigger of migration 0073 keeps the rows of a tenant's
+    /// database, OAuth codes and large answers out of the table, also when a server of the
+    /// previous release writes them. The key stays taken.
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_table_keeps_no_answer_of_the_previous_release(pool: sqlx::PgPool) {
         let a = super::postgres(pool.clone());
@@ -1153,74 +1152,40 @@ mod idempotency_tests {
             .execute(&mut *conn)
             .await
             .unwrap();
-        // First as the previous release writes them; then as rows from before the trigger,
-        // which migration 0061 cleans.
-        for before_the_trigger in [false, true] {
-            if before_the_trigger {
-                sqlx::query("alter table idempotency_keys disable trigger idempotency_keys_answer")
-                    .execute(&mut *conn)
-                    .await
-                    .unwrap();
-            }
-            for (i, (path, status, body, _)) in answers.iter().enumerate() {
-                sqlx::query(
-                    "insert into idempotency_keys (tenant_id, actor, key, method, path, \
-                     request_hash, expires_at) values ($1, $2, $3, 'POST', $4, '\\x00', \
-                     now() + interval '1 day')",
-                )
-                .bind(u.home_tenant_id)
-                .bind(u.id)
-                .bind(format!("old-{before_the_trigger}-{i}"))
-                .bind(path)
-                .execute(&mut *conn)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "update idempotency_keys set status_code = $2, response_body = $3, \
-                     response_headers = '[]' where key = $1",
-                )
-                .bind(format!("old-{before_the_trigger}-{i}"))
-                .bind(status)
-                .bind(body.as_bytes())
-                .execute(&mut *conn)
-                .await
-                .unwrap();
-            }
-            if before_the_trigger {
-                sqlx::query("alter table idempotency_keys enable trigger idempotency_keys_answer")
-                    .execute(&mut *conn)
-                    .await
-                    .unwrap();
-                sqlx::raw_sql(include_str!(
-                    "../../../../migrations/0061_idempotency_answer_scrub.sql"
-                ))
-                .execute(&mut *conn)
-                .await
-                .unwrap();
-                // The setting of the migration ends with its transaction.
-                sqlx::query("select set_config('ruum.system', 'on', false)")
-                    .execute(&mut *conn)
-                    .await
-                    .unwrap();
-            }
-            for (i, (path, status, body, kept)) in answers.iter().enumerate() {
-                let (got_status, got): (i16, Vec<u8>) = sqlx::query_as(
-                    "select status_code, response_body from idempotency_keys where key = $1",
-                )
-                .bind(format!("old-{before_the_trigger}-{i}"))
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap();
-                let got = String::from_utf8(got).unwrap();
-                let label = format!("{path} {status} {i} {before_the_trigger}");
-                if *kept {
-                    assert_eq!((got_status, got.as_str()), (*status, *body), "{label}");
-                } else {
-                    assert_eq!(got_status, 409, "{label}");
-                    assert!(!got.contains("Rosa") && got.len() < 1024, "{label}: {got}");
-                    let v: serde_json::Value = serde_json::from_str(&got).unwrap();
-                    assert_eq!(v["error"]["code"], "conflict", "{label}");
-                }
+        for (i, (path, status, body, kept)) in answers.iter().enumerate() {
+            let key = format!("old-key-{i}");
+            sqlx::query(
+                "insert into idempotency_keys (tenant_id, actor, key, method, path, \
+                 request_hash, expires_at) values ($1, $2, $3, 'POST', $4, '\\x00', \
+                 now() + interval '1 day')",
+            )
+            .bind(u.home_tenant_id)
+            .bind(u.id)
+            .bind(&key)
+            .bind(path)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            // As the previous release writes it.
+            let (got_status, got): (i16, Vec<u8>) = sqlx::query_as(
+                "update idempotency_keys set status_code = $2, response_body = $3, \
+                 response_headers = '[]' where key = $1 returning status_code, response_body",
+            )
+            .bind(&key)
+            .bind(status)
+            .bind(body.as_bytes())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            let got = String::from_utf8(got).unwrap();
+            let label = format!("{path} {status} {i}");
+            if *kept {
+                assert_eq!((got_status, got.as_str()), (*status, *body), "{label}");
+            } else {
+                assert_eq!(got_status, 409, "{label}");
+                assert!(!got.contains("Rosa") && got.len() < 1024, "{label}: {got}");
+                let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+                assert_eq!(v["error"]["code"], "conflict", "{label}");
             }
         }
     }

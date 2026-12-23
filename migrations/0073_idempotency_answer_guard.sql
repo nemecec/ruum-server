@@ -1,5 +1,5 @@
 -- Stored answers hold no rows of a tenant's database and no OAuth code (card IDEMP-1, WEB-2 and
--- AUTH-8). The number is provisional: other branches use 0051 to 0059.
+-- AUTH-8).
 --
 -- `idempotency_keys.response_body` kept the answer of every write with an `Idempotency-Key` for
 -- 24 hours. For `queryDatabase` that was up to 4 MiB of rows of the tenant's own database, in
@@ -19,8 +19,11 @@
 --
 -- Expand only (design 12.7, decision 42): the previous release keeps working. Its MCP server and
 -- CLI make a new key for each call, so they never see the `409`. A later release may drop the
--- trigger (contract) once no release without the rule can run. Migration 0061 cleans the rows
--- that exist; it is a file of its own, so the lock of `create trigger` is short.
+-- trigger (contract) once no release without the rule can run.
+--
+-- This migration changes no row that exists. Such rows end with their key within 24 hours, and
+-- until then the server never gives an answer with rows or a code out
+-- (`identity::idempotency::replayable`, the same rule as this trigger).
 
 create function ruum_idempotency_answer()
 returns trigger
