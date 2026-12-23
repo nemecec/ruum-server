@@ -3,8 +3,8 @@
 Decided by the person in chat with the orchestrator (source:
 `ruum-server-wt/panel/owner-decisions-2026-12-22.md`; the questions are in
 `ruum-server-wt/panel/deep1/backlog-plan.md`, part 4). Not provisional. Points 5 to 7 came later on the
-same day (recorded by the integration of run 42). **Of the seven, only the
-removal of NATS (point 4) is built**: each point says what is true today.
+same day (recorded by the integration of run 42), point 8 a day later (run 45). **Points 4 to 7 are
+built** (run 44: point 4, without the events; run 45: points 5 to 7): each point says what is true today.
 
 1. **How long records are kept (PV-6, plan Q1).** What people did (the audit log): **one year**. The
    network address and the browser data in it: **90 days**. Changes (the journal) and database questions
@@ -35,10 +35,12 @@ removal of NATS (point 4) is built**: each point says what is true today.
    `docs/product/direction.md`; `docs/ops/`.
 5. **The visitor cookie (plan Q2, PV-8).** An app sets a cookie only when something uses it (a sign-in,
    a problem report), never for a plain page. Point 7 narrows this for error records: they use none.
-   *Today:* every answer of an app sets the visit cookie. Card CONSENT-1 (backlog T-498).
+   *Today (card CONSENT-1, run 45):* the gateway sets a cookie only for a sign-in. The visit cookie is gone, and
+   a browser that still has one loses it at its next visit. The report page, on Ruum's own address, uses
+   cookies while the visitor writes a report.
 6. **Values shared in a problem report, with the reporter's e-mail address, are deleted 30 days after the
-   issue closes.** *Today:* they stay with the issue without an end, and the report page says so
-   (backlog T-498, with P-187).
+   issue closes.** *Today (card CONSENT-1, run 45):* built; the receipt page and the
+   privacy paragraph say so. What an account deletion does with them is P-187.
 7. **Error records and consent.**
    a. Error records (privacy mode, the default) use no cookie and no other storage in the browser: a
       temporary code in the page's memory, which ends when the page closes or reloads. Errors of several
@@ -50,4 +52,11 @@ removal of NATS (point 4) is built**: each point says what is true today.
    e. No question for a sign-in. The report cookie is set only when the visitor presses "Report a problem".
    f. Before real customers use public apps, someone qualified in privacy law checks this (the person's step).
 
-   *Today:* none of it (backlog T-498). Changed text: `docs/DESIGN.md` 9.6.
+   *Today (card CONSENT-1, run 45):* a to e are built; f is open. For e the final form sets no cookie on the app's
+   address even at the press: the window carries a sealed reference to its page, which holds for 5 minutes. Previews
+   record in full without the question (provisional, P-263). Changed text: `docs/DESIGN.md` 9.6.
+
+8. **A volume for the data cluster of staging (2026-12-23).** Ruum may rent one Hetzner volume of 20 GB on `stg-3`, for EUR 1.42 a
+   month with VAT. A bigger or dearer one is a new question. It is for tests with the person's own apps; before customers
+   use it, the open rows of card DATA-STG must be done.
+   *Today:* card DATA-STG (run 46) builds the data cluster; it is not on `main` yet.
