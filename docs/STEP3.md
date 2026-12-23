@@ -897,7 +897,9 @@ does.
   use. The gateway cannot read a compressed event stream, so all its bytes count.
 - **A report starts and wakes nothing.** The core reads its own records: the deployment must serve, the
   app must not be in the trash, no usage cap may stop it, and the shared slot must name an instance that
-  runs. So a new release, the trash and a cap stop an app however busy its connections are.
+  runs. So a new release, the trash and a cap stop an app however busy its connections are. It also keeps
+  no instance awake that is past the last age of its database password, and none whose place under the
+  workspace limit ran out and went to another app.
 - A report can reach any server replica. The shared slot names the instance, and the replica then keeps it
   in its own map, so its sweep sees it (also for the replacement before the database password ends).
 - When the core does not answer, or cannot look at every item within 20 s, the gateway sends the items

@@ -1097,7 +1097,9 @@ pub trait RuntimeDriver: Send + Sync {
 
     /// Records a request to a service (the gateway calls it), which restarts its idle timer. On
     /// a service that scaled to zero it returns `Ok` and does not start it: the gateway calls
-    /// [`RuntimeDriver::wake`] for that.
+    /// [`RuntimeDriver::wake`] for that. `Ok` also means that the timer restarted for every process
+    /// that looks at the instance; when that could not be recorded, the answer is
+    /// [`RuntimeError::Unavailable`] and the caller may try again (card LR-2).
     async fn touch(&self, tenant: TenantId, instance: InstanceId) -> Result<(), RuntimeError>;
 
     /// Starts a service that scaled to zero again (a cold start) and returns when it runs; the

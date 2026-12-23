@@ -1395,20 +1395,27 @@ impl AppStore for MemoryAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
+        default_limit: u32,
         active_for: std::time::Duration,
-    ) -> Result<bool> {
-        let until = std::time::Instant::now() + active_for;
-        if let Some(slot) = self
-            .st()
+    ) -> Result<Option<Admission>> {
+        let now = std::time::Instant::now();
+        let key = (tenant, deployment, environment);
+        let mut st = self.st();
+        let (limit, others, own) = st.sandbox_count(key, default_limit, now);
+        let Some(slot) = st
             .sandbox_slots
-            .get_mut(&(tenant, deployment, environment))
-            && slot.instance == Some(instance)
-        {
-            slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
-            slot.activity += 1;
-            return Ok(true);
+            .get_mut(&key)
+            .filter(|s| s.instance == Some(instance))
+        else {
+            return Ok(None);
+        };
+        if !own && others >= limit as usize {
+            return Ok(Some(Admission::Full { limit }));
         }
-        Ok(false)
+        let until = now + active_for;
+        slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+        slot.activity += 1;
+        Ok(Some(Admission::Admitted))
     }
 
     async fn mark_sandbox_idle(

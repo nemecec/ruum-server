@@ -2043,13 +2043,17 @@ impl AppStore for PgAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
+        default_limit: u32,
         active_for: std::time::Duration,
-    ) -> Result<bool> {
+    ) -> Result<Option<Admission>> {
+        // Its time still runs: no lock of the workspace and no count. The clearing of ended times
+        // in `sandbox_count` and this update wait for each other on the row, so a time that an
+        // admission no longer counted is not moved on here.
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let done = sqlx::query(
-            "update sandbox_slots set active_until = greatest(coalesce(active_until, now()), \
+        let held = sqlx::query(
+            "update sandbox_slots set active_until = greatest(active_until, \
              now() + make_interval(secs => $4)), updated_at = now() \
-             where tenant_id = $1 and deployment_id = $2 \
+             where active_until > now() and tenant_id = $1 and deployment_id = $2 \
              and environment = $3::text::app_environment and instance_id = $5",
         )
         .bind(tenant)
@@ -2058,9 +2062,55 @@ impl AppStore for PgAppStore {
         .bind(active_for.as_secs_f64())
         .bind(instance)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
+        let named: bool = held
+            || sqlx::query_scalar(
+                "select exists (select 1 from sandbox_slots where tenant_id = $1 \
+                 and deployment_id = $2 and environment = $3::text::app_environment \
+                 and instance_id = $4)",
+            )
+            .bind(tenant)
+            .bind(deployment)
+            .bind(environment.as_str())
+            .bind(instance)
+            .fetch_one(&mut *tx)
+            .await?;
+        // Committed before the wait below: a row lock held here could block the admission that
+        // holds the workspace's lock.
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        if held {
+            return Ok(Some(Admission::Admitted));
+        }
+        if !named {
+            return Ok(None);
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
+        let (_, limit, others, own) =
+            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
+        if !own && others >= i64::from(limit) {
+            tx.commit().await?;
+            return Ok(Some(Admission::Full { limit }));
+        }
+        let done = sqlx::query(
+            "update sandbox_slots set active_until = greatest(coalesce(active_until, \
+             $6::timestamptz), $6::timestamptz + make_interval(secs => $4)), updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 and instance_id = $5 \
+             and environment = $3::text::app_environment",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(active_for.as_secs_f64())
+        .bind(instance)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok((done == 1).then_some(Admission::Admitted))
     }
 
     async fn mark_sandbox_idle(

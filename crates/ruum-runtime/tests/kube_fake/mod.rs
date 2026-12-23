@@ -226,6 +226,9 @@ pub struct Fake {
     /// The next ConfigMap update that changes the record's sealed part (a launch write) answers
     /// this status and writes nothing (review of I620-G, required change 2; backlog T-103).
     pub fail_config_map_put_once: Mutex<Option<u16>>,
+    /// The next this many ConfigMap updates that move the record's last touch on answer this status
+    /// and write nothing: another writer came first (`409`), or a fault (card LR-2).
+    pub refuse_touches: Mutex<(u32, u16)>,
     /// The next this many pod deletes answer `500` and delete nothing (Kimi review of LIM-1,
     /// run 24, finding 2).
     pub fail_pod_deletes: Mutex<u32>,
@@ -415,6 +418,7 @@ impl Fake {
             runtime_class_overhead: Mutex::new(staging_runtime_class_overhead()),
             hold_get: Mutex::new(None),
             fail_config_map_put_once: Mutex::new(None),
+            refuse_touches: Mutex::new((0, 0)),
             fail_pod_deletes: Mutex::new(0),
             edit_created_config_map_once: Mutex::new(None),
             hold_config_map_put_once: Mutex::new(None),
@@ -1205,12 +1209,31 @@ async fn object_put(
     let key = (ns.clone(), name);
     // Only a write that changes the record's sealed part (a launch) takes the armed fault, so a
     // background write of the record (a sweep, a state change) cannot use it up (backlog T-103).
-    let sealed = |v: &Value| {
+    let field = |v: &Value, name: &str| {
         v.pointer("/data/record")
             .and_then(Value::as_str)
             .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .and_then(|r| r.get("sealed").cloned())
+            .and_then(|r| r.get(name).cloned())
     };
+    let sealed = |v: &Value| field(v, "sealed");
+    let touched = |v: &Value| field(v, "last_touch_ms");
+    let touches = f
+        .objs
+        .lock()
+        .unwrap()
+        .cms
+        .get(&key)
+        .is_some_and(|cur| touched(cur) != touched(&obj));
+    if touches {
+        let mut refuse = f.refuse_touches.lock().unwrap();
+        if refuse.0 > 0 {
+            refuse.0 -= 1;
+            return status(
+                StatusCode::from_u16(refuse.1).unwrap(),
+                "the fake refused this touch",
+            );
+        }
+    }
     let reseals = f
         .objs
         .lock()
