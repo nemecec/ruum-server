@@ -2041,8 +2041,13 @@ impl AppService {
                 self.leave_to_the_sweeper(ctx, app, Uuid::now_v7(), Vec::new())
                     .await;
             }
-            Err(e) => tracing::warn!(tenant = %ctx.tenant, %app, error = %e,
-                "could not end the record of a release; the sweeper will"),
+            // It may be gone already, with a later repair or release: so ask for one more.
+            Err(e) => {
+                tracing::warn!(tenant = %ctx.tenant, %app, error = %e,
+                    "could not end the record of a release; the sweeper will");
+                self.leave_to_the_sweeper(ctx, app, run.deployment, Vec::new())
+                    .await;
+            }
         }
     }
 

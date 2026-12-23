@@ -770,7 +770,8 @@ release runs, so the release was cut off. Then the sweeper does this:
 A release that fails (and is not cut off) gives back the live grants that it ended in the same way,
 before it answers. When that fails, its record stays for the sweeper.
 
-An app in the trash gets nothing back; the migrations of its cut release are still told. An app that was in the trash since the
+An app in the trash gets nothing back; the migrations of its cut release are told
+after the restore. An app that was in the trash since the
 release began gets nothing back either, also when a server of an earlier release ran the trash hook, and a
 publish that waited meanwhile is refused (`409`). A trash ends the approvals that a person gave before it. The trash ends the grants at once, and
 again under the live switch, so a release or a repair that runs at that moment leaves no grant. When

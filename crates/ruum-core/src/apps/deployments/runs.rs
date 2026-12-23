@@ -436,8 +436,11 @@ impl AppService {
                 // Another sweep took the record meanwhile (this one lost its switch), so the last
                 // write of role flags may be this one's, for a version that is not live any more.
                 Ok(false) => self.repair_again_when_taken(&run).await,
-                Err(e) => tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
-                    "could not end the record of a repaired release; the next round tries again"),
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
+                        "could not end the record of a repaired release; the next round tries again");
+                    self.repair_again_when_taken(&run).await;
+                }
             }
         }
         Ok(done)
@@ -805,6 +808,18 @@ impl CutReleaseNotice for CutReleaseIssues {
         let store = self.services.issues.store();
         if store.error_group(tenant, app, &fp).await?.is_some() {
             return Ok(());
+        }
+        // Nobody reads an issue of an app in the trash. The record waits for the restore, or goes with
+        // the purge.
+        if self
+            .services
+            .nodes
+            .is_trashed(&app_ctx(tenant, app), app)
+            .await?
+        {
+            return Err(Error::Internal(
+                "the app of a release that was cut off is in the trash".into(),
+            ));
         }
         let Some(folder) = store.monitoring_folder(tenant, app).await? else {
             tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id,

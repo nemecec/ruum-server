@@ -3415,6 +3415,18 @@ async fn migrations_of_a_cut_release_open_one_issue() {
         .await
         .unwrap();
     let cut = Uuid::now_v7();
+    // In the trash nobody is told, and the record waits for the restore (Kimi r17).
+    store.begin_release_run(&w.a(), run(cut)).await.unwrap();
+    w.s.nodes.trash(&w.a(), app, None).await.unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert_eq!(store.release_runs(10).await.unwrap().len(), 1);
+    w.s.nodes
+        .restore(&w.a(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    w.s.apps.sweep_previews().await.unwrap();
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+    assert_eq!(issues().await.len(), 1);
     for _ in 0..2 {
         store.begin_release_run(&w.a(), run(cut)).await.unwrap();
         w.s.apps.sweep_previews().await.unwrap();
