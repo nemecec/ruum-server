@@ -4588,9 +4588,19 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
     assert_ne!(r.fence(), RunFence::of_release(d1));
     let newest = s.release_run(a, d3).await.unwrap().unwrap();
     assert_eq!(newest.fence(), RunFence::of_release(d3));
-    // A repair is asked for once, and takes nothing from anybody.
-    s.request_release_repair(&ca, run(d1)).await.unwrap();
-    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(r.clone()));
+    // A repair is asked for: a record that is there stays, but nobody who works on it ends it.
+    let bare = NewReleaseRun {
+        regrant_live: None,
+        migrations: Vec::new(),
+        targets: Default::default(),
+        ..run(d1)
+    };
+    s.request_release_repair(&ca, bare).await.unwrap();
+    assert!(!s.end_release_run(a, n, Some(r.fence())).await.unwrap());
+    let again = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(again.owner, r.owner);
+    let owner = r.owner;
+    assert_eq!(ReleaseRun { owner, ..again }, r);
     let d4 = Uuid::now_v7();
     s.request_release_repair(&ca, run(d4)).await.unwrap();
     let asked = s.release_run(a, d4).await.unwrap().unwrap();
@@ -4649,12 +4659,25 @@ pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
         migrations_applied: 0,
         rollback: None,
     };
+    assert!(
+        s.hold_release_run(a, taken.fence())
+            .await
+            .unwrap()
+            .is_some()
+    );
     let of_nothing = RunFence::of_release(d2);
     let elsewhere = RunFence {
         deployment: d3,
         ..taken.fence()
     };
+    assert!(
+        s.hold_release_run(b, taken.fence())
+            .await
+            .unwrap()
+            .is_none()
+    );
     for lost in [RunFence::of_release(d1), of_nothing, elsewhere] {
+        assert!(s.hold_release_run(a, lost).await.unwrap().is_none());
         let row = vec![new_binding(n, p.id, "again", n)];
         let e = s.grant_bindings_of_run(&ca, &authz, row, Some(lost)).await;
         assert_eq!(e.unwrap_err().http_status(), 409);
@@ -7676,6 +7699,48 @@ pub(crate) mod tests {
             .collect();
         want.sort();
         assert_eq!(got, want);
+    }
+
+    /// Card PUBLISH-2 (Kimi r9, 1): while a release holds its record (it restores a database), nobody
+    /// takes the record over, ends it or begins a newer release. After that they do.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_held_release_run_is_not_taken(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let n = h.app_node(a, ua).await;
+        let ca = ctx(a, ua);
+        s.insert_app(&ca, app(n, &unique("held-run")))
+            .await
+            .unwrap()
+            .unwrap();
+        let run = |d: Uuid| NewReleaseRun {
+            app_node_id: n,
+            deployment_id: d,
+            regrant_live: None,
+            migrations: Vec::new(),
+            targets: Default::default(),
+        };
+        let (d1, d2) = (Uuid::now_v7(), Uuid::now_v7());
+        s.begin_release_run(&ca, run(d1)).await.unwrap();
+        let mine = RunFence::of_release(d1);
+        let held = s.hold_release_run(a, mine).await.unwrap();
+        assert!(held.is_some());
+        let (take, end, begin) = tokio::join!(
+            s.take_release_run(a, d1),
+            s.end_release_run(a, n, None),
+            s.begin_release_run(&ca, run(d2)),
+        );
+        assert!(take.is_err() && end.is_err() && begin.is_err());
+        let still = s.release_run(a, d1).await.unwrap().unwrap();
+        assert_eq!(still.fence(), mine);
+        assert!(s.release_run(a, d2).await.unwrap().is_none());
+        drop(held);
+        assert!(s.take_release_run(a, d1).await.unwrap().is_some());
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
     }
 
     /// The Postgres store keeps every row in its tenant with row-level security off, so only

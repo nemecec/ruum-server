@@ -2177,13 +2177,20 @@ impl AppStore for MemoryAppStore {
 
     async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
         let mut st = self.st();
-        if st
-            .release_runs
-            .contains_key(&(ctx.tenant, run.deployment_id))
-        {
+        if let Some(r) = st.release_runs.get_mut(&(ctx.tenant, run.deployment_id)) {
+            r.owner = Uuid::now_v7();
             return Ok(());
         }
         st.insert_release_run(ctx, run, Uuid::now_v7())
+    }
+
+    async fn hold_release_run(
+        &self,
+        tenant: TenantId,
+        run: RunFence,
+    ) -> Result<Option<LiveSwitchLock>> {
+        let held = self.st().holds(tenant, Some(run)).is_ok();
+        Ok(held.then(LiveSwitchLock::unheld))
     }
 
     async fn end_release_run(

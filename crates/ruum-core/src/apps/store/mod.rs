@@ -739,6 +739,10 @@ impl RunFence {
     }
 }
 
+/// How long a write of a release record waits for one that is held
+/// ([`AppStore::hold_release_run`]).
+pub const RUN_HELD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The error of a write whose [`RunFence`] does not hold any more; nothing was written.
 pub fn release_run_lost() -> Error {
     Error::Api(
@@ -2040,7 +2044,8 @@ pub trait AppStore: Send + Sync {
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
     /// Asks the sweep to put the live side of an app right, for a release that lost its record: a
-    /// record that nobody owns yet. Nothing when `run.deployment_id` has a record.
+    /// record that nobody owns yet. When `run.deployment_id` has a record, that one stays as it is
+    /// and only gets a new owner: a sweep that repairs now cannot end it, and one more follows.
     async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
 
     /// Takes the record of `deployment` over: from now on only the fence of the returned record
@@ -2051,6 +2056,17 @@ pub trait AppStore: Send + Sync {
         tenant: TenantId,
         deployment: Uuid,
     ) -> Result<Option<ReleaseRun>>;
+
+    /// Holds the record of `run` until the guard drops, for a step that must not go on after
+    /// another server took the record over (the restore of a live database): taking it,
+    /// ending it and beginning a newer release wait, and fail after [`RUN_HELD_WAIT`]. `None`
+    /// when the fence does not hold. The in-memory store lives in one process, where nothing takes a
+    /// record from a release that runs; it only checks the fence.
+    async fn hold_release_run(
+        &self,
+        tenant: TenantId,
+        run: RunFence,
+    ) -> Result<Option<LiveSwitchLock>>;
 
     /// Ends the record of `run`, if that fence still holds; with `None` every record of `app` (the
     /// trash: nothing is given back any more). True when it ended one.

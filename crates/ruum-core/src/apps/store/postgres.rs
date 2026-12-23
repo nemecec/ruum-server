@@ -220,7 +220,17 @@ const STALE_PREVIEW: &str = "environment = 'preview' and state in ('pending', 'r
 const RELEASE_RUN_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, actor_kind, actor_id, actor_obo, \
      regrant_live_id, migrations, targets, owner_id, started_at";
 
-/// Writes the record `run` with its `owner`; nothing when its deployment has one.
+/// Bounds the wait for a release record that is held ([`AppStore::hold_release_run`]) in this
+/// transaction.
+async fn wait_for_held_runs(conn: &mut sqlx::PgConnection) -> Result<()> {
+    sqlx::query("select set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", super::RUN_HELD_WAIT.as_millis()))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Writes the record `run` with its `owner`; when its deployment has one, that one gets the owner.
 async fn insert_release_run(
     conn: &mut sqlx::PgConnection,
     ctx: &Context,
@@ -236,7 +246,7 @@ async fn insert_release_run(
          (tenant_id, deployment_id, app_node_id, actor_kind, actor_id, actor_obo, \
           regrant_live_id, migrations, targets, owner_id) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         on conflict (tenant_id, deployment_id) do nothing",
+         on conflict (tenant_id, deployment_id) do update set owner_id = excluded.owner_id",
     )
     .bind(ctx.tenant)
     .bind(run.deployment_id)
@@ -3073,6 +3083,7 @@ impl AppStore for PgAppStore {
 
     async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        wait_for_held_runs(&mut tx).await?;
         // The app's row first, as a release does, so the two never wait for each other.
         sqlx::query("select 1 from apps where tenant_id = $1 and node_id = $2 for key share")
             .bind(ctx.tenant)
@@ -3100,6 +3111,23 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
+    async fn hold_release_run(
+        &self,
+        tenant: TenantId,
+        run: RunFence,
+    ) -> Result<Option<LiveSwitchLock>> {
+        // On the lock pool, as the live switch: the restore that follows needs store connections.
+        let mut tx =
+            tokio::time::timeout(super::RUN_HELD_WAIT, begin_tenant(self.lock_pool(), tenant))
+                .await
+                .map_err(|_| Error::Internal("no connection to hold a release record".into()))??;
+        match hold_fence(&mut tx, tenant, Some(run)).await {
+            Ok(()) => Ok(Some(LiveSwitchLock::held(Box::new(tx)))),
+            Err(Error::Api(a)) if a.code == ErrorCode::Conflict => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn end_release_run(
         &self,
         tenant: TenantId,
@@ -3107,6 +3135,7 @@ impl AppStore for PgAppStore {
         run: Option<RunFence>,
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        wait_for_held_runs(&mut tx).await?;
         let done = sqlx::query(
             "delete from app_release_runs where tenant_id = $1 and app_node_id = $2 \
              and ($3::uuid is null or (deployment_id = $3 and owner_id = $4))",
@@ -3127,6 +3156,7 @@ impl AppStore for PgAppStore {
         deployment: Uuid,
     ) -> Result<Option<ReleaseRun>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        wait_for_held_runs(&mut tx).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_release_runs set owner_id = $3, taken_at = now() \
              where tenant_id = $1 and deployment_id = $2 returning {RELEASE_RUN_COLUMNS}"

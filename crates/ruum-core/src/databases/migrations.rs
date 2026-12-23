@@ -427,13 +427,27 @@ pub struct PublishAuth<'a> {
 #[async_trait::async_trait]
 pub trait PublishGuard: Send + Sync + std::fmt::Debug {
     async fn holds(&self) -> bool;
+
+    /// [`Self::holds`], and nobody takes the publish over until the answer drops (a restore). `None`
+    /// when it does not hold.
+    async fn hold(&self) -> Option<PublishHold>;
 }
+
+/// The guard of [`PublishGuard::hold`].
+pub type PublishHold = Box<dyn std::any::Any + Send>;
 
 impl PublishAuth<'_> {
     async fn holds(&self) -> bool {
         match self.guard {
             Some(g) => g.holds().await,
             None => true,
+        }
+    }
+
+    async fn hold(&self) -> Option<PublishHold> {
+        match self.guard {
+            Some(g) => g.hold().await,
+            None => Some(Box::new(())),
         }
     }
 }
@@ -1308,7 +1322,9 @@ impl DatabaseService {
                         }
                     }
                     let changed = !applied_ids.is_empty() || trace.touched == EngineTouch::Maybe;
-                    let restore = if changed && auth.holds().await {
+                    // Held to the end of the restore.
+                    let hold = if changed { auth.hold().await } else { None };
+                    let restore = if hold.is_some() {
                         let r = self
                             .restore_after_failed_publish(
                                 ctx,

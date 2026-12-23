@@ -1251,9 +1251,9 @@ impl AppService {
                 Err(batch_err) => {
                     // No database is restored any more once another server took over: the live app
                     // goes on writing to it.
-                    if !guard.holds().await {
+                    let Some(_hold) = guard.hold().await else {
                         return Err(release_run_lost());
-                    }
+                    };
                     // The failing database first (its batch restored itself), then the
                     // databases that finished, newest first.
                     let mut report: Vec<Value> = batch_err

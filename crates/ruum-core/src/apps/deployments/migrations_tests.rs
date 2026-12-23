@@ -3469,6 +3469,13 @@ async fn a_batch_of_a_publish_that_was_taken_over_stops_and_restores_nothing() {
         async fn holds(&self) -> bool {
             self.0.lock().unwrap().pop().unwrap_or(true)
         }
+        async fn hold(&self) -> Option<crate::databases::migrations::PublishHold> {
+            if self.holds().await {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
     }
     let second_ran = "0002_beds";
     for (answers, tables, ran, restored) in [

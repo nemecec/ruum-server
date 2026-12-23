@@ -1916,17 +1916,20 @@ impl AppService {
                 // app serves and writes since, so no database goes back and nothing is repaired
                 // here. Also when nobody can tell: then the record is still there.
                 let recorded = begun.is_some();
-                if let Some(migrations) = begun
-                    && !guard.holds().await
-                {
-                    self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
-                        .await;
-                    if index.is_some()
-                        && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
-                    {
-                        tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
+                let mut held_run = None;
+                if let Some(migrations) = begun {
+                    // Held until the databases are back: nobody takes the release over meanwhile.
+                    held_run = guard.hold().await;
+                    if held_run.is_none() {
+                        self.leave_to_the_sweeper(ctx, app.node_id, id, migrations)
+                            .await;
+                        if index.is_some()
+                            && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
+                        {
+                            tracing::warn!(tenant = %ctx.tenant, error = %d, "could not delete an unused site index");
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
                 // Restore the live databases whose migrations ran before this release failed
                 // (the hooks, the release write): the answer tells how (`details.rollback`).
@@ -1940,6 +1943,7 @@ impl AppService {
                         migration_rollbacks,
                     )
                     .await;
+                drop(held_run);
                 let e = preview_migrations::with_rollback(e, report);
                 // The hooks may have run for a switch that did not happen (card B-2).
                 // With wrong flags or secret options the record stays, and the sweeper tries
@@ -1969,6 +1973,9 @@ impl AppService {
                 }
                 if repaired && recorded {
                     self.end_release_run(ctx, app.node_id, run).await;
+                } else if recorded && !guard.holds().await {
+                    self.leave_to_the_sweeper(ctx, app.node_id, Uuid::now_v7(), Vec::new())
+                        .await;
                 }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()

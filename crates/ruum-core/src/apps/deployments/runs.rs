@@ -31,9 +31,10 @@
 //! the writes of a release (its grants, its revocations and the switch itself) check in their
 //! own transaction that the record is still theirs ([`RunFence`]). A newer release takes the older
 //! records of its app the same way. Role flags, secret options and migrations are not in a
-//! transaction with the record. So a release checks it before each migration ([`RunGuard`]), and one that
-//! lost its record restores no database and repairs nothing: it leaves a new record, and the
-//! sweeper puts the app right after the last write.
+//! transaction with the record. So a release checks the record before each migration, and holds it
+//! while it restores a database ([`RunGuard`]). One that lost its record restores no database and
+//! repairs nothing: it leaves a new record, and the sweeper puts the app right after the last
+//! write.
 //!
 //! The live grants of a release that did not go live are given back only when the version that was
 //! live when it began still is, and had all its grants then. Grants that had ended before (a
@@ -60,7 +61,8 @@ use super::super::AppService;
 use super::super::bindings::{app_ctx, refuse_not_ready};
 use super::super::image_gc::BUILD_DRAIN;
 use super::super::store::{
-    AppStore, ExpiredPreview, NewReleaseRun, PREVIEW_LEASE, ReleaseRun, RunFence, RunMigration,
+    AppStore, ExpiredPreview, LiveSwitchLock, NewReleaseRun, PREVIEW_LEASE, ReleaseRun, RunFence,
+    RunMigration,
 };
 use super::stages;
 use crate::actor::Context;
@@ -232,19 +234,36 @@ impl RunGuard {
     }
 
     pub(super) async fn holds(&self) -> bool {
+        self.ask(false).await.is_some()
+    }
+
+    /// [`Self::holds`], and no other server takes the record until the answer drops. For the restore
+    /// of a live database: once another server repairs, the live app's writes must stay.
+    pub(super) async fn hold(&self) -> Option<LiveSwitchLock> {
+        self.ask(true).await
+    }
+
+    async fn ask(&self, lock: bool) -> Option<LiveSwitchLock> {
         use std::sync::atomic::Ordering::SeqCst;
         const TRIES: u32 = 3;
         if self.lost.load(SeqCst) {
-            return false;
+            return None;
         }
         for attempt in 1..=TRIES {
-            match self
-                .store
-                .release_run(self.tenant, self.run.deployment)
-                .await
-            {
-                Ok(Some(r)) if r.fence() == self.run => return true,
-                Ok(_) => break,
+            let answer = if lock {
+                self.store.hold_release_run(self.tenant, self.run).await
+            } else {
+                self.store
+                    .release_run(self.tenant, self.run.deployment)
+                    .await
+                    .map(|r| {
+                        r.filter(|r| r.fence() == self.run)
+                            .map(|_| LiveSwitchLock::unheld())
+                    })
+            };
+            match answer {
+                Ok(Some(answer)) => return Some(answer),
+                Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", tenant = %self.tenant, deployment = %self.run.deployment, error = %e, attempt,
                         "a release could not read its record");
@@ -255,7 +274,7 @@ impl RunGuard {
             }
         }
         self.lost.store(true, SeqCst);
-        false
+        None
     }
 }
 
@@ -263,6 +282,13 @@ impl RunGuard {
 impl crate::databases::migrations::PublishGuard for RunGuard {
     async fn holds(&self) -> bool {
         RunGuard::holds(self).await
+    }
+
+    async fn hold(&self) -> Option<crate::databases::migrations::PublishHold> {
+        match RunGuard::hold(self).await {
+            Some(held) => Some(Box::new(held)),
+            None => None,
+        }
     }
 }
 
@@ -386,21 +412,14 @@ impl AppService {
             if let Err(e) = repaired.and(told) {
                 tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id, error = %e,
                     "could not repair a release that was cut off; the next round tries again");
+                self.repair_again_when_taken(&run).await;
                 continue;
             }
             match store.end_release_run(tenant, app, Some(run.fence())).await {
                 Ok(true) => done += 1,
                 // Another sweep took the record meanwhile (this one lost its switch), so the last
                 // write of role flags may be this one's, for a version that is not live any more.
-                Ok(false) => {
-                    self.leave_to_the_sweeper(
-                        &app_ctx(tenant, app),
-                        app,
-                        Uuid::now_v7(),
-                        Vec::new(),
-                    )
-                    .await;
-                }
+                Ok(false) => self.repair_again_when_taken(&run).await,
                 Err(e) => tracing::warn!(target: "ruum::apps", %tenant, %app, error = %e,
                     "could not end the record of a repaired release; the next round tries again"),
             }
@@ -421,6 +440,17 @@ impl AppService {
         self.follow_live_secrets(&app_ctx(tenant, app), app, &live.manifest, true)
             .await?;
         self.give_back_live_grants(run).await
+    }
+
+    /// After a repair, whether it passed or not: when another server took the record of `run`
+    /// meanwhile, this repair may have written last, so it asks for one more.
+    async fn repair_again_when_taken(&self, run: &ReleaseRun) {
+        let guard = RunGuard::new(self.deps.store.clone(), run.tenant_id, run.fence());
+        if !guard.holds().await {
+            let ctx = app_ctx(run.tenant_id, run.app_node_id);
+            self.leave_to_the_sweeper(&ctx, run.app_node_id, Uuid::now_v7(), Vec::new())
+                .await;
+        }
     }
 
     /// The end of a release that lost its record while it ran: another server took it over, or the

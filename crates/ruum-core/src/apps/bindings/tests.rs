@@ -3185,7 +3185,7 @@ async fn a_lost_lease_stops_the_stages_of_a_preview() {
 #[tokio::test]
 async fn a_sweep_whose_record_was_taken_asks_for_another_one() {
     /// The other sweep, at the first message.
-    struct Other(Arc<dyn crate::apps::store::AppStore>, Told);
+    struct Other(Arc<dyn crate::apps::store::AppStore>, Told, bool);
     #[async_trait::async_trait]
     impl CutReleaseNotice for Other {
         async fn tell(
@@ -3201,48 +3201,55 @@ async fn a_sweep_whose_record_was_taken_asks_for_another_one() {
             self.0
                 .end_release_run(run.tenant_id, run.app_node_id, fence)
                 .await?;
-            self.1.tell(run, what).await
+            self.1.tell(run, what).await?;
+            if self.2 {
+                return Err(Error::Internal("the issue was not written".into()));
+            }
+            Ok(())
         }
     }
-    let w = world().await;
-    let app = w.app_in(&w.m(), w.projects, "Planner").await;
-    let dep = w
-        .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
-        .await;
-    let live = w.publish(&w.m(), app, dep).await;
-    let rows = w
-        .rows(BindingQuery {
-            principal: Some(app.0),
-            active_only: true,
-            ..Default::default()
-        })
-        .await;
-    w.s.apps
-        .ends()
-        .revoke(&w.m(), &rows, RevokeReason::Dropped)
-        .await
-        .unwrap();
-    let store = w.s.apps.store();
-    let other = Arc::new(Other(store.clone(), Told::default()));
-    w.s.apps.set_cut_release_notice(other.clone());
-    store
-        .begin_release_run(
-            &auto_ctx_of(w.team.id, app),
-            NewReleaseRun {
-                app_node_id: app,
-                deployment_id: live,
-                regrant_live: None,
-                migrations: Vec::new(),
-                targets: RunTargets::default(),
-            },
-        )
-        .await
-        .unwrap();
-    w.s.apps.sweep_previews().await.unwrap();
-    let left = store.release_runs(10).await.unwrap();
-    assert_eq!(left.len(), 1);
-    assert_ne!(left[0].deployment_id, live);
-    w.s.apps.sweep_previews().await.unwrap();
-    assert!(store.release_runs(10).await.unwrap().is_empty());
-    assert_eq!(other.1.0.lock().unwrap().len(), 1);
+    // Also when the first sweep ends with an error.
+    for fails in [false, true] {
+        let w = world().await;
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let dep = w
+            .ready(&w.m(), app, &named_binding("docs", w.docs), w.projects)
+            .await;
+        let live = w.publish(&w.m(), app, dep).await;
+        let rows = w
+            .rows(BindingQuery {
+                principal: Some(app.0),
+                active_only: true,
+                ..Default::default()
+            })
+            .await;
+        w.s.apps
+            .ends()
+            .revoke(&w.m(), &rows, RevokeReason::Dropped)
+            .await
+            .unwrap();
+        let store = w.s.apps.store();
+        let other = Arc::new(Other(store.clone(), Told::default(), fails));
+        w.s.apps.set_cut_release_notice(other.clone());
+        store
+            .begin_release_run(
+                &auto_ctx_of(w.team.id, app),
+                NewReleaseRun {
+                    app_node_id: app,
+                    deployment_id: live,
+                    regrant_live: None,
+                    migrations: Vec::new(),
+                    targets: RunTargets::default(),
+                },
+            )
+            .await
+            .unwrap();
+        w.s.apps.sweep_previews().await.unwrap();
+        let left = store.release_runs(10).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_ne!(left[0].deployment_id, live);
+        w.s.apps.sweep_previews().await.unwrap();
+        assert!(store.release_runs(10).await.unwrap().is_empty());
+        assert_eq!(other.1.0.lock().unwrap().len(), 1);
+    }
 }
