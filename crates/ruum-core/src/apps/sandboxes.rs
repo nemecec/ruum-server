@@ -67,10 +67,19 @@
 //!   margin, so an instance that scaled to zero without anyone seeing it stops counting soon
 //!   after; an instance that still runs never stops counting while requests reach it.
 //!
+//! - **No instance outlives its database password** (card DB-RENEW, [`crate::apps::renewal`]).
+//!   With [`SandboxDirectory::with_renewal`], both places that wake (a request here, and the
+//!   slot's instance of another replica) stop an instance that is too old and start a new one
+//!   instead, and the sweep replaces a running one before its password ends. Only for an app
+//!   with a database binding; while that cannot be read, an old instance is not woken and the
+//!   answer is `starting`. The slot's claim names the old instance, so two replicas that find it
+//!   too old at the same time still make one new instance.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
 
+use crate::apps::renewal::{HoldsPassword, MAX_PER_SWEEP, RenewalAges};
 use crate::apps::rollback::is_app_crash;
 use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{
@@ -404,6 +413,8 @@ enum Flight {
     OverLimit,
     /// The image is gone and the platform rebuilds it (card APP-HEAL).
     Healing,
+    /// Not now: the next request tries again (card DB-RENEW). Answered `starting`.
+    Later,
 }
 
 type SharedFlight = Shared<BoxFuture<'static, Flight>>;
@@ -461,6 +472,8 @@ struct Inner {
     image_lost: Option<ImageLost>,
     /// When an instance that ended by itself is replaced (card SANDBOX-2).
     restarts: RestartPolicy,
+    /// When an instance with a database password is replaced (card DB-RENEW); `None`: never.
+    renewal: Option<(RenewalAges, HoldsPassword)>,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -485,6 +498,7 @@ impl SandboxDirectory {
                 limit: None,
                 image_lost: None,
                 restarts: RestartPolicy::default(),
+                renewal: None,
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -538,6 +552,12 @@ impl SandboxDirectory {
         self.rebuild(|i| i.restarts = policy)
     }
 
+    /// Replaces the instances of apps with a database before their password ends (card
+    /// DB-RENEW, [`crate::apps::renewal`]).
+    pub fn with_renewal(self, ages: RenewalAges, holds: HoldsPassword) -> Self {
+        self.rebuild(|i| i.renewal = Some((ages, holds)))
+    }
+
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
     /// driver's own status of the instance in `tenant`; an instance of another tenant is not
     /// found.
@@ -587,6 +607,8 @@ impl SandboxDirectory {
     /// that a publish or rollback replaced, an expired, superseded or failed preview, an app
     /// that is gone (card I6-13; Kimi I6-13, finding 1); and, with [`Self::with_secret_changes`],
     /// an instance that started before a change of its app's secrets (card W-4). The record decides, as for a request.
+    /// With [`Self::with_renewal`], a running instance whose database password ends soon is
+    /// stopped and a new one starts at once (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep.
     /// The count of stopped instances. It sweeps the keys this process holds (instances it
     /// started or took from the shared slot) and, for each, the live instances whose ID the
     /// slot replaced, and every live instance of a deployment that no longer serves (card
@@ -603,6 +625,7 @@ impl SandboxDirectory {
                 .collect()
         };
         let mut stopped = 0;
+        let mut renewed = 0;
         for (key, id, rev, known_app) in held {
             let (tenant, deployment, env) = key;
             // The version of the slot's running time, read before the runtime is asked: a mark
@@ -637,12 +660,15 @@ impl SandboxDirectory {
                 environment: env,
             };
             let store = &self.inner.store;
+            let mut serves = None;
             let keep = match (
                 store.get_app(tenant, app).await,
                 store.get_deployment(tenant, app, deployment).await,
             ) {
                 (Ok(Some(a)), Ok(Some(d))) => {
-                    d.environment == record_env_of(env) && serving(&a, &d, crate::now())
+                    let keep = d.environment == record_env_of(env) && serving(&a, &d, crate::now());
+                    serves = keep.then_some(d);
+                    keep
                 }
                 (Ok(_), Ok(_)) => false,
                 // A store error decides nothing: the next sweep tries again.
@@ -686,6 +712,17 @@ impl SandboxDirectory {
                 },
                 _ => false,
             };
+            if !stale
+                && renewed < MAX_PER_SWEEP
+                && let Some(row) = &serves
+                && st
+                    .as_ref()
+                    .is_some_and(|s| s.state == InstanceState::Running)
+                && self.inner.renew_running(key, id, row).await
+            {
+                renewed += 1;
+                stopped += 1;
+            }
             if keep && !stale {
                 stopped += self.inner.reconcile(&key, &identity, false).await.0;
                 continue;
@@ -823,7 +860,7 @@ impl SandboxDirectory {
                 Err(_) => UpstreamAnswer::Starting,
                 Ok(Flight::NotRunning) => UpstreamAnswer::NotRunning,
                 Ok(Flight::OverLimit) => UpstreamAnswer::OverLimit,
-                Ok(Flight::Healing) => UpstreamAnswer::Starting,
+                Ok(Flight::Healing | Flight::Later) => UpstreamAnswer::Starting,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
                 Ok(Flight::Status(st)) => match st.state {
                     InstanceState::Running => self.inner.ready(q, &st).await,
@@ -867,6 +904,65 @@ impl Inner {
             tracing::info!(target: "ruum::apps", tenant = %key.0, deployment = %key.1, crash, "a sandbox instance that ended is replaced");
         }
         Ok(go)
+    }
+
+    /// Whether the instance `id` that scaled to zero is too old to be woken, since its database
+    /// password ends (card DB-RENEW). `None`: not known, so it is not woken now.
+    async fn too_old_to_wake(
+        &self,
+        key: &Key,
+        id: InstanceId,
+        row: &DeploymentRow,
+    ) -> Option<bool> {
+        match &self.renewal {
+            Some((ages, holds)) if self.spec.is_some() && ages.wake_due(id, crate::now()) => {
+                holds(key.0, row.app_node_id, key.1, record_env_of(key.2)).await
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Replaces the running instance `id` when its database password ends soon (card DB-RENEW):
+    /// stopped, and a new one starts in the background through the key's flight, so the
+    /// requests of now wait for the same start. False when it is not due, or not stopped (the
+    /// next sweep tries again).
+    async fn renew_running(
+        self: &Arc<Self>,
+        key: Key,
+        id: InstanceId,
+        row: &DeploymentRow,
+    ) -> bool {
+        let Some((ages, holds)) = &self.renewal else {
+            return false;
+        };
+        if self.spec.is_none()
+            || !ages.run_due(id, crate::now())
+            || holds(key.0, row.app_node_id, key.1, record_env_of(key.2)).await != Some(true)
+        {
+            return false;
+        }
+        let (current, epoch) = self.current(&key);
+        // Replaced since the sweep read the map.
+        if current != Some(id) || !self.stop_expiring(key.0, id).await {
+            return false;
+        }
+        let _started = self
+            .clone()
+            .flight(key, epoch, Action::Start(Some(id)), row);
+        true
+    }
+
+    /// Stops an instance whose database password ends (card DB-RENEW). False when the stop
+    /// failed.
+    async fn stop_expiring(&self, tenant: TenantId, id: InstanceId) -> bool {
+        tracing::info!(target: "ruum::apps", %tenant, "an instance is replaced before its database password ends");
+        match self.driver.stop(tenant, id).await {
+            Ok(()) | Err(RuntimeError::NotFound { .. }) => true,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop an instance whose database password ends");
+                false
+            }
+        }
     }
 
     /// Stops the live instances of the key's deployment that the shared slot replaced (card
@@ -1257,6 +1353,15 @@ impl Inner {
         row: &DeploymentRow,
     ) -> (Flight, Option<(InstanceId, Option<i64>)>) {
         let tenant = key.0;
+        if let Action::Wake(id) = action {
+            match self.too_old_to_wake(&key, id, row).await {
+                Some(false) => {}
+                Some(true) if self.stop_expiring(tenant, id).await => {
+                    return self.acquire(key, Some(id), row).await;
+                }
+                _ => return (Flight::Later, None),
+            }
+        }
         // A start is admitted in `acquire`, only when it really starts or wakes an instance:
         // a request to an instance that runs (also one this process does not know) is never
         // refused (Kimi review of LIM-1).
@@ -1413,6 +1518,12 @@ impl Inner {
         Some(match st.state {
             InstanceState::Stopped => return None,
             InstanceState::ScaledToZero => {
+                match self.too_old_to_wake(&key, id, row).await {
+                    Some(false) => {}
+                    // Stopped, so the slot may replace it.
+                    Some(true) if self.stop_expiring(tenant, id).await => return None,
+                    _ => return Some((Flight::Later, None)),
+                }
                 // A wake needs a place under the workspace limit (card LIM-1), asked right
                 // before it (never kept from an earlier try).
                 if let Err(refused) = self.admit(&key).await {
@@ -3619,6 +3730,185 @@ mod tests {
         ];
         let r = Replicas::new(stores, t, u, n).await;
         workspace_limit_across_replicas(r).await;
+    }
+
+    /// What the directory hears about the database of an app (card DB-RENEW).
+    type Holds = Arc<Mutex<Option<bool>>>;
+
+    /// Card DB-RENEW: an instance with a database password is not woken once it is too old, on
+    /// either path that wakes (the replica that knows it, and one that finds it in the shared
+    /// slot), and a running one is replaced by the sweep. Two replicas make one replacement. An
+    /// instance without a database is woken and left alone; an unknown answer changes nothing.
+    async fn an_old_instance_is_replaced_across_replicas(r: Replicas) {
+        let old = Duration::from_millis(1500);
+        let holds: Holds = Arc::new(Mutex::new(Some(true)));
+        let replica = |n: usize, idle: Option<Duration>| {
+            let holds = holds.clone();
+            r.replica(n, idle).with_renewal(
+                RenewalAges {
+                    wake: old,
+                    spread: Duration::ZERO,
+                },
+                Arc::new(move |_, _, _, _| {
+                    let now = *holds.lock().unwrap();
+                    Box::pin(async move { now })
+                }),
+            )
+        };
+        let asleep = async |id: InstanceId| {
+            for _ in 0..500 {
+                let st = r.driver.status(r.tenant, id).await.unwrap().state;
+                if st == InstanceState::ScaledToZero {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the instance never slept");
+        };
+        let state = async |id: InstanceId| r.driver.status(r.tenant, id).await.unwrap().state;
+        let wakes = || r.driver.wakes.load(Ordering::SeqCst);
+        let idle = Some(Duration::from_millis(100));
+
+        // 1. Asleep. A young one is woken.
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        let (d1, d2) = (replica(0, idle), replica(1, idle));
+        let (starts, woken) = (r.starts(), wakes());
+        let first = d1.upstream(&q).await.unwrap();
+        let id = d1.instance_of(&q).unwrap();
+        assert_eq!(first, ready_url(id));
+        asleep(id).await;
+        assert_eq!(d1.upstream(&q).await.unwrap(), ready_url(id));
+        assert_eq!((r.starts(), wakes()), (starts + 1, woken + 1));
+        asleep(id).await;
+        tokio::time::sleep(old).await;
+        // Whether it has a database is not known: it stays as it is, on both paths.
+        *holds.lock().unwrap() = None;
+        for d in [&d1, &d2] {
+            assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        }
+        assert_eq!(state(id).await, InstanceState::ScaledToZero);
+        // No database: woken, whatever its age, on both paths.
+        *holds.lock().unwrap() = Some(false);
+        assert_eq!(d1.upstream(&q).await.unwrap(), ready_url(id));
+        asleep(id).await;
+        assert_eq!(d2.upstream(&q).await.unwrap(), ready_url(id));
+        assert_eq!((r.starts(), wakes()), (starts + 1, woken + 3));
+        asleep(id).await;
+        // A stop that fails: not woken either.
+        *holds.lock().unwrap() = Some(true);
+        *r.driver.failing_stop.lock().unwrap() = Some(id);
+        assert_eq!(d1.upstream(&q).await.unwrap(), UpstreamAnswer::Starting);
+        *r.driver.failing_stop.lock().unwrap() = None;
+        // Too old, asked on both replicas at once.
+        let (a, b) = tokio::join!(d1.upstream(&q), d2.upstream(&q));
+        let new = d1.instance_of(&q).unwrap();
+        assert_ne!(new, id);
+        assert_eq!((a.unwrap(), b.unwrap()), (ready_url(new), ready_url(new)));
+        assert_eq!(r.starts(), starts + 2);
+        assert_eq!(state(id).await, InstanceState::Stopped);
+        // The path of the shared slot alone: a replica that never saw the app.
+        asleep(new).await;
+        tokio::time::sleep(old).await;
+        let d3 = replica(1, idle);
+        let answer = d3.upstream(&q).await.unwrap();
+        let third = d3.instance_of(&q).unwrap();
+        assert_ne!(third, new);
+        assert_eq!(answer, ready_url(third));
+        assert_eq!(r.starts(), starts + 3);
+        assert_eq!(state(new).await, InstanceState::Stopped);
+
+        // 2. Running, held by two replicas.
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        let (d1, d2) = (replica(0, None), replica(1, None));
+        d1.upstream(&q).await.unwrap();
+        let id = d1.instance_of(&q).unwrap();
+        assert_eq!(d2.upstream(&q).await.unwrap(), ready_url(id));
+        let starts = r.starts();
+        assert_eq!(d1.sweep().await, 0, "young");
+        tokio::time::sleep(old).await;
+        for unknown in [None, Some(false)] {
+            *holds.lock().unwrap() = unknown;
+            assert_eq!((d1.sweep().await, d2.sweep().await), (0, 0), "{unknown:?}");
+        }
+        *holds.lock().unwrap() = Some(true);
+        *r.driver.failing_stop.lock().unwrap() = Some(id);
+        assert_eq!(d1.sweep().await, 0);
+        assert_eq!(
+            d1.upstream(&q).await.unwrap(),
+            ready_url(id),
+            "it still runs"
+        );
+        *r.driver.failing_stop.lock().unwrap() = None;
+        tokio::join!(d1.sweep(), d2.sweep());
+        // It starts without a request, once.
+        let mut new = id;
+        for _ in 0..200 {
+            if let [now] = r.running(&row).await[..]
+                && now != id
+            {
+                new = now;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(new, id, "no new instance without a request");
+        assert_eq!(state(id).await, InstanceState::Stopped);
+        for d in [&d1, &d2] {
+            assert_eq!(d.upstream(&q).await.unwrap(), ready_url(new));
+            assert_eq!(d.sweep().await, 0, "the new one is young");
+        }
+        assert_eq!(r.starts(), starts + 1);
+    }
+
+    #[tokio::test]
+    async fn an_old_instance_is_replaced_in_memory() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        an_old_instance_is_replaced_across_replicas(r).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_old_instance_is_replaced_in_postgres(pool: sqlx::PgPool) {
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::apps::store::postgres::PgAppStore;
+        let second = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let stores: Vec<Arc<dyn AppStore>> = vec![
+            Arc::new(PgAppStore::new(pool.clone())),
+            Arc::new(PgAppStore::new(second)),
+        ];
+        let r = Replicas::new(stores, t, u, n).await;
+        an_old_instance_is_replaced_across_replicas(r).await;
+    }
+
+    /// Card DB-RENEW: when all of them are due at once, a sweep replaces a few.
+    #[tokio::test]
+    async fn one_sweep_replaces_a_bounded_number() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        let ages = RenewalAges {
+            wake: Duration::from_secs(2),
+            spread: Duration::ZERO,
+        };
+        let d = r
+            .replica(0, None)
+            .with_renewal(ages, Arc::new(|_, _, _, _| Box::pin(async { Some(true) })));
+        for _ in 0..MAX_PER_SWEEP + 2 {
+            let row = r.row().await;
+            d.upstream(&query(&row, AppEnv::Preview)).await.unwrap();
+        }
+        tokio::time::sleep(ages.wake).await;
+        assert_eq!(d.sweep().await, MAX_PER_SWEEP);
+        assert_eq!(d.sweep().await, 2);
     }
 
     #[tokio::test]

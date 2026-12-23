@@ -37,6 +37,21 @@
 //! server's statement log cannot hold it either. The password lives only in the returned
 //! [`AppCredentials`] (whose `Debug` and `Display` hide it).
 //!
+//! **Two roles of one binding (card DB-RENEW).** Postgres keeps one password per role, so a new
+//! password for the version of an app that starts would take the database away from the version
+//! that still ends. So [`credentials`] knows the *holder* of a password (the deployment): the
+//! same holder gets a new password on its own role; another holder gets the role whose password
+//! is not in use, or a second role of the same binding, made when it is first needed. With both
+//! in use the one issued longer ago is taken, so the version before the newest one keeps its
+//! own. The second role is a row of the engine's list like the first, with the same kind,
+//! binding, grants, settings and end; its name comes from the name of the first
+//! ([`second_name`]), and [`list`] shows one role per binding. The holder and the time of issue
+//! are in the role's comment, which only `ruum_dbhost` can write ([`role_comment`]).
+//! [`end_older`] shortens the life of the other password once the new version is the live one,
+//! and the repair ends the sessions that outlive it. The second role is not counted in the
+//! budget (it is there for the short time of a release): for that time a binding can hold twice
+//! its connection limit, and the budget leaves half of the cluster free (provisional).
+//!
 //! **The engine's list.** The app roles are rows of `ruum_meta.roles` with a binding. The meta
 //! data of a database ([`super::Meta`]) holds the seven roles of step 2 only; the app roles are
 //! read fresh for each use. A role is recorded before it is made, so a crash leaves a row
@@ -227,15 +242,61 @@ pub(crate) fn tenant_tag(tenant: Uuid) -> String {
     format!("{TENANT_TAG}{}", &hex[..16])
 }
 
-/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`]).
+/// The part of a role's comment that says it is the second role of its binding.
+const SECOND: &str = " second";
+
+/// The text before the holder in a role's comment.
+const HOLDER: &str = " for ";
+
+/// The comment of an app role: the tag of its tenant, whether it is the second role of its
+/// binding, and who holds its password since when ([`holder_tag`], microseconds of the
+/// cluster's clock). Every role of the cluster can read it, so it holds no ID.
+fn role_comment(tag: &str, second: bool, hold: Option<(&str, i64)>) -> String {
+    let second = if second { SECOND } else { "" };
+    match hold {
+        Some((holder, issued)) => format!("{tag}{second}{HOLDER}{holder} {issued}"),
+        None => format!("{tag}{second}"),
+    }
+}
+
+/// The neutral tag of the holder of a password (a hash, as [`tenant_tag`]).
+fn holder_tag(holder: Uuid) -> String {
+    let digest = Sha256::digest(format!("ruum holder {holder}").as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// The holder and the time of issue in a role's comment.
+fn hold_of(comment: &str) -> Option<(String, i64)> {
+    let (_, hold) = comment.split_once(HOLDER)?;
+    let (holder, issued) = hold.split_once(' ')?;
+    Some((holder.to_string(), issued.parse().ok()?))
+}
+
+/// The name of the second role of the binding whose first role is `first`.
+pub(crate) fn second_name(first: &str) -> String {
+    let digest = Sha256::digest(format!("ruum second role of {first}").as_bytes());
+    format!("r_{}", hex::encode(&digest[..8]))
+}
+
+/// Whether `row` is the second role of a binding: its first role is in `rows` too.
+fn is_second(row: &AppRow, rows: &[AppRow]) -> bool {
+    rows.iter().any(|r| {
+        r.kind == row.kind && r.binding == row.binding && second_name(&r.role_name) == row.role_name
+    })
+}
+
+/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`]),
+/// without the second roles.
 async fn tenant_used(conn: &mut PgConnection, tag: &str) -> Result<i64, EngineError> {
     let row = sqlx::query(
         "select coalesce(sum(rolconnlimit), 0)::int8 from pg_catalog.pg_roles
           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
-            and pg_catalog.shobj_description(oid, 'pg_authid') = $1",
+            and pg_catalog.split_part(
+                  pg_catalog.shobj_description(oid, 'pg_authid'), $2, 1) = $1",
     )
     .persistent(false)
     .bind(tag)
+    .bind(HOLDER)
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| internal("read the tenant's share of the app budget", e))?;
@@ -252,14 +313,17 @@ fn tenant_share(engine: &PostgresEngine, budget: i64) -> i64 {
         .unwrap_or(budget / 10)
 }
 
-/// The sum of the connection limits of every app role of the cluster, and the budget.
+/// The sum of the connection limits of every app role of the cluster (without the second
+/// roles), and the budget.
 async fn budget(
     engine: &PostgresEngine,
     conn: &mut PgConnection,
 ) -> Result<(i64, i64), EngineError> {
     let row = sqlx::query(
         "select coalesce((select sum(rolconnlimit) from pg_catalog.pg_roles
-                           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0), 0)::int8,
+                           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
+                             and coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), '')
+                                 !~ '^ruum: app of [0-9a-f]{16} second'), 0)::int8,
                 (select setting::int8 from pg_catalog.pg_settings where name = 'max_connections')",
     )
     .persistent(false)
@@ -281,13 +345,14 @@ async fn budget(
 /// its database are suspended (`login` false: the database is in the trash), the role is made,
 /// or made again, `NOLOGIN`. A new role must fit the cluster's app budget and the share of
 /// `tenant` (the tenant of the database's `ruum_meta.ident`; backlog D5-10); its comment names
-/// the tenant by [`tenant_tag`].
+/// the tenant by [`tenant_tag`]. The second role of a binding (`second`) takes no part of either.
 async fn make_cluster_role(
     engine: &PostgresEngine,
     database: &str,
     name: &str,
     login: bool,
     tenant: Uuid,
+    second: bool,
 ) -> Result<(), EngineError> {
     let mut admin = engine.admin().await?;
     let result = async {
@@ -309,25 +374,27 @@ async fn make_cluster_role(
         if !exists {
             let limit = i64::from(engine.config.app_connection_limit);
             let (used, budget) = budget(engine, &mut admin).await?;
-            if used + limit > budget {
-                return Err(EngineError::PermissionDenied(
-                    "app_connection_budget".to_string(),
-                ));
-            }
             // The tenant's share of the budget (backlog D5-10): one tenant never takes the
             // room of all the others. Checked under the same lock as the budget.
             let tag = tenant_tag(tenant);
-            if tenant_used(&mut admin, &tag).await? + limit > tenant_share(engine, budget) {
-                return Err(EngineError::PermissionDenied(
-                    "app_connection_budget".to_string(),
-                ));
+            if !second {
+                if used + limit > budget {
+                    return Err(EngineError::PermissionDenied(
+                        "app_connection_budget".to_string(),
+                    ));
+                }
+                if tenant_used(&mut admin, &tag).await? + limit > tenant_share(engine, budget) {
+                    return Err(EngineError::PermissionDenied(
+                        "app_connection_budget".to_string(),
+                    ));
+                }
             }
             let role = ident(name);
             let mut sql = format!(
                 "create role {role} login noinherit nosuperuser nocreatedb nocreaterole \
                    noreplication nobypassrls connection limit {limit} password null;\n\
                  comment on role {role} is {};\n",
-                literal(&tag)
+                literal(&role_comment(&tag, second, None))
             );
             if !login {
                 sql.push_str(&format!("alter role {role} nologin;\n"));
@@ -633,10 +700,11 @@ async fn create_locked(
     let mut conn = engine.dbhost(&state.name).await?;
     let result = async {
         let rows = read_rows(&mut conn).await?;
-        let row = match rows
-            .into_iter()
-            .find(|r| r.kind == kind && r.binding == binding)
-        {
+        let first = first_of(&rows, kind, binding);
+        if let Some(first) = &first {
+            tidy_second(engine, &mut conn, &rows, first).await?;
+        }
+        let row = match first {
             Some(row) => row,
             None => {
                 // The row first: a crash leaves a row without a role, made on the next call.
@@ -660,7 +728,8 @@ async fn create_locked(
         };
         let login = !access_suspended(&mut conn).await?;
         let tenant = ident_tenant(&mut conn, db).await?;
-        if let Err(e) = make_cluster_role(engine, &state.name, &row.role_name, login, tenant).await
+        if let Err(e) =
+            make_cluster_role(engine, &state.name, &row.role_name, login, tenant, false).await
         {
             // Over the budget: no role and no row.
             if matches!(&e, EngineError::PermissionDenied(_)) {
@@ -715,8 +784,9 @@ pub(crate) async fn list(
     let mut conn = engine.dbhost(&state.name).await?;
     let rows = read_rows(&mut conn).await;
     let _ = conn.close().await;
+    let rows = rows?;
     let mut out = Vec::new();
-    for row in rows? {
+    for row in rows.iter().filter(|r| !is_second(r, &rows)).cloned() {
         let suspended = !can_login(engine, &row.role_name).await?.unwrap_or(false);
         out.push(AppRole {
             database: db.clone(),
@@ -729,19 +799,113 @@ pub(crate) async fn list(
     Ok(out)
 }
 
-/// The row of an app role reference.
-async fn find(
+/// The first role of a binding in `rows`.
+fn first_of(rows: &[AppRow], kind: RoleKind, binding: Uuid) -> Option<AppRow> {
+    rows.iter()
+        .find(|r| r.kind == kind && r.binding == binding && !is_second(r, rows))
+        .cloned()
+}
+
+/// The rows of an app role reference: the first role of the binding, then the second one.
+async fn find_all(
     engine: &PostgresEngine,
     state: &DbState,
     role: &RoleRef,
-) -> Result<Option<AppRow>, EngineError> {
+) -> Result<Vec<AppRow>, EngineError> {
     let (kind, binding) = require_app(role)?;
     let mut conn = engine.dbhost(&state.name).await?;
     let rows = read_rows(&mut conn).await;
     let _ = conn.close().await;
-    Ok(rows?
+    let mut rows = rows?;
+    rows.retain(|r| r.kind == kind && r.binding == binding);
+    let second: Vec<bool> = rows.iter().map(|r| is_second(r, &rows)).collect();
+    let (first, others): (Vec<_>, Vec<_>) = rows.into_iter().zip(second).partition(|(_, s)| !s);
+    Ok(first.into_iter().chain(others).map(|(r, _)| r).collect())
+}
+
+/// What the cluster says about an app role: its comment, and whether its password still works
+/// (by the cluster's clock).
+struct RoleState {
+    name: String,
+    comment: String,
+    in_use: bool,
+}
+
+impl RoleState {
+    fn hold(&self) -> Option<(String, i64)> {
+        hold_of(&self.comment)
+    }
+
+    /// When its password was issued; 0 when the comment does not say (a role of a release
+    /// before the holders).
+    fn issued(&self) -> i64 {
+        self.hold().map_or(0, |h| h.1)
+    }
+}
+
+/// The states of the roles `names` that exist, in the order of `names`.
+async fn role_states(
+    engine: &PostgresEngine,
+    names: &[String],
+) -> Result<Vec<RoleState>, EngineError> {
+    let mut admin = engine.admin().await?;
+    let rows = sqlx::query(
+        "select rolname::text, coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), ''),
+                coalesce(rolvaliduntil > pg_catalog.clock_timestamp(), false)
+           from pg_catalog.pg_roles where rolname = any($1::text[])
+          order by pg_catalog.array_position($1::text[], rolname::text)",
+    )
+    .persistent(false)
+    .bind(names)
+    .fetch_all(&mut *admin)
+    .await
+    .map_err(|e| internal("read who holds the app roles", e))?;
+    Ok(rows
         .into_iter()
-        .find(|r| r.kind == kind && r.binding == binding))
+        .map(|r| RoleState {
+            name: r.get(0),
+            comment: r.get(1),
+            in_use: r.get(2),
+        })
+        .collect())
+}
+
+/// Keeps the second role of a binding in order (part of `create_app_role`, so of every
+/// repair): a row whose role was never made (a crash in between) goes; when the password of
+/// one of the two roles has ended and the other's works, the sessions that the old version
+/// left on the ended one end too.
+async fn tidy_second(
+    engine: &PostgresEngine,
+    conn: &mut PgConnection,
+    rows: &[AppRow],
+    first: &AppRow,
+) -> Result<(), EngineError> {
+    let second = second_name(&first.role_name);
+    if !rows.iter().any(|r| r.role_name == second) {
+        return Ok(());
+    }
+    if can_login(engine, &second).await?.is_none() {
+        sqlx::query("delete from ruum_meta.roles where role_name = $1 and binding is not null")
+            .persistent(false)
+            .bind(&second)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| internal("forget a second role that was not made", e))?;
+        return Ok(());
+    }
+    let states = role_states(engine, &[first.role_name.clone(), second]).await?;
+    if !states.iter().any(|s| s.in_use) {
+        return Ok(());
+    }
+    for ended in states.iter().filter(|s| !s.in_use) {
+        let name = std::slice::from_ref(&ended.name);
+        if live_sessions(engine, name, None).await? > 0
+            && let Err(e) = end_sessions(engine, name, None).await
+        {
+            tracing::warn!(error = %e, "the sessions of an ended app password did not end; the next repair tries again");
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------- passwords
@@ -811,18 +975,155 @@ fn scram_verifier(password: &str) -> Result<String, EngineError> {
     ))
 }
 
-/// `app_credentials`, under the database's lifecycle lock (Kimi run 17 B-1d, third re-check):
+/// `valid until` of a password that works for `valid_for` from now, and its SQL text.
+fn until(valid_for: Duration) -> Result<(OffsetDateTime, String), EngineError> {
+    let at = time::Duration::try_from(valid_for.max(Duration::from_secs(1)))
+        .ok()
+        .and_then(|d| OffsetDateTime::now_utc().checked_add(d))
+        .ok_or_else(|| EngineError::InvalidRole("the password lifetime is too long".to_string()))?;
+    let text = at
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6]+00"
+        ))
+        .map_err(|e| EngineError::Internal(e.to_string()))?;
+    Ok((at, text))
+}
+
+/// The role that a new password of `holder` goes on (see "Two roles of one binding" in the
+/// module docs); the second role is made when it is needed. `rows` are the rows of the
+/// binding, the first role first. The caller holds the lifecycle lock and `state.ops`.
+async fn role_for(
+    engine: &PostgresEngine,
+    state: &DbState,
+    db: &DatabaseRef,
+    rows: &[AppRow],
+    holder: Uuid,
+) -> Result<AppRow, EngineError> {
+    let first = &rows[0];
+    let names: Vec<String> = rows.iter().map(|r| r.role_name.clone()).collect();
+    let states = role_states(engine, &names).await?;
+    let tag = holder_tag(holder);
+    let row = |s: &RoleState| rows.iter().find(|r| r.role_name == s.name).cloned();
+    let own = states
+        .iter()
+        .filter(|s| s.hold().is_some_and(|(h, _)| h == tag))
+        .max_by_key(|s| s.issued());
+    let free = || states.iter().find(|s| !s.in_use);
+    if let Some(found) = own.or_else(free).and_then(row) {
+        return Ok(found);
+    }
+    if states.len() > 1 {
+        // Both in use by others: the newest one belongs to the version that runs now.
+        return states
+            .iter()
+            .min_by_key(|s| s.issued())
+            .and_then(row)
+            .ok_or_else(|| EngineError::Internal("no app role to give a password".to_string()));
+    }
+    let second = AppRow {
+        role_name: second_name(&first.role_name),
+        ..first.clone()
+    };
+    let mut conn = engine.dbhost(&state.name).await?;
+    let result = async {
+        // The row first, as for the first role.
+        if !names.contains(&second.role_name) {
+            sqlx::query(
+                "insert into ruum_meta.roles (kind, binding, role_name) values ($1, $2, $3)",
+            )
+            .persistent(false)
+            .bind(second.kind.as_str())
+            .bind(second.binding)
+            .bind(&second.role_name)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| internal("record the second app role", e))?;
+        }
+        let tenant = ident_tenant(&mut conn, db).await?;
+        make_cluster_role(engine, &state.name, &second.role_name, true, tenant, true).await?;
+        grant(engine, state, &mut conn, std::slice::from_ref(&second)).await
+    }
+    .await;
+    let _ = conn.close().await;
+    result.map(|()| second)
+}
+
+/// `end_older_app_credentials`: passwords of the binding that were issued to others before the
+/// one of `holder` work for `keep_for` at most from now. One issued after it (a newer release)
+/// is not touched, and without a password of `holder` nothing changes.
+pub(crate) async fn end_older(
+    engine: &PostgresEngine,
+    role: &RoleRef,
+    holder: Uuid,
+    keep_for: Duration,
+) -> Result<(), EngineError> {
+    require_app(role)?;
+    let state = engine.resolve(role.database()).await?;
+    let lock = lifecycle_lock(engine, &state.name).await?;
+    let r = async {
+        let _ops = state.ops.lock().await;
+        let names: Vec<String> = find_all(engine, &state, role)
+            .await?
+            .into_iter()
+            .map(|r| r.role_name)
+            .collect();
+        let states = role_states(engine, &names).await?;
+        let tag = holder_tag(holder);
+        let Some(own) = states
+            .iter()
+            .filter(|s| s.hold().is_some_and(|(h, _)| h == tag))
+            .map(RoleState::issued)
+            .max()
+        else {
+            return Ok(());
+        };
+        let (_, until) = until(keep_for)?;
+        for old in states.iter().filter(|s| s.in_use && s.issued() < own) {
+            let mut admin = engine.admin().await?;
+            let longer: bool = sqlx::query(
+                "select coalesce(rolvaliduntil > $2::text::timestamptz, true)
+                   from pg_catalog.pg_roles where rolname = $1",
+            )
+            .persistent(false)
+            .bind(&old.name)
+            .bind(&until)
+            .fetch_one(&mut *admin)
+            .await
+            .map_err(|e| internal("read the end of an app password", e))?
+            .get(0);
+            if longer {
+                run(
+                    &mut admin,
+                    "end the password of an older version of an app",
+                    format!(
+                        "alter role {} valid until {}",
+                        ident(&old.name),
+                        literal(&until)
+                    ),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    unlock(lock).await;
+    r
+}
+
+/// `app_credentials` and `app_credentials_for`, under the database's lifecycle lock (Kimi run 17 B-1d, third re-check):
 /// a password is never set on a role that another replica's `drop_app_role` is dropping, or
 /// that another replica's `create_app_role` made again from a stale read of the list.
 pub(crate) async fn credentials(
     engine: &PostgresEngine,
     role: &RoleRef,
+    holder: Option<Uuid>,
     valid_for: Duration,
 ) -> Result<AppCredentials, EngineError> {
     require_app(role)?;
     let state = engine.resolve(role.database()).await?;
     let lock = lifecycle_lock(engine, &state.name).await?;
-    let r = credentials_locked(engine, state, role, valid_for).await;
+    let r = credentials_locked(engine, state, role, holder, valid_for).await;
     unlock(lock).await;
     r
 }
@@ -831,17 +1132,25 @@ async fn credentials_locked(
     engine: &PostgresEngine,
     state: Arc<DbState>,
     role: &RoleRef,
+    holder: Option<Uuid>,
     valid_for: Duration,
 ) -> Result<AppCredentials, EngineError> {
     let _gate = engine.enter(&state).await?;
     let _ops = state.ops.lock().await;
-    let row = find(engine, &state, role)
-        .await?
+    let rows = find_all(engine, &state, role).await?;
+    let first = rows
+        .first()
         .ok_or_else(|| EngineError::InvalidRole("no such app role".to_string()))?;
     // The database is in the trash: no password, whatever the role's own state.
-    let suspended = {
+    let (suspended, tenant) = {
         let mut conn = engine.dbhost(&state.name).await?;
-        let r = access_suspended(&mut conn).await;
+        let r = async {
+            Ok::<_, EngineError>((
+                access_suspended(&mut conn).await?,
+                ident_tenant(&mut conn, role.database()).await?,
+            ))
+        }
+        .await;
         let _ = conn.close().await;
         r?
     };
@@ -850,6 +1159,13 @@ async fn credentials_locked(
             "app_role_suspended".to_string(),
         ));
     }
+    if can_login(engine, &first.role_name).await?.is_none() {
+        return Err(EngineError::InvalidRole("no such app role".to_string()));
+    }
+    let row = match holder {
+        Some(h) => role_for(engine, &state, role.database(), &rows, h).await?,
+        None => first.clone(),
+    };
     match can_login(engine, &row.role_name).await? {
         None => return Err(EngineError::InvalidRole("no such app role".to_string())),
         Some(false) => {
@@ -861,15 +1177,7 @@ async fn credentials_locked(
     }
     let password = new_password()?;
     let verifier = scram_verifier(&password)?;
-    let valid_until = time::Duration::try_from(valid_for.max(Duration::from_secs(1)))
-        .ok()
-        .and_then(|d| OffsetDateTime::now_utc().checked_add(d))
-        .ok_or_else(|| EngineError::InvalidRole("the password lifetime is too long".to_string()))?;
-    let until = valid_until
-        .format(&time::macros::format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6]+00"
-        ))
-        .map_err(|e| EngineError::Internal(e.to_string()))?;
+    let (valid_until, until) = until(valid_for)?;
     let name = ident(&row.role_name);
     let mut admin = engine.admin().await?;
     let mut sql = format!(
@@ -887,6 +1195,29 @@ async fn credentials_locked(
         ));
     }
     sql.push_str(&settings);
+    // Who holds the password since when; the mark of a `drop_database` stays.
+    let state_now = sqlx::query(
+        "select coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), ''),
+                (extract(epoch from pg_catalog.clock_timestamp()) * 1000000)::int8
+           from pg_catalog.pg_roles where rolname = $1",
+    )
+    .persistent(false)
+    .bind(&row.role_name)
+    .fetch_one(&mut *admin)
+    .await
+    .map_err(|e| internal("read the comment of an app role", e))?;
+    if !state_now.get::<String, _>(0).starts_with(DROPPED_WITH) {
+        let holder = holder.map(holder_tag);
+        let comment = role_comment(
+            &tenant_tag(tenant),
+            row.role_name != first.role_name,
+            holder.as_deref().map(|h| (h, state_now.get(1))),
+        );
+        sql.push_str(&format!(
+            "comment on role {name} is {};\n",
+            literal(&comment)
+        ));
+    }
     sql.push_str(&format!(
         "alter role {name} password {pw} valid until {until};\ncommit;",
         pw = literal(&verifier),
@@ -1034,10 +1365,13 @@ pub(crate) async fn set_login(
     require_app(role)?;
     let state = engine.resolve(role.database()).await?;
     let _ops = state.ops.lock().await;
-    let Some(row) = find(engine, &state, role).await? else {
-        return Ok(());
-    };
-    if can_login(engine, &row.role_name).await?.is_none() {
+    let mut names = Vec::new();
+    for row in find_all(engine, &state, role).await? {
+        if can_login(engine, &row.role_name).await?.is_some() {
+            names.push(row.role_name);
+        }
+    }
+    if names.is_empty() {
         return Ok(());
     }
     if login {
@@ -1050,20 +1384,21 @@ pub(crate) async fn set_login(
             ));
         }
     }
+    let sql: String = names
+        .iter()
+        .map(|n| {
+            format!(
+                "alter role {} {};\n",
+                ident(n),
+                if login { "login" } else { "nologin" }
+            )
+        })
+        .collect();
     let mut admin = engine.admin().await?;
-    run(
-        &mut admin,
-        "suspend or resume the app role",
-        format!(
-            "alter role {} {}",
-            ident(&row.role_name),
-            if login { "login" } else { "nologin" }
-        ),
-    )
-    .await?;
+    run(&mut admin, "suspend or resume the app role", sql).await?;
     drop(admin);
     if !login {
-        end_sessions(engine, std::slice::from_ref(&row.role_name), None).await?;
+        end_sessions(engine, &names, None).await?;
     }
     Ok(())
 }
@@ -1262,10 +1597,20 @@ async fn drop_role_locked(
 ) -> Result<(), EngineError> {
     let _gate = engine.enter(&state).await?;
     let _ops = state.ops.lock().await;
-    let Some(row) = find(engine, &state, role).await? else {
-        return Ok(());
-    };
-    let name = row.role_name.clone();
+    // The second role of the binding first: the first one names it.
+    for row in find_all(engine, &state, role).await?.into_iter().rev() {
+        drop_one(engine, &state, row.role_name).await?;
+    }
+    Ok(())
+}
+
+/// Drops one app role of the database and its row (the caller holds the locks of
+/// [`drop_role_locked`]).
+async fn drop_one(
+    engine: &PostgresEngine,
+    state: &DbState,
+    name: String,
+) -> Result<(), EngineError> {
     if can_login(engine, &name).await?.is_some() {
         let mut admin = engine.admin().await?;
         run(
@@ -1309,7 +1654,7 @@ async fn drop_role_locked(
             let points = restore_points(engine, &state.name).await?;
             for other in dependent_databases(engine, &name, &state.name).await? {
                 if points.iter().any(|(_, _, s)| *s == other) {
-                    strip_snapshot(engine, &state, &other, &name).await?;
+                    strip_snapshot(engine, state, &other, &name).await?;
                 } else {
                     strip_elsewhere(engine, &other, &name).await?;
                 }
@@ -1790,6 +2135,27 @@ mod tests {
             )),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn the_comment_of_a_role_says_who_holds_its_password() {
+        let tag = tenant_tag(Uuid::nil());
+        let holder = holder_tag(Uuid::now_v7());
+        assert_eq!(role_comment(&tag, false, None), tag);
+        for second in [false, true] {
+            let c = role_comment(&tag, second, Some((&holder, 42)));
+            assert_eq!(hold_of(&c), Some((holder.clone(), 42)), "{c}");
+            // The parts that the sums of the budget read.
+            let base = c.split(HOLDER).next().unwrap();
+            assert_eq!(base == tag, !second, "{c}");
+            assert_eq!(base.ends_with(SECOND), second, "{c}");
+        }
+        assert_eq!(hold_of(&tag), None);
+        assert_eq!(hold_of(&format!("{DROPPED_WITH}d_0011")), None);
+        let first = neutral_name("r_");
+        let second = second_name(&first);
+        assert!(second.len() == 18 && second.starts_with("r_"), "{second}");
+        assert_ne!(second_name(&second), first);
     }
 
     #[test]

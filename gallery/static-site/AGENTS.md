@@ -40,6 +40,14 @@ safe.
   and no sign-in code.
 - The database comes through the binding `db` (`RUUM_BINDING_DB`, a connection URL with a
   short-lived role). There is never a database password in the archive.
+- Read that URL once, at the start: it does not change while the app runs. Its password lives for a
+  day, and Ruum starts a busy app again about once a day before the password ends. So keep nothing in
+  memory that must survive a restart, and let a WebSocket client connect again after a close. After
+  a publish the old and the new version can run at the same time for a short time, each with its own
+  password and its own role: do not write the role name of the URL into a migration, a grant or a
+  policy.
+- Give the connection pool an error handler (`pool.on("error", ...)` with `pg`): a connection that
+  ends while it is idle must not stop the app.
 - If the app needs a key of another service, declare it under `secrets` in `app.yaml`; a person
   with `manage` enters the value in Ruum.
 

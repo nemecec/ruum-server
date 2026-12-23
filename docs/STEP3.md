@@ -783,6 +783,30 @@ sandbox directory restarts an app. The state is in the shared slot (`sandbox_slo
 - The slot keeps the last crashed instance, so the automatic rollback counts a crash that was
   replaced before the watcher looked.
 
+**The database password of an instance (card DB-RENEW; the numbers are provisional).** An instance
+gets its database password in its environment at its start, and a wake keeps the values of the start.
+A password lives 24 hours. So the sandbox directory replaces an instance of an app that has a database
+binding (`apps/renewal.rs`); its age is the time in its ID:
+
+- **Asleep and 20 hours old or older:** a request does not wake it. It is stopped and a new one starts.
+  This holds for both places that wake (the instance a replica knows, and the one it finds in the
+  shared slot). When the bindings cannot be read, nothing is woken and the answer is `starting`.
+- **Running:** the sweep replaces it at an age between 20 and 23 hours. The age is fixed for each
+  instance, so apps that started together are not all replaced together; at most 10 in one sweep of one
+  replica. The old instance stops first (its requests have the stop time to end), then the new one starts
+  at once; the gateway holds new requests meanwhile. Open WebSockets close, and clients connect again.
+- The claim of the slot names the old instance, so several replicas make one new instance.
+- An app without a database binding is never replaced for this reason.
+
+**Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
+to a deployment, and a binding has a second role that is made when a new version starts while the
+password of the old one still works. The start of the new version leaves the old one its password; when
+the new version is live and has its own, the old one's works for 30 minutes at most, and the repair ends
+the sessions that remain. A third version takes the role of the oldest password. Both roles have the same
+rights and end together with the binding. A right that the owner of the database gave by hand to the
+name of one of them does not reach the other. The second role is not counted in the connection budget:
+for the time of a release a binding can hold twice its connection limit.
+
 **Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
 it; first publishes and rollbacks are never watched, so rollbacks cannot ping-pong. A watcher in

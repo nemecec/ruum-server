@@ -9,6 +9,10 @@
 //!   [`DEFAULT_CREDENTIAL_LIFETIME`], at most [`MAX_CREDENTIAL_LIFETIME`]). It is never logged,
 //!   journaled or audited here: it lives only in the returned [`AppCredentials`], whose `Debug`
 //!   and `Display` hide it.
+//! - [`AppRoles::issue_credentials_for`] and [`AppRoles::end_older_credentials`] (card DB-RENEW):
+//!   the same for one holder of the binding (a deployment), so a release never takes the
+//!   password of the version before it. The engine keeps a second role for that; the row here
+//!   names the first one.
 //! - [`AppRoles::revoke_binding`]: drops the role(s) of the binding in the engine (their open
 //!   sessions end within 5 seconds) and deletes the rows.
 //! - [`AppRoles::repair_node`]: a row whose engine role is gone gets a role again; an engine
@@ -663,6 +667,47 @@ impl AppRoles {
         kind: RoleKind,
         valid_for: Option<Duration>,
     ) -> Result<AppCredentials> {
+        self.issue(tenant, binding, kind, None, valid_for).await
+    }
+
+    /// [`Self::issue_credentials`] for the holder `holder` ([`DatabaseEngine::app_credentials_for`]).
+    pub async fn issue_credentials_for(
+        &self,
+        tenant: TenantId,
+        binding: Uuid,
+        kind: RoleKind,
+        holder: Uuid,
+        valid_for: Duration,
+    ) -> Result<AppCredentials> {
+        self.issue(tenant, binding, kind, Some(holder), Some(valid_for))
+            .await
+    }
+
+    /// The passwords of the binding issued to others before the one of `holder` work for
+    /// `keep_for` at most from now ([`DatabaseEngine::end_older_app_credentials`]).
+    pub async fn end_older_credentials(
+        &self,
+        tenant: TenantId,
+        binding: Uuid,
+        kind: RoleKind,
+        holder: Uuid,
+        keep_for: Duration,
+    ) -> Result<()> {
+        let (engine, role) = self.engine_role(tenant, binding, kind).await?;
+        engine
+            .end_older_app_credentials(&role, holder, keep_for)
+            .await
+            .map_err(engine_problem)
+    }
+
+    async fn issue(
+        &self,
+        tenant: TenantId,
+        binding: Uuid,
+        kind: RoleKind,
+        holder: Option<Uuid>,
+        valid_for: Option<Duration>,
+    ) -> Result<AppCredentials> {
         require_app_kind(kind)?;
         let valid_for = valid_for.unwrap_or(DEFAULT_CREDENTIAL_LIFETIME);
         if valid_for > MAX_CREDENTIAL_LIFETIME || valid_for < Duration::from_secs(1) {
@@ -674,6 +719,22 @@ impl AppRoles {
                 .with_hint("valid_for"),
             ));
         }
+        let (engine, role) = self.engine_role(tenant, binding, kind).await?;
+        match holder {
+            Some(h) => engine.app_credentials_for(&role, h, valid_for).await,
+            None => engine.app_credentials(&role, valid_for).await,
+        }
+        .map_err(engine_problem)
+    }
+
+    /// The engine and the role reference of the binding's role with `kind`.
+    async fn engine_role(
+        &self,
+        tenant: TenantId,
+        binding: Uuid,
+        kind: RoleKind,
+    ) -> Result<(Arc<dyn DatabaseEngine>, RoleRef)> {
+        require_app_kind(kind)?;
         let rows: Vec<_> = self
             .store
             .of_binding(tenant, binding)
@@ -692,10 +753,7 @@ impl AppRoles {
         };
         let (db, engine) = self.database(tenant, row.node_id).await?;
         let role = RoleRef::app(db.database_ref(), kind, binding).map_err(engine_problem)?;
-        engine
-            .app_credentials(&role, valid_for)
-            .await
-            .map_err(engine_problem)
+        Ok((engine, role))
     }
 
     /// Drops the roles of a binding (their sessions end) and deletes the rows. A binding
