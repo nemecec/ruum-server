@@ -24,6 +24,10 @@ time.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 sha2.workspace = true
 
+# Listeners with a short queue: the silent paths of tests/policies.rs.
+[dev-dependencies]
+socket2.workspace = true
+
 [lib]
 path = "src/lib.rs"
 

@@ -495,7 +495,9 @@ network policies or the kubelet's behaviour: on staging `ops/gvisor-check.sh`,
 
 Backlog I6-20, S-89; `docs/STEP3.md` "The sandbox supervisor" (design and threat model),
 decision 0006 I. `ruum-supervisor` (`supervisor/`, package `ruum-supervisor`) is the first
-process of a sandbox: it reads the launch data once (Docker: standard input; Kubernetes: `POST
+process of a sandbox: on Kubernetes it first waits until the network policies hold for the pod
+(`supervisor/src/policies.rs`, card SBX-3: at least 0.3 s, at most 10 s, then exit 125 without a
+launch), it reads the launch data once (Docker: standard input; Kubernetes: `POST
 /v1/launch` of the server's supervisor listener with the pod's projected token), starts the app
 with the secret values in its environment, and redacts the app's standard output and standard
 error with `ruum-core`'s redactor (compiled in from `crates/ruum-core/src/runtime/redact.rs`)

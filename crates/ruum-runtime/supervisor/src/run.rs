@@ -3,6 +3,7 @@
 //! point 2).
 
 use crate::http::{self, HttpError};
+use crate::policies;
 use crate::protocol::{
     APP_JWKS_ENV, APP_JWKS_NAME, DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED,
     Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer, app_jwks_ok,
@@ -51,6 +52,9 @@ pub struct Options {
     pub max_line_bytes: usize,
     /// How long the launch fetch tries (Kubernetes) before it gives up.
     pub launch_timeout: Duration,
+    /// Kubernetes: the wait until the network policies hold for this pod, before the launch
+    /// request (card SBX-3). The binary always sets it there; `None` in tests outside a cluster.
+    pub policies: Option<policies::Wait>,
     /// How long the output of the app's children is read after the app ended.
     pub drain: Duration,
 }
@@ -64,6 +68,7 @@ impl Options {
             init: false,
             max_line_bytes: crate::protocol::MAX_LINE_BYTES,
             launch_timeout: Duration::from_secs(60),
+            policies: None,
             drain: Duration::from_secs(2),
         }
     }
@@ -192,6 +197,11 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
             identity,
             pin,
         } => {
+            if let Some(w) = &opts.policies {
+                let held = policies::hold(*base, w)?;
+                // On standard output: the app's log shows standard error as errors.
+                let _ = writeln!(std::io::stdout(), "ruum-supervisor: {held}");
+            }
             let mut launch = parse_launch(
                 &fetch(
                     *base,

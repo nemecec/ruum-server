@@ -14,6 +14,9 @@
 # build pod reach the egress proxy, and the build pod the build channel.
 # And the policy agent itself (finding S-4): it must run with --fail-open=false, or a sandbox that
 # floods the agent's queue gets past every policy.
+# And the wait of the sandboxes themselves (card SBX-3): the supervisor of a sandbox asks for the
+# app's launch data only when its network policies hold, and says so in the first line of the pod's
+# log with the time that it took (crates/ruum-runtime/supervisor/src/policies.rs).
 # Uses probe, check, pod_probe, inside, sandbox_spec, IMG, fail and NODE22_BASE of netpol-probe.sh.
 # Makes short pods: sandbox-peer (ends itself after 15 minutes when its delete is lost),
 # sandbox-probe-iso-<node> in ruum-apps and build-probe in ruum-builds.
@@ -109,6 +112,43 @@ iso_peer() {
 # iso_ip <namespace> <service>: the Service's address, or a failure line and nothing.
 iso_ip() { kread --nonempty kubectl -n "$1" get service "$2" -o jsonpath='{.spec.clusterIP}'; }
 
+# iso_waits: the first log line of the running apps whose supervisor is the live release's. A busy app's
+# line may be rotated away, so one app that shows it is enough; an app without it is a WARNING then.
+iso_waits() {
+  local image pods p line seen=0 none=()
+  if ! image="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
+    ! image="$(jq -er '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_KUBE_SUPERVISOR_IMAGE") | .value] | first // ""' <<<"$image" 2>&1)"; then
+    echo "FAIL the wait of the sandboxes: cannot read the live release (deployment ruum/ruum-server): $(kread_err)"; fail=1
+    return
+  fi
+  if ! pods="$(kread --nonempty kubectl -n ruum-apps get pods -l ruum.managed=ruum-runtime -o json)" ||
+    ! pods="$(jq -r --arg i "$image" '[.items[] | select($i != "" and .spec.initContainers[0].image == $i)
+      | select(any(.status.containerStatuses[]?; .name == "app" and .state.running))] | .[:10][] | .metadata.name' <<<"$pods" 2>"$KREAD_ERR")"; then
+    echo "FAIL the wait of the sandboxes: cannot read the pods of ruum-apps: $(kread_err)"; fail=1
+    return
+  fi
+  for p in $pods; do
+    if ! line="$(kread kubectl -n ruum-apps logs "$p" -c app --limit-bytes=1000)"; then
+      none+=("$p")
+      continue
+    fi
+    line="$(head -n 1 <<<"$line")"
+    if [[ "$line" =~ ^ruum-supervisor:\ the\ network\ policies\ hold\ after\ ([0-9]+)\ ms ]]; then
+      echo "PASS sandbox $p started its app when its network policies held: after ${BASH_REMATCH[1]} ms"
+      seen=$((seen + 1))
+    else
+      none+=("$p")
+    fi
+  done
+  if ((seen == 0 && ${#none[@]} == 0)); then
+    echo "SKIP the wait of the sandboxes: no app of the live release's supervisor runs (open an app, then run this again)"
+  elif ((seen == 0)); then
+    echo "FAIL the wait of the sandboxes: no log of ${none[*]} begins with the supervisor's wait for the network policies"; fail=1
+  elif ((${#none[@]} > 0)); then
+    echo "WARNING the wait of the sandboxes: not in the logs of ${none[*]} (a long log loses its first line)"
+  fi
+}
+
 isolation() {
   local snap out t n nodes=() ips=() node_t=() closed=() ctl builder dep peer="" api eg srv v
   if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
@@ -182,13 +222,16 @@ isolation() {
     out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}")"
     check "sandbox@$n" "$out" "$eg" open
     for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
-    # App code runs in this container from its start (after the init container), so a path that is
-    # open only then is open for it.
+    # This pod tries from its container's start (after the init container), where a sandbox runs its
+    # supervisor, which waits for the policies before it starts the app (iso_waits). The wait is
+    # not in this pod, so a path that is open only then stays a FAIL: what the wait must cover.
     v="$(iso_start "$out" "${closed[@]}" | tr '\n' ' ')"
     if [[ -n "$v" ]]; then
       echo "FAIL sandbox@$n: refused paths were open in the container's first moment: $v"; fail=1
     fi
   done
+
+  iso_waits
 
   # A build pod, while the release runs the builder (it mirrors the base image).
   if ! dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||

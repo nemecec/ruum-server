@@ -12,12 +12,14 @@
 //! - [`run`]: the supervisor itself (spawn, redacting pumps, signals, reaping, exit code).
 //! - [`http`]: the small HTTP/1.1 client of the Kubernetes launch channel (no TLS; the design's
 //!   transport section says why and what comes before real tenants).
+//! - [`policies`]: the wait before the launch request until the network policies hold for the pod.
 //! - [`redact`]: the redactor of `ruum-core` (`runtime::redact`), compiled here from the same
 //!   file, so the sandbox and the driver redact with the same code. It is not a copy.
 //!
 //! The crate has no `unsafe` code: `nix` wraps the process calls of a PID 1.
 
 pub mod http;
+pub mod policies;
 pub mod protocol;
 pub mod run;
 
