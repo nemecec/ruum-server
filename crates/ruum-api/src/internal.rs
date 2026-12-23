@@ -249,6 +249,9 @@ pub mod gateway {
     use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
+        ACTIVITY_TIMEOUT_SECS, AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
+    };
+    use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingQuery,
         BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse,
         DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayActivityReport,
@@ -256,9 +259,6 @@ pub mod gateway {
         MAX_ACTIVITY_ITEMS, MAX_ACTIVITY_REPORT_BYTES, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
         RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
         StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
-    };
-    use ruum_core::identity::app_sign_in::wire::{
-        AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
     use ruum_core::issues::app_reports::{self, Reporter};
@@ -290,6 +290,10 @@ pub mod gateway {
     const ACTIVITY_AT_ONCE: usize = 8;
     /// The longest the core looks at one item of an activity report.
     const ACTIVITY_ITEM_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// The longest the core works on one activity report: less than the gateway waits
+    /// ([`ACTIVITY_TIMEOUT_SECS`]), so it always gets an answer and no work goes on after it.
+    const ACTIVITY_LIMIT: std::time::Duration =
+        std::time::Duration::from_secs(ACTIVITY_TIMEOUT_SECS - 10);
     /// How far a slot start may lie in the future of the core's clock (clock skew).
     const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
 
@@ -1271,7 +1275,6 @@ pub mod gateway {
     /// the body is read (`401`). `204` when every item was looked at, also when it changed
     /// nothing; `503` when the store or the runtime did not answer for one of them.
     async fn activity(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
-        use futures::StreamExt;
         if !report_caller(&s, &headers) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
@@ -1293,28 +1296,38 @@ pub mod gateway {
             .filter(|i| i.age_secs <= MAX_ACTIVITY_AGE_SECS)
             .map(|i| i.of)
             .collect();
-        let failed = futures::stream::iter(active)
-            .map(|q| {
-                let (s, dir) = (&s, &dir);
-                async move {
-                    match tokio::time::timeout(ACTIVITY_ITEM_LIMIT, still_used(s, dir, &q)).await {
-                        Ok(Ok(_)) => 0,
-                        Ok(Err(e)) => {
-                            tracing::debug!(target: "ruum::gateway_api", error = %e, "an activity item failed");
-                            1
-                        }
-                        Err(_) => 1,
-                    }
-                }
-            })
-            .buffer_unordered(ACTIVITY_AT_ONCE)
-            .fold(0usize, async |n, f| n + f)
-            .await;
-        if failed > 0 {
-            tracing::warn!(target: "ruum::gateway_api", failed, "open connections could not be reported for some apps; the gateway tries again");
+        let looks = active.into_iter().map(|q| {
+            let (s, dir) = (s.clone(), dir.clone());
+            async move { still_used(&s, &dir, &q).await.map(|_| ()) }
+        });
+        let done = all_within(looks, ACTIVITY_ITEM_LIMIT, ACTIVITY_LIMIT).await;
+        if !done {
+            tracing::warn!(target: "ruum::gateway_api", "the core could not look at every open connection of a report; the gateway tries again");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         StatusCode::NO_CONTENT.into_response()
+    }
+
+    /// Runs `looks`, [`ACTIVITY_AT_ONCE`] at a time, each at most `each` long and all of them at
+    /// most `all` long. True when every one ended well; what still runs then stops.
+    pub(super) async fn all_within<F>(
+        looks: impl Iterator<Item = F>,
+        each: std::time::Duration,
+        all: std::time::Duration,
+    ) -> bool
+    where
+        F: Future<Output = ruum_core::Result<()>>,
+    {
+        use futures::StreamExt;
+        let every = futures::stream::iter(looks.map(|look| tokio::time::timeout(each, look)))
+            .buffer_unordered(ACTIVITY_AT_ONCE)
+            .fold(true, async |all, one| {
+                if let Ok(Err(e)) = &one {
+                    tracing::debug!(target: "ruum::gateway_api", error = %e, "an activity item failed");
+                }
+                all && matches!(one, Ok(Ok(())))
+            });
+        tokio::time::timeout(all, every).await.unwrap_or(false)
     }
 
     /// Keeps the running instance of `q` awake (card LR-2), unless the platform stops the app: a
@@ -2743,6 +2756,36 @@ mod tests {
             assert_eq!(ask(&app, &live).await, over);
         }
 
+        /// Card LR-2: a report ends in its time, however long its items take, and an item that hangs
+        /// or fails does not hold up the others.
+        #[tokio::test]
+        async fn an_activity_report_ends_in_its_time() {
+            use std::sync::atomic::AtomicUsize;
+            use std::time::Duration;
+            let ms = Duration::from_millis;
+            let looked = AtomicUsize::new(0);
+            // Every third item hangs, and every third one fails.
+            let looked = &looked;
+            let look = |i: usize| async move {
+                looked.fetch_add(1, Ordering::SeqCst);
+                match i % 3 {
+                    0 => std::future::pending().await,
+                    1 => Err(ruum_core::Error::Internal("test".into())),
+                    _ => Ok(()),
+                }
+            };
+            assert!(!gateway::all_within((0..30).map(look), ms(50), Duration::from_secs(60)).await);
+            assert_eq!(looked.swap(0, Ordering::SeqCst), 30);
+            // 500 hanging items would take 63 times 50 ms.
+            let t = std::time::Instant::now();
+            let hang = (0..500).map(|i| look(i * 3));
+            assert!(!gateway::all_within(hang, ms(50), ms(300)).await);
+            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+            assert!(looked.swap(0, Ordering::SeqCst) < 100);
+            let good = [2, 5, 8].into_iter().map(look);
+            assert!(gateway::all_within(good, ms(50), Duration::from_secs(60)).await);
+        }
+
         /// Card LR-2: the reports of open connections. Only the gateway's credential counts, and
         /// the limits hold. A report keeps the running instance awake, but not in a space that a
         /// usage cap stops.
@@ -2819,6 +2862,7 @@ mod tests {
                     disk_bytes: 1 << 26,
                 },
                 routes: Vec::new(),
+                egress_allow: None,
             };
             let locator: Locator = Arc::new(|_: &InstanceStatus| None);
             let dir = Arc::new(SandboxDirectory::new(
