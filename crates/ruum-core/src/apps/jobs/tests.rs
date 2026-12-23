@@ -248,6 +248,14 @@ async fn a_record_that_is_tried_again_is_metered_once() {
         ) -> Result<Option<String>> {
             self.1.raw_record(t, a, r).await
         }
+        async fn raw_record_source(
+            &self,
+            t: TenantId,
+            a: NodeId,
+            r: &raw_copy::RecordId,
+        ) -> Result<Option<SourceIdentity>> {
+            self.1.raw_record_source(t, a, r).await
+        }
         async fn read(&self, t: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
             self.1.read(t, f).await
         }

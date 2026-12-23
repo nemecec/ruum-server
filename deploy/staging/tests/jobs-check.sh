@@ -62,7 +62,8 @@ case "$a" in
   "-n ruum get pods -l app=ruum-runtime-api -o json")
     r=0; [[ ! -f "$F/restart-at" ]] || ((now < $(cat "$F/restart-at"))) || r=1
     printf '{"items":[{"metadata":{"uid":"u1"},"status":{"containerStatuses":[{"restartCount":0}]}},{"metadata":{"uid":"u2"},"status":{"containerStatuses":[{"restartCount":%s}]}}]}' "$r" ;;
-  "-n ruum logs -l app=ruum-runtime-api "*) while read -r t line; do ((t > now)) || echo "$line"; done <"$F/rt-log" ;;
+  "-n ruum logs -l app=ruum-runtime-api "*) while read -r t line; do ((t > now)) || echo "$line"; done <"$F/rt-log" |
+    if [[ -f "$F/rotate-at" ]] && ((now >= $(cat "$F/rotate-at"))); then tail -n 0; else cat; fi ;;
   "-n ruum logs -l app=ruum-server "*) cat "$F/server-log" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
   "-n data exec pg-1 -c postgres -- env PGOPTIONS=-c default_transaction_read_only=on psql "*)
@@ -80,8 +81,11 @@ FAKE
 chmod +x "$TMP/bin/"*
 
 JOBS=RUUM_RUNTIME_JOBS_TOKEN_FILE=/x
+# stopped: a suspended and a trashed app in the space; newpod <when>: a sandbox made then.
+stopped() { printf '%s suspended\n%s trashed\n' $S $X >"$F/stopped"; }
+newpod() { printf '{"items":[{"metadata":{"creationTimestamp":"%s"}}]}' "$(jq -rn --argjson t "$1" '$t | todateiso8601')" >"$F/pods"; }
 # sent <when> <app> <due> <run>: a line in the runtime API's log from <when> on.
-sent() { printf '%s {"level":"INFO","fields":{"message":"a job run starts","tenant":"%s","app":"%s","job":"tick","run":"%s","due":%s}}\n' "$1" "$T" "$2" "$4" "$3" >>"$F/rt-log"; }
+sent() { printf '%s {"timestamp":"%s","level":"INFO","fields":{"message":"a job run starts","tenant":"%s","app":"%s","job":"tick","run":"%s","due":%s}}\n' "$1" "$1" "$T" "$2" "$4" "$3" >>"$F/rt-log"; }
 reset() {
   rm -rf "${F:?}"/*
   echo $START >"$F/now"; echo $DUE >"$F/due"; echo 300 >"$F/step"; echo 0 >"$F/unrun";
@@ -123,6 +127,11 @@ want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run i
 # Kimi review 7 of JOBS-1: the only start line is gone, but the app got the run.
 reset; : >"$F/rt-log"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'do not name' "a run whose start line is gone is incomplete, not a failure"
+# Kimi review 9 of JOBS-1: lines that rotate away during the watch still count.
+reset; echo $((DUE + 60)) >"$F/rotate-at"; run
+want 0 "$PASSED" 'the app got this run once' "a start line that rotated away before the end still counts"
+reset; echo $((DUE + 60)) >"$F/rotate-at"; stopped; sent $((DUE + 4)) $S $DUE $R2; run
+want 1 'jobs-check: FAILED' "the suspended app $S got a run" "so does the start of a suspended app"
 reset; echo $((DUE + 30)) >"$F/restart-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
 reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
@@ -193,8 +202,6 @@ want 0 "$PASSED" 'NOTE jobs: 2 due times of jobs were missed' "missed due times 
 [[ "$out" == *"had no free place for a run in 1 rounds"* ]] && ok "so are rounds without a free place" || bad "no note of the full scheduler: $out"
 
 # The stopped apps of the space.
-stopped() { printf '%s suspended\n%s trashed\n' $S $X >"$F/stopped"; }
-newpod() { printf '{"items":[{"metadata":{"creationTimestamp":"%s"}}]}' "$(jq -rn --argjson t "$1" '$t | todateiso8601')" >"$F/pods"; }
 reset; stopped; newpod $((DUE - 3600)); sent $((DUE - 299)) $S $((DUE - 300)) $R2; run
 want 0 "$PASSED" 'PASS jobs: 1 suspended app(s) with a job got no run and no sandbox' "a suspended app without a run of this due time passes"
 [[ "$out" == *"PASS jobs: 1 trashed app(s) with a job got no run"* ]] && ok "so does a trashed one" || bad "the trashed app: $out"

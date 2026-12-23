@@ -182,12 +182,13 @@ fi
 next_due() {
   sql "select extract(epoch from next_due)::bigint || ' ' || extract(epoch from now())::bigint from app_jobs where tenant_id = '$T' and app_node_id = '$A' and job = 'tick'"
 }
-# read_log: puts the logs of all runtime API pods into $rtlog.
+# read_log: adds the start lines in the logs of all runtime API pods to $rtlog, each line once (it has
+# its time). The check reads them at every poll, so a line that rotates away later still counts.
 rtlog=""
 read_log() {
   local log
   log="$(kread kubectl -n ruum logs -l app=ruum-runtime-api --since=15m --tail=-1 --prefix=false)" || return 1
-  rtlog="$log"
+  rtlog="$({ printf '%s\n' "$rtlog"; grep -F 'a job run starts' <<<"$log"; } | grep . | sort -u || true)"
 }
 # starts APP FILTER: the IDs of the runs in $rtlog that the runtime API pods sent to APP, one line for
 # each time, whose due time passes the jq FILTER (. is the due time, $due the watched one). Runs
@@ -222,7 +223,8 @@ end=$((due - offset + RUN_WAIT)) late=$((due - offset + LATE_WAIT)) again=0 boot
 while :; do
   app_runs || true
   at="$(date +%s)"
-  if [[ $again == 0 ]] && ((at >= due - offset)) && read_log && first="$(starts "$A" '. == $due' | head -n 1)" &&
+  read_log || true
+  if [[ $again == 0 ]] && ((at >= due - offset)) && first="$(starts "$A" '. == $due' | head -n 1)" &&
     [[ -n "$first" ]] && grep -qxF -- "$first" <<<"$runs"; then
     again=$(($(date +%s) + AGAIN_WAIT))
   fi
@@ -241,7 +243,7 @@ if [[ "$boot" != "$boot_before" ]]; then
   unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"; finish
 fi
 # A run that the app got in this time and no log names: a part of the logs is gone (rotated).
-unknown="$(grep -vxF -f <(printf '%s\n' "${runs_before:-none}" "$(starts "$A" true)") <<<"$runs" | grep -c . || true)"
+unknown="$(grep -vxF -f <(printf '%s\n' "${runs_before:-none}"; starts "$A" true) <<<"$runs" | grep -c . || true)"
 if [[ "$unknown" != 0 ]]; then
   unread "the app got $unknown runs that the runtime API's logs do not name, so the logs are not complete: run it again"; finish
 fi
