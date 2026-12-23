@@ -17,6 +17,10 @@
 
 GRANT CONNECT ON DATABASE ruum TO ruum_app;
 REVOKE CREATE ON DATABASE ruum FROM PUBLIC;
+-- No code of the server uses a temporary table (backlog O-39). The owner ruum keeps the right for the
+-- migrations. A later migration that makes a schema also grants USAGE on it to ruum_app: the
+-- grants here name public only.
+REVOKE TEMPORARY ON DATABASE ruum FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO ruum_app;
 
@@ -44,6 +48,9 @@ BEGIN
   END IF;
   IF has_schema_privilege('ruum_app', 'public', 'CREATE') OR has_database_privilege('ruum_app', 'ruum', 'CREATE') THEN
     RAISE EXCEPTION 'ruum_app may create objects in the database ruum';
+  END IF;
+  IF has_database_privilege('ruum_app', 'ruum', 'TEMPORARY') THEN
+    RAISE EXCEPTION 'ruum_app may create temporary tables in the database ruum';
   END IF;
   IF to_regclass('public._sqlx_migrations') IS NOT NULL
      AND has_table_privilege('ruum_app', 'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE') THEN

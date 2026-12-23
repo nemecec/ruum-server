@@ -171,6 +171,9 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `tool.sh bash deploy/staging/ops/upgrade-talos.sh [--check]`, `... ops/upgrade-k8s.sh` | Upgrades, one node at a time, after a version or schematic change in `versions.env`; `--check` only reports each node's version, schematic and extensions. |
 | `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster: a marker of this run, the migrations, exact row counts, the content of the journal, and five chunks of the blob copy are compared with the live data ("Restore test"). `status.sh` shows its last passed run, or `NOT TESTED`. |
 | `tool.sh bash deploy/staging/ops/check-capacity.sh` | The N-1 sizing rule (below). |
+| `tool.sh bash deploy/staging/ops/restore-test-data.sh` | Monthly restore test of the data cluster ("The data cluster"). |
+| `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
+| `ops/data-app-check.sh` | An app with a database from end to end ("The data cluster", "The test app"). |
 | `ops/check-backup.sh` | Bring-up check (`up.sh --apply` runs it after the platform): a forced WAL switch is archived into the COMPLIANCE-locked bucket and an on-demand base backup completes (code review F-7). |
 
 ## Before the first apply (the person)
@@ -673,9 +676,100 @@ charts: Postgres 2 x 512 MiB, Zitadel 384 MiB, ruum-server 2 x 200 MiB, SpiceDB 
 operators about 300 MiB, edge 3 x 64 MiB, deploy controller 64 MiB, Mailpit 32 MiB,
 the app gateway 2 x 64 MiB and the egress proxy 32 MiB (card I-6): about 2.8 GiB plus the system
 pods (sandboxes come on top, each with the runtime class overhead of 64 MiB),
-against about 6.5 GiB allocatable on two cx23. `ops/check-capacity.sh` measures it on the live
-cluster; run it in the first week with one node cordoned. If it does not fit, set
-`NODE_COUNT=4` before the first upgrade.
+against about 6.2 GiB allocatable on two cx23. `ops/check-capacity.sh` measures it on the live
+cluster, for each node in turn: the pods that stay with the node (DaemonSets, static pods, pods with
+data on its disk) do not need a place elsewhere. If it does not fit, set `NODE_COUNT=4` before the next
+upgrade.
+
+## The data cluster (card DATA-STG): customer databases
+
+`DATA_CLUSTER` in `versions.env` is the one switch. It is `off`: `createDatabase` answers `422` and nothing
+below exists. With `on` the platform step makes, in the namespace `ruum-data`:
+
+- **`data`**, a CloudNativePG cluster with one instance, apart from the platform's `data/pg` in everything: the
+  image `ruum-postgres-data` (Postgres with PostGIS and pgvector), a volume of its own on `DATA_NODE`, a CA of
+  its own, no superuser password. Its log holds no statement and no error of a customer.
+- **`data-pooler`**, PgBouncer, the only way from a sandbox to a database (`docs/STEP3.md` "How an app runs"
+  rule 2). An app logs in as its own role with its short-lived password; the pooler asks Postgres at every
+  login whether that password still holds. `charts/platform/files/pgbouncer.ini` says how.
+- the roles, with the set-up script of the laptop stack (`deploy/dev/postgres-data/initdb/10-ruum-data.sh`), and
+  a check of what must be closed (`k8s/sql/ruum-data-check.sql`);
+- last, the Secrets `ruum/ruum-data-cluster` and `ruum/data-ca`, which turn the databases of ruum-server on. The
+  step ends before them when a part is not right: no volume, no checked image, no archived WAL.
+
+TLS is `verify-full` on every way. A sandbox gets the pooler as `db.ruum.internal` in its `/etc/hosts` and the
+CA as a file, both named in the URL of its binding.
+
+### Does it fit? (measured 2026-12-23, read only)
+
+| | The three cx23 nodes | The data cluster | Fits |
+|---|---|---|---|
+| CPU requests | 0.95 to 1.05 of 1.95 per node | 0.12 | yes |
+| Memory requests | 1684, 2366 and 2036 of 3190 MiB | 800 MiB | on stg-3 (354 MiB left there) |
+| One node away | at most 4848 of 6381 MiB to place | 5648 MiB | yes (`ops/check-capacity.sh`) |
+| `/var` (images, logs) | 3.1, 3.2 and 5.1 GB free; eviction at 2.2 GB | about 1.3 GB for the image | on stg-3 only (backlog O-85) |
+| Disk for data | one partition of 22 GB per node, without a limit per volume | 20 GB | **no** |
+
+local-path gives a volume no size limit, and on stg-2 and stg-3 its partition holds the platform's Postgres. A
+customer's import could fill it and stop the platform. So customer data needs a disk of its own:
+
+- **A Hetzner volume of 20 GB on stg-3: EUR 1.42 a month** (EUR 0.0709 per GB, VAT included). Staging then costs
+  about EUR 40 of the EUR 50. This is what the code does. It is **the owner's decision**, because it costs.
+- A fourth node instead: a cx23 (EUR 7.43 with its address) could not be ordered on 2026-12-23 (Hetzner's price page
+  showed every cost-optimized type as unavailable). A cpx22 is EUR 24.79 and breaks the budget.
+
+With the data cluster on stg-3 a node22 build (832 MiB) fits on stg-1 only. A second instance (a replica) needs a
+second volume and more memory than the nodes have: while stg-3 is down, the databases are down.
+
+### Turning it on (the orchestrator, after the owner's yes to the volume)
+
+1. A release that contains this code is live. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
+   person makes the package public once (like the other images).
+2. `deploy/staging/secrets-init.sh` (it makes `STG_PG_DATA_DBHOST_PASSWORD` and `STG_PG_DATA_POOLER_PASSWORD`).
+3. In a commit on main: `DATA_CLUSTER=on` and `DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data@sha256:...`.
+4. `deploy/staging/up.sh`: the plan shows one new volume and a changed machine config of stg-3, nothing else.
+   Then `RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply`. It attaches the volume, Talos mounts it at
+   `/var/mnt/ruum-data` (no reboot), and the platform step makes the cluster and restarts ruum-server.
+   Check: `tool.sh talosctl -n <stg-3> get volumestatus u-ruum-data` says `ready` and `/dev/sdb1`.
+5. `CHECK_BACKUP_CLUSTER=ruum-data/data`: `tool.sh env CHECK_BACKUP_CLUSTER=ruum-data/data bash
+   deploy/staging/ops/check-backup.sh` (a whole base backup).
+6. `deploy/staging/status.sh --netpol` and `--checks`: both have a part for the data cluster.
+7. The test app and the restore test (below).
+
+**Off again**: `DATA_CLUSTER=off` and the platform step. ruum-server has no databases then; the cluster, the pooler's
+data and the volume stay (`helm.sh/resource-policy: keep`), and `up.sh` refuses a plan that would delete
+the volume. To remove them for good is a decision of its own: `kubectl -n ruum-data delete cluster data`, the
+PersistentVolume `ruum-data-1`, then the volume with `check-plan.sh --allow-delete`.
+
+### The test app (the person, about 10 minutes; then the orchestrator)
+
+1. In a test space make a Postgres database `datastg-db` and, in the folder `datastg-app`, an app from
+   `deploy/staging/testapps/node22-db` (create). Its preview runs the migration on a branch with masked data
+   (migrate, branch). Publish it (publish). Make a second database, so that the wall between two is tried.
+2. `tool.sh bash deploy/staging/ops/data-app-check.sh --app <app ID>`: the app reads its rows, reaches nothing
+   that it must not, cannot take the server's memory, and its preview has pseudonyms only.
+3. The restore: make a restore point of `datastg-db`; run the check with `--delete-rows` (it prints N); restore
+   the database in place in the web UI; run it with `--expect-rows N`.
+
+### Backups
+
+As the platform cluster: WAL all the time and a base backup each night, to the bucket with the compliance lock,
+under `data-<generation>`. Once a month `tool.sh bash deploy/staging/ops/restore-test-data.sh` restores the newest
+backup into a temporary cluster and compares every customer's tables with the live ones. `up.sh --apply
+--restore-from <generation>` restores both clusters, each to its own newest state.
+
+### Limits (provisional, with the measurement)
+
+| Limit | Value | Why |
+|---|---|---|
+| Private memory of one Postgres process | 128 MiB (`RLIMIT_DATA`, backlog T-401) | `create extension postgis` needs over 96 and at most 102 MiB. A session over it gets "out of memory"; the server goes on. |
+| Memory of the cluster | 1 GiB | It holds 8 sessions that all use their whole limit (`scripts/pooler_check.sh --memory`); one app has at most 5. More does not fit on a cx23 (backlog DS-6). |
+| Connections of an app role, and of its pool | 5 | `PostgresConfig::app_connection_limit`; more clients wait up to 30 s. |
+| App roles of one space | 4 (`RUUM_DATA_APP_TENANT_SHARE=20`) | One app with two databases, or one with a live and two preview roles. All apps together have 50 of the 100 connections. |
+| Clients of the pooler | 500, and 25 per app role | Not measured. |
+
+`scripts/pooler_check.sh` tests the image, the set-up, the pooler and the test app in containers (CI runs it);
+`tests/data-cluster.sh` tests the scripts.
 
 ## Connection budget of the platform cluster (backlog T-327)
 

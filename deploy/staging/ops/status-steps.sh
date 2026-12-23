@@ -43,7 +43,7 @@ hapi() {
   printf 'header = "Authorization: Bearer %s"\n' "$HCLOUD_TOKEN" | curl -fsS -K - "https://api.hetzner.cloud/v1/$1"
 }
 echo "== Hetzner resources with env=staging"
-for kind in servers load_balancers primary_ips networks firewalls placement_groups; do
+for kind in servers load_balancers primary_ips networks firewalls placement_groups volumes; do
   hapi "$kind?label_selector=env%3Dstaging" | jq -r --arg k "$kind" '.[$k][] | "  \($k): \(.name)\(if .server_type then " (" + .server_type.name + ", " + .status + ")" else "" end)"'
 done
 hapi "images?type=snapshot&label_selector=env%3Dstaging" | jq -r '.images[] | "  snapshot: \(.description) (\(.image_size // 0) GB)"'
@@ -113,6 +113,14 @@ if [[ "${1:-}" == --checks ]]; then
     [[ "$(tail -n 1 <<<"$checks")" == end ]] || echo "  FAIL: the checks of the CA and the Secrets did not finish"
   else
     echo "  SKIP: no admin kubeconfig (the deployer may not read Secrets)"
+  fi
+  echo "== The disks of the nodes and the data cluster (card DATA-STG)"
+  if [[ -s "${KUBECONFIG_FILE:-}" ]]; then
+    checks="$({ KUBECONFIG="$KUBECONFIG_FILE" bash "$HERE/data-cluster-check.sh"; echo end; } 2>&1 | ruum_printable)"
+    sed -e '/^end$/d' -e 's/^/  /' <<<"$checks"
+    [[ "$(tail -n 1 <<<"$checks")" == end ]] || echo "  FAIL: the check of the disks and the data cluster did not finish"
+  else
+    echo "  SKIP: no admin kubeconfig"
   fi
   echo "== Zitadel drift"
   bash "$HERE/zitadel-bootstrap.sh" check 2>&1 | sed 's/^/  /'

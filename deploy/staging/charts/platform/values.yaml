@@ -80,3 +80,26 @@ registry:
   resources:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { memory: 512Mi }
+
+# The data cluster (card DATA-STG, README "The data cluster"): customer databases. k8s/apply.sh sets
+# enabled, image, node, size and pooler.image from versions.env (DATA_CLUSTER is the one switch) and
+# restoreFrom with the platform's.
+dataCluster:
+  enabled: false
+  image: ""
+  instances: 1
+  node: ""
+  size: 20Gi
+  restoreFrom: ""
+  # Not at the time of pg-daily (03:00) and the blob copy (02:30): one node's network.
+  backupSchedule: "0 30 3 * * *"
+  # 1 GiB holds 8 sessions that each use the whole limit of a process, 128 MiB (measured,
+  # scripts/pooler_check.sh --memory). More does not fit next to the platform on a cx23 (backlog DS-6).
+  resources:
+    requests: { cpu: 100m, memory: 768Mi }
+    limits: { memory: 1Gi }
+  pooler:
+    image: ""
+    resources:
+      requests: { cpu: 20m, memory: 32Mi }
+      limits: { memory: 128Mi }

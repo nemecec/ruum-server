@@ -50,6 +50,8 @@ lines="$(jq -r --slurpfile p "$pricing" --argjson snap "$snapshot_gb" \
     + ( [ $r[] | select(.type == "hcloud_primary_ip") | .values ] | group_by(.type)
       | map(.[0] as $f | { item: "primary \($f.type) (\($f.location))", count: length,
               each: (if $f.type == "ipv6" then 0 else loc_price([$P.primary_ips[] | select(.type == "ipv4")][0].prices; $f.location) end) }) )
+    + ( [ $r[] | select(.type == "hcloud_volume") | .values ]
+      | map({ item: "volume \(.name) (\(.size) GB)", count: 1, each: (.size * ($P.volume.price_per_gb_month.gross | tonumber)) }) )
     + [ { item: "Talos snapshot (\($snap) GB)", count: 1, each: ($snap * ($P.image.price_per_gb_month.gross | tonumber)) } ]
     + ( if ([ $r[] | select(.type == "minio_s3_bucket") ] | length) > 0
         then [ { item: "Hetzner Object Storage base fee (estimate, not in the API)", count: 1, each: $osb } ] else [] end )

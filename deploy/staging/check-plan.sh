@@ -33,6 +33,8 @@
 #     standalone attachment could put a foreign firewall on the nodes or take the staging one off);
 #   - attaches a load balancer target, a network or a primary IP to a server outside the plan (or
 #     the build server, STG_BUILDBOX_ID), or uses a label selector other than env=staging,role=node;
+#   - has a volume other than the one of the data cluster (ruum-staging-data, 10 to 50 GB, on a node of
+#     this plan);
 #   - sets an object lock other than COMPLIANCE for BACKUP_LOCK_DAYS days, or removes one.
 # It reads only the plan; it never contacts a provider. The plan JSON must not hold the
 # variables or the prior state (steps.sh pipes it through plan-scrub.jq before it writes it), nor
@@ -147,7 +149,7 @@ violations="$(jq -r \
     "talos_machine_configuration_apply"];
   # A replace of these loses data or keys: no option lets it through (a destroy plan only deletes).
   def never_replaced: ["minio_s3_bucket","scaleway_object_bucket","scaleway_object_bucket_lock_configuration",
-    "talos_machine_secrets","talos_machine_bootstrap","terraform_data"];
+    "talos_machine_secrets","talos_machine_bootstrap","terraform_data","hcloud_volume"];
   def replaces: deletes and ((.change.actions | index("create")) != null);
   def labels_ok(l): (l != null) and (l.env == "staging") and (l["managed-by"] == "tofu");
   # Every resource of the end state, child modules included (review 2 P-1 plans modules).
@@ -300,6 +302,15 @@ violations="$(jq -r \
         | select((.change.after.assignee_id // 0) != 0)
         | select(server_id_ok(.change.after.assignee_id; false) | not)
         | "\($r.address): primary IP assigned to server \(.change.after.assignee_id) outside this plan" ]
+    # 12c. Volumes (card DATA-STG): only the one of the data cluster, 10 to 50 GB, on a server of this
+    # plan; never a smaller size (Hetzner cannot shrink one, the provider would replace it).
+    + [ $rc[] | select(.type == "hcloud_volume") | select(.change.after != null) | . as $r
+        | ( (if .change.after.name != "ruum-staging-data" then ["\($r.address): volume \(.change.after.name) is not the volume of the data cluster"] else [] end)
+          + (if ((.change.after.size // 0) < 10) or ((.change.after.size // 0) > 50) then ["\($r.address): \(.change.after.size) GB is outside 10 to 50 GB"] else [] end)
+          + (if server_id_ok(.change.after.server_id; (.change.after_unknown.server_id // false)) then [] else ["\($r.address): attached to server \(.change.after.server_id) outside this plan"] end)
+          ) | .[] ]
+    + ( [ all_planned[] | select(.type == "hcloud_volume") ] | length
+        | if . > 1 then ["\(.) volumes planned: only the one of the data cluster"] else [] end )
     # 13. Object lock: COMPLIANCE for exactly the planned days, never deleted (review 1 B-3).
     + [ $rc[] | select(.type == "scaleway_object_bucket_lock_configuration") | select(deletes)
         | "\(.address) would be deleted (\(acts)): the compliance lock is never removed" ]

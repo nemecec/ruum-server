@@ -99,9 +99,11 @@ SQL
 )
 
 : "${RUUM_DBHOST_PASSWORD:?RUUM_DBHOST_PASSWORD is not set}"
+export RUUM_DBHOST_PASSWORD RUUM_DATA_POOLER_PASSWORD="${RUUM_DATA_POOLER_PASSWORD:-}"
 
 psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \
-  -v dbhost_pw="$RUUM_DBHOST_PASSWORD" <<'SQL'
+  <<'SQL'
+\getenv dbhost_pw RUUM_DBHOST_PASSWORD
 SELECT 'CREATE ROLE ruum_dbhost'
   WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ruum_dbhost') \gexec
 SELECT format('ALTER ROLE ruum_dbhost LOGIN NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD %L', :'dbhost_pw') \gexec
@@ -116,8 +118,8 @@ GRANT SET ON PARAMETER temp_file_limit TO ruum_dbhost;
 SQL
 
 if [[ -n "${RUUM_DATA_POOLER_PASSWORD:-}" ]]; then
-  psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres \
-    -v pooler_pw="$RUUM_DATA_POOLER_PASSWORD" <<'SQL'
+  psql -v ON_ERROR_STOP=1 -X -q --username "${POSTGRES_USER:-postgres}" --dbname postgres <<'SQL'
+\getenv pooler_pw RUUM_DATA_POOLER_PASSWORD
 SET search_path = pg_catalog, pg_temp;
 SET client_min_messages = warning;
 SELECT 'CREATE ROLE ruum_pooler'

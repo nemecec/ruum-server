@@ -1,0 +1,12 @@
+# The app with a database of the data cluster check (card DATA-STG, ops/data-app-check.sh; README "The
+# data cluster"). Deploy it as the folder datastg-app, next to a Postgres database datastg-db (a relative
+# path starts at the app's node inside its folder).
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: platform
+bindings:
+  db: { node: ../../datastg-db, role: edit }
+migrations:
+  db: migrations/

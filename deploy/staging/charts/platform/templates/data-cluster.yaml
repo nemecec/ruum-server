@@ -1,0 +1,399 @@
+{{- if .Values.dataCluster.enabled }}
+{{- $d := .Values.dataCluster }}
+{{- if not (regexMatch "^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$" ($d.image | default "")) }}
+{{- fail "dataCluster.image must be the image of deploy/images/ruum-postgres-data.Dockerfile by digest (DATA_POSTGRES_IMAGE of versions.env)" }}
+{{- end }}
+{{- if ne (int $d.instances) 1 }}
+{{- fail "dataCluster.instances must be 1: there is one volume (README \"The data cluster\")" }}
+{{- end }}
+# The data cluster: the databases of customers (card DATA-STG; docs/STEP2.md "Infrastructure work";
+# README "The data cluster"). Apart from the platform's cluster data/pg in everything: a namespace, a
+# disk, its own CA, its own roles. On only with DATA_CLUSTER=on in versions.env.
+#
+# `helm.sh/resource-policy: keep` on everything that holds data: with DATA_CLUSTER=off Helm forgets these
+# objects and deletes none.
+#
+# The disk: a volume of its own (tofu/cluster hcloud_volume.data; the Talos user volume ruum-data at
+# /var/mnt/ruum-data). local-path has no size limit and shares its partition with the platform's
+# Postgres, so customer data there could stop the platform.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ruum-data
+  annotations: { helm.sh/resource-policy: keep }
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ruum-data-1
+  annotations: { helm.sh/resource-policy: keep }
+spec:
+  capacity: { storage: {{ $d.size }} }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ruum-data
+  # Only the first instance of the cluster gets it.
+  claimRef: { apiVersion: v1, kind: PersistentVolumeClaim, namespace: ruum-data, name: data-1 }
+  local: { path: /var/mnt/ruum-data }
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: kubernetes.io/hostname, operator: In, values: [{{ $d.node | quote }}] }
+---
+# Certificates: one CA of 10 years for the cluster and the pooler, so the CA file of a running sandbox
+# and of ruum-server never runs out (CNPG's own CA lasts 90 days). cert-manager renews the two others
+# a year before their end; CNPG reads its one again by itself, the platform step restarts the pooler
+# (ops/secret-readers.sh). Not the name data-ca: CNPG keeps the CA of its replication clients there.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: { name: data-selfsigned, namespace: ruum-data }
+spec: { selfSigned: {} }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ruum-data-ca
+  namespace: ruum-data
+  annotations: { helm.sh/resource-policy: keep }
+spec:
+  isCA: true
+  commonName: ruum staging data cluster
+  secretName: ruum-data-ca
+  duration: 87600h
+  renewBefore: 8760h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Never }
+  issuerRef: { name: data-selfsigned, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: { name: ruum-data-ca, namespace: ruum-data }
+spec: { ca: { secretName: ruum-data-ca } }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: data-server-tls, namespace: ruum-data }
+spec:
+  secretName: data-server-tls
+  secretTemplate: { labels: { cnpg.io/reload: "" } }
+  duration: 26280h
+  renewBefore: 8760h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  usages: [server auth]
+  commonName: data-rw
+  dnsNames:
+    {{- range list "data-rw" "data-r" "data-ro" }}
+    - {{ . }}
+    - {{ . }}.ruum-data
+    - {{ . }}.ruum-data.svc
+    - {{ . }}.ruum-data.svc.cluster.local
+    {{- end }}
+  issuerRef: { name: ruum-data-ca, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: data-pooler-tls, namespace: ruum-data }
+spec:
+  secretName: data-pooler-tls
+  duration: 26280h
+  renewBefore: 8760h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  usages: [server auth]
+  # The name that a sandbox has in its /etc/hosts (POOLER_ALIAS in crates/ruum-core/src/runtime).
+  dnsNames: [db.ruum.internal]
+  issuerRef: { name: ruum-data-ca, kind: Issuer }
+---
+# Backups: as the platform cluster's (cnpg.yaml): the backup writer key (no delete), the bucket with
+# the compliance lock, a path of its own.
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: data-backup
+  namespace: ruum-data
+  annotations: { helm.sh/resource-policy: keep }
+spec:
+  configuration:
+    destinationPath: s3://{{ .Values.backup.bucket }}/
+    endpointURL: {{ .Values.backup.endpoint }}
+    s3Credentials:
+      accessKeyId: { name: pg-backup-s3, key: ACCESS_KEY_ID }
+      secretAccessKey: { name: pg-backup-s3, key: ACCESS_SECRET_KEY }
+    wal: { compression: gzip }
+    data: { compression: gzip }
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: data
+  namespace: ruum-data
+  annotations: { helm.sh/resource-policy: keep }
+spec:
+  # One instance: one volume on one node. When the node is down, so are the customers' databases; the
+  # backup restores them elsewhere (README). No disruption budget, or a node drain never ends.
+  instances: {{ $d.instances }}
+  enablePDB: false
+  # CloudNativePG reads the major version from a tag; the digest decides which image runs.
+  imageName: {{ $d.image | replace "@" ":17@" }}
+  enableSuperuserAccess: false
+  primaryUpdateStrategy: unsupervised
+  storage: { size: {{ $d.size }}, storageClass: ruum-data }
+  resources:
+    {{- toYaml $d.resources | nindent 4 }}
+  # Shared memory of parallel queries counts against the container's memory: a small bound.
+  ephemeralVolumesSizeLimit: { shm: 64Mi, temporaryData: 1Gi }
+  affinity:
+    nodeSelector: { kubernetes.io/hostname: {{ $d.node | quote }} }
+  certificates:
+    serverCASecret: data-server-tls
+    serverTLSSecret: data-server-tls
+  # No managed roles: CNPG would take back the memberships that ruum_dbhost gets in the roles it makes.
+  # k8s/apply-data.sh makes the roles with the set-up script of the laptop stack.
+  postgresql:
+    parameters:
+      max_connections: "100"
+      shared_buffers: 128MB
+      password_encryption: scram-sha-256
+      # No logical decoding: a slot of a customer would keep WAL.
+      wal_level: replica
+      # Not one worker per session: a query and its workers have a limit each.
+      max_worker_processes: "8"
+      max_parallel_workers: "2"
+      max_parallel_workers_per_gather: "0"
+      max_parallel_maintenance_workers: "0"
+      autovacuum_max_workers: "2"
+      jit: "off"
+      # The disk is small, and one instance needs no WAL for a replica.
+      max_wal_size: 1GB
+      wal_keep_size: 64MB
+      max_slot_wal_keep_size: 1GB
+      # The log holds nothing of a customer: no statement, and no error of a statement (its message can
+      # hold a value). Starts, ends, crashes and refused logins stay.
+      log_min_messages: log
+      log_min_error_statement: panic
+      log_error_verbosity: terse
+      log_statement: none
+      log_min_duration_statement: "-1"
+      log_temp_files: "-1"
+      log_autovacuum_min_duration: "-1"
+      log_lock_waits: "off"
+    pg_hba:
+      {{- range splitList "\n" (.Files.Get "files/data-pg_hba.conf") }}
+      {{- if and . (not (hasPrefix "#" .)) }}
+      - {{ . | squote }}
+      {{- end }}
+      {{- end }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: data-backup
+        serverName: data-{{ .Values.generation }}
+  bootstrap:
+    {{- if $d.restoreFrom }}
+    recovery:
+      source: origin
+      database: ruum_home
+      owner: ruum_dbhost
+      secret: { name: data-dbhost }
+    {{- else }}
+    # An empty database that nobody uses (CNPG always makes one); the set-up closes it.
+    initdb:
+      database: ruum_home
+      owner: ruum_dbhost
+      secret: { name: data-dbhost }
+    {{- end }}
+  {{- if $d.restoreFrom }}
+  externalClusters:
+    - name: origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: data-backup
+          serverName: data-{{ $d.restoreFrom }}
+  {{- end }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: data-daily
+  namespace: ruum-data
+spec:
+  schedule: {{ $d.backupSchedule | quote }}
+  backupOwnerReference: self
+  immediate: true
+  cluster: { name: data }
+  method: plugin
+  pluginConfiguration: { name: barman-cloud.cloudnative-pg.io }
+---
+# ---------------------------------------------------------------- the pooler (backlog D5-4)
+# files/pgbouncer.ini says what it does.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: data-pooler, namespace: ruum-data }
+data:
+  pgbouncer.ini: |
+    {{- .Files.Get "files/pgbouncer.ini" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: data-pooler
+  namespace: ruum-data
+  labels: { app: data-pooler }
+spec:
+  # One: two poolers would each hold up to five connections of a role that may have five.
+  replicas: 1
+  selector:
+    matchLabels: { app: data-pooler }
+  template:
+    metadata:
+      labels: { app: data-pooler }
+      annotations:
+        ruum.space/config: {{ .Files.Get "files/pgbouncer.ini" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # PgBouncer waits for its clients to leave at SIGTERM, at most this long.
+      terminationGracePeriodSeconds: 30
+      {{- include "platform.podSecurity" . | nindent 6 }}
+      containers:
+        - name: pgbouncer
+          image: {{ $d.pooler.image }}
+          command: [pgbouncer, /etc/ruum-pooler/pgbouncer.ini]
+          ports: [{ name: postgres, containerPort: 5432 }]
+          readinessProbe: { tcpSocket: { port: postgres }, periodSeconds: 5 }
+          livenessProbe: { tcpSocket: { port: postgres }, periodSeconds: 30, failureThreshold: 5 }
+          resources:
+            {{- toYaml $d.pooler.resources | nindent 12 }}
+          {{- include "platform.restricted" . | nindent 10 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/ruum-pooler/pgbouncer.ini, subPath: pgbouncer.ini, readOnly: true }
+            - { name: auth, mountPath: /etc/ruum-pooler/auth, readOnly: true }
+            - { name: tls, mountPath: /etc/ruum-pooler/tls, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: data-pooler }
+        - name: auth
+          secret: { secretName: data-pooler-auth, items: [{ key: userlist.txt, path: userlist.txt }], defaultMode: 0440 }
+        - name: tls
+          secret: { secretName: data-pooler-tls, defaultMode: 0440 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: data-pooler, namespace: ruum-data }
+spec:
+  selector: { app: data-pooler }
+  ports: [{ name: postgres, port: 5432, targetPort: postgres }]
+---
+# ---------------------------------------------------------------- network policies
+# Nothing in and nothing out by default; ops/netpol-data.sh proves the paths.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: ruum-data }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# The cluster: ruum-server and the pooler as clients, the CNPG operator (its status port and Postgres).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: data-clients, namespace: ruum-data }
+spec:
+  podSelector:
+    matchLabels: { cnpg.io/cluster: data }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: data-pooler }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum }
+          podSelector:
+            matchLabels: { app: ruum-server }
+      ports: [{ protocol: TCP, port: 5432 }]
+---
+# Every cluster of this namespace (also the temporary one of ops/restore-test-data.sh) from the operator.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: data-operator, namespace: ruum-data }
+spec:
+  podSelector:
+    matchExpressions: [{ key: cnpg.io/cluster, operator: Exists }]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: cnpg-system }
+      ports:
+        - { protocol: TCP, port: 8000 }
+        - { protocol: TCP, port: 5432 }
+---
+# Out: DNS, the Kubernetes API of the nodes (CNPG's instance manager) and the object storage of the
+# backups (a public address on 443). Never the platform's Postgres or another service of the cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: data-egress, namespace: ruum-data }
+spec:
+  podSelector:
+    matchExpressions: [{ key: cnpg.io/cluster, operator: Exists }]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to: [{ ipBlock: { cidr: {{ .Values.nodeSubnet }} } }]
+      ports: [{ protocol: TCP, port: 6443 }]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: {{ toJson (list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16" "224.0.0.0/4" "240.0.0.0/4") }}
+      ports: [{ protocol: TCP, port: 443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: data-pooler, namespace: ruum-data }
+spec:
+  podSelector:
+    matchLabels: { app: data-pooler }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum-apps }
+      ports: [{ protocol: TCP, port: 5432 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { cnpg.io/cluster: data } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# Sandboxes reach the pooler, next to the other sandboxes-* policies (networkpolicies.yaml), and never
+# the cluster itself. Which database: the password of the app's own role.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: sandboxes-to-data-pooler, namespace: ruum-apps }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum-data }
+          podSelector:
+            matchLabels: { app: data-pooler }
+      ports: [{ protocol: TCP, port: 5432 }]
+{{- end }}

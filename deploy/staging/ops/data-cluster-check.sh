@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# The data cluster and the disks of the nodes (card DATA-STG; the check of /var that backlog O-85 asks
+# for). Reads only. ops/status-steps.sh runs it in status.sh --checks; by hand, with the admin kubeconfig:
+#
+#   deploy/staging/tool.sh bash deploy/staging/ops/data-cluster-check.sh
+#
+# 1. Every node: the free room of /var (images, logs, etcd). The kubelet starts to evict pods at 15 %.
+#    FAIL within DISK_MARGIN_MB (default 200) of that, NOTE under 1000 MB above it.
+# 2. With DATA_CLUSTER=on: the cluster is Ready, its WAL is archived, the newest base backup is younger
+#    than 26 hours, its disk is less than 80 % full, the pooler runs, ruum-server has the settings, and a
+#    Postgres process has its memory limit. A NOTE while no restore test has passed in 35 days.
+# Prints PASS, NOTE, FAIL or SKIP lines; exit 1 on a FAIL. No name of a customer's database.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
+export KUBECONFIG="${KUBECONFIG:-$WORK/kubeconfig}"
+# shellcheck source=kube-read.sh
+. "$HERE/kube-read.sh"
+trap kread_cleanup EXIT
+MARGIN="${DISK_MARGIN_MB:-200}"
+[[ "$MARGIN" =~ ^[0-9]{1,5}$ ]] || { echo "DISK_MARGIN_MB must be a number" >&2; exit 64; }
+on="${DATA_CLUSTER:-$(sed -n 's/^DATA_CLUSTER=//p' "$HERE/../versions.env")}"
+fail=0
+pass() { printf 'PASS %s\n' "$*"; }
+note() { printf 'NOTE %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+finish() { exit "$fail"; }
+
+if ! nodes="$(kread --nonempty kubectl get nodes -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}')"; then
+  bad "disks: cannot list the nodes: $(kread_err)"
+else
+  for n in $nodes; do
+    line="$(kread --nonempty kubectl get --raw "/api/v1/nodes/$n/proxy/stats/summary" |
+      jq -r '.node.fs | "\(.availableBytes / 1000000 | floor) \(.capacityBytes * 0.15 / 1000000 | floor)"' 2>/dev/null)" || line=""
+    read -r free evict <<<"$line"
+    if ! [[ "$free" =~ ^[0-9]+$ && "$evict" =~ ^[0-9]+$ ]]; then bad "disk of $n: cannot read the kubelet's numbers: $(kread_err)"
+    elif ((free < evict + MARGIN)); then bad "disk of $n: /var has $free MB free; the kubelet evicts pods at $evict MB (backlog O-85)"
+    elif ((free < evict + 1000)); then note "disk of $n: /var has $free MB free, $((free - evict)) MB above the kubelet's limit (backlog O-85)"
+    else pass "disk of $n: /var has $free MB free"; fi
+  done
+fi
+
+case "$on" in
+  on) ;;
+  off) echo "SKIP the data cluster: DATA_CLUSTER is off (versions.env)"; finish ;;
+  *) bad "DATA_CLUSTER in versions.env is not on or off"; finish ;;
+esac
+if ! c="$(kread --nonempty kubectl -n ruum-data get cluster data -o json)"; then bad "data cluster: cannot read it: $(kread_err)"; finish; fi
+cond() { jq -r --arg t "$1" '[.status.conditions[]? | select(.type == $t) | .status][0] // "unknown"' <<<"$c"; }
+[[ "$(cond Ready)" == True ]] && pass "data cluster: Ready" || bad "data cluster: not Ready ($(jq -r '.status.phase // "no phase"' <<<"$c"))"
+[[ "$(cond ContinuousArchiving)" == True ]] && pass "data cluster: the WAL is archived" || bad "data cluster: the WAL is not archived: new data has no backup, and the disk fills"
+if ! b="$(kread kubectl -n ruum-data get backups -o json)"; then bad "data cluster: cannot read the backups: $(kread_err)"; else
+  age="$(jq -r '[.items[]? | select(.spec.cluster.name == "data" and .status.phase == "completed") | .status.stoppedAt | select(. != null) | sub("\\.[0-9]+"; "") | fromdateiso8601] | max // 0 | ((now - .) / 3600 | floor)' <<<"$b" 2>/dev/null)" || age=""
+  [[ "$age" =~ ^[0-9]+$ ]] && ((age < 26)) && pass "data cluster: the newest base backup is $age hours old" || bad "data cluster: no base backup of the last 26 hours"
+fi
+pod="$(jq -r '.status.currentPrimary // ""' <<<"$c")"
+if ! [[ "$pod" =~ ^data-[0-9]+$ ]]; then bad "data cluster: no primary"; else
+  # The program is a constant; nothing of a customer is read.
+  got="$(kread --nonempty kubectl -n ruum-data exec "$pod" -c postgres -- bash -c 'df -P /var/lib/postgresql/data | awk "NR == 2 { print \$5 + 0, \$1 }"; awk "/^Max data size/ { print \$4 }" "/proc/$(head -1 /var/lib/postgresql/data/pgdata/postmaster.pid)/limits"')" || got=""
+  read -r used dev <<<"$(head -n 1 <<<"$got")"; limit="$(sed -n 2p <<<"$got")"
+  if ! [[ "$used" =~ ^[0-9]+$ ]]; then bad "data cluster: cannot read its disk: $(kread_err)"
+  elif ((used >= 80)); then bad "data cluster: its disk is $used % full: Postgres stops when it is full (README \"The data cluster\")"
+  else pass "data cluster: its disk ($dev) is $used % full"; fi
+  [[ "$limit" =~ ^[0-9]+$ ]] && pass "data cluster: a Postgres process has at most $((limit / 1048576)) MiB of its own memory" ||
+    bad "data cluster: a Postgres process has no memory limit (backlog T-401)"
+fi
+ready="$(kread kubectl -n ruum-data get deployment data-pooler -o 'jsonpath={.status.readyReplicas}')" || ready=""
+[[ "${ready//[[:space:]]/}" == 1 ]] && pass "data cluster: the pooler runs" || bad "data cluster: the pooler does not run"
+# Names of keys only: the values stay in the cluster.
+keys="$(kread --nonempty kubectl -n ruum get secret ruum-data-cluster -o 'go-template={{range $k, $v := .data}}{{$k}} {{end}}')" || keys=""
+[[ " $keys " == *" RUUM_DBHOST_URL "* && " $keys " == *" RUUM_KUBE_POOLER "* ]] && pass "data cluster: ruum-server has its settings" ||
+  bad "data cluster: the Secret ruum/ruum-data-cluster is missing or not whole: run the platform step"
+tested="$(kread kubectl -n ruum-data get configmap restore-test --ignore-not-found -o 'jsonpath={.data.passed}')" || tested=""
+tested="${tested//[[:space:]]/}"
+if [[ "$tested" =~ ^[0-9]{4}(-[0-9]{2}){2}T([0-9]{2}:){2}[0-9]{2}Z$ ]] && jq -en --arg t "$tested" 'now - ($t | fromdateiso8601) < 35 * 86400' >/dev/null; then
+  pass "data cluster: the restore test passed on $tested"
+else note "data cluster: no restore test passed in the last 35 days (ops/restore-test-data.sh)"; fi
+finish

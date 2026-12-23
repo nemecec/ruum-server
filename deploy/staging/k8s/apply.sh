@@ -61,6 +61,8 @@ k() { kubectl "$@"; }
 . "$STG/ops/deploy-lock.sh"
 # shellcheck source=../ops/secret-readers.sh
 . "$STG/ops/secret-readers.sh"
+# shellcheck source=apply-data.sh
+. "$HERE/apply-data.sh"
 
 # The deploy controller image (backlog O-34), checked before anything changes.
 [[ "${DEPLOY_CONTROLLER_COMMIT:-}" =~ $RUUM_COMMIT_RE ]] ||
@@ -136,6 +138,7 @@ elif why="$(running_deploy)"; then
   die "a deploy runs now ($why). Wait for it (deploy/staging/status.sh), or, admin only, pass --ignore-running-deploy to the platform step"
 fi
 
+data_cluster_check
 log "namespaces, network policy engine, local-path storage"
 k apply -f "$HERE/manifests/namespaces.yaml" >/dev/null
 k apply -f "$HERE/manifests/kube-network-policies.yaml" >/dev/null
@@ -182,6 +185,7 @@ printf 'preshared-key=%s\ndatastore-uri=postgres://spicedb:%s@pg-rw.data.svc.clu
 } | secret ops blob-copy
 # ruum/ruum-migrate-db and ruum/ruum-server-env: after the grants of ruum_app (below).
 
+data_cluster_secrets
 # `helmfile sync`, not `apply`: apply needs the helm-diff plugin, which the tools image does not
 # carry (every tool there is pinned by SHA-256; a plugin would be one more download).
 # NATS left the platform (card O-NATS): its workload goes before the platform chart drops the
@@ -606,6 +610,13 @@ if [[ "$deny_before" != "$STG_EGRESS_DENY" ]] && k -n ruum get deployment ruum-e
     die "the egress proxy did not restart with the new EGRESS_DENY (deploy/staging/tool.sh kubectl -n ruum describe pods -l app=ruum-egress)"
 fi
 
+# The data cluster of customers (card DATA-STG). Its failure does not stop the rest of the platform: the
+# step fails at its end. The subshell keeps `set -e` (it is no part of a condition).
+set +e
+(set -e; data_cluster_setup)
+data_cluster_status=$?
+set -e
+
 # What reads a changed Secret or CA at its start gets new pods now (card OPS-9; the record is in
 # ops/secret-readers.sh). After every Secret above is written, before the charts: a chart that waits
 # for its pods must not wait for pods with an old password.
@@ -634,4 +645,5 @@ log "deployer kubeconfig (namespaced, review 2 O-1)"
 bash "$STG/ops/deployer-kubeconfig.sh"
 log "observer kubeconfig (read-only troubleshooting, O-51)"
 bash "$STG/ops/deployer-kubeconfig.sh" observer
+[[ $data_cluster_status == 0 ]] || die "the platform is up, but the data cluster is not (above): fix it and run the platform step again"
 log "platform is up (generation $generation${restore_from:+, restored from $restore_from})"

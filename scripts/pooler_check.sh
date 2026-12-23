@@ -20,7 +20,7 @@ failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
 cleanup() {
-  docker rm -f "$id-pg" "$id-pooler" >/dev/null 2>&1
+  docker rm -f -v "$id-pg" "$id-pooler" "$id-app" >/dev/null 2>&1
   docker network rm "$id" >/dev/null 2>&1
   [[ -n "${PG_IMAGE_GIVEN:-}" ]] || docker rmi "$id-image" >/dev/null 2>&1
   rm -rf "$T"
@@ -133,6 +133,28 @@ no "a session over its memory limit gets an error" 'out of memory' "$(app "$APP"
 no "one huge value too" 'out of memory' "$(app "$APP" "$DB" -c "select length(string_agg(repeat('x', 1000000), '')) from generate_series(1, 700)")"
 yes "Postgres did not restart" "$start" "$(su -d postgres -c 'select pg_postmaster_start_time()')"
 yes "the process is called postgres (CloudNativePG looks for it)" postgres "$(docker exec "$id-pg" cat /proc/1/comm)"
+
+# The test app of ops/data-app-check.sh with the URL that a sandbox gets (binding_url in crates/ruum-core/
+# src/apps/bindings/database.rs): Node.js' driver checks the pooler's name against the CA file.
+dbhost -d "$DB" >/dev/null <<SQL || fail "the table of the test app"
+$(grep -v '^--' "$ROOT/deploy/staging/testapps/node22-db/migrations/0001_people.sql")
+revoke all on schema public from public; grant usage on schema public to $APP; grant select, insert, update, delete on people to $APP;
+SQL
+docker run -d --name "$id-app" --network "$id" --tmpfs /tmp:exec -v "$ROOT/deploy/staging/testapps/node22-db:/src:ro" -v "$T/ca.crt:/var/run/ruum/db-ca.crt:ro" \
+  -e "RUUM_BINDING_DB=postgres://$APP:$APP_PW@$APP_HOST:5432/$DB?sslmode=verify-full&sslrootcert=/var/run/ruum/db-ca.crt" -e npm_config_cache=/tmp/npm \
+  node:22-bookworm-slim sh -c 'cp -r /src /tmp/app && cd /tmp/app && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 && exec node server.js' >/dev/null || fail "the test app did not start"
+ask() {
+  docker exec "$id-app" node -e 'fetch("http://127.0.0.1:8080" + process.argv[2], { method: process.argv[1] }).then((r) => r.text()).then((t) => process.stdout.write(t.trim())).catch(() => process.exit(1))' "$1" "$2" 2>/dev/null
+}
+for _ in $(seq 1 60); do [[ "$(ask GET /healthz)" == ok ]] && break; sleep 1; done
+yes "the test app reads its rows with verify-full and the CA file" '{"rows":20,"pseudonyms":0,"clear":20,"sslmode":"verify-full","ca":true}' "$(ask GET /state)"
+cluster="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$id\").IPAddress}}" "$id-pg")"
+out="$(ask GET "/isolation?other=$OTHER&cluster=$cluster")"
+# Here no network policy keeps the app from Postgres: that one line is open, and shows that the test sees it.
+yes "the test app's isolation: nothing but the open network of this check" "Postgres without the pooler" "$(grep -oE '"[^"]+":"OPEN"' <<<"$out" | sed 's/":"OPEN"//; s/^"//')"
+yes "and it tried everything" 10 "$(grep -oE '"(refused|OPEN)"' <<<"$out" | grep -c .)"
+yes "the test app's query over the memory limit" '{"query":"refused"}' "$(ask GET /memory)"
+yes "the test app deletes its rows" '{"rows":0,"pseudonyms":0,"clear":0,"sslmode":"verify-full","ca":true}' "$(ask POST /delete)"
 
 if [[ "${1:-}" == --memory ]]; then
   echo "== sessions at their memory limit in a container of $MEMORY"

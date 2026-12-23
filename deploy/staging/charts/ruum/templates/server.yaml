@@ -124,8 +124,8 @@ spec:
           # - RUUM_OIDC_CLIENT_SECRET: ruum-web is a public client with PKCE (zitadel-bootstrap.sh);
           # - RUUM_OIDC_REDIRECT_URI: the default <RUUM_PUBLIC_URL>/v1/auth/callback is the URI
           #   that zitadel-bootstrap.sh registers;
-          # - RUUM_DBHOST_URL: staging runs step 1 (decision 0007) and has no data cluster, so
-          #   createDatabase answers 422. Add it with a data cluster.
+          # - RUUM_DBHOST_URL and the other settings of the databases: the Secret ruum-data-cluster
+          #   has them all (k8s/apply-data.sh). Without it createDatabase answers 422.
           # RUUM_LOCAL_KEK_FILE is set (below), although staging has no databases: app sign-in,
           # the runtime API and telemetry make tenant keys too, and the server refuses to start
           # with Postgres but without a KEK (staging 2026-12-02: two replicas with random KEKs).
@@ -135,6 +135,8 @@ spec:
             # RUUM_SPICEDB_PRESHARED_KEY, RUUM_TOKEN_SIGNING_KEY, RUUM_CONTENT_SIGNING_KEY,
             # RUUM_SIGNUP_ALLOWED_EMAILS, RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS (k8s/apply.sh).
             - secretRef: { name: ruum-server-env }
+            # The data cluster (card DATA-STG): only with DATA_CLUSTER=on in versions.env.
+            - secretRef: { name: ruum-data-cluster, optional: true }
           env:
             - { name: RUST_LOG, value: "info" }
             - { name: RUUM_BIND, value: "0.0.0.0:8491" }
@@ -325,6 +327,7 @@ spec:
           {{- include "ruum.restricted" . | nindent 10 }}
           volumeMounts:
             - { name: pg-ca, mountPath: /pg-ca, readOnly: true }
+            - { name: data-ca, mountPath: /data-ca, readOnly: true }
             - { name: spool, mountPath: /spool }
             - { name: tmp, mountPath: /tmp }
             - { name: local-kek, mountPath: /var/run/secrets/ruum-kek, readOnly: true }
@@ -350,6 +353,9 @@ spec:
       volumes:
         - name: pg-ca
           secret: { secretName: pg-ca, items: [{ key: ca.crt, path: ca.crt }] }
+        # The CA of the data cluster and its pooler (public; card DATA-STG).
+        - name: data-ca
+          secret: { secretName: data-ca, items: [{ key: ca.crt, path: ca.crt }], optional: true }
         - name: spool
           emptyDir: { sizeLimit: 2Gi }
         - name: tmp
