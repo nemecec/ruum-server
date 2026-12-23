@@ -1397,14 +1397,15 @@ with the reason; the actor is the admin's user, with no IP, user agent or sign-i
 ## Old records (card ERASE-1, decision 0011-1)
 
 The server deletes the audit log after a year, the network address and browser in it after 90 days, and
-the journal, the kept addresses of email grants and the database query log after 90 days. On staging
+the journal, the kept addresses of email grants, the payload of finished hook deliveries and the database
+query log after 90 days. On staging
 this starts as a **dry run**: `server.retention: "dry-run"` in `charts/ruum/values.yaml` (`RUUM_RETENTION`).
 
 To turn it on:
 
 1. Deploy, wait for a pass (one at the start of each server, then one each hour) and read the counts:
    `kubectl -n ruum logs deploy/ruum-server | grep "retention dry run"`. The numbers are rows of all spaces:
-   `audit`, `audit_clients`, `journal`, `addresses`, `queries`; `tenants` is the spaces that have such
+   `audit`, `audit_clients`, `journal`, `addresses`, `deliveries`, `queries`; `tenants` is the spaces that have such
    rows, `unfinished` the ones with more than a million of one kind, `failed` must be 0.
 2. Compare them with the age of the oldest space. A space younger than 90 days must have none.
 3. Turn it on only when the previous release has the card too: then the servers after a

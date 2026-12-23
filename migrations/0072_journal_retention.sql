@@ -31,7 +31,7 @@ create table journal_anchors (
     seq         bigint not null,
     type        text not null,
     at          timestamptz not null,
-    parent_id   uuid,                         -- slot 'parent' only: the folder of the node
+    parent_id   uuid check (parent_id is null or slot = 'parent'),   -- the folder of the node
     data        jsonb not null,
     primary key (tenant_id, node_id, slot)
 );

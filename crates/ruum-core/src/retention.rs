@@ -6,6 +6,7 @@
 //! | the network address and the browser in `audit` | [`AUDIT_CLIENT_DAYS`] days | cleared, the row stays |
 //! | `journal` (changes) | [`JOURNAL_DAYS`] days | deleted; [`crate::journal::anchors`] keeps the IDs that the changes feed needs |
 //! | `journal_addresses` (addresses of email grantees) | [`JOURNAL_DAYS`] days after the last entry that names the grant | deleted |
+//! | the payload of finished `provider_deliveries` (the person and the item of a change) | [`JOURNAL_DAYS`] days | cleared, the row stays: `is_copy_target` reads it; an unfinished delivery stays whole |
 //! | `database_queries` (the query log) | [`QUERY_DAYS`] days | deleted |
 //!
 //! The times are the same for every space. `ruum-server` runs [`run`] when it has a database. One
@@ -84,6 +85,7 @@ pub struct Counts {
     /// it deletes no entry of a purge, so there is nothing to clean up after.
     pub anchors: u64,
     pub addresses: u64,
+    pub deliveries: u64,
     pub queries: u64,
     /// Spaces with at least one such row.
     pub tenants: u64,
@@ -102,15 +104,18 @@ enum Kind {
     /// After [`Kind::Journal`]: the facts of the nodes below purged folders.
     Anchor,
     Address,
+    /// The payload of a finished hook delivery.
+    Delivery,
     Query,
 }
 
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 7] = [
     Kind::Audit,
     Kind::AuditClient,
     Kind::Journal,
     Kind::Anchor,
     Kind::Address,
+    Kind::Delivery,
     Kind::Query,
 ];
 
@@ -119,7 +124,7 @@ impl Kind {
         let days = match self {
             Kind::Audit => AUDIT_DAYS,
             Kind::AuditClient => AUDIT_CLIENT_DAYS,
-            Kind::Journal | Kind::Anchor | Kind::Address => JOURNAL_DAYS,
+            Kind::Journal | Kind::Anchor | Kind::Address | Kind::Delivery => JOURNAL_DAYS,
             Kind::Query => QUERY_DAYS,
         };
         now - time::Duration::days(days)
@@ -158,6 +163,13 @@ impl Kind {
                  order by last_named_at limit $3 for update) \
                  delete from journal_addresses a using old \
                  where a.tenant_id = $1 and a.grant_id = old.grant_id"
+            }
+            Kind::Delivery => {
+                "update provider_deliveries set payload = '{}', last_error = null \
+                 where tenant_id = $1 and delivery_id in \
+                 (select delivery_id from provider_deliveries where tenant_id = $1 \
+                  and created_at < $2 and delivered_at is not null and payload <> '{}'::jsonb \
+                  order by created_at limit $3)"
             }
             Kind::Query => {
                 "delete from database_queries where tenant_id = $1 and id in \
@@ -204,6 +216,11 @@ impl Kind {
                 "select count(*) from (select 1 from journal_addresses where tenant_id = $1 \
                  and last_named_at < $2 limit $3) x"
             }
+            Kind::Delivery => {
+                "select count(*) from (select 1 from provider_deliveries where tenant_id = $1 \
+                 and created_at < $2 and delivered_at is not null and payload <> '{}'::jsonb \
+                 limit $3) x"
+            }
             Kind::Query => {
                 "select count(*) from (select 1 from database_queries where tenant_id = $1 \
                  and at < $2 limit $3) x"
@@ -227,6 +244,7 @@ impl Counts {
             Kind::Journal => &mut self.journal,
             Kind::Anchor => &mut self.anchors,
             Kind::Address => &mut self.addresses,
+            Kind::Delivery => &mut self.deliveries,
             Kind::Query => &mut self.queries,
         }
     }
@@ -360,6 +378,7 @@ pub async fn run(pool: PgPool, mode: Mode) {
                     journal = c.journal,
                     anchors = c.anchors,
                     addresses = c.addresses,
+                    deliveries = c.deliveries,
                     queries = c.queries,
                     tenants = c.tenants,
                     unfinished = c.unfinished,

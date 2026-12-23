@@ -492,6 +492,7 @@ pub(crate) async fn drop_purged_batch(
     if marked.is_empty() {
         return Ok((0, false));
     }
+    // One row per node: only the slot `parent` has a `parent_id`.
     let below: Vec<Uuid> = sqlx::query_scalar(
         "select node_id from journal_anchors where tenant_id = $1 and parent_id = any($2) \
          limit $3",
