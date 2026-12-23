@@ -311,16 +311,17 @@ mod tests {
             slots
         };
         let grant = |role: &str| json!({ "grant_id": id, "role": role, "grantee": { "type": "user", "id": user } });
+        let updated = |role: &str| json!({ "grant_id": id, "old_role": "view", "new_role": role, "grantee": { "type": "user", "id": user } });
         let place = json!({ "parent_id": folder });
         let g = format!("grant:{id}");
         add(&mut facts, EventType::NodeCreated, place.clone());
         add(&mut facts, EventType::GrantAdded, grant("view"));
         assert_eq!(
-            add(&mut facts, EventType::GrantUpdated, grant("edit")),
+            add(&mut facts, EventType::GrantUpdated, updated("edit")),
             [g.clone(), "parent".into()]
         );
         add(&mut facts, EventType::NodeTrashed, place.clone());
-        add(&mut facts, EventType::GrantUpdated, grant("manage"));
+        add(&mut facts, EventType::GrantUpdated, updated("manage"));
         assert_eq!(
             add(&mut facts, EventType::GrantRemoved, grant("manage")),
             [

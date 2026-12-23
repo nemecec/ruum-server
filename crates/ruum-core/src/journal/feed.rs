@@ -569,8 +569,9 @@ impl Memo<'_> {
             if e.event == EventType::GrantRemoved || !mine {
                 continue;
             }
-            // An unknown role counts as the lowest one.
-            let role = serde_json::from_value(e.data["role"].clone()).unwrap_or(Role::View);
+            // `grant.updated` names the role `new_role`. An unknown role counts as the lowest one.
+            let role = e.data.get("new_role").unwrap_or(&e.data["role"]);
+            let role = serde_json::from_value(role.clone()).unwrap_or(Role::View);
             out.push((e.seq, at_since, role));
         }
         Ok(out)

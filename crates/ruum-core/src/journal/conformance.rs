@@ -380,6 +380,7 @@ async fn the_retention_keeps_the_access_before_a_trash(h: &dyn Harness) {
         data,
     };
     let grant = |role: &str| json!({ "grant_id": id, "role": role, "grantee": { "type": "user", "id": guest } });
+    let updated = |role: &str| json!({ "grant_id": id, "old_role": "view", "new_role": role, "grantee": { "type": "user", "id": guest } });
     // A member link: its place before the trash and its target have the same position.
     let mut link = created(node, folder);
     link.data["link_kind"] = json!("member");
@@ -393,7 +394,7 @@ async fn the_retention_keeps_the_access_before_a_trash(h: &dyn Harness) {
         .append(&ctx, entry(EventType::NodeTrashed, place.clone()))
         .await;
     let up = h
-        .append(&ctx, entry(EventType::GrantUpdated, grant("manage")))
+        .append(&ctx, entry(EventType::GrantUpdated, updated("manage")))
         .await;
     h.append(&ctx, entry(EventType::GrantRemoved, grant("manage")))
         .await;
@@ -410,7 +411,10 @@ async fn the_retention_keeps_the_access_before_a_trash(h: &dyn Harness) {
         let states: Vec<_> = grants
             .iter()
             .filter(|e| e.event != EventType::GrantRemoved)
-            .map(|e| (e.seq, e.data["role"].as_str().unwrap()))
+            .map(|e| {
+                let role = e.data.get("new_role").unwrap_or(&e.data["role"]);
+                (e.seq, role.as_str().unwrap())
+            })
             .collect();
         assert_eq!(states, [(up.seq, "manage"), (added.seq, "view")], "{cut}");
     }

@@ -363,6 +363,12 @@ fn purged() -> Value {
     json!({ "name": "f", "subtree_count": 1, "reason": "by_request" })
 }
 
+/// The data of `grant.updated` for the grant of `added` (the schema has no `role` there).
+fn updated(added: Value, role: &str) -> Value {
+    json!({ "grant_id": added["grant_id"], "grantee": added["grantee"],
+            "old_role": added["role"], "new_role": role })
+}
+
 fn grant(grantee: Value) -> Value {
     json!({ "grant_id": Uuid::now_v7(), "grantee": grantee, "role": "view" })
 }
@@ -1294,7 +1300,11 @@ async fn a_purge_reaches_who_had_access_before_the_trash_after_the_retention() {
             w.add(Some(theirs), EventType::NodeTrashed, trashed(w.secret));
             let mut cut = w.add(Some(node), EventType::NodeTrashed, trashed(folder));
             if let Some(event) = changed {
-                cut = w.add(Some(node), event, g);
+                let mut data = g;
+                if event == EventType::GrantUpdated {
+                    data = updated(data, "edit");
+                }
+                cut = w.add(Some(node), event, data);
             }
             // Access that begins after the trash still shows nothing.
             let late = grant(json!({ "type": "user", "id": w.user }));
@@ -1313,5 +1323,35 @@ async fn a_purge_reaches_who_had_access_before_the_trash_after_the_retention() {
                 "{on_folder} {changed:?}"
             );
         }
+    }
+}
+
+/// Kimi's re-check of ERASE-1: a grant that begins after the trash and becomes `manage` later lets
+/// the guest restore the node, so the guest gets the purge, before and after the retention.
+#[tokio::test]
+async fn a_grant_raised_to_manage_in_the_trash_shows_the_purge() {
+    for (role, sent) in [("edit", false), ("manage", true)] {
+        let fake = Fake::default();
+        let w = world(&fake);
+        let node = NodeId::new();
+        w.created(node, w.secret);
+        w.add(Some(node), EventType::NodeTrashed, trashed(w.secret));
+        let g = grant(json!({ "type": "user", "id": w.user }));
+        w.add(Some(node), EventType::GrantAdded, g.clone());
+        w.add(
+            Some(node),
+            EventType::GrantUpdated,
+            updated(g.clone(), role),
+        );
+        let cut = w.add(Some(node), EventType::GrantRemoved, g);
+        let purge = w.add(Some(node), EventType::NodePurged, purged());
+        let want = if sent { vec![purge] } else { vec![] };
+        let query = ChangesQuery {
+            after: Some(cut),
+            ..Default::default()
+        };
+        assert_eq!(seqs(&w.feed(&fake, query.clone()).await), want, "{role}");
+        w.journal.prune_before(w.ctx.tenant, cut + 1);
+        assert_eq!(seqs(&w.feed(&fake, query).await), want, "{role}");
     }
 }
