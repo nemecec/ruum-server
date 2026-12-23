@@ -3479,6 +3479,31 @@ on staging. **M3**: unchanged (P-173). **M4 "reports and more"**: the report par
 finding of the gateway keeps the widget off any more. It still waits for the rest of T-235, for T-492 and for
 the person (P-202 to P-204, P-237). R-6 and R-4 are not built, R-5 is off (O-83).
 
+Choices of run 45 (JOBS-1, APP-KEYS, CONSENT-1 and, from run 43, TREE-1; provisional, `docs/digests/2026-12-29-run45.md`):
+
+- **Migration 0073** (CONSENT-1, one new table and one new function; 0051 on its branch). It also replaces the sweep
+  function of 0046 with the same signature, so the release before (run 44) works with it.
+- **JOBS-1**: see "Scheduled jobs as built" and `deploy/staging/README.md` "Scheduled jobs on staging" (P-261).
+  `jobs.enabled` is true from the first release with this card.
+- **APP-KEYS**: see "The keys that check a visitor" and `contracts/apps/runtime.openapi.yaml` (P-262). The SDK refuses a token with
+  an unknown `actor`, unless the app sets `allowUnknownActors`. This is a change of behaviour of the SDK and of the
+  contract's text, not an addition; no such token exists today.
+- **CONSENT-1**: see "No cookie without a use" (P-263). A visitor without sign-in has a new `sub` for each request.
+- **TREE-1**: see `docs/FOUNDATION.md` "Permission changes: the outbox and the tree" (P-265). **Migrations 0074** (one nullable
+  column of `authz_outbox`) and **0075** (one index, built `CONCURRENTLY`); 0072 and 0073 on its branch. The release before
+  works with both. A change of the tree can answer `409` with `Retry-After` when others wait before it.
+- **The integration** (P-264): the time that a report holds and shows its encrypted copies ends with the plan's
+  logs also when the reporter removed a field (PRIV-2 next to CONSENT-1); the receipt page says that shared values
+  go 30 days after the report closes.
+- **The integration, after Kimi's re-check** (P-264): a refusal with a time to wait is never read as "done already" by a clean-up;
+  a stored permission row names each relationship once, so the release before can send it; `tree-repair` starts no workers.
+- **Not taken**: the other cards of run 43 (PUBLISH-2, FILES-SAFE, IDEMP-1, MAIL-1; see the digest).
+
+Milestones after run 45: M1 and M2 are done. **M3**: an app in a sandbox can check its visitor, which the template with
+sign-in needed (P-97); the benchmark is open (M-2b, P-173). **M4 "reports and more"**: reports 8 of 8 built and without a
+cookie; the widget waits for the rest of T-235, for T-492 and for the person (P-202 to P-204, P-237). Scheduled
+jobs (R-5) go on with the next release. R-6 and R-4 are not built.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
