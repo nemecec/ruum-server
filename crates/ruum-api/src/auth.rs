@@ -1204,6 +1204,183 @@ mod tests {
         }
     }
 
+    /// The server waits at its shutdown for a write whose client went away (card IDEMP-1, WEB-4).
+    #[tokio::test]
+    async fn the_shutdown_waits_for_a_write_without_its_client() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "drain@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let (started, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let ended = Arc::new(AtomicBool::new(false));
+        let handler = {
+            let (started, release, ended) = (started.clone(), release.clone(), ended.clone());
+            move || async move {
+                started.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                ended.store(true, Ordering::SeqCst);
+                "done"
+            }
+        };
+        let things: axum::Router = axum::Router::new()
+            .route("/v1/things", axum::routing::post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                idempotency,
+            ))
+            .with_state(state);
+        let client = tokio::spawn(async move {
+            let headers = [
+                ("cookie", cookies.as_str()),
+                ("ruum-csrf", csrf.as_str()),
+                ("idempotency-key", "drain-key-0001"),
+            ];
+            call(&things, Method::POST, "/v1/things", &headers, None).await
+        });
+        started.acquire().await.unwrap().forget();
+        client.abort();
+        assert!(client.await.is_err(), "the client went away");
+        let early = tokio::time::timeout(Duration::from_millis(200), keyed_writes_done()).await;
+        assert!(early.is_err(), "the write still runs");
+        release.add_permits(1);
+        // The count is of the whole process: keyed writes of other tests may still run.
+        tokio::time::timeout(Duration::from_secs(60), keyed_writes_done())
+            .await
+            .expect("the write has ended");
+        assert!(ended.load(Ordering::SeqCst));
+    }
+
+    /// Every operation that is one write says so after its commit, so a failure between the
+    /// commit and the answer keeps its key (card IDEMP-1, Kimi review). Operations that write
+    /// nothing do not.
+    #[tokio::test]
+    async fn single_writes_say_that_they_are_committed() {
+        use crate::routes::auth::tests::{Res, call, sign_in};
+        use ruum_core::identity::idempotency::CommitMark;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+
+        let mut s = ruum_core::Services::in_memory();
+        let oidc = Arc::new(ruum_core::identity::memory::MemoryOidcClient::default());
+        s.oidc = oidc.clone();
+        // `createIssue` needs a template.
+        let gallery = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gallery");
+        let gallery = ruum_core::templates::DirTemplateSource::load(
+            &gallery,
+            &ruum_core::templates::LoadOptions::default(),
+        );
+        s.templates = Arc::new(ruum_core::templates::TemplateService::new(Arc::new(
+            gallery.unwrap_or_else(|e| panic!("the gallery loads: {e}")),
+        )));
+        let app = crate::router(AppState::new(s, crate::ApiConfig::default()));
+        let (session, csrf) = sign_in(&app, &oidc, "single@example.test").await;
+        let cookie = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let base = [("cookie", cookie.as_str()), ("ruum-csrf", csrf.as_str())];
+        let mark = CommitMark::default();
+        let team = mark
+            .watch(call(
+                &app,
+                Method::POST,
+                "/v1/tenants",
+                &base,
+                Some(json!({ "name": "Garden" })),
+            ))
+            .await;
+        assert_eq!(team.status.as_u16(), 201, "{}", team.body);
+        assert!(mark.is_set(), "createTenant");
+        let tid = team.body["id"].as_str().unwrap().to_string();
+        let root = team.body["root_node_id"].as_str().unwrap().to_string();
+        let headers = [base[0], base[1], ("ruum-tenant", tid.as_str())];
+        let run = async |method: Method, uri: String, body: Option<Value>, writes: bool| -> Res {
+            let mark = CommitMark::default();
+            let r = mark
+                .watch(call(&app, method.clone(), &uri, &headers, body))
+                .await;
+            assert!(r.status.is_success(), "{method} {uri}: {}", r.body);
+            assert_eq!(mark.is_set(), writes, "{method} {uri}");
+            r
+        };
+        let (post, patch) = (Method::POST, Method::PATCH);
+        let new =
+            |kind: &str, name: &str| Some(json!({ "parent_id": root, "kind": kind, "name": name }));
+        let folder = run(post.clone(), "/v1/nodes".into(), new("folder", "A"), true).await;
+        let a = folder.body["node"]["id"].as_str().unwrap().to_string();
+        let file = run(post.clone(), "/v1/nodes".into(), new("file", "b.txt"), true).await;
+        let b = file.body["node"]["id"].as_str().unwrap().to_string();
+        run(Method::GET, format!("/v1/nodes/{a}"), None, false).await;
+        let name = Some(json!({ "name": "A2" }));
+        run(post.clone(), format!("/v1/nodes/{a}/rename"), name, true).await;
+        let into = Some(json!({ "parent_id": a }));
+        run(post.clone(), format!("/v1/nodes/{b}/move"), into, true).await;
+        let to_root = Some(json!({ "parent_id": root }));
+        run(post.clone(), format!("/v1/nodes/{b}/copy"), to_root, true).await;
+        let text = Some(json!("content"));
+        run(Method::PUT, format!("/v1/nodes/{b}/content"), text, true).await;
+        let sharing = Some(json!({ "editors_can_share": false }));
+        run(
+            patch.clone(),
+            format!("/v1/nodes/{a}/sharing"),
+            sharing,
+            true,
+        )
+        .await;
+        let grant = Some(json!({
+            "grantee": { "type": "email", "email": "guest@example.test" },
+            "role": "view",
+            "notify": false,
+        }));
+        let grant = run(post.clone(), format!("/v1/nodes/{a}/grants"), grant, true).await;
+        let g = grant.body["grant"]["id"].as_str().unwrap().to_string();
+        let role = Some(json!({ "role": "edit" }));
+        run(
+            patch.clone(),
+            format!("/v1/nodes/{a}/grants/{g}"),
+            role,
+            true,
+        )
+        .await;
+        run(post.clone(), format!("/v1/nodes/{b}/trash"), None, true).await;
+        run(post.clone(), format!("/v1/nodes/{b}/restore"), None, true).await;
+        let issue = Some(json!({
+            "parent_id": root, "title": "Weeds", "template_id": "gallery:issue-bug",
+            "fields": { "steps": "look", "actual": "weeds" },
+        }));
+        run(post.clone(), "/v1/issues".into(), issue, true).await;
+        let database = Some(json!({
+            "parent_id": root,
+            "name": "plants",
+            "manifest": { "engine": "sqlite", "version": "3", "plan": "shared-small" },
+        }));
+        run(post.clone(), "/v1/databases".into(), database, true).await;
+        // An empty file; only the last step of an upload writes it.
+        let params = ruum_core::blobs::chunking_for(0, None);
+        let upload = Some(json!({
+            "target": "new_file",
+            "parent_id": root,
+            "name": "empty.txt",
+            "chunking": params.id.to_string(),
+            "size": 0,
+            "content_hash": ruum_core::blobs::Hash::of(b""),
+            "chunks": [],
+        }));
+        let upload = run(post.clone(), "/v1/uploads".into(), upload, false).await;
+        let up = upload.body["id"].as_str().unwrap().to_string();
+        run(
+            post.clone(),
+            format!("/v1/uploads/{up}/complete"),
+            None,
+            true,
+        )
+        .await;
+        let renamed = Some(json!({ "name": "Garden 2" }));
+        run(patch, format!("/v1/tenants/{tid}"), renamed, true).await;
+    }
+
     #[test]
     fn the_pseudonym_route_keeps_no_request_hash() {
         let id = "0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a";

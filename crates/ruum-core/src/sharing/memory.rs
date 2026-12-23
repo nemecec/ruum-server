@@ -790,6 +790,7 @@ impl SharingStore for MemorySharingStore {
             EventType::NodeSharingUpdated,
             json!({ "old_editors_can_share": old, "new_editors_can_share": editors_can_share }),
         )?;
+        crate::identity::idempotency::store_committed();
         let node = self.nodes.get(ctx, node).await?;
         Ok(Written {
             value: node,

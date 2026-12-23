@@ -71,23 +71,49 @@ pub enum Drained {
     Ended,
     /// After the stop, every open connection finished within the grace time.
     Clean,
-    /// The grace time ran out with connections still open.
+    /// The grace time ran out with connections still open, or with writes that still run.
     TimedOut,
 }
 
 /// Runs `servers` (all listeners, each with a graceful shutdown on `stop`) until they end. Once
-/// `stop` resolves, waits at most `grace` for them to finish.
-pub async fn drain<S>(servers: S, stop: Stop, grace: Duration) -> std::io::Result<Drained>
+/// `stop` resolves, waits at most `grace` for them to finish, and then for `writes`: the writes
+/// whose clients went away, which no connection shows (`ruum_api::auth::keyed_writes_done`, card
+/// IDEMP-1).
+pub async fn drain<S, W>(
+    servers: S,
+    writes: W,
+    stop: Stop,
+    grace: Duration,
+) -> std::io::Result<Drained>
 where
     S: Future<Output = std::io::Result<()>>,
+    W: Future<Output = ()>,
 {
     tokio::pin!(servers);
-    tokio::select! {
-        result = &mut servers => return result.map(|()| Drained::Ended),
-        () = stop.stopped() => {}
-    }
-    match tokio::time::timeout(grace, &mut servers).await {
-        Ok(result) => result.map(|()| Drained::Clean),
+    let ended = tokio::select! {
+        result = &mut servers => {
+            result?;
+            true
+        }
+        () = stop.stopped() => false,
+    };
+    // Servers without a connection can end in the same moment as the stop, so the writes are
+    // waited for in both cases.
+    let rest = async {
+        if !ended {
+            servers.await?;
+        }
+        writes.await;
+        Ok::<(), std::io::Error>(())
+    };
+    match tokio::time::timeout(grace, rest).await {
+        Ok(result) => result.map(|()| {
+            if ended {
+                Drained::Ended
+            } else {
+                Drained::Clean
+            }
+        }),
         Err(_) => Ok(Drained::TimedOut),
     }
 }
@@ -135,7 +161,7 @@ mod tests {
     async fn an_open_request_finishes_during_the_drain() {
         let (handle, stop) = stop_pair();
         let (addr, serve) = server(Duration::from_millis(400), stop.clone()).await;
-        let drained = tokio::spawn(drain(serve, stop, Duration::from_secs(5)));
+        let drained = tokio::spawn(drain(serve, async {}, stop, Duration::from_secs(5)));
         let request = tokio::spawn(get_slow(addr));
         tokio::time::sleep(Duration::from_millis(100)).await;
         handle.stop();
@@ -151,7 +177,7 @@ mod tests {
     async fn the_grace_time_ends_the_drain() {
         let (handle, stop) = stop_pair();
         let (addr, serve) = server(Duration::from_secs(30), stop.clone()).await;
-        let drained = tokio::spawn(drain(serve, stop, Duration::from_millis(300)));
+        let drained = tokio::spawn(drain(serve, async {}, stop, Duration::from_millis(300)));
         let _request = tokio::spawn(get_slow(addr));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
@@ -160,11 +186,41 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// A write whose client went away holds the drain up after the last connection closed, and at
+    /// most for the grace time.
+    #[tokio::test]
+    async fn a_write_without_a_client_holds_the_drain() {
+        for (write, grace, clean) in [(200, 5_000, true), (30_000, 200, false)] {
+            let (handle, stop) = stop_pair();
+            let servers = {
+                let stop = stop.clone();
+                async move {
+                    stop.stopped().await;
+                    Ok(())
+                }
+            };
+            let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writes = {
+                let ended = ended.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(write)).await;
+                    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+            handle.stop();
+            let r = drain(servers, writes, stop, Duration::from_millis(grace)).await;
+            // The servers end at the stop itself, so `Ended` and `Clean` are both right.
+            let in_time = r.unwrap() != Drained::TimedOut;
+            assert_eq!(in_time, clean);
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), clean);
+        }
+    }
+
     /// Without a stop, the result of the servers passes through.
     #[tokio::test]
     async fn servers_that_end_by_themselves() {
         let (_h, stop) = stop_pair();
-        let r = drain(async { Ok(()) }, stop, Duration::from_secs(1)).await;
+        let r = drain(async { Ok(()) }, async {}, stop, Duration::from_secs(1)).await;
         assert_eq!(r.unwrap(), Drained::Ended);
     }
 }

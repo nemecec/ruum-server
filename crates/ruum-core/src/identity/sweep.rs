@@ -57,11 +57,15 @@ async fn sweep_here(pool: &PgPool) -> Result<Swept> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    // A spent token is needed while its grant lives and the token itself could still be valid.
+    // A spent token is needed while its grant lives and the token itself could still be valid. The
+    // triggers of migration 0077 delete the same rows, one grant at a time, in their own order:
+    // this statement skips a row that one of them holds, so the two never wait for each other.
     let oauth_spent_tokens = sqlx::query(
-        "delete from agent_oauth_spent_tokens s using agent_oauth_grants g \
-         where g.tenant_id = s.tenant_id and g.id = s.grant_id \
-         and (g.ended_at is not null or s.spent_at < now() - make_interval(days => $1))",
+        "delete from agent_oauth_spent_tokens where token_hash in (\
+         select s.token_hash from agent_oauth_spent_tokens s join agent_oauth_grants g \
+         on g.tenant_id = s.tenant_id and g.id = s.grant_id \
+         where g.ended_at is not null or s.spent_at < now() - make_interval(days => $1) \
+         for update of s skip locked)",
     )
     .bind(crate::agents::oauth::REFRESH_DAYS as i32)
     .execute(&mut *tx)

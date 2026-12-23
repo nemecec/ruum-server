@@ -344,6 +344,7 @@ impl MemoryContentStore {
                 }
             }
         };
+        crate::identity::idempotency::store_committed();
         let node = match &self.deps.heads {
             Some(h) => {
                 h.set_head(ctx, node.id, version.id, version.size_bytes)

@@ -9286,6 +9286,7 @@ export interface operations {
             /** @description Where the browser goes next. */
             200: {
                 headers: {
+                    "Cache-Control"?: "no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -11498,6 +11499,8 @@ export interface operations {
             /** @description The result. */
             200: {
                 headers: {
+                    /** @description Present when the result has rows. */
+                    "Cache-Control"?: "no-store";
                     [name: string]: unknown;
                 };
                 content: {

@@ -539,13 +539,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let servers = async move {
-        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds)?;
-        // Writes whose clients went away have no connection; they end within the grace time too
-        // (card IDEMP-1).
-        ruum_api::auth::keyed_writes_done().await;
-        Ok::<(), std::io::Error>(())
+        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds).map(|_| ())
     };
-    let drained = shutdown::drain(servers, stop, grace).await;
+    let writes = ruum_api::auth::keyed_writes_done();
+    let drained = shutdown::drain(servers, writes, stop, grace).await;
     // The meters since the last pass (card I-8).
     services.usage.stop().await;
     match drained? {
@@ -554,7 +551,7 @@ async fn main() -> anyhow::Result<()> {
         }
         shutdown::Drained::TimedOut => tracing::warn!(
             grace_seconds = grace.as_secs(),
-            "connections still open at the end of the grace time; closing them"
+            "connections or writes still open at the end of the grace time; closing them"
         ),
     }
     Ok(())

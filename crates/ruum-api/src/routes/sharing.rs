@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, patch, post};
 use ruum_core::Context;
 use ruum_core::authz::Role;
+use ruum_core::identity::idempotency::{single_write, write_committed};
 use ruum_core::identity::{AccessClaims, TokenType};
 use ruum_core::paging::{Cursor, PageRequest};
 use ruum_core::sharing::rules::{self, LINK_ACCESS_TOKEN_SECONDS, link_scope};
@@ -175,6 +176,8 @@ pub async fn add_grant(
             },
         )
         .await?;
+    // The next check can fail; a retry with the same key must not share again.
+    write_committed();
     if may_see_grantee_emails(&state, &ctx, node).await? {
         crate::names::allow_grantee_emails();
     }
@@ -210,6 +213,7 @@ pub async fn update_grant(
         .sharing
         .update_grant(&ctx, NodeId(node), GrantId(grant), b.role)
         .await?;
+    write_committed();
     let mut value = to_json(&w.value)?;
     if may_see_grantee_emails(&state, &ctx, NodeId(node)).await? {
         crate::names::allow_grantee_emails();
@@ -266,11 +270,9 @@ pub async fn update_node_sharing(
         )
         .into());
     };
-    let w = state
-        .services
-        .sharing
-        .update_node_sharing(&ctx, node, value, if_match(&headers)?)
-        .await?;
+    let sharing = &state.services.sharing;
+    let revision = if_match(&headers)?;
+    let w = single_write(sharing.update_node_sharing(&ctx, node, value, revision)).await?;
     Ok(Json(
         json!({ "node": to_json(&w.value)?, "change": to_json(&w.change)? }),
     ))

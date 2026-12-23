@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use ruum_core::databases::{CreateDatabase, Database, UpdateManifest};
+use ruum_core::identity::idempotency::single_write;
 use ruum_core::journal::Written;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -56,7 +57,8 @@ pub async fn create_database(
     RequestContext(ctx): RequestContext,
     JsonBody(b): JsonBody<CreateDatabase>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let w = state.services.databases.create(&ctx, b).await?;
+    // The node is the write: when the start of its engine fails, the reconciler goes on.
+    let w = single_write(state.services.databases.create(&ctx, b)).await?;
     Ok((StatusCode::ACCEPTED, database_write(&w)?))
 }
 

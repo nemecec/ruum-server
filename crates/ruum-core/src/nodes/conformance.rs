@@ -20,6 +20,7 @@ use crate::tenants::{MemberRole, Plan, RootCreated, Tenant, TenantKind, TenantPo
 use sqlx::PgPool;
 use std::sync::Arc;
 
+mod committed;
 mod races;
 
 struct World {
