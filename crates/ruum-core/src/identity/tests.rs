@@ -836,7 +836,151 @@ async fn sessions_keep_their_sign_in_identity(a: Area) {
     );
 }
 
+/// The audit entries of `action` in the user's home tenant.
+async fn home_audit(a: &Area, u: &User, action: &str) -> Vec<crate::audit::AuditEntry> {
+    audit_actions(a, u.home_tenant_id)
+        .await
+        .into_iter()
+        .filter(|e| e.action == action)
+        .collect()
+}
+
+/// Card MAIL-1, AUTH-1: an identity linked by its verified address is never silent. The account
+/// gets an audit entry and a notice at every address that it is known by, also the one that its
+/// own identity moved to; a first sign-in and a repeated one tell nobody.
+async fn a_linked_identity_is_audited_and_noticed(a: Area) {
+    let old = format!("info-{}@firm.test", Uuid::now_v7().simple());
+    let new = format!("alice-{}@firm.test", Uuid::now_v7().simple());
+    let first = login(&old);
+    let alice = a.identity.upsert_from_login(&first).await.unwrap();
+    a.identity.upsert_from_login(&first).await.unwrap();
+    a.deliver().await;
+    assert!(a.mailer.sent().is_empty());
+    assert!(home_audit(&a, &alice, IDENTITY_LINKED).await.is_empty());
+
+    // Her address changes at the provider: her identity follows, her account does not.
+    let mut moved = first.clone();
+    moved.email = Some(new.clone());
+    let same = a.identity.upsert_from_login(&moved).await.unwrap();
+    assert_eq!((same.id, same.email.as_str()), (alice.id, old.as_str()));
+    let ids = a.identity.identities_of(alice.id).await.unwrap();
+    assert_eq!(ids[0].email.as_deref(), Some(new.as_str()));
+    assert!(ids[0].email_verified);
+    a.identity.upsert_from_login(&moved).await.unwrap();
+    assert_eq!(
+        home_audit(&a, &alice, IDENTITY_EMAIL_CHANGED).await.len(),
+        1,
+        "one entry for one change"
+    );
+    assert!(
+        a.identity
+            .find_verified_email(&new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Somebody else signs in with the old address and is linked.
+    let linked = a.identity.upsert_from_login(&login(&old)).await.unwrap();
+    assert_eq!(linked.id, alice.id);
+    let entries = home_audit(&a, &alice, IDENTITY_LINKED).await;
+    assert_eq!(entries.len(), 1);
+    let ids = a.identity.identities_of(alice.id).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        ids.iter()
+            .any(|i| entries[0].target_id == Some(i.id.to_string()) && i.email == Some(old.clone()))
+    );
+    a.deliver().await;
+    let mut to: Vec<String> = a.mailer.sent().into_iter().map(|m| m.to).collect();
+    to.sort();
+    assert_eq!(to, vec![new, old], "both addresses hear of it");
+}
+
+/// Card MAIL-1, AUTH-6: use moves the end of a session, but never past its last day.
+#[test]
+fn a_session_has_a_last_day() {
+    let day = time::Duration::days(1);
+    let start = time::macros::datetime!(2026-01-01 10:00 UTC);
+    assert_eq!(session_expiry(start, start), start + day * 30);
+    assert_eq!(session_expiry(start, start + day * 50), start + day * 80);
+    assert_eq!(session_expiry(start, start + day * 70), start + day * 90);
+    // Used every 10 days, it ends on day 90.
+    let mut end = session_expiry(start, start);
+    let mut now = start;
+    while now < end {
+        end = session_expiry(start, now);
+        now += day * 10;
+    }
+    assert_eq!(end, start + day * 90);
+}
+
+/// Moves the start of a session `days` into the past, its last use an hour, and its end 20 days
+/// ahead, as the previous release left it.
+fn aged(s: &mut Session, days: i64) {
+    let now = crate::now();
+    s.created_at = now - time::Duration::days(days);
+    s.last_seen_at = now - time::Duration::hours(1);
+    s.expires_at = now + time::Duration::days(20);
+}
+
+#[tokio::test]
+async fn memory_sessions_end_on_their_last_day() {
+    let area = Arc::new(memory::MemoryArea::new(memory::MemoryDeps::default()));
+    let store = memory::MemoryIdentityStore::new(area.clone());
+    let u = store
+        .upsert_from_login(&login("last-day@example.test"))
+        .await
+        .unwrap();
+    let (s, secret) = store.create_session(u.id, None).await.unwrap();
+    aged(
+        &mut area.lock().sessions.get_mut(&s.id).unwrap().session,
+        80,
+    );
+    let used = store.session_by_secret(&secret).await.unwrap();
+    assert_eq!(used.expires_at, session_last_day(used.created_at));
+    aged(
+        &mut area.lock().sessions.get_mut(&s.id).unwrap().session,
+        91,
+    );
+    assert_eq!(
+        code(store.session_by_secret(&secret).await),
+        ErrorCode::NotFound
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_sessions_end_on_their_last_day(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let u = user(&a, "last-day").await;
+    let (s, secret) = a.identity.create_session(u.id, None).await.unwrap();
+    let age = async |days: i64| {
+        let mut s = s.clone();
+        aged(&mut s, days);
+        let mut c = system(&pool).await;
+        sqlx::query(
+            "update sessions set created_at = $2, last_seen_at = $3, expires_at = $4 where id = $1",
+        )
+        .bind(s.id)
+        .bind(s.created_at)
+        .bind(s.last_seen_at)
+        .bind(s.expires_at)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    };
+    age(80).await;
+    let used = a.identity.session_by_secret(&secret).await.unwrap();
+    assert_eq!(used.expires_at, session_last_day(used.created_at));
+    age(91).await;
+    assert_eq!(
+        code(a.identity.session_by_secret(&secret).await),
+        ErrorCode::NotFound
+    );
+}
+
 crate::conformance!(
+    a_linked_identity_is_audited_and_noticed,
     login_makes_a_user_with_a_personal_tenant,
     only_a_verified_email_links_identities,
     sessions_start_find_and_end,

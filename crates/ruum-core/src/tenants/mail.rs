@@ -15,6 +15,11 @@
 //!   made from it ([`message_text`]).
 //! - Every value in the HTML part is escaped ([`html_escape`]).
 //! - Addresses with a control character, a space or one of `<>",;` are refused.
+//!
+//! Time limits (card MAIL-1, RELIABILITY-2): the relay has [`SMTP_CONNECT_LIMIT`] to accept the
+//! connection and [`SMTP_SEND_LIMIT`] for the whole mail, so a relay that accepts and stays silent
+//! delays one mail and never holds the outbox worker. A limit that ends is a failed send, which the
+//! outbox tries again.
 
 use crate::authz::Role;
 use crate::error::{Error, Result};
@@ -23,9 +28,11 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
+use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedWriteHalf;
 
 /// One email. `Debug` prints the subject only: the addresses and the parts may hold an e-mail
 /// address or a link with a token (backlog T-200).
@@ -104,12 +111,23 @@ pub fn check_address(address: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the relay may take to accept the connection. Provisional (card MAIL-1): not
+/// measured; the relay is in the same cluster.
+pub const SMTP_CONNECT_LIMIT: Duration = Duration::from_secs(10);
+/// How long the delivery of one mail may take in all, the connect included. Provisional (card
+/// MAIL-1). The outbox worker holds a row lock and a database connection for this time.
+pub const SMTP_SEND_LIMIT: Duration = Duration::from_secs(30);
+/// How long the polite `QUIT` after an accepted mail may take.
+const SMTP_QUIT_LIMIT: Duration = Duration::from_secs(1);
+
 /// Sends mail over plain SMTP to a relay without login.
 #[derive(Clone, Debug)]
 pub struct SmtpMailer {
     host: String,
     port: u16,
     from: String,
+    connect_limit: Duration,
+    send_limit: Duration,
 }
 
 impl SmtpMailer {
@@ -123,11 +141,34 @@ impl SmtpMailer {
             host: u.host_str().unwrap_or("127.0.0.1").to_string(),
             port: u.port().unwrap_or(25),
             from: from.to_string(),
+            connect_limit: SMTP_CONNECT_LIMIT,
+            send_limit: SMTP_SEND_LIMIT,
         })
     }
 
+    /// The same with other time limits (tests).
+    pub fn with_limits(mut self, connect: Duration, send: Duration) -> Self {
+        self.connect_limit = connect;
+        self.send_limit = send;
+        self
+    }
+
     async fn deliver(&self, mail: &Mail) -> std::io::Result<()> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let mut w = within(self.send_limit, "the delivery", self.transmit(mail)).await?;
+        // The relay has the mail: a `QUIT` that fails or hangs must not send it again.
+        let _ = tokio::time::timeout(SMTP_QUIT_LIMIT, w.write_all(b"QUIT\r\n")).await;
+        Ok(())
+    }
+
+    /// Hands the mail to the relay, up to its `250` for the data. Returns the open connection's
+    /// write half.
+    async fn transmit(&self, mail: &Mail) -> std::io::Result<OwnedWriteHalf> {
+        let stream = within(
+            self.connect_limit,
+            "the connect",
+            TcpStream::connect((self.host.as_str(), self.port)),
+        )
+        .await?;
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
         expect(&mut r, 220).await?;
@@ -143,9 +184,22 @@ impl SmtpMailer {
         let msg = message(&self.from, mail, crate::now());
         w.write_all(msg.as_bytes()).await?;
         expect(&mut r, 250).await?;
-        w.write_all(b"QUIT\r\n").await?;
-        Ok(())
+        Ok(w)
     }
+}
+
+/// `step` within `limit`; a limit that ends is an I/O error of the kind `TimedOut`.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(limit, step).await.unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("SMTP: {what} took longer than {limit:?}"),
+        ))
+    })
 }
 
 /// The DATA of one mail: headers, the parts, dot stuffing and the final `.` line.
@@ -593,6 +647,52 @@ pub fn reveal_request_mail(m: &RevealRequestMail<'_>) -> Mail {
     }
 }
 
+/// What the notice of a new sign-in identity says (card MAIL-1, AUTH-1).
+#[derive(Clone, Copy)]
+pub struct IdentityLinkedMail<'a> {
+    pub to: &'a str,
+    /// The address that both the account and the new identity have.
+    pub account_email: &'a str,
+    pub linked_at: OffsetDateTime,
+    /// The account page of the web UI.
+    pub account_url: &'a str,
+}
+
+/// The notice to the owner of an account that another sign-in identity was linked to it by its
+/// verified address (design 4.2.1). It holds no token.
+pub fn identity_linked_mail(m: &IdentityLinkedMail<'_>) -> Mail {
+    let email = header_text(m.account_email, 320);
+    let day = date_words(m.linked_at);
+    let text = format!(
+        "A new way to sign in was added to your Ruum account on {day}. Someone signed in with the \
+         address {email}, and Ruum linked that sign-in to your account because the address is the \
+         same.\n\n\
+         If this was you, you have nothing to do.\n\n\
+         If this was not you, or if {email} now belongs to another person, open your account \
+         page, end the sessions you do not know, and tell the people who run this Ruum \
+         server:\n{}\n",
+        m.account_url
+    );
+    let html = format!(
+        "<p>A new way to sign in was added to your Ruum account on {day}. Someone signed in with \
+         the address {email}, and Ruum linked that sign-in to your account because the address is \
+         the same.</p>\n\
+         <p>If this was you, you have nothing to do.</p>\n\
+         <p>If this was not you, or if {email} now belongs to another person, open your <a \
+         href=\"{url}\">account page</a>, end the sessions you do not know, and tell the people who \
+         run this Ruum server.</p>\n",
+        email = html_escape(&email),
+        url = html_escape(m.account_url),
+    );
+    Mail {
+        to: m.to.to_string(),
+        subject: "A new way to sign in was added to your Ruum account".into(),
+        body: text,
+        html: Some(html),
+        reply_to: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +864,96 @@ mod tests {
             assert!(check_address(bad).is_err(), "{bad:?}");
         }
         assert!(check_address("Mari.Maasikas+ruum@example.test").is_ok());
+    }
+
+    #[test]
+    fn the_identity_notice_escapes_the_address_and_names_the_account_page() {
+        let m = identity_linked_mail(&IdentityLinkedMail {
+            to: "a@b.test",
+            account_email: "a&b@b.test",
+            linked_at: time::macros::datetime!(2026-12-22 10:00 UTC),
+            account_url: "https://x/account",
+        });
+        assert!(m.body.contains("22 December 2026"), "{}", m.body);
+        assert!(m.body.contains("https://x/account"));
+        let html = m.html.unwrap();
+        assert!(html.contains("a&amp;b@b.test"), "{html}");
+        assert!(html.contains("href=\"https://x/account\""));
+    }
+
+    /// A relay on a free local port. `relay` gets each connection.
+    async fn relay<F, Fut>(relay: F) -> SmtpMailer
+    where
+        F: Fn(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(relay(stream));
+            }
+        });
+        SmtpMailer::from_url(
+            &format!("smtp://127.0.0.1:{port}"),
+            "no-reply@ruum.localhost",
+        )
+        .unwrap()
+    }
+
+    /// Card MAIL-1, RELIABILITY-2: a relay that accepts and says nothing fails the send within
+    /// the limit; without the limit the send never ends.
+    #[tokio::test]
+    async fn a_silent_relay_fails_the_send_within_the_limit() {
+        let mailer = relay(|stream| async move {
+            // Open and silent until the test ends.
+            std::future::pending::<()>().await;
+            drop(stream);
+        })
+        .await
+        .with_limits(Duration::from_secs(5), Duration::from_millis(200));
+        let sent = tokio::time::timeout(
+            Duration::from_secs(20),
+            mailer.send(invitation("https://x/", None)),
+        )
+        .await
+        .expect("the send ends by its own limit");
+        let e = sent.unwrap_err().to_string();
+        assert!(e.contains("took longer than"), "{e}");
+    }
+
+    /// The relay resets the connection right after its last `250`: the mail is sent, whatever
+    /// happens to the `QUIT`.
+    #[tokio::test]
+    async fn a_reset_after_the_accepted_mail_is_a_sent_mail() {
+        let mailer = relay(|stream| async move {
+            // `SO_LINGER` 0 makes the close a reset.
+            stream.set_zero_linger().unwrap();
+            let mut s = BufReader::new(stream);
+            s.write_all(b"220 hi\r\n").await.unwrap();
+            let mut data = false;
+            loop {
+                let mut line = String::new();
+                if s.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let answer: &[u8] = match (data, line.trim_end()) {
+                    (true, ".") => {
+                        s.write_all(b"250 ok\r\n").await.unwrap();
+                        return;
+                    }
+                    (true, _) => continue,
+                    (false, "DATA") => {
+                        data = true;
+                        b"354 go\r\n"
+                    }
+                    (false, _) => b"250 ok\r\n",
+                };
+                s.write_all(answer).await.unwrap();
+            }
+        })
+        .await;
+        mailer.send(invitation("https://x/", None)).await.unwrap();
     }
 
     /// Sends one mail to the relay of `SMTP_URL` (Mailpit on the laptop). Run with

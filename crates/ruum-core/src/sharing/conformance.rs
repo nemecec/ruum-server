@@ -1677,6 +1677,76 @@ async fn postgres_mail_outbox_worker(pool: PgPool) {
     assert!(current > 0, "the current windows stay");
 }
 
+/// Card MAIL-1, RELIABILITY-2: a row whose payload this release cannot read is set aside, and the
+/// rows behind it go out. After 24 hours it is given up and its payload goes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_unreadable_mail_does_not_stop_the_others(pool: PgPool) {
+    use crate::mailing::outbox::{Round, oldest_waiting_minutes, run_once};
+    let w = World::new();
+    w.seed().await;
+    let b = Pg::new(&pool, &w).await;
+    let o = w.user(w.owner);
+    for node in [w.plan, w.archive] {
+        b.store
+            .share(&o, node, notify(user_grantee(w.member), Role::View, None))
+            .await
+            .unwrap();
+    }
+    // The first row in the order of the worker is damaged.
+    let mut tx = system_tx(&pool).await;
+    let bad: uuid::Uuid = sqlx::query_scalar(
+        "update mail_outbox set payload = '{\"sharer\": 7}', \
+         next_attempt_at = now() - interval '1 hour', created_at = now() - interval '2 hours' \
+         where node_id = $1 returning id",
+    )
+    .bind(w.plan.0)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(oldest_waiting_minutes(&pool).await.unwrap(), 120);
+    let mailer = MemoryMailer::default();
+    let sent = Round {
+        sent: 1,
+        ..Round::default()
+    };
+    assert_eq!(run_once(&pool, &mailer, URL).await.unwrap(), sent);
+    let mut tx = system_tx(&pool).await;
+    let (waits, error): (bool, Option<String>) =
+        sqlx::query_as("select next_attempt_at > now(), last_error from mail_outbox where id = $1")
+            .bind(bad)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(waits);
+    let error = error.unwrap();
+    assert!(
+        error.contains("cannot read") && !error.contains('7'),
+        "{error}"
+    );
+    sqlx::query(
+        "update mail_outbox set next_attempt_at = now(), \
+         created_at = now() - interval '25 hours' where id = $1",
+    )
+    .bind(bad)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(run_once(&pool, &mailer, URL).await.unwrap().given_up, 1);
+    let mut tx = system_tx(&pool).await;
+    let cleared: bool = sqlx::query_scalar(
+        "select payload is null and given_up_at is not null from mail_outbox where id = $1",
+    )
+    .bind(bad)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(cleared);
+    drop(tx);
+    assert_eq!(oldest_waiting_minutes(&pool).await.unwrap(), 0);
+}
+
 #[test]
 fn email_grants_carry_may_add_guest() {
     let d = rules::grant_added_data(GrantId::new(), &email("a@example.test"), Role::View);

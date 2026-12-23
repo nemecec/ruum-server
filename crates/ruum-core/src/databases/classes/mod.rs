@@ -75,6 +75,7 @@
 //! Every change of classes calls `MaskingRules::classes_changed`: a confirmation, and a sync
 //! that added, reset or dropped a column.
 
+pub mod kept;
 pub mod postgres;
 #[cfg(test)]
 mod tests;
@@ -916,6 +917,20 @@ pub trait ColumnStore: Send + Sync {
         self.sync_with(tenant, node, None, live, now).await
     }
 
+    /// Like [`ColumnStore::sync`] for a restored database (card MAIL-1, DATABASES-2): runs
+    /// [`plan`] and then gives the columns the `kept` classes ([`kept::apply_kept`]) as
+    /// confirmations of the manifest version `version`, in the same transaction. Returns the
+    /// columns whose class it raised.
+    async fn keep_classes(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        live: &[LiveColumn],
+        kept: &[kept::KeptClass],
+        version: VersionId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(ColumnRef, DataClass)>>;
+
     /// Every row of the database (live and dropped), sorted by schema, table and column.
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>>;
 
@@ -1009,7 +1024,8 @@ impl MemoryColumnStore {
 
     /// Writes `rows` as the whole set of rows of a database that has none: the rows of a new
     /// branch, copy or restore. Only [`super::MemoryDatabaseStore`] calls it, under its own lock, in
-    /// `insert_branch` and `insert_with_columns`. `409 conflict` when the database has rows, and nothing is written.
+    /// `insert_branch` and `insert_with_columns` (which `insert_copy` uses). `409 conflict` when the
+    /// database has rows, and nothing is written.
     pub(crate) fn put_new(&self, tenant: TenantId, node: NodeId, rows: &[ColumnRow]) -> Result<()> {
         let mut all = self.lock();
         if all.get(&(tenant, node)).is_some_and(|r| !r.is_empty()) {
@@ -1039,6 +1055,22 @@ impl ColumnStore for MemoryColumnStore {
         let p = plan_with_manifest(&existing, manifest, live, now);
         all.insert((tenant, node), p.rows.clone());
         Ok((p.rows, p.outcome))
+    }
+
+    async fn keep_classes(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        live: &[LiveColumn],
+        kept: &[kept::KeptClass],
+        version: VersionId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(ColumnRef, DataClass)>> {
+        let mut all = self.lock();
+        let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
+        let (rows, raised, _) = kept::plan_kept(&existing, live, kept, version, now);
+        all.insert((tenant, node), rows);
+        Ok(raised)
     }
 
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>> {
@@ -1470,6 +1502,17 @@ impl DatabaseService {
                     "the catalog sync of a database failed"
                 ),
             }
+            // A class that became stricter reaches the masked branches of the database, also
+            // when the change came by the manifest or a try right after it failed (card MAIL-1,
+            // DATABASES-4).
+            if let Err(e) = self.raise_branches(tenant, node).await {
+                tracing::warn!(
+                    %tenant,
+                    %node,
+                    error = %crate::providers::store::error_text(&e),
+                    "the branches of a database could not be read"
+                );
+            }
         }
         Ok(n)
     }
@@ -1804,6 +1847,16 @@ impl DatabaseService {
             .ok_or_else(|| Error::Internal("a confirmation wrote no manifest".into()))?;
         let (_, change) = d.columns.confirm(ctx, id, &columns, written.value).await?;
         d.masking.classes_changed(ctx.tenant, id).await?;
+        // The confirmation is stored: a branch that cannot follow now follows with the scheduled
+        // sync (card MAIL-1, DATABASES-4).
+        if let Err(e) = self.raise_branches(ctx.tenant, id).await {
+            tracing::warn!(
+                tenant = %ctx.tenant,
+                node = %id,
+                error = %crate::providers::store::error_text(&e),
+                "the branches of a database could not be read"
+            );
+        }
         let node = d.nodes.get(ctx, id).await?;
         let db = self.view(ctx, node).await?;
         Ok(Written { value: db, change })

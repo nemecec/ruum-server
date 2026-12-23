@@ -200,6 +200,8 @@ async fn write_grant(
             .bind(ctx.actor.on_behalf_of.map(|u| u.0))
             .execute(&mut *conn)
             .await?;
+            crate::databases::backups::pg_keep_point_facts(&mut *conn, ctx.tenant, g.node, id)
+                .await?;
             Some(id)
         }
         None => None,

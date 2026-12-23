@@ -26,6 +26,7 @@ const INDEX: &[u8] = b"<!doctype html><title>x</title>";
 
 struct World {
     s: Services,
+    databases: Arc<crate::databases::MemoryDatabaseStore>,
     journal: Arc<MemoryJournal>,
     team: Tenant,
     /// The team's owner (`manage` on the team tree).
@@ -126,6 +127,7 @@ async fn world() -> World {
     enable(&s, store.clone());
     World {
         s,
+        databases: handles.databases,
         journal: handles.journal,
         team,
         alice: alice.id,
@@ -549,6 +551,74 @@ async fn a_preview_gets_a_masked_branch_and_a_role_there() {
     assert_eq!(roles.len(), 1);
     assert_eq!(roles[0].kind, RoleKind::AppRead);
     assert_eq!(role_kind(Role::View), RoleKind::AppRead);
+}
+
+/// Card MAIL-1, DATABASES-4: when a class of the live database becomes stricter, the branch that a
+/// preview uses holds values that are too clear. The next preview of the draft gets a new branch;
+/// the old preview loses its role with the repair and gets no credential.
+#[tokio::test]
+async fn an_outdated_branch_serves_no_preview() {
+    use crate::databases::classes::kept::MaskedColumn;
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let yaml = bound("shop", live, "edit");
+    let first = w.ready(&w.a(), app, &yaml, Some("feature")).await;
+    let branch = w.active_of(first).await[0].target_node_id;
+    // The data of the branch was masked while `note` was normal.
+    w.databases.set_masked_as(
+        w.team.id,
+        branch,
+        vec![MaskedColumn {
+            schema: "public".into(),
+            table: "customers".into(),
+            column: "note".into(),
+            class: ruum_dbengine::DataClass::Normal,
+        }],
+    );
+    let repair = async || {
+        w.s.apps
+            .repair_bindings(w.team.id, None, REPAIR_TARGETS_PER_TENANT)
+            .await
+            .unwrap();
+        w.engine_roles(branch).await.len()
+    };
+    assert_eq!(
+        repair().await,
+        1,
+        "control: a current branch keeps its role"
+    );
+    // A person sees that the notes are personal.
+    w.s.databases
+        .update_manifest(
+            &w.a(),
+            live,
+            crate::databases::UpdateManifest {
+                manifest: json!({
+                    "engine": "postgres", "version": "17", "plan": "shared-small",
+                    "data_classes": { "public.customers.note": "personal" },
+                }),
+                label: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    w.ready_db(live).await;
+    assert_eq!(repair().await, 0, "no app reads the outdated branch");
+    let e =
+        w.s.apps
+            .binding_env_for_start(w.team.id, app, first)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        e.to_api().hint.as_deref(),
+        Some("database_branch_not_ready")
+    );
+    let second = w.ready(&w.a(), app, &yaml, Some("feature")).await;
+    let fresh = w.active_of(second).await[0].target_node_id;
+    assert_ne!(fresh, branch, "the outdated branch is not reused");
+    assert_eq!(w.engine_roles(fresh).await.len(), 1);
 }
 
 /// Provisional B1D-D1: the branch is made with the deployer's right. A view-only deployer

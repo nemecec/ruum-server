@@ -349,7 +349,7 @@ impl PgIdentityStore {
         .bind(user)
         .bind(&secret::sha256(&secret_value)[..])
         .bind(now)
-        .bind(now + time::Duration::days(SESSION_DAYS))
+        .bind(session_expiry(now, now))
         .bind(user_agent.map(|u| u.chars().take(500).collect::<String>()))
         .bind(identity.map(|i| i.0))
         .bind(identity.map(|i| i.1))
@@ -358,6 +358,30 @@ impl PgIdentityStore {
         tx.commit().await?;
         Ok((session_from(&r)?, secret_value))
     }
+}
+
+/// The linked identities of a user, oldest first, in the caller's transaction.
+async fn identities_in(conn: &mut PgConnection, user: UserId) -> Result<Vec<Identity>> {
+    let rows = sqlx::query(
+        "select id, user_id, issuer, subject, email, email_verified, linked_at \
+         from identities where user_id = $1 order by linked_at, id",
+    )
+    .bind(user)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Identity {
+                id: r.try_get("id")?,
+                user_id: r.try_get("user_id")?,
+                issuer: r.try_get("issuer")?,
+                subject: r.try_get("subject")?,
+                email: r.try_get("email")?,
+                email_verified: r.try_get("email_verified")?,
+                linked_at: r.try_get("linked_at")?,
+            })
+        })
+        .collect()
 }
 
 fn session_from(r: &PgRow) -> Result<Session> {
@@ -396,7 +420,9 @@ impl IdentityStore for PgIdentityStore {
         // 1. A known identity.
         if let Some(r) = sqlx::query(crate::sql!(
             "select u.id, u.tenant_id, u.email, u.email_verified, u.display_name, u.avatar_url, \
-             u.created_at from identities i join users u on u.id = i.user_id \
+             u.created_at, i.id as identity_id, i.email as identity_email, \
+             i.email_verified as identity_email_verified \
+             from identities i join users u on u.id = i.user_id \
              where i.issuer = $1 and i.subject = $2 and u.deleted_at is null"
         ))
         .bind(&login.issuer)
@@ -405,6 +431,32 @@ impl IdentityStore for PgIdentityStore {
         .await?
         {
             let user = user_from(&r)?;
+            let stored: Option<String> = r.try_get("identity_email")?;
+            if let Some(email) = changed_address(
+                login,
+                stored.as_deref(),
+                r.try_get("identity_email_verified")?,
+            ) {
+                // Only the identity's own row follows the provider: `users.email` stays (backlog
+                // A-33), so no address and no grant moves silently (card MAIL-1, AUTH-1).
+                let identity: Uuid = r.try_get("identity_id")?;
+                sqlx::query("update identities set email = $2, email_verified = $3 where id = $1")
+                    .bind(identity)
+                    .bind(email)
+                    .bind(login.email_verified)
+                    .execute(&mut *tx)
+                    .await?;
+                audit(
+                    &mut tx,
+                    user.home_tenant_id,
+                    &Actor::user(user.id),
+                    IDENTITY_EMAIL_CHANGED,
+                    "identity",
+                    identity,
+                    serde_json::json!({ "email_verified": login.email_verified }),
+                )
+                .await?;
+            }
             tx.commit().await?;
             return Ok(user);
         }
@@ -424,8 +476,40 @@ impl IdentityStore for PgIdentityStore {
             None
         };
         let mut outbox = None;
+        let identity = Uuid::now_v7();
+        let linking = linked.is_some();
         let user = match linked {
-            Some(u) => u,
+            Some(u) => {
+                // Never a silent link (card MAIL-1, AUTH-1): the audit entry and the notice are
+                // in the transaction of the link.
+                let before = identities_in(&mut tx, u.id).await?;
+                audit(
+                    &mut tx,
+                    u.home_tenant_id,
+                    &Actor::user(u.id),
+                    IDENTITY_LINKED,
+                    "identity",
+                    identity,
+                    serde_json::json!({ "issuer": login.issuer, "by": "verified_email" }),
+                )
+                .await?;
+                for to in notice_addresses(&u, &before) {
+                    crate::mailing::outbox::queue(
+                        &mut tx,
+                        u.home_tenant_id,
+                        &to,
+                        Some(u.id.0),
+                        &crate::mailing::outbox::Queued::IdentityLinked {
+                            fields: crate::mailing::IdentityLinkedFields {
+                                account_email: u.email.clone(),
+                                linked_at: crate::now(),
+                            },
+                        },
+                    )
+                    .await?;
+                }
+                u
+            }
             None => {
                 let uid = UserId::new();
                 let display = login
@@ -472,7 +556,7 @@ impl IdentityStore for PgIdentityStore {
             "insert into identities (id, tenant_id, user_id, issuer, subject, email, \
              email_verified) values ($1, $2, $3, $4, $5, $6, $7)",
         )
-        .bind(Uuid::now_v7())
+        .bind(identity)
         .bind(user.home_tenant_id)
         .bind(user.id)
         .bind(&login.issuer)
@@ -482,6 +566,9 @@ impl IdentityStore for PgIdentityStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        if linking {
+            crate::mailing::outbox::wake();
+        }
         self.area.apply(outbox).await?;
         // Email grants to a verified email of a trusted provider bind to the user. A failure
         // here does not fail the sign-in; the grants stay email grants.
@@ -555,27 +642,9 @@ impl IdentityStore for PgIdentityStore {
 
     async fn identities_of(&self, user: UserId) -> Result<Vec<Identity>> {
         let mut tx = self.area.system().await?;
-        let rows = sqlx::query(
-            "select id, user_id, issuer, subject, email, email_verified, linked_at \
-             from identities where user_id = $1 order by linked_at, id",
-        )
-        .bind(user)
-        .fetch_all(&mut *tx)
-        .await?;
+        let identities = identities_in(&mut tx, user).await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|r| {
-                Ok(Identity {
-                    id: r.try_get("id")?,
-                    user_id: r.try_get("user_id")?,
-                    issuer: r.try_get("issuer")?,
-                    subject: r.try_get("subject")?,
-                    email: r.try_get("email")?,
-                    email_verified: r.try_get("email_verified")?,
-                    linked_at: r.try_get("linked_at")?,
-                })
-            })
-            .collect()
+        Ok(identities)
     }
 
     async fn create_session(
@@ -633,17 +702,20 @@ impl IdentityStore for PgIdentityStore {
         let now = crate::now();
         let r = sqlx::query(crate::sql!(
             "select {SESSION_COLS} from sessions where secret_hash = $1 and ended_at is null \
-             and expires_at > $2"
+             and expires_at > $2 and created_at > $3"
         ))
         .bind(&secret::sha256(secret_value)[..])
         .bind(now)
+        // The absolute end, also for a row whose `expires_at` a server of the previous release
+        // moved past it (card MAIL-1, AUTH-6).
+        .bind(now - time::Duration::days(SESSION_MAX_DAYS))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::not_found("session"))?;
         let mut s = session_from(&r)?;
         if now - s.last_seen_at >= time::Duration::seconds(SESSION_TOUCH_SECONDS) {
             s.last_seen_at = now;
-            s.expires_at = now + time::Duration::days(SESSION_DAYS);
+            s.expires_at = session_expiry(s.created_at, now);
             sqlx::query("update sessions set last_seen_at = $2, expires_at = $3 where id = $1")
                 .bind(s.id)
                 .bind(s.last_seen_at)

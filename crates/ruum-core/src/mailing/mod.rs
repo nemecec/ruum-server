@@ -15,7 +15,9 @@ pub mod rate;
 
 use crate::authz::Role;
 use crate::tenants::MemberRole;
-use crate::tenants::mail::{self, InvitationMail, Mail, RevealRequestMail, ShareMail};
+use crate::tenants::mail::{
+    self, IdentityLinkedMail, InvitationMail, Mail, RevealRequestMail, ShareMail,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -98,6 +100,26 @@ impl IssueRevealFields {
             app_name: &self.app_name,
             fields: &self.fields,
             reason: &self.reason,
+        })
+    }
+}
+
+/// The fields of the notice that an identity was linked to an account (card MAIL-1, AUTH-1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLinkedFields {
+    /// The verified address that the account and the new identity share.
+    pub account_email: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub linked_at: OffsetDateTime,
+}
+
+impl IdentityLinkedFields {
+    pub fn render(&self, to: &str, public_url: &str) -> Mail {
+        mail::identity_linked_mail(&IdentityLinkedMail {
+            to,
+            account_email: &self.account_email,
+            linked_at: self.linked_at,
+            account_url: &format!("{}/account", public_url.trim_end_matches('/')),
         })
     }
 }
