@@ -730,7 +730,7 @@ async fn an_agent_gets_no_grant_entries_outside_its_scope() {
     w.add(
         Some(w.secret),
         EventType::GrantUpdated,
-        json!({ "grant_id": g, "grantee": me, "role": "edit", "old_role": "view" }),
+        json!({ "grant_id": g, "grantee": me, "new_role": "edit", "old_role": "view" }),
     );
     w.add(
         Some(w.secret),
@@ -1120,7 +1120,7 @@ async fn a_manage_grant_counts_with_the_tree_of_its_time() {
         w.add(
             Some(w.root),
             EventType::GrantUpdated,
-            json!({ "grant_id": gid, "grantee": me, "role": "view", "old_role": "manage" }),
+            json!({ "grant_id": gid, "grantee": me, "new_role": "view", "old_role": "manage" }),
         );
         if !move_first {
             w.add(Some(b), EventType::NodeMoved, moved);
