@@ -9,9 +9,11 @@
 --    newest of these facts from the deleted part of the journal, one row per slot:
 --      'parent'       where the node is (and whether it is in the trash)
 --      'member_link'  the target of a member link
---      'grant:<id>'   a grant to a user that still holds
+--      'grant:<id>'   a grant to a user that still holds; or its end (type 'grant.removed', the ID
+--                     only) while the node is in the trash and earlier states are kept
 --      '<slot>@<seq>' an earlier 'parent' or 'grant:<id>' of a node that is in the trash: the feed
---                     asks who had access before the trash. A restore removes these rows
+--                     asks who had access before the trash. A restore removes these rows and the
+--                     ends of grants
 --      'publication'  the audience and items of a project publication
 --      'purged'       a mark: the entry of the purge went; the sweep removes the rows of the nodes
 --                     below in steps, then the mark

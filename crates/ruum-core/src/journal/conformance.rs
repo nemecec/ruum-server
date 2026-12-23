@@ -433,6 +433,89 @@ async fn the_retention_keeps_the_access_before_a_trash(h: &dyn Harness) {
     assert!(grants.is_empty(), "{grants:?}");
 }
 
+/// A caller who sees nothing now: a guest whose access ended.
+struct SeesNothing;
+
+#[async_trait]
+impl feed::FeedAccess for SeesNothing {
+    async fn can_view(&self, _: NodeId) -> Result<bool> {
+        Ok(false)
+    }
+    async fn ancestors(&self, _: NodeId) -> Result<Option<Vec<NodeId>>> {
+        Ok(None)
+    }
+    async fn is_member(&self) -> Result<bool> {
+        Ok(false)
+    }
+    async fn member_since(&self) -> Result<Option<time::OffsetDateTime>> {
+        Ok(None)
+    }
+    async fn manager_since(&self) -> Result<Option<time::OffsetDateTime>> {
+        Ok(None)
+    }
+}
+
+/// Second review of ERASE-1: a grant that was removed while its node was in the trash has ended for
+/// every later question, also when the retention deleted the removal and not yet the restore. The
+/// feed of the guest names the first trash and no later one, of the node or of a node in it.
+async fn a_grant_removed_in_the_trash_stays_removed(h: &dyn Harness) {
+    let t = h.tenant().await;
+    let ctx = user_ctx(t);
+    let (root, node, inside) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let (id, guest) = (Uuid::now_v7(), UserId::new());
+    let as_guest = Context {
+        actor: crate::actor::Actor::user(guest),
+        ..user_ctx(t)
+    };
+    let add = async |node, event, data| {
+        let revision = Some(1);
+        let entry = NewEntry {
+            node_id: Some(node),
+            revision,
+            event,
+            data,
+        };
+        h.append(&ctx, entry).await.seq
+    };
+    let grant =
+        json!({ "grant_id": id, "role": "view", "grantee": { "type": "user", "id": guest } });
+    let (place, below) = (json!({ "parent_id": root }), json!({ "parent_id": node }));
+    h.append(&ctx, created(node, root)).await;
+    h.append(&ctx, created(inside, node)).await;
+    add(node, EventType::GrantAdded, grant.clone()).await;
+    let first = add(node, EventType::NodeTrashed, place.clone()).await;
+    let removed = add(node, EventType::GrantRemoved, grant).await;
+    let restored = add(node, EventType::NodeRestored, place.clone()).await;
+    add(inside, EventType::NodeTrashed, below.clone()).await;
+    add(inside, EventType::NodeRestored, below).await;
+    add(node, EventType::NodeTrashed, place).await;
+
+    let j = h.journal();
+    let trashes = async |after: i64| -> Vec<i64> {
+        let query = feed::ChangesQuery {
+            after: Some(after),
+            ..Default::default()
+        };
+        let page = feed::list_changes(j.as_ref(), &SeesNothing, &as_guest, query)
+            .await
+            .unwrap();
+        let trashed = page
+            .items
+            .iter()
+            .filter(|e| e.event == EventType::NodeTrashed);
+        trashed.map(|e| e.seq).collect()
+    };
+    assert_eq!(trashes(0).await, [first]);
+    // In several deletions: the trash, the removal, the restore.
+    for cut in [first, removed, restored] {
+        h.prune_before(t, cut + 1).await;
+        assert!(trashes(cut).await.is_empty(), "{cut}");
+    }
+    // Nothing of the grant is left after the restore went.
+    let grants = j.node_entries(&ctx, node, i64::MAX, GRANT_EVENTS, 10).await;
+    assert!(grants.unwrap().is_empty());
+}
+
 /// Card ERASE-1: one entry, the creation of a member link, holds two facts (its place and its
 /// target). A lookup of one entry finds both, before and after the link moves; and the purge of a
 /// folder ends the facts of every level below it.
@@ -972,6 +1055,7 @@ async fn run_all(h: Arc<dyn Harness>) {
     old_cursors_expire(h.as_ref()).await;
     the_retention_keeps_what_the_feed_looks_up(h.as_ref()).await;
     the_retention_keeps_the_access_before_a_trash(h.as_ref()).await;
+    a_grant_removed_in_the_trash_stays_removed(h.as_ref()).await;
     a_member_link_keeps_its_place_and_its_target(h.as_ref()).await;
     an_entry_names_the_grant_and_not_the_address(h.as_ref()).await;
     the_last_parent_comes_from_the_entries(h.as_ref()).await;

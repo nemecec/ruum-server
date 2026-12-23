@@ -9,7 +9,9 @@
 //!
 //! For a node in the trash the feed also asks for the past: who had access just before the trash,
 //! and who could restore the node since. So while a node is in the trash, a fact that a later one
-//! replaces or ends stays, in a slot of its own ([`apply`]). A restore ends that. What changes
+//! replaces or ends stays, in a slot of its own, and a grant that ended leaves its end
+//! ([`apply`]): the feed never finds an earlier state without all later ones, or it would take a
+//! removed grant for one that holds. A restore ends that. What changes
 //! meanwhile on a folder above the node (its place, its grants) is not kept this way: then the
 //! feed may leave out an entry about the node, and it never adds one.
 //!
@@ -82,8 +84,9 @@ impl Anchor {
 pub enum Change {
     /// The new fact of its node and slot; it replaces an older one.
     Set(Anchor),
-    /// The fact ended (a removed grant).
-    Drop { node: NodeId, slot: String },
+    /// The fact ended (a removed grant). The anchor is the end itself; it stays only as long as
+    /// the states before it do ([`apply`]).
+    End(Anchor),
     /// The node is purged: its facts go, and those of every node below it.
     DropTree(NodeId),
 }
@@ -94,30 +97,35 @@ pub type Facts = HashMap<(NodeId, String), Anchor>;
 /// Applies one change to the facts. The facts of the change's node must all be there. A
 /// [`Change::DropTree`] ends the facts of its own node only; the nodes below are the store's work.
 pub(super) fn apply(facts: &mut Facts, change: Change) {
-    let (node, slot, new) = match change {
-        Change::Set(a) => (a.node, a.slot.clone(), Some(a)),
-        Change::Drop { node, slot } => (node, slot, None),
+    let (new, ends) = match change {
+        Change::Set(a) => (a, false),
+        Change::End(a) => (a, true),
         Change::DropTree(node) => return facts.retain(|(n, _), _| *n != node),
     };
+    let (node, slot) = (new.node, new.slot.clone());
     let in_trash = facts
         .get(&(node, PARENT.to_owned()))
         .is_some_and(|p| p.event == EventType::NodeTrashed);
-    let place = new.as_ref().filter(|_| slot == PARENT).map(|a| a.event);
+    let place = (slot == PARENT).then_some(new.event);
     if place == Some(EventType::NodeRestored) {
-        facts.retain(|(n, s), _| *n != node || !s.contains(EARLIER));
+        facts.retain(|(n, s), a| {
+            *n != node || !(s.contains(EARLIER) || a.event == EventType::GrantRemoved)
+        });
     }
     // The place before the trash, and each state of a grant before and in the trash.
     let keep = place == Some(EventType::NodeTrashed) || (in_trash && slot.starts_with(GRANT));
     let key = (node, slot);
+    let mut earlier = false;
     if let Some(mut old) = facts.remove(&key)
         && keep
     {
         old.slot = format!("{}{EARLIER}{}", old.slot, old.seq);
         old.parent = None;
         facts.insert((node, old.slot.clone()), old);
+        earlier = true;
     }
-    if let Some(a) = new {
-        facts.insert(key, a);
+    if !ends || earlier {
+        facts.insert(key, new);
     }
 }
 
@@ -178,7 +186,16 @@ pub fn changes(entry: &JournalEntry) -> Vec<Change> {
                     data["grantee"] = only(&d["grantee"], &["type", "id"]);
                     out.push(set(slot, None, data));
                 } else {
-                    out.push(Change::Drop { node, slot });
+                    // The feed reads the end of a grant from the type, whatever ended it.
+                    out.push(Change::End(Anchor {
+                        node,
+                        slot,
+                        seq: entry.seq,
+                        event: EventType::GrantRemoved,
+                        at: entry.at,
+                        parent: None,
+                        data: only(d, &["grant_id"]),
+                    }));
                 }
             }
         }
@@ -260,7 +277,7 @@ mod tests {
         for e in cases {
             for c in changes(&e) {
                 assert!(!format!("{c:?}").contains(secret), "{c:?}");
-                if let Change::Set(a) = c {
+                if let Change::Set(a) | Change::End(a) = c {
                     let back = a.into_entry(e.tenant_id);
                     assert_eq!(back.actor.actor.id.0, Uuid::nil());
                     assert_eq!(back.actor.on_behalf_of, None);
@@ -281,18 +298,32 @@ mod tests {
                 event,
                 json!({ "grant_id": id, "grantee": { "type": kind } }),
             );
-            assert_eq!(
-                changes(&e),
-                vec![Change::Drop {
-                    node: e.node_id.unwrap(),
-                    slot: format!("grant:{id}")
-                }]
-            );
+            let end = Anchor {
+                node: e.node_id.unwrap(),
+                slot: format!("grant:{id}"),
+                seq: e.seq,
+                event: EventType::GrantRemoved,
+                at: e.at,
+                parent: None,
+                data: json!({ "grant_id": id }),
+            };
+            assert_eq!(changes(&e), vec![Change::End(end.clone())]);
+            // Without an earlier state, in the trash or not, nothing stays.
+            for place in [EventType::NodeCreated, EventType::NodeTrashed] {
+                let mut facts = Facts::new();
+                let mut placed = entry(place, json!({ "parent_id": id }));
+                placed.node_id = e.node_id;
+                for c in changes(&placed) {
+                    apply(&mut facts, c);
+                }
+                apply(&mut facts, Change::End(end.clone()));
+                assert!(facts.values().all(|a| a.slot == PARENT), "{facts:?}");
+            }
         }
     }
 
-    /// While a node is in the trash, its place before the trash and every state of its grants stay;
-    /// before the trash and after a restore only the newest does.
+    /// While a node is in the trash, its place before the trash, every state of its grants and
+    /// their end stay; before the trash and after a restore only the newest does.
     #[test]
     fn the_facts_before_a_trash_stay_until_the_restore() {
         let (node, folder, user) = (NodeId::new(), NodeId::new(), Uuid::now_v7());
@@ -325,11 +356,18 @@ mod tests {
         assert_eq!(
             add(&mut facts, EventType::GrantRemoved, grant("manage")),
             [
+                g.clone(),
                 format!("{g}@3"),
                 format!("{g}@5"),
                 "parent".into(),
                 "parent@1".into()
             ]
+        );
+        // The end says so, and names no person.
+        let end = &facts[&(node, g.clone())];
+        assert_eq!(
+            (end.event, &end.data),
+            (EventType::GrantRemoved, &json!({ "grant_id": id }))
         );
         // Only the slot `parent` names the folder in the column (a check of the table).
         assert!(

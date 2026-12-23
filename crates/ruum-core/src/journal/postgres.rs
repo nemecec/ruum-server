@@ -377,8 +377,8 @@ pub(crate) async fn expire_batch(
     let nodes: BTreeSet<Uuid> = changes
         .iter()
         .map(|c| match c {
-            Change::Set(a) => a.node.0,
-            Change::Drop { node, .. } | Change::DropTree(node) => node.0,
+            Change::Set(a) | Change::End(a) => a.node.0,
+            Change::DropTree(node) => node.0,
         })
         .collect();
     let before = facts(conn, tenant, &nodes.into_iter().collect::<Vec<_>>()).await?;

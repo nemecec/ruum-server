@@ -22,6 +22,8 @@
 //!   on a node it now sees gives `gained`; a grant to the caller removed from a node it no longer
 //!   sees gives `lost`; a move across the edge of what the caller sees now gives `gained` or
 //!   `lost`.
+//! - The retention (card ERASE-1): the feed after a deletion of old entries never says more than
+//!   the feed of the whole journal ([`Run::check_retention`]).
 
 use crate::common::{Team, block_on, new_node};
 use proptest::prelude::*;
@@ -51,7 +53,8 @@ enum Op {
     Move(Index, Index),
     Copy(Index, Index),
     Trash(Index),
-    Restore(Index),
+    /// A restore, into the old folder or into another one.
+    Restore(Index, Option<Index>),
     Purge(Index),
     Grant(Index, Role),
     Regrant(Index, Role),
@@ -73,12 +76,28 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (i(), i()).prop_map(|(a, b)| Op::Move(a, b)),
         1 => (i(), i()).prop_map(|(a, b)| Op::Copy(a, b)),
         2 => i().prop_map(Op::Trash),
-        1 => i().prop_map(Op::Restore),
+        1 => i().prop_map(|n| Op::Restore(n, None)),
         1 => i().prop_map(Op::Purge),
         3 => (i(), role()).prop_map(|(a, r)| Op::Grant(a, r)),
         1 => (i(), role()).prop_map(|(a, r)| Op::Regrant(a, r)),
         2 => i().prop_map(Op::Ungrant),
         1 => (i(), prop::option::of(any::<bool>())).prop_map(|(a, v)| Op::Sharing(a, v)),
+    ]
+}
+
+/// Operations of a small tree that is often in the trash while its grants change: what the
+/// retention must get right.
+fn trash_op() -> impl Strategy<Value = Op> {
+    let i = || any::<Index>();
+    prop_oneof![
+        5 => i().prop_map(Op::Trash),
+        5 => (i(), prop::option::weighted(0.2, i())).prop_map(|(n, p)| Op::Restore(n, p)),
+        1 => i().prop_map(Op::Purge),
+        4 => (i(), role()).prop_map(|(a, r)| Op::Grant(a, r)),
+        2 => (i(), role()).prop_map(|(a, r)| Op::Regrant(a, r)),
+        4 => i().prop_map(Op::Ungrant),
+        2 => (i(), i()).prop_map(|(a, b)| Op::Move(a, b)),
+        1 => (i(), i()).prop_map(|(a, b)| Op::MemberLink(a, b)),
     ]
 }
 
@@ -315,9 +334,9 @@ impl Run {
             Op::Trash(n) => {
                 tolerate("trash", s.nodes.trash(&owner, self.pick(n), None).await);
             }
-            Op::Restore(n) => {
+            Op::Restore(n, to) => {
                 let req = RestoreRequest {
-                    parent_id: None,
+                    parent_id: to.as_ref().map(|p| self.pick_folder(p)),
                     on_conflict: OnConflict::Rename,
                     if_revision: None,
                 };
@@ -401,6 +420,84 @@ impl Run {
             }
         }
         panic!("the feed did not end");
+    }
+
+    /// The retention (card ERASE-1): after it deleted the entries up to a position, the feed says
+    /// the same about every kept entry. `all` is the whole journal, `cuts` the positions, in
+    /// order. One exception: a node is in the trash at that position (itself, or below such a node
+    /// at some time), and since that trash the place or a grant of another node on its path
+    /// changed. The state before the change is gone, so the feed may leave an entry out, and never
+    /// adds one. (A trash ends after 60 days at most, the journal is kept 90.)
+    async fn check_retention(&self, all: &[JournalEntry], cuts: impl IntoIterator<Item = i64>) {
+        let mut whole = Vec::new();
+        for o in 0..self.observers.len() {
+            whole.push(self.follow(o, None, 1000).await);
+        }
+        for cut in cuts {
+            self.team.h.journal.prune_before(self.team.tenant, cut + 1);
+            let mut in_trash = HashMap::new();
+            for e in all.iter().filter(|e| e.seq <= cut) {
+                match e.event {
+                    EventType::NodeTrashed => {
+                        in_trash.insert(e.node_id, e.seq);
+                    }
+                    EventType::NodeRestored | EventType::NodePurged => {
+                        in_trash.remove(&e.node_id);
+                    }
+                    _ => {}
+                }
+            }
+            let excepted = |seq: i64| {
+                let node = all.iter().find(|e| e.seq == seq).and_then(|e| e.node_id);
+                let mut near: Vec<NodeId> = node.into_iter().collect();
+                let mut i = 0;
+                while i < near.len() {
+                    for p in self.parents.get(&near[i]).into_iter().flatten() {
+                        if !near.contains(p) {
+                            near.push(*p);
+                        }
+                    }
+                    i += 1;
+                }
+                near.iter().any(|x| {
+                    in_trash.get(&Some(*x)).is_some_and(|trash| {
+                        all.iter().any(|e| {
+                            e.seq > *trash
+                                && e.seq <= cut
+                                && e.node_id != Some(*x)
+                                && e.node_id.is_some_and(|n| near.contains(&n))
+                                && (PARENT_EVENTS.contains(&e.event)
+                                    || GRANT_EVENTS.contains(&e.event))
+                        })
+                    })
+                })
+            };
+            for (o, (items, markers)) in whole.iter().enumerate() {
+                let who = self.observers[o].0;
+                let (kept, kept_markers) = self.follow(o, Some(cut), 1000).await;
+                let mut was = seqs(items);
+                was.retain(|s| *s > cut);
+                let mut was_markers = marks(markers);
+                was_markers.retain(|m| m.0 > cut);
+                let (is, is_markers) = (seqs(&kept), marks(&kept_markers));
+                let new = is.iter().find(|s| !was.contains(s));
+                assert_eq!(new, None, "{who}: an entry is new after a cut at {cut}");
+                let new = is_markers.iter().find(|m| !was_markers.contains(m));
+                assert_eq!(new, None, "{who}: a marker is new after a cut at {cut}");
+                for seq in was.iter().filter(|s| !is.contains(s)) {
+                    assert!(
+                        excepted(*seq),
+                        "{who}: entry {seq} is missing after a cut at {cut}"
+                    );
+                }
+                for m in was_markers.iter().filter(|m| !is_markers.contains(m)) {
+                    assert!(
+                        excepted(m.0),
+                        "{who}: marker {m:?} is missing after a cut at {cut}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -557,69 +654,33 @@ proptest! {
                 }
             }
 
-            // The retention (card ERASE-1): after it deleted the entries up to any position, the
-            // feed says the same about every kept entry. One exception: a node is in the trash at
-            // that position (itself, or below such a node at some time), and since that trash the
-            // place or a grant of another node on its path changed. The state before the change is
-            // gone, so the feed may leave an entry out, and never adds one. (A trash ends after 60
-            // days at most, the journal is kept 90.)
-            let cut = cut.index(latest as usize + 1) as i64;
-            let mut in_trash = HashMap::new();
-            for e in all.iter().filter(|e| e.seq <= cut) {
-                match e.event {
-                    EventType::NodeTrashed => {
-                        in_trash.insert(e.node_id, e.seq);
-                    }
-                    EventType::NodeRestored | EventType::NodePurged => {
-                        in_trash.remove(&e.node_id);
-                    }
-                    _ => {}
-                }
+            run.check_retention(&all, [cut.index(latest as usize + 1) as i64]).await;
+        });
+    }
+
+}
+
+proptest! {
+    // Without the end of a removed grant (second review of ERASE-1) 3 of 4 runs of 32 cases fail.
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// The feed after the retention against the feed of the whole journal, at every position of
+    /// the history. The deletions run one after the other, so each works on what the ones before
+    /// it kept.
+    #[test]
+    fn the_retention_never_adds_to_the_feed(
+        ops in prop::collection::vec(trash_op(), 5..40),
+        agent_scope in any::<Index>(),
+        agent_role in role(),
+    ) {
+        block_on(async {
+            let mut run = Run::new(agent_scope, agent_role).await;
+            for (k, op) in ops.iter().enumerate() {
+                run.apply(op, k).await;
             }
-            let mut before = Vec::new();
-            for o in 0..run.observers.len() {
-                before.push(run.follow(o, Some(cut), 1000).await);
-            }
-            run.team.h.journal.prune_before(run.team.tenant, cut + 1);
-            for (o, (items, markers)) in before.iter().enumerate() {
-                let who = run.observers[o].0;
-                let (kept, kept_markers) = run.follow(o, Some(cut), 1000).await;
-                let (was, was_markers) = (seqs(items), marks(markers));
-                let (is, is_markers) = (seqs(&kept), marks(&kept_markers));
-                assert!(is.iter().all(|s| was.contains(s)), "{who}: more after a cut at {cut}");
-                assert!(is_markers.iter().all(|m| was_markers.contains(m)), "{who}: more markers after a cut at {cut}");
-                let excepted = |seq: i64| {
-                    let node = all.iter().find(|e| e.seq == seq).and_then(|e| e.node_id);
-                    let mut near: Vec<NodeId> = node.into_iter().collect();
-                    let mut i = 0;
-                    while i < near.len() {
-                        for p in run.parents.get(&near[i]).into_iter().flatten() {
-                            if !near.contains(p) {
-                                near.push(*p);
-                            }
-                        }
-                        i += 1;
-                    }
-                    near.iter().any(|x| {
-                        in_trash.get(&Some(*x)).is_some_and(|trash| {
-                            all.iter().any(|e| {
-                                e.seq > *trash
-                                    && e.seq <= cut
-                                    && e.node_id != Some(*x)
-                                    && e.node_id.is_some_and(|n| near.contains(&n))
-                                    && (PARENT_EVENTS.contains(&e.event)
-                                        || GRANT_EVENTS.contains(&e.event))
-                            })
-                        })
-                    })
-                };
-                for seq in was.iter().filter(|s| !is.contains(s)) {
-                    assert!(excepted(*seq), "{who}: entry {seq} is missing after a cut at {cut}");
-                }
-                for m in was_markers.iter().filter(|m| !is_markers.contains(m)) {
-                    assert!(excepted(m.0), "{who}: marker {m:?} is missing after a cut at {cut}");
-                }
-            }
+            let owner = &run.observers[0].1;
+            let all = run.team.s.journal.read(owner, None, 10_000).await.unwrap().items;
+            run.check_retention(&all, 1..=all.len() as i64).await;
         });
     }
 }
@@ -687,4 +748,61 @@ fn an_agent_that_could_not_restore_a_trashed_node_gets_no_purge() {
             assert_eq!(purged, sent, "{max_role:?}");
         }
     });
+}
+
+/// Second review of ERASE-1: a guest whose grant was removed while the folder was in the trash
+/// learns nothing of a later trash of the folder, or of a folder in it, also when the retention
+/// deleted the entries up to the removal and the restore is still there.
+#[test]
+fn a_grant_removed_in_the_trash_shows_no_later_trash() {
+    for inside in [false, true] {
+        block_on(async {
+            let team = Team::new(&[MemberRole::Guest]).await;
+            let (owner, guest) = (team.owner(), team.ctx_of(GUEST));
+            let s = &team.s;
+            let mut folders = vec![team.root];
+            for name in ["b", "secret"] {
+                let new = new_node(*folders.last().unwrap(), name, NodeKind::Folder, None);
+                folders.push(s.nodes.create(&owner, new).await.unwrap().value.id);
+            }
+            let b = folders[1];
+            let grantee = Grantee::User {
+                id: team.users[GUEST].0,
+            };
+            let grant = s.sharing.add_grant(&owner, b, grantee, Role::View).await;
+            let grant = grant.unwrap().value.id;
+            s.nodes.trash(&owner, b, None).await.unwrap();
+            s.sharing.remove_grant(&owner, b, grant).await.unwrap();
+            let cut = s.journal.latest_seq(&owner).await.unwrap();
+            let req = RestoreRequest {
+                parent_id: None,
+                on_conflict: OnConflict::Rename,
+                if_revision: None,
+            };
+            s.nodes.restore(&owner, b, req).await.unwrap();
+            let again = folders[if inside { 2 } else { 1 }];
+            s.nodes.trash(&owner, again, None).await.unwrap();
+            for expired in [false, true] {
+                if expired {
+                    team.h.journal.prune_before(team.tenant, cut + 1);
+                }
+                let access = ServicesAccess {
+                    services: s,
+                    ctx: &guest,
+                };
+                let q = ChangesQuery {
+                    after: Some(cut),
+                    ..Default::default()
+                };
+                let page = list_changes(s.journal.as_ref(), &access, &guest, q)
+                    .await
+                    .unwrap();
+                assert!(
+                    page.items.is_empty(),
+                    "{inside} {expired}: {:?}",
+                    page.items
+                );
+            }
+        });
+    }
 }
