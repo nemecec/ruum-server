@@ -85,6 +85,26 @@ pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> C
         .build(connector)
 }
 
+/// A [`Client`] that never keeps or reuses idle connections (`pool_max_idle_per_host(0)`), with
+/// the same bounded socket and HTTP buffers as [`client`]. Used for the single fresh-connection
+/// retry of a safe, idempotent bodyless request after a kept connection closes before the app
+/// answers (backlog T-101).
+pub fn fresh_client(connect_timeout: Duration) -> Client {
+    let mut http = connector(connect_timeout, SOCKET_BUFFER);
+    http.enforce_http(true);
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(no_trust())
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    legacy::Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(0)
+        .http1_max_buf_size(HTTP_BUFFER)
+        .build(connector)
+}
+
 fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     rustls::ClientConfig::builder_with_provider(provider)

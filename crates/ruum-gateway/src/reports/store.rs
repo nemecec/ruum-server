@@ -68,6 +68,24 @@ impl Kind {
 /// A bucket to count in: its kind, its key and its most per window.
 pub type Bucket = (u8, [u8; 32], u32);
 
+/// A bucket that was full when an admission was refused, with the time left until its window ends
+/// (backlog T-344).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FullBucket {
+    pub kind: u8,
+    pub bucket: [u8; 32],
+    pub until: Duration,
+}
+
+/// The answer of [`ReportStore::admit_checked`] (backlog T-344).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmitOutcome {
+    /// Counted in every bucket.
+    Admitted,
+    /// Refused and counted nowhere; carries the full bucket when a live bucket was at its limit.
+    Refused(Option<FullBucket>),
+}
+
 /// The answer of [`ReportStore::count_preview`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview {
@@ -158,6 +176,30 @@ pub trait ReportStore: Send + Sync {
         cap: usize,
         tenant_cap: usize,
     ) -> StoreResult<bool>;
+
+    /// Like [`ReportStore::admit_all`], and on refusal due to a full live bucket reports which
+    /// bucket and how long until its window ends so the replica can answer `429` before taking a
+    /// tenant turn (backlog T-344).
+    async fn admit_checked(
+        &self,
+        tenant: TenantId,
+        scopes: &[Bucket],
+        visitors: &[Bucket],
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
+    ) -> StoreResult<AdmitOutcome> {
+        Ok(
+            if self
+                .admit_all(tenant, scopes, visitors, window, cap, tenant_cap)
+                .await?
+            {
+                AdmitOutcome::Admitted
+            } else {
+                AdmitOutcome::Refused(None)
+            },
+        )
+    }
 
     /// Deletes expired codes and sessions and windows older than `window`.
     async fn sweep(&self, window: Duration) -> StoreResult<u64>;
@@ -353,6 +395,20 @@ impl Counts {
         }
     }
 
+    /// Time left in `key`'s live window when it has already reached `max`.
+    fn full_until(&self, key: &WindowKey, max: u32, now: Instant, window: Duration) -> Option<Duration> {
+        if max == 0 {
+            return None;
+        }
+        let (start, count) = self.counts.get(key)?;
+        let elapsed = now.duration_since(*start);
+        if elapsed < window && *count >= max {
+            Some(window.saturating_sub(elapsed).max(Duration::from_millis(1)))
+        } else {
+            None
+        }
+    }
+
     fn mine(&self, tenant: TenantId) -> usize {
         self.per_tenant.get(&tenant).copied().unwrap_or(0)
     }
@@ -473,6 +529,19 @@ impl Windows {
         cap: usize,
         tenant_cap: usize,
     ) -> bool {
+        self.admit_checked(tenant, scopes, visitors, window, cap, tenant_cap)
+            == AdmitOutcome::Admitted
+    }
+
+    fn admit_checked(
+        &mut self,
+        tenant: TenantId,
+        scopes: &[Bucket],
+        visitors: &[Bucket],
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
+    ) -> AdmitOutcome {
         let now = Instant::now();
         // At most 8 buckets, each once (as `ruum_gateway_report_admit`).
         let all: Vec<(u8, [u8; 32])> = scopes
@@ -481,7 +550,33 @@ impl Windows {
             .map(|(k, key, _)| (*k, *key))
             .collect();
         if all.len() > 8 || (1..all.len()).any(|i| all[..i].contains(&all[i])) {
-            return false;
+            return AdmitOutcome::Refused(None);
+        }
+        let mut full_bucket = None;
+        for (k, key, max) in scopes {
+            if let Some(until) = self.scopes.full_until(&(tenant, *k, *key), *max, now, window) {
+                full_bucket = Some(FullBucket {
+                    kind: *k,
+                    bucket: *key,
+                    until,
+                });
+                break;
+            }
+        }
+        if full_bucket.is_none() {
+            for (k, key, max) in visitors {
+                if let Some(until) = self
+                    .visitors
+                    .full_until(&(tenant, *k, *key), *max, now, window)
+                {
+                    full_bucket = Some(FullBucket {
+                        kind: *k,
+                        bucket: *key,
+                        until,
+                    });
+                    break;
+                }
+            }
         }
         let all_room = scopes
             .iter()
@@ -490,7 +585,7 @@ impl Windows {
                 .iter()
                 .all(|(k, key, max)| self.visitors.room(&(tenant, *k, *key), *max, now, window));
         if !all_room {
-            return false;
+            return AdmitOutcome::Refused(full_bucket);
         }
         let scope_keys: Vec<WindowKey> = scopes
             .iter()
@@ -505,13 +600,13 @@ impl Windows {
             .scopes
             .plan(tenant, &scope_keys, now, window, cap, tenant_cap)
         else {
-            return false;
+            return AdmitOutcome::Refused(None);
         };
         let Some(visitor_evict) =
             self.visitors
                 .plan(tenant, &visitor_keys, now, window, cap, tenant_cap)
         else {
-            return false;
+            return AdmitOutcome::Refused(None);
         };
         self.scopes.evict_own(tenant, scope_evict, &scope_keys);
         self.visitors
@@ -522,7 +617,7 @@ impl Windows {
         for k in visitor_keys {
             self.visitors.count(k, now, window);
         }
-        true
+        AdmitOutcome::Admitted
     }
 }
 
@@ -640,6 +735,22 @@ impl ReportStore for MemoryReportStore {
             .lock()
             .expect("report windows")
             .admit(tenant, scopes, visitors, window, cap, tenant_cap))
+    }
+
+    async fn admit_checked(
+        &self,
+        tenant: TenantId,
+        scopes: &[Bucket],
+        visitors: &[Bucket],
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
+    ) -> StoreResult<AdmitOutcome> {
+        Ok(self
+            .windows
+            .lock()
+            .expect("report windows")
+            .admit_checked(tenant, scopes, visitors, window, cap, tenant_cap))
     }
 
     async fn sweep(&self, window: Duration) -> StoreResult<u64> {
@@ -881,6 +992,21 @@ impl ReportStore for PgReportStore {
         cap: usize,
         tenant_cap: usize,
     ) -> StoreResult<bool> {
+        Ok(self
+            .admit_checked(tenant, scopes, visitors, window, cap, tenant_cap)
+            .await?
+            == AdmitOutcome::Admitted)
+    }
+
+    async fn admit_checked(
+        &self,
+        tenant: TenantId,
+        scopes: &[Bucket],
+        visitors: &[Bucket],
+        window: Duration,
+        cap: usize,
+        tenant_cap: usize,
+    ) -> StoreResult<AdmitOutcome> {
         let all: Vec<(Bucket, i16)> = scopes
             .iter()
             .map(|b| (*b, 0i16))
@@ -893,20 +1019,41 @@ impl ReportStore for PgReportStore {
             .map(|((_, _, m), _)| i32::try_from(*m).unwrap_or(i32::MAX))
             .collect();
         let maps: Vec<i16> = all.iter().map(|(_, m)| *m).collect();
-        sqlx::query_scalar::<_, bool>(
-            "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(tenant.0)
-        .bind(kinds)
-        .bind(buckets)
-        .bind(maxes)
-        .bind(maps)
-        .bind(millis(window, MAX_TTL_MS))
-        .bind(int(cap))
-        .bind(int(tenant_cap))
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| db_error("admit", e))
+        let (admitted, full_kind, full_bucket, full_until_ms) =
+            sqlx::query_as::<_, (bool, Option<i16>, Option<Vec<u8>>, Option<i32>)>(
+                "select admitted, full_kind, full_bucket, full_until_ms \
+                 from ruum_gateway_report_admit_v2($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(tenant.0)
+            .bind(kinds)
+            .bind(buckets)
+            .bind(maxes)
+            .bind(maps)
+            .bind(millis(window, MAX_TTL_MS))
+            .bind(int(cap))
+            .bind(int(tenant_cap))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| db_error("admit", e))?;
+        if admitted {
+            return Ok(AdmitOutcome::Admitted);
+        }
+        let full = match (full_kind, full_bucket, full_until_ms) {
+            (Some(k), Some(b), Some(ms)) => match (
+                u8::try_from(k),
+                <[u8; 32]>::try_from(b.as_slice()),
+                u64::try_from(ms),
+            ) {
+                (Ok(kind), Ok(bucket), Ok(ms)) if ms > 0 => Some(FullBucket {
+                    kind,
+                    bucket,
+                    until: Duration::from_millis(ms),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(AdmitOutcome::Refused(full))
     }
 
     async fn sweep(&self, window: Duration) -> StoreResult<u64> {

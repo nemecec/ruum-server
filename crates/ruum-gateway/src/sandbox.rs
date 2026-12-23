@@ -166,6 +166,21 @@ pub fn upstream_url(raw: &str) -> Option<String> {
     host_ok.then(|| format!("http://{host}:{port}"))
 }
 
+/// Whether `url` (`http://<host>:<port>`) takes a single TCP connection within `limit` (used by
+/// [`SandboxHold::route_until_checked`] before consuming a request body; backlog P-92).
+async fn takes_one_connection(url: &str, limit: Duration) -> bool {
+    if limit.is_zero() {
+        return false;
+    }
+    let Some(addr) = url.strip_prefix("http://") else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
 /// Whether `url` (`http://<host>:<port>`, as [`upstream_url`] gives it) takes a TCP connection
 /// within `limit`: tries again after a short wait that doubles up to `max_step`.
 pub async fn takes_connection(url: &str, limit: Duration, max_step: Duration) -> bool {
@@ -535,6 +550,30 @@ impl SandboxHold {
     pub async fn route(&self, q: &UpstreamQuery) -> Route {
         self.route_until(q, tokio::time::Instant::now() + self.config.hold)
             .await
+    }
+
+    /// Like [`Self::route_until`], and when `check_cached` is true (a request with a body,
+    /// backlog P-92), verifies a cached ready address with one TCP connect before returning it.
+    /// If the cached address takes no connection, it is forgotten and the core is asked for a
+    /// fresh instance before the request body is consumed.
+    pub async fn route_until_checked(
+        &self,
+        q: &UpstreamQuery,
+        deadline: tokio::time::Instant,
+        check_cached: bool,
+    ) -> Route {
+        let k = key_of(q);
+        if let Some(url) = self.cached(&k) {
+            if !check_cached {
+                return Route::Ready(url);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if takes_one_connection(&url, left.min(PROBE_CONNECT)).await {
+                return Route::Ready(url);
+            }
+            self.forget(q);
+        }
+        self.route_until(q, deadline).await
     }
 
     /// [`Self::route`] with the hold ending at `deadline` (or at the hold limit, if sooner), so
@@ -1090,5 +1129,59 @@ mod tests {
         // An answer past the cap is still used, only not cached.
         assert_eq!(hold.route(&q()).await, Route::Ready(url.clone()));
         assert_eq!(hold.cached_answers(), READY_MAX);
+    }
+
+    /// Backlog P-92: when a cached ready instance stops within `READY_TTL`, a request with a body
+    /// (`check_cached = true`) probes the cached address with one connect, forgets it on failure,
+    /// and asks the core for the replacement instance before consuming its body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_with_a_body_checks_the_cached_address_before_using_it() {
+        struct Rotating {
+            asks: AtomicUsize,
+            urls: Vec<String>,
+        }
+        #[async_trait]
+        impl Sandboxes for Rotating {
+            async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+                let i = self.asks.fetch_add(1, Ordering::SeqCst);
+                let url = self.urls[i.min(self.urls.len() - 1)].clone();
+                Ok(UpstreamAnswer::Ready { url })
+            }
+        }
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url1 = format!("http://{}", l1.local_addr().unwrap());
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url2 = format!("http://{}", l2.local_addr().unwrap());
+        let accept2 = tokio::spawn(async move { while l2.accept().await.is_ok() {} });
+
+        let core = Arc::new(Rotating {
+            asks: AtomicUsize::new(0),
+            urls: vec![url1.clone(), url2.clone()],
+        });
+        let hold = SandboxHold::new(core.clone(), HoldConfig::default());
+        let query = q();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // Warm the ready cache with url1.
+        assert_eq!(
+            hold.route_until_checked(&query, deadline, false).await,
+            Route::Ready(url1.clone())
+        );
+        assert_eq!(core.asks.load(Ordering::SeqCst), 1);
+
+        // Stop listener 1 while url1 is still inside READY_TTL.
+        drop(l1);
+        // Without check_cached, the stale url1 is returned from cache.
+        assert_eq!(
+            hold.route_until_checked(&query, deadline, false).await,
+            Route::Ready(url1)
+        );
+        // With check_cached (a request with a body), url1 is probed, forgotten, and url2 returned.
+        assert_eq!(
+            hold.route_until_checked(&query, deadline, true).await,
+            Route::Ready(url2)
+        );
+        assert_eq!(core.asks.load(Ordering::SeqCst), 2);
+        accept2.abort();
     }
 }

@@ -7,6 +7,7 @@
 //! removed right or role, a sign-out of Ruum and a withdrawn public approval stop working within
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
+use crate::cache::LruTtlMap;
 use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
@@ -17,7 +18,7 @@ use ruum_core::identity::app_sign_in::wire::{
 };
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,8 @@ pub const REFUSAL_TTL: Duration = Duration::from_secs(1);
 /// How long a report of activity may take (card LR-2): less than the time between two reports.
 const ACTIVITY_TIMEOUT: Duration =
     Duration::from_secs(ruum_core::identity::app_sign_in::wire::ACTIVITY_TIMEOUT_SECS);
-/// The most cached answers of each kind.
+/// Provisional (backlog G1A-3): the most cached answers of each kind before dropping the oldest
+/// entries.
 pub const CACHE_MAX: usize = 50_000;
 
 /// An error of the core API (the request fails closed).
@@ -292,51 +294,29 @@ pub fn credential_key(value: &str) -> [u8; 32] {
     *blake3::hash(value.as_bytes()).as_bytes()
 }
 
-struct Timed<V> {
-    at: Instant,
-    ttl: Duration,
-    value: V,
-}
-
-/// A small map whose entries live for a bounded time.
+/// A small map whose entries live for a bounded time and drop the oldest entries when full
+/// (backlog G1A-3).
 struct TtlMap<K, V> {
-    entries: Mutex<HashMap<K, Timed<V>>>,
+    inner: LruTtlMap<K, V>,
 }
 
 impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
-    fn new() -> Self {
+    fn new(max: usize) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            inner: LruTtlMap::new(max),
         }
     }
 
     fn get(&self, k: &K) -> Option<V> {
-        let e = self.entries.lock().expect("cache lock");
-        e.get(k)
-            .filter(|t| t.at.elapsed() < t.ttl)
-            .map(|t| t.value.clone())
+        self.inner.get(k)
     }
 
     fn put(&self, k: K, v: V, ttl: Duration) {
-        let mut e = self.entries.lock().expect("cache lock");
-        if e.len() >= CACHE_MAX {
-            e.retain(|_, t| t.at.elapsed() < t.ttl);
-            if e.len() >= CACHE_MAX {
-                e.clear();
-            }
-        }
-        e.insert(
-            k,
-            Timed {
-                at: Instant::now(),
-                ttl: ttl.min(Duration::from_secs(5)),
-                value: v,
-            },
-        );
+        self.inner.put(k, v, ttl.min(Duration::from_secs(5)));
     }
 
-    fn retain(&self, f: impl Fn(&K) -> bool) {
-        self.entries.lock().expect("cache lock").retain(|k, _| f(k));
+    fn retain(&self, mut f: impl FnMut(&K) -> bool) {
+        self.inner.retain(|k, _| f(k));
     }
 }
 
@@ -356,37 +336,73 @@ type PartnerKey = (TenantId, NodeId, uuid::Uuid);
 /// The core's answers about partner keys (card B-3a). Unlike [`TtlMap`], an entry ages from the
 /// moment its question was sent, an older answer never replaces a newer one, and an answer to a
 /// question sent before an invalidation is not kept: so a slow answer from before a revocation
-/// cannot bring the key back (Kimi review of B-3a, finding 2).
+/// cannot bring the key back (Kimi review of B-3a, finding 2). Full maps drop the oldest entries
+/// instead of clearing all at once (backlog G1A-3).
 struct PartnerAnswers {
     state: Mutex<PartnerState>,
 }
 
-#[derive(Default)]
 struct PartnerState {
+    max: usize,
     /// Advances at every invalidation.
     epoch: u64,
+    next_seq: u64,
     entries: HashMap<PartnerKey, PartnerAnswer>,
+    order: VecDeque<(u64, PartnerKey)>,
 }
 
 struct PartnerAnswer {
+    seq: u64,
     asked: Instant,
     ttl: Duration,
     value: Option<PartnerKeyInfo>,
 }
 
 impl PartnerAnswers {
-    fn new() -> Self {
+    fn new(max: usize) -> Self {
         Self {
-            state: Mutex::new(PartnerState::default()),
+            state: Mutex::new(PartnerState {
+                max: max.max(1),
+                epoch: 0,
+                next_seq: 0,
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
         }
     }
 
     fn get(&self, k: &PartnerKey) -> Option<Option<PartnerKeyInfo>> {
-        let s = self.state.lock().expect("cache lock");
-        s.entries
+        let mut s = self.state.lock().expect("cache lock");
+        let expired = s
+            .entries
             .get(k)
-            .filter(|a| a.asked.elapsed() < a.ttl)
-            .map(|a| a.value.clone())
+            .is_some_and(|a| a.asked.elapsed() >= a.ttl);
+        if expired {
+            s.entries.remove(k);
+            return None;
+        }
+        if !s.entries.contains_key(k) {
+            return None;
+        }
+        let already_newest = s
+            .entries
+            .get(k)
+            .is_some_and(|a| s.order.back().is_some_and(|(seq, _)| *seq == a.seq));
+        if !already_newest {
+            s.next_seq = s.next_seq.wrapping_add(1);
+            let seq = s.next_seq;
+            s.order.push_back((seq, *k));
+            if let Some(a) = s.entries.get_mut(k) {
+                a.seq = seq;
+            }
+            let limit = s.max.saturating_mul(2).saturating_add(64);
+            if s.order.len() > limit {
+                let entries = &s.entries;
+                s.order
+                    .retain(|(seq, key)| entries.get(key).is_some_and(|a| a.seq == *seq));
+            }
+        }
+        s.entries.get(k).map(|a| a.value.clone())
     }
 
     /// The epoch to pass to [`Self::put`] with an answer to a question sent now.
@@ -409,20 +425,52 @@ impl PartnerAnswers {
         if s.entries.get(&k).is_some_and(|a| a.asked > asked) {
             return;
         }
-        if s.entries.len() >= CACHE_MAX {
-            s.entries.retain(|_, a| a.asked.elapsed() < a.ttl);
-            if s.entries.len() >= CACHE_MAX {
-                s.entries.clear();
+        // Drop a small batch of expired entries from the front first.
+        let mut checked = 0usize;
+        while checked < 16 {
+            let Some((seq, front_k)) = s.order.front().copied() else {
+                break;
+            };
+            match s.entries.get(&front_k) {
+                Some(a) if a.seq == seq && a.asked.elapsed() < a.ttl => break,
+                Some(a) if a.seq == seq => {
+                    s.order.pop_front();
+                    s.entries.remove(&front_k);
+                }
+                _ => {
+                    s.order.pop_front();
+                }
+            }
+            checked += 1;
+        }
+        if !s.entries.contains_key(&k) {
+            while s.entries.len() >= s.max {
+                let Some((seq, old_k)) = s.order.pop_front() else {
+                    break;
+                };
+                if s.entries.get(&old_k).is_some_and(|a| a.seq == seq) {
+                    s.entries.remove(&old_k);
+                }
             }
         }
+        s.next_seq = s.next_seq.wrapping_add(1);
+        let seq = s.next_seq;
+        s.order.push_back((seq, k));
         s.entries.insert(
             k,
             PartnerAnswer {
+                seq,
                 asked,
                 ttl: ttl.min(Duration::from_secs(5)),
                 value: v,
             },
         );
+        let limit = s.max.saturating_mul(2).saturating_add(64);
+        if s.order.len() > limit {
+            let entries = &s.entries;
+            s.order
+                .retain(|(seq, key)| entries.get(key).is_some_and(|a| a.seq == *seq));
+        }
     }
 
     fn invalidate(&self, f: impl Fn(&PartnerKey) -> bool) {
@@ -434,15 +482,46 @@ impl PartnerAnswers {
 
 impl CoreCache {
     pub fn new(inner: std::sync::Arc<dyn CoreApi>) -> Self {
+        Self::with_max(inner, CACHE_MAX)
+    }
+
+    pub fn with_max(inner: std::sync::Arc<dyn CoreApi>, max: usize) -> Self {
         Self {
             inner,
-            deployments: TtlMap::new(),
-            live_deployments: TtlMap::new(),
-            activate_misses: TtlMap::new(),
-            sessions: TtlMap::new(),
-            agents: TtlMap::new(),
-            partner_keys: PartnerAnswers::new(),
+            deployments: TtlMap::new(max),
+            live_deployments: TtlMap::new(max),
+            activate_misses: TtlMap::new(max),
+            sessions: TtlMap::new(max),
+            agents: TtlMap::new(max),
+            partner_keys: PartnerAnswers::new(max),
         }
+    }
+
+    /// Whether a recent negative `activate_domain` answer is cached for `host`.
+    pub fn is_activate_miss_cached(&self, host: &str) -> bool {
+        self.activate_misses.get(&host.to_string()).is_some()
+    }
+
+    /// Returns a live cached session answer without hitting the core.
+    pub fn cached_session(
+        &self,
+        binding: &AppBinding,
+        secret: &str,
+    ) -> Option<Option<SessionInfo>> {
+        let k = (credential_key(secret), *binding);
+        self.sessions.get(&k)
+    }
+
+    /// Returns a live cached agent answer without hitting the core.
+    pub fn cached_agent(&self, binding: &AppBinding, token: &str) -> Option<AgentAnswer> {
+        let k = (credential_key(token), *binding);
+        self.agents.get(&k)
+    }
+
+    /// Returns a live cached partner-key core answer without hitting the core.
+    pub fn cached_partner_key(&self, q: &PartnerKeyQuery) -> Option<Option<PartnerKeyInfo>> {
+        let k = (q.tenant_id, q.app_id, q.key_id);
+        self.partner_keys.get(&k)
     }
 
     /// The core API without the caches.
@@ -706,7 +785,7 @@ mod tests {
     /// a question sent before an invalidation is not kept (Kimi review of B-3a, finding 2).
     #[test]
     fn a_late_partner_answer_never_brings_a_revoked_key_back() {
-        let a = PartnerAnswers::new();
+        let a = PartnerAnswers::new(CACHE_MAX);
         let k = (TenantId::new(), NodeId::new(), uuid::Uuid::now_v7());
         // Request A asks first; request B asks later and gets the revoked state first.
         let asked_a = Instant::now();
@@ -730,5 +809,37 @@ mod tests {
         let old = Instant::now() - CHECK_TTL;
         a.put(k3, Some(info(false)), old, a.epoch(), CHECK_TTL);
         assert!(a.get(&k3).is_none());
+    }
+
+    /// Backlog G1A-3: full session and partner-key core caches drop old entries and never clear
+    /// all at once.
+    #[tokio::test]
+    async fn a_full_core_cache_drops_old_entries_and_never_clears_at_once() {
+        let core = std::sync::Arc::new(Counting::default());
+        core.allowed.store(true, Ordering::SeqCst);
+        let c = CoreCache::with_max(core.clone(), 4);
+        let b = AppBinding::live(TenantId::new(), NodeId::new());
+        c.session(&b, "hot-session").await.unwrap();
+        assert_eq!(core.sessions.load(Ordering::SeqCst), 1);
+        for i in 0..20 {
+            c.session(&b, &format!("cold-{i}")).await.unwrap();
+            assert!(c.cached_session(&b, "hot-session").is_some());
+        }
+        // 1 for hot + 20 for cold: hot stayed cached.
+        assert_eq!(core.sessions.load(Ordering::SeqCst), 21);
+
+        // PartnerAnswers drops oldest entries without clearing hot entries.
+        let a = PartnerAnswers::new(4);
+        let t = TenantId::new();
+        let app = NodeId::new();
+        let hot = (t, app, uuid::Uuid::now_v7());
+        let now = Instant::now();
+        a.put(hot, Some(info(false)), now, a.epoch(), CHECK_TTL);
+        for _ in 0..20 {
+            let cold = (t, app, uuid::Uuid::now_v7());
+            a.put(cold, Some(info(false)), now, a.epoch(), CHECK_TTL);
+            assert!(a.get(&hot).is_some());
+        }
+        assert_eq!(a.state.lock().expect("cache lock").entries.len(), 4);
     }
 }

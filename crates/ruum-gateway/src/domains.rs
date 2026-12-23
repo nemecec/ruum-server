@@ -11,6 +11,7 @@
 //! journal events (`app.domain_removed`, `app.domain_added`, `node.trashed`, `node.purged`,
 //! `app.deployed`, `app.rolled_back`) to invalidations for a future journal feed.
 
+use crate::cache::LruTtlMap;
 use crate::host::{HOST_CACHE_MAX, HOST_TTL};
 use async_trait::async_trait;
 use ruum_core::apps::domains::DomainStore;
@@ -18,7 +19,7 @@ use ruum_core::journal::EventType;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// What an `active` custom domain resolves to: the only values `ruum_app_domain_lookup` returns.
@@ -135,11 +136,12 @@ impl CustomDomainLookup for MemoryCustomDomainLookup {
     }
 }
 
-/// Short-lived cache in front of [`CustomDomainLookup`] (TTL <= 5 s; no journal feed yet).
+/// Short-lived bounded LRU cache in front of [`CustomDomainLookup`] (TTL <= 5 s; no journal feed
+/// yet; backlog G1A-3: a full cache drops its oldest entries and is never emptied at once).
 pub struct CustomDomainCache {
     inner: Arc<dyn CustomDomainLookup>,
     ttl: Duration,
-    entries: Mutex<HashMap<String, (Instant, Option<ResolvedDomain>)>>,
+    entries: LruTtlMap<String, Option<ResolvedDomain>>,
 }
 
 impl CustomDomainCache {
@@ -148,58 +150,51 @@ impl CustomDomainCache {
     }
 
     pub fn with_ttl(inner: Arc<dyn CustomDomainLookup>, ttl: Duration) -> Self {
+        Self::with_ttl_and_max(inner, ttl, HOST_CACHE_MAX)
+    }
+
+    pub fn with_ttl_and_max(
+        inner: Arc<dyn CustomDomainLookup>,
+        ttl: Duration,
+        max: usize,
+    ) -> Self {
         Self {
             inner,
             ttl: ttl.min(Duration::from_secs(5)),
-            entries: Mutex::new(HashMap::new()),
+            entries: LruTtlMap::new(max),
         }
     }
 
+    /// Returns a live cached custom-domain answer without hitting the database.
+    pub fn get_cached(&self, host: &str) -> Option<Option<ResolvedDomain>> {
+        self.entries.get(&host.to_string())
+    }
+
     pub async fn lookup(&self, host: &str) -> ruum_core::Result<Option<ResolvedDomain>> {
-        {
-            let e = self.entries.lock().expect("custom domain cache lock");
-            if let Some((at, r)) = e.get(host)
-                && at.elapsed() < self.ttl
-            {
-                return Ok(*r);
-            }
+        let key = host.to_string();
+        if let Some(r) = self.entries.get(&key) {
+            return Ok(r);
         }
         let r = self.inner.lookup(host).await?;
-        let mut e = self.entries.lock().expect("custom domain cache lock");
-        if e.len() >= HOST_CACHE_MAX {
-            let ttl = self.ttl;
-            e.retain(|_, (at, _)| at.elapsed() < ttl);
-            if e.len() >= HOST_CACHE_MAX {
-                e.clear();
-            }
-        }
-        e.insert(host.to_string(), (Instant::now(), r));
+        self.entries.put(key, r, self.ttl);
         Ok(r)
     }
 
     /// Immediately forgets the cached entry for `host`.
     pub fn invalidate_host(&self, host: &str) {
         let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        self.entries
-            .lock()
-            .expect("custom domain cache lock")
-            .remove(&key);
+        self.entries.remove(&key);
     }
 
     /// Immediately forgets every cached custom domain pointing to `(tenant, app)`.
     pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
-            .lock()
-            .expect("custom domain cache lock")
-            .retain(|_, (_, r)| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+            .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
     }
 
     /// Immediately forgets every cached custom domain.
     pub fn invalidate_all(&self) {
-        self.entries
-            .lock()
-            .expect("custom domain cache lock")
-            .clear();
+        self.entries.clear();
     }
 
     /// Invalidates cached custom-domain entries for a journal event. Not wired to a journal feed
@@ -268,5 +263,27 @@ mod tests {
         // TTL cap is never above 5 s.
         let long = CustomDomainCache::with_ttl(mem, Duration::from_secs(60));
         assert!(long.ttl <= Duration::from_secs(5));
+    }
+
+    /// Backlog G1A-3: a full custom-domain cache drops old entries and is never emptied at once.
+    #[tokio::test]
+    async fn a_full_custom_domain_cache_drops_old_entries_and_never_clears_at_once() {
+        let mem = Arc::new(MemoryCustomDomainLookup::default());
+        let cache = CustomDomainCache::with_ttl_and_max(mem.clone(), Duration::from_secs(3), 4);
+        let r = ResolvedDomain {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+        };
+        mem.set("hot.example.ee", r);
+        assert_eq!(cache.lookup("hot.example.ee").await.unwrap(), Some(r));
+
+        for i in 0..20 {
+            assert_eq!(
+                cache.lookup(&format!("cold{i}.example.ee")).await.unwrap(),
+                None
+            );
+            assert_eq!(cache.get_cached("hot.example.ee"), Some(Some(r)));
+        }
+        assert_eq!(cache.entries.len(), 4);
     }
 }

@@ -3,7 +3,7 @@
 # windows, so its visitors alone never fill the map for other tenants.
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="ruum_gateway_report_admit has no per-tenant share of the windows"
-FILE="migrations/0045_gateway_report_state.sql"
+FILE="migrations/0076_gateway_report_state_guards.sql"
 PERL='s/v_mine \+ v_new - v_tenant_cap/0/'
 TESTS="-p ruum-gateway --test report_store_pg"
 PLACEHOLDER=0

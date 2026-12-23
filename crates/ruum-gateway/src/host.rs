@@ -20,17 +20,20 @@
 //! ID or a name; the gateway builds the link from it and the host's own tenant slug. Its
 //! answers are cached for [`HOST_TTL`] too.
 
+use crate::cache::LruTtlMap;
 use async_trait::async_trait;
 use ruum_core::apps::slugs::{self, SlugKind};
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// How long the cache keeps an answer of the host lookup (at most 5 s, card G-1a).
 pub const HOST_TTL: Duration = Duration::from_secs(3);
-/// The most host answers the cache keeps.
+/// Provisional (backlog G1A-3): the most host answers the cache keeps before dropping the oldest
+/// entries.
 pub const HOST_CACHE_MAX: usize = 50_000;
 
 /// The labels of an app host.
@@ -189,9 +192,15 @@ pub struct MemoryHostLookup {
     hosts: Mutex<HashMap<AppHost, Resolved>>,
     /// The "moved" pages: a former live host and the app slug its page links to (ADDR-1).
     moved: Mutex<HashMap<AppHost, String>>,
+    lookups: AtomicUsize,
 }
 
 impl MemoryHostLookup {
+    /// How many host lookups reached this store (tests: rate-limited floods must not reach it).
+    pub fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+
     pub fn set(&self, host: AppHost, to: Resolved) {
         self.hosts.lock().expect("hosts lock").insert(host, to);
     }
@@ -225,6 +234,7 @@ impl MemoryHostLookup {
 #[async_trait]
 impl HostLookup for MemoryHostLookup {
     async fn lookup(&self, host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
         Ok(self.hosts.lock().expect("hosts lock").get(host).copied())
     }
 
@@ -236,13 +246,14 @@ impl HostLookup for MemoryHostLookup {
     }
 }
 
-/// The host lookup with a short cache (see the module docs).
+/// The host lookup with a short bounded LRU cache (see the module docs; backlog G1A-3: a full
+/// cache drops its oldest entries and is never emptied at once).
 pub struct HostCache {
     inner: std::sync::Arc<dyn HostLookup>,
     ttl: Duration,
-    entries: Mutex<HashMap<AppHost, (Instant, Option<Resolved>)>>,
+    entries: LruTtlMap<AppHost, Option<Resolved>>,
     /// The answers of [`HostLookup::moved`] (card ADDR-1).
-    moved: Mutex<HashMap<AppHost, (Instant, Option<String>)>>,
+    moved: LruTtlMap<AppHost, Option<String>>,
 }
 
 impl HostCache {
@@ -251,56 +262,48 @@ impl HostCache {
     }
 
     pub fn with_ttl(inner: std::sync::Arc<dyn HostLookup>, ttl: Duration) -> Self {
+        Self::with_ttl_and_max(inner, ttl, HOST_CACHE_MAX)
+    }
+
+    pub fn with_ttl_and_max(
+        inner: std::sync::Arc<dyn HostLookup>,
+        ttl: Duration,
+        max: usize,
+    ) -> Self {
         Self {
             inner,
             ttl: ttl.min(Duration::from_secs(5)),
-            entries: Mutex::new(HashMap::new()),
-            moved: Mutex::new(HashMap::new()),
+            entries: LruTtlMap::new(max),
+            moved: LruTtlMap::new(max),
         }
+    }
+
+    /// Returns a live cached host lookup answer without hitting the database.
+    pub fn get_cached(&self, host: &AppHost) -> Option<Option<Resolved>> {
+        self.entries.get(host)
+    }
+
+    /// Returns a live cached "moved" answer without hitting the database.
+    pub fn get_cached_moved(&self, host: &AppHost) -> Option<Option<String>> {
+        self.moved.get(host)
     }
 
     /// The app slug of the "moved" page of `host`, cached like [`HostCache::lookup`].
     pub async fn moved(&self, host: &AppHost) -> ruum_core::Result<Option<String>> {
-        {
-            let e = self.moved.lock().expect("moved cache lock");
-            if let Some((at, r)) = e.get(host)
-                && at.elapsed() < self.ttl
-            {
-                return Ok(r.clone());
-            }
+        if let Some(r) = self.moved.get(host) {
+            return Ok(r);
         }
         let r = self.inner.moved(host).await?;
-        let mut e = self.moved.lock().expect("moved cache lock");
-        if e.len() >= HOST_CACHE_MAX {
-            let ttl = self.ttl;
-            e.retain(|_, (at, _)| at.elapsed() < ttl);
-            if e.len() >= HOST_CACHE_MAX {
-                e.clear();
-            }
-        }
-        e.insert(host.clone(), (Instant::now(), r.clone()));
+        self.moved.put(host.clone(), r.clone(), self.ttl);
         Ok(r)
     }
 
     pub async fn lookup(&self, host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
-        {
-            let e = self.entries.lock().expect("host cache lock");
-            if let Some((at, r)) = e.get(host)
-                && at.elapsed() < self.ttl
-            {
-                return Ok(*r);
-            }
+        if let Some(r) = self.entries.get(host) {
+            return Ok(r);
         }
         let r = self.inner.lookup(host).await?;
-        let mut e = self.entries.lock().expect("host cache lock");
-        if e.len() >= HOST_CACHE_MAX {
-            let ttl = self.ttl;
-            e.retain(|_, (at, _)| at.elapsed() < ttl);
-            if e.len() >= HOST_CACHE_MAX {
-                e.clear();
-            }
-        }
-        e.insert(host.clone(), (Instant::now(), r));
+        self.entries.put(host.clone(), r, self.ttl);
         Ok(r)
     }
 
@@ -308,27 +311,19 @@ impl HostCache {
     /// trash: the journal events of the app).
     pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
-            .lock()
-            .expect("host cache lock")
-            .retain(|_, (_, r)| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+            .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
     }
 
     /// Forgets every answer of `tenant_slug` (also "no such app" answers).
     pub fn invalidate_tenant_slug(&self, tenant_slug: &str) {
-        self.entries
-            .lock()
-            .expect("host cache lock")
-            .retain(|h, _| h.tenant_slug != tenant_slug);
-        self.moved
-            .lock()
-            .expect("moved cache lock")
-            .retain(|h, _| h.tenant_slug != tenant_slug);
+        self.entries.retain(|h, _| h.tenant_slug != tenant_slug);
+        self.moved.retain(|h, _| h.tenant_slug != tenant_slug);
     }
 
     /// Forgets every answer.
     pub fn invalidate_all(&self) {
-        self.entries.lock().expect("host cache lock").clear();
-        self.moved.lock().expect("moved cache lock").clear();
+        self.entries.clear();
+        self.moved.clear();
     }
 }
 
@@ -499,5 +494,32 @@ mod tests {
         mem.remove_moved(&host);
         cache.invalidate_all();
         assert_eq!(cache.moved(&host).await.unwrap(), None);
+    }
+
+    /// Backlog G1A-3: a full host cache drops old entries and is never emptied at once, so a
+    /// hot app host stays cached across a burst of unknown host names.
+    #[tokio::test]
+    async fn a_full_host_cache_drops_old_entries_and_never_clears_at_once() {
+        let mem = std::sync::Arc::new(MemoryHostLookup::default());
+        let cache = HostCache::with_ttl_and_max(mem.clone(), Duration::from_secs(3), 4);
+        let hot = parse("garden.acme.ruumapps.localhost", D).unwrap();
+        let r = Resolved {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+            deployment_id: Uuid::now_v7(),
+        };
+        mem.set(hot.clone(), r);
+        assert_eq!(cache.lookup(&hot).await.unwrap(), Some(r));
+        assert_eq!(mem.lookups(), 1);
+
+        // Insert 20 distinct cold hosts while keeping the hot host active.
+        for i in 0..20 {
+            let cold = parse(&format!("cold{i}.beta.ruumapps.localhost"), D).unwrap();
+            assert_eq!(cache.lookup(&cold).await.unwrap(), None);
+            assert_eq!(cache.lookup(&hot).await.unwrap(), Some(r));
+        }
+        // 1 for hot + 20 for cold = 21; hot was never evicted by a clear-all.
+        assert_eq!(mem.lookups(), 21);
+        assert_eq!(cache.entries.len(), 4);
     }
 }

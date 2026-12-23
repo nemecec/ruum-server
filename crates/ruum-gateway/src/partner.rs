@@ -13,6 +13,7 @@
 //! - [`PartnerRateLimiter`] enforces each key's `rate_limit_per_minute` (fixed 1-minute window
 //!   per key ID).
 
+use crate::cache::LruTtlMap;
 use crate::core_api::{CACHE_MAX, CHECK_TTL, REFUSAL_TTL};
 use async_trait::async_trait;
 use ruum_core::TenantId;
@@ -120,37 +121,36 @@ impl PartnerKeyLookup for MemoryPartnerKeyLookup {
     }
 }
 
-struct CachedLookup {
-    at: Instant,
-    ttl: Duration,
-    value: Option<ResolvedPartnerKey>,
-}
-
-/// Short-lived cache over [`PartnerKeyLookup`], bounded to at most 5 s (`CHECK_TTL` = 3 s).
+/// Short-lived bounded LRU cache over [`PartnerKeyLookup`], bounded to at most 5 s (`CHECK_TTL` =
+/// 3 s; backlog G1A-3: a full cache drops its oldest entries and is never emptied at once).
 pub struct PartnerKeyCache {
     inner: Arc<dyn PartnerKeyLookup>,
-    entries: Mutex<HashMap<[u8; 32], CachedLookup>>,
+    entries: LruTtlMap<[u8; 32], Option<ResolvedPartnerKey>>,
 }
 
 impl PartnerKeyCache {
     pub fn new(inner: Arc<dyn PartnerKeyLookup>) -> Self {
+        Self::with_max(inner, CACHE_MAX)
+    }
+
+    pub fn with_max(inner: Arc<dyn PartnerKeyLookup>, max: usize) -> Self {
         Self {
             inner,
-            entries: Mutex::new(HashMap::new()),
+            entries: LruTtlMap::new(max),
         }
+    }
+
+    /// Returns a live cached lookup answer without hitting the database.
+    pub fn get_cached(&self, key_hash: [u8; 32]) -> Option<Option<ResolvedPartnerKey>> {
+        self.entries.get(&key_hash)
     }
 
     pub async fn lookup(
         &self,
         key_hash: [u8; 32],
     ) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
-        {
-            let e = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = e.get(&key_hash)
-                && c.at.elapsed() < c.ttl
-            {
-                return Ok(c.value);
-            }
+        if let Some(value) = self.entries.get(&key_hash) {
+            return Ok(value);
         }
         let value = self.inner.lookup(key_hash).await?;
         let ttl = if value.is_some() {
@@ -158,40 +158,20 @@ impl PartnerKeyCache {
         } else {
             REFUSAL_TTL
         };
-        let mut e = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if e.len() >= CACHE_MAX {
-            e.retain(|_, c| c.at.elapsed() < c.ttl);
-            if e.len() >= CACHE_MAX {
-                e.clear();
-            }
-        }
-        e.insert(
-            key_hash,
-            CachedLookup {
-                at: Instant::now(),
-                ttl: ttl.min(Duration::from_secs(5)),
-                value,
-            },
-        );
+        self.entries
+            .put(key_hash, value, ttl.min(Duration::from_secs(5)));
         Ok(value)
     }
 
     /// Forgets cached entries for `(tenant_id, key_id)` (on `app.api_key_revoked`).
     pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, c| {
-                !c.value
-                    .is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
-            });
+        self.entries.retain(|_, v| {
+            !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
+        });
     }
 
     pub fn invalidate_all(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.entries.clear();
     }
 }
 
@@ -314,5 +294,28 @@ mod tests {
         // Invalidating the key forgets it immediately.
         cache.invalidate_key(resolved.tenant_id, resolved.key_id);
         assert_eq!(cache.lookup(hash).await.unwrap(), None);
+    }
+
+    /// Backlog G1A-3: a full partner-key cache drops old entries and is never emptied at once.
+    #[tokio::test]
+    async fn a_full_partner_key_cache_drops_old_entries_and_never_clears_at_once() {
+        let mem = Arc::new(MemoryPartnerKeyLookup::default());
+        let cache = PartnerKeyCache::with_max(mem.clone(), 4);
+        let hot = [1u8; 32];
+        let resolved = ResolvedPartnerKey {
+            tenant_id: TenantId::new(),
+            key_id: Uuid::now_v7(),
+        };
+        mem.insert(hot, resolved);
+        assert_eq!(cache.lookup(hot).await.unwrap(), Some(resolved));
+        assert_eq!(mem.lookups(), 1);
+
+        for i in 2u8..22 {
+            assert_eq!(cache.lookup([i; 32]).await.unwrap(), None);
+            assert_eq!(cache.lookup(hot).await.unwrap(), Some(resolved));
+        }
+        // 1 for hot + 20 for cold; hot was never dropped.
+        assert_eq!(mem.lookups(), 21);
+        assert_eq!(cache.entries.len(), 4);
     }
 }

@@ -3,7 +3,7 @@
 # tenant's visitors cannot fill it for everybody.
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="ruum_gateway_report_put ignores the per-tenant share"
-FILE="migrations/0045_gateway_report_state.sql"
+FILE="migrations/0076_gateway_report_state_guards.sql"
 PERL='s/    if v_mine >= v_tenant_max then/    if false then/'
 TESTS="-p ruum-gateway --test report_store_pg"
 PLACEHOLDER=0
