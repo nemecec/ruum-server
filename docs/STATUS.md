@@ -957,7 +957,7 @@ of the SDK in the gallery are equal to its build.
   races of older tests (an unfinished upload, the way back from a failed page). All three are fixed on the next branch, so
   that branch was not run again. `integ45/tree1`: its first run (51312563282) had one red test,
   that way back from a failed page; **on `6ded550a` everything is green** (ci 51327978367, images 51327978357).
-  The last tip, with this page, is pushed as `integ45/final`; the integrator's answer to the orchestrator names its CI result.
+  The last tip, with this page, is pushed as `integ45/final-r1`; the integrator's answer to the orchestrator names its CI result.
 - **gitleaks**: 0 leaks on `origin/main..` each pushed branch.
 
 ## Checks (2026-12-23 to 12-28, `main` after the integration of run 44, on the build server)
