@@ -197,10 +197,13 @@ pub(crate) async fn claim_stands(
     let Ok(pending) = START_CLAIM.try_with(|p| *p) else {
         return true;
     };
-    matches!(
-        store.sandbox_slot(tenant, deployment, environment).await,
-        Ok(Some(slot)) if slot.pending == Some(pending)
-    )
+    match store.sandbox_slot(tenant, deployment, environment).await {
+        Ok(slot) => slot.is_some_and(|s| s.pending == Some(pending)),
+        Err(e) => {
+            tracing::warn!(target: "ruum::apps", %tenant, %deployment, error = %e, "the claim of a start cannot be read; it gets no database password");
+            false
+        }
+    }
 }
 
 /// Builds the workload spec of a sandbox deployment, for a start (`None`: it cannot start).
@@ -499,6 +502,9 @@ struct Slot {
     /// DB-RENEW): the sweep asks while the instance is young, so an answer that is missing
     /// later does not keep it running past the end of its password.
     holds: Option<(InstanceId, bool)>,
+    /// When the sweep last tried to replace the instance before its password ends (card
+    /// DB-RENEW): the ones it tried longest ago come first.
+    renew_tried: Option<(InstanceId, tokio::time::Instant)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -663,7 +669,9 @@ impl SandboxDirectory {
     /// that is gone (card I6-13; Kimi I6-13, finding 1); and, with [`Self::with_secret_changes`],
     /// an instance that started before a change of its app's secrets (card W-4). The record decides, as for a request.
     /// With [`Self::with_renewal`], a running instance whose database password ends soon is
-    /// replaced in the background (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep.
+    /// replaced in the background (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep: those
+    /// not tried yet first, then those tried longest ago, so instances that cannot be stopped
+    /// never keep the places from the others.
     /// The count of stopped instances, with those that are being replaced. It sweeps the keys this process holds (instances it
     /// started or took from the shared slot) and, for each, the live instances whose ID the
     /// slot replaced, and every live instance of a deployment that no longer serves (card
@@ -674,10 +682,17 @@ impl SandboxDirectory {
         type Held = (Key, InstanceId, Option<i64>, Option<crate::ids::NodeId>);
         let held: Vec<Held> = {
             let slots = self.inner.slots.lock().expect("sandbox slots lock");
-            slots
+            let mut held: Vec<_> = slots
                 .iter()
-                .filter_map(|(k, s)| s.instance.map(|i| (*k, i, s.secrets_rev, s.app)))
-                .collect()
+                .filter_map(|(k, s)| {
+                    let id = s.instance?;
+                    let tried = s.renew_tried.filter(|(i, _)| *i == id).map(|(_, at)| at);
+                    Some((tried, (*k, id, s.secrets_rev, s.app)))
+                })
+                .collect();
+            // Then the oldest: an ID begins with its time.
+            held.sort_by_key(|(tried, (_, id, _, _))| (*tried, id.0));
+            held.into_iter().map(|(_, h)| h).collect()
         };
         let mut stopped = 0;
         let mut renewed = 0;
@@ -849,8 +864,9 @@ impl SandboxDirectory {
             return Ok(UpstreamAnswer::NotRunning);
         };
         let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        let deadline = tokio::time::Instant::now() + self.inner.wait;
         // At most a few rounds: a round repeats only when a wake or a start ended between the
-        // read of the slot and the decision.
+        // read of the slot and the decision, or gave an instance that is too old.
         for _ in 0..3 {
             let (instance, epoch) = self.inner.current(&key);
             let action = match instance {
@@ -918,7 +934,17 @@ impl SandboxDirectory {
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
                 continue;
             };
-            return Ok(match tokio::time::timeout(self.inner.wait, flight).await {
+            let landed = tokio::time::timeout_at(deadline, flight).await;
+            // A flight that polled or woke, perhaps for another request, does not ask the age
+            // (card DB-RENEW): the next round replaces the instance.
+            if let Ok(Flight::Status(st)) = &landed
+                && st.state == InstanceState::Running
+                && same_identity(st, q)
+                && self.inner.past_last_age(&key, st.id, &row).await
+            {
+                continue;
+            }
+            return Ok(match landed {
                 Err(_) => UpstreamAnswer::Starting,
                 Ok(Flight::NotRunning) => UpstreamAnswer::NotRunning,
                 Ok(Flight::OverLimit) => UpstreamAnswer::OverLimit,
@@ -987,6 +1013,13 @@ impl Inner {
         slot.holds.filter(|(i, _)| *i == id).map(|(_, h)| h)
     }
 
+    /// Whether the instance `id` holds a database password, as this process last heard.
+    fn heard(&self, key: &Key, id: InstanceId) -> Option<bool> {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        let (of, holds) = slots.get(key)?.holds?;
+        (of == id).then_some(holds)
+    }
+
     /// Whether the instance `id` that scaled to zero is too old to be woken, since its database
     /// password ends (card DB-RENEW). `None`: not known, so it is not woken now.
     async fn too_old_to_wake(
@@ -1008,7 +1041,10 @@ impl Inner {
     async fn past_last_age(&self, key: &Key, id: InstanceId, row: &DeploymentRow) -> bool {
         match &self.renewal {
             Some((ages, holds)) if self.spec.is_some() && ages.last_due(id, crate::now()) => {
-                self.holds_password(holds, key, id, row).await != Some(false)
+                // Each request of an old app without a database comes here: the answer that the
+                // sweep hears again and again is enough for those.
+                self.heard(key, id) != Some(false)
+                    && self.holds_password(holds, key, id, row).await != Some(false)
             }
             _ => false,
         }
@@ -1044,12 +1080,7 @@ impl Inner {
         }
         if !ages.run_due(id, crate::now()) {
             // Asked once while there is time.
-            let heard = {
-                let slots = self.slots.lock().expect("sandbox slots lock");
-                let slot = slots.get(&key).and_then(|s| s.holds);
-                slot.is_some_and(|(i, _)| i == id)
-            };
-            if !heard {
+            if self.heard(&key, id).is_none() {
                 self.holds_password(holds, &key, id, row).await;
             }
             return false;
@@ -1065,9 +1096,12 @@ impl Inner {
             }
         }
         let epoch = {
-            let slots = self.slots.lock().expect("sandbox slots lock");
-            match slots.get(&key) {
-                Some(slot) if slot.instance == Some(id) && slot.flight.is_none() => slot.epoch,
+            let mut slots = self.slots.lock().expect("sandbox slots lock");
+            match slots.get_mut(&key) {
+                Some(slot) if slot.instance == Some(id) && slot.flight.is_none() => {
+                    slot.renew_tried = Some((id, tokio::time::Instant::now()));
+                    slot.epoch
+                }
                 // Replaced since the sweep read the map, or woken, polled or replaced now.
                 _ => return false,
             }
@@ -1981,6 +2015,10 @@ mod tests {
         slow_since: Mutex<Option<tokio::time::Instant>>,
         /// A status call of a warming instance gets no answer.
         silent_warming: std::sync::atomic::AtomicBool,
+        /// So does a stop of each of these.
+        failing_stops: Mutex<Vec<InstanceId>>,
+        /// This instance reads as starting this many times more.
+        starting: Mutex<Option<(InstanceId, u32)>>,
     }
 
     impl Counting {
@@ -1998,6 +2036,8 @@ mod tests {
                 slow: Mutex::new(None),
                 slow_since: Mutex::new(None),
                 silent_warming: std::sync::atomic::AtomicBool::new(false),
+                failing_stops: Mutex::new(Vec::new()),
+                starting: Mutex::new(None),
             }
         }
 
@@ -2057,14 +2097,23 @@ mod tests {
             t: TenantId,
             i: InstanceId,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
-            let st = self.slowed(self.inner.status(t, i).await?);
+            let mut st = self.slowed(self.inner.status(t, i).await?);
             if st.warming && self.silent_warming.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
+            }
+            if let Some((id, left)) = self.starting.lock().unwrap().as_mut()
+                && *id == i
+                && *left > 0
+            {
+                *left -= 1;
+                st.state = InstanceState::Starting;
             }
             Ok(st)
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
-            if *self.failing_stop.lock().unwrap() == Some(i) {
+            if *self.failing_stop.lock().unwrap() == Some(i)
+                || self.failing_stops.lock().unwrap().contains(&i)
+            {
                 return Err(RuntimeError::Unavailable {
                     reason: "test fault".into(),
                 });
@@ -4286,6 +4335,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(r.starts(), starts + 1, "stopped without a new start");
+        // A request that polls a start, and one that joins the poll of another request: an
+        // instance past the last age that runs at the end of it is replaced, not given out
+        // (Kimi's independent review, finding 3).
+        for (how, polls) in [("known", 2), ("from the slot", 2), ("joined", 0)] {
+            let own = replica(0, None);
+            let row = r.row().await;
+            let q = query(&row, AppEnv::Preview);
+            own.upstream(&q).await.unwrap();
+            let id = own.instance_of(&q).unwrap();
+            tokio::time::sleep(old).await;
+            *r.driver.starting.lock().unwrap() = Some((id, polls));
+            let server = match how {
+                "from the slot" => replica(1, None),
+                _ => own.clone(),
+            };
+            if how == "joined" {
+                let st = r.driver.status(r.tenant, id).await.unwrap();
+                let (inner, app) = (own.inner.clone(), row.app_node_id);
+                let key = (r.tenant, row.id, Environment::Preview);
+                let poll = async move {
+                    inner.land(&key, None, app);
+                    Flight::Status(Box::new(st))
+                };
+                own.inner
+                    .slots
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .unwrap()
+                    .flight = Some(poll.boxed().shared());
+            }
+            let answer = server.upstream(&q).await.unwrap();
+            let new = server.instance_of(&q).unwrap();
+            assert_ne!(new, id, "{how}");
+            assert_eq!(answer, ready_url(new), "{how}");
+            assert_eq!(state(id).await, InstanceState::Stopped, "{how}");
+        }
     }
 
     #[tokio::test]
@@ -4343,6 +4429,54 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(d.sweep().await, 2);
+    }
+
+    /// Card DB-RENEW (Kimi's independent review, finding 4): instances that cannot be stopped,
+    /// as many as one sweep replaces, do not keep the others from their replacement.
+    #[tokio::test]
+    async fn instances_that_cannot_be_stopped_leave_room_in_the_next_sweep() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        let ages = RenewalAges {
+            wake: Duration::from_secs(2),
+            spread: Duration::ZERO,
+        };
+        let d = r
+            .replica(0, None)
+            .with_renewal(ages, Arc::new(|_, _, _, _| Box::pin(async { Some(true) })));
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_PER_SWEEP {
+            let row = r.row().await;
+            let q = query(&row, AppEnv::Preview);
+            d.upstream(&q).await.unwrap();
+            ids.push(d.instance_of(&q).unwrap());
+        }
+        // The last one can be stopped; the older ones come before it.
+        let healthy = ids.pop().unwrap();
+        *r.driver.failing_stops.lock().unwrap() = ids.clone();
+        tokio::time::sleep(ages.wake).await;
+        let state = async |id: InstanceId| r.driver.status(r.tenant, id).await.unwrap().state;
+        assert_eq!(d.sweep().await, MAX_PER_SWEEP);
+        assert_eq!(state(healthy).await, InstanceState::Running);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        d.sweep().await;
+        for _ in 0..200 {
+            if state(healthy).await == InstanceState::Stopped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state(healthy).await, InstanceState::Stopped);
+        // The others are tried again, and go once the runtime can stop them.
+        r.driver.failing_stops.lock().unwrap().clear();
+        for _ in 0..3 {
+            d.sweep().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for id in ids {
+            assert_eq!(state(id).await, InstanceState::Stopped);
+        }
     }
 
     #[tokio::test]

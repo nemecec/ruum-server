@@ -933,6 +933,14 @@ struct StillRuns<'a> {
     deployment: Uuid,
 }
 
+impl StillRuns<'_> {
+    /// The answer is no, but not because the deployment ended: the log says so.
+    fn unread(&self, e: Error) -> bool {
+        tracing::warn!(target: "ruum::apps", tenant = %self.tenant, deployment = %self.deployment, error = %e, "it cannot be read whether a deployment still runs; its start gets no database password");
+        false
+    }
+}
+
 #[async_trait::async_trait]
 impl Fence for StillRuns<'_> {
     async fn holds(&self) -> bool {
@@ -941,13 +949,16 @@ impl Fence for StillRuns<'_> {
             .store
             .get_deployment(self.tenant, self.app, self.deployment)
             .await;
-        let Ok(Some(dep)) = dep else {
-            return false;
+        let dep = match dep {
+            Ok(Some(dep)) => dep,
+            Ok(None) => return false,
+            Err(e) => return self.unread(e),
         };
         let serves = match dep.environment {
             Environment::Live => match self.store.get_app(self.tenant, self.app).await {
                 Ok(Some(a)) => a.live_deployment_id == Some(self.deployment),
-                _ => false,
+                Ok(None) => false,
+                Err(e) => return self.unread(e),
             },
             Environment::Preview => matches!(dep.state, S::Pending | S::Running | S::Ready),
         };
