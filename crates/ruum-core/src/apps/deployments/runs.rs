@@ -809,22 +809,12 @@ impl CutReleaseNotice for CutReleaseIssues {
         if store.error_group(tenant, app, &fp).await?.is_some() {
             return Ok(());
         }
-        // Nobody reads an issue of an app in the trash. The record waits for the restore, or goes with
-        // the purge.
-        if self
-            .services
-            .nodes
-            .is_trashed(&app_ctx(tenant, app), app)
-            .await?
-        {
-            return Err(Error::Internal(
-                "the app of a release that was cut off is in the trash".into(),
-            ));
-        }
+        // An app in the trash has none either. The record waits for the restore, or goes with the
+        // purge.
         let Some(folder) = store.monitoring_folder(tenant, app).await? else {
-            tracing::error!(target: "ruum::apps", %tenant, %app, deployment = %run.deployment_id,
-                "no monitoring folder for the issue of a release that was cut off");
-            return Ok(());
+            return Err(Error::Internal(
+                "no monitoring folder for the issue of a release that was cut off".into(),
+            ));
         };
         let (title, body) = match what {
             CutRelease::Migrations(left) => {

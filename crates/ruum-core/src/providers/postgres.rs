@@ -536,6 +536,24 @@ impl TypedNodeStore for PgTypedNodeStore {
         Ok(seq)
     }
 
+    async fn last_restore_at(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<OffsetDateTime>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let at: Option<OffsetDateTime> = sqlx::query_scalar(
+            "select max(created_at) from provider_deliveries where tenant_id = $1 \
+             and hook = 'restored' and node_id = $2",
+        )
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
     async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let n: i64 = sqlx::query_scalar(

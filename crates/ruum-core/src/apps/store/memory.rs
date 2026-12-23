@@ -143,7 +143,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Whether `fence` (if any) holds ([`RunFence`]).
+    /// Whether `fence` (if any) holds ([`RunFence`]). Without the trash of the app, which only the
+    /// Postgres store sees: this store does not hold the deliveries of the nodes area. The service
+    /// looks at the trash before each release and repair.
     fn holds(&self, tenant: TenantId, fence: Option<RunFence>) -> Result<()> {
         let Some(f) = fence else {
             return Ok(());

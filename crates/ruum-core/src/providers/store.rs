@@ -367,6 +367,14 @@ pub trait TypedNodeStore: Send + Sync {
     /// to the trash in between, whatever the clocks say.
     async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64>;
 
+    /// When `node` last came back from the trash, by the clock of the store (as the times of its
+    /// other rows); `None` when it never did.
+    async fn last_restore_at(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<OffsetDateTime>>;
+
     /// How many typed nodes of `type_name` this tenant has whose state is not `deleted`: also
     /// those still `provisioning`, those in the trash and those that failed. A copy's node
     /// counts here from the commit of the copy, before its provider wrote its own row (the
@@ -800,6 +808,22 @@ impl TypedNodeStore for MemoryTypedNodeStore {
             .filter_map(|(_, d)| d.hook.seq)
             .max()
             .unwrap_or(0))
+    }
+
+    async fn last_restore_at(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<OffsetDateTime>> {
+        Ok(self
+            .lock()
+            .deliveries
+            .iter()
+            .filter(|((t, _), d)| {
+                *t == tenant && d.hook.hook == HookKind::Restored && d.hook.node_id == Some(node)
+            })
+            .map(|(_, d)| d.written_at)
+            .max())
     }
 
     async fn count_live(&self, tenant: TenantId, type_name: &str) -> Result<u32> {
@@ -2163,6 +2187,13 @@ mod tests {
         assert_eq!(Some(s.last_trash(a, source).await.unwrap()), second);
         assert_eq!(s.last_trash(a, target).await.unwrap(), 0);
         assert_eq!(s.last_trash(b, source).await.unwrap(), 0);
+        assert_eq!(s.last_restore_at(a, source).await.unwrap(), None);
+        h.enqueue(delivery(HookKind::Restored, a, Some(source)))
+            .await;
+        let back = s.last_restore_at(a, source).await.unwrap().unwrap();
+        assert!(before < back && back < after);
+        assert_eq!(s.last_restore_at(a, target).await.unwrap(), None);
+        assert_eq!(s.last_restore_at(b, source).await.unwrap(), None);
         let round = rec.run_once().await.unwrap();
         // `lost` (no copy) is created again; `target` waits for its hook; `source` too was
         // never made by this provider, and is no copy target: created again.

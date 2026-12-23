@@ -2184,6 +2184,7 @@ impl AppService {
             nodes: self.deps().nodes.clone(),
             db: self.db_bindings.clone(),
             live_locks: self.live_locks.clone(),
+            typed: self.deps().typed.clone(),
             switch_wait: TRASH_SWITCH_WAIT,
         }
     }
@@ -2358,6 +2359,7 @@ pub struct BindingHooks {
     nodes: Arc<dyn crate::nodes::NodeStore>,
     db: database::DbSlot,
     live_locks: Arc<super::deployments::LiveLocks>,
+    typed: Arc<dyn crate::providers::store::TypedNodeStore>,
     /// [`TRASH_SWITCH_WAIT`]; the tests set a shorter one.
     pub(crate) switch_wait: std::time::Duration,
 }
@@ -2393,32 +2395,7 @@ impl super::provider::LifecycleHook for BindingHooks {
     /// that ran meanwhile leaves no grant behind. A busy switch fails the hook with an error that
     /// the delivery worker retries ([`trash_waits_for_a_release`]).
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        self.end_at_trash(tenant, app, None).await
-    }
-
-    async fn app_trashed_at(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        at: time::OffsetDateTime,
-    ) -> Result<()> {
-        self.end_at_trash(tenant, app, Some(at)).await
-    }
-
-    /// Nothing comes back by itself (see the module docs).
-    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl BindingHooks {
-    async fn end_at_trash(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        at: Option<time::OffsetDateTime>,
-    ) -> Result<()> {
-        self.end_all(tenant, app, at).await?;
+        self.end_all(tenant, app).await?;
         let _local = tokio::time::timeout(
             self.switch_wait,
             self.live_locks.of(tenant, app).lock_owned(),
@@ -2434,21 +2411,24 @@ impl BindingHooks {
                 Error::Api(a) if a.code == ErrorCode::Conflict => trash_waits_for_a_release(),
                 e => e,
             })?;
-        self.end_all(tenant, app, at).await
+        self.end_all(tenant, app).await
     }
 
+    /// Nothing comes back by itself (see the module docs).
+    async fn app_restored(&self, _tenant: TenantId, _app: NodeId) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl BindingHooks {
     /// Ends the active rows of the app. When the app is back already, only those from before the
-    /// trash `at`: the later ones are of a publish after the restore. A release from before the
-    /// trash writes none after it ([`super::store::RunFence`]), and its record stays for the sweeper,
-    /// which gives nothing back and tells about its migrations (card PUBLISH-2).
-    async fn end_all(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        at: Option<time::OffsetDateTime>,
-    ) -> Result<()> {
+    /// restore: the later ones are of a publish after it (both times are of the database's clock).
+    /// A release from before the trash writes none after it ([`super::store::RunFence`]), and its
+    /// record stays for the sweeper, which gives nothing back and tells about its migrations (card
+    /// PUBLISH-2).
+    async fn end_all(&self, tenant: TenantId, app: NodeId) -> Result<()> {
         let until = match self.nodes.is_trashed(&app_ctx(tenant, app), app).await {
-            Ok(false) => at,
+            Ok(false) => self.typed.last_restore_at(tenant, app).await?,
             Ok(true) => None,
             // Purged since.
             Err(e) if crate::nodes::rules::is_not_found(&e) => None,

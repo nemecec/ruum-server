@@ -59,18 +59,6 @@ pub trait PurgeHook: Send + Sync {
 #[async_trait]
 pub trait LifecycleHook: Send + Sync {
     async fn app_trashed(&self, tenant: TenantId, app: NodeId) -> Result<()>;
-
-    /// [`Self::app_trashed`] for a trash at `at`. The delivery can be late: when the app is back by
-    /// then, what a person did after the restore stays.
-    async fn app_trashed_at(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        at: time::OffsetDateTime,
-    ) -> Result<()> {
-        let _ = at;
-        self.app_trashed(tenant, app).await
-    }
     async fn app_restored(&self, tenant: TenantId, app: NodeId) -> Result<()>;
 }
 
@@ -406,7 +394,7 @@ impl Provider for WebAppProvider {
                 {
                     // The bindings end first: a trashed app keeps no grant (card B-1).
                     for h in self.lifecycle_hooks() {
-                        h.app_trashed_at(tenant, node, hook.at).await?;
+                        h.app_trashed(tenant, node).await?;
                     }
                     let observed = self.desired(tenant, node).await?;
                     self.report(
