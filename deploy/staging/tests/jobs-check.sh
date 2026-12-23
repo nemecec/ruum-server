@@ -58,10 +58,11 @@ case "$a" in
   "-n ruum get deployment ruum-runtime-api --ignore-not-found -o name") [[ ! -f "$F/d-rt" ]] || echo deployment.apps/ruum-runtime-api ;;
   "-n ruum get deployment ruum-runtime-api -o json") cat "$F/d-rt" ;;
   "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
-  "-n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name") cat "$F/rt-pods" ;;
   "-n ruum get pods -l app=ruum-runtime-api -o json")
     r=0; [[ ! -f "$F/restart-at" ]] || ((now < $(cat "$F/restart-at"))) || r=1
-    printf '{"items":[{"metadata":{"uid":"u1"},"status":{"containerStatuses":[{"restartCount":0}]}},{"metadata":{"uid":"u2"},"status":{"containerStatuses":[{"restartCount":%s}]}}]}' "$r" ;;
+    # rt-pods: "<uid> <Ready: True or False>" lines; pod-gone-at: the second pod is gone then.
+    jq -Rn --argjson r "$r" --arg gone "$([[ -f "$F/pod-gone-at" ]] && ((now >= $(cat "$F/pod-gone-at"))) && echo u2)" '{items: [inputs | split(" ") | select(.[0] != $gone)
+      | {metadata: {uid: .[0]}, status: {conditions: [{type: "Ready", status: .[1]}], containerStatuses: [{restartCount: (if .[0] == "u2" then $r else 0 end)}]}}]}' <"$F/rt-pods" ;;
   "-n ruum logs -l app=ruum-runtime-api "*) while read -r t line; do ((t > now)) || echo "$line"; done <"$F/rt-log" |
     if [[ -f "$F/rotate-at" ]] && ((now >= $(cat "$F/rotate-at"))); then tail -n 0; else cat; fi ;;
   "-n ruum logs -l app=ruum-server "*) cat "$F/server-log" ;;
@@ -91,7 +92,7 @@ reset() {
   echo $START >"$F/now"; echo $DUE >"$F/due"; echo 300 >"$F/step"; echo 0 >"$F/unrun";
   deploy_json server RUUM_APPS_DOMAIN=apps.ruum.test $JOBS >"$F/d-server"
   deploy_json runtime-api A=b $JOBS >"$F/d-rt"
-  printf 'pod/a\npod/b\n' >"$F/rt-pods"
+  printf 'u1 True\nu2 True\n' >"$F/rt-pods"
   printf '403' >"$F/outside"; : >"$F/stopped"; : >"$F/server-log"
   printf '%s %s\n' $((START - 200)) $R0 $((DUE + 3)) $R1 >"$F/runs"
   : >"$F/rt-log"; sent $((START - 200)) $A $((START - 200)) $R0; sent $((DUE + 3)) $A $DUE $R1
@@ -159,8 +160,12 @@ reset; printf '%s %s\n' $((DUE + 38)) $R1 >"$F/runs"; run
 want 0 "$PASSED" 'the app got this run once' "an app that listens 35 seconds after the start of the run passes"
 reset; printf '%s %s\n' $((DUE + 38)) $R1 $((DUE + 50)) $R1 >"$F/runs"; run
 want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "a second request after a slow first one fails"
-reset; echo pod/a >"$F/rt-pods"; run
-want 1 'jobs-check: FAILED' 'two are needed' "one runtime API pod proves nothing"
+reset; echo 'u1 True' >"$F/rt-pods"; run
+want 1 'jobs-check: FAILED' '1 runtime API pods are ready: two are needed' "one runtime API pod proves nothing"
+reset; printf 'u1 True\nu2 False\n' >"$F/rt-pods"; run
+want 1 'jobs-check: FAILED' '1 runtime API pods are ready: two are needed' "nor does one that is not ready next to it"
+reset; echo $((DUE + 30)) >"$F/pod-gone-at"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that goes away meanwhile makes the check incomplete (Kimi review 11)"
 reset; printf 200 >"$F/outside"; run
 want 1 'jobs-check: FAILED' "answered 200, want the app's 403" "an app that lets anybody start its job fails"
 reset; echo 0 >"$F/step"; run

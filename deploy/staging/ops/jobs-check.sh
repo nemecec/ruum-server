@@ -13,7 +13,7 @@
 # 2. The scheduler keeps up: a NOTE when a runtime API pod had no free place for a run, or when
 #    due times were missed, in the last 24 hours of the pods' logs (backlog T-472).
 # 3. With RUUM_JOBS_HOST, the test app (README "Scheduled jobs on staging"; it has a job every 5
-#    minutes), with at least two running runtime API pods:
+#    minutes), with at least two ready runtime API pods, the same ones before and after:
 #    - a request from outside to the job's path gets the app's 403 (backlog T-470);
 #    - the next due time starts exactly one run: one line "a job run starts" with this due time in the
 #      logs of all runtime API pods together, and the app got that run once;
@@ -139,13 +139,6 @@ if ! ids="$(sql "select tenant_id || ' ' || app_id from ruum_app_host_lookup('$t
 fi
 [[ "$ids" =~ ^$UUID_RE\ $UUID_RE$ ]] || { fail "the platform database names no live app for $HOST"; finish; }
 T="${ids% *}" A="${ids#* }"
-if ! pods="$(kread kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name)"; then
-  unread "could not list the runtime API's pods: $(kread_err)"; finish
-fi
-running="$(grep -c . <<<"$pods" || true)"
-[[ "$running" -ge 2 ]] && pass "$running runtime API pods run, each with the scheduler" ||
-  fail "$running runtime API pods run: two are needed to prove that a due time goes to one of them"
-
 # app_runs: puts the runs the app got into $runs, one ID per line for each time, and the ID of its
 # process into $boot (its list is gone when it changes). Exit 1 without the test app's answer.
 runs="" boot=""
@@ -208,13 +201,20 @@ while [[ -z "$due" && $(date +%s) -lt $end ]]; do
   fi
 done
 [[ -n "$due" ]] || { fail "the queue has no next due time of the job tick of $HOST (is the app live with its job?)"; finish; }
-# instances: the runtime API's pods and how often each container restarted. The logs hold the starts
-# only while these stay the same.
+# instances: the ready pods of the runtime API and how often each container restarted, one line each.
+# The logs hold the starts, and two schedulers ran, only while these stay the same.
 instances() {
-  kread --nonempty kubectl -n ruum get pods -l app=ruum-runtime-api -o json |
-    jq -r '[.items[] | .metadata.uid + " " + ([.status.containerStatuses[]?.restartCount] | map(tostring) | join(","))] | sort | .[]'
+  local json
+  json="$(kread --nonempty kubectl -n ruum get pods -l app=ruum-runtime-api -o json)" || return 1
+  jq -r '[.items[] | select(.metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+    | .metadata.uid + " " + ([.status.containerStatuses[]?.restartCount] | map(tostring) | join(","))] | sort | .[]' <<<"$json"
 }
-if ! pods_before="$(instances)" || [[ -z "$pods_before" ]]; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
+if ! pods_before="$(instances)"; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
+ready="$(grep -c . <<<"$pods_before" || true)"
+if [[ "$ready" -lt 2 ]]; then
+  fail "$ready runtime API pods are ready: two are needed to prove that a due time goes to one of them"; finish
+fi
+pass "$ready runtime API pods are ready, each with the scheduler"
 # Until RUN_WAIT after the due time, also when the run came at once: a second replica could still be
 # waking the app. And at least AGAIN_WAIT after the app got the run (the scheduler logs the start
 # before it connects). The app is asked all the time, so its sandbox stays the same one and keeps its
@@ -234,7 +234,7 @@ done
 # One last read of the logs for everything below, and only then the look at the pods: the logs are
 # complete only when the pods are the same.
 if ! read_log; then unread "could not read the runtime API's log: $(kread_err)"; finish; fi
-if ! pods_after="$(instances)" || [[ -z "$pods_after" ]]; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
+if ! pods_after="$(instances)"; then unread "could not list the runtime API's pods: $(kread_err)"; finish; fi
 if [[ "$pods_before" != "$pods_after" ]]; then
   unread "a runtime API pod was replaced or restarted while the check watched the due time $due, so the logs do not hold every start: run it again"; finish
 fi

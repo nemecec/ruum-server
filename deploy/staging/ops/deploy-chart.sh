@@ -418,7 +418,9 @@ old_peer_client() {
 # not know yet gets 401 and starts nothing. When they go off, the core stops taking them first, and
 # the scheduler goes in a later step (jobs_off): in step 3a of a deploy, in a step of its own when
 # the runtime API stays the same, and before step 3a of a rollback. A release that finds them on
-# (ruum-release) and keeps them has them on in every step.
+# (ruum-release) and keeps them has them on in every step. A failed step that goes back to a release
+# with jobs on brings both sides back at once: an app that is taken a moment before the scheduler is
+# back loses nothing, because a due time may start up to 10 minutes late.
 [[ $jobs == false || "$live_jobs" == on ]] || jobs_accept=false
 jobs_off=0
 [[ $jobs == true || "$live_jobs" != on ]] || jobs_off=1
