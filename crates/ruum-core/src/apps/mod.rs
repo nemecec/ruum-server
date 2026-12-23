@@ -56,6 +56,7 @@ pub mod image_heal;
 pub mod jobs;
 pub mod key_files;
 pub mod limits;
+pub mod renewal;
 pub mod roles;
 pub mod rollback;
 pub mod runtime_api;

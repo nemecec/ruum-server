@@ -1666,6 +1666,68 @@ async fn database_bindings_on_the_data_cluster() {
     assert!(start.elapsed() < Duration::from_secs(5) + Duration::from_secs(2));
 }
 
+/// Card DB-RENEW: a release gives the new version a password of its own; the version before it
+/// can still log in, but for a short time only. A late start of the old version is refused and
+/// takes nothing from the new one. The end of the binding ends both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_leaves_the_old_version_its_password_for_a_short_time() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = pg_world(engine).await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let name = format!("RUUM_{}_SHOP", "BINDING");
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        let dep = w
+            .ready(&w.a(), app, &bound("shop", live, "edit"), None)
+            .await;
+        let dep = w.publish(&w.a(), app, dep).await;
+        let env =
+            w.s.apps
+                .binding_env_for_start(w.team.id, app, dep)
+                .await
+                .unwrap();
+        versions.push((dep, secret_of(&env, &name)));
+    }
+    let [(first, old), (_, new)] = &versions[..] else {
+        unreachable!()
+    };
+    let late = w.s.apps.binding_env_for_start(w.team.id, app, *first).await;
+    assert_eq!(late.unwrap_err().http_status(), 409);
+    let mut conns = [connect(old).await.unwrap(), connect(new).await.unwrap()];
+    // How long each password works, as the cluster has it, in minutes.
+    let mut left = Vec::new();
+    for c in &mut conns {
+        let minutes: i64 = sqlx::query_scalar(
+            "select (extract(epoch from rolvaliduntil - now()) / 60)::int8
+               from pg_roles where rolname = current_user",
+        )
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        left.push(minutes);
+    }
+    assert!((25..=30).contains(&left[0]), "the old version: {left:?}");
+    assert!(
+        (1430..=1440).contains(&left[1]),
+        "the new version: {left:?}"
+    );
+    use crate::apps::provider::LifecycleHook;
+    w.s.apps
+        .binding_hooks()
+        .app_trashed(w.team.id, app)
+        .await
+        .unwrap();
+    for (_, url) in &versions {
+        assert!(
+            connect(url).await.is_err(),
+            "a password outlived its binding"
+        );
+    }
+}
+
 /// The tenant share that `scripts/dev.sh env` sets for the dev data cluster
 /// (`RUUM_DATA_APP_TENANT_SHARE`): ten app roles of 5 connections.
 const DEV_TENANT_SHARE: u32 = 50;

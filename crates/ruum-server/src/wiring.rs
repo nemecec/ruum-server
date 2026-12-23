@@ -531,6 +531,13 @@ pub fn install_apps(
             .with_spec_maker(services.apps.spec_maker())
             // Instances that started before a change of their app's secrets stop (card W-4).
             .with_secret_changes(services.apps.secret_changes())
+            // Instances are replaced before their database password ends (card DB-RENEW).
+            .with_renewal(
+                ruum_core::apps::renewal::RenewalAges::for_lifetime(
+                    ruum_core::databases::app_roles::MAX_CREDENTIAL_LIFETIME,
+                ),
+                services.apps.holds_database_password(),
+            )
             // A start that finds the image of a release gone rebuilds it (card APP-HEAL).
             .with_image_lost(services.apps.image_lost_hook())
             .with_limit(ruum_core::apps::sandboxes::SandboxLimit::new(

@@ -1535,3 +1535,238 @@ async fn credentials_need_the_temp_file_limit() {
         (may, other) => panic!("SET on temp_file_limit: {may}; {:?}", other.map(|_| ())),
     }
 }
+
+// ------------------------------------------------------- two versions of an app (DB-RENEW)
+
+async fn creds_for(
+    engine: &PostgresEngine,
+    role: &AppRole,
+    holder: Uuid,
+    valid_for: Duration,
+) -> AppCredentials {
+    engine
+        .app_credentials_for(&role.role_ref().unwrap(), holder, valid_for)
+        .await
+        .expect("app_credentials_for")
+}
+
+/// Whether `creds` still log in; a refusal is a wrong or ended password (28P01), nothing else.
+async fn logs_in(engine: &PostgresEngine, creds: &AppCredentials) -> bool {
+    match login(engine, creds, None).await {
+        Ok(s) => {
+            close(s).await;
+            true
+        }
+        Err(e) => {
+            assert_eq!(code(&e), "28P01", "{e}");
+            false
+        }
+    }
+}
+
+/// How many of the two roles of a binding the cluster has.
+async fn cluster_roles(engine: &PostgresEngine, first: &str) -> String {
+    let mut admin = engine.admin().await.unwrap();
+    psql(
+        &mut admin,
+        &format!(
+            "SELECT count(*) FROM pg_roles WHERE rolname IN ('{first}', '{}')",
+            crate::postgres::app_roles::second_name(first)
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+/// Card DB-RENEW: the password of a new version of an app does not take the one of the version
+/// before it. Both read, write and see the tables of a later migration; the same version gets
+/// its new password on its own role; a third version takes the place of the oldest password.
+/// The binding is still one role for the list, and its end takes both with their sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_versions_of_an_app_keep_a_password_each() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let (v1, v2, v3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, v1, life).await;
+    assert_eq!(
+        one.role_name, role.role_name,
+        "the first one needs no second role"
+    );
+    let mut held = login(&engine, &one, None).await.unwrap();
+    let two = creds_for(&engine, &role, v2, life).await;
+    assert_ne!(two.role_name, one.role_name);
+    assert!(logs_in(&engine, &one).await, "the old version was cut off");
+    f.migrate("CREATE TABLE later (id int)").await.unwrap();
+    let mut s = login(&engine, &two, None).await.unwrap();
+    for conn in [&mut held, &mut s] {
+        ok(conn, "INSERT INTO notes (body) VALUES ('from an app')").await;
+        ok(conn, "INSERT INTO later VALUES (1)").await;
+        assert_eq!(refused(conn, "CREATE TABLE mine (id int)").await, "42501");
+        assert_eq!(ok(conn, "SHOW search_path").await, "public, extensions");
+        assert_eq!(ok(conn, "SHOW temp_file_limit").await, "1GB");
+    }
+    // One role per binding for the platform.
+    let listed = engine.app_roles(f.db()).await.unwrap();
+    assert_eq!(listed, std::slice::from_ref(&role));
+    // A restart of the new version, also many times: only its own password changes.
+    let mut last = two;
+    for _ in 0..3 {
+        let again = creds_for(&engine, &role, v2, life).await;
+        assert_eq!(again.role_name, last.role_name);
+        assert!(!logs_in(&engine, &last).await);
+        last = again;
+    }
+    assert!(logs_in(&engine, &one).await && logs_in(&engine, &last).await);
+    // The third version: the second one keeps its password.
+    let three = creds_for(&engine, &role, v3, life).await;
+    assert_eq!(three.role_name, one.role_name);
+    assert!(!logs_in(&engine, &one).await);
+    assert!(logs_in(&engine, &last).await && logs_in(&engine, &three).await);
+    assert_eq!(
+        ok(&mut held, "SELECT 1").await,
+        "1",
+        "an open session stays"
+    );
+    // In the trash and back.
+    engine.suspend_app_access(f.db()).await.unwrap();
+    for c in [&last, &three] {
+        match login(&engine, c, None).await {
+            Ok(_) => panic!("an app of a database in the trash logged in"),
+            Err(e) => assert_eq!(code(&e), "28000", "{e}"),
+        }
+    }
+    engine.resume_app_access(f.db()).await.unwrap();
+    let mut a = login(&engine, &last, None).await.unwrap();
+    let mut b = login(&engine, &three, None).await.unwrap();
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+    engine
+        .drop_app_role(&role.role_ref().unwrap())
+        .await
+        .unwrap();
+    assert!(ended_within(&mut a, Duration::from_secs(1)).await);
+    assert!(ended_within(&mut b, Duration::from_secs(1)).await);
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+    let mut conn = dbhost(&engine, f.db()).await;
+    assert_eq!(
+        psql(
+            &mut conn,
+            "SELECT count(*) FROM ruum_meta.roles WHERE binding IS NOT NULL"
+        )
+        .await
+        .unwrap(),
+        "0"
+    );
+    close(conn).await;
+}
+
+/// Card DB-RENEW: once the new version is live, the password of the older one ends soon, its
+/// open session goes on until the repair; a start of the old version that comes too late cannot
+/// shorten the newer password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_password_of_an_older_version_ends_soon() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let r = role.role_ref().unwrap();
+    let (v1, v2) = (Uuid::now_v7(), Uuid::now_v7());
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, v1, life).await;
+    let two = creds_for(&engine, &role, v2, life).await;
+    let short = Duration::from_secs(2);
+    // The older one, and one without a password, change nothing.
+    engine
+        .end_older_app_credentials(&r, v1, short)
+        .await
+        .unwrap();
+    engine
+        .end_older_app_credentials(&r, Uuid::now_v7(), short)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(300)).await;
+    assert!(logs_in(&engine, &one).await && logs_in(&engine, &two).await);
+    let mut held = login(&engine, &one, None).await.unwrap();
+    let mut new = login(&engine, &two, None).await.unwrap();
+    engine
+        .end_older_app_credentials(&r, v2, short)
+        .await
+        .unwrap();
+    assert!(logs_in(&engine, &one).await, "it still works for a moment");
+    // A longer time does not give it back.
+    engine
+        .end_older_app_credentials(&r, v2, life)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(300)).await;
+    assert!(!logs_in(&engine, &one).await);
+    assert!(logs_in(&engine, &two).await);
+    assert_eq!(ok(&mut held, "SELECT count(*) FROM notes").await, "2");
+    // The repair asks for the role again.
+    engine
+        .create_app_role(f.db(), RoleKind::AppRead, role.binding)
+        .await
+        .unwrap();
+    assert!(ended_within(&mut held, Duration::from_secs(1)).await);
+    assert_eq!(ok(&mut new, "SELECT count(*) FROM notes").await, "2");
+    close(new).await;
+}
+
+/// Card DB-RENEW: the second role works where the budget and the tenant's share are full, a
+/// restore in place keeps it, and a second role that a crash left half made is no obstacle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_role_of_a_binding_needs_no_room_and_survives_a_restore() {
+    let Some(engine) = engine_with(|c| c.app_tenant_share = Some(c.app_connection_limit)).await
+    else {
+        return;
+    };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let (v1, v2) = (Uuid::now_v7(), Uuid::now_v7());
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, v1, life).await;
+    // A crash after the row and before the role: a repair and a start both go on.
+    let half = || async {
+        let mut conn = dbhost(&engine, f.db()).await;
+        psql(
+            &mut conn,
+            &format!(
+                "INSERT INTO ruum_meta.roles (kind, binding, role_name) VALUES ('app_read', '{}', '{}')",
+                role.binding,
+                crate::postgres::app_roles::second_name(&role.role_name)
+            ),
+        )
+        .await
+        .unwrap();
+        close(conn).await;
+    };
+    half().await;
+    engine
+        .create_app_role(f.db(), RoleKind::AppRead, role.binding)
+        .await
+        .unwrap();
+    f.migrate("CREATE TABLE later (id int)").await.unwrap();
+    half().await;
+    let point = engine.create_restore_point(f.db()).await.unwrap();
+    let two = creds_for(&engine, &role, v2, life).await;
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+    // The share is still full for another binding, and the pair counts once.
+    match engine
+        .create_app_role(f.db(), RoleKind::AppRead, Uuid::now_v7())
+        .await
+    {
+        Err(EngineError::PermissionDenied(m)) => assert_eq!(m, "app_connection_budget"),
+        other => panic!("a second binding over the share: {other:?}"),
+    }
+    engine
+        .restore_in_place(f.db(), &point, &f.key)
+        .await
+        .unwrap();
+    for c in [&one, &two] {
+        let mut s = login(&engine, c, None).await.unwrap();
+        assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
+        close(s).await;
+    }
+    engine.drop_database(f.db()).await.unwrap();
+    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+}

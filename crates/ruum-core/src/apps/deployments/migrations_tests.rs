@@ -3239,3 +3239,6 @@ async fn the_stage_checks_the_deployer_on_the_branch_itself() {
     assert_eq!(w.tables(branch).await, ["beds", "plants"]);
     assert!(w.tables(live).await.is_empty());
 }
+
+// The database password of an app over sleep, a long run and a release (card DB-RENEW).
+mod renewal;

@@ -34,8 +34,16 @@
 //! of a code-running workload calls (card W-2n): `RUUM_BINDING_<NAME>` is
 //! `postgres://<role>:<password>@<host>:<port>/<database>?sslmode=<mode>`, an
 //! [`EnvValue::Secret`] (the drivers pass it at start only and redact it from the logs). A
-//! password lives 24 hours ([`MAX_CREDENTIAL_LIFETIME`]) and is issued at each start and each
-//! wake from zero; an instance that runs longer needs a renewal (provisional B1D-D3, card B-1e).
+//! password lives 24 hours ([`MAX_CREDENTIAL_LIFETIME`]) and is issued at each start. A wake from
+//! zero keeps the values of the start, so the sandbox directory never wakes an instance whose
+//! password is near its end: it starts a new one, and it replaces a running one before the
+//! password ends (card DB-RENEW, [`super::super::renewal`]; closes D5-1 and B1D-D3).
+//!
+//! Each password belongs to the deployment that starts. Two versions of an app that run at the
+//! same time, for a short time after a release, have a password each
+//! ([`AppRoles::issue_credentials_for`]); once the new version has its own and is the live one,
+//! the password of the older one works for [`OLD_VERSION_KEEPS`] at most.
+//!
 //! No answer, journal entry, audit entry, stage message, log line or `Debug` output holds it.
 //!
 //! # Order of writes, crashes and the repair
@@ -99,6 +107,10 @@ const SSLMODES: &[&str] = &[
 ];
 /// The rows one query reads.
 const ROWS_PER_QUERY: u32 = 500;
+/// How long the password of the version before a release still works after the new version got
+/// its own: longer than the instance of the old version can live (the sweep stops it within
+/// half a minute; without the sweep it ends after its idle time of 15 minutes). Provisional.
+pub const OLD_VERSION_KEEPS: Duration = Duration::from_secs(30 * 60);
 
 /// The shared slot of the database bindings: the service and its binding hooks read it.
 pub type DbSlot = Arc<std::sync::RwLock<Option<Arc<DatabaseBindings>>>>;
@@ -120,6 +132,8 @@ pub struct DatabaseBindings {
     pub branch_wait: Duration,
     /// The `sslmode` of the connection URLs (`RUUM_APP_DB_SSLMODE`).
     pub sslmode: String,
+    /// How long a password of a start lives ([`MAX_CREDENTIAL_LIFETIME`]).
+    pub credential_lifetime: Duration,
     /// Serializes, in this process, the choice of a preview's branch (and the write of its
     /// row) with the trash of a branch that no active row uses. Another replica can still
     /// trash a branch that a new preview of the same draft just chose: that preview then fails
@@ -190,6 +204,7 @@ impl DatabaseBindings {
             databases,
             branch_wait,
             sslmode,
+            credential_lifetime: MAX_CREDENTIAL_LIFETIME,
             branch_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_next_row: std::sync::atomic::AtomicBool::new(false),
@@ -207,6 +222,13 @@ impl DatabaseBindings {
     /// The same with another wait for a preview's branch (tests).
     pub fn with_branch_wait(mut self, wait: Duration) -> Self {
         self.branch_wait = wait;
+        self
+    }
+
+    /// The same with another lifetime of the passwords, at most [`MAX_CREDENTIAL_LIFETIME`]
+    /// (tests).
+    pub fn with_credential_lifetime(mut self, lifetime: Duration) -> Self {
+        self.credential_lifetime = lifetime;
         self
     }
 
@@ -749,9 +771,10 @@ impl AppService {
     /// The environment of the active bindings of `deployment` for the start of its workload
     /// (card B-1d; the start stage of card W-2n calls it, static apps run no code): for a
     /// database binding `RUUM_BINDING_<NAME>` is a connection URL with a fresh password of
-    /// [`MAX_CREDENTIAL_LIFETIME`], an [`EnvValue::Secret`]; for a file or folder binding it is
-    /// the node ID. A deployment that is neither the live one nor a preview that runs gets
-    /// `409 conflict`. Called at each start and each wake from zero (provisional B1D-D3).
+    /// [`MAX_CREDENTIAL_LIFETIME`] that belongs to this deployment, an [`EnvValue::Secret`];
+    /// for a file or folder binding it is the node ID. A deployment that is neither the live one
+    /// nor a preview that runs gets `409 conflict`. Called at each start; a wake keeps these
+    /// values (see "Credentials" in the module docs).
     pub async fn binding_env_for_start(
         &self,
         tenant: TenantId,
@@ -803,6 +826,7 @@ impl AppService {
             .await?;
         let db = self.db();
         let mut env: BTreeMap<String, EnvValue> = BTreeMap::new();
+        let mut issued: Vec<(Uuid, RoleKind)> = Vec::new();
         for b in &rows {
             let name = format!("RUUM_BINDING_{}", b.name.to_ascii_uppercase());
             if env.contains_key(&name) {
@@ -838,8 +862,15 @@ impl AppService {
                 .ok_or_else(|| Error::Internal("a database binding without a role".into()))?;
             let creds = db
                 .roles
-                .issue_credentials(tenant, b.id, role_kind(role), Some(MAX_CREDENTIAL_LIFETIME))
+                .issue_credentials_for(
+                    tenant,
+                    b.id,
+                    role_kind(role),
+                    deployment,
+                    db.credential_lifetime,
+                )
                 .await?;
+            issued.push((b.id, role_kind(role)));
             let url = format!("{}?sslmode={}", creds.expose_url(), db.sslmode);
             env.insert(name, EnvValue::Secret(SecretValue::new(url)));
         }
@@ -856,11 +887,85 @@ impl AppService {
             if row.live_deployment_id != Some(deployment) {
                 return Err(not_running());
             }
+            // Only now, as the live one: the passwords of the versions before it end soon. One
+            // of a release that came after this read is newer than ours and stays whole.
+            for (binding, kind) in issued {
+                let Some(db) = &db else { break };
+                if let Err(e) = db
+                    .roles
+                    .end_older_credentials(tenant, binding, kind, deployment, OLD_VERSION_KEEPS)
+                    .await
+                {
+                    tracing::warn!(%tenant, %binding, error = %e,
+                        "the database password of an older version keeps its own end");
+                }
+            }
         }
         Ok(env
             .into_iter()
             .map(|(name, value)| EnvVar { name, value })
             .collect())
+    }
+}
+
+impl AppService {
+    /// Whether an instance of a deployment holds a database password
+    /// ([`super::super::renewal::HoldsPassword`]): the live app or the preview has an active
+    /// database binding. `None` when the store does not answer.
+    pub fn holds_database_password(self: &Arc<Self>) -> super::super::renewal::HoldsPassword {
+        let me = self.clone();
+        Arc::new(move |tenant, app, deployment, environment| {
+            let me = me.clone();
+            Box::pin(async move {
+                match me
+                    .has_database_binding(tenant, app, deployment, environment)
+                    .await
+                {
+                    Ok(holds) => Some(holds),
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::apps", %tenant, %deployment, error = %e, "the bindings of an app cannot be read");
+                        None
+                    }
+                }
+            })
+        })
+    }
+
+    async fn has_database_binding(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<bool> {
+        let principal = match environment {
+            Environment::Live => app.0,
+            Environment::Preview => deployment,
+        };
+        let rows = self
+            .deps()
+            .store
+            .list_bindings(
+                tenant,
+                &BindingQuery {
+                    app: Some(app),
+                    principal: Some(principal),
+                    active_only: true,
+                    limit: ROWS_PER_QUERY,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // Without the data cluster no start ever got a password.
+        let Some(db) = self.db() else {
+            return Ok(false);
+        };
+        for b in &rows {
+            if db.is_database_row(b).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
