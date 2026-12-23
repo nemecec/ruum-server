@@ -189,7 +189,8 @@ pub(crate) async fn audit(
     Ok(())
 }
 
-/// Whether the caller may name `node` as the root of an agent scope: it needs `view` on it. True
+/// Whether the caller may name `node` as the root of an agent scope: it needs a `view` of its own
+/// ([`crate::authz::own_view`]: an app that is open to everyone signed in is not seen by that). True
 /// for a store without a relationship engine (tests).
 pub(crate) async fn scope_root_visible(
     authz: Option<&dyn Authz>,
@@ -199,14 +200,7 @@ pub(crate) async fn scope_root_visible(
     let Some(authz) = authz else {
         return Ok(true);
     };
-    authz
-        .check(
-            &crate::authz::subject_of(ctx),
-            crate::authz::Role::View.permission(),
-            &crate::authz::ObjectRef::node(node),
-            None,
-        )
-        .await
+    crate::authz::own_view(authz, &crate::authz::subject_of(ctx), node).await
 }
 
 /// The Postgres error code of a database error.

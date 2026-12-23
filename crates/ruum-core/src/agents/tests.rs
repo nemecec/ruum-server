@@ -1431,7 +1431,18 @@ async fn a_scope_root_must_be_visible(a: Area) {
         .await
         .unwrap();
     let mut answers = Vec::new();
-    for node in [root, NodeId::new()] {
+    let engine = a.authz.as_ref().expect("this test needs an engine");
+    // The last round: the node is open to everyone signed in (a `signed_in` publication). That lets
+    // the guest use it, and does not show it (`authz::own_view`, card PRIV-1).
+    let everyone = crate::authz::SubjectRef::any_user();
+    let open = crate::authz::tuples::public_viewer(root, everyone);
+    for (node, publish) in [(root, false), (NodeId::new(), false), (root, true)] {
+        if publish {
+            let touch = crate::authz::RelationshipUpdate::Touch(open.clone());
+            crate::authz::Authz::write(&**engine, vec![touch])
+                .await
+                .unwrap();
+        }
         let new = new_agent("blocker", Some(node));
         let registered = a.agents.register(&gc, new.clone()).await.map(|_| ());
         let change = AgentUpdate {
@@ -1463,15 +1474,14 @@ async fn a_scope_root_must_be_visible(a: Area) {
         .await
         .unwrap();
     // The member loses the folder: no new agent on it, but the old one can still get less.
-    let authz = a.authz.as_ref().expect("this test needs an engine");
     let object = crate::authz::ObjectRef::node(root);
-    let gone: Vec<_> = crate::authz::Authz::read(&**authz, &object)
+    let gone: Vec<_> = crate::authz::Authz::read(&**engine, &object)
         .await
         .unwrap()
         .into_iter()
         .map(crate::authz::RelationshipUpdate::Delete)
         .collect();
-    crate::authz::Authz::write(&**authz, gone).await.unwrap();
+    crate::authz::Authz::write(&**engine, gone).await.unwrap();
     assert_eq!(
         code(a.agents.register(&mc, new_agent("new", Some(root))).await),
         ErrorCode::NotFound
