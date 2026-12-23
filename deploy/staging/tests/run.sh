@@ -1696,8 +1696,8 @@ EOF
     # shellcheck disable=SC2034 # read by values()
     (. "$TMP/dc-values.sh"; peer_compat=false egress_tls=true jobs_enabled=$je jobs_scheduler=$js jobs_accept=$ja server=$d edge=$d gateway=$g egress=$g
       supervisor="" commit=none previous_value="" acme="" acme_email=""; values "$TMP/dc-values.json" "$g" step) &&
-      jq '{jobs}' "$TMP/dc-values.json" >"$TMP/dc-jobs.json" &&
-      helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$g" --values "$TMP/dc-jobs.json" >"$TMP/jobs.yaml" 2>&1 && [[ "$(jobs_of "$TMP/jobs.yaml")" == "${want//,/ }" ]] ||
+      jobs_json="$(jq -ce '.jobs | objects' "$TMP/dc-values.json")" && # inline: helm in the tools image does not see $TMP
+      helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$g" --set-json "jobs=$jobs_json" >"$TMP/jobs.yaml" 2>&1 && [[ "$(jobs_of "$TMP/jobs.yaml")" == "${want//,/ }" ]] ||
       { bad "deploy-chart.sh values with the setting $je, scheduler $js, accept $ja: $(jobs_of "$TMP/jobs.yaml"), want ${want//,/ }"; jb=1; }
   done <<'EOF'
 true true false 1,0,scheduler
