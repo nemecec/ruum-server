@@ -319,6 +319,9 @@ pub struct PostgresEngine {
     /// again between the strip and the drop, Kimi run 15 on D-5).
     #[cfg(test)]
     pub(crate) before_role_drop: crate::lock::Mutex<Option<(DatabaseRef, String, usize)>>,
+    /// Tests only: the next making of a second app role stops before its grants.
+    #[cfg(test)]
+    pub(crate) fail_second_grant: AtomicBool,
     /// Tests only: the read of a database's app roles fails (`app_roles::names`).
     #[cfg(test)]
     pub(crate) fail_app_names: AtomicBool,
@@ -368,6 +371,8 @@ impl PostgresEngine {
             between_checks: Default::default(),
             #[cfg(test)]
             before_role_drop: Default::default(),
+            #[cfg(test)]
+            fail_second_grant: AtomicBool::new(false),
             #[cfg(test)]
             fail_app_names: AtomicBool::new(false),
             #[cfg(test)]
@@ -718,9 +723,10 @@ impl DatabaseEngine for PostgresEngine {
         &self,
         role: &RoleRef,
         holder: Uuid,
+        fence: &dyn crate::Fence,
         valid_for: Duration,
     ) -> Result<AppCredentials, EngineError> {
-        app_roles::credentials(self, role, Some(holder), valid_for).await
+        app_roles::credentials(self, role, Some((holder, fence)), valid_for).await
     }
 
     async fn end_older_app_credentials(

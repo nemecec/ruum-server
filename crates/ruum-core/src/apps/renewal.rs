@@ -18,6 +18,11 @@
 //! The age counts from the time in the instance's ID (UUIDv7). The directory makes the ID before
 //! the password is issued, so the password is never older than the age says. An app without a
 //! database binding is never replaced.
+//!
+//! **Clocks.** The clock of the data cluster ends a password; the servers' clocks make the IDs and
+//! compare the ages. The hour between the last age and the end of the password covers a
+//! difference of up to an hour ([`MAX_CLOCK_LEAD`]): a server that sees an instance of more than
+//! that in the future takes its age as unknown and replaces it.
 
 use super::store::Environment;
 use crate::TenantId;
@@ -38,6 +43,10 @@ pub type HoldsPassword = Arc<
 /// The most instances that one sweep replaces: after a time without any sweep all of them can
 /// be due at once. Provisional.
 pub const MAX_PER_SWEEP: usize = 10;
+
+/// How far ahead of a server's clock the time in an instance's ID may be: the time that a day's
+/// password has left at the last age of a replacement.
+pub const MAX_CLOCK_LEAD: Duration = Duration::from_secs(60 * 60);
 
 /// The ages at which an instance is replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +86,9 @@ impl RenewalAges {
     }
 }
 
-/// The age of an instance by the time in its ID; zero for one of the future (another server's
-/// clock). `None` for an ID without a time: its password can be of any age.
+/// The age of an instance by the time in its ID; zero for one of the near future (another
+/// server's clock). `None` for an ID without a time, or more than [`MAX_CLOCK_LEAD`] ahead: its
+/// password can be of any age.
 fn age(id: InstanceId, now: OffsetDateTime) -> Option<Duration> {
     if id.0.get_version_num() != 7 {
         return None;
@@ -86,7 +96,10 @@ fn age(id: InstanceId, now: OffsetDateTime) -> Option<Duration> {
     let (secs, nanos) = id.0.get_timestamp()?.to_unix();
     let made = OffsetDateTime::from_unix_timestamp(i64::try_from(secs).ok()?).ok()?
         + Duration::from_nanos(u64::from(nanos));
-    Some((now - made).try_into().unwrap_or(Duration::ZERO))
+    match Duration::try_from(now - made) {
+        Ok(age) => Some(age),
+        Err(_) => (made - now <= MAX_CLOCK_LEAD).then_some(Duration::ZERO),
+    }
 }
 
 #[cfg(test)]
@@ -112,7 +125,10 @@ mod tests {
         assert!(!ages.run_due(made(now - hour * 23 + second, 0xff), now));
         assert!(ages.run_due(made(now - hour * 23, 0xff), now));
         // A clock that is behind, and an ID without a time.
-        assert!(!ages.wake_due(made(now + hour, 1), now));
+        assert!(!ages.wake_due(made(now + hour - second, 1), now));
+        assert!(!ages.run_due(made(now + hour - second, 1), now));
+        assert!(ages.wake_due(made(now + hour + second, 1), now));
+        assert!(ages.run_due(made(now + hour + second, 1), now));
         assert!(ages.wake_due(InstanceId(Uuid::nil()), now));
         assert!(ages.run_due(InstanceId(Uuid::nil()), now));
     }
