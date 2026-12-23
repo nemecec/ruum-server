@@ -15,7 +15,8 @@
 //! A round tries every path at once. It holds when the allowed path connects and no refused path
 //! has answered [`QUIET`] after that. The time counts from the allowed connection, not from the
 //! start of the round: a sandbox that gets little CPU sees every answer late, the allowed one
-//! too. An answer that comes late counts against the rounds after it.
+//! too. An answer that comes late counts against the rounds after it, and [`Held::confirm`] looks once
+//! more after the launch request.
 //!
 //! The wait is before the launch request, so a pod whose policies never hold gets no secret and
 //! no token, and the driver reports its end as the platform's, not as a crash of the app (the
@@ -23,7 +24,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// How many rounds in a row must hold.
@@ -90,11 +91,26 @@ fn default_gateway(routes: &str) -> Option<Ipv4Addr> {
 }
 
 /// The end of a wait whose policies hold.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Held {
     pub after: Duration,
     /// Why the last round that did not hold did not, if there was one.
     pub before: Option<String>,
+    /// The answers that refused paths still give to the tries of the last rounds.
+    late: Receiver<SocketAddr>,
+}
+
+impl Held {
+    /// The second look, after the launch request: when a refused path answered since the wait
+    /// ended (its try listens for [`REFUSED_TRY`]), the wait begins again. The request takes time
+    /// anyway, so a very slow answer still counts and a start gets no slower. When this second
+    /// wait fails, the pod has taken its launch, so the driver counts the end as the app's.
+    pub fn confirm(mut self, allowed: SocketAddr, wait: &Wait) -> Result<(), String> {
+        while self.late.try_recv().is_ok() {
+            self = hold(allowed, wait)?;
+        }
+        Ok(())
+    }
 }
 
 /// One line for the pod's log. `deploy/staging/ops/netpol-isolation.sh` reads it.
@@ -112,26 +128,40 @@ impl std::fmt::Display for Held {
 /// Waits until [`ROUNDS`] rounds in a row held. `Err` says which path was wrong last when
 /// `wait.bound` has passed.
 pub fn hold(allowed: SocketAddr, wait: &Wait) -> Result<Held, String> {
+    hold_with(allowed, wait, answered)
+}
+
+/// [`hold`] with `answers`: whether a refused path answers within [`REFUSED_TRY`].
+fn hold_with(
+    allowed: SocketAddr,
+    wait: &Wait,
+    answers: fn(SocketAddr) -> bool,
+) -> Result<Held, String> {
     if wait.refused.is_empty() {
         return Err("no refused path to test the network policies with".to_owned());
     }
     let start = Instant::now();
+    let end = start + wait.bound;
     let mut pause = PAUSE.0;
     let mut before = None;
     loop {
-        let why = match rounds(allowed, &wait.refused)? {
-            None => {
+        let why = match rounds(allowed, &wait.refused, answers, end)? {
+            Ok(late) => {
                 return Ok(Held {
                     after: start.elapsed(),
                     before,
+                    late,
                 });
             }
-            Some(why) => why,
+            Err(Some(why)) => why,
+            Err(None) => before
+                .take()
+                .unwrap_or_else(|| "no time for a round".to_owned()),
         };
-        if start.elapsed() + pause >= wait.bound {
+        if Instant::now() + pause >= end {
             return Err(format!(
-                "the network policies do not hold for this sandbox after {} s ({why}); the app was not started",
-                start.elapsed().as_secs()
+                "the network policies do not hold for this sandbox within {} ms ({why}); the app was not started",
+                wait.bound.as_millis()
             ));
         }
         before = Some(why);
@@ -140,35 +170,48 @@ pub fn hold(allowed: SocketAddr, wait: &Wait) -> Result<Held, String> {
     }
 }
 
-/// [`ROUNDS`] rounds; `Some` says why one did not hold.
-fn rounds(allowed: SocketAddr, refused: &[SocketAddr]) -> Result<Option<String>, String> {
+/// [`ROUNDS`] rounds that end before `end`: the channel of the late answers when all held, else why
+/// one did not (`None`: the time ended).
+fn rounds(
+    allowed: SocketAddr,
+    refused: &[SocketAddr],
+    answers: fn(SocketAddr) -> bool,
+    end: Instant,
+) -> Result<Result<Receiver<SocketAddr>, Option<String>>, String> {
     // One channel for all rounds: a late answer to an earlier round counts too.
-    let (tx, answers) = mpsc::channel();
+    let (tx, late) = mpsc::channel();
     for _ in 0..ROUNDS {
+        // The time for the allowed path, so that the round is over at `end`.
+        let left = end
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(QUIET);
+        if left.is_zero() {
+            return Ok(Err(None));
+        }
         for &path in refused {
             let tx = tx.clone();
             std::thread::Builder::new()
                 .name("policies".into())
                 .stack_size(64 * 1024)
                 .spawn(move || {
-                    if answered(path) {
+                    if answers(path) {
                         let _ = tx.send(path);
                     }
                 })
                 .map_err(|_| "cannot start the test of the network policies".to_owned())?;
         }
-        if let Err(e) = TcpStream::connect_timeout(&allowed, ALLOWED_WITHIN) {
-            return Ok(Some(format!(
+        if let Err(e) = TcpStream::connect_timeout(&allowed, left.min(ALLOWED_WITHIN)) {
+            return Ok(Err(Some(format!(
                 "the allowed path {allowed} did not connect: {}",
                 e.kind()
-            )));
+            ))));
         }
         // `tx` lives, so an error is the timeout.
-        if let Ok(path) = answers.recv_timeout(QUIET) {
-            return Ok(Some(format!("the refused path {path} answered")));
+        if let Ok(path) = late.recv_timeout(QUIET) {
+            return Ok(Err(Some(format!("the refused path {path} answered"))));
         }
     }
-    Ok(None)
+    Ok(Ok(late))
 }
 
 /// Whether `path` gives any answer: a connection, or an error other than the end of the time.
@@ -212,6 +255,59 @@ mod tests {
         let with_api = refused(node, "10.96.0.1", "443");
         assert_eq!(with_api[..2], own[..]);
         assert_eq!(with_api[2..], ["10.96.0.1:443".parse().unwrap()]);
+    }
+
+    /// A node that answers slowly: an answer to the first round that comes in a later one stops
+    /// the start; one that comes after the wait makes the second look wait again.
+    #[test]
+    fn a_slow_answer_counts() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = open.local_addr().unwrap();
+        let wait = Wait {
+            refused: vec![addr],
+            bound: Duration::from_millis(1200),
+        };
+        let e = hold_with(addr, &wait, |a| {
+            std::thread::sleep(Duration::from_millis(150));
+            a.port() > 0
+        })
+        .unwrap_err();
+        assert!(e.contains("answered"), "{e}");
+        let held = hold_with(addr, &wait, |a| {
+            std::thread::sleep(Duration::from_millis(500));
+            a.port() > 0
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        // `addr` accepts, so the wait that begins again fails.
+        assert!(held.confirm(addr, &wait).is_err());
+        let held = hold_with(addr, &wait, |_| false).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(held.confirm(addr, &wait), Ok(()));
+    }
+
+    /// The wait is over at its bound, also when the last round is slow.
+    #[test]
+    fn the_wait_ends_at_its_bound() {
+        // Nobody answers there: the allowed path is silent or has no route.
+        let nobody: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        for bound in [150, 700, 1300] {
+            let wait = Wait {
+                refused: vec![nobody],
+                bound: Duration::from_millis(bound),
+            };
+            let start = Instant::now();
+            assert!(hold_with(nobody, &wait, |_| false).is_err());
+            let took = start.elapsed();
+            assert!(took <= wait.bound + Duration::from_millis(100), "{took:?}");
+        }
+        // Too little time for three rounds: no start, although every round holds.
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wait = Wait {
+            refused: vec![nobody],
+            bound: QUIET * 2,
+        };
+        assert!(hold_with(open.local_addr().unwrap(), &wait, |_| false).is_err());
     }
 
     #[test]

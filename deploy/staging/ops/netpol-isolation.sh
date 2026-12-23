@@ -16,10 +16,11 @@
 # floods the agent's queue gets past every policy.
 # And the wait of the sandboxes themselves (card SBX-3): the supervisor of a sandbox asks for the
 # app's launch data only when its network policies hold, and says so in the first line of the pod's
-# log with the time that it took (crates/ruum-runtime/supervisor/src/policies.rs).
+# log with the time that it took (crates/ruum-runtime/supervisor/src/policies.rs). Tested with a pod
+# that is only the live release's supervisor: an app could print the line itself.
 # Uses probe, check, pod_probe, inside, sandbox_spec, IMG, fail and NODE22_BASE of netpol-probe.sh.
 # Makes short pods: sandbox-peer (ends itself after 15 minutes when its delete is lost),
-# sandbox-probe-iso-<node> in ruum-apps and build-probe in ruum-builds.
+# sandbox-probe-iso-<node> and sandbox-wait-<node> (2 minutes) in ruum-apps and build-probe in ruum-builds.
 
 # iso_cmd <targets...>: a shell line like probe_cmd's that tries all targets at once (a refused
 # path takes the whole 3 s of nc's timeout) and prints the answers together at the end: kubectl run
@@ -112,41 +113,56 @@ iso_peer() {
 # iso_ip <namespace> <service>: the Service's address, or a failure line and nothing.
 iso_ip() { kread --nonempty kubectl -n "$1" get service "$2" -o jsonpath='{.spec.clusterIP}'; }
 
-# iso_waits: the first log line of the running apps whose supervisor is the live release's. A busy app's
-# line may be rotated away, so one app that shows it is enough; an app without it is a WARNING then.
+# iso_wait <node> <image> <listener ip:port>: a sandbox on that node that is only the live release's
+# supervisor, started as in a real sandbox, but with an identity file that does not exist: after its
+# wait it never sends a request. No code of an app is in the pod, so nobody else writes its log.
+iso_wait() {
+  local node="$1" name="sandbox-wait-$1" spec line="" i
+  if ! pod_gone ruum-apps "$name"; then
+    echo "FAIL the wait of a sandbox@$node: a leftover pod ruum-apps/$name could not be removed: $(kread_err)"; fail=1
+    return
+  fi
+  spec="$(sandbox_spec true | jq -c --arg n "$node" --arg i "$2" --arg u "http://$3" '.spec.nodeName = $n
+    | .spec.activeDeadlineSeconds = 120 | .spec.terminationGracePeriodSeconds = 0
+    | .spec.containers[0] += {image: $i, command: ["/ruum-supervisor", "run", "--launch-url", $u, "--identity-file", "/ruum/id/none", "--token-file", "/ruum/none"],
+        resources: {requests: {cpu: "250m", memory: "32Mi"}, limits: {cpu: "250m", memory: "32Mi"}}}')"
+  if ! kubectl -n ruum-apps run "$name" --image="$2" --restart=Never --overrides="$spec" >/dev/null 2>"$KREAD_ERR"; then
+    echo "FAIL the wait of a sandbox@$node: its pod was not made: $(kread_err)"; fail=1
+    return
+  fi
+  # The start of the pod (an image to pull) and at most 10 s of the wait.
+  for ((i = 0; i < 30; i++)); do
+    line="$(kubectl -n ruum-apps logs "$name" -c sandbox-probe 2>"$KREAD_ERR" | head -n 1)"
+    [[ -z "$line" ]] || break
+    sleep "${KUBE_POLL:-2}"
+  done
+  if [[ "$line" =~ ^ruum-supervisor:\ the\ network\ policies\ hold\ after\ [0-9]+\ ms ]]; then
+    echo "PASS the wait of a sandbox@$node: ${line#ruum-supervisor: }"
+  elif [[ -n "$line" ]]; then
+    echo "FAIL the wait of a sandbox@$node: $line"; fail=1
+  else
+    echo "FAIL the wait of a sandbox@$node: the supervisor of the live release says nothing about the network policies (a release from before card SBX-3, or a pod that did not start): $(kread_err)"; fail=1
+  fi
+  kread kubectl -n ruum-apps delete pod "$name" --ignore-not-found --wait=false >/dev/null || true
+}
+
+# iso_waits <nodes...>: iso_wait on each node, while the release runs the Kubernetes driver.
 iso_waits() {
-  local image pods p line seen=0 none=()
-  if ! image="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
-    ! image="$(jq -er '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_KUBE_SUPERVISOR_IMAGE") | .value] | first // ""' <<<"$image" 2>&1)"; then
+  local dep image listener n
+  if ! dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
+    ! image="$(jq -er '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_KUBE_SUPERVISOR_IMAGE") | .value] | first // ""' <<<"$dep" 2>&1)"; then
     echo "FAIL the wait of the sandboxes: cannot read the live release (deployment ruum/ruum-server): $(kread_err)"; fail=1
     return
   fi
-  if ! pods="$(kread --nonempty kubectl -n ruum-apps get pods -l ruum.managed=ruum-runtime -o json)" ||
-    ! pods="$(jq -r --arg i "$image" '[.items[] | select($i != "" and .spec.initContainers[0].image == $i)
-      | select(any(.status.containerStatuses[]?; .name == "app" and .state.running))] | .[:10][] | .metadata.name' <<<"$pods" 2>"$KREAD_ERR")"; then
-    echo "FAIL the wait of the sandboxes: cannot read the pods of ruum-apps: $(kread_err)"; fail=1
+  if [[ -z "$image" ]]; then
+    echo "SKIP the wait of the sandboxes: the live release does not run the Kubernetes driver"
     return
   fi
-  for p in $pods; do
-    if ! line="$(kread kubectl -n ruum-apps logs "$p" -c app --limit-bytes=1000)"; then
-      none+=("$p")
-      continue
-    fi
-    line="$(head -n 1 <<<"$line")"
-    if [[ "$line" =~ ^ruum-supervisor:\ the\ network\ policies\ hold\ after\ ([0-9]+)\ ms ]]; then
-      echo "PASS sandbox $p started its app when its network policies held: after ${BASH_REMATCH[1]} ms"
-      seen=$((seen + 1))
-    else
-      none+=("$p")
-    fi
-  done
-  if ((seen == 0 && ${#none[@]} == 0)); then
-    echo "SKIP the wait of the sandboxes: no app of the live release's supervisor runs (open an app, then run this again)"
-  elif ((seen == 0)); then
-    echo "FAIL the wait of the sandboxes: no log of ${none[*]} begins with the supervisor's wait for the network policies"; fail=1
-  elif ((${#none[@]} > 0)); then
-    echo "WARNING the wait of the sandboxes: not in the logs of ${none[*]} (a long log loses its first line)"
+  if ! listener="$(iso_ip ruum ruum-supervisor)"; then
+    echo "FAIL the wait of the sandboxes: cannot read the Service ruum-supervisor: $(kread_err)"; fail=1
+    return
   fi
+  for n in "$@"; do iso_wait "$n" "$image" "$listener:8091"; done
 }
 
 isolation() {
@@ -223,7 +239,7 @@ isolation() {
     check "sandbox@$n" "$out" "$eg" open
     for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
     # This pod tries from its container's start (after the init container), where a sandbox runs its
-    # supervisor, which waits for the policies before it starts the app (iso_waits). The wait is
+    # supervisor, which waits for the policies before it starts the app (iso_wait). The wait is
     # not in this pod, so a path that is open only then stays a FAIL: what the wait must cover.
     v="$(iso_start "$out" "${closed[@]}" | tr '\n' ' ')"
     if [[ -n "$v" ]]; then
@@ -231,7 +247,7 @@ isolation() {
     fi
   done
 
-  iso_waits
+  iso_waits "${nodes[0]}" "${nodes[1]}"
 
   # A build pod, while the release runs the builder (it mirrors the base image).
   if ! dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||

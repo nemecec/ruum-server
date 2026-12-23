@@ -197,11 +197,15 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
             identity,
             pin,
         } => {
-            if let Some(w) = &opts.policies {
-                let held = policies::hold(*base, w)?;
-                // On standard output: the app's log shows standard error as errors.
-                let _ = writeln!(std::io::stdout(), "ruum-supervisor: {held}");
-            }
+            let held = match &opts.policies {
+                Some(w) => {
+                    let held = policies::hold(*base, w)?;
+                    // On standard output: the app's log shows standard error as errors.
+                    let _ = writeln!(std::io::stdout(), "ruum-supervisor: {held}");
+                    Some((held, w))
+                }
+                None => None,
+            };
             let mut launch = parse_launch(
                 &fetch(
                     *base,
@@ -214,6 +218,9 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
                 )?,
                 true,
             )?;
+            if let Some((held, w)) = held {
+                held.confirm(*base, w)?;
+            }
             // Never an app without the limit on Kubernetes, whatever release answered.
             launch
                 .file_size_limit
