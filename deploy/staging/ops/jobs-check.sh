@@ -164,14 +164,17 @@ done
 # With a made-up Ruum-User of the app itself: the gateway takes it off (it removes every incoming
 # Ruum-* header) and sends its own token of the visitor, which the app refuses. The test app does
 # not check signatures, so a 200 here means that such a header reached it.
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+b64url() { base64 | tr '+/' '-_' | tr -d '=\n'; }
 forged="$(printf '{"alg":"EdDSA"}' | b64url).$(printf '{"actor":"app","env":"live","sub":"app:%s","aud":"app:%s"}' "$A" "$A" | b64url).eA"
 code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 40 -X POST -H "Ruum-User: $forged" "https://$HOST/jobs/tick" 2>/dev/null || true)"
 [[ "$code" == 403 ]] && pass "a request from outside to the path of the job, with a made-up Ruum-User, is refused by the app (403)" ||
   fail "a request from outside to the path of the job answered ${code:-nothing}, want the app's 403"
 
-# The stopped apps with jobs of the same space: "<app> <suspended|trashed>".
-if ! stopped="$(sql "select a.node_id || case when n.trashed_at is not null then ' trashed' else ' suspended' end $LIVE_JOBS and a.tenant_id = '$T' and (n.trashed_at is not null or t.state = 'suspended') order by 1 limit 20")"; then
+# stopped_apps: the stopped apps with jobs of the same space: "<app> <suspended|trashed>".
+stopped_apps() {
+  sql "select a.node_id || case when n.trashed_at is not null then ' trashed' else ' suspended' end $LIVE_JOBS and a.tenant_id = '$T' and (n.trashed_at is not null or t.state = 'suspended') order by 1 limit 20"
+}
+if ! stopped="$(stopped_apps)"; then
   unread "could not list the stopped apps of the test space: $(kread_err)"; finish
 fi
 
@@ -233,6 +236,15 @@ if ! pods_after="$(instances)" || [[ -z "$pods_after" ]]; then unread "could not
 if [[ "$pods_before" != "$pods_after" ]]; then
   unread "a runtime API pod was replaced or restarted while the check watched the due time $due, so the logs do not hold every start: run it again"; finish
 fi
+if ! app_runs; then fail "https://$HOST/jobs stopped answering"; finish; fi
+if [[ "$boot" != "$boot_before" ]]; then
+  unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"; finish
+fi
+# A run that the app got in this time and no log names: a part of the logs is gone (rotated).
+unknown="$(grep -vxF -f <(printf '%s\n' "${runs_before:-none}" "$(starts "$A" true)") <<<"$runs" | grep -c . || true)"
+if [[ "$unknown" != 0 ]]; then
+  unread "the app got $unknown runs that the runtime API's logs do not name, so the logs are not complete: run it again"; finish
+fi
 sent="$(starts "$A" '. == $due')"
 n="$(grep -c . <<<"$sent" || true)"
 if [[ "$n" != 1 ]]; then
@@ -241,18 +253,9 @@ elif [[ ! "$sent" =~ ^$UUID_RE$ ]]; then
   fail "the run of the due time $due has no run ID"
 else
   pass "the due time $due (seconds since 1970) of the job started one run, in one runtime API pod"
-  if ! app_runs; then
-    fail "https://$HOST/jobs stopped answering"
-  elif [[ "$boot" != "$boot_before" ]]; then
-    unread "the test app restarted while the check watched the due time $due, so its list of runs is not complete: run it again"
-  else
-    got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
-    [[ "$got" == 1 ]] && pass "the app got this run once" ||
-      fail "the app got the run of the due time $due $got times in the $LATE_WAIT seconds after it, want once"
-    # A run that the app got in this time and no log names: a part of the logs is gone (rotated).
-    unknown="$(grep -vxF -f <(printf '%s\n' "${runs_before:-none}" "$(starts "$A" true)") <<<"$runs" | grep -c . || true)"
-    [[ "$unknown" == 0 ]] || unread "the app got $unknown runs that the runtime API's logs do not name, so the logs are not complete: run it again"
-  fi
+  got="$(grep -cxF -- "$sent" <<<"$runs" || true)"
+  [[ "$got" == 1 ]] && pass "the app got this run once" ||
+    fail "the app got the run of the due time $due $got times in the $LATE_WAIT seconds after it, want once"
 fi
 if ! row="$(next_due)"; then
   unread "could not read the queue of jobs: $(kread_err)"
@@ -263,7 +266,12 @@ else
 fi
 
 # 4. The stopped apps of the space. They have the same schedule (every 5 minutes), so this due time was
-# theirs too: no run of it, also none that has ended, and no new sandbox.
+# theirs too: no run of it, also none that has ended, and no new sandbox. Only the ones that were
+# stopped before and after it: a person may restore one meanwhile.
+if ! stopped_after="$(stopped_apps)"; then
+  unread "could not list the stopped apps of the test space: $(kread_err)"; finish
+fi
+stopped="$(grep -xF -f <(printf '%s\n' "${stopped_after:-none}") <<<"$stopped" || true)"
 for kind in suspended trashed; do
   apps="$(awk -v k="$kind" '$2 == k { print $1 }' <<<"$stopped")"
   if [[ -z "$apps" ]]; then

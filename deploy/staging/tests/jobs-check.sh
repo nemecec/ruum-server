@@ -69,7 +69,7 @@ case "$a" in
     case "$a" in
       *"select count(*) from app_deployments"*) cat "$F/unrun" ;;
       *"from ruum_app_host_lookup('team', 'jobs')"*) echo "$FAKE_T $FAKE_A" ;;
-      *"a.tenant_id = '$FAKE_T' and (n.trashed_at is not null"*) cat "$F/stopped" ;;
+      *"a.tenant_id = '$FAKE_T' and (n.trashed_at is not null"*) cat "$F/stopped"; [[ ! -f "$F/stopped-next" ]] || mv "$F/stopped-next" "$F/stopped" ;;
       *"next_due"*"tenant_id = '$FAKE_T' and app_node_id = '$FAKE_A'"*)
         d="$(cat "$F/due")" step="$(cat "$F/step")"; while ((now >= d && step > 0)); do d=$((d + step)); done; [[ -f "$F/no-row" ]] || echo "$d $now" ;;
       *) echo "fake psql: unexpected $a" >&2; exit 1 ;;
@@ -120,6 +120,9 @@ want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run i
 # Kimi review 6 of JOBS-1: a rotated log no longer holds the first of two starts.
 reset; printf '%s %s\n' $((DUE + 2)) $R2 >>"$F/runs"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'the app got 1 runs that the runtime API'"'"'s logs do not name' "a run in the app that no log names makes the check incomplete, never passed"
+# Kimi review 7 of JOBS-1: the only start line is gone, but the app got the run.
+reset; : >"$F/rt-log"; run
+want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'do not name' "a run whose start line is gone is incomplete, not a failure"
 reset; echo $((DUE + 30)) >"$F/restart-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that restarts meanwhile makes the check incomplete, never passed"
 reset; printf '%s %s\n' $((DUE + 175)) $R1 $((DUE + 190)) $R1 >"$F/runs"; run
@@ -133,7 +136,7 @@ reset; sent $((DUE + 14)) $A $DUE $R1; run
 want 1 'jobs-check: FAILED' 'started 2 runs in all runtime API pods together, want 1' "the same run from two pods fails"
 reset; printf '%s %s\n' $((DUE + 9)) $R1 >>"$F/runs"; run
 want 1 'jobs-check: FAILED' "the app got the run of the due time $DUE 2 times" "the same run twice in the app fails"
-reset; : >"$F/rt-log"; run
+reset; : >"$F/rt-log"; printf '%s %s\n' $((START - 200)) $R0 >"$F/runs"; run
 want 1 'jobs-check: FAILED' 'started 0 runs' "no run fails"
 # Kimi review 1 of JOBS-1, finding 2: a late run of the due time before is not this one's.
 reset; : >"$F/rt-log"; sent $((DUE + 3)) $A $((DUE - 300)) $R1; run
@@ -197,6 +200,8 @@ want 0 "$PASSED" 'PASS jobs: 1 suspended app(s) with a job got no run and no san
 [[ "$out" == *"PASS jobs: 1 trashed app(s) with a job got no run"* ]] && ok "so does a trashed one" || bad "the trashed app: $out"
 reset; stopped; newpod $((DUE + 2)); run
 want 1 'jobs-check: FAILED' "the suspended app $S got a run" "a new sandbox of a suspended app fails"
+reset; stopped; sent $((DUE + 4)) $S $DUE $R2; newpod $((DUE + 2)); printf '%s trashed\n' $X >"$F/stopped-next"; printf '{"items":[]}' >"$F/pods"; run
+want 0 "$PASSED" 'SKIP jobs: no suspended app' "an app that a person starts again meanwhile is left out"
 reset; stopped; sent $((DUE + 4)) $X $DUE $R2; run
 want 1 'jobs-check: FAILED' "the trashed app $X got a run" "a started run of a trashed app fails, also when it has ended"
 
