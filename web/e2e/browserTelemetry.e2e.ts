@@ -493,7 +493,10 @@ test('full mode adds breadcrumbs and failed request details without bodies, quer
     expect(allEvents.some((e) => e.kind === 'breadcrumb')).toBe(true)
     expect(allEvents.some((e) => e.kind === 'failed_request')).toBe(true)
     // The label and the address are fields, never part of the text (review T-5, PV-3).
-    const click = allEvents.find((e) => e.kind === 'breadcrumb')
+    // The page that is open when the recording starts comes first (CONSENT-1), without its query.
+    const crumbs = allEvents.filter((e) => e.kind === 'breadcrumb')
+    expect(crumbs[0]).toMatchObject({ template: 'navigate {route}', fields: { route: '/orders' } })
+    const click = crumbs[1]
     expect(click).toMatchObject({ template: 'click button {label}', fields: { label: 'Save order' } })
     expect(click).not.toHaveProperty('message')
     const failed = allEvents.find((e) => e.kind === 'failed_request')

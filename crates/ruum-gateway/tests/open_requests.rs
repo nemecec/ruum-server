@@ -195,6 +195,8 @@ async fn an_unfinished_upload_and_a_refused_upgrade_keep_their_places() {
         },
         proxy: ProxyConfig {
             read_idle: Duration::from_secs(2),
+            // The answer can begin during the pause: then the limit from before it counts first.
+            upload_idle: Duration::from_secs(2),
             ..ProxyConfig::default()
         },
         ..Opts::default()
