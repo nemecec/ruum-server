@@ -46,9 +46,11 @@
 //! own. A role that goes to another holder is emptied first ([`empty_role`]): no login, no
 //! password, no session, since any role may change its own password. The caller's fence is asked under the lifecycle lock before anything changes, so a
 //! late start of a version that is not the live one any more takes no role. The second role is a row of the engine's list like the first, with the same kind,
-//! binding, grants, settings and end; its name comes from the name of the first
+//! binding, grants, settings and end, and it inherits the rights of the first one, so a right or a
+//! row policy that the owner gave to that one holds for it too; its name comes from the name of the first
 //! ([`second_name`]), and [`list`] shows one role per binding. The holder and the time of issue
-//! are in the role's comment, which only `ruum_dbhost` can write ([`role_comment`]).
+//! are in the role's comment, which only `ruum_dbhost` can write ([`role_comment`]). The time only
+//! orders the passwords of a binding, so it always grows, also when the clock goes back.
 //! [`end_older`] shortens the life of the other password once the new version is the live one,
 //! and the repair ends the sessions that outlive it. The second role is not counted in the
 //! budget (it is there for the short time of a release): for that time a binding can hold twice
@@ -1020,9 +1022,18 @@ fn until(
     Ok((at, text))
 }
 
+/// The answer of [`role_for`].
+struct Picked {
+    row: AppRow,
+    /// The role was emptied and gets its login back with the password.
+    emptied: bool,
+    /// When the newest password of the binding was issued.
+    newest: i64,
+}
+
 /// The role that a new password of `holder` goes on (see "Two roles of one binding" in the
 /// module docs), free of the sessions of any other holder; the second role is made when it is
-/// needed. The second value: the role was emptied and gets its login back with the password.
+/// needed.
 /// `rows` are the rows of the binding, the first role first. The caller holds the lifecycle
 /// lock and `state.ops`.
 async fn role_for(
@@ -1031,10 +1042,11 @@ async fn role_for(
     db: &DatabaseRef,
     rows: &[AppRow],
     holder: Uuid,
-) -> Result<(AppRow, bool), EngineError> {
+) -> Result<Picked, EngineError> {
     let first = &rows[0];
     let names: Vec<String> = rows.iter().map(|r| r.role_name.clone()).collect();
     let states = role_states(engine, &names).await?;
+    let newest = states.iter().map(RoleState::issued).max().unwrap_or(0);
     let tag = holder_tag(holder);
     let owns = |s: &RoleState| s.hold().is_some_and(|(h, _)| h == tag);
     let own = states.iter().filter(|s| owns(s)).max_by_key(|s| s.issued());
@@ -1067,7 +1079,11 @@ async fn role_for(
             .iter()
             .find(|r| r.role_name == s.name)
             .cloned()
-            .map(|r| (r, emptied))
+            .map(|row| Picked {
+                row,
+                emptied,
+                newest,
+            })
             .ok_or_else(|| EngineError::Internal("no app role to give a password".to_string()));
     }
     // The second role, made now, or not used for some time: a crash can have left it without
@@ -1097,11 +1113,28 @@ async fn role_for(
         if engine.fail_second_grant.swap(false, Ordering::SeqCst) {
             return Err(EngineError::Internal("a crash of the test".to_string()));
         }
+        // What the owner gave to the first role by hand holds for the second one too.
+        let mut admin = engine.admin().await?;
+        run(
+            &mut admin,
+            "let the second app role inherit from the first",
+            format!(
+                "grant {} to {} with admin false, inherit true, set false",
+                ident(&first.role_name),
+                ident(&second.role_name)
+            ),
+        )
+        .await?;
+        drop(admin);
         grant(engine, state, &mut conn, std::slice::from_ref(&second)).await
     }
     .await;
     let _ = conn.close().await;
-    result.map(|()| (second, emptied))
+    result.map(|()| Picked {
+        row: second,
+        emptied,
+        newest,
+    })
 }
 
 /// Takes the role `role` from its holder: no login, no password, and its sessions end. The
@@ -1253,7 +1286,11 @@ async fn credentials_locked(
     if can_login(engine, &first.role_name).await?.is_none() {
         return Err(EngineError::InvalidRole("no such app role".to_string()));
     }
-    let (row, emptied) = match holder {
+    let Picked {
+        row,
+        emptied,
+        newest,
+    } = match holder {
         Some((h, fence)) => {
             if !fence.holds().await {
                 return Err(EngineError::PermissionDenied(
@@ -1262,7 +1299,11 @@ async fn credentials_locked(
             }
             role_for(engine, &state, role.database(), &rows, h).await?
         }
-        None => (first.clone(), false),
+        None => Picked {
+            row: first.clone(),
+            emptied: false,
+            newest: 0,
+        },
     };
     match can_login(engine, &row.role_name).await? {
         None => return Err(EngineError::InvalidRole("no such app role".to_string())),
@@ -1307,7 +1348,7 @@ async fn credentials_locked(
     .get(0);
     if !before.starts_with(DROPPED_WITH) {
         let holder = holder.map(|(h, _)| holder_tag(h));
-        let issued = (now.unix_timestamp_nanos() / 1000) as i64;
+        let issued = ((now.unix_timestamp_nanos() / 1000) as i64).max(newest.saturating_add(1));
         let comment = role_comment(
             &tenant_tag(tenant),
             row.role_name != first.role_name,
