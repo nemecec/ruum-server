@@ -1840,13 +1840,16 @@ pub fn cases() -> Vec<Case> {
             |cx| {
                 let a = cx.a().clone();
                 let w = a.app.to_string();
+                // The buckets of the query below start at `since`, an hour before it, so there is an
+                // edge every 300 s back from now. Both points lie in the middle of one bucket: at
+                // 600 s, on an edge, a second that ended before the query split them (T-285).
                 ingest(
                     &cx,
                     &w_source(&a),
                     Batch {
                         metrics: vec![
-                            metric("http.server.requests", MetricKind::Counter, 2.0, 600),
-                            metric("http.server.requests", MetricKind::Counter, 1.0, 590),
+                            metric("http.server.requests", MetricKind::Counter, 2.0, 455),
+                            metric("http.server.requests", MetricKind::Counter, 1.0, 445),
                         ],
                         ..Default::default()
                     },
