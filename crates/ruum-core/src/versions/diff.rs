@@ -261,8 +261,9 @@ fn too_large_for(p: &dyn DiffPlugin) -> Error {
 pub const MAX_DIFF_BYTES: u64 = 32 * 1024 * 1024;
 /// The bytes of the content that plugins see when they decide if they match.
 pub const HEAD_BYTES: u64 = 4096;
-/// The diffs that this process runs at once. Provisional: two diffs at the limits of the plugins
-/// need about 350 MiB by arithmetic, and the staging pod has 512 MiB.
+/// The diffs that this process runs at once. Provisional: the largest diff at the limits of the
+/// plugins takes 170 MiB (measured, see `super::plugins`) and at most 8 MiB of contents, so two take
+/// about 356 MiB; the staging pod has 512 MiB for everything.
 pub const MAX_DIFFS: usize = 2;
 /// The diffs of one tenant that this process runs at once: fewer than [`MAX_DIFFS`], so one tenant
 /// never holds every slot. Provisional.

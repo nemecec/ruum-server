@@ -23,8 +23,11 @@ pub const MAX_TEXT: usize = 2000;
 const DIFF_DEADLINE: Duration = Duration::from_secs(2);
 
 // The limits below bound the memory and the time of one diff (card FILES-SAFE, FILES-1 and
-// FILES-2). All numbers are provisional: they come from arithmetic on the sizes of the models, not
-// from a measurement. Content over a limit goes to the next plugin of the fallback chain.
+// FILES-2). Content over a limit goes to the next plugin of the fallback chain. The numbers are
+// provisional, but their memory is measured (`tests::the_cost_of_a_diff_at_the_limits`, 2026-12-23,
+// build server, unoptimised build), above the two contents: XML with an attribute on each element
+// 170 MiB, images 130 MiB, JSON objects 104 MiB, XML elements 94 MiB, JSON keys 77 MiB, lines of
+// text 24 MiB. The longest took 4.9 s (images, which have no deadline: their pixels bound them).
 
 /// The most bytes of one version that the text, JSON and XML plugins read. Their models need many
 /// times the bytes of the content.
@@ -1237,5 +1240,92 @@ mod tests {
         let r = ImagePlugin.diff(&header, &header).unwrap();
         assert!(r.truncated);
         assert!(r.changes.is_empty());
+    }
+
+    /// A field of `/proc/self/status`, in MiB (Linux only).
+    #[cfg(target_os = "linux")]
+    fn status_mib(field: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with(field)).unwrap();
+        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kib / 1024
+    }
+
+    /// The measurement behind the limits (card FILES-SAFE): the memory above the two contents and
+    /// the time of one diff at the limits of each plugin. Run it alone, one case per process:
+    /// `DIFF_CASE=xml-attributes cargo test -p ruum-core --lib the_cost_of_a_diff_at_the_limits --
+    /// --ignored --exact --nocapture` (with the whole path of the test).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a measurement; see its documentation"]
+    fn the_cost_of_a_diff_at_the_limits() {
+        let max = MAX_STRUCTURED_BYTES as usize;
+        let pad = |mut s: String, end: &str| {
+            assert!(s.len() + end.len() <= max, "{} bytes", s.len());
+            s.push_str(end);
+            s.into_bytes()
+        };
+        let picture = |shade: u16| {
+            let side = (MAX_PIXELS as f64).sqrt() as u32;
+            let image = image::ImageBuffer::from_fn(side, side, |x, _| {
+                image::Rgba([shade, x as u16, 7, u16::MAX])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba16(image)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let case = std::env::var("DIFF_CASE").unwrap_or_else(|_| "json-objects".into());
+        let make = |v: u32| -> Vec<u8> {
+            match case.as_str() {
+                "json-objects" => {
+                    let one = format!("{{\"a\":{v},\"b\":[1,2,3,4,5,6,7]}},");
+                    pad(format!("[{}", one.repeat(MAX_JSON_OBJECTS - 1)), "0]")
+                }
+                "json-keys" => {
+                    let keys: String = (0..MAX_JSON_VALUES / 2)
+                        .map(|i| format!("\"{i:x}\":{v},"))
+                        .collect();
+                    pad(format!("{{{keys}"), "\"z\":0}")
+                }
+                "xml-elements" => pad(
+                    format!("<r>{}<b v='{v}'/>", "<a/>".repeat(MAX_XML_NODES - 4)),
+                    "</r>",
+                ),
+                "xml-attributes" => pad(
+                    format!(
+                        "<r>{}",
+                        format!("<a b='{v}'/>").repeat(MAX_XML_NODES / 2 - 1)
+                    ),
+                    "</r>",
+                ),
+                "text-lines" => (0..MAX_LINES as u32 / 2 - 1)
+                    .map(|i| format!("{}\n", i.wrapping_mul(7919 + 2 * v) % 99_991))
+                    .collect::<String>()
+                    .into_bytes(),
+                "image" => picture(v as u16),
+                other => panic!("no case {other}"),
+            }
+        };
+        let (old, new) = (make(1), make(2));
+        let plugin: Box<dyn DiffPlugin> = match case.split('-').next().unwrap() {
+            "json" => Box::new(JsonPlugin),
+            "xml" => Box::new(XmlPlugin),
+            "text" => Box::new(TextPlugin),
+            _ => Box::new(ImagePlugin),
+        };
+        // Sets the highest use (`VmHWM`) back to the use now.
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = status_mib("VmRSS");
+        let start = Instant::now();
+        let r = plugin.diff(&old, &new).unwrap();
+        println!(
+            "{case}: {} bytes a side, {} MiB above the contents, {:?}, truncated {}",
+            old.len(),
+            status_mib("VmHWM").saturating_sub(before),
+            start.elapsed(),
+            r.truncated
+        );
     }
 }
