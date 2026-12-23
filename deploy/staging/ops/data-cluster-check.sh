@@ -8,7 +8,8 @@
 #    FAIL within DISK_MARGIN_MB (default 200) of that, NOTE under 1000 MB above it.
 # 2. With DATA_CLUSTER=on: the cluster is Ready, its WAL is archived, the newest base backup is younger
 #    than 26 hours, its disk is less than 80 % full, the pooler runs, ruum-server has the settings, and a
-#    Postgres process has its memory limit. A NOTE while no restore test has passed in 35 days.
+#    Postgres process has its memory limit. A NOTE while no restore test has passed in 35 days, a FAIL
+#    when one left its copy of the customers' data behind (the cluster data-restore, older than 3 hours).
 # Prints PASS, NOTE, FAIL or SKIP lines; exit 1 on a FAIL. No name of a customer's database.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,4 +76,10 @@ tested="${tested//[[:space:]]/}"
 if [[ "$tested" =~ ^[0-9]{4}(-[0-9]{2}){2}T([0-9]{2}:){2}[0-9]{2}Z$ ]] && jq -en --arg t "$tested" 'now - ($t | fromdateiso8601) < 35 * 86400' >/dev/null; then
   pass "data cluster: the restore test passed on $tested"
 else note "data cluster: no restore test passed in the last 35 days (ops/restore-test-data.sh)"; fi
+if ! copy="$(kread kubectl -n ruum-data get cluster data-restore --ignore-not-found -o 'jsonpath={.metadata.creationTimestamp}')"; then
+  bad "data cluster: cannot look for a left data-restore: $(kread_err)"
+elif copy="${copy//[[:space:]]/}"; [[ -n "$copy" ]]; then
+  if jq -en --arg t "$copy" 'now - ($t | fromdateiso8601) < 3 * 3600' >/dev/null 2>&1; then note "data cluster: a restore test runs since $copy"
+  else bad "data cluster: a restore test left its copy of the customers' data (since $copy): kubectl -n ruum-data delete cluster data-restore"; fi
+fi
 finish

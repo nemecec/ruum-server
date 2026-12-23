@@ -133,8 +133,9 @@ CREATE SCHEMA IF NOT EXISTS ruum_pooler;
 REVOKE ALL ON SCHEMA ruum_pooler FROM PUBLIC;
 GRANT USAGE ON SCHEMA ruum_pooler TO ruum_pooler;
 -- Only app roles: the comment is the engine's (TENANT_TAG in crates/ruum-dbengine/src/postgres/
--- app_roles.rs), and only a role with ADMIN on the app role (ruum_dbhost) can write it. The engine
--- replaces it when it drops the role's database, so such a role gets no answer either.
+-- app_roles.rs), and only a role with ADMIN on the app role (ruum_dbhost) can write it. While the engine
+-- drops the role's database the comment names that too; the role is NOLOGIN then. A drop that failed
+-- leaves the mark, and a role that may log in again (rolcanlogin) gets its answer.
 CREATE OR REPLACE FUNCTION ruum_pooler.login(name pg_catalog.text, OUT uname pg_catalog.text, OUT phash pg_catalog.text)
   RETURNS SETOF pg_catalog.record LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT a.rolname::text, a.rolpassword FROM pg_authid a
@@ -143,7 +144,7 @@ CREATE OR REPLACE FUNCTION ruum_pooler.login(name pg_catalog.text, OUT uname pg_
      AND a.rolcanlogin AND NOT a.rolsuper
      AND a.rolvaliduntil > now()
      AND a.rolpassword LIKE 'SCRAM-SHA-256$%'
-     AND shobj_description(a.oid, 'pg_authid') ~ '^ruum: app of [0-9a-f]{16}$'
+     AND shobj_description(a.oid, 'pg_authid') ~ '^ruum: app of [0-9a-f]{16}(, dropped with d_[0-9a-f]{16})?$'
 $$;
 REVOKE ALL ON FUNCTION ruum_pooler.login(pg_catalog.text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ruum_pooler.login(pg_catalog.text) TO ruum_pooler;

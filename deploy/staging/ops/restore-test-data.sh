@@ -9,8 +9,7 @@
 #   1. the marker: the restore holds what was archived last;
 #   2. the databases and roles: the same names, and each role with the same rights to log in;
 #   3. every customer database that may be opened (at most MAX_DATABASES, by random): the same tables with
-#      the same exact row counts and the same digest of up to 5000 rows of each (a customer's write
-#      meanwhile makes a difference: run it again).
+#      the same digest over all their rows (a customer's write meanwhile makes a difference: run it again).
 # Any difference, and any check that could not run, ends with an error. Only a run that passed all writes
 # its time to the ConfigMap ruum-data/restore-test, which status.sh shows.
 #
@@ -30,8 +29,8 @@ MAX_DATABASES="${RESTORE_TEST_MAX_DATABASES:-50}"
 log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'FAIL restore test (data cluster): %s\n' "$*" >&2; exit 1; }
 k() { kubectl -n ruum-data "$@"; }
-# q POD DATABASE SQL: as the superuser over the local socket, with names of pg_catalog only (a customer owns
-# objects in these databases).
+# q POD DATABASE SQL: as the superuser over the local socket, with names of pg_catalog only. Only for the
+# databases postgres and ruum_home: what is in a customer's database is read by `tables` alone.
 q() {
   k exec "$1" -c postgres -- env "PGOPTIONS=-c search_path=pg_catalog,pg_temp -c row_security=off" \
     psql -U postgres -d "$2" -tAXq -v ON_ERROR_STOP=1 -c "$3" </dev/null
@@ -67,17 +66,9 @@ NAMES="select md5(string_agg(n, ',' order by n collate \"C\")) || ' ' || count(*
   select 'd ' || datname || case when datname ~ '^d_' then datallowconn::text else '' end n from pg_database
   union all select 'r ' || rolname || case when rolname ~ '^r_' then concat_ws(' ', '', rolcanlogin, rolconnlimit, rolvaliduntil, md5(rolpassword)) else '' end
     from pg_authid where rolname ~ '^(r_|ruum_)') s"
-# The tables of a database, each with its exact count and a digest of its rows with the lowest hashes. This
-# runs as the superuser over tables of customers, so nothing of theirs may run: a row becomes text through
-# format('%s'), which calls the output functions of the types (only a superuser can make one), never
-# through a cast (the owner of a table can define `CREATE CAST (its table AS text)`). query_to_xml runs a
-# query given as text; format quotes the names.
-TABLES="select coalesce(md5(string_agg(t, ',' order by t collate \"C\")), 'empty') || ' ' || count(*) from (
-  select format('%I.%I', n.nspname, c.relname) || ' ' || (xpath('/row/c/text()', query_to_xml(format(
-    'select coalesce(max(n), 0) || '':'' || coalesce(md5(string_agg(h, '''' order by h)), ''empty'') c from (select md5(format(''%%s'', ruum_row)) h, count(*) over () n from %I.%I ruum_row order by 1 limit 5000) s',
-    n.nspname, c.relname), false, true, '')))[1]::text t
-  from pg_class c join pg_namespace n on n.oid = c.relnamespace
-  where c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_') s"
+# tables POD DATABASE: a digest over all rows of all tables, and the number of tables (ops/table-digest.sh
+# says why it is no query).
+tables() { k exec -i "$1" -c postgres -- bash -s -- "$2" <"$HERE/table-digest.sh"; }
 databases="$(q "$live" postgres "$DATABASES")" || die "cannot list the live databases"
 names_before="$(q "$live" postgres "$NAMES")" || die "cannot read the live roles"
 CHECK_BACKUP_CLUSTER=ruum-data/data bash "$HERE/check-backup.sh" --wal-only || die "the WAL with the marker was not archived"
@@ -115,17 +106,18 @@ if [[ "$names" != "$names_before" ]]; then
 fi
 log "${names#* } databases and roles are the same"
 
-n=0 tables=0
+n=0 total=0
 for db in $databases; do
   [[ "$db" =~ ^d_[0-9a-f]{16}$ ]] || die "a database has an unexpected name"
-  b="$(q "$restored" "$db" "$TABLES")" || die "a restored database cannot be read (number $((n + 1)))"
-  a="$(q "$live" "$db" "$TABLES")" || die "a live database cannot be read (number $((n + 1)))"
+  b="$(tables "$restored" "$db")" || die "a restored database cannot be read (number $((n + 1)))"
+  a="$(tables "$live" "$db")" || die "a live database cannot be read (number $((n + 1)))"
+  [[ "$a" =~ ^[0-9a-f]{64}\ [0-9]+$ ]] || die "no digest of database number $((n + 1))"
   [[ "$a" == "$b" ]] || die "the tables of database number $((n + 1)) differ (${a#* } live, ${b#* } restored); when a customer wrote meanwhile, run it again"
-  n=$((n + 1)) tables=$((tables + ${a#* }))
+  n=$((n + 1)) total=$((total + ${a#* }))
 done
-log "$n customer databases with $tables tables have the same rows"
+log "$n customer databases with $total tables have the same rows"
 [[ $n -gt 0 ]] || die "no customer database to compare: the test proves nothing yet (make one first, README \"The data cluster\")"
 
 k create configmap restore-test --from-literal="passed=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --from-literal="generation=$gen" --dry-run=client -o yaml |
   k apply -f - >/dev/null || die "every check passed, but the result could not be recorded (ruum-data/restore-test)"
-echo "restore test (data cluster): passed (marker, databases and roles, $tables tables of $n databases)"
+echo "restore test (data cluster): passed (marker, databases and roles, $total tables of $n databases)"

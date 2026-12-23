@@ -2895,7 +2895,8 @@ async fn drop_live(engine: &PostgresEngine, state: &DbState) -> Result<(), Engin
     let apps = app_roles::names(engine, &state.name).await?;
     app_roles::refuse_logins(engine, &apps).await?;
     // The step 2 roles too (backlog D5-13): another database's owner can name them in a grant.
-    app_roles::mark_for_drop(engine, &state.name, &apps, &state.meta.roles).await?;
+    let tenant = state.meta.tenant_id;
+    app_roles::mark_for_drop(engine, &state.name, tenant, &apps, &state.meta.roles).await?;
     let guard = drain(engine, state).await?;
     state.dropped.store(true, Ordering::SeqCst);
     engine.forget(&state.name);

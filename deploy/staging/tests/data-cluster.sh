@@ -41,7 +41,8 @@ limit="$(sed -n 's/^ *app_connection_limit: \([0-9]*\),$/\1/p' "$ROOT/crates/ruu
 ini="$STG/charts/platform/files/pgbouncer.ini"
 [[ -n "$limit" ]] && grep -qxF "default_pool_size = $limit" "$ini" && grep -qxF "max_user_connections = $limit" "$ini" && ok "a pool has as many connections as an app role may have ($limit)" || bad "the pool size differs from app_connection_limit ($limit)"
 tag="$(sed -n 's/^const TENANT_TAG: &str = "\(.*\)";$/\1/p' "$ROOT/crates/ruum-dbengine/src/postgres/app_roles.rs")"
-[[ -n "$tag" ]] && grep -qF "'^${tag}[0-9a-f]{16}\$'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the pooler's login function knows app roles by the engine's comment" || bad "TENANT_TAG of the engine and 10-ruum-data.sh differ"
+dropped="$(sed -n 's/^const APP_DROPPED_WITH: &str = "\(.*\)";$/\1/p' "$ROOT/crates/ruum-dbengine/src/postgres/app_roles.rs")"
+[[ -n "$tag" && -n "$dropped" ]] && grep -qF "'^${tag}[0-9a-f]{16}(${dropped}d_[0-9a-f]{16})?\$'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the pooler's login function knows app roles by the engine's comment" || bad "TENANT_TAG or APP_DROPPED_WITH of the engine and 10-ruum-data.sh differ"
 mark="$(sed -n 's/^pub(crate) const RESTORE_POINT: &str = "\(.*\)";$/\1/p' "$ROOT/crates/ruum-dbengine/src/postgres/copy.rs")"
 [[ -n "$mark" ]] && grep -qF "IS '$mark'" "$ROOT/deploy/dev/postgres-data/initdb/10-ruum-data.sh" && ok "the set-up marks older restore points as the engine does" || bad "RESTORE_POINT of the engine and 10-ruum-data.sh differ"
 # Every setting that apply-data.sh gives ruum-server is one that the server reads.
@@ -201,6 +202,7 @@ case "$all" in
   *"get nodes -o"*) printf 'n1\n' ;;
   *stats/summary*) echo "{\"node\":{\"fs\":{\"availableBytes\":${NODE_FREE:-5000000000},\"capacityBytes\":14965000000}}}" ;;
   *"get cluster data -o json") echo "{\"status\":{\"currentPrimary\":\"data-1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"${READY:-True}\"},{\"type\":\"ContinuousArchiving\",\"status\":\"${ARCH:-True}\"}]}}" ;;
+  *"get cluster data-restore"*) printf '%s' "${RESTORING:-}" ;;
   *"get cluster data"*) printf data-1 ;;
   *"get backups"*) echo "{\"items\":[{\"spec\":{\"cluster\":{\"name\":\"${BACKUP_OF:-data}\"}},\"status\":{\"phase\":\"completed\",\"stoppedAt\":\"${BACKUP_AT:-$(now)}\"}}]}" ;;
   *"df -P"*) printf '%s /dev/sdb1\n%s\n' "${USED:-12}" "${LIMIT-134217728}" ;;
@@ -227,10 +229,11 @@ chmod +x "$TMP/bin/kubectl"
 run() { local s="$1"; shift; local e=(); while [[ "${1:-}" == *=* && "${1:-}" != --* ]]; do e+=("$1"); shift; done; OUT="$(env PATH="$TMP/bin:$PATH" KUBECONFIG=/none KUBE_READ_TRIES=1 KUBE_READ_PAUSE=0 ${e[@]+"${e[@]}"} bash "$STG/ops/$s" "$@" 2>&1)"; RC=$?; }
 run data-cluster-check.sh DATA_CLUSTER=on
 [[ $RC == 0 ]] && ! grep -qE 'FAIL|NOTE' <<<"$OUT" && ok "the check of a healthy cluster passes" || bad "the check of a healthy cluster: $OUT"
-for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "DATA_CLUSTER=maybe"; do
+for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "RESTORING=2026-01-01T00:00:00Z" "RESTORING=x" "DATA_CLUSTER=maybe"; do
   run data-cluster-check.sh DATA_CLUSTER=on "$v"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the check fails with $v" || bad "the check passes with $v: $OUT"
 done
+run data-cluster-check.sh DATA_CLUSTER=on "RESTORING=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; [[ $RC == 0 ]] && has "NOTE data cluster: a restore test runs" "a restore test that runs is a NOTE"
 run data-cluster-check.sh DATA_CLUSTER=on TESTED=; [[ $RC == 0 ]] && has "NOTE data cluster: no restore test" "no restore test is a NOTE"
 run data-cluster-check.sh DATA_CLUSTER=off NODE_FREE=3000000000; [[ $RC == 0 ]] && has "NOTE disk of n1" "the disks of the nodes are checked with the switch off too (O-85)"
 APP=0190f0f0-0000-7000-8000-000000000002
@@ -269,9 +272,11 @@ cap 960Mi; [[ $RC == 0 ]] && has "without a: 2048 MiB to place, 2048 MiB on the 
 cap 961Mi; [[ $RC == 1 ]] && has "DOES NOT FIT" "one MiB more does not fit" || bad "check-capacity passes: $OUT"
 cap 1x; [[ $RC != 0 ]] && ok "an unreadable quantity stops the check" || bad "check-capacity passes with an odd quantity"
 
-# The superuser of the restore test never runs code of a customer: no cast of a row, no public on the path.
+# The restore test reads what is in a customer's database through ops/table-digest.sh only; that this runs
+# nothing of the customer is tested with a hostile database on a real Postgres in scripts/pooler_check.sh.
 rt="$STG/ops/restore-test-data.sh"
-grep -qF "format(''%%s'', ruum_row)" "$rt" && ! grep -qE 'ruum_row::|x::text' "$rt" && grep -qF 'search_path=pg_catalog,pg_temp' "$rt" && ok "the restore test turns rows into text without a cast" || bad "the restore test may run a cast of a customer"
+[[ "$(grep -cE '\(tables "\$(live|restored)" "\$db"\)' "$rt")" == 2 ]] && ! grep -qE 'q "\$[a-z]+" "?\$db' "$rt" && ok "the restore test reads customers' databases through table-digest.sh only" || bad "the restore test queries a customer's database"
+bash "$STG/ops/table-digest.sh" postgres >/dev/null 2>&1; [[ $? == 64 ]] && ok "table-digest.sh takes the name of a customer's database only" || bad "table-digest.sh takes any database"
 
 [[ $failed == 0 ]] && echo "data cluster: all passed"
 exit "$failed"

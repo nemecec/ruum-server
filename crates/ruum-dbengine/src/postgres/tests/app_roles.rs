@@ -1502,6 +1502,7 @@ async fn a_mark_on_a_live_database_takes_nothing() {
     crate::postgres::app_roles::mark_for_drop(
         &engine,
         &name,
+        f.db().tenant_id,
         std::slice::from_ref(&role.role_name),
         &[],
     )
@@ -1523,6 +1524,55 @@ async fn a_mark_on_a_live_database_takes_nothing() {
     .expect("the role works");
     assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
     close(s).await;
+}
+
+/// Card DATA-STG: a drop that fails leaves the app roles in their tenant's share and known to the
+/// pooler, so after a restore from the trash they work again on staging too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_drop_keeps_the_tenant_of_the_app_roles() {
+    let limit = |c: &mut PostgresConfig| c.app_tenant_share = Some(c.app_connection_limit);
+    let Some(engine) = engine_with(limit).await else {
+        return;
+    };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    // Postgres refuses to drop a template database.
+    let template = |on: bool| {
+        format!(
+            "ALTER DATABASE {} IS_TEMPLATE {on}",
+            lens::ident(&f.db().engine_name)
+        )
+    };
+    let mut admin = engine.admin().await.unwrap();
+    ok(&mut admin, &template(true)).await;
+    drop(admin);
+    let failed = engine.drop_database(f.db()).await;
+    let mut admin = engine.admin().await.unwrap();
+    ok(&mut admin, &template(false)).await;
+    failed.expect_err("a template database is not dropped");
+    engine.resume_app_access(f.db()).await.unwrap();
+    // The pooler's own condition (ruum_pooler.login() of the set-up script).
+    let setup = include_str!("../../../../../deploy/dev/postgres-data/initdb/10-ruum-data.sh");
+    let (_, rest) = setup
+        .split_once("AND shobj_description(a.oid, 'pg_authid') ~ ")
+        .expect("the condition of ruum_pooler.login()");
+    let pattern = rest.lines().next().unwrap();
+    let known = format!(
+        "SELECT (rolcanlogin AND shobj_description(oid, 'pg_authid') ~ {pattern})::text \
+           FROM pg_roles WHERE rolname = '{}'",
+        role.role_name
+    );
+    assert_eq!(psql(&mut admin, &known).await.unwrap(), "true");
+    drop(admin);
+    // Its connections still count: the share is one role.
+    assert!(matches!(
+        engine
+            .create_app_role(f.db(), RoleKind::AppRead, Uuid::now_v7())
+            .await,
+        Err(EngineError::PermissionDenied(m)) if m == "app_connection_budget"
+    ));
+    engine.drop_database(f.db()).await.expect("the next drop");
+    assert_eq!(role_count(&engine, &role.role_name).await, "0");
 }
 
 /// A database in the trash (review D-5, 3 and 4): every app role is suspended and its

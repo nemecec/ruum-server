@@ -99,9 +99,15 @@ const BUDGET_LOCK: i64 = 0x5275_756d_4435; // "RuumD5"
 /// back after the strip (2BP01: another database's owner granted the role a right again).
 pub(crate) const DROP_ATTEMPTS: usize = 5;
 
-/// The comment on an app role whose database `drop_database` drops: this text and the name of
-/// the database. It is in the shared catalog, so it outlives the database and its meta data.
+/// The comment on a role whose database `drop_database` drops: this text and the name of the
+/// database. It is in the shared catalog, so it outlives the database and its meta data. On an app
+/// role the [`tenant_tag`] stays in front ([`APP_DROPPED_WITH`]).
 const DROPPED_WITH: &str = "ruum: dropped with ";
+
+/// After the [`tenant_tag`] in the comment on an app role that a `drop_database` marked, before the
+/// name of the database. The tag stays, because the database can live on (a drop that failed, then
+/// a restore from the trash): the pooler's login and the tenant's share both go by the tag.
+const APP_DROPPED_WITH: &str = ", dropped with ";
 
 /// After the name of the database in the comment on one of its step 2 roles (backlog D5-13), so
 /// the app roles go first.
@@ -231,12 +237,13 @@ pub(crate) fn tenant_tag(tenant: Uuid) -> String {
     format!("{TENANT_TAG}{}", &hex[..16])
 }
 
-/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`]).
+/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`], also
+/// with the mark of a drop behind it).
 async fn tenant_used(conn: &mut PgConnection, tag: &str) -> Result<i64, EngineError> {
     let row = sqlx::query(
         "select coalesce(sum(rolconnlimit), 0)::int8 from pg_catalog.pg_roles
           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
-            and pg_catalog.shobj_description(oid, 'pg_authid') = $1",
+            and pg_catalog.split_part(pg_catalog.shobj_description(oid, 'pg_authid'), ',', 1) = $1",
     )
     .persistent(false)
     .bind(tag)
@@ -1425,21 +1432,24 @@ async fn before_drop_hook(engine: &PostgresEngine) -> Result<(), EngineError> {
 /// mark stays when the drop fails: it does nothing while the database exists, and taking it off
 /// could erase the mark of another process's try that dropped the database. `platform` holds the
 /// step 2 roles of the database: another database's owner can name them in a grant too (backlog
-/// D5-13), so they go the same way.
+/// D5-13), so they go the same way. An app role keeps the tag of `tenant` in front of the mark.
 pub(crate) async fn mark_for_drop(
     engine: &PostgresEngine,
     database: &str,
+    tenant: Uuid,
     names: &[String],
     platform: &[EngineRole],
 ) -> Result<(), EngineError> {
     let mut sql = String::new();
+    let app = format!("{}{APP_DROPPED_WITH}{database}", tenant_tag(tenant));
+    let step_2 = format!("{DROPPED_WITH}{database}{PLATFORM_ROLE}");
     let marks = names
         .iter()
-        .map(|n| (n, ""))
-        .chain(platform.iter().map(|r| (&r.role_name, PLATFORM_ROLE)));
-    for (name, kind) in marks {
+        .map(|n| (n, &app))
+        .chain(platform.iter().map(|r| (&r.role_name, &step_2)));
+    for (name, text) in marks {
         if can_login(engine, name).await?.is_some() {
-            let text = literal(&format!("{DROPPED_WITH}{database}{kind}"));
+            let text = literal(text);
             sql.push_str(&format!("comment on role {} is {text};\n", ident(name)));
         }
     }
@@ -1488,16 +1498,20 @@ pub(crate) async fn drop_marked(
 ) -> Result<(), EngineError> {
     let mut admin = engine.admin().await?;
     let names: Vec<String> = sqlx::query(
-        "select r.rolname::text from pg_catalog.pg_roles r
+        "select r.rolname::text
+           from pg_catalog.pg_roles r,
+                lateral (select pg_catalog.shobj_description(r.oid, 'pg_authid') as text) c
           where r.rolname ~ '^r_[0-9a-f]{16}$'
-            and pg_catalog.shobj_description(r.oid, 'pg_authid') in ($1, $1 || $3)
+            and (c.text in ($1, $1 || $3) or c.text ~ '^ruum: app of [0-9a-f]{16}, '
+                 and pg_catalog.substr(c.text, 30) = $4)
             and not exists (select 1 from pg_catalog.pg_database where datname = $2)
-          order by pg_catalog.shobj_description(r.oid, 'pg_authid') = $1 desc, 1",
+          order by c.text = $1 || $3, 1",
     )
     .persistent(false)
     .bind(format!("{DROPPED_WITH}{database}"))
     .bind(database)
     .bind(PLATFORM_ROLE)
+    .bind(format!("{APP_DROPPED_WITH}{database}"))
     .fetch_all(&mut *admin)
     .await
     .map_err(|e| internal("read the marked app roles of a dropped database", e))?

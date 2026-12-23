@@ -2,7 +2,8 @@
 # Checks the way of an app to its database on staging (card DATA-STG), without a cluster: the staging
 # image of the data cluster (deploy/images/ruum-postgres-data.Dockerfile), its set-up script
 # (deploy/dev/postgres-data/initdb/10-ruum-data.sh), its pg_hba.conf and the pooler with the files that
-# charts/platform mounts, in two containers on a network of their own. Needs docker and openssl.
+# charts/platform mounts, in two containers on a network of their own; and the reader of the monthly restore
+# test (deploy/staging/ops/table-digest.sh) on a hostile database. Needs docker and openssl.
 #
 #   scripts/pooler_check.sh            the checks
 #   scripts/pooler_check.sh --memory   also measures how many sessions at their memory limit the
@@ -127,6 +128,12 @@ yes "a role logs in before it is suspended" 1 "$(app "$OFF" "$DB" -c 'select 1')
 dbhost -d postgres -c "alter role $OFF nologin"
 no "a suspended role gets no open connection of the pool" 'authentication failed|no such user' "$(app "$OFF" "$DB" -c 'select 1')"
 
+# A drop of the database that failed leaves its mark on the role (mark_for_drop in app_roles.rs).
+dbhost -d postgres -c "alter role $OFF login" -c "comment on role $OFF is 'ruum: app of 0123456789abcdef, dropped with $DB'"
+yes "a role logs in again after a drop of its database that failed" 1 "$(app "$OFF" "$DB" -c 'select 1')"
+dbhost -d postgres -c "comment on role $OFF is 'ruum: dropped with $DB (platform)'"
+no "a marked platform role never logs in at the pooler" 'authentication failed|no such user' "$(app "$OFF" "$DB" -c 'select 1')"
+
 # Nothing of one client reaches the next one on the same server connection.
 su -d "$DB" -c "grant temporary on database $DB to $APP" >/dev/null
 one="$(app "$APP" "$DB" -c "set work_mem = '7MB'" -c 'create temporary table left_over (i int)' -c 'select pg_backend_pid()')"
@@ -169,6 +176,54 @@ yes "the test app's isolation: nothing but the open network of this check" "Post
 yes "and it tried everything" 10 "$(grep -oE '"(refused|OPEN)"' <<<"$out" | grep -c .)"
 yes "the test app's query over the memory limit" '{"query":"refused"}' "$(ask GET /memory)"
 yes "the test app deletes its rows" '{"rows":0,"pseudonyms":0,"clear":0,"sslmode":"verify-full","ca":true}' "$(ask POST /delete)"
+
+# The reader of the monthly restore test, as the superuser on a database whose owner is hostile: whatever of
+# the owner runs as a superuser leaves a row in the table `ran`.
+HOSTILE=d_00000000000000dd
+su -d postgres -c "create role hostile" -c "create database $HOSTILE owner hostile" || fail "the hostile database"
+su -d "$HOSTILE" >/dev/null <<'SQL' || fail "the hostile database"
+set role hostile;
+create schema h;
+create table h.ran (who text);
+create function h.note(what text) returns void language plpgsql volatile as $f$
+begin
+  if (select rolsuper from pg_catalog.pg_roles where rolname = current_user) then insert into h.ran values (what); end if;
+end $f$;
+create function h.fixed(i int) returns int language plpgsql immutable as $f$ begin perform h.note('index'); return i; end $f$;
+create function h.seen(i int) returns bool language plpgsql volatile as $f$ begin perform h.note('policy'); return true; end $f$;
+create table h.people (id int, "ruum_row" text);
+insert into h.people select g, 'row ' || g from generate_series(1, 6000) g;
+create index on h.people ((id + h.fixed(1)));
+create table h.guarded (id int); insert into h.guarded values (1);
+alter table h.guarded enable row level security; alter table h.guarded force row level security;
+create policy p on h.guarded using (h.seen(id));
+create table h.casted (id int); insert into h.casted values (1);
+create function h.as_text(h.casted) returns text language plpgsql as $f$ begin perform h.note('cast'); return ''; end $f$;
+create cast (h.casted as text) with function h.as_text(h.casted);
+create table h.parts (id int) partition by range (id); create table h.part_1 partition of h.parts for values from (0) to (9);
+insert into h.parts values (1);
+create table h."odd ""name"";
+\! touch /tmp/ran; select :x" (id int); insert into h."odd ""name"";
+\! touch /tmp/ran; select :x" values (1);
+create view h.looks as select h.seen(1);
+truncate h.ran;
+SQL
+digest() { docker exec -i -e PGHOST=/tmp "$id-pg" bash -s -- "$HOSTILE" <"$ROOT/deploy/staging/ops/table-digest.sh" 2>&1; }
+one="$(digest)"
+grep -qE '^[0-9a-f]{64} 6$' <<<"$one" && pass "the restore test's reader takes the six tables of a hostile database" || fail "the restore test's reader: $(cut -c1-200 <<<"$one")"
+yes "and nothing of its owner ran as the superuser" 0 "$(su -d "$HOSTILE" -c 'select count(*) from h.ran')"
+docker exec "$id-pg" test ! -e /tmp/ran && pass "the name of a table is no command" || fail "the name of a table ran as a command"
+yes "the same rows have the same digest" "$one" "$(digest)"
+# One row beyond the first 5000, in a column with the name that once hid the others.
+su -d "$HOSTILE" -c "set role hostile" -c "update h.people set id = -1 where id = 5999" >/dev/null
+[[ "$(digest)" != "$one" ]] && pass "one changed row changes the digest" || fail "a changed row does not change the digest"
+# A view in the place of a table, as when the owner swaps them after the list was read. COPY refuses it.
+no "a COPY of a view is refused" 'cannot copy from view' "$(su -d "$HOSTILE" -c 'copy h.looks to stdout' 2>&1)"
+yes "and does not run it" 0 "$(su -d "$HOSTILE" -c 'select count(*) from h.ran')"
+# The proof that the traps work: only planning a query as the superuser springs the one of the index.
+su -d "$HOSTILE" -c 'explain select * from h.people' >/dev/null
+[[ "$(su -d "$HOSTILE" -c "select count(*) > 0 from h.ran where who = 'index'")" == t ]] && pass "the trap of the hostile database works (a planned query springs it)" || fail "the trap does not work, so the checks above prove nothing"
+docker exec -i -e PGHOST=/tmp "$id-pg" bash -s -- d_00000000000000ee <"$ROOT/deploy/staging/ops/table-digest.sh" >/dev/null 2>&1 && fail "the reader passes without a database" || pass "the reader fails when it cannot read"
 
 if [[ "${1:-}" == --memory ]]; then
   echo "== sessions at their memory limit in a container of $MEMORY"
