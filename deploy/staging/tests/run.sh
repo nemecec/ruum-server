@@ -1548,6 +1548,10 @@ YAML
   expect 0 "render charts/ruum with egress.control false" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set egress.control=false
   grep -qF 'egressControl: "off"' "$TMP/out" && ! grep -qE 'RUUM_KUBE_EGRESS_CONTROL|ruum-egress-control|ruum-egress-client|tls://' "$TMP/out" && grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/out" &&
     ok "egress.control false turns the internet of apps and builds off on both sides" || bad "egress.control false leaves a part of the control port"
+  # A rollback to a server from before the card renders with this chart (integration of run 44).
+  expect 0 "render charts/ruum for a server from before the TLS control port" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set server.egressControlTls=false
+  grep -qF 'egressControl: "off"' "$TMP/out" && ! grep -qE 'RUUM_KUBE_EGRESS_CONTROL|ruum-egress-control|ruum-egress-client|tls://' "$TMP/out" && grep -qF 'value: "unix:/run/ruum-egress/control.sock"' "$TMP/out" &&
+    ok "a server from before card EGRESS-1 gets no setting that it refuses" || bad "a rollback past card EGRESS-1 gives the old server the settings of the TLS control port"
   # The apps domain: the server and the gateway agree; the apps site goes to the gateway only.
   sd="$(doc_of "$TMP/ruum-apps.yaml" Deployment ruum-server | grep -oE 'name: RUUM_APPS_DOMAIN, value: "[^"]*"' | head -1)"
   gd="$(grep -oE 'name: RUUM_APPS_DOMAIN, value: "[^"]*"' "$TMP/gw.yaml" | head -1)"
@@ -3279,6 +3283,7 @@ bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
 # Card EGRESS-1: the internet of apps and builds (ops/egress-check.sh).
 echo "== internet check (card EGRESS-1)"
 bash "$HERE/egress-check.sh" || bad "egress-check: tests/egress-check.sh failed (above)"
+bash "$HERE/egress-off.sh" || bad "egress-off: tests/egress-off.sh failed (above)"
 
 # Card REL-1: the release script (release.sh).
 echo "== release script (card REL-1)"
@@ -3765,7 +3770,22 @@ rbrun "$H2" 0 0 0 1 new-rt before-rt
 rbrun "$H2" 0 0 0 0 down-rt new-rt && r1=0 || r1=1
 [[ "$r1" == 1 ]] && ! grep -q 'helm upgrade' "$rb/calls" &&
   ok "a registry error while reading the runtime API's label stops before step 3a" || bad "a registry error in step 3 ($r1): $(rbcalls)"
-grep -qxF 'LABEL space.ruum.peer-tenant-listener="8496"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'server: { peerTenantAlsoInternal: $peer }' "$dc" &&
+# The label of the server image decides whether the chart gives it the TLS control port of the egress
+# proxies (integration of run 44), in every values file.
+awk '/^egress_control_tls\(\) \{/ {on=1} on {print} on && /^}/ {exit}' "$dc" >"$rb/egress.sh"
+awk '/^values\(\) \{/ {on=1} on {print} on && /^}/ {exit}' "$dc" >>"$rb/egress.sh"
+egl() { # egl <image>: the server values of deploy-chart.sh for this image
+  bash -c 'set -euo pipefail; die() { echo "DIE $*" >&2; exit 1; }
+    ghcr_label() { [[ "$2" == space.ruum.egress-control ]] || return 1; case "$1" in down) return 1 ;; before) : ;; odd) echo 1 ;; *) echo tls ;; esac; }
+    source "$2"; server="$1" edge=e gateway=g egress=x supervisor=s commit=c previous_value=p acme="" acme_email="" peer_compat=false
+    egress_tls="$(egress_control_tls "$server")" || exit 1
+    values "$3" rt; jq -c .server "$3"' _ "$1" "$rb/egress.sh" "$rb/egress-values.json" 2>&1
+}
+[[ "$(egl now)" == '{"peerTenantAlsoInternal":false,"egressControlTls":true}' && "$(egl before)" == '{"peerTenantAlsoInternal":false,"egressControlTls":false}' ]] &&
+  [[ "$(egl down)" == *"cannot read the labels"* && "$(egl odd)" == *"an odd space.ruum.egress-control label"* ]] &&
+  grep -qxF 'LABEL space.ruum.egress-control="tls"' "$ROOT/deploy/images/ruum-server.Dockerfile" && grep -qxF 'egress_tls="$(egress_control_tls "$server")" || exit 1' "$dc" &&
+  ok "a release gives the TLS control port only to a server image that says it knows it" || bad "the egress control label: now $(egl now), before $(egl before), down $(egl down), odd $(egl odd)"
+grep -qxF 'LABEL space.ruum.peer-tenant-listener="8496"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" && grep -qF 'server: { peerTenantAlsoInternal: $peer, egressControlTls: $egresstls }' "$dc" &&
   ok "the ruum-gateway image names the peer/tenant listener, and every release sets server.peerTenantAlsoInternal" || bad "the label or the value of the peer/tenant listener is missing"
 # The runtime API's memory limit covers the call bodies the internal gateway may hold (Kimi
 # review of RT-DEPLOY, 6): HELD_BYTES_GLOBAL plus at least 128 MiB for the process.

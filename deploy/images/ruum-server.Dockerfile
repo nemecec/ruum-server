@@ -21,6 +21,10 @@ COPY migrations /app/migrations
 ENV RUUM_MIGRATIONS_DIR=/app/migrations RUUM_BIND=0.0.0.0:8491 RUUM_DAV_BIND=0.0.0.0:8492
 COPY gallery /app/gallery
 ENV RUUM_GALLERY_DIR=/app/gallery
+# This server registers apps and builds at the egress proxies' TLS control port (card EGRESS-1). The
+# chart is always the one of the deploy controller, so on a rollback ops/deploy-chart.sh reads this
+# label: an image without it refuses the settings of that port and would not start.
+LABEL space.ruum.egress-control="tls"
 USER 65532:65532
 EXPOSE 8491 8492 8493
 ENTRYPOINT ["/app/ruum-server"]

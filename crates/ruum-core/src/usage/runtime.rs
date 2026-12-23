@@ -16,7 +16,7 @@ use crate::ids::NodeId;
 use crate::runtime::{InstanceId, RuntimeUsage, RuntimeUsageSink, WorkloadIdentity};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;

@@ -1427,11 +1427,10 @@ registers each pod at the proxy's control port (3129), over TLS with a certifica
    FAIL there fails the release.
 3. The person, once: deploy the folder `testapps/node22-egress` as a public app, publish it, and put
    its host into `secrets.env` as `STG_SMOKE_EGRESS_HOST=<app>.<space>.apps.staging.ruumapps.net`. The app
-   needs an npm dependency, so it can be built only when the internet is on. **So the first release
-   with the internet on fails in its step 9** ("the internet is on, but no app with a dependency and
-   an allow list proves it"): the deploy itself is through. The person does this step, then run
-   `release.sh` again. No release with the internet on passes without this app. If the person has
-   no time now, release with `egress.control: false` in `charts/ruum/values.yaml`.
+   needs an npm dependency, so it can be built only when the internet is on, which is after the first
+   release. Until the setting is there, the check prints `SKIP egress: NOT TESTED ...`, the release
+   goes on with a loud `WARNING`, and everything else of the check must pass. Once it is there, a
+   failure of the app fails the release. Run `status.sh --checks` right after setting it.
 4. Apps that already run keep running without internet until their next start: their process has no
    credential. Publish an app again, or wait until it scales to zero, to give it one. This is true
    for the smoke app too (`STG_SMOKE_NODE22_HOST`): do not visit it in the 15 minutes before the deploy.
@@ -1450,28 +1449,29 @@ internet on and the running server has not. The check build needs room for a sma
 
 **Turn it off at once** (an egress abuse, a fault of the proxy):
 
-1. `deploy/staging/tool.sh kubectl -n ruum set env deployment/ruum-server RUUM_KUBE_EGRESS_CONTROL-
-   RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE- RUUM_KUBE_EGRESS_CONTROL_CA_FILE-
-   RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE-` and wait for `rollout status deployment/ruum-server`: no
-   server registers a pod any more. Apps still start and answer, without internet.
-2. `deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-egress`: the proxy forgets
-   every registration and closes every tunnel. (Without this step the registrations end within 4
-   minutes.) To cut everything before step 1 is through, scale `ruum-egress` to 0 first; but until
-   step 1 is done no app starts then, because a start waits for its registration.
-3. Set `egress.control: false` in `charts/ruum/values.yaml` on main: the next deploy turns it on again
-   without that, and `status.sh --checks` fails until the chart and the cluster agree.
+1. `deploy/staging/tool.sh bash deploy/staging/ops/egress-off.sh`. It stops the proxy (every tunnel
+   closes within seconds), takes the four settings `RUUM_KUBE_EGRESS_CONTROL*` from ruum-server and
+   waits for its rollout, and starts the proxy again, which then knows no pod. Between the first and
+   the second step an app that starts has to wait; after it apps start and answer, without internet. If it
+   stops half-way it says what holds; run it again.
+2. Set `egress.control: false` in `charts/ruum/values.yaml` on main: the next deploy turns it on again
+   without that, and `status.sh --checks` fails until the chart and the cluster agree. To turn the
+   internet on again, deploy with `egress.control: true`.
 
 While it is off, a deploy with `egress.allow` is refused (`runtime_not_ready`), and builds with
 dependencies fail. A rollback of an app to a deployment with `egress.allow` is refused too. A sleeping
 app with a list still wakes.
 
-**A rollback to a release from before this card**: that release does not know the allow list of a
+**A rollback to a release from before this card**: the chart is always the deploy controller's, and the
+server of such a release does not start with the settings of the control port. So `ops/deploy-chart.sh` reads
+the label `space.ruum.egress-control` of the server image and leaves the settings out
+(`server.egressControlTls`); the check then says that the internet is off. That release does not know the allow list of a
 running app, so it ends the runs of apps with `egress.allow` (they never get more than their list).
 They need a new publish after the next release. Other apps are not affected; they lose the internet.
 
 **New certificates** (they are valid for 10 years; a leaked key): delete the three `STG_EGRESS_CONTROL_*`
-lines with a certificate from `secrets.env`, run `secrets-init.sh` and `secrets-push.sh platform`, then
-`deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-egress deployment/ruum-server`.
+lines with a certificate from `secrets.env`, run `secrets-init.sh` and `secrets-push.sh platform`. The
+platform step restarts ruum-server and ruum-egress by itself, because their Secrets changed (card OPS-9).
 Between the two, apps that start wait; running apps keep their internet for up to 4 minutes.
 
 ## Recreate

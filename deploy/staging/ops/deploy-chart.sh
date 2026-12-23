@@ -153,6 +153,21 @@ if [[ -n "$gateway" ]]; then
   fi
 fi
 
+# The control port of the egress proxies (card EGRESS-1): a server from before that card does not
+# start with its settings (and has the internet of apps off), so the chart leaves them out for it.
+# egress_control_tls <server image>: "true" or "false", from the image's label.
+egress_control_tls() {
+  local label
+  label="$(ghcr_label "$1" space.ruum.egress-control)" || die "cannot read the labels of $1 (a registry or network error); not deploying"
+  case "$label" in
+    tls) echo true ;;
+    "") echo false ;;
+    *) die "$1 has an odd space.ruum.egress-control label; not deploying" ;;
+  esac
+}
+egress_tls="$(egress_control_tls "$server")" || exit 1
+[[ "$egress_tls" == true ]] || echo "==> $server is from before card EGRESS-1: apps and builds have no internet with it" >&2
+
 # The sandbox supervisor of the same commit (backlog I620-1), by digest, for
 # runtime.supervisorImage. Missing (a commit from before I620-1, or the package is private):
 # empty, and the chart then refuses runtime.kubernetes (the driver stays off).
@@ -281,11 +296,12 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step;
 # image> [<step>]: the runtime API's image is a step of its own (below). deployStep marks the
 # revision of a step 3a (a half-changed pair, never a target of restore_revision); a full
 # release sets it empty (--reset-then-reuse-values would keep it otherwise). The chart reads no
-# such value. peer_compat (below) goes in every values file, so no release keeps an old true.
+# such value. peer_compat (below) and egress_tls (above) go in every values file, so no release
+# keeps the value of the one before.
 peer_compat=false
 values() {
-  jq -n --argjson peer "$peer_compat" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer } }
+  jq -n --argjson peer "$peer_compat" --argjson egresstls "$egress_tls" --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step, server: { peerTenantAlsoInternal: $peer, egressControlTls: $egresstls } }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }

@@ -222,7 +222,7 @@ spec:
             # driver's read-back refuses a pod with any other (review of I6-20).
             - { name: RUUM_KUBE_RUNTIME_CLASS_OVERHEAD, value: "cpu=50m,memory=64Mi" }
             - { name: RUUM_KUBE_EGRESS_PROXY, value: "ruum-egress.ruum.svc.cluster.local:3128" }
-            {{- if .Values.egress.control }}
+            {{- if and .Values.egress.control .Values.server.egressControlTls }}
             # The control port of the egress proxies (card EGRESS-1): the driver and the builder
             # register each pod there, over TLS with a certificate on both sides (Secret
             # ruum-egress-client). Without these four settings no pod reaches the internet.
@@ -334,7 +334,7 @@ spec:
             {{- if $kube }}
             - { name: kube-api, mountPath: /var/run/secrets/ruum-kube, readOnly: true }
             - { name: record-key, mountPath: /var/run/secrets/ruum-runtime, readOnly: true }
-            {{- if .Values.egress.control }}
+            {{- if and .Values.egress.control .Values.server.egressControlTls }}
             - { name: egress-client, mountPath: /var/run/secrets/ruum-egress, readOnly: true }
             {{- end }}
             {{- end }}
@@ -374,7 +374,7 @@ spec:
         # The record key (backlog S-89): only the server pods hold it; ruum-apps has no right in ruum.
         - name: record-key
           secret: { secretName: ruum-runtime-record-key, items: [{ key: record-key, path: record-key }], defaultMode: 0440 }
-        {{- if .Values.egress.control }}
+        {{- if and .Values.egress.control .Values.server.egressControlTls }}
         # The server's certificate and key for the egress control port, the authority of the
         # proxies' certificate and the control token: only the server pods hold the key. No
         # `optional`: without the Secret the pod does not start (the platform step makes it).
@@ -485,5 +485,5 @@ data:
   # its first step (the new core next to the live runtime API).
   # Whether this release has the internet of apps and builds on (egress.control, card EGRESS-1):
   # ops/egress-check.sh holds the running parts to it.
-  egressControl: {{ ternary "on" "off" (and $kube .Values.egress.control | default false) | quote }}
+  egressControl: {{ ternary "on" "off" (and $kube .Values.egress.control .Values.server.egressControlTls | default false) | quote }}
   runtimeApi: {{ ternary .Values.images.runtimeApi "" (eq (include "ruum.runtimeApi" .) "true") | quote }}

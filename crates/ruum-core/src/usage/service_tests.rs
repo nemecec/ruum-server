@@ -192,6 +192,7 @@ impl World {
                 disk_bytes: 64 << 20,
             },
             routes: Vec::new(),
+            egress_allow: None,
         };
         self.driver.start(spec).await.unwrap().id
     }

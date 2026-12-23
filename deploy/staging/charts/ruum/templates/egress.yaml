@@ -1,5 +1,5 @@
 {{- if include "ruum.apps" . }}
-{{- $control := and .Values.egress.control .Values.runtime.kubernetes }}
+{{- $control := and .Values.egress.control .Values.runtime.kubernetes .Values.server.egressControlTls }}
 # The egress proxy (card I-6; crates/ruum-egress, card R-2e; docs/STEP3.md "How an app runs" rule
 # 2): the only way from a sandbox (namespace ruum-apps) to the internet, CONNECT on port 443 only,
 # with the address rules after resolution and EGRESS_DENY (the cluster ranges and every public

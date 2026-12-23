@@ -862,10 +862,15 @@ printf "${eg_base}FAIL egress: the app's address alone opens nothing: got '200 -
 release ops/x
 code 1 "a failed internet check stops the release"
 has "FAIL egress: the app's address alone" "shows the failed internet probe"
-setup egressblocked
-printf "${eg_base}egress-check: all checks passed (app path BLOCKED)\n" >"$S/checks-out"
+setup egressskipped
+printf "${eg_base}SKIP egress: NOT TESTED: the internet is on\negress-check: all checks passed (app path SKIPPED)\n" >"$S/checks-out"
 release ops/x
-code 1 "an internet check that did not test an app stops the release"
+code 0 "an internet check without the test app (it can be built only after this release) lets the release go on"
+has "WARNING: THE INTERNET OF APPS IS ON, BUT egress.allow OF A REAL APP IS NOT TESTED" "says loudly that the app path is not tested"
+setup egressodd
+printf "${eg_base}egress-check: all checks passed (build SKIPPED)\n" >"$S/checks-out"
+release ops/x
+code 1 "an internet check that skipped anything else stops the release"
 has "no line matching ^egress-check: " "names the line of the complete internet check"
 setup egressoff
 printf "${eg_base}egress-check: the internet of apps and builds is off\n" >"$S/checks-out"

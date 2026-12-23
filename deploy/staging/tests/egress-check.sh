@@ -96,8 +96,16 @@ grep -qx 'egress-check: all checks passed' <<<"$OUT" && ok "egress-check: prints
 [[ "$(grep -c '^PASS ' <<<"$OUT")" == 20 ]] && ok "egress-check: 20 checks" || { bad "egress-check: $(grep -c '^PASS ' <<<"$OUT") PASS lines, want 20"; echo "$OUT"; }
 setup noapp
 run RUUM_EGRESS_APP_HOST=
-code 1 "the internet on without the app that proves it fails"
-has "FAIL egress: the internet is on, but no app with a dependency and an allow list proves it" "says what is missing"
+code 0 "the internet on without the test app (before its first deploy) is no failure"
+has "SKIP egress: NOT TESTED: the internet is on, but no app with a dependency and an allow list proves it" "says loudly what is missing"
+grep -qx 'egress-check: all checks passed (app path SKIPPED)' <<<"$OUT" && [[ "$(grep -c '^PASS ' <<<"$OUT")" == 15 ]] &&
+  ok "egress-check: without the app the other 15 checks ran, and the last line names the gap" || { bad "egress-check: without the app: $(grep -c '^PASS ' <<<"$OUT") PASS lines"; echo "$OUT"; }
+run RUUM_EGRESS_APP_HOST= FAKE_NO_CRED=1
+code 1 "a failure of another check still fails without the app"
+setup appdown
+: >"$S/page"
+run
+code 1 "once the setting names the app, an app that does not answer fails"
 setup off
 jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
 : >"$S/control"
