@@ -2504,39 +2504,42 @@ mod tests {
     /// row ends its own share setting. That waits until the folder is at its new place.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_node_without_a_place_keeps_its_share_setting(pool: PgPool) {
-        let t = tenant(&pool).await;
-        let authz = Picky::default();
-        let editor = RelationshipUpdate::Touch("node:f#editor@user:e".parse().unwrap());
-        let start = [
-            parent("f", "p"),
-            parent("x", "f"),
-            share_off("f"),
-            share_off("q"),
-            editor,
-        ];
-        put(&pool, t, &start).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
-        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::Refuse));
-        put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
-        put(&pool, t, &[off(parent("x", "f")), parent("x", "r")]).await;
-        assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
-        put(&pool, t, &[off(share_off("f"))]).await;
-        authz.heal();
-        for _ in 0..12 {
-            all_due(&pool, t).await;
-            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+        // With turns of one request, and with turns that come to the later row in the same pass.
+        for time in [Duration::ZERO, PASS_TIME] {
+            let t = tenant(&pool).await;
+            let authz = Picky::default();
+            let editor = RelationshipUpdate::Touch("node:f#editor@user:e".parse().unwrap());
+            let start = [
+                parent("f", "p"),
+                parent("x", "f"),
+                share_off("f"),
+                share_off("q"),
+                editor,
+            ];
+            put(&pool, t, &start).await;
+            assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
+            *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::RefuseAll));
+            put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
+            put(&pool, t, &[off(parent("x", "f")), parent("x", "r")]).await;
+            assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 0);
+            put(&pool, t, &[off(share_off("f"))]).await;
+            authz.heal();
+            for _ in 0..12 {
+                all_due(&pool, t).await;
+                apply_pending_within(&pool, &authz, 100, time)
+                    .await
+                    .unwrap();
+                assert!(!has(&authz, "node:f", "share", "e").await);
+            }
+            assert_eq!(pending_count(&pool).await.unwrap(), 0);
+            let all = authz
+                .inner
+                .read(&ObjectRef::new("node", "f"))
                 .await
                 .unwrap();
-            assert!(!has(&authz, "node:f", "share", "e").await);
+            let all: Vec<_> = all.iter().map(|r| r.to_string()).collect();
+            assert_eq!(all, ["node:f#editor@user:e", "node:f#parent@node:q"]);
         }
-        assert_eq!(pending_count(&pool).await.unwrap(), 0);
-        let all = authz
-            .inner
-            .read(&ObjectRef::new("node", "f"))
-            .await
-            .unwrap();
-        let all: Vec<_> = all.iter().map(|r| r.to_string()).collect();
-        assert_eq!(all, ["node:f#editor@user:e", "node:f#parent@node:q"]);
     }
 
     /// Kimi's re-check 12 of TREE1-RELATED-MOVE-1: the later inner move is committed, but its
@@ -2722,7 +2725,7 @@ mod tests {
         let authz = Picky::default();
         put(&pool, t, &[parent("f", "p"), parent("n", "f")]).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
-        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::Refuse));
+        *authz.not.lock().unwrap() = Some(("#parent".into(), Answer::RefuseAll));
         put(&pool, t, &[off(parent("f", "p")), parent("f", "q")]).await;
         put(&pool, t, &[off(parent("n", "f")), parent("n", "r")]).await;
         put(&pool, t, &[viewer("q", "u")]).await;
@@ -3091,7 +3094,7 @@ mod tests {
         put(&pool, t, &[member, limit]).await;
         all_due(&pool, t).await;
         // The first pass ends before the step up, the second one before the step down.
-        apply_pending(&pool, &authz, 2).await.unwrap();
+        apply_pending(&pool, &authz, 1).await.unwrap();
         apply_after_commit(&pool, &authz, t, &[up]).await;
         assert!(!has(&authz, "tenant:t", "team_manager", "q").await);
         authz.heal();

@@ -2,6 +2,6 @@
 # shared folder does not wait for the repair of another row.
 DESCRIPTION="a move out waits behind a hold"
 FILE="crates/ruum-core/src/authz/outbox.rs"
-PERL='s/Stage::Parent => \{\n\s*is_move\(u\)/Stage::Parent => {\n false/'
+PERL='s/Stage::Parent => \{\n\s*is_move\(u\)\n\s*\|\| \(/Stage::Parent => {\n false \&\& (/'
 TESTS="-p ruum-core --lib authz::outbox::tests::a_move_out_goes_behind_a_refused_role -- --exact"
 PLACEHOLDER=0
