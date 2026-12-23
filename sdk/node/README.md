@@ -142,8 +142,8 @@ http.createServer(withRuumUser(async (req, res, user) => {
 `isOwnJob` is `true` only for a verified token whose `actor` is `app` and whose `sub` is this app itself
 (the value of `aud`), without `api`, `scopes`, `on_behalf_of` and `chain`. It is `false` for people,
 agents, visitors, partners and other apps. `user.actor === "app"` alone is not enough: other apps
-have it too. Previews run no jobs, so it is always `false` in a preview and in dev mode. To
-test the work of a job, put it in a function of its own and call that function.
+have it too. Previews run no jobs, so it is always `false` in a preview, and with the
+settings of "Dev mode" below, which are those of a preview. To test the work of a job, put it in a function of its own and call that function.
 
 A run ends at the job's timeout (60 s when the job names none), and the platform starts a due time
 at most once: a run that failed or got lost is not repeated. Code that works on after the timeout is not
