@@ -452,6 +452,30 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// Forgets that the running time of a slot moved on, unless the store said so (card LR-2): also when
+/// the caller gives up while the store works.
+struct MarkGuard<'a> {
+    inner: &'a Inner,
+    key: &'a Key,
+    at: tokio::time::Instant,
+    done: bool,
+}
+
+impl Drop for MarkGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
+        // A mark or an admission since then stays.
+        if let Some(slot) = slots.get_mut(self.key)
+            && slot.marked == Some(self.at)
+        {
+            slot.marked = None;
+        }
+    }
+}
+
 /// The result of a wake or a start.
 #[derive(Clone, Debug)]
 enum Flight {
@@ -1268,7 +1292,7 @@ impl Inner {
 
     /// Moves the running time of the key's slot on for its instance `id` (card LIM-1), at most
     /// once per refresh in this process. False when the slot names another instance or none. After
-    /// an error the next call tries again.
+    /// an error, and after a call that was given up while the store worked, the next call tries again.
     async fn mark_active(&self, key: &Key, id: InstanceId) -> Result<bool> {
         let Some(limit) = self.limit else {
             return Ok(true);
@@ -1285,13 +1309,17 @@ impl Inner {
             }
             slot.marked = Some(now);
         }
+        let mut guard = MarkGuard {
+            inner: self,
+            key,
+            at: now,
+            done: false,
+        };
         let done = self
             .store
             .mark_sandbox_active(key.0, key.1, record_env_of(key.2), id.0, limit.active_for)
             .await;
-        if !matches!(done, Ok(true)) {
-            self.set_marked(key, None);
-        }
+        guard.done = matches!(done, Ok(true));
         done
     }
 
@@ -4584,6 +4612,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((slot.instance, slot.activity), (None, None));
+        // The slot names the instance again, for the next part.
+        r.stores[0]
+            .put_sandbox_instance(r.tenant, other.id, RecordEnv::Preview, third.0, None)
+            .await
+            .unwrap();
+        assert!(d2.active(&qo).await.unwrap());
 
         // The deployment serves no more (a newer version): no report keeps it.
         assert!(
@@ -4660,6 +4694,40 @@ mod tests {
             Arc::new(PgAppStore::new(second)),
         ];
         Replicas::new(stores, t, u, n).await
+    }
+
+    /// A report that is given up while the store writes (card LR-2: the time limits of the route)
+    /// does not count as recorded: the next one writes again.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_report_given_up_during_the_write_is_not_recorded(pool: sqlx::PgPool) {
+        let r = pg_replicas(pool.clone()).await;
+        let limit = SandboxLimit::new(10, Duration::from_secs(900));
+        let (d1, d2) = (
+            r.replica(0, None).with_limit(limit),
+            r.replica(1, None).with_limit(limit),
+        );
+        let row = r.row().await;
+        let q = query(&row, AppEnv::Preview);
+        d1.upstream(&q).await.unwrap();
+        let version = async || {
+            let slot = r.stores[0].sandbox_slot(r.tenant, row.id, RecordEnv::Preview);
+            slot.await.unwrap().unwrap().activity
+        };
+        let before = version().await;
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("lock table sandbox_slots in exclusive mode")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let short = Duration::from_millis(500);
+        for _ in 0..2 {
+            let given_up = tokio::time::timeout(short, d2.active(&q)).await;
+            assert!(given_up.is_err(), "{given_up:?}");
+        }
+        assert_eq!(version().await, before);
+        lock.rollback().await.unwrap();
+        assert!(d2.active(&q).await.unwrap());
+        assert_ne!(version().await, before);
     }
 
     /// The cost of a report (card LR-2): 256 active apps over Postgres, 8 at a time as the
