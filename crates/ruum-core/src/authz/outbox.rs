@@ -133,11 +133,15 @@ pub const PENDING_ALERT_SECONDS: f64 = 300.0;
 /// How often the worker reads [`pending_stats`].
 const STATS_EVERY: Duration = Duration::from_secs(60);
 
-/// Whether a row was tried in vain: refused, or behind a refused row. In words of the row itself
-/// (`last_error`), because `retry_at` goes when the row is due at once. A row that failed because
-/// the engine was away is no such row: nothing of it was refused, and it keeps its turn.
-const TRIED: &str = "(retry_at is not null or coalesce(last_error, '') like 'refused: %' \
-     or coalesce(last_error, '') like 'waits: %')";
+/// Whether a row was tried in vain: refused, or behind a refused row. A row that failed only
+/// because the engine was away is no such row: nothing of it was refused, and it keeps its turn.
+/// `last_error` says so ([`AWAY`]). Every other failed row counts, also one of the previous
+/// release, which writes its errors without a mark: in doubt a row was refused.
+const TRIED: &str = "(retry_at is not null \
+     or (attempts > 0 and coalesce(last_error, '') not like 'away: %'))";
+
+/// How [`record_failure`] marks an error that is no refusal.
+const AWAY: &str = "away: ";
 
 /// How long a refused row waits after its try number `attempts` (from 1): twice as long each
 /// time.
@@ -847,6 +851,7 @@ async fn send(
                     Stage::Parent => {
                         is_move(u)
                             || (hold.share.is_empty()
+                                && (!hold.revoked || ends_places(u))
                                 && hold.moved.is_empty()
                                 && !below_nowhere.contains(&u.updates[0].relationship().object))
                     }
@@ -1306,6 +1311,7 @@ async fn apply_rows(
         // pass: it holds, and nobody sends the rows between as if there was no limit.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "update authz_outbox set updates = $3, \
+             attempts = case when $4 then greatest(attempts, 1) else attempts end, \
              last_error = case when $4 and not {TRIED} then 'waits: for what an older row left' \
              else last_error end \
              where tenant_id = $1 and id = $2"
@@ -1393,7 +1399,8 @@ fn log_refused(tenant: TenantId, done: &Applied) {
     }
 }
 
-/// Records a failed attempt on a pending row. Returns the attempts of the row so far (`None`
+/// Records a failed attempt on a pending row, of which nothing was refused ([`AWAY`]); a row that was
+/// refused before keeps its reason. Returns the attempts of the row so far (`None`
 /// when the row is not pending).
 pub async fn record_failure(
     conn: &mut PgConnection,
@@ -1408,7 +1415,7 @@ pub async fn record_failure(
     )))
     .bind(tenant.0)
     .bind(id)
-    .bind(error)
+    .bind(format!("{AWAY}{error}"))
     .fetch_optional(conn)
     .await?)
 }
@@ -2585,6 +2592,8 @@ mod tests {
             tenant_rel("content_viewer", "v"),
             tenant_rel("member", "e"),
             tenant_rel("content_editor", "e"),
+            tenant_rel("member", "k"),
+            tenant_rel("content_editor", "k"),
         ];
         put(&pool, t, &start).await;
         assert_eq!(apply_pending(&pool, &authz, 100).await.unwrap(), 1);
@@ -2604,6 +2613,7 @@ mod tests {
             tenant_rel("content_viewer", "e"),
         ];
         put(&pool, t, &down).await;
+        put(&pool, t, &[parent("new", "n")]).await;
         for round in 0..8 {
             if round == 3 {
                 assert!(!has(&authz, "node:n", "share", "e").await, "the step down");
@@ -2613,9 +2623,53 @@ mod tests {
             apply_pending(&pool, &authz, 100).await.unwrap();
             assert!(!has(&authz, "node:n", "share", "v").await, "round {round}");
             assert!(!has(&authz, "node:m", "share", "v").await, "round {round}");
+            assert!(
+                !has(&authz, "node:new", "share", "k").await,
+                "round {round}"
+            );
         }
         assert_eq!(pending_count(&pool).await.unwrap(), 0);
         assert!(has(&authz, "node:n", "edit", "v").await);
+    }
+
+    /// Kimi's TREE1-TRIED-UPGRADE-1: the previous release records a refusal without a mark and
+    /// without `retry_at`. Its rows count as refused, so a right that a later row revoked never
+    /// comes. A row that only met an engine that was away keeps its turn.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_row_of_the_previous_release_brings_nothing_back(pool: PgPool) {
+        let t = tenant(&pool).await;
+        let authz = MemoryAuthz::default();
+        let old = put(&pool, t, &[viewer("n", "u")]).await;
+        put(&pool, t, &[off(viewer("n", "u"))]).await;
+        let mut tx = ttx(&pool, t).await;
+        let raw = "update authz_outbox set attempts = 1, last_error = 'spicedb: 400 Bad Request' \
+                   where tenant_id = $1 and id = $2";
+        sqlx::query(raw)
+            .bind(t.0)
+            .bind(old)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..3 {
+            apply_pending_within(&pool, &authz, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!sees(&authz, "n", "u").await);
+        }
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let away = Picky::new("node:", Answer::Away);
+        put(&pool, t, &[viewer("n", "u")]).await;
+        apply_pending(&pool, &away, 100).await.unwrap();
+        let mut tx = ttx(&pool, t).await;
+        let tried: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select {TRIED} from authz_outbox where tenant_id = $1 and applied_at is null"
+        )))
+        .bind(t.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(!tried);
     }
 
     /// Kimi's TREE1-PASS-LIMIT-1: a row that was tried is later than more new rows than a pass
@@ -2630,7 +2684,7 @@ mod tests {
         let last = put(&pool, t, &[viewer("last", "u")]).await;
         let mut tx = ttx(&pool, t).await;
         sqlx::query(
-            "update authz_outbox set last_error = 'refused: test' \
+            "update authz_outbox set attempts = 1, last_error = 'refused: test' \
              where tenant_id = $1 and id = $2",
         )
         .bind(t.0)
