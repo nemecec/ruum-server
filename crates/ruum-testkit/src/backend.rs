@@ -198,6 +198,15 @@ impl Backend {
         }
     }
 
+    /// The Postgres backend, whatever `RUUM_SUITE_BACKEND` says (a test that needs it). Panics
+    /// without `DATABASE_URL`, as [`Backend::start`].
+    pub async fn postgres() -> Backend {
+        Backend {
+            kind: Kind::Postgres,
+            pg: Some(Pg::start().await),
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -301,6 +310,11 @@ impl Backend {
 }
 
 impl WorldDb {
+    /// The pool of the world's database.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Closes the pool and drops the database of the world.
     pub async fn finish(self) {
         self.pool.close().await;
