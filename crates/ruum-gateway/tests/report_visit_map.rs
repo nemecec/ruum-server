@@ -31,8 +31,8 @@ async fn send_at(at: SocketAddr, req: Req) -> gateway::Resp {
         .expect("gateway response")
 }
 
-/// Signs `u` in on `host` (replica A): the cookie header (the session, and the
-/// page as after the press of the report button), the visit and the page's code.
+/// Signs `u` in on `host` (replica A): the cookie header (the session), the visit and the page's
+/// code.
 async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String, String) {
     let (target, nonce) = code_for(w, u, host).await;
     let cb = w
@@ -43,21 +43,26 @@ async fn signed_in(w: &World, u: &gateway::User, host: &str) -> (String, String,
     let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
     let page = ruum_gateway::session::random_value();
     (
-        format!("__Host-ruum_app={session}; __Host-ruum_page={page}"),
+        format!("__Host-ruum_app={session}"),
         page_visit(&page, Some(&session)),
         page,
     )
 }
 
-/// The handoff and `createReportSession` on `at`: the report cookie header and the CSRF token.
-async fn report_session(at: SocketAddr, host: &str, cookies: &str) -> (String, String) {
+/// The press on `page`, the handoff and `createReportSession` on `at`: the report cookie header and
+/// the CSRF token.
+async fn report_session(at: SocketAddr, host: &str, cookies: &str, page: &str) -> (String, String) {
+    let named = press_report(at, host, cookies, "", page, "").await;
     let st = format!("{}{}", uuid::Uuid::now_v7().simple(), "statestate");
     let h = send_at(
         at,
-        Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
-            .header("Sec-Fetch-Mode", "navigate")
-            .header("Sec-Fetch-Dest", "document")
-            .header("Cookie", cookies),
+        Req::get(
+            host,
+            &format!("/.ruum/v1/reports/handoff?state={st}{named}"),
+        )
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Cookie", cookies),
     )
     .await;
     assert_eq!(h.status, 302, "{}", h.text());
@@ -177,7 +182,7 @@ async fn report_across(w: &World, app_widget: bool) -> Across {
         assert_eq!(h.status, 404, "{}", h.text());
         return (serde_json::Value::Null, 0, stored);
     }
-    let (report, csrf) = report_session(a, &host, &cookies).await;
+    let (report, csrf) = report_session(a, &host, &cookies, &page).await;
     let p = send_at(
         a,
         Req::get(PLATFORM, "/.ruum-report/v1/preview")
@@ -354,6 +359,14 @@ struct SlowStore(MemoryVisitStore);
 
 #[async_trait::async_trait]
 impl VisitStore for SlowStore {
+    async fn claim(
+        &self,
+        claims: &[ruum_gateway::visit_store::TraceClaim],
+        max: usize,
+        tenant_max: usize,
+    ) -> ruum_gateway::reports::StoreResult<Vec<bool>> {
+        self.0.claim(claims, max, tenant_max).await
+    }
     async fn put(
         &self,
         entries: &[ruum_gateway::visit_store::StoredEntry],
@@ -438,4 +451,108 @@ async fn a_press_answers_when_every_replica_can_read_its_traces() {
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].trace_id, proof[..32]);
     flusher.abort();
+}
+
+/// What replica `at` keeps of the traces of an anonymous page.
+fn kept(gw: &ruum_gateway::Gateway, page: &str) -> Vec<String> {
+    let all = gw.visits.claimed_traces(page).into_iter();
+    all.map(|t| t.trace_id).collect()
+}
+
+/// Kimi's independent review of CONSENT-1, finding 1: a page shows the proof of its trace on
+/// replica A. Another page that got a copy of the proof shows it on replica B, with a batch and with
+/// the press: it has the trace on no replica, and the first page still has it.
+async fn a_copied_proof_gives_nothing_on_another_replica(
+    visit_store: Arc<dyn VisitStore>,
+    replica_visit_store: Arc<dyn VisitStore>,
+) {
+    let (report_store, replica_store) = shared_report_store();
+    let w = World::with(Opts {
+        report_store,
+        replica_store,
+        visit_store: Some(visit_store),
+        replica_visit_store: Some(replica_visit_store),
+        telemetry: reports_switch_on(),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, b) = (w.gateway, w.gateway2.expect("a second replica"));
+    let gw2 = w.gw2.clone().expect("a second replica");
+    let t = w.seed_tenant("plaza").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let app = w
+        .seed_app(&t, "shop", gateway::Access::Public)
+        .await
+        .unwrap();
+    let live = w
+        .seed_deployment(
+            &app,
+            gateway::Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+    let host = format!("shop.plaza.{APPS_DOMAIN}");
+    let first = send_at(
+        a,
+        Req::get(&host, "/").header("Sec-Fetch-Site", "same-origin"),
+    )
+    .await;
+    let proof = trace_proof(&first).expect("a proof of the trace");
+    let (mine, copier) = (
+        ruum_gateway::session::random_value(),
+        ruum_gateway::session::random_value(),
+    );
+    for (at, page) in [(a, &mine), (b, &copier)] {
+        let r = send_at(
+            at,
+            Req::post(&host, "/.ruum/v1/telemetry")
+                .json(&json!({ "page": page, "traces": [proof], "events": [] })),
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.text());
+    }
+    assert!(kept(&w.gw, &mine).is_empty(), "nothing before the claim");
+    w.gw.shared_visits.flush(&w.gw.visits).await.unwrap();
+    gw2.shared_visits.flush(&gw2.visits).await.unwrap();
+    // The press shows the proof once more.
+    let flusher =
+        ruum_gateway::visit_store::spawn_visit_flusher(gw2.clone(), Duration::from_secs(3600));
+    press_report(b, &host, "", "", &copier, &proof).await;
+    flusher.abort();
+    assert_eq!(kept(&w.gw, &mine), vec![proof[..32].to_string()]);
+    assert!(kept(&gw2, &copier).is_empty());
+    let tenant = World::tenant_id(&t).unwrap();
+    for gw in [&w.gw, &gw2] {
+        let of = async |page: &str| gw.shared_visits.fetch(page, tenant).await.unwrap().0.len();
+        assert_eq!((of(&mine).await, of(&copier).await), (1, 0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_page_keeps_a_trace_across_replicas() {
+    let visits: Arc<dyn VisitStore> = Arc::new(MemoryVisitStore::new());
+    a_copied_proof_gives_nothing_on_another_replica(visits.clone(), visits).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_page_keeps_a_trace_across_replicas_through_postgres(pool: sqlx::PgPool) {
+    let tokens =
+        ruum_gateway::token::UserTokenSigner::from_seed("https://ruum.localhost", [6u8; 32])
+            .unwrap();
+    let second = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    a_copied_proof_gives_nothing_on_another_replica(
+        Arc::new(PgVisitStore::new(pool.clone(), &tokens)),
+        Arc::new(PgVisitStore::new(second, &tokens)),
+    )
+    .await;
 }

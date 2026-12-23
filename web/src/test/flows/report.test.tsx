@@ -52,6 +52,21 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(document.cookie).toContain(`${REPORT_STATE_COOKIE}=`)
   })
 
+  // Card CONSENT-1: each window carries the reference to its own page, also over the question.
+  it('passes the reference to the page on to the handoff', async () => {
+    db.signedIn = false
+    const ref = 'Ab_-'.repeat(20)
+    const known = renderApp(`/report?app_origin=https://garden.acme.ruumapps.net#page=${ref}`)
+    await waitFor(() => expect(known.assign).toHaveBeenCalledTimes(1))
+    expect(known.assign.mock.calls[0][0]).toMatch(new RegExp(`/handoff\\?state=[A-Za-z0-9_-]{32,64}&page=${ref}$`))
+    known.unmount()
+
+    const own = renderApp(`/report?app_origin=https://tracker.studiolinn.example#page=${ref}`)
+    await own.user.click(await screen.findByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(own.assign).toHaveBeenCalled())
+    expect(own.assign.mock.lastCall?.[0]).toMatch(new RegExp(`^https://tracker\\.studiolinn\\.example/.*&page=${ref}$`))
+  })
+
   it('auto-starts handoff for trusted Ruum app origins and takes no other facts from the link', async () => {
     db.signedIn = false
     const { assign } = renderApp(

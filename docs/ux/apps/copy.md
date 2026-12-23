@@ -152,7 +152,7 @@ the action noun in -mine.
 | Effect | It becomes version *13*. People using *app* get it at once. You can go back to version *12* at any time. |
 | Effect, migration | Ruum records a restore point of *garden* first. If you go back to version *12* later, the table changes stay. |
 | First publish, access | Who can use it: people you share it with. [Share after publishing] |
-| First publish, privacy | Browser errors: Privacy mode (recommended): errors and speed only, no IP addresses, people as stand-ins. / Full mode: also what people clicked and the requests that failed. Tell your users in your privacy notice. [Copy the privacy notice paragraph] |
+| First publish, privacy | The same choice, help and paragraph as in Settings, "Errors and privacy" (below). |
 | Buttons | Cancel / Publish / Deny / Approve / Approve and publish / Approve and publish, confirm *4* items |
 | Deny reason | Tell *Agent* why (optional) |
 | Toasts | *app* is live! Version *13*. [Open app] / Approved. *Agent* can publish it in the next 15 minutes. / Denied. *Agent* was told. |

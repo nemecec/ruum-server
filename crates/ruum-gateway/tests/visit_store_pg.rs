@@ -189,6 +189,13 @@ async fn the_shared_map_keeps_no_value_and_the_role_no_table(pool: PgPool) {
             assert!(!text.contains(value), "a row holds {value:?}");
         }
     }
+    let (owner, hash): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("select visit, trace from gateway_trace_owners")
+            .fetch_one(&system)
+            .await
+            .unwrap();
+    assert_eq!(owner, rows[0].1, "the claim names the visit's row key");
+    assert_ne!(hash, blake3::hash(trace.as_bytes()).as_bytes());
     // The payloads moved to another visit's row do not open there.
     let other = random_value();
     let probe = Visits::default();
@@ -236,6 +243,8 @@ async fn the_shared_map_keeps_no_value_and_the_role_no_table(pool: PgPool) {
         for sql in [
             "select 1 from gateway_visit_entries limit 1",
             "delete from gateway_visit_entries",
+            "select 1 from gateway_trace_owners limit 1",
+            "delete from gateway_trace_owners",
             "update gateway_visit_entries set kind = 1",
             "insert into gateway_visit_entries (tenant_id, visit, kind, expires_at, payload) \
              values (gen_random_uuid(), '\\x00', 1, now(), '\\x00')",
@@ -256,6 +265,7 @@ async fn the_shared_map_keeps_no_value_and_the_role_no_table(pool: PgPool) {
         "ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer)",
         "ruum_gateway_visit_get(uuid, bytea)",
         "ruum_gateway_visit_sweep()",
+        "ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer)",
     ] {
         let public: bool =
             sqlx::query_scalar("select has_function_privilege('public', $1, 'execute')")
@@ -377,6 +387,80 @@ async fn the_visit_put_bounds_its_inputs(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 64);
+}
+
+/// The claim bounds its inputs, and its counts hold under read committed only. The sweep deletes a
+/// claim five minutes after the end of its proof.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_trace_claim_bounds_its_inputs(pool: PgPool) {
+    let claim = |n: usize, trace: usize, visit: usize, end: i64| {
+        let pool = pool.clone();
+        async move {
+            let r = sqlx::query_scalar::<_, Vec<bool>>(
+                "select ruum_gateway_trace_claim($1, $2, $3, $4, 1000000, 1000000)",
+            )
+            .bind(vec![uuid::Uuid::now_v7(); n])
+            .bind(vec![vec![1u8; trace]; n])
+            .bind(vec![vec![1u8; visit]; n])
+            .bind(vec![end; n])
+            .fetch_one(&pool)
+            .await;
+            match r {
+                Ok(all) => Ok(all.len()),
+                Err(sqlx::Error::Database(d)) => Err(d.code().map(|c| c.into_owned())),
+                Err(e) => panic!("refused, not {e:?}"),
+            }
+        }
+    };
+    let end = ruum_core::now().unix_timestamp() + 60;
+    let bad = Err(Some("22023".to_string()));
+    for (n, trace, visit, at) in [
+        (0, 32, 32, end),
+        (513, 32, 32, end),
+        (1, 31, 32, end),
+        (1, 32, 33, end),
+        (1, 32, 32, -1),
+        (1, 32, 32, i64::MAX),
+    ] {
+        assert_eq!(claim(n, trace, visit, at).await, bad, "{n} {trace} {visit}");
+    }
+    assert_eq!(claim(512, 32, 32, end).await, Ok(512));
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let r = sqlx::query(
+        "select ruum_gateway_trace_claim(array[$1]::uuid[], array[$2]::bytea[], \
+         array[$2]::bytea[], array[1]::bigint[], 10, 10)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(vec![2u8; 32])
+    .execute(&mut *tx)
+    .await;
+    let code = r.unwrap_err().into_database_error().unwrap();
+    assert_eq!(code.code().as_deref(), Some("25001"));
+    tx.rollback().await.unwrap();
+
+    let system = system_pool(&pool).await;
+    let left = async || -> i64 {
+        sqlx::query_scalar("select count(*) from gateway_trace_owners")
+            .fetch_one(&system)
+            .await
+            .unwrap()
+    };
+    let (a, _, _) = replicas(&pool).await;
+    for (ago, stays) in [("4 minutes", 1), ("6 minutes", 0)] {
+        sqlx::query("update gateway_trace_owners set proof_end = now() - $1::interval")
+            .bind(ago)
+            .execute(&system)
+            .await
+            .unwrap();
+        ruum_gateway::visit_store::VisitStore::sweep(&a)
+            .await
+            .unwrap();
+        assert_eq!(left().await, stays, "{ago}");
+    }
 }
 
 /// A held lock of the visit map (another writer stuck) fails a flush within a few seconds, and a

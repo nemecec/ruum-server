@@ -176,8 +176,8 @@ AI-written code is untrusted code (design 9.5). Eight rules, each with a test:
    database, SpiceDB, OpenBao, NATS, Garage, the metadata endpoint or another tenant's sandbox.
    A hostile test (R-2a) tries each from inside a sandbox and from inside a build.
 3. **The gateway checks every request** (`contracts/apps/gateway.openapi.yaml`): `use` for live,
-   `open_preview` for previews. It removes `Ruum-*` headers, its own cookies (`__Host-ruum_app`,
-   `__Host-ruum_page`), partner keys and agent tokens from the forwarded request, drops an
+   `open_preview` for previews. It removes `Ruum-*` headers, its own cookies (`__Host-ruum_app`
+   and every `ruum` name), partner keys and agent tokens from the forwarded request, drops an
    incoming `traceparent` (new trace, the old one as a span link), drops an app's `Set-Cookie`
    for any `ruum` name, and adds a fresh `Ruum-User` token (at most 60 s, EdDSA, a key set apart
    from the API keys). The app session is bound to the app node ID and the environment, not only
@@ -891,7 +891,10 @@ build and deploy events ──────────────────�
   **Roll-out**: gateway pods of the release before still set the old cookie and record in full
   without asking, until the last of them is gone. So before the first public app has real
   visitors, in either mode, every gateway runs this release. The other direction is safe: a new
-  pod drops full-mode events of an old script and removes the old cookie.
+  pod drops full-mode events of an old script and removes the old cookie. The web UI goes out with
+  the gateway: an older report page does not pass the reference to the page on, and the report has
+  no records. **Loki too** before the first public app: the settings under "Retention" below,
+  because the notice names days.
 - **Access**: `edit` on the app; every API answer marks log text as untrusted. Every filter of the
   read operations is escaped into the store's query language by the server, which builds the
   selector (tenant, app, environment); no LogQL, PromQL or TraceQL is passed through.
@@ -908,7 +911,15 @@ build and deploy events ──────────────────�
   each tenant's log records (backend and browser) one day before they reach the limit, through
   Loki's deletion requests (T-323). The encrypted raw copies are in the log records, so a hold for
   a report ends with them too (`retention::holds_for`: 5 days on Free, 28 on Team). Metrics and traces end with the stores' own retention for all
-  tenants, which must not be longer than the longest plan. The storage tenant of a Ruum tenant is
+  tenants, which must not be longer than the longest plan. **Loki needs these settings** (only
+  `deploy/dev/telemetry/loki.yaml` has them today): `retention_enabled: true` and a
+  `delete_request_store` in the compactor, or each deletion request fails and only a warning in the
+  log says so; a `delete_request_cancel_period` of minutes (`10m`), because the default of 24 hours
+  uses up the one day of margin; and a `retention_period` for all tenants that is not shorter than
+  the longest plan (30 days), or records go before the plan's days. Before the first public app,
+  look at one **physical deletion** in the production Loki: a record that was there, a request, and
+  the record gone from the store's chunks (on the laptop nobody saw one in 18 minutes; a query hides
+  the record earlier). The storage tenant of a Ruum tenant is
   deleted with the tenant.
 
 ## Issues and reports (design 9.7)
@@ -929,8 +940,8 @@ do not federate in the first version of federation (typed nodes are read-only pl
   handoff by the gateway (a one-time code bound to the app, the deployment, the app session or
   the gateway-issued visit, and a state cookie of the page), then reads the preview and sends the
   choices to `/.ruum-report/v1/` with a CSRF token that the app origin never sees. The report is
-  about the page whose button was pressed: the press sets the page's cookie (15 minutes, removed by
-  the handoff). The gateway keeps a map from a page to the traces it proved; records are attached
+  about the page whose button was pressed: the window carries a sealed reference to it (5 minutes,
+  `reports::page_ref`), and no cookie is set. The gateway keeps a map from a page to the traces it proved; records are attached
   only through that map, never through a `trace_id` that a client only names. It applies the reporter's choices per
   `personal` field (`include` / `pseudonymise` / `remove`), holds the raw copies of the visit
   until the issue closes (at most 30 days), and makes the issue from the app's bug template.
@@ -985,7 +996,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
   signed-in visitor's bucket follows the pairwise subject. An anonymous visitor also counts by
   its client address (60 handoffs and 20 reports an hour per IPv4 address or IPv6 /64, 120 and
   40 per IPv6 /48; the peer, or the last `X-Forwarded-For` address of a local proxy), so a fresh
-  page cookie gives no fresh allowance (T-233); the store keeps a keyed hash of the address,
+  page gives no fresh allowance (T-233); the store keeps a keyed hash of the address,
   never the address. Codes and report sessions have a share per workspace (1,000 of 20,000, so
   20 workspaces must hold their whole share to fill a map); a full map lets go only the
   requester's own oldest entry, or refuses only the requester (`429`), never another workspace's
@@ -1057,14 +1068,20 @@ do not federate in the first version of federation (typed nodes are read-only pl
   traces and raw-copy locators in a bounded outbox (8,192 entries, 1,024 per tenant; full means
   dropped and counted) that a flusher writes every second into `gateway_visit_entries`
   (migration 0046, forced RLS) through three `SECURITY DEFINER` functions
-  `ruum_gateway_visit_put`, `_get`, `_sweep`. The row key is a keyed hash of the visit's cookie
-  hash; the payload is sealed (AES-256-GCM, its own key derived from the user-token seed, bound
+  `ruum_gateway_visit_put`, `_get`, `_sweep`. The row key is a keyed hash of the hash of the page's
+  code; the payload is sealed (AES-256-GCM, its own key derived from the user-token seed, bound
   to kind, row key and tenant). Bounds: 64 traces and 256 locators a visit, rows live at most
   1 h, 100,000 rows in all, 12,500 a tenant; a tenant at its share or in a full table lets go
   only its own oldest row, and a tenant with none stores nothing (fewer records, never another
   visit's). The put refuses any isolation level but read committed. A report merges the shared
   entries of its visit with the replica's own map (same site and session filters, newest 64 /
-  256); a store error falls back to the own map. The visit store has a pool of its own (one
+  256); a store error falls back to the own map. **One page keeps a trace on all replicas**
+  (CONSENT-1, migration 0051): before the flusher writes a trace, it claims the trace with
+  `ruum_gateway_trace_claim` (`gateway_trace_owners`: keyed hashes of the trace and the page, until
+  5 minutes after the end of the trace's proof; at most 200,000 claims, 12,500 a tenant). A report
+  uses only claimed traces, so a trace without an answer is left out. The first flush decides
+  (about a second), not the first request. A tenant at its share lets go the claim that ends first
+  and takes none that ends then or before, so nobody claims again what it let go. The visit store has a pool of its own (one
   connection, a 1 s wait; the integration's fix of Kimi's final re-check of run 39), so its
   flushes, sweeps and reads never take the report state's four connections; a gateway pod
   opens at most 13 connections (8 + 4 + 1). Still per replica: the trace check of the

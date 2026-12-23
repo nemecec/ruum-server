@@ -2181,3 +2181,36 @@ pub fn trace_proof(r: &ruum_testkit::gateway::Resp) -> Option<String> {
         .find_map(|v| v.strip_prefix("ruum;desc=\"")?.strip_suffix('"'))
         .map(str::to_owned)
 }
+
+/// The press of "Report a problem" on the page `page` at the gateway `at`: the query of the handoff
+/// that names the page (`&page=...`). `cookies` and the client address `from` may be empty.
+#[allow(dead_code)]
+pub async fn press_report(
+    at: std::net::SocketAddr,
+    host: &str,
+    cookies: &str,
+    from: &str,
+    page: &str,
+    traces: &str,
+) -> String {
+    let mut req = Req::post(host, "/.ruum/v1/reports/open")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .body(format!("page={page}&traces={}", traces.replace(' ', "+")));
+    for (name, value) in [("Cookie", cookies), ("X-Forwarded-For", from)] {
+        if !value.is_empty() {
+            req = req.header(name, value);
+        }
+    }
+    let r = gateway::http::send(at, &req, std::time::Duration::from_secs(20))
+        .await
+        .expect("gateway response");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.set_cookies().is_empty(), "the press sets no cookie");
+    let text = r.text();
+    let (_, rest) = text.split_once("#page=").expect("a reference to the page");
+    let reference = rest.split('"').next().unwrap();
+    format!("&page={reference}")
+}

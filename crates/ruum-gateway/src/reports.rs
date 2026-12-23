@@ -8,15 +8,17 @@
 //!
 //! - `POST /.ruum/v1/reports/open` on the **app origin** (card CONSENT-1): the press of the
 //!   widget's button, a form that opens a window. Its body has the code of the page and the proofs
-//!   of its traces. The answer puts the code into [`session::PAGE_COOKIE`], the only cookie of a
-//!   report on an app origin, and sends the window to the report page.
-//! - `GET /.ruum/v1/reports/handoff?state=` on the **app origin**: only a top-level navigation
+//!   of its traces. The answer sends the window to the report page with a sealed reference to the
+//!   page ([`page_ref`]) in the fragment of the address. It sets **no cookie**: a script of the app
+//!   can send this form without a press, and two windows can be open at once. A script that does
+//!   so only opens the report page; the visitor sends the report there.
+//! - `GET /.ruum/v1/reports/handoff?state=&page=` on the **app origin**: only a top-level navigation
 //!   of a window (`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, so neither a
 //!   script of the app nor a frame can collect a code; backlog T-235). The gateway
 //!   checks the visitor as for any request of the app (an app session, or a visitor of a public
 //!   app), makes a one-time code bound to the app, the deployment, the session, the page and
-//!   `state`, and redirects to `<platform origin>/report/callback?code=...&state=...`. It removes
-//!   the page's cookie: the code stands for it now. Without the cookie the report has no records.
+//!   `state`, and redirects to `<platform origin>/report/callback?code=...&state=...`. `page` is
+//!   the reference of the press. Without one that holds here the report has no records.
 //! - `POST /.ruum-report/v1/session` on the **platform origin**: redeems the code once, within
 //!   [`CODE_TTL`], only with the state cookie [`STATE_COOKIE`] that the report page set before
 //!   the handoff. The code is spent on any try. Sets [`REPORT_COOKIE`] (host-only, `HttpOnly`,
@@ -32,10 +34,10 @@
 //! Limits (decision 0006-19, design 9.7 "Public apps limit reports per visitor and per app"):
 //! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
 //! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
-//! request that a bucket refuses counts nowhere. An anonymous visit without a page cookie
-//! gets no entry of its own, so a client without cookies cannot make an entry per request. An
+//! request that a bucket refuses counts nowhere. An anonymous visit without a page
+//! gets no entry of its own, so a client cannot make an entry per request. An
 //! anonymous visitor also counts by its client address (an IPv4 address or an IPv6 `/64`, and
-//! its IPv6 `/48`; [`address`]), so a client that sends a fresh page cookie (or none) on each
+//! its IPv6 `/48`; [`address`]), so a client that names a fresh page (or none) on each
 //! request gets no fresh allowance (card REPORT-LIM, backlog T-233). The store keeps only a
 //! keyed hash of the address, never the address. The
 //! codes and the sessions of one tenant may take only [`ReportLimits::pending_per_tenant`] of
@@ -64,6 +66,7 @@ use crate::check::{self, Visitor};
 use crate::core_api::{CoreError, CoreResult, credential_key};
 use crate::proxy::{self, Frame, gateway_cookie};
 use crate::session::{self, VisitSite};
+use crate::token::UserTokenSigner;
 use crate::{Gateway, Site, pages};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -762,6 +765,68 @@ fn no_store(r: &mut Response) {
 
 // ---------------------------------------------------------------------------- the press
 
+/// How long a [`page_ref`] holds: the report page uses it at once, or after the visitor confirmed
+/// the address of an app on a domain of its own. Provisional.
+pub const PAGE_REF_SECONDS: i64 = 300;
+
+/// What a page reference is bound to: the app, the deployment, and the app session or, without
+/// one, the client address (its keyed hash). So a link with the reference of another visitor names
+/// no page: nobody makes a report show records that are not the reporter's (an anonymous visitor
+/// at the same address is the limit of this). `None` without a session and an address.
+fn page_ref_bound(
+    tokens: &UserTokenSigner,
+    at: VisitSite,
+    session: Option<&str>,
+    addr: Option<IpAddr>,
+) -> Option<String> {
+    let (kind, who) = match session {
+        Some(s) => ("session", credential_key(s)),
+        None => {
+            let key = tokens.report_address_key();
+            let host = address::bucket_key(&key, at.tenant, addr?, address::Prefix::Host)?;
+            ("address", host)
+        }
+    };
+    let who: String = who.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "ruum-report-page\0{}\0{}\0{}\0{kind}\0{who}",
+        at.tenant.0, at.app.0, at.deployment
+    ))
+}
+
+/// The sealed reference to the page `page` for the report page (card CONSENT-1; Kimi's independent
+/// review, findings 2 and 3): each window carries its own, and the browser keeps none. `now` in
+/// Unix seconds.
+fn page_ref(
+    tokens: &UserTokenSigner,
+    at: VisitSite,
+    session: Option<&str>,
+    addr: Option<IpAddr>,
+    page: &str,
+    now: i64,
+) -> Option<String> {
+    let bound = page_ref_bound(tokens, at, session, addr)?;
+    let text = format!("{}.{page}", now + PAGE_REF_SECONDS);
+    let key = tokens.page_ref_key();
+    Some(ruum_core::paging::seal_cursor(key, &bound, &text))
+}
+
+/// The page of a [`page_ref`] that holds for this site and visitor at `now`.
+fn page_of_ref(
+    tokens: &UserTokenSigner,
+    at: VisitSite,
+    session: Option<&str>,
+    addr: Option<IpAddr>,
+    reference: &str,
+    now: i64,
+) -> Option<String> {
+    let bound = page_ref_bound(tokens, at, session, addr)?;
+    let text = ruum_core::paging::open_cursor(tokens.page_ref_key(), &bound, reference)?;
+    let (end, page) = text.split_once('.')?;
+    let holds = end.parse::<i64>().ok()? >= now && session::is_page_code(page);
+    holds.then(|| page.to_owned())
+}
+
 /// The values of a request header, in order.
 fn header_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
     let all = headers.get_all(name).iter();
@@ -769,8 +834,8 @@ fn header_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
 }
 
 /// `POST /.ruum/v1/reports/open`: the press of "Report a problem" (see the module docs). Only a
-/// form of the app's own pages that opens a page of its own: another site cannot choose which
-/// page a report is about.
+/// form of the app's own pages that opens a page of its own passes. That is no proof of a press (a
+/// script of the app can send the form), so the answer keeps nothing in the browser.
 pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
     let Some(config) = &gw.reports.config else {
         return pages::not_found(site.look());
@@ -778,6 +843,7 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
     if req.method() != Method::POST || !site.info.report_widget_enabled {
         return pages::not_found(site.look());
     }
+    let addr = address::client(peer_of(&req), req.headers()).map(|(a, _)| a);
     let (parts, body) = req.into_parts();
     for (name, want) in [
         ("sec-fetch-site", "same-origin"),
@@ -795,6 +861,7 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
     let Some(page) = form.get("page").filter(|p| session::is_page_code(p)) else {
         return pages::bad_request(site.look());
     };
+    let mut reference = None;
     // Whoever may not use the app proves no trace; the handoff says so to the visitor.
     if let check::Outcome::Pass { visitor, .. } = check::check(gw, site, &parts.headers).await {
         let session = match &visitor {
@@ -804,6 +871,8 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
                 return pages::forbidden(site.look());
             }
         };
+        let now = ruum_core::now().unix_timestamp();
+        reference = page_ref(&gw.tokens, VisitSite::of(site), session, addr, page, now);
         // Over the limit the report goes on without these traces.
         if crate::telemetry::admits_press(gw, site, session) {
             let proofs = form.get("traces").map_or("", String::as_str);
@@ -819,15 +888,13 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
     let query: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("app_origin", &format!("https://{}", site.name))
         .finish();
+    // In the fragment: no server and no log gets it with this address.
+    let fragment = reference.map_or_else(String::new, |r| format!("#page={r}"));
     let to = format!(
-        "{}/report?{query}",
+        "{}/report?{query}{fragment}",
         config.platform_origin.trim_end_matches('/')
     );
-    let mut r = pages::go_to(site.look(), &to);
-    if let Ok(v) = HeaderValue::from_str(&session::page_cookie(page)) {
-        r.headers_mut().append(header::SET_COOKIE, v);
-    }
-    r
+    pages::go_to(site.look(), &to)
 }
 
 // ---------------------------------------------------------------------------- the handoff
@@ -877,10 +944,13 @@ async fn hand_off(
     {
         return pages::bad_request(site.look());
     }
-    let state = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-        .filter(|(k, _)| k == "state")
-        .map(|(_, v)| v.into_owned())
-        .collect::<Vec<_>>();
+    let values = |name: &str| {
+        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .collect::<Vec<_>>()
+    };
+    let (state, reference) = (values("state"), values("page"));
     let [state] = state.as_slice() else {
         return pages::bad_request(site.look());
     };
@@ -911,8 +981,6 @@ async fn hand_off(
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
-    let page = session::page_of(headers);
-    let has_page = page.is_some();
     let (session, subject) = match visitor {
         Visitor::User { session, info } => (Some(session), Some(info.sub)),
         Visitor::Anonymous { .. } => (None, None),
@@ -921,6 +989,21 @@ async fn hand_off(
             return pages::forbidden(site.look());
         }
     };
+    *client = address::client_or_warn(peer, headers);
+    let addr = client.map(|(addr, _)| addr);
+    let now = ruum_core::now().unix_timestamp();
+    let page = match reference.as_slice() {
+        [r] => page_of_ref(
+            &gw.tokens,
+            VisitSite::of(site),
+            session.as_deref(),
+            addr,
+            r,
+            now,
+        ),
+        _ => None,
+    };
+    let has_page = page.is_some();
     let visit = Visit {
         tenant: site.resolved.tenant_id,
         app: site.resolved.app_id,
@@ -940,7 +1023,7 @@ async fn hand_off(
     let limits = config.limits;
     // The tenant's and the app's buckets first (anonymous visitors of a public app); a refused
     // request counts nowhere. An anonymous visit without a page has counted nothing yet and gets no entry,
-    // so a client that sends no cookie cannot make an entry per request.
+    // so a client that names no page cannot make an entry per request.
     let scopes = public_buckets(
         &visit,
         HANDOFF_TENANT,
@@ -958,13 +1041,12 @@ async fn hand_off(
         })
         .into_iter()
         .collect();
-    // An anonymous visitor also counts by its client address, so a fresh cookie (or none) on
+    // An anonymous visitor also counts by its client address, so a fresh page (or none) on
     // each request gives no fresh allowance (backlog T-233).
-    *client = address::client_or_warn(peer, headers);
     let Some(by_address) = address_buckets(
         gw,
         &visit,
-        client.map(|(addr, _)| addr),
+        addr,
         (HANDOFF_ADDRESS, limits.handoffs_per_address),
         (HANDOFF_NETWORK, limits.handoffs_per_network),
     ) else {
@@ -1026,12 +1108,6 @@ async fn hand_off(
     }
     no_store(&mut r);
     proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
-    if has_page
-        && let Ok(v) =
-            HeaderValue::from_str(&session::set_cookie(session::PAGE_COOKIE, "", Some(0)))
-    {
-        r.headers_mut().append(header::SET_COOKIE, v);
-    }
     r
 }
 
@@ -1256,7 +1332,8 @@ async fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visi
 /// is this replica's (the traces and raw-copy locators of the requests and batches that reached
 /// it) and, with the shared visit map on (card REPORT-5, backlog T-325), the entries that every
 /// other replica wrote. When the shared map fails, the report has this replica's entries only
-/// (fewer records, never another visit's).
+/// (fewer records, never another visit's). With the shared map on, a trace counts only after its
+/// claim there ([`session::Visits::claimed_traces`]): one page has it on all replicas.
 async fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
     let shared = match gw.shared_visits.fetch(&v.visit, v.tenant).await {
         Ok(s) => s,
@@ -1292,7 +1369,7 @@ fn visit_wire_of(
     let mut seen = std::collections::HashSet::new();
     let traces = shared_traces
         .into_iter()
-        .chain(visits.traces(&v.visit))
+        .chain(visits.claimed_traces(&v.visit))
         // The traces of this session only: an anonymous report never takes the traces that
         // a signed-in session of the same browser started, and the other way round.
         .filter(|t| t.site == site && t.session == session_hash)
@@ -1670,6 +1747,58 @@ pub fn app_origin_refusal(site: &Site) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_reference_holds_for_its_app_visitor_and_time_only() {
+        let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [3u8; 32]).unwrap();
+        let other_key = UserTokenSigner::from_seed("https://ruum.localhost", [4u8; 32]).unwrap();
+        let site = VisitSite {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            deployment: Uuid::now_v7(),
+        };
+        let (page, now) = (session::random_value(), 1_800_000_000);
+        let (here, there) = ("203.0.113.7".parse().ok(), "198.51.100.4".parse().ok());
+        let make = |s: Option<&str>, a| page_ref(&tokens, site, s, a, &page, now);
+        let anonymous = make(None, here).unwrap();
+        assert!(!anonymous.contains(&page));
+        let open = |t, at, s, a, r: &str, now| page_of_ref(t, at, s, a, r, now);
+        let end = now + PAGE_REF_SECONDS;
+        let good = open(&tokens, site, None, here, &anonymous, end);
+        assert_eq!(good, Some(page.clone()));
+        for refused in [
+            open(&tokens, site, None, here, &anonymous, end + 1),
+            open(&tokens, site, None, there, &anonymous, now),
+            open(&tokens, site, None, None, &anonymous, now),
+            open(&tokens, site, Some("s1"), here, &anonymous, now),
+            open(&other_key, site, None, here, &anonymous, now),
+            open(&tokens, site, None, here, &page, now),
+        ] {
+            assert_eq!(refused, None);
+        }
+        for other in [
+            VisitSite {
+                tenant: TenantId::new(),
+                ..site
+            },
+            VisitSite {
+                app: NodeId::new(),
+                ..site
+            },
+            VisitSite {
+                deployment: Uuid::now_v7(),
+                ..site
+            },
+        ] {
+            assert_eq!(open(&tokens, other, None, here, &anonymous, now), None);
+        }
+        // A signed-in visitor's holds for the app session, wherever the person is.
+        let mine = make(Some("s1"), here).unwrap();
+        assert!(open(&tokens, site, Some("s1"), there, &mine, now).is_some());
+        assert!(open(&tokens, site, Some("s2"), here, &mine, now).is_none());
+        assert!(open(&tokens, site, None, here, &mine, now).is_none());
+        assert_eq!(make(None, None), None, "no session and no address");
+    }
 
     /// The relations behind the defaults chosen from the measurements of card REPORT-LIM
     /// (`panel/impl-reportlim.md`): change a default only with new numbers.

@@ -3210,6 +3210,12 @@ if [[ $have_docker == 1 ]]; then
       -c "revoke all on function ruum_gateway_visit_sweep() from public" >/dev/null
     expect 0 "the gateway grants apply with a visit map function (migration 0046)" ggrants
     expect 0 "ruum_gateway executes ruum_gateway_visit_sweep" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_visit_sweep()"
+    # Card CONSENT-1 (migration 0051): the claim of a trace is the gateway's too.
+    pq -d ruum -c "set role ruum" \
+      -c "create function ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer) returns boolean[] language sql security definer set search_path = pg_catalog, pg_temp as \$\$ select array[true] \$\$" \
+      -c "revoke all on function ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer) from public" >/dev/null
+    expect 0 "the gateway grants apply with the trace claim (migration 0051)" ggrants
+    expect 0 "ruum_gateway executes ruum_gateway_trace_claim" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_trace_claim('{}', '{}', '{}', '{}', 1, 1)"
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants
     docker rm -f "$pgc" >/dev/null 2>&1

@@ -1434,7 +1434,7 @@ Before turning the widget on for a test app on staging:
    answer `503`. The credential does not turn the widget on.
 2. **Replicas (backlog T-235, T-325, T-326):** the handoff codes, report sessions and limit
    windows (migration 0045) and the visit map (migration 0046: the traces and raw-copy locators
-   of a visit) are shared by every gateway replica. `ops/report-replicas-check.sh` checks the
+   of a visit; migration 0051: which page has a trace) are shared by every gateway replica. `ops/report-replicas-check.sh` checks the
    handoff across the two pods in `status.sh --checks` (with `STG_SMOKE_REPORT_HOST` in
    `secrets.env`, the host of a public live app that takes reports, see 4). `ops/report-edge-check.sh` (backlog T-348) checks
    there that the edge gives the gateway each reporter's address, so anonymous reporters do not

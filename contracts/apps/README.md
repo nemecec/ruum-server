@@ -38,8 +38,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
 - **Previews have their own audience.** A preview's user token has
   `aud: app:<app-id>/preview/<deployment-id>` and `env: preview`; the live app refuses it, and
   `exchangeAppUserToken` refuses a token whose `aud` or `env` does not match the caller.
-- **The gateway's cookies and credentials never reach the app**: `__Host-ruum_app`,
-  `__Host-ruum_page` and every other `ruum` cookie are removed from `Cookie`, partner keys and agent tokens from
+- **The gateway's cookies and credentials never reach the app**: `__Host-ruum_app`
+  and every other `ruum` cookie are removed from `Cookie`, partner keys and agent tokens from
   `Authorization`; an app's `Set-Cookie` for a `ruum` name is dropped. The internal gateway
   removes the caller's workload token before it forwards an app-to-app call.
 
@@ -48,6 +48,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   SDK: `user.anonymous`), and never keep something under such a `sub`. An app that must know a
   visitor again without sign-in sets a cookie of its own. Its author is responsible for that cookie
   and for asking visitors first where the law wants it.
+- **The "Report a problem" button is a form** to the app's own origin. An app with a
+  `Content-Security-Policy` needs `form-action 'self'`; `form-action 'none'` blocks the button.
 - **The gateway decides who may use the app.** An app gets only requests that passed the check
   of `use` (or of `open_preview` for a preview), with a fresh `Ruum-User` token. Incoming `Ruum-*`
   headers are always removed first.

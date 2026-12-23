@@ -1504,6 +1504,11 @@
       "tone": "calm",
       "maxLength": 480
     },
+    "apps.privacy.notice.signedIn": {
+      "description": "Part of the same paragraph, always there. The code is a pseudonym of a visitor who signs in to the app.",
+      "tone": "calm",
+      "maxLength": 320
+    },
     "apps.privacy.notice.full": {
       "description": "Part of the same paragraph, only for the full mode.",
       "tone": "calm",

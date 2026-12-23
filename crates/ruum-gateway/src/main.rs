@@ -15,7 +15,8 @@
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
 //!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
 //!   the nine `ruum_gateway_report_*` functions of the report state (migration 0045) and the
-//!   three `ruum_gateway_visit_*` functions of the shared visit map (migration 0046). Three
+//!   three `ruum_gateway_visit_*` functions of the shared visit map (migration 0046) and
+//!   `ruum_gateway_trace_claim` (migration 0051). Three
 //!   pools of this URL: one of 8 connections for the lookups, the report store's own of 4
 //!   (`PgReportStore::pool`: a 2 s wait for a connection, `statement_timeout` 5 s,
 //!   `lock_timeout` 2 s), so reports can never take the connections that app requests need

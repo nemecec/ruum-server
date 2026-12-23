@@ -19,8 +19,14 @@
 //!   deployment and session, at most 64 traces and 256 locators. When the store fails, the report
 //!   uses the replica's own map, as before this card.
 //!
-//! [`PgVisitStore`] keeps the entries in the platform's Postgres through the three narrow
-//! functions of migration 0046 (the role `ruum_gateway` still reads and writes no table).
+//! **One page keeps a trace, whichever replica it reaches** (card CONSENT-1): the flusher claims each
+//! trace in the store ([`VisitStore::claim`]) before it writes the trace, and the first claim holds
+//! as long as the trace's proof. A report uses only claimed traces
+//! ([`Visits::claimed_traces`]). When the store does not answer, a new trace stays without a
+//! claim, so the report has fewer records.
+//!
+//! [`PgVisitStore`] keeps the entries in the platform's Postgres through the narrow
+//! functions of migrations 0046 and 0051 (the role `ruum_gateway` still reads and writes no table).
 //! [`MemoryVisitStore`] keeps them in this process: for tests and for a gateway without a
 //! database. Both have the same rules (the conformance suite [`conformance`] runs on both):
 //!
@@ -42,8 +48,8 @@
 use crate::Gateway;
 use crate::reports::store::{StoreError, StoreResult};
 use crate::session::{
-    Outgoing, RECORDS_PER_VISIT, TRACES_PER_VISIT, VisitEntry, VisitRecord, VisitSite, VisitTrace,
-    Visits,
+    Claim, Outgoing, RECORDS_PER_VISIT, TRACES_PER_VISIT, VisitEntry, VisitRecord, VisitSite,
+    VisitTrace, Visits,
 };
 use crate::token::UserTokenSigner;
 use async_trait::async_trait;
@@ -60,7 +66,13 @@ pub const VISIT_TTL: Duration = Duration::from_secs(3600);
 pub const VISIT_ENTRIES_MAX: usize = 100_000;
 /// The most shared entries of one tenant (an eighth of [`VISIT_ENTRIES_MAX`]).
 pub const VISIT_ENTRIES_PER_TENANT: usize = 12_500;
-/// The most entries of one write (migration 0046 refuses more).
+/// The most claims of traces in all, and of one tenant (migration 0051 caps the first at 200,000).
+/// A full store takes no new claim. Provisional.
+pub const CLAIMS_MAX: usize = 200_000;
+pub const CLAIMS_PER_TENANT: usize = 12_500;
+/// How much longer than its proof a claim lives: the clocks of two replicas differ a little.
+pub const CLAIM_GRACE_SECONDS: i64 = 300;
+/// The most entries of one write (migration 0046 refuses more), and claims of one call.
 pub const PUT_BATCH: usize = 512;
 /// The longest sealed payload (migration 0046 refuses longer ones).
 pub const PAYLOAD_MAX: usize = 4096;
@@ -134,9 +146,30 @@ pub struct StoredEntry {
     pub payload: String,
 }
 
+/// The claim of a trace for a visit: keyed hashes of both ([`SharedVisits`]) and the end time of
+/// the trace's proof (Unix seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceClaim {
+    pub tenant: TenantId,
+    pub trace: [u8; 32],
+    pub visit: [u8; 32],
+    pub until: i64,
+}
+
 /// The shared entries of visits.
 #[async_trait]
 pub trait VisitStore: Send + Sync {
+    /// Claims the traces in their order. For each: whether the trace is its visit's now. The first
+    /// visit keeps a trace until [`CLAIM_GRACE_SECONDS`] after `until`. A store with `max` claims
+    /// takes no new one. A tenant with `tenant_max` lets go the claim that ends first, and takes
+    /// none that ends then or before, so nobody claims again what it let go.
+    async fn claim(
+        &self,
+        claims: &[TraceClaim],
+        max: usize,
+        tenant_max: usize,
+    ) -> StoreResult<Vec<bool>>;
+
     /// Stores `entries` in their order, each living `ttl`, with the bounds of the module docs
     /// (`max` in all, `tenant_max` per tenant). The number stored.
     async fn put(
@@ -169,10 +202,14 @@ struct MemRow {
 struct MemRows {
     next: u64,
     rows: BTreeMap<u64, MemRow>,
+    /// The visit and the end time by tenant and trace.
+    claims: HashMap<(TenantId, [u8; 32]), ([u8; 32], i64)>,
 }
 
 impl MemRows {
     fn drop_expired(&mut self, now: Instant) -> u64 {
+        let oldest = ruum_core::now().unix_timestamp() - CLAIM_GRACE_SECONDS;
+        self.claims.retain(|_, (_, until)| *until > oldest);
         let before = self.rows.len();
         self.rows.retain(|_, r| now < r.expires);
         (before - self.rows.len()) as u64
@@ -215,6 +252,42 @@ impl MemoryVisitStore {
 
 #[async_trait]
 impl VisitStore for MemoryVisitStore {
+    async fn claim(
+        &self,
+        claims: &[TraceClaim],
+        max: usize,
+        tenant_max: usize,
+    ) -> StoreResult<Vec<bool>> {
+        let max = max.clamp(1, CLAIMS_MAX);
+        let tenant_max = tenant_max.clamp(1, max);
+        let mut m = self.inner.lock().expect("visit store lock");
+        m.drop_expired(Instant::now());
+        let oldest = ruum_core::now().unix_timestamp() - CLAIM_GRACE_SECONDS;
+        let mut out = Vec::with_capacity(claims.len());
+        for c in claims {
+            if let Some((visit, _)) = m.claims.get(&(c.tenant, c.trace)) {
+                out.push(*visit == c.visit);
+                continue;
+            }
+            let mine = m.claims.iter().filter(|((t, _), _)| *t == c.tenant);
+            if mine.clone().count() >= tenant_max {
+                let first = mine.min_by_key(|(_, (_, until))| *until);
+                let (key, end) = first.map(|(k, (_, u))| (*k, *u)).expect("a full share");
+                if c.until <= end {
+                    out.push(false);
+                    continue;
+                }
+                m.claims.remove(&key);
+            }
+            let fits = m.claims.len() < max && c.until > oldest;
+            if fits {
+                m.claims.insert((c.tenant, c.trace), (c.visit, c.until));
+            }
+            out.push(fits);
+        }
+        Ok(out)
+    }
+
     async fn put(
         &self,
         entries: &[StoredEntry],
@@ -384,6 +457,34 @@ fn int(n: usize) -> i32 {
 
 #[async_trait]
 impl VisitStore for PgVisitStore {
+    async fn claim(
+        &self,
+        claims: &[TraceClaim],
+        max: usize,
+        tenant_max: usize,
+    ) -> StoreResult<Vec<bool>> {
+        let mut out = Vec::with_capacity(claims.len());
+        for chunk in claims.chunks(PUT_BATCH) {
+            let answers = sqlx::query_scalar::<_, Vec<bool>>(
+                "select ruum_gateway_trace_claim($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(chunk.iter().map(|c| c.tenant.0).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|c| c.trace.to_vec()).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|c| c.visit.to_vec()).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|c| c.until).collect::<Vec<_>>())
+            .bind(int(max))
+            .bind(int(tenant_max))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| db_error("claim", e))?;
+            if answers.len() != chunk.len() {
+                return Err(StoreError("visit store claim: not one answer each".into()));
+            }
+            out.extend(answers);
+        }
+        Ok(out)
+    }
+
     async fn put(
         &self,
         entries: &[StoredEntry],
@@ -610,6 +711,14 @@ impl SharedVisits {
         *blake3::keyed_hash(&self.hash_key, visit_hash).as_bytes()
     }
 
+    /// The key of a trace in the claims: a keyed hash, in a domain of its own.
+    fn trace_key(&self, trace: &str) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_keyed(&self.hash_key);
+        h.update(b"ruum-gateway-trace\0");
+        h.update(trace.as_bytes());
+        *h.finalize().as_bytes()
+    }
+
     /// Waits until the flusher ([`spawn_visit_flusher`]) has written what is in the outbox now, at
     /// most [`WRITTEN_WAIT`]. For the press of the report button: the next request of the report
     /// may reach another replica, which must find the page's traces. The caller takes no
@@ -629,9 +738,11 @@ impl SharedVisits {
         }
     }
 
-    /// Writes the waiting entries of `visits` (all of them, in batches). Per visit and kind only
-    /// the newest that the store would keep go out. The number stored. On an error the rest of
-    /// this round is dropped (the replica's own map still has them).
+    /// Claims the waiting traces of `visits` and writes the waiting entries (all of them, in
+    /// batches), without the traces of another page. Per visit and kind only the newest that the
+    /// store would keep go out. The number stored. On an error the rest of this round is dropped:
+    /// the replica's own map still has the claimed traces and the locators, and a trace without an
+    /// answer waits again when its page shows it again.
     pub async fn flush(&self, visits: &Visits) -> StoreResult<u64> {
         let Some(store) = &self.store else {
             return Ok(0);
@@ -640,16 +751,55 @@ impl SharedVisits {
         if out.is_empty() {
             return Ok(0);
         }
+        for o in &out {
+            if let VisitEntry::Trace(t) = &o.entry {
+                visits.settle(&o.visit, t, Claim::Open);
+            }
+        }
         let entries = self.coalesce(out);
+        let mut asked: Vec<(usize, TraceClaim)> = Vec::new();
+        for (i, (o, e)) in entries.iter().enumerate() {
+            if let VisitEntry::Trace(t) = &o.entry {
+                let claim = TraceClaim {
+                    tenant: e.tenant,
+                    trace: self.trace_key(&t.trace_id),
+                    visit: e.visit,
+                    until: o.until,
+                };
+                asked.push((i, claim));
+            }
+        }
+        // The traces of a tenant together: the store counts a tenant once then.
+        asked.sort_by_key(|(_, c)| c.tenant.0);
+        let claims: Vec<TraceClaim> = asked.iter().map(|(_, c)| *c).collect();
+        let mut refused = std::collections::HashSet::new();
+        if !claims.is_empty() {
+            let answers = store.claim(&claims, CLAIMS_MAX, CLAIMS_PER_TENANT).await?;
+            for ((i, _), mine) in asked.into_iter().zip(answers) {
+                let claim = if mine { Claim::Held } else { Claim::Refused };
+                if let VisitEntry::Trace(t) = &entries[i].0.entry {
+                    visits.settle(&entries[i].0.visit, t, claim);
+                }
+                if !mine {
+                    refused.insert(i);
+                }
+            }
+        }
+        let entries: Vec<StoredEntry> = entries
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !refused.contains(i))
+            .map(|(_, (_, e))| e)
+            .collect();
         store
             .put(&entries, VISIT_TTL, self.max, self.tenant_max)
             .await
     }
 
     /// The entries to store: the newest `cap` per visit, tenant and kind, in their order.
-    fn coalesce(&self, out: Vec<Outgoing>) -> Vec<StoredEntry> {
+    fn coalesce(&self, out: Vec<Outgoing>) -> Vec<(Outgoing, StoredEntry)> {
         let mut seen: HashMap<(TenantId, [u8; 32], EntryKind), usize> = HashMap::new();
-        let mut keep: Vec<StoredEntry> = Vec::with_capacity(out.len());
+        let mut keep: Vec<(Outgoing, StoredEntry)> = Vec::with_capacity(out.len());
         for o in out.into_iter().rev() {
             let (tenant, kind, payload) = encode(&o.entry);
             let visit = self.row_key(&o.visit);
@@ -658,12 +808,13 @@ impl SharedVisits {
                 continue;
             }
             *n += 1;
-            keep.push(StoredEntry {
+            let entry = StoredEntry {
                 tenant,
                 visit,
                 kind,
                 payload,
-            });
+            };
+            keep.push((o, entry));
         }
         keep.reverse();
         keep
@@ -784,6 +935,88 @@ pub mod conformance {
         entries_written_on_one_replica_are_read_on_another(a, b).await;
         a_visit_keeps_its_newest_entries(a, b).await;
         entries_expire_and_the_sweep_deletes_them(a, b).await;
+        the_first_visit_that_claims_a_trace_keeps_it(a, b).await;
+        a_trace_that_was_let_go_is_not_claimed_again(a, b).await;
+    }
+
+    fn claim(tenant: TenantId, trace: u8, visit: u8, until: i64) -> TraceClaim {
+        TraceClaim {
+            tenant,
+            trace: key(trace),
+            visit: key(visit),
+            until,
+        }
+    }
+
+    /// Kimi's independent review of CONSENT-1, finding 1: one visit has a trace on every replica.
+    pub async fn the_first_visit_that_claims_a_trace_keeps_it(
+        a: &dyn VisitStore,
+        b: &dyn VisitStore,
+    ) {
+        let (t, other) = (TenantId::new(), TenantId::new());
+        let end = ruum_core::now().unix_timestamp() + 60;
+        let (max, share) = (CLAIMS_MAX, CLAIMS_PER_TENANT);
+        let first = [claim(t, 1, 1, end), claim(t, 2, 1, end)];
+        assert_eq!(a.claim(&first, max, share).await.unwrap(), [true, true]);
+        let then = [
+            claim(t, 1, 2, end),
+            claim(t, 3, 2, end),
+            claim(t, 2, 1, end),
+            claim(other, 1, 2, end),
+        ];
+        assert_eq!(
+            b.claim(&then, max, share).await.unwrap(),
+            [false, true, true, true]
+        );
+        assert_eq!(a.claim(&then[..1], max, share).await.unwrap(), [false]);
+        // A claim outlives its proof a little, and nobody claims with a proof that ended long ago.
+        let now = ruum_core::now().unix_timestamp();
+        let late = now - CLAIM_GRACE_SECONDS + 60;
+        let old = now - CLAIM_GRACE_SECONDS - 60;
+        let put = [claim(t, 4, 1, late), claim(t, 5, 1, old)];
+        assert_eq!(a.claim(&put, max, share).await.unwrap(), [true, false]);
+        b.sweep().await.unwrap();
+        assert_eq!(
+            b.claim(&[claim(t, 4, 2, late)], max, share).await.unwrap(),
+            [false]
+        );
+    }
+
+    /// A tenant at its share lets go the claim whose proof ends first, and that trace stays without
+    /// a page. No claim of a tenant ends another tenant's.
+    pub async fn a_trace_that_was_let_go_is_not_claimed_again(
+        a: &dyn VisitStore,
+        b: &dyn VisitStore,
+    ) {
+        let (t, other) = (TenantId::new(), TenantId::new());
+        let end = ruum_core::now().unix_timestamp() + 60;
+        let (max, share) = (CLAIMS_MAX, 2);
+        assert_eq!(
+            a.claim(&[claim(other, 9, 9, end)], max, share)
+                .await
+                .unwrap(),
+            [true]
+        );
+        let three = [
+            claim(t, 1, 1, end),
+            claim(t, 2, 1, end + 1),
+            claim(t, 3, 1, end + 2),
+        ];
+        assert_eq!(a.claim(&three, max, share).await.unwrap(), [true; 3]);
+        let again = [
+            claim(t, 1, 2, end),
+            claim(t, 2, 2, end + 1),
+            claim(t, 3, 2, end + 2),
+            claim(other, 9, 2, end),
+        ];
+        assert_eq!(b.claim(&again, max, share).await.unwrap(), [false; 4]);
+        // A full store takes no new claim, and keeps the ones it has.
+        assert_eq!(
+            b.claim(&[claim(TenantId::new(), 1, 1, end), three[2]], 1, 1)
+                .await
+                .unwrap(),
+            [false, true]
+        );
     }
 
     /// Entries of replica A are read on replica B, in their order; another tenant's visit with
@@ -996,6 +1229,39 @@ mod tests {
             &UserTokenSigner::from_seed("https://ruum.localhost", [4u8; 32]).unwrap(),
         );
         assert!(other.fetch(&visit, s.tenant).await.unwrap().0.is_empty());
+    }
+
+    /// Two pages that show one proof on two replicas (Kimi's independent review of CONSENT-1,
+    /// finding 1): the first flush decides, and the other page has the trace nowhere.
+    #[tokio::test]
+    async fn one_page_keeps_a_trace_across_replicas() {
+        let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [3u8; 32]).unwrap();
+        let store: Arc<dyn VisitStore> = Arc::new(MemoryVisitStore::new());
+        let shared = SharedVisits::new(store, &tokens);
+        let (a, b) = (Visits::default(), Visits::default());
+        a.share();
+        b.share();
+        let (s, trace) = (site(), format!("{:032x}", 7));
+        let (first, second) = (
+            crate::session::random_value(),
+            crate::session::random_value(),
+        );
+        a.record(&first, None, s, trace.clone(), true);
+        b.record(&second, None, s, trace.clone(), true);
+        assert!(
+            b.claimed_traces(&second).is_empty(),
+            "nothing before the claim"
+        );
+        assert_eq!(shared.flush(&a).await.unwrap(), 1);
+        assert_eq!(shared.flush(&b).await.unwrap(), 0);
+        assert_eq!(a.claimed_traces(&first).len(), 1);
+        assert!(b.traces(&second).is_empty() && b.claimed_traces(&second).is_empty());
+        assert_eq!(shared.fetch(&first, s.tenant).await.unwrap().0.len(), 1);
+        assert!(shared.fetch(&second, s.tenant).await.unwrap().0.is_empty());
+        // The first page on the other replica has it too.
+        b.record(&first, None, s, format!("{:032x}", 8), true);
+        assert_eq!(shared.flush(&b).await.unwrap(), 1);
+        assert_eq!(shared.fetch(&first, s.tenant).await.unwrap().0.len(), 2);
     }
 
     /// A flush sends only the newest entries per visit that the store keeps.

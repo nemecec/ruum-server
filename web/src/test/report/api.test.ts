@@ -5,6 +5,7 @@ import {
   generateHandoffState,
   HANDOFF_STATE_RE,
   readFragmentToken,
+  readPageRef,
   receiptUrlForToken,
   summarizePreviewFields,
   validateAppOrigin,
@@ -58,6 +59,15 @@ describe('report origin helpers', () => {
     expect(state).toMatch(HANDOFF_STATE_RE)
     expect(buildHandoffUrl('https://garden.acme.ruumapps.net', state)).toBe(
       `https://garden.acme.ruumapps.net/.ruum/v1/reports/handoff?state=${state}`,
+    )
+    // Card CONSENT-1: the gateway's reference to the page goes on, and nothing else does.
+    const ref = 'Ab_-'.repeat(20)
+    expect(readPageRef(`#page=${ref}`)).toBe(ref)
+    for (const bad of ['', '#', '#page=', '#page=short', `#page=${ref}&state=x`, `#page=${ref}%26`, `#other=${ref}`]) {
+      expect(readPageRef(bad)).toBeUndefined()
+    }
+    expect(buildHandoffUrl('https://garden.acme.ruumapps.net', state, ref)).toBe(
+      `https://garden.acme.ruumapps.net/.ruum/v1/reports/handoff?state=${state}&page=${ref}`,
     )
   })
 
