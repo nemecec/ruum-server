@@ -2738,7 +2738,11 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
     );
     assert_eq!(running().await.activity, None);
     assert!(mark(a, c.pending).await.unwrap());
-    assert!(running().await.activity.is_some());
+    let runs = running().await.activity;
+    assert!(runs.is_some());
+    // Also while its time runs, no other instance moves it on (the slot was given to a new one).
+    assert_eq!(mark_at(a, Uuid::now_v7(), 4).await.unwrap(), None);
+    assert_eq!(running().await.activity, runs);
     assert_eq!(
         s.admit_sandbox(a, Uuid::now_v7(), env, 4, long)
             .await
