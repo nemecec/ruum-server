@@ -388,7 +388,8 @@ secret.
       connect). After 10 s the start fails as in point 7: the pod took no launch data, so the run ends as
       `killed` (the platform's end, no crash and no rollback) and the next request starts a new
       pod. The bound is the driver's `start_period`, so the wait alone never makes an app unhealthy.
-      The first line of the pod's log says how long the wait took; `status.sh --netpol` reads it.
+      The first line of the pod's log says how long the wait took; `status.sh --netpol` reads it from
+      a pod that is only the release's supervisor.
       Starts, wakes and jobs go this way; the Docker driver has no such agent and no wait. Then it
       empties `/dev/termination-log`, reads the launch data **once** (below) and checks it:
       at most 256 values, 16 KiB per value, 256 KiB in all (the limits of `ruum-core`'s

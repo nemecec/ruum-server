@@ -37,10 +37,10 @@ case "$1 $2" in
   "get service") case "$3" in
       kubernetes) echo -n 10.96.0.1 ;; ruum-egress) echo -n 10.96.1.1 ;; ruum-gateway) echo -n 10.96.1.2 ;;
       ruum-server) echo -n 10.96.1.3 ;; ruum-server-internal) echo -n 10.96.1.4 ;; ruum-runtime-api) echo -n 10.96.1.5 ;;
-      pg-rw) echo -n 10.96.1.6 ;; spicedb) echo -n 10.96.1.7 ;; kube-dns) echo -n 10.96.1.8 ;; ruum-registry) echo -n 10.96.1.9 ;;
+      pg-rw) echo -n 10.96.1.6 ;; spicedb) echo -n 10.96.1.7 ;; kube-dns) echo -n 10.96.1.8 ;; ruum-registry) echo -n 10.96.1.9 ;; ruum-supervisor) echo -n 10.96.1.10 ;;
       *) echo "no service $3" >&2; exit 1 ;;
     esac ;;
-  "get deployment") echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUUM_BUILDER","value":"'"${FAKE_BUILDER-kubernetes}"'"},{"name":"RUUM_KUBE_SUPERVISOR_IMAGE","value":"r/sup@sha256:new"}]}]}}}}' ;;
+  "get deployment") echo '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUUM_BUILDER","value":"'"${FAKE_BUILDER-kubernetes}"'"},{"name":"RUUM_KUBE_SUPERVISOR_IMAGE","value":"'"${FAKE_SUPERVISOR-r/sup@sha256:new}"'"}]}]}}}}' ;;
   "get pods") case "$all" in
       *app=ruum-gateway*"-o name"*) [[ -n "${FAKE_NO_GATEWAY:-}" ]] || echo pod/ruum-gateway-0 ;;
       *app=ruum-gateway*) echo -n ruum-gateway-0 ;;
@@ -50,11 +50,6 @@ case "$1 $2" in
         jq -n --argjson n "${FAKE_NODES:-3}" --arg a "${FAKE_AGENT---fail-open=false}" --arg r "${FAKE_AGENT_READY-True}" '{items: [range(1; $n + 1)
           | {metadata: {name: "agent-\(.)"}, spec: {nodeName: "n\(.)", containers: [{args: (["/bin/netpol", "--nfqueue-id=98"] + [if . == 2 then $a else "--fail-open=false" end])}]},
              status: {conditions: [{type: "Ready", status: (if . == 2 then $r else "True" end)}]}}]}' ;;
-      # The apps: FAKE_APPS (default "a1"), each with the live supervisor; old* has an earlier one.
-      *ruum.managed=ruum-runtime*)
-        jq -n --arg a "${FAKE_APPS-a1}" '{items: [$a | split(" ")[] | select(. != "") | {metadata: {name: .},
-          spec: {initContainers: [{image: (if startswith("old") then "r/sup@sha256:old" else "r/sup@sha256:new" end)}]},
-          status: {containerStatuses: [{name: "app", state: {running: {}}}]}}]}' ;;
       *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
     esac ;;
   "get pod") case "$all" in
@@ -67,7 +62,7 @@ case "$1 $2" in
     o="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     printf '%s\n' "$o" >"$S/pod-$2"
     case "$ns/$2" in
-      ruum-apps/sandbox-peer) exit 0 ;;
+      ruum-apps/sandbox-peer | ruum-apps/sandbox-wait-*) exit 0 ;;
       ruum-builds/build-probe)
         for t in $(jq -r '.spec.containers[0].command[3:][]' <<<"$o"); do
           if grep -qxF "build $t" "$S/open"; then echo "$t open"; else echo "$t closed"; fi
@@ -83,9 +78,8 @@ case "$1 $2" in
     name=""
     while [[ $# -gt 0 && "$1" != -- ]]; do [[ "$1" == -c ]] && name="$2"; shift; done
     printf '%s\n' "$4" >"$S/cmd-$name" ;;
-  # The log of an app: a* begins with the supervisor's wait, late* has it after a line of the app.
-  logs\ a[0-9]*) printf 'ruum-supervisor: the network policies hold after 412 ms (before: the refused path x answered)\nhello\n' ;;
-  logs\ late*) printf 'hello\nruum-supervisor: the network policies hold after 1 ms\n' ;;
+  # The supervisor's own pod: what FAKE_WAIT says.
+  logs\ sandbox-wait-*) printf '%s\n' "${FAKE_WAIT-ruum-supervisor: the network policies hold after 412 ms (before: the refused path x answered)}" ;;
   logs\ *) answer gateway "$(cat "$S/cmd-$4")" ;;
   *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
 esac
@@ -176,15 +170,20 @@ has "fail=0 infra=0" "and no failure"
 section sbstart FAKE_SANDBOX_START=10.20.1.1:6443
 has "FAIL sandbox@n1: refused paths were open in the container's first moment: 10.20.1.1:6443" "a path open to a sandbox only at its start fails"
 echo "== netpol-isolation.sh: the wait of the sandboxes"
-section waits "FAKE_APPS=a1 old1 late1"
-has "PASS sandbox a1 started its app when its network policies held: after 412 ms" "the wait is read from the pod's log"
-has "WARNING the wait of the sandboxes: not in the logs of late1 (" "an app without the line is a warning next to one with it; the earlier release's app does not count"
-has "fail=0 infra=0" "and no failure"
-section nowait FAKE_APPS=late1
-has "FAIL the wait of the sandboxes: no log of late1 begins with" "a line that the app printed itself is no proof"
-has "fail=1" "and fails the probe"
-section noapps "FAKE_APPS=old1"
-has "SKIP the wait of the sandboxes: no app of the live release's supervisor runs" "without an app of this release there is nothing to read"
+section waits
+for n in n1 n2; do has "PASS the wait of a sandbox@$n: the network policies hold after 412 ms (before: " "the wait on $n is read from the log of the supervisor's own pod"; done
+jq -e '.spec | .nodeName == "n1" and .runtimeClassName == "gvisor" and .serviceAccountName == "ruum-sandbox" and (.containers | length) == 1
+  and .containers[0].image == "r/sup@sha256:new" and .containers[0].command[0:4] == ["/ruum-supervisor", "run", "--launch-url", "http://10.96.1.10:8091"]
+  and .containers[0].command[4:6] == ["--identity-file", "/ruum/id/none"]' "$S/pod-sandbox-wait-n1" >/dev/null &&
+  ok "netpol-isolation: that pod is only the live release's supervisor, without an identity" || bad "netpol-isolation: the pod of the wait has an unexpected shape"
+grep -q 'delete pod sandbox-wait-n2 --ignore-not-found --wait=false' "$S/calls" && ok "netpol-isolation: and is deleted at the end" || bad "netpol-isolation: the pod of the wait stays"
+section waitfails "FAKE_WAIT=ruum-supervisor: the launch failed: the network policies do not hold for this sandbox after 10 s"
+has "FAIL the wait of a sandbox@n1: ruum-supervisor: the launch failed: the network policies do not hold" "policies that do not hold fail"
+has "fail=1" "and fail the probe"
+section nowait FAKE_WAIT=
+has "FAIL the wait of a sandbox@n1: the supervisor of the live release says nothing about the network policies" "a supervisor without the wait fails"
+section nodriver FAKE_SUPERVISOR=
+has "SKIP the wait of the sandboxes: the live release does not run the Kubernetes driver" "a release without the driver skips the wait"
 section nonodes FAKE_NO_NODES=1
 has "FAIL the isolation of sandboxes and builds: the nodes could not be read" "an unread node list fails"
 section onenode FAKE_NODES=1
