@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { client, RuumApiError, unwrap, type Schemas } from '../api/client'
+import { publicClient, RuumApiError, unwrap, type Schemas } from '../api/client'
 import { fragmentToken, INVITATION_TOKEN_KEY } from '../app/auth'
 
 export type InvitationPreview = Schemas['InvitationPreview']
@@ -44,7 +44,7 @@ export function useInvitationPreview(token: string): PreviewState {
   useEffect(() => {
     if (!token) return
     let active = true
-    unwrap(client.POST('/v1/invitations/preview', { body: { token } }))
+    unwrap(publicClient.POST('/v1/invitations/preview', { body: { token } }))
       .then((preview) => active && setState({ token, value: { kind: 'found', preview } }))
       .catch((e: unknown) => {
         if (!active) return

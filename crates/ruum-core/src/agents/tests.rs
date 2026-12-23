@@ -1243,6 +1243,255 @@ async fn oauth_code_flow_with_pkce_and_rotation(a: Area) {
     );
 }
 
+/// The member approves `client` for `agent`; the one-time code.
+async fn approved_code(a: &Area, t: &Team, client: &OAuthClient, agent: AgentId) -> String {
+    let sealed = a
+        .oauth
+        .start_authorization(request(client, a))
+        .await
+        .unwrap();
+    let redirect = a
+        .oauth
+        .consent(&Actor::user(t.member.id), approval(t, sealed, agent))
+        .await
+        .unwrap();
+    query_param(&redirect, "code").unwrap()
+}
+
+fn approval(t: &Team, sealed: String, agent: AgentId) -> Consent {
+    Consent {
+        request: sealed,
+        approve: true,
+        tenant_id: Some(t.tenant.id),
+        agent_id: Some(agent),
+        new_agent: None,
+    }
+}
+
+fn code_request(client: &OAuthClient, code: &str) -> TokenRequest {
+    TokenRequest::AuthorizationCode {
+        code: code.into(),
+        code_verifier: VERIFIER.into(),
+        client_id: client.client_id.clone(),
+        redirect_uri: REDIRECT.into(),
+        resource: None,
+    }
+}
+
+fn refresh_request(client: &OAuthClient, token: &str) -> TokenRequest {
+    TokenRequest::RefreshToken {
+        refresh_token: token.into(),
+        client_id: client.client_id.clone(),
+        resource: None,
+    }
+}
+
+/// Card IDEMP-1 (AUTH-2): a thief who refreshed more than once is found too. The first token of
+/// the chain comes back three rotations later: the grant ends, and one audit entry says so.
+async fn reuse_of_any_old_refresh_token_ends_the_grant(a: Area) {
+    let t = team(&a).await;
+    let client = register_client(&a).await;
+    let agent = a
+        .agents
+        .register(&ctx(t.tenant.id, t.member.id), new_agent("mcp", None))
+        .await
+        .unwrap();
+    let code_value = approved_code(&a, &t, &client, agent.id).await;
+    let mut chain = vec![
+        a.oauth
+            .token(code_request(&client, &code_value))
+            .await
+            .unwrap()
+            .refresh_token
+            .unwrap(),
+    ];
+    for _ in 0..3 {
+        let last = refresh_request(&client, chain.last().unwrap());
+        chain.push(a.oauth.token(last).await.unwrap().refresh_token.unwrap());
+    }
+    // A token that was never issued ends nothing.
+    let unknown = format!("{REFRESH_PREFIX}{}", "x".repeat(43));
+    assert!(
+        a.oauth
+            .token(refresh_request(&client, &unknown))
+            .await
+            .is_err()
+    );
+    let next = a
+        .oauth
+        .token(refresh_request(&client, &chain[3]))
+        .await
+        .expect("the grant lives");
+    chain.push(next.refresh_token.unwrap());
+    // The victim's token, then the thief's current one, then the victim's again.
+    for token in [&chain[0], &chain[4], &chain[0]] {
+        assert_eq!(
+            a.oauth
+                .token(refresh_request(&client, token))
+                .await
+                .unwrap_err()
+                .error,
+            "invalid_grant"
+        );
+    }
+    let found: Vec<_> = crate::identity::tests::audit_actions(&a, t.tenant.id)
+        .await
+        .into_iter()
+        .filter(|e| e.action == "agent.oauth_reuse_detected")
+        .collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].data["client_id"], client.client_id.as_str());
+}
+
+/// Card IDEMP-1 (AUTH-2): the rotations of a server of the previous release, which does not know
+/// the table of the spent tokens, count too (the trigger of migration 0077).
+#[sqlx::test(migrations = "../../migrations")]
+async fn reuse_after_rotations_of_the_previous_release_ends_the_grant(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let client = register_client(&a).await;
+    let agent = a
+        .agents
+        .register(&ctx(t.tenant.id, t.member.id), new_agent("mcp", None))
+        .await
+        .unwrap();
+    let code_value = approved_code(&a, &t, &client, agent.id).await;
+    let first = a
+        .oauth
+        .token(code_request(&client, &code_value))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let mut last = String::new();
+    for _ in 0..2 {
+        last = crate::identity::secret::random_secret(REFRESH_PREFIX);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // The statement of the previous release.
+        sqlx::query(
+            "update agent_oauth_grants set previous_refresh_hash = refresh_token_hash, \
+             refresh_token_hash = $2 where agent_id = $1",
+        )
+        .bind(agent.id)
+        .bind(&crate::identity::secret::sha256(&last)[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for token in [&first, &last] {
+        let e = a.oauth.token(refresh_request(&client, token)).await;
+        assert_eq!(e.unwrap_err().error, "invalid_grant");
+    }
+}
+
+/// Waits until a statement of this test's database waits for a lock.
+async fn wait_for_a_lock_wait(pool: &sqlx::PgPool) {
+    for _ in 0..1000 {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nothing waits for the lock");
+}
+
+/// The first statement of a disable (`set_disabled`, `remove_member`): the agent row is locked
+/// and changed, its grants not yet.
+async fn half_a_disable(
+    pool: &sqlx::PgPool,
+    agent: AgentId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update agents set disabled_at = now(), disabled_reason = 'by_owner' where id = $1",
+    )
+    .bind(agent)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+/// The second statement of the disable, then the commit. It fails when another transaction
+/// holds a grant of the agent (in production a deadlock, and the disable can be the loser).
+async fn finish_the_disable(mut tx: sqlx::Transaction<'static, sqlx::Postgres>, agent: AgentId) {
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update agent_oauth_grants set ended_at = now() where agent_id = $1 and ended_at is null",
+    )
+    .bind(agent)
+    .execute(&mut *tx)
+    .await
+    .expect("nobody holds a grant while it waits for the agent");
+    tx.commit().await.unwrap();
+}
+
+/// Card IDEMP-1 (AUTH-7): one lock order, the agent before its grants. A refresh, a code
+/// exchange and a consent that meet a disable wait for the agent without a lock on a grant, so
+/// the disable always ends, and they are refused after it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_disable_never_deadlocks_with_a_token_request(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let client = register_client(&a).await;
+    let mc = ctx(t.tenant.id, t.member.id);
+    let agent = a
+        .agents
+        .register(&mc, new_agent("mcp", None))
+        .await
+        .unwrap()
+        .id;
+    for with_code in [false, true] {
+        let code_value = approved_code(&a, &t, &client, agent).await;
+        let mut req = code_request(&client, &code_value);
+        if !with_code {
+            let token = a.oauth.token(req).await.unwrap().refresh_token.unwrap();
+            req = refresh_request(&client, &token);
+        }
+        let disable = half_a_disable(&pool, agent).await;
+        let oauth = a.oauth.clone();
+        let asked = tokio::spawn(async move { oauth.token(req).await });
+        wait_for_a_lock_wait(&pool).await;
+        finish_the_disable(disable, agent).await;
+        assert_eq!(asked.await.unwrap().unwrap_err().error, "invalid_grant");
+        a.agents.set_disabled(&mc, agent, false).await.unwrap();
+    }
+    // A consent for the agent: no live grant is left on an agent that was just disabled.
+    let sealed = a
+        .oauth
+        .start_authorization(request(&client, &a))
+        .await
+        .unwrap();
+    let consent = approval(&t, sealed, agent);
+    let member = Actor::user(t.member.id);
+    let disable = half_a_disable(&pool, agent).await;
+    let oauth = a.oauth.clone();
+    let asked = tokio::spawn(async move { oauth.consent(&member, consent).await });
+    wait_for_a_lock_wait(&pool).await;
+    finish_the_disable(disable, agent).await;
+    assert_eq!(code(asked.await.unwrap()), ErrorCode::AgentDisabled);
+    assert_eq!(a.oauth.end_grants(t.tenant.id, agent).await.unwrap(), 0);
+}
+
 /// An agent whose scope has expired (`scope.expires_at`) is refused everywhere: per request
 /// (`authenticate`), at the key exchange, and at the OAuth code and refresh grants. Before the
 /// expiry all of them work.
@@ -1413,6 +1662,7 @@ crate::conformance!(
     guests_register_no_agents_while_guests_are_off,
     keys_exchange_for_short_tokens,
     oauth_code_flow_with_pkce_and_rotation,
+    reuse_of_any_old_refresh_token_ends_the_grant,
     an_expired_scope_ends_the_agent,
 );
 

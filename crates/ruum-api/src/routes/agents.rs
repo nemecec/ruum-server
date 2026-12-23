@@ -216,10 +216,16 @@ pub async fn oauth_consent(
     State(state): State<AppState>,
     Principal(who): Principal,
     JsonBody(body): JsonBody<Consent>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     require_user(&who)?;
     let redirect_to = state.services.oauth.consent(&who.actor, body).await?;
-    Ok(Json(json!({ "redirect_to": redirect_to })))
+    // The URL holds the one-time code: the idempotency layer must not keep it (decision 0001-7;
+    // card IDEMP-1, AUTH-8).
+    Ok((
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "redirect_to": redirect_to })),
+    )
+        .into_response())
 }
 
 /// Get an access token (authorization code, refresh token or API key exchange).

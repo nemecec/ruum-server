@@ -15,7 +15,17 @@
 //! token, an OAuth client secret, an invitation token, a share link token), or that says
 //! `Cache-Control: no-store` (for example the share-link access token of `resolveShareLink`),
 //! is never kept: the stores keep [`secret_withheld`] in its place, so a retry gets
-//! `409 conflict` and the secret is never in the database (decision 0001-7: only SHA-256).
+//! `409 conflict` and the secret is never in the database (decision 0001-7: only SHA-256). The
+//! same holds for an answer larger than [`MAX_STORED_BODY`], so no caller can fill the platform
+//! database that all tenants share with stored answers (card IDEMP-1, WEB-2).
+//!
+//! The trigger `idempotency_keys_answer` (migration 0076) keeps the rows of a tenant's database,
+//! OAuth codes and large answers out of the table also for a server of the previous release. Rows
+//! from before the trigger end with their key after [`KEY_HOURS`]; until then [`replayable`]
+//! never gives such an answer out.
+//!
+//! A server error gives the key up, unless the write is known to be committed ([`CommitMark`]):
+//! then the key stays taken, and a retry gets [`failed_after_commit`].
 
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::identity::secret;
@@ -24,12 +34,17 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// How long a key is kept.
 pub const KEY_HOURS: i64 = 24;
+
+/// The largest response body that is kept for a retry (256 KiB). Provisional: chosen from the
+/// review of WEB-2, not measured. Migration 0076 has the same number.
+pub const MAX_STORED_BODY: usize = 256 * 1024;
 
 /// A stored response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +73,11 @@ pub fn body_holds_secret(body: &[u8]) -> bool {
     })
 }
 
-/// Whether a response must not be kept: it holds a secret, or says `Cache-Control: no-store`.
+/// Whether a response must not be kept: it is larger than [`MAX_STORED_BODY`], holds a secret, or
+/// says `Cache-Control: no-store`.
 pub fn must_not_store(response: &StoredResponse) -> bool {
-    body_holds_secret(&response.body)
+    response.body.len() > MAX_STORED_BODY
+        || body_holds_secret(&response.body)
         || response.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("cache-control") && v.to_ascii_lowercase().contains("no-store")
         })
@@ -73,12 +90,13 @@ pub fn secret_withheld(status: u16) -> StoredResponse {
         ErrorCode::Conflict,
         format!(
             "the first request with this Idempotency-Key succeeded (HTTP {status}); its answer \
-             held a secret that is shown only once, so it is not kept"
+             is not kept (a secret that is shown only once, rows of a database, or an answer \
+             that is too large)"
         ),
     )
     .with_hint(
-        "list the resource to find what the first request made; if its secret is lost, revoke \
-         it and make a new one with a new key",
+        "read the resource to find what the first request did; if a secret is lost, revoke it \
+         and make a new one with a new key",
     );
     StoredResponse {
         status: 409,
@@ -95,6 +113,76 @@ pub fn storable(response: &StoredResponse) -> StoredResponse {
     } else {
         response.clone()
     }
+}
+
+/// A stored answer as a retry may get it. A server of the previous release could store the rows of
+/// `queryDatabase` and the OAuth code of `oauthConsent` before migration 0076; such an answer is
+/// replaced by [`secret_withheld`]. The rule is that of the trigger of the migration.
+pub fn replayable(path: &str, stored: StoredResponse) -> StoredResponse {
+    let query = path
+        .strip_prefix("/v1/databases/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, tail)| tail == "query");
+    let keep = if path == "/v1/oauth/consent" {
+        stored.status >= 400
+    } else if query && stored.status != 409 {
+        stored.status == 200
+            && serde_json::from_slice::<serde_json::Value>(&stored.body)
+                .is_ok_and(|v| v["rows"].as_array().is_some_and(Vec::is_empty))
+    } else {
+        true
+    };
+    if keep {
+        stored
+    } else {
+        secret_withheld(stored.status)
+    }
+}
+
+/// What is kept when a request failed after its write was committed ([`CommitMark`]): `409
+/// conflict`, so a retry does not write a second time.
+pub fn failed_after_commit(status: u16) -> StoredResponse {
+    let error = ApiError::new(
+        ErrorCode::Conflict,
+        format!(
+            "the first request with this Idempotency-Key wrote its change and then failed \
+             (HTTP {status})"
+        ),
+    )
+    .with_hint("read the resource to see the change; use a new key for a new request");
+    StoredResponse {
+        status: 409,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap_or_default(),
+    }
+}
+
+tokio::task_local! {
+    /// The mark of the request that runs in this task.
+    static COMMITTED: Arc<AtomicBool>;
+}
+
+/// Whether the write of a request is known to be committed. The idempotency layer runs the
+/// request in [`Self::watch`]; the code that commits calls [`write_committed`].
+#[derive(Clone, Debug, Default)]
+pub struct CommitMark(Arc<AtomicBool>);
+
+impl CommitMark {
+    /// Runs `f`; a [`write_committed`] in it sets this mark. Not in tasks that `f` spawns.
+    pub async fn watch<F: Future>(&self, f: F) -> F::Output {
+        COMMITTED.scope(self.0.clone(), f).await
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Says that the write which the request asked for is committed, so a later server error does not
+/// give its idempotency key up. Call it only for that write, right after its commit, not for a
+/// side effect that a retry may repeat. Outside [`CommitMark::watch`] it does nothing.
+pub fn write_committed() {
+    let _ = COMMITTED.try_with(|c| c.store(true, Ordering::SeqCst));
 }
 
 /// What [`IdempotencyStore::begin`] found.
@@ -196,7 +284,8 @@ pub trait IdempotencyStore: Send + Sync {
     /// Stores the response of the request that claimed the key, as [`storable`] gives it (never
     /// a secret).
     async fn finish(&self, key: &KeyRef, response: &StoredResponse) -> Result<()>;
-    /// Gives the key up (the request failed with a server error), so a retry runs again.
+    /// Gives the key up (the request failed with a server error and no known commit), so a retry
+    /// runs again.
     async fn abandon(&self, key: &KeyRef) -> Result<()>;
 }
 
@@ -320,6 +409,51 @@ mod tests {
         assert_eq!(kept.status, 409);
         let plain = resp(r#"{"id":"x"}"#, vec![("content-type", "application/json")]);
         assert_eq!(storable(&plain), plain);
+    }
+
+    /// Card IDEMP-1 (WEB-2): an answer over the size limit is not kept; one at the limit is.
+    #[test]
+    fn a_large_answer_is_withheld() {
+        let at_the_limit = resp(&"x".repeat(MAX_STORED_BODY), vec![]);
+        assert_eq!(storable(&at_the_limit), at_the_limit);
+        let kept = storable(&resp(&"x".repeat(MAX_STORED_BODY + 1), vec![]));
+        assert_eq!(kept.status, 409);
+        assert!(kept.body.len() < 1024);
+    }
+
+    /// Card IDEMP-1 (WEB-2, AUTH-8): an answer that the previous release stored with rows or a
+    /// code is not given out.
+    #[test]
+    fn an_old_answer_with_rows_is_not_replayed() {
+        let query = "/v1/databases/0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a/query";
+        let old = |status: u16, body: &str| StoredResponse {
+            status,
+            ..resp(body, vec![])
+        };
+        for (path, status, body, given) in [
+            (query, 200, r#"{"rows":[["Rosa"]]}"#, false),
+            (query, 200, r#"{"rows":[],"rows_affected":2}"#, true),
+            (query, 200, "Rosa is not JSON", false),
+            (query, 422, r#"{"error":{"message":"Rosa"}}"#, false),
+            (query, 409, r#"{"error":{"code":"conflict"}}"#, true),
+            (
+                "/v1/oauth/consent",
+                200,
+                r#"{"redirect_to":"x?code=Rosa"}"#,
+                false,
+            ),
+            ("/v1/oauth/consent", 422, r#"{"error":{}}"#, true),
+            ("/v1/nodes", 201, r#"{"rows":[["Rosa"]]}"#, true),
+        ] {
+            let stored = old(status, body);
+            let got = replayable(path, stored.clone());
+            if given {
+                assert_eq!(got, stored, "{path} {status}");
+            } else {
+                assert_eq!(got.status, 409, "{path} {status}");
+                assert!(!String::from_utf8_lossy(&got.body).contains("Rosa"));
+            }
+        }
     }
 
     /// The answer of `createShareLink` holds the link token (`ruum_link_...`) in `token` and in

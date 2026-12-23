@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `oauth_clients` | registrations older than [`UNUSED_CLIENT_DAYS`] days that never got a grant (migration: "Unused registrations are deleted after 30 days") |
 //! | `oauth_codes` | expired codes (used or not) |
+//! | `agent_oauth_spent_tokens` | spent refresh tokens of ended grants, and those spent more than `REFRESH_DAYS` days ago (card IDEMP-1) |
 //! | `idempotency_keys` | expired keys |
 //! | `sessions` | sessions that ended or expired more than [`OLD_SESSION_DAYS`] days ago |
 //! | `session_tenants` | markers of sessions that ended or expired, or are gone (decision 0003-4) |
@@ -26,6 +27,7 @@ pub const OLD_SESSION_DAYS: i32 = 7;
 pub struct Swept {
     pub oauth_clients: u64,
     pub oauth_codes: u64,
+    pub oauth_spent_tokens: u64,
     pub idempotency_keys: u64,
     pub sessions: u64,
     pub session_tenants: u64,
@@ -52,6 +54,16 @@ async fn sweep_here(pool: &PgPool) -> Result<Swept> {
          and not exists (select 1 from agent_oauth_grants g where g.client_id = c.client_id)",
     )
     .bind(UNUSED_CLIENT_DAYS)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    // A spent token is needed while its grant lives and the token itself could still be valid.
+    let oauth_spent_tokens = sqlx::query(
+        "delete from agent_oauth_spent_tokens s using agent_oauth_grants g \
+         where g.tenant_id = s.tenant_id and g.id = s.grant_id \
+         and (g.ended_at is not null or s.spent_at < now() - make_interval(days => $1))",
+    )
+    .bind(crate::agents::oauth::REFRESH_DAYS as i32)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -85,6 +97,7 @@ async fn sweep_here(pool: &PgPool) -> Result<Swept> {
     Ok(Swept {
         oauth_clients,
         oauth_codes,
+        oauth_spent_tokens,
         idempotency_keys,
         sessions,
         session_tenants,
@@ -146,6 +159,51 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
+        }
+        // Spent refresh tokens (card IDEMP-1): of a live grant a new and an old one, of an ended
+        // grant a new one. Only the new one of the live grant stays.
+        let agent = Uuid::now_v7();
+        sqlx::query(
+            "insert into agents (id, tenant_id, owner_id, name, scope_max_role, created_kind, \
+             created_by) values ($1, $2, $3, 'bot', 'view', 'user', $3)",
+        )
+        .bind(agent)
+        .bind(t)
+        .bind(u)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for (ended, spent) in [
+            (false, vec![(11u8, 1), (12u8, 31)]),
+            (true, vec![(13u8, 1)]),
+        ] {
+            let grant = Uuid::now_v7();
+            sqlx::query(
+                "insert into agent_oauth_grants (id, tenant_id, agent_id, client_id, audience, \
+                 created_kind, created_by, ended_at) values ($1, $2, $3, 'ruum_client_new', \
+                 'https://x', 'user', $4, case when $5 then now() end)",
+            )
+            .bind(grant)
+            .bind(t)
+            .bind(agent)
+            .bind(u)
+            .bind(ended)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            for (hash, age_days) in spent {
+                sqlx::query(
+                    "insert into agent_oauth_spent_tokens (token_hash, tenant_id, grant_id, \
+                     spent_at) values ($1, $2, $3, now() - make_interval(days => $4))",
+                )
+                .bind(vec![hash; 32])
+                .bind(t)
+                .bind(grant)
+                .bind(age_days)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
         }
         for (key, expires) in [("expired-key-1", "-1 hour"), ("live-key-0001", "1 hour")] {
             sqlx::query(
@@ -217,6 +275,7 @@ mod tests {
             Swept {
                 oauth_clients: 1,
                 oauth_codes: 0,
+                oauth_spent_tokens: 2,
                 idempotency_keys: 1,
                 sessions: 2,
                 session_tenants: 4,
@@ -238,6 +297,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(keys, vec!["live-key-0001".to_string()]);
+        let spent: Vec<Vec<u8>> =
+            sqlx::query_scalar("select token_hash from agent_oauth_spent_tokens")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(spent, vec![vec![11u8; 32]]);
         let sessions: i64 = sqlx::query_scalar("select count(*) from sessions")
             .fetch_one(&mut *tx)
             .await

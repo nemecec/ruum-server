@@ -1821,6 +1821,35 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   deleted digest. A drop that fails after the delete makes the script ask for the rebuild
   itself.
 
+### Idempotency keys and refresh tokens (IDEMP-1, run 43)
+
+- **What the table keeps.** `idempotency_keys` holds no rows of a tenant's database, no OAuth
+  code and no answer over 256 KiB (provisional, not measured). A `queryDatabase` in read mode or
+  with an error gives its key up; in write mode an answer with rows is kept as `409 conflict`.
+  The trigger of migration 0076 holds the same rule for a server of the previous release.
+- **Deploy note.** No migration changes the rows that exist. The server never gives out an old
+  answer that holds rows or a code, and such values are gone from the table a day after the
+  last old server ended (the key expires after 24 hours, the sweep is hourly). They stay in the
+  WAL and the backups until their retention ends.
+- **A client that goes away.** A write with a key runs in a task of its own, from the claim of
+  the key to the stored answer. A broken connection or the request timeout ends only the wait.
+  The task may run 10 more minutes; after that it is stopped and the key stays taken. A caller
+  has at most 32 such tasks and a server 256; a write over that stops when its client goes away,
+  and its key stays taken (all provisional). At shutdown the server waits for these tasks within its grace time.
+- **When a key is given up.** After a panic, a server error or an answer marked as "nothing
+  written". Not when the write is known to be committed (`idempotency::write_committed`): then a
+  retry gets `409 conflict`. Today `queryDatabase` says so, because its query log comes after
+  the commit in the tenant's database; other writes with work after their commit can do the same.
+- **Operations without sign-in** (`security: []`) run outside the layer, so an ended session
+  never refuses a share link. A test compares the list with the contract.
+- **Refresh tokens.** `agent_oauth_spent_tokens` (migration 0077) keeps the hash of each spent
+  token of a live grant for 30 days. A trigger on the grants fills it, so the rotations of a
+  server of the previous release count too. When one comes back, the grant ends and the tenant's audit
+  log gets `agent.oauth_reuse_detected`. There is no grace time for two parallel refreshes: in
+  that time a thief who refreshed first would stay unknown, because the real client drops its
+  token after the refusal and never sends it again.
+- **Lock order.** An OAuth code, then the agent row, then the grants of the agent, everywhere.
+
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
 - An app's database bindings use the app role kinds that step 2 reserved (decision 0004-32),

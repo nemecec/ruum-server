@@ -539,7 +539,11 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let servers = async move {
-        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds).map(|_| ())
+        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds)?;
+        // Writes whose clients went away have no connection; they end within the grace time too
+        // (card IDEMP-1).
+        ruum_api::auth::keyed_writes_done().await;
+        Ok::<(), std::io::Error>(())
     };
     let drained = shutdown::drain(servers, stop, grace).await;
     // The meters since the last pass (card I-8).

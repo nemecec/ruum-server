@@ -36,6 +36,9 @@ pub mod actions {
     pub const AGENT_KEY_REFUSED: &str = "agent.key_refused";
     /// An OAuth access or refresh token was issued to an agent (MCP clients).
     pub const AGENT_TOKEN_ISSUED: &str = "agent.token_issued";
+    /// A spent OAuth refresh token of an agent came back, so its grant was ended (card
+    /// IDEMP-1): two parties hold tokens of one connection. `data.client_id` names the client.
+    pub const AGENT_OAUTH_REUSE_DETECTED: &str = "agent.oauth_reuse_detected";
     pub const AGENT_REGISTERED: &str = "agent.registered";
     pub const AGENT_UPDATED: &str = "agent.updated";
     pub const AGENT_DISABLED: &str = "agent.disabled";
@@ -262,6 +265,19 @@ pub fn agent_token_issued_entry(agent: AgentId, grant: &str, client: &ClientInfo
         .target("agent", agent)
         .client(client.ip.clone(), client.user_agent.clone())
         .data(json!({ "grant": grant }))
+}
+
+/// A spent refresh token of `agent` came back and ended its grant (never the token or a hash).
+/// The actor is the agent, whose credential it was.
+pub fn agent_oauth_reuse_detected_entry(
+    agent: AgentId,
+    oauth_client: &str,
+    client: &ClientInfo,
+) -> NewAuditEntry {
+    NewAuditEntry::new(actions::AGENT_OAUTH_REUSE_DETECTED)
+        .target("agent", agent)
+        .client(client.ip.clone(), client.user_agent.clone())
+        .data(json!({ "client_id": oauth_client }))
 }
 
 /// A WebDAV app password signed in. The actor is the user (decision 0001-7).
