@@ -224,7 +224,11 @@ test('a callback that never reaches the gateway does not give the app the code',
   await page.evaluate((to) => location.assign(to), (await attackersFlow()).login)
   await failed
   await page.waitForURL(origin + CALLBACK + '*', { waitUntil: 'commit' }).catch(() => {})
-  await page.goBack()
+  // The browser puts another page process in place of the failed page. Until that has ended it
+  // refuses to go back ("Not attached to an active page"), and nothing has moved yet.
+  await expect(async () => {
+    await page.goBack()
+  }).toPass({ timeout: 10_000 })
   await expect(page.getByRole('heading', { name: 'Folder', level: 1 })).toBeVisible()
   const addresses = await history()
   // The control: app code does see the address of the failed page.

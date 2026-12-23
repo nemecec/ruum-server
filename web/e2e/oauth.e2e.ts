@@ -59,6 +59,8 @@ test('the consent screen names the app, and the new agent gets its name', async 
 
   // The agent carries the app's name, so its changes say "<app> (agent of Ann)", never "An app".
   // (The page is on the app's callback now; the API answers on the UI's origin.)
+  // The callback's page must be there first, or its navigation interrupts the next one (T-510).
+  await expect(page.getByRole('heading', { name: 'Callback', level: 1 })).toBeVisible()
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Files', level: 1 })).toBeVisible()
   const agents = await api<{ items: { name: string }[] }>(page, 'GET', '/v1/agents', { tenant })
