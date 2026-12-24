@@ -14,6 +14,8 @@ use crate::nodes::OnConflict;
 use crate::privacy::PseudonymKey;
 use crate::providers::ProviderState;
 use crate::sharing::Grantee;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn code<T: std::fmt::Debug>(r: Result<T>) -> (u16, String) {
     match r {
@@ -37,6 +39,9 @@ fn agent_actor_ctx(tenant: TenantId, agent: AgentId, user: UserId) -> Context {
     }
 }
 
+/// The form of the tables in the tests of the approval rows alone ([`statement_hash`]).
+const FORM: [u8; 32] = [9; 32];
+
 // ---------------------------------------------------------------------------- pure rules
 
 #[test]
@@ -52,14 +57,23 @@ fn review_url_holds_ids_only() {
 fn hashes_bind_the_statement_the_parameters_the_database_and_the_key() {
     let k = PseudonymKey::from_bytes([7; 32]);
     let n = NodeId::new();
-    let h = statement_hash(&k, n, "delete from t", &[json!("a")]);
-    assert_eq!(h, statement_hash(&k, n, "delete from t", &[json!("a")]));
-    assert_ne!(h, statement_hash(&k, n, "delete from t", &[json!("b")]));
-    assert_ne!(h, statement_hash(&k, n, "delete from t", &[]));
-    assert_ne!(h, statement_hash(&k, n, "delete from u", &[json!("a")]));
+    let h = statement_hash(&k, n, "delete from t", &[json!("a")], &[1; 32]);
+    assert_eq!(
+        h,
+        statement_hash(&k, n, "delete from t", &[json!("a")], &[1; 32])
+    );
     assert_ne!(
         h,
-        statement_hash(&k, NodeId::new(), "delete from t", &[json!("a")])
+        statement_hash(&k, n, "delete from t", &[json!("b")], &[1; 32])
+    );
+    assert_ne!(h, statement_hash(&k, n, "delete from t", &[], &[1; 32]));
+    assert_ne!(
+        h,
+        statement_hash(&k, n, "delete from u", &[json!("a")], &[1; 32])
+    );
+    assert_ne!(
+        h,
+        statement_hash(&k, NodeId::new(), "delete from t", &[json!("a")], &[1; 32])
     );
     assert_ne!(
         h,
@@ -67,8 +81,14 @@ fn hashes_bind_the_statement_the_parameters_the_database_and_the_key() {
             &PseudonymKey::from_bytes([8; 32]),
             n,
             "delete from t",
-            &[json!("a")]
+            &[json!("a")],
+            &[1; 32]
         )
+    );
+    // Another form of the tables is another request (card A2W).
+    assert_ne!(
+        h,
+        statement_hash(&k, n, "delete from t", &[json!("a")], &[2; 32])
     );
     // A keyed hash: not the plain BLAKE3 of the text.
     assert_ne!(&h, blake3::hash(b"delete from t").as_bytes());
@@ -164,6 +184,10 @@ fn planned_columns_of_a_postgres_migration() {
     assert_eq!(p[3].suggested_class, Some(DataClass::Normal));
     assert_eq!(p[0].suggested_class, None);
     assert!(p.iter().all(|c| c.decided_class.is_none()));
+    // The names that Postgres stores: ASCII letters fold, 63 bytes stay.
+    let up = format!("alter table ÄB add column {} text", "c".repeat(64));
+    let p = planned_columns(EngineKind::Postgres, &up, &HashMap::new()).unwrap();
+    assert_eq!((p[0].table.as_str(), p[0].column.len()), ("Äb", 63));
     // A statement that makes no column gives none.
     assert!(
         planned_columns(
@@ -301,6 +325,7 @@ fn sample(
         status,
         migration_name: None,
         statement: Some("delete from t".into()),
+        tables: Vec::new(),
         planned_columns: Vec::new(),
         grant_kind: None,
         grant_minutes: None,
@@ -505,6 +530,11 @@ fn new_request(s: &Setup, subject: ApprovalSubject, hash: u8) -> NewApproval {
             _ => ApprovalReason::DeleteWithoutWhere,
         }],
         estimated_rows: Some(2),
+        tables: if subject == ApprovalSubject::Statement {
+            vec!["t".into(), "My \"table\"".into()]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -540,6 +570,7 @@ fn the_grant(s: &Setup, kind: GrantKind, at: OffsetDateTime) -> NewGrant {
         starts_at: at,
         expires_at: at + time::Duration::minutes(60),
         restore_point: None,
+        approval_id: None,
     }
 }
 
@@ -607,26 +638,25 @@ async fn conformance(
     assert_eq!(write_live, 1);
 
     // The decision of a grant request writes the grant in its transaction. A decision that the
-    // row refuses (a comment over 500 characters breaks a constraint of the row) writes no
-    // grant and leaves the request pending.
-    let refused = store
-        .decide(
-            &user,
-            authz,
-            s.node,
-            g1.id,
-            Decision {
-                comment: Some("x".repeat(501)),
-                grant: Some(the_grant(&s, GrantKind::ReadPersonal, t0)),
-                ..approve()
-            },
-            t0,
-        )
-        .await;
-    assert!(
-        refused.is_err(),
-        "the row refuses a comment over 500 characters"
-    );
+    // row refuses (a comment over 500 characters or holding NUL) writes no grant and leaves the
+    // request pending (W3B-8, P-123).
+    for bad_comment in ["x".repeat(501), "ok\0bad".to_string()] {
+        let refused = store
+            .decide(
+                &user,
+                authz,
+                s.node,
+                g1.id,
+                Decision {
+                    comment: Some(bad_comment),
+                    grant: Some(the_grant(&s, GrantKind::ReadPersonal, t0)),
+                    ..approve()
+                },
+                t0,
+            )
+            .await;
+        assert!(refused.is_err(), "the row refuses an invalid comment");
+    }
     let live = grants
         .live(s.tenant, s.node, s.agent, GrantKind::ReadPersonal, t0)
         .await
@@ -1303,6 +1333,7 @@ async fn statements_and_migrations_wait_for_a_person() {
                 &row,
                 sql,
                 std::slice::from_ref(&secret),
+                &FORM,
                 &[ApprovalReason::UpdateWithoutWhere],
                 Some(3)
             )
@@ -1317,6 +1348,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             std::slice::from_ref(&secret),
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1330,6 +1362,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             std::slice::from_ref(&secret),
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1343,6 +1376,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             &[json!("bob@example.test")],
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1400,8 +1434,16 @@ async fn statements_and_migrations_wait_for_a_person() {
     // The take: other parameters, another statement, another agent: refused; then once.
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, &[json!("bob@example.test")])
-                .await
+            db.take_statement(
+                &ac,
+                &row,
+                a.id,
+                sql,
+                &[json!("bob@example.test")],
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         409
@@ -1413,7 +1455,9 @@ async fn statements_and_migrations_wait_for_a_person() {
                 &row,
                 a.id,
                 "update plants set notes =  ?",
-                std::slice::from_ref(&secret)
+                std::slice::from_ref(&secret),
+                &FORM,
+                &mut false
             )
             .await
         )
@@ -1422,21 +1466,45 @@ async fn statements_and_migrations_wait_for_a_person() {
     );
     assert_eq!(
         code(
-            db.take_statement(&bc, &row, a.id, sql, std::slice::from_ref(&secret))
-                .await
+            db.take_statement(
+                &bc,
+                &row,
+                a.id,
+                sql,
+                std::slice::from_ref(&secret),
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         404
     );
     let used = db
-        .take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret))
+        .take_statement(
+            &ac,
+            &row,
+            a.id,
+            sql,
+            std::slice::from_ref(&secret),
+            &FORM,
+            &mut false,
+        )
         .await
         .unwrap();
     assert_eq!(used.status, ApprovalStatus::Used);
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret))
-                .await
+            db.take_statement(
+                &ac,
+                &row,
+                a.id,
+                sql,
+                std::slice::from_ref(&secret),
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         409
@@ -1450,6 +1518,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             "delete from plants",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             Some(1),
         )
@@ -1461,6 +1530,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             "drop table plants",
             &[],
+            &FORM,
             &[ApprovalReason::Drop],
             None,
         )
@@ -1776,6 +1846,7 @@ async fn the_waiting_list_shows_what_the_caller_may_decide() {
             &row,
             "delete from plants",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             None,
         )
@@ -1821,6 +1892,7 @@ async fn the_waiting_list_shows_what_the_caller_may_decide() {
             &row,
             "delete from beds",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             None,
         )
@@ -2114,4 +2186,306 @@ async fn postgres_approval_store_filters_by_tenant_without_rls(pool: sqlx::PgPoo
         store.get(a, node, st.id).await.unwrap().unwrap().status,
         ApprovalStatus::Pending
     );
+}
+
+/// W3B-8, P-123, P-36 and U2A-2 on the service: NUL in `comment` and `reason` return `422`
+/// with their JSON pointer; an approved grant request records `approval_id` in
+/// `database.grant_created` on memory too; `request_statement` fills `tables`.
+#[tokio::test]
+async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tables() {
+    let w = world().await;
+    let node = database(&w, "garden").await;
+    let alice = ctx(w.team.id, w.alice);
+    let alices = agent_of(&w, w.alice, Role::Edit, None).await;
+    let ac = agent_ctx(&alices);
+    let db = &w.s.databases;
+
+    // NUL in grant request reason -> 422 /reason.
+    let err = db
+        .request_grant(
+            &ac,
+            &*w.s.agents,
+            node,
+            RequestGrant {
+                kind: GrantKind::ReadPersonal,
+                duration_minutes: 30,
+                reason: Some("bad\0reason".into()),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(err.hint.as_deref(), Some("/reason"));
+
+    // Create a valid grant request, then try deciding with NUL in comment -> 422 /comment.
+    let (req_a, created) = db
+        .request_grant(
+            &ac,
+            &*w.s.agents,
+            node,
+            RequestGrant {
+                kind: GrantKind::ReadPersonal,
+                duration_minutes: 30,
+                reason: Some("read emails".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(created);
+    let err = db
+        .decide_approval(
+            &alice,
+            &*w.s.agents,
+            node,
+            req_a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: Some("ok\0nul".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(err.hint.as_deref(), Some("/comment"));
+    // Request stayed pending.
+    assert_eq!(
+        db.get_approval(&alice, node, req_a.id)
+            .await
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // Approve it cleanly: memory store writes `approval_id` into `database.grant_created` (P-36).
+    let decided = db
+        .decide_approval(
+            &alice,
+            &*w.s.agents,
+            node,
+            req_a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: Some("fine".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let grant_id = decided.grant_id.expect("grant created");
+    let entries = w.handles.journal.entries(w.team.id);
+    let grant_event = entries
+        .iter()
+        .find(|e| {
+            e.event == EventType::DatabaseGrantCreated && e.data["grant_id"] == json!(grant_id)
+        })
+        .expect("grant_created journal entry");
+    assert_eq!(grant_event.data["approval_id"], json!(req_a.id));
+
+    // Statement approval carries parsed `tables` (U2A-2), also when read back via `get_approval`.
+    let row = db.deps().store.get(w.team.id, node).await.unwrap().unwrap();
+    let (st, _) = db
+        .request_statement(
+            &ac,
+            &row,
+            "DELETE FROM plants",
+            &[],
+            &FORM,
+            &[ApprovalReason::DeleteWithoutWhere],
+            Some(4),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st.tables, vec!["plants".to_string()]);
+    let fetched = db.get_approval(&alice, node, st.id).await.unwrap();
+    assert_eq!(fetched.tables, vec!["plants".to_string()]);
+    assert_eq!(
+        fetched.view("https://ruum.test", crate::now())["tables"],
+        json!(["plants"])
+    );
+}
+
+/// An approval store over `inner` that is slow to read, or that loses the answer of a take after
+/// the inner store wrote it (a lost connection), or whose reads fail.
+struct Odd {
+    inner: Arc<dyn ApprovalStore>,
+    delay: Duration,
+    loses_takes: bool,
+    reads_fail: bool,
+}
+
+#[async_trait]
+impl ApprovalStore for Odd {
+    async fn request(
+        &self,
+        ctx: &Context,
+        new: NewApproval,
+        at: OffsetDateTime,
+    ) -> Result<(DatabaseApproval, bool)> {
+        self.inner.request(ctx, new, at).await
+    }
+
+    async fn get(&self, t: TenantId, n: NodeId, id: Uuid) -> Result<Option<DatabaseApproval>> {
+        if self.reads_fail {
+            return Err(Error::Internal("no connection".into()));
+        }
+        tokio::time::sleep(self.delay).await;
+        self.inner.get(t, n, id).await
+    }
+
+    async fn list(
+        &self,
+        t: TenantId,
+        filter: ApprovalFilter,
+        page: PageRequest,
+        at: OffsetDateTime,
+    ) -> Result<Page<DatabaseApproval>> {
+        self.inner.list(t, filter, page, at).await
+    }
+
+    async fn decide(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        n: NodeId,
+        id: Uuid,
+        decision: Decision,
+        at: OffsetDateTime,
+    ) -> Result<Written<DatabaseApproval>> {
+        self.inner.decide(ctx, authz, n, id, decision, at).await
+    }
+
+    async fn take(
+        &self,
+        t: TenantId,
+        n: NodeId,
+        id: Uuid,
+        take: &Take,
+        at: OffsetDateTime,
+    ) -> Result<DatabaseApproval> {
+        let taken = self.inner.take(t, n, id, take, at).await?;
+        if self.loses_takes {
+            return Err(Error::Internal("the connection was lost".into()));
+        }
+        Ok(taken)
+    }
+}
+
+/// Card A2W: the use window ends at the take, not at the first check; and an answer of the store
+/// that got lost counts as a use, a failure before the take does not.
+#[tokio::test]
+async fn a_take_reads_the_clock_last_and_a_lost_answer_counts_as_used() {
+    use crate::databases::access::grants::CreateGrant;
+    use crate::databases::migrations::ApplyMigration;
+    use crate::databases::query::{ListQueries, QueryAnswer, QueryRequest, list_queries, query_at};
+
+    let w = world().await;
+    let alice = ctx(w.team.id, w.alice);
+    let node = database(&w, "clock").await;
+    let agent = agent_of(&w, w.alice, Role::Manage, None).await;
+    let ac = agent_ctx(&agent);
+    let db = &w.s.databases;
+    let grant = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: agent.id,
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&alice, &*w.s.agents, node, grant)
+        .await
+        .unwrap();
+    let service = |delay: u64, loses_takes: bool, reads_fail: bool| {
+        let mut deps = db.deps().clone();
+        deps.approvals = Arc::new(Odd {
+            inner: db.deps().approvals.clone(),
+            delay: Duration::from_millis(delay),
+            loses_takes,
+            reads_fail,
+        });
+        DatabaseService::new(deps)
+    };
+    // Decided so long ago that `left` of the use window is left.
+    let decide = async |id: Uuid, left: Duration| {
+        let at = crate::now() - time::Duration::minutes(USE_WITHIN_MINUTES) + left;
+        let store = &db.deps().approvals;
+        store
+            .decide(&alice, &*w.s.authz, node, id, approve(), at)
+            .await
+            .unwrap();
+    };
+    let status = async |id: Uuid| {
+        let a = db.deps().approvals.get(w.team.id, node, id).await.unwrap();
+        a.unwrap().status
+    };
+    let drop = |approval_id: Option<Uuid>| QueryRequest {
+        approval_id,
+        ..serde_json::from_value(json!({ "sql": "drop table plants", "mode": "write" })).unwrap()
+    };
+    let migrate = |approval_id: Option<Uuid>| -> ApplyMigration {
+        let mut m: ApplyMigration = serde_json::from_value(
+            json!({ "name": "0009_beds", "up": "create table beds (id integer)" }),
+        )
+        .unwrap();
+        m.approval_id = approval_id;
+        m
+    };
+    let setup = serde_json::from_value(
+        json!({ "sql": "create table plants (id integer)", "mode": "write" }),
+    )
+    .unwrap();
+    query_at(db, &alice, node, setup, "").await.unwrap();
+    let ask = async || match query_at(db, &ac, node, drop(None), "").await.unwrap() {
+        QueryAnswer::Approval(a) => a.id,
+        QueryAnswer::Ran(_) => panic!("it ran"),
+    };
+
+    // The window ends between the first check and the take.
+    let slow = service(1200, false, false);
+    let id = ask().await;
+    decide(id, Duration::from_millis(2000)).await;
+    let e = query_at(&slow, &ac, node, drop(Some(id)), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert!(e.message.contains("expired"), "{e:?}");
+    let Ok(crate::databases::migrations::Applied::Approval(m)) =
+        db.apply_migration(&ac, node, migrate(None), "").await
+    else {
+        panic!("the migration waits for a person")
+    };
+    decide(m.id, Duration::from_millis(2000)).await;
+    let e = slow
+        .apply_migration(&ac, node, migrate(Some(m.id)), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert!(e.message.contains("expired"), "{e:?}");
+
+    // A failure before the take leaves the approval; a lost answer of the take does not.
+    let id = ask().await;
+    decide(id, Duration::from_secs(600)).await;
+    for (svc, used) in [
+        (service(0, false, true), false),
+        (service(0, true, false), true),
+    ] {
+        let e = query_at(&svc, &ac, node, drop(Some(id)), "")
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(e.message.contains("used up"), used, "{e:?}");
+        assert_eq!(status(id).await == ApprovalStatus::Used, used);
+        let log = list_queries(
+            db,
+            &alice,
+            node,
+            ListQueries::default(),
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.items[0].approval_id == Some(id), used);
+    }
 }

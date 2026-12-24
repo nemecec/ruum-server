@@ -54,7 +54,8 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "DatabaseApproval.comment",   // people write it; marked too (backlog 2026-11-09 S-15)
     "DatabaseApproval.migration_name",
     "DatabaseApproval.statement",
-    "DatabaseColumn.type", // can be a tenant-defined type name
+    "DatabaseApproval.tables", // names that the agent's statement gives
+    "DatabaseColumn.type",     // can be a tenant-defined type name
     "DatabaseManifest.data_classes.propertyNames", // column names (backlog 2026-11-09 S-15)
     "DatabaseManifest.migrations",
     "DatabaseMigration.error", // quotes identifiers

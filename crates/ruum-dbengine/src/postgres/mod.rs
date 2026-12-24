@@ -36,6 +36,7 @@ mod setup;
 mod split;
 #[cfg(test)]
 mod tests;
+mod truncate;
 mod values;
 
 use crate::DatabaseEngine;
@@ -577,6 +578,16 @@ impl DatabaseEngine for PostgresEngine {
         request: &StatementRequest,
     ) -> Result<StatementOutcome, EngineError> {
         session::execute(self, role, request, true).await
+    }
+
+    async fn truncate_tables(
+        &self,
+        db: &DatabaseRef,
+        tables: &[String],
+        timeout: std::time::Duration,
+        check_only: bool,
+    ) -> Result<(), EngineError> {
+        truncate::truncate_tables(self, db, tables, timeout, check_only).await
     }
 
     async fn execute_without_index_order(

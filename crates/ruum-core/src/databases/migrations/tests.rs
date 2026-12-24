@@ -2391,3 +2391,233 @@ async fn a_write_grant_waits_for_a_running_migration() {
         .await
         .unwrap();
 }
+
+/// DATABASES-3: an approved agent migration using `CREATE TABLE IF NOT EXISTS` on an existing
+/// table cannot downgrade an already-confirmed `secret` column to `normal`, even when the
+/// decision carries `classes` for all `planned_columns`; genuinely new columns in the same
+/// migration are still confirmed.
+#[tokio::test]
+async fn if_not_exists_in_an_approved_migration_never_downgrades_an_existing_column() {
+    let w = world().await;
+    let node = database(&w, "databases3", sqlite()).await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            with_classes(
+                req(
+                    "0001_init",
+                    "create table people (id integer primary key, token text)",
+                ),
+                &[
+                    ("main.people.id", DataClass::Normal),
+                    ("main.people.token", DataClass::Secret),
+                ],
+            ),
+            "",
+        )
+        .await
+        .unwrap());
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+
+    let up = "create table if not exists people (id integer primary key, token text);\n\
+              alter table people add column fresh text";
+    let r = with_classes(
+        req("0002_if_not_exists", up),
+        &[
+            ("main.people.token", DataClass::Normal),
+            ("main.people.fresh", DataClass::Normal),
+        ],
+    );
+    let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
+    // Decision sends every planned column (as RequestDialog.tsx does, U2A-D2).
+    decide(
+        &w,
+        node,
+        pending.id,
+        vec![
+            ("main", "people", "id", DataClass::Normal),
+            ("main", "people", "token", DataClass::Normal),
+            ("main", "people", "fresh", DataClass::Normal),
+        ],
+    )
+    .await;
+    let mut with_id = r;
+    with_id.approval_id = Some(pending.id);
+    ran(db.apply_migration(&ac, node, with_id, "").await.unwrap());
+
+    let cols = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let col = |name: &str| {
+        cols.iter()
+            .find(|c| c.column.table == "people" && c.column.column == name)
+            .unwrap()
+            .confirmed
+            .as_ref()
+            .map(|c| c.class)
+    };
+    assert_eq!(
+        col("token"),
+        Some(DataClass::Secret),
+        "existing secret column must not be downgraded via CREATE TABLE IF NOT EXISTS"
+    );
+    assert_eq!(
+        col("fresh"),
+        Some(DataClass::Normal),
+        "genuinely added column is confirmed by the decision"
+    );
+}
+
+/// DATABASES-3 on Postgres: neither `CREATE TABLE IF NOT EXISTS` nor `ALTER TABLE ... ADD
+/// COLUMN IF NOT EXISTS` in an approved agent migration can downgrade an existing `secret`
+/// column.
+#[tokio::test]
+async fn if_not_exists_never_downgrades_existing_column_on_postgres() {
+    let Some((w, _engine)) = pg_world().await else {
+        return;
+    };
+    let node = pg_database(&w, "pg databases3").await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            with_classes(
+                req(
+                    "0001_init",
+                    "create table people (id integer primary key, token text)",
+                ),
+                &[
+                    ("public.people.id", DataClass::Normal),
+                    ("public.people.token", DataClass::Secret),
+                ],
+            ),
+            "",
+        )
+        .await
+        .unwrap());
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+
+    let up = "create table if not exists people (id integer primary key, token text);\n\
+              alter table people add column if not exists token text;\n\
+              alter table people add column if not exists fresh text";
+    let r = with_classes(
+        req("0002_if_not_exists", up),
+        &[
+            ("public.people.token", DataClass::Normal),
+            ("public.people.fresh", DataClass::Normal),
+        ],
+    );
+    let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
+    decide(
+        &w,
+        node,
+        pending.id,
+        vec![
+            ("public", "people", "id", DataClass::Normal),
+            ("public", "people", "token", DataClass::Normal),
+            ("public", "people", "fresh", DataClass::Normal),
+        ],
+    )
+    .await;
+    let mut with_id = r;
+    with_id.approval_id = Some(pending.id);
+    ran(db.apply_migration(&ac, node, with_id, "").await.unwrap());
+
+    let cols = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let col = |name: &str| {
+        cols.iter()
+            .find(|c| c.column.table == "people" && c.column.column == name)
+            .unwrap()
+            .confirmed
+            .as_ref()
+            .map(|c| c.class)
+    };
+    assert_eq!(col("token"), Some(DataClass::Secret));
+    assert_eq!(col("fresh"), Some(DataClass::Normal));
+    pg_drop(&w, &[node]).await;
+}
+
+/// Card A2W: the person who approved a migration must still have the right when it runs.
+#[tokio::test]
+async fn an_approved_migration_needs_the_right_of_its_approver() {
+    let w = world().await;
+    let node = database(&w, "approver", sqlite()).await;
+    let alice = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+    let bob_manages = async || {
+        w.s.sharing
+            .add_grant(&alice, node, Grantee::User { id: w.bob }, Role::Manage)
+            .await
+            .unwrap()
+            .value
+            .id
+    };
+    let grant = bob_manages().await;
+    let r = req("0001_init", "create table beds (id integer primary key)");
+    let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
+    let approve = DecideRequest {
+        decision: DecisionKind::Approve,
+        comment: None,
+        classes: None,
+    };
+    db.decide_approval(
+        &ctx(w.team.id, w.bob),
+        &*w.s.agents,
+        node,
+        pending.id,
+        approve,
+    )
+    .await
+    .unwrap();
+    let mut run = r;
+    run.approval_id = Some(pending.id);
+    w.s.sharing.remove_grant(&alice, node, grant).await.unwrap();
+    let e = db
+        .apply_migration(&ac, node, run.clone(), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert!(e.message.contains("the person who approved"), "{e:?}");
+    // The right ends while the run waits for the database, after the first check.
+    let grant = bob_manages().await;
+    let was = db.mark_updating(w.team.id, node, "test").await.unwrap();
+    let (e, ()) = tokio::join!(db.apply_migration(&ac, node, run.clone(), ""), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.s.sharing.remove_grant(&alice, node, grant).await.unwrap();
+        db.unmark(w.team.id, node, Some(was)).await;
+    });
+    let e = e.unwrap_err().to_api();
+    assert!(e.message.contains("the person who approved"), "{e:?}");
+    bob_manages().await;
+    // The same for the grant of the agent.
+    let was = db.mark_updating(w.team.id, node, "test").await.unwrap();
+    let (e, ()) = tokio::join!(db.apply_migration(&ac, node, run.clone(), ""), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let page = PageRequest::default();
+        for g in db
+            .list_grants(&alice, node, true, page)
+            .await
+            .unwrap()
+            .items
+        {
+            db.revoke_grant(&alice, node, g.id).await.unwrap();
+        }
+        db.unmark(w.team.id, node, Some(was)).await;
+    });
+    let e = e.unwrap_err().to_api();
+    assert_eq!(e.code, ErrorCode::WriteGrantRequired, "{e:?}");
+    // The approval was not used: with the rights back, the migration runs.
+    give_write_live(&w, node, &agent).await;
+    ran(db.apply_migration(&ac, node, run, "").await.unwrap());
+}
