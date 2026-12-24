@@ -295,6 +295,45 @@ async fn bad_chunks_and_incomplete_uploads_fail() {
     );
 }
 
+/// The refusals of a completion that the client repairs with the same upload say so
+/// ([`crate::error::ApiError::send_again`], card REVIEW-46): a missing and a damaged chunk. A wrong
+/// content hash needs a new upload.
+#[tokio::test]
+async fn a_chunk_that_the_client_can_send_again_is_marked() {
+    let (tenant, data) = (crate::ids::TenantId::new(), Bytes::from_static(b"hello"));
+    let refused = async |stored: Option<&'static [u8]>, content_hash: Hash| {
+        let blobs = super::memory::MemoryBlobStore::default();
+        let hash = Hash::of(&data);
+        if let Some(b) = stored {
+            blobs
+                .put_chunk(tenant, hash, Bytes::from_static(b))
+                .await
+                .unwrap();
+        }
+        let manifest = Manifest {
+            format: ManifestFormat::ChunksV1,
+            chunking: chunking_for(5, None).id.to_string(),
+            chunks: vec![ChunkRef { hash, size: 5 }],
+            size: 5,
+            content_hash,
+        };
+        match logic::verify_content(&blobs, tenant, &manifest).await {
+            Err((Error::Api(e), _)) => (e.code, e.send_again),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    let whole = Hash::of(&data);
+    assert_eq!(refused(None, whole).await, (ErrorCode::ChunkMissing, true));
+    assert_eq!(
+        refused(Some(b"jello"), whole).await,
+        (ErrorCode::HashMismatch, true)
+    );
+    assert_eq!(
+        refused(Some(b"hello"), Hash::of(b"other")).await,
+        (ErrorCode::HashMismatch, false)
+    );
+}
+
 #[tokio::test]
 async fn uploads_belong_to_the_actor_that_started_them() {
     let w = World::new().await;

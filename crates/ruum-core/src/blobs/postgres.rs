@@ -1175,7 +1175,7 @@ pub async fn copy_head(
     .fetch_one(&mut *conn)
     .await?;
     if fresh != hashes.len() as i64 {
-        return Err(logic::api(
+        return Err(logic::send_again(
             ErrorCode::Conflict,
             "a file changed while it was copied",
             "copy again",

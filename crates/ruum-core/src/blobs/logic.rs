@@ -22,6 +22,16 @@ pub fn api(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>)
     Error::Api(ApiError::new(code, message).with_hint(hint))
 }
 
+/// A refusal before the change is stored that the client repairs, and then sends the same request again
+/// ([`ApiError::send_again`]).
+pub fn send_again(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>) -> Error {
+    Error::Api(
+        ApiError::new(code, message)
+            .with_hint(hint)
+            .with_send_again(),
+    )
+}
+
 pub fn validation(message: impl Into<String>, hint: impl Into<String>) -> Error {
     api(ErrorCode::ValidationFailed, message, hint)
 }
@@ -49,7 +59,7 @@ pub fn upload_not_open(status: super::UploadStatus) -> Error {
 }
 
 pub fn chunk_missing(n: usize) -> Error {
-    api(
+    send_again(
         ErrorCode::ChunkMissing,
         format!("{n} chunk(s) of the upload are not stored yet"),
         format!(
@@ -341,7 +351,7 @@ pub async fn verify_content(
         };
         if data.len() != c.size as usize || Hash::of(&data) != c.hash {
             return Err((
-                api(
+                send_again(
                     ErrorCode::HashMismatch,
                     format!("the stored chunk {} does not match", c.hash.to_hex()),
                     "upload the chunk again",

@@ -19,6 +19,8 @@ failed=0
 ok() { printf 'ok   data cluster: %s\n' "$*"; }
 bad() { printf 'FAIL data cluster: %s\n' "$*"; failed=1; }
 has() { [[ "$OUT" == *"$1"* ]] && ok "$2" || { bad "$2 (no '$1')"; head -5 <<<"$OUT" | sed 's/^/     /'; }; }
+# goes_on TEXT NAME: the last `run` ended with 0 and said TEXT. Another exit is a failure too (REVIEW-46).
+goes_on() { if [[ $RC == 0 ]]; then has "$1" "$2"; else bad "$2 (exit $RC): $OUT"; fi; }
 hasnt() { [[ "$OUT" != *"$1"* ]] && ok "$2" || bad "$2 ('$1' in the output)"; }
 
 # --- the switch and the settings --------------------------------------------------------------
@@ -204,14 +206,14 @@ case "$all" in
   *"get nodes -o"*) printf 'n1\n' ;;
   *stats/summary*) echo "{\"node\":{\"fs\":{\"availableBytes\":${NODE_FREE:-5000000000},\"capacityBytes\":14965000000}}}" ;;
   *proxy/configz*) printf '%s' "${CONFIGZ-{\"kubeletconfig\":{\"imageGCHighThresholdPercent\":75,\"imageGCLowThresholdPercent\":65\}\}}" ;;
-  *"get cluster data -o json") echo "{\"status\":{\"currentPrimary\":\"data-1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"${READY:-True}\"},{\"type\":\"ContinuousArchiving\",\"status\":\"${ARCH:-True}\"}]}}" ;;
+  *"get cluster data -o json") echo "{\"spec\":{\"plugins\":[{\"parameters\":{\"serverName\":\"data-202612010000\"}}]},\"status\":{\"currentPrimary\":\"data-1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"${READY:-True}\"},{\"type\":\"ContinuousArchiving\",\"status\":\"${ARCH:-True}\"}]}}" ;;
   *"get cluster data-restore"*) printf '%s' "${RESTORING:-}" ;;
   *"get cluster data"*) printf data-1 ;;
   *"get backups"*) echo "{\"items\":[{\"spec\":{\"cluster\":{\"name\":\"${BACKUP_OF:-data}\"}},\"status\":{\"phase\":\"completed\",\"stoppedAt\":\"${BACKUP_AT:-$(now)}\"}}]}" ;;
   *"df -P"*) printf '%s /dev/sdb1\n%s\n' "${USED:-12}" "${LIMIT-134217728}" ;;
   *"deployment data-pooler"*) printf '%s' "${POOLERS-1}" ;;
   *"secret ruum-data-cluster"*) printf '%s' "${KEYS-RUUM_DBHOST_URL RUUM_KUBE_POOLER }" ;;
-  *"configmap restore-test"*) printf '%s' "${TESTED-$(now)}" ;;
+  *"configmap restore-test"*) printf '%s %s' "${TESTED-$(now)}" "${TESTED_GEN-data-202612010000}" ;;
   *"ruum.env=live"*) printf '%b' "${LIVE_PODS-live-1\n}" ;;
   *"ruum.env=preview"*) printf '%b' "${PREVIEW_PODS-preview-1\n}" ;;
   *"exec live-1"*"/state"*) echo "${LIVE_STATE:-{\"rows\":20,\"pseudonyms\":0,\"clear\":20,\"sslmode\":\"verify-full\",\"ca\":true\}}" ;;
@@ -236,12 +238,14 @@ for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP
   run data-cluster-check.sh DATA_CLUSTER=on "$v"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the check fails with $v" || bad "the check passes with $v: $OUT"
 done
-run data-cluster-check.sh DATA_CLUSTER=on "RESTORING=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; [[ $RC == 0 ]] && has "NOTE data cluster: a restore test runs" "a restore test that runs is a NOTE"
-run data-cluster-check.sh DATA_CLUSTER=on TESTED=; [[ $RC == 0 ]] && has "NOTE data cluster: no restore test" "no restore test is a NOTE"
-run data-cluster-check.sh DATA_CLUSTER=off NODE_FREE=3000000000; [[ $RC == 0 ]] && has "NOTE disk of n1" "the disks of the nodes are checked with the switch off too (O-85)"
+run data-cluster-check.sh DATA_CLUSTER=on "RESTORING=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; goes_on "NOTE data cluster: a restore test runs" "a restore test that runs is a NOTE"
+run data-cluster-check.sh DATA_CLUSTER=on TESTED=; goes_on "NOTE data cluster: no restore test" "no restore test is a NOTE"
+for v in "TESTED=2026-01-01T00:00:00Z" "TESTED=2999-01-01T00:00:00Z"; do run data-cluster-check.sh DATA_CLUSTER=on "$v"; goes_on "NOTE data cluster: no restore test" "nor does one count with $v"; done
+for v in "TESTED_GEN=data-202611010000" TESTED_GEN=; do run data-cluster-check.sh DATA_CLUSTER=on "$v"; goes_on "was for another generation of the backups" "a restore test of another generation is a NOTE ($v)"; done
+run data-cluster-check.sh DATA_CLUSTER=off NODE_FREE=3000000000; goes_on "NOTE disk of n1" "the disks of the nodes are checked with the switch off too (O-85)"
 has "PASS disk of n1: the kubelet removes unused images above 75 % of /var, down to 65 %" "the clean-up of images as committed passes (O-85)"
 run data-cluster-check.sh DATA_CLUSTER=off 'CONFIGZ={"kubeletconfig":{"imageGCHighThresholdPercent":85,"imageGCLowThresholdPercent":80}}'
-[[ $RC == 0 ]] && has "NOTE disk of n1: the kubelet removes unused images above 85 % of /var, down to 80 %; wanted: above 75 %, down to 65 % (" "a node with the kubelet's default thresholds is a NOTE"
+goes_on "NOTE disk of n1: the kubelet removes unused images above 85 % of /var, down to 80 %; wanted: above 75 %, down to 65 % (" "a node with the kubelet's default thresholds is a NOTE"
 APP=0190f0f0-0000-7000-8000-000000000002
 run data-app-check.sh --app "$APP"
 [[ $RC == 0 ]] && has "all checks passed" "the test app passes" || bad "the test app: $OUT"
@@ -283,6 +287,61 @@ cap 1x; [[ $RC != 0 ]] && ok "an unreadable quantity stops the check" || bad "ch
 rt="$STG/ops/restore-test-data.sh"
 [[ "$(grep -cE '\(tables "\$(live|restored)" "\$db"\)' "$rt")" == 2 ]] && ! grep -qE 'q "\$[a-z]+" "?\$db' "$rt" && ok "the restore test reads customers' databases through table-digest.sh only" || bad "the restore test queries a customer's database"
 bash "$STG/ops/table-digest.sh" postgres >/dev/null 2>&1; [[ $? == 64 ]] && ok "table-digest.sh takes the name of a customer's database only" || bad "table-digest.sh takes any database"
+
+# The restore test against a cluster in files (card REVIEW-46): one run at a time, and a run deletes only
+# what it made. The stand-in of check-backup.sh runs between the marker and the restore.
+RT="$TMP/rt"
+mkdir -p "$RT/ops" "$RT/bin"
+cp "$rt" "$RT/ops/restore-test-data.sh"
+printf '#!/usr/bin/env bash\neval "${MEANWHILE:-}"\n' >"$RT/ops/check-backup.sh"
+: >"$RT/ops/table-digest.sh"
+cat >"$RT/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+# $S/Lease and $S/Cluster hold the label of the run that made the object.
+all="$*"
+drop() { [[ ! -e "$S/$1" || "$(cat "$S/$1")" != "$2" ]] || rm "$S/$1"; }
+case "$all" in
+  *"get cluster data -o json") echo '{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster"}' ;;
+  *"get cluster data "*serverName*) printf data-202612010000 ;;
+  *"get cluster data "*imageName*) printf image ;;
+  *"get cluster data "*currentPrimary*) printf data-1 ;;
+  *"get cluster data-restore --ignore-not-found"*) [[ ! -e "$S/Cluster" ]] || echo cluster/data-restore ;;
+  *"get cluster data-restore "*currentPrimary*) printf data-restore-1 ;;
+  *"get lease data-restore-test"*) printf 2026-12-01T00:00:00Z ;;
+  *"get pods"*) echo pg-1/n1 ;;
+  *"df -Pm"*) printf 'Filesystem\nx 1 1 99999\n' ;;
+  *"create configmap restore-test"*) echo result ;;
+  *"create -f -" | *"apply -f -")
+    in="$(cat)"
+    [[ "$in" != result ]] || { touch "$S/passed"; exit 0; }
+    kind="$(grep -oE 'Lease|Cluster' <<<"$in" | head -1)"
+    [[ "$all" == *apply* || ! -e "$S/$kind" ]] || { echo "Error from server (AlreadyExists)" >&2; exit 1; }
+    grep -oE 'restore-run"?: "[0-9a-f]+' <<<"$in" | grep -oE '[0-9a-f]+$' >"$S/$kind" || echo "no label" >"$S/$kind" ;;
+  *"delete cluster -l ruum.space/restore-run="*) drop Cluster "$(grep -oE 'run=[0-9a-f]+' <<<"$all" | cut -d= -f2)" ;;
+  *"delete lease -l ruum.space/restore-run="*) drop Lease "$(grep -oE 'run=[0-9a-f]+' <<<"$all" | cut -d= -f2)" ;;
+  *"delete cluster data-restore"*) rm -f "$S/Cluster" ;;
+  *"wait --for=condition=Ready cluster/data-restore"*) [[ -z "${NOT_READY:-}" ]] ;;
+  *"bash -s -- d_"*) cat >/dev/null; printf '%064d 3\n' 1 ;;
+  *pg_database_size*) echo 10 ;;
+  *"insert into ruum_ops.restore_marker"*) grep -oE "'[0-9a-f]{32}'" <<<"$all" | tr -d "'" >"$S/marker" ;;
+  *"select id from ruum_ops.restore_marker"*) cat "$S/marker" ;;
+  *"select datname from pg_database"*) echo d_00000000000000aa ;;
+  *"select md5(string_agg"*) echo "abc 5" ;;
+  *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
+esac
+EOF
+chmod +x "$RT/bin/kubectl"
+# restore [VAR=VALUE...]: one run on the cluster in $S.
+restore() { OUT="$(env PATH="$RT/bin:$PATH" S="$S" RT="$RT" "$@" bash "$RT/ops/restore-test-data.sh" 2>&1)"; RC=$?; }
+fresh() { S="$RT/s$1"; mkdir "$S"; }
+fresh 1; restore
+[[ $RC == 0 && -e "$S/passed" && ! -e "$S/Lease" && ! -e "$S/Cluster" ]] && ok "the restore test passes, and leaves neither its cluster nor its Lease" || bad "the restore test: exit $RC, $(ls "$S"): $OUT"
+fresh 2; restore NOT_READY=1
+[[ $RC == 1 && ! -e "$S/passed" && ! -e "$S/Lease" && ! -e "$S/Cluster" ]] && ok "a restore test that fails leaves nothing either" || bad "a restore test that fails: exit $RC, $(ls "$S"): $OUT"
+fresh 3; restore MEANWHILE='MEANWHILE= bash "$RT/ops/restore-test-data.sh" >"$S/second" 2>&1; echo $? >"$S/second-rc"; cp "$S/Lease" "$S/lease-then" 2>/dev/null || true'
+[[ $RC == 0 && "$(cat "$S/second-rc")" == 1 && -s "$S/lease-then" ]] && grep -qF "cannot take the Lease data-restore-test (held since 2026-12-01T00:00:00Z)" "$S/second" && ok "a second run stops before the marker, and the first one goes on and passes" || bad "two runs at once: exit $RC, second $(cat "$S/second-rc" "$S/second" 2>&1): $OUT"
+fresh 4; restore MEANWHILE='echo 0f >"$S/Cluster"'
+[[ $RC == 1 && "$(cat "$S/Cluster" 2>/dev/null)" == 0f && ! -e "$S/Lease" ]] && ok "a cluster data-restore that another one made meanwhile is neither used nor deleted" || bad "the cluster of another one: exit $RC, $(ls "$S"): $OUT"
 
 [[ $failed == 0 ]] && echo "data cluster: all passed"
 exit "$failed"
