@@ -4,8 +4,8 @@
 import { client, unwrap, type Schemas } from '../../api/client'
 
 export type Database = Schemas['Database']
-export type Approval = Schemas['DatabaseApproval'] & { tables?: string[] }
-export type Grant = Schemas['DatabaseAccessGrant'] & { restore_point_at?: string | null; use_count?: number }
+export type Approval = Schemas['DatabaseApproval']
+export type Grant = Schemas['DatabaseAccessGrant']
 export type GrantKind = Schemas['DatabaseAccessGrantKind']
 export type DataClass = Schemas['DataClass']
 export type Agent = Schemas['Agent']

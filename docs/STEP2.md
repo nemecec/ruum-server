@@ -1158,22 +1158,20 @@ After:       Q-1, A-1, K-1, C-2
 
 ```markdown
 ID:          A-2w
-Goal:        Wire statement approvals into `queryDatabase` (split from A-2; backlog M-30, U2A-9,
-             T-32): destructive statements (`DROP`, `TRUNCATE`, `DELETE` or `UPDATE` without
-             `WHERE`) and schema changes of agents return `202` with a pending `DatabaseApproval`
-             (with `estimated_rows` from read-only `count(*)` and `tables` from the parser), and
-             run once with `approval_id` after a person approves.
+Goal:        Statement approvals in `queryDatabase` (split from A-2; run 51, card A2W): a `DROP`, a
+             `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` and every other schema change of an
+             agent answers `202` with a `DatabaseApproval` (`tables`, `estimated_rows`), and runs
+             once with `approval_id` after a person approves.
 May change:  crates/ruum-core/src/databases/query/, crates/ruum-core/src/databases/access/,
-             crates/ruum-api/src/routes/databases/query.rs, contracts/openapi.yaml (additive
-             `tables`, `restore_point_at`, `use_count`), web/src/pages/databases/,
-             crates/ruum-testkit/.
-Done when:   a DELETE or UPDATE without WHERE, TRUNCATE, DROP or schema change by an agent returns
-             `202` instead of `501`; nothing runs without an approval; an approval works once for
-             exactly that statement, parameters, agent and database within 15 minutes; `write_live`
-             and rights are checked first every time; `WAIT_A2W` in `privacy.rs` and the A-2w
-             entries in `tests/common/mod.rs` are removed and pass on Postgres and memory; a
-             comment with NUL returns `422` on both stores (W3B-8, P-123); `IF NOT EXISTS` in a
-             migration approval cannot downgrade an existing column (DATABASES-3).
+             crates/ruum-dbengine/ (`truncate_tables`), migration 0076,
+             crates/ruum-api/src/routes/databases/query.rs, contracts/openapi.yaml (additive),
+             web/src/pages/databases/, crates/ruum-testkit/.
+Done when:   nothing of these runs without an approval; an approval works once, within 15 minutes,
+             for exactly that statement, its parameters, the tables as they were, that agent and
+             that database; every right (agent, user, grant, approver) is checked again when it
+             runs; a run that fails is logged with its approval; an agent's `TRUNCATE` empties
+             plain tables only; the row count reads through the agent's lens within one time limit;
+             the waiting cases of the privacy suite run on both stores.
 After:       A-2, Q-2
 ```
 

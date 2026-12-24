@@ -218,7 +218,8 @@ pub trait QueryLogStore: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<QueryLogEntry>>;
 
-    /// How many query log entries used each grant of `grant_ids` on `node` (card A-2W, U2A-4).
+    /// How many statements ran (outcome `ok`) under each grant of `grant_ids` on `node` (card
+    /// A2W): a refused or failed call and a request that waits for a person do not count.
     async fn count_by_grants(
         &self,
         tenant: TenantId,
@@ -336,6 +337,7 @@ impl QueryLogStore for MemoryQueryLog {
         for e in rows.iter() {
             if e.tenant_id == tenant
                 && e.node_id == node
+                && e.outcome == QueryOutcome::Ok
                 && let Some(gid) = e.grant_id
                 && grant_ids.contains(&gid)
             {
@@ -500,7 +502,7 @@ impl QueryLogStore for PgQueryLog {
         let rows: Vec<(Uuid, i64)> = sqlx::query_as(
             "select grant_id, count(*) from database_queries \
              where tenant_id = $1 and node_id = $2 and grant_id = any($3) \
-             group by grant_id",
+               and outcome = 'ok' group by grant_id",
         )
         .bind(tenant)
         .bind(node)
@@ -821,13 +823,25 @@ mod tests {
             (a, a2, g1),
             (b, b1, g1),
         ] {
-            let mut e = conformance::entry(tenant, node, Actor::user(people.user), StatementMode::Write, now);
+            let mut e = conformance::entry(
+                tenant,
+                node,
+                Actor::user(people.user),
+                StatementMode::Write,
+                now,
+            );
             e.grant_id = Some(gid);
             store.insert(&e).await.unwrap();
         }
         let counts = store.count_by_grants(a, a1, &[g1, g2]).await.unwrap();
         assert_eq!(counts.get(&g1), Some(&2));
         assert_eq!(counts.get(&g2), Some(&1));
-        assert!(store.count_by_grants(b, a1, &[g1]).await.unwrap().is_empty());
+        assert!(
+            store
+                .count_by_grants(b, a1, &[g1])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

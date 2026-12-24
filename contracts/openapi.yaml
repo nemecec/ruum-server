@@ -3782,7 +3782,19 @@ paths:
         without `WHERE`, and schema changes outside a migration) from an agent never run at
         once: the answer is `202` with a pending `DatabaseApproval` that names the statement
         and the estimated number of rows; a person decides it (`decideDatabaseApproval`), and
-        the agent sends the same statement again with `approval_id`.
+        the agent sends the same statement again with `approval_id`. The approval works once,
+        within 15 minutes, for the same statement, parameters, agent and database, and only while
+        the tables that the statement names are as they were at the request and the person who
+        approved still has the right to decide (else `409`, and the approval is not used). Every
+        other check runs again. A run that fails uses the approval up: the error says so, and the
+        agent asks again without `approval_id`.
+
+        A `TRUNCATE` of an agent takes plain table names only: with an option (`CASCADE`,
+        `RESTART IDENTITY`) or on a table with triggers, partitions, child tables or a reference
+        from a table outside the list it is `422 statement_not_allowed` (use `DELETE FROM`). A
+        schema change of an agent that holds a text literal (or, on SQLite, a name in double
+        quotes) is `422 statement_not_allowed`, because the approval shows no literals: send it
+        with `applyDatabaseMigration`.
 
         **Table names.** Write the names of the database's own tables and views without a schema
         (`plants`, not `public.plants`; SQLite: not `main.plants`). The statement runs against
@@ -10364,7 +10376,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: How many queries ran under this grant (from the query log).
+          description: How many statements ran under this grant (from the query log; failed and refused calls and requests for an approval do not count).
         created_at:
           $ref: '#/components/schemas/Timestamp'
     DatabaseAccessGrantPage:
@@ -10470,9 +10482,10 @@ components:
         tables:
           type: array
           description: >-
-            The tables or views that the statement touches (`subject: statement`), from the
-            server's parser, in order of appearance without duplicates. Untrusted names. Empty for
-            other subjects or when no relation is named.
+            The tables, views or other objects that the statement names as its targets (`subject:
+            statement`), from the server's parser, in order of appearance without duplicates; with
+            the schema when the statement gives one. Untrusted names. Empty for other subjects, or
+            when the server found no name. A `CASCADE` can reach more than these.
           items:
             x-ruum-content-trust: untrusted
             type: string

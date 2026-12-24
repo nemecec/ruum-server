@@ -162,13 +162,41 @@ pub struct Analysis {
     /// Every literal replaced by `$L1`, `$L2`, ... and every comment removed; [`UNPARSED`] when
     /// the statement does not parse.
     pub normalized: String,
-    /// The relation names that a write or schema change touches, in order of appearance without
-    /// duplicates. Empty for plain reads or unparsed statements.
+    /// The relations that a write or a schema change names as its targets, for the approval of an
+    /// agent's statement (card A2W): as the engine stores the names, with the schema when the
+    /// statement gives one (`extensions.x`), in order of appearance without duplicates. Empty for
+    /// a read or a refused statement.
     pub tables: Vec<String>,
-    /// True when the statement is a `DROP` (`ApprovalReason::Drop`).
+    /// The statement is a `DROP` (`ApprovalReason::Drop`).
     pub is_drop: bool,
-    /// True when the statement is a top-level `TRUNCATE` (no CTE or subquery).
-    pub is_truncate: bool,
+    /// The statement is a `TRUNCATE`.
+    pub truncate: Option<Truncate>,
+    /// The normalized text hides a literal that is no plain number (a text, or on SQLite a name
+    /// in double quotes).
+    pub hides_text: bool,
+}
+
+/// The two forms of a `TRUNCATE` for an agent (card A2W).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Truncate {
+    /// `TRUNCATE [TABLE] [ONLY] <name>, ...` without a schema and without an option.
+    Plain,
+    /// `CASCADE`, `RESTART IDENTITY`, `<name> *`, `<schema>.<name>`, ...
+    Other,
+}
+
+impl Analysis {
+    /// The analysis of a statement that never runs.
+    pub fn refused(refusal: Refusal) -> Analysis {
+        Analysis {
+            verdict: Err(refusal),
+            normalized: UNPARSED.to_string(),
+            tables: Vec::new(),
+            is_drop: false,
+            truncate: None,
+            hides_text: false,
+        }
+    }
 }
 
 /// Checks one statement against the rules (see the module docs) and normalizes it, in the
@@ -184,13 +212,7 @@ pub fn analyze(engine: EngineKind, sql: &str) -> Analysis {
     {
         Ok(Ok(analysis)) => analysis,
         // The thread could not start or the parser panicked: refuse (fail closed).
-        _ => Analysis {
-            verdict: Err(unparsed()),
-            normalized: UNPARSED.to_string(),
-            tables: Vec::new(),
-            is_drop: false,
-            is_truncate: false,
-        },
+        _ => Analysis::refused(unparsed()),
     }
 }
 
@@ -286,23 +308,11 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
     {
         Ok(t) => t,
         Err(_) => {
-            return Analysis {
-                verdict: Err(unparsed()),
-                normalized: UNPARSED.to_string(),
-                tables: Vec::new(),
-                is_drop: false,
-                is_truncate: false,
-            };
+            return Analysis::refused(unparsed());
         }
     };
     if !parse_work_is_bounded(&tokens) {
-        return Analysis {
-            verdict: Err(too_nested()),
-            normalized: UNPARSED.to_string(),
-            tables: Vec::new(),
-            is_drop: false,
-            is_truncate: false,
-        };
+        return Analysis::refused(too_nested());
     }
     let parsed = Parser::parse_sql(&*dialect, sql).ok();
     let normalized = match &parsed {
@@ -310,41 +320,76 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
         None => UNPARSED.to_string(),
     };
     let verdict = check(engine, &tokens, parsed.as_deref());
-    let (tables, is_drop, is_truncate) = match (&verdict, parsed.as_deref()) {
-        (Ok(_), Some([stmt])) => (
-            target_tables(engine, stmt),
-            matches!(stmt, Statement::Drop { .. }),
-            matches!(stmt, Statement::Truncate(_)),
-        ),
-        _ => (Vec::new(), false, false),
-    };
-    Analysis {
+    let mut analysis = Analysis {
         verdict,
         normalized,
-        tables,
-        is_drop,
-        is_truncate,
+        tables: Vec::new(),
+        is_drop: false,
+        truncate: None,
+        hides_text: tokens
+            .iter()
+            .any(|t| is_literal(engine, t) && !matches!(t, Token::Number(..))),
+    };
+    if analysis.verdict.is_ok()
+        && let Some([statement]) = parsed.as_deref()
+    {
+        analysis.tables = target_relations(engine, statement);
+        analysis.is_drop = matches!(
+            statement,
+            Statement::Drop { .. }
+                | Statement::DropFunction(_)
+                | Statement::DropTrigger(_)
+                | Statement::DropDomain(_)
+        );
+        if let Statement::Truncate(t) = statement {
+            analysis.truncate = Some(truncate_form(t));
+        }
+    }
+    analysis
+}
+
+/// [`Truncate`] of a `TRUNCATE`. Every field of the syntax tree is named, so a new option of the
+/// parser stops the build here.
+fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
+    let sqlparser::ast::Truncate {
+        table_names,
+        partitions,
+        table: _,
+        if_exists,
+        identity,
+        cascade,
+        on_cluster,
+    } = t;
+    let plain = partitions.is_none()
+        && !if_exists
+        && identity.is_none()
+        && cascade.is_none()
+        && on_cluster.is_none()
+        && !table_names.is_empty()
+        && table_names
+            .iter()
+            .all(|t| !t.has_asterisk && t.name.0.len() == 1 && t.name.0[0].as_ident().is_some());
+    if plain {
+        Truncate::Plain
+    } else {
+        Truncate::Other
     }
 }
 
-/// The relation names that one statement writes to or changes, in order of appearance without
-/// duplicates (card A-2W, U2A-2). Runs on a thread with [`PARSE_STACK_BYTES`] so deeply nested
-/// SQL never overflows the stack; returns empty if the statement does not parse.
-pub fn statement_tables(engine: EngineKind, sql: &str) -> Vec<String> {
-    let sql = sql.to_string();
-    let run = move || match parse_sql(engine, &sql) {
-        Ok(stmts) if stmts.len() == 1 => target_tables(engine, &stmts[0]),
-        _ => Vec::new(),
-    };
-    match std::thread::Builder::new()
-        .name("ruum-sql-tables".into())
-        .stack_size(PARSE_STACK_BYTES)
-        .spawn(run)
-        .map(|h| h.join())
-    {
-        Ok(Ok(tables)) => tables,
-        _ => Vec::new(),
-    }
+/// The words of a statement in lower case (names and keywords; no literal, no comment), for the
+/// tables that it can mean (card A2W: an approval binds their form).
+pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTreeSet<String> {
+    Tokenizer::new(&*dialect(engine), sql)
+        .with_unescape(false)
+        .tokenize()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(w.value.to_lowercase()),
+            Token::DoubleQuotedString(s) => Some(s.to_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The tokens that are not whitespace or comments.
@@ -643,173 +688,34 @@ fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
     }
 }
 
-/// The relation name of an `ObjectName` (last part, or second-to-last for `<table>.<column>`),
-/// folded in the dialect of `engine`.
-fn relation_of_name(engine: EngineKind, name: &ObjectName, is_column: bool) -> Option<String> {
-    let idents: Vec<&sqlparser::ast::Ident> =
-        name.0.iter().filter_map(|p| p.as_ident()).collect();
-    let target = if is_column && idents.len() > 1 {
-        idents.get(idents.len() - 2).copied()
-    } else {
-        idents.last().copied()
-    }?;
-    let text = ident_text(engine, target);
-    (!text.is_empty()).then_some(text)
+/// The parts of a name as one text; a part with a dot or a quote in it is quoted.
+fn dotted(parts: &[String]) -> String {
+    let parts: Vec<String> = parts.iter().map(|p| super::key_part(p)).collect();
+    parts.join(".")
 }
 
-/// The relation names that a statement writes to or changes, in order of appearance without
-/// duplicates (card A-2W, U2A-2).
-fn target_tables(engine: EngineKind, statement: &Statement) -> Vec<String> {
-    struct Collector {
-        engine: EngineKind,
-        out: Vec<String>,
+/// A target name as the engine stores it, with its schema when the statement gives one.
+fn relation_text(engine: EngineKind, name: &ObjectName, is_column: bool) -> Option<String> {
+    let mut parts: Vec<String> = name
+        .0
+        .iter()
+        .filter_map(|p| p.as_ident())
+        .map(|i| ident_text(engine, i))
+        .collect();
+    if is_column && parts.len() > 1 {
+        parts.pop();
     }
-    impl Collector {
-        fn push(&mut self, name: String) {
-            if !name.is_empty() && !self.out.contains(&name) {
-                self.out.push(name);
-            }
-        }
-        fn name(&mut self, n: &ObjectName) {
-            if let Some(s) = relation_of_name(self.engine, n, false) {
-                self.push(s);
-            }
-        }
-        fn factor(&mut self, f: &TableFactor) {
-            if let TableFactor::Table { name, .. } = f {
-                self.name(name);
-            }
-        }
-        fn joined(&mut self, t: &TableWithJoins) {
-            self.factor(&t.relation);
-            for j in &t.joins {
-                self.factor(&j.relation);
-            }
-        }
-        fn into(&mut self, s: &SetExpr) {
-            match s {
-                SetExpr::Select(select) => {
-                    for target in select.into.iter().flat_map(|i| &i.targets) {
-                        match target {
-                            Expr::Identifier(i) => self.push(ident_text(self.engine, i)),
-                            Expr::CompoundIdentifier(is) => {
-                                if let Some(last) = is.last() {
-                                    self.push(ident_text(self.engine, last));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                SetExpr::Query(q) => self.into(&q.body),
-                SetExpr::SetOperation { left, right, .. } => {
-                    self.into(left);
-                    self.into(right);
-                }
-                _ => {}
-            }
-        }
-        fn query(&mut self, q: &Query) {
-            for s in modifying_statements(q) {
-                self.statement(s);
-            }
-            self.into(&q.body);
-        }
-        fn statement(&mut self, statement: &Statement) {
-            match statement {
-                Statement::Query(q) => self.query(q),
-                Statement::Insert(i) => {
-                    if let TableObject::TableName(n) = &i.table {
-                        self.name(n);
-                    }
-                    if let Some(source) = &i.source {
-                        for s in modifying_statements(source) {
-                            self.statement(s);
-                        }
-                    }
-                }
-                Statement::Update(u) => self.joined(&u.table),
-                Statement::Delete(d) => {
-                    for n in &d.tables {
-                        self.name(n);
-                    }
-                    match &d.from {
-                        FromTable::WithFromKeyword(ts) | FromTable::WithoutKeyword(ts) => {
-                            for t in ts {
-                                self.joined(t);
-                            }
-                        }
-                    }
-                }
-                Statement::Merge(m) => self.factor(&m.table),
-                Statement::Truncate(t) => {
-                    for target in &t.table_names {
-                        self.name(&target.name);
-                    }
-                }
-                Statement::Explain { statement, .. } => self.statement(statement),
-                Statement::CreateTable(c) => {
-                    self.name(&c.name);
-                    if let Some(q) = &c.query {
-                        self.query(q);
-                    }
-                }
-                Statement::CreateView(c) => {
-                    self.name(&c.name);
-                    self.query(&c.query);
-                }
-                Statement::CreateIndex(c) => self.name(&c.table_name),
-                Statement::CreateVirtualTable { name, .. }
-                | Statement::AlterIndex { name, .. }
-                | Statement::AlterView { name, .. }
-                | Statement::CreateSequence { name, .. }
-                | Statement::CreateType { name, .. } => self.name(name),
-                Statement::AlterTable(a) => self.name(&a.name),
-                Statement::AlterType(a) => self.name(&a.name),
-                Statement::CreateFunction(f) => self.name(&f.name),
-                Statement::DropFunction(f) => {
-                    for d in &f.func_desc {
-                        self.name(&d.name);
-                    }
-                }
-                Statement::CreateTrigger(t) => self.name(&t.table_name),
-                Statement::DropTrigger(t) => {
-                    if let Some(n) = &t.table_name {
-                        self.name(n);
-                    }
-                }
-                Statement::CreateDomain(d) => self.name(&d.name),
-                Statement::DropDomain(d) => self.name(&d.name),
-                Statement::RenameTable(rs) => {
-                    for r in rs {
-                        self.name(&r.old_name);
-                    }
-                }
-                Statement::Drop { names, .. } => {
-                    for n in names {
-                        self.name(n);
-                    }
-                }
-                Statement::Comment {
-                    object_type,
-                    object_name,
-                    ..
-                } => {
-                    let is_col = matches!(object_type, CommentObject::Column);
-                    if let Some(s) = relation_of_name(self.engine, object_name, is_col) {
-                        self.push(s);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut c = Collector {
-        engine,
-        out: Vec::new(),
+    (!parts.is_empty()).then(|| dotted(&parts))
+}
+
+/// The relations of [`Analysis::tables`]: the targets of the catalog rule ([`Targets`]).
+fn target_relations(engine: EngineKind, statement: &Statement) -> Vec<String> {
+    let mut t = Targets {
+        engine: Some(engine),
+        ..Targets::default()
     };
-    c.statement(statement);
-    c.out
+    t.statement(statement);
+    t.relations
 }
 
 /// The catalog rule (rule 10): refuses a statement that writes to a catalog relation or changes
@@ -856,11 +762,27 @@ struct Targets {
     names: Vec<Vec<String>>,
     /// Names of the form `<table>.<column>` (`COMMENT ON COLUMN`): the last part is a column.
     column_names: Vec<Vec<String>>,
+    /// Set by [`target_relations`]: fill `relations`, in the dialect of the engine.
+    engine: Option<EngineKind>,
+    relations: Vec<String>,
 }
 
 impl Targets {
     fn name(&mut self, n: &ObjectName) {
         self.names.push(name_parts(n));
+        self.relation(n, false);
+    }
+
+    fn relation(&mut self, n: &ObjectName, is_column: bool) {
+        if let Some(text) = self.engine.and_then(|e| relation_text(e, n, is_column)) {
+            self.shown(text);
+        }
+    }
+
+    fn shown(&mut self, text: String) {
+        if !self.relations.contains(&text) {
+            self.relations.push(text);
+        }
     }
 
     fn factor(&mut self, f: &TableFactor) {
@@ -882,6 +804,18 @@ impl Targets {
         match s {
             SetExpr::Select(select) => {
                 for target in select.into.iter().flat_map(|i| &i.targets) {
+                    if let Some(engine) = self.engine {
+                        let parts: Vec<String> = match target {
+                            Expr::Identifier(i) => vec![ident_text(engine, i)],
+                            Expr::CompoundIdentifier(is) => {
+                                is.iter().map(|i| ident_text(engine, i)).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        if !parts.is_empty() {
+                            self.shown(dotted(&parts));
+                        }
+                    }
                     self.names.push(match target {
                         Expr::Identifier(i) => vec![i.value.to_ascii_lowercase()],
                         Expr::CompoundIdentifier(is) => {
@@ -958,7 +892,7 @@ impl Targets {
             Statement::CreateIndex(c) => {
                 self.name(&c.table_name);
                 if let Some(n) = &c.name {
-                    self.name(n);
+                    self.names.push(name_parts(n));
                 }
             }
             Statement::CreateVirtualTable { name, .. }
@@ -976,7 +910,7 @@ impl Targets {
             }
             Statement::CreateTrigger(t) => {
                 self.name(&t.table_name);
-                self.name(&t.name);
+                self.names.push(name_parts(&t.name));
             }
             Statement::DropTrigger(t) => {
                 if let Some(n) = &t.table_name {
@@ -1001,7 +935,10 @@ impl Targets {
                 object_name,
                 ..
             } => match object_type {
-                CommentObject::Column => self.column_names.push(name_parts(object_name)),
+                CommentObject::Column => {
+                    self.column_names.push(name_parts(object_name));
+                    self.relation(object_name, true);
+                }
                 _ => self.name(object_name),
             },
             _ => {}
@@ -3240,38 +3177,64 @@ mod tests {
         );
     }
 
+    /// The names and flags that an approval of an agent's statement uses (card A2W).
     #[test]
-    fn statement_tables_and_flags_match_the_ast() {
-        let del = analyze(PG, "DELETE FROM Plants");
-        assert_eq!(del.tables, vec!["plants"]);
-        assert!(!del.is_drop && !del.is_truncate);
-
-        let quoted = analyze(PG, r#"UPDATE "MixedCase" SET a = 1"#);
-        assert_eq!(quoted.tables, vec!["MixedCase"]);
+    fn target_names_and_flags_come_from_the_syntax_tree() {
+        const LITE: EngineKind = EngineKind::Sqlite;
+        let names = |engine, sql: &str| {
+            let a = analyze(engine, sql);
+            assert!(a.verdict.is_ok(), "{sql}: {:?}", a.verdict);
+            a.tables
+        };
+        assert_eq!(names(PG, "DELETE FROM Plants"), ["plants"]);
+        assert_eq!(names(PG, r#"UPDATE "MixedCase" SET a = 1"#), ["MixedCase"]);
+        // The normalized text of SQLite hides a quoted name, the list does not.
+        assert_eq!(names(LITE, r#"delete from "My plants""#), ["My plants"]);
+        assert_eq!(names(PG, "TRUNCATE orders, plants"), ["orders", "plants"]);
+        assert_eq!(names(PG, "DROP TABLE a, b, a"), ["a", "b"]);
+        assert_eq!(names(PG, "ALTER TABLE orders ADD x int"), ["orders"]);
+        // A schema stays visible, and a dot inside a name cannot look like one.
+        assert_eq!(names(PG, "drop table extensions.t"), ["extensions.t"]);
+        assert_eq!(names(PG, r#"drop table "a.b""#), [r#""a.b""#]);
+        assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
+        assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
+        assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
         assert_eq!(
-            statement_tables(PG, r#"UPDATE "MixedCase" SET a = $L1"#),
-            vec!["MixedCase"]
+            names(
+                PG,
+                "WITH x AS (DELETE FROM t1 RETURNING id) UPDATE t2 SET y = 1"
+            ),
+            ["t1", "t2"]
         );
+        assert!(names(PG, "SELECT * FROM plants").is_empty());
 
-        let trunc = analyze(PG, "TRUNCATE orders, plants");
-        assert_eq!(trunc.tables, vec!["orders", "plants"]);
-        assert!(trunc.is_truncate && !trunc.is_drop);
+        assert!(analyze(PG, "DROP TABLE orders").is_drop);
+        assert!(!analyze(PG, "ALTER TABLE orders ADD x int").is_drop);
+        assert!(!analyze(PG, "ALTER TABLE t ADD x numeric(4, 2)").hides_text);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT 'a'").hides_text);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT $$a$$").hides_text);
+        assert!(analyze(LITE, r#"drop table "My plants""#).hides_text);
+    }
 
-        let drop = analyze(PG, "DROP TABLE orders");
-        assert_eq!(drop.tables, vec!["orders"]);
-        assert!(drop.is_drop && !drop.is_truncate);
-
-        let alter = analyze(PG, "ALTER TABLE orders ADD COLUMN extra text");
-        assert_eq!(alter.tables, vec!["orders"]);
-        assert!(!alter.is_drop && !alter.is_truncate);
-
-        let cte = analyze(
-            PG,
-            "WITH x AS (DELETE FROM t1 RETURNING id) UPDATE t2 SET y = 1",
-        );
-        assert_eq!(cte.tables, vec!["t1", "t2"]);
-
-        let read = analyze(PG, "SELECT * FROM plants");
-        assert!(read.tables.is_empty());
+    /// Only a `TRUNCATE` of plain names is one that the engine may run for an agent.
+    #[test]
+    fn a_plain_truncate_has_names_only() {
+        for sql in ["truncate a", "truncate table a, \"B\"", "truncate only a"] {
+            assert_eq!(analyze(PG, sql).truncate, Some(Truncate::Plain), "{sql}");
+        }
+        for sql in [
+            "truncate a cascade",
+            "truncate a restrict",
+            "truncate a restart identity",
+            "truncate a *",
+            "truncate extensions.a",
+        ] {
+            let a = analyze(PG, sql);
+            assert!(
+                a.verdict.is_err() || a.truncate == Some(Truncate::Other),
+                "{sql}: {a:?}"
+            );
+        }
+        assert_eq!(analyze(PG, "delete from a").truncate, None);
     }
 }

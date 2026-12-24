@@ -1577,6 +1577,7 @@ impl DatabaseService {
                 .await?
                 .ok_or_else(approval_not_found)?;
             check_take(&a, &u.take, at)?;
+            self.require_approver(tenant, node, u.id).await?;
             decided = a
                 .planned_columns
                 .iter()

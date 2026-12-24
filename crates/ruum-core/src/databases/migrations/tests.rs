@@ -2233,7 +2233,9 @@ async fn if_not_exists_in_an_approved_migration_never_downgrades_an_existing_col
         cols.iter()
             .find(|c| c.column.table == "people" && c.column.column == name)
             .unwrap()
-            .confirmed_class
+            .confirmed
+            .as_ref()
+            .map(|c| c.class)
     };
     assert_eq!(
         col("token"),
@@ -2311,9 +2313,61 @@ async fn if_not_exists_never_downgrades_existing_column_on_postgres() {
         cols.iter()
             .find(|c| c.column.table == "people" && c.column.column == name)
             .unwrap()
-            .confirmed_class
+            .confirmed
+            .as_ref()
+            .map(|c| c.class)
     };
     assert_eq!(col("token"), Some(DataClass::Secret));
     assert_eq!(col("fresh"), Some(DataClass::Normal));
     pg_drop(&w, &[node]).await;
+}
+
+/// Card A2W: the person who approved a migration must still have the right when it runs.
+#[tokio::test]
+async fn an_approved_migration_needs_the_right_of_its_approver() {
+    let w = world().await;
+    let node = database(&w, "approver", sqlite()).await;
+    let alice = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+    let bob_manages = async || {
+        w.s.sharing
+            .add_grant(&alice, node, Grantee::User { id: w.bob }, Role::Manage)
+            .await
+            .unwrap()
+            .value
+            .id
+    };
+    let grant = bob_manages().await;
+    let r = req("0001_init", "create table beds (id integer primary key)");
+    let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
+    let approve = DecideRequest {
+        decision: DecisionKind::Approve,
+        comment: None,
+        classes: None,
+    };
+    db.decide_approval(
+        &ctx(w.team.id, w.bob),
+        &*w.s.agents,
+        node,
+        pending.id,
+        approve,
+    )
+    .await
+    .unwrap();
+    let mut run = r;
+    run.approval_id = Some(pending.id);
+    w.s.sharing.remove_grant(&alice, node, grant).await.unwrap();
+    let e = db
+        .apply_migration(&ac, node, run.clone(), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert!(e.message.contains("the person who approved"), "{e:?}");
+    // The approval was not used: with the right back, the migration runs.
+    bob_manages().await;
+    ran(db.apply_migration(&ac, node, run, "").await.unwrap());
 }

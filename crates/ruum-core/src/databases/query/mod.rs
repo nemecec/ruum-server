@@ -23,7 +23,11 @@
 //!    `write`, `manage` reads as `secret_read` and writes as `owner`.
 //! 7. While the database is not ready, every kind but `owner` waits up to 10 seconds, then gets
 //!    `503 database_not_ready` (hint `retry`, `Retry-After`).
-//! 8. A schema change by a person with `manage` runs through the engine's migration path
+//!    Then the statements of an agent that wait for a person ([`agent_statements`], card A2W): a
+//!    `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` and a schema change (which needs `manage`
+//!    on a live database, before step 3) make a request (`202`), or use an approval up
+//!    (`approval_id`).
+//! 8. A schema change by a person with `manage`, or the approved one of an agent, runs through the engine's migration path
 //!    ([`run_schema_change`], wave decision 3); every other statement runs through
 //!    `DatabaseEngine::execute` with the timeout and the caps.
 //!
@@ -65,6 +69,7 @@
 //!    ([`crate::privacy::postgres::StrictSync`]); [`interim_catalog_sync`] stays for
 //!    [`run_schema_change`] alone.
 
+pub mod agent_statements;
 pub mod limits;
 pub mod log;
 pub mod postgres_mask;
@@ -90,7 +95,7 @@ pub use public::{
     PublicQueryConfig, PublicQueryRequest, authorize_public, query_public, query_public_authorized,
 };
 
-use super::access::approvals::{ApprovalReason, DatabaseApproval};
+use super::access::approvals::DatabaseApproval;
 use super::{DatabaseRow, DatabaseService, DatabaseStatus, in_trash, refuse_share_link};
 use crate::actor::{Actor, Context};
 use crate::authz::{self, Role};
@@ -122,8 +127,6 @@ pub const MAX_SQL_CHARS: usize = 100_000;
 pub const MAX_PARAMS: usize = 1000;
 /// The lowest timeout a request may ask for (`QueryRequest.timeout_ms`).
 pub const MIN_TIMEOUT_MS: u64 = 100;
-/// Timeout cap for best-effort row estimation (`SELECT count(*)`) on destructive agent statements.
-const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the query API works with (the field `queries` of [`super::DatabaseDeps`]).
 #[derive(Clone)]
@@ -289,7 +292,7 @@ pub struct QueryResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryAnswer {
     Ran(QueryResult),
-    Approval(DatabaseApproval),
+    Approval(Box<DatabaseApproval>),
 }
 
 /// One column of `DatabaseTable.columns`.
@@ -553,8 +556,8 @@ pub const TENANT_CODE_ON_LIVE: &str = "tenant_code_on_live";
 pub fn tenant_code_on_live(is_agent: bool) -> Problem {
     let message = if is_agent {
         "this live database runs its own code (functions, triggers, rules or policies) on the \
-         real rows of a write; an agent's write here needs a person's approval, which this server \
-         does not offer yet; ask your user to make the change; nothing ran"
+         real rows of a write, so an agent does not write here; ask your user to make the change; \
+         nothing ran"
     } else {
         "this live database runs its own code (functions, triggers, rules or policies) on the \
          real rows of a write, and that code can see values hidden from you; a person with manage \
@@ -815,6 +818,9 @@ pub(crate) fn engine_problem(e: EngineError, manage: bool) -> Error {
         )
         .with_hint(TENANT_CODE_ON_LIVE)
         .into(),
+        EngineError::StatementNotAllowed(rule) if rule == ruum_dbengine::TRUNCATE_PLAIN_TABLES => {
+            refusal_error(agent_statements::truncate_refusal()).into()
+        }
         EngineError::StatementNotAllowed(rule) => ApiError::new(
             ErrorCode::StatementNotAllowed,
             format!("the engine refused the statement: {rule}"),
@@ -1064,19 +1070,24 @@ pub async fn query_at(
     let t = target(svc, ctx, id).await?;
     let mode = req.mode.unwrap_or(StatementMode::Read);
     let engine = engine_kind(&t);
-    let too_long = req.sql.chars().count() > MAX_SQL_CHARS;
-    let analysis = if too_long {
-        rules::Analysis {
-            verdict: Err(rules::Refusal {
-                code: rules::RefusalCode::ValidationFailed,
-                message: format!("the statement is longer than {MAX_SQL_CHARS} characters"),
-                hint: Some("/sql: send a shorter statement".into()),
-            }),
-            normalized: rules::UNPARSED.to_string(),
-            tables: Vec::new(),
-            is_drop: false,
-            is_truncate: false,
-        }
+    let refused = |message: String, hint: &str| {
+        rules::Analysis::refused(rules::Refusal {
+            code: rules::RefusalCode::ValidationFailed,
+            message,
+            hint: Some(hint.into()),
+        })
+    };
+    let analysis = if req.sql.chars().count() > MAX_SQL_CHARS {
+        refused(
+            format!("the statement is longer than {MAX_SQL_CHARS} characters"),
+            "/sql: send a shorter statement",
+        )
+    } else if req.sql.contains('\0') {
+        // Postgres takes no NUL character in a text: not in the query log either (backlog P-123).
+        refused(
+            "the statement holds a NUL character".into(),
+            "/sql: remove the NUL character",
+        )
     } else {
         let sql = req.sql.clone();
         tokio::task::spawn_blocking(move || rules::analyze(engine, &sql))
@@ -1090,14 +1101,23 @@ pub async fn query_at(
         params: QueryLogEntry::hide_params(&req.params),
     };
     let started = Instant::now();
-    let result = run(svc, ctx, id, &t, engine, mode, &req, analysis, public_url).await;
+    let mut trace = Trace::default();
+    let result = run(
+        svc, ctx, id, &t, engine, mode, &req, analysis, public_url, &mut trace,
+    )
+    .await;
+    // An approval allows one run, also one that fails: the agent learns that it has to ask again.
+    let result = match result {
+        Err(e) if trace.spent => Err(agent_statements::after_spent_approval(e)),
+        other => other,
+    };
     let elapsed = started.elapsed();
     let query_id = Uuid::now_v7();
     if t.row.is_some() {
-        write_log(svc, ctx, id, query_id, draft, &result, elapsed).await?;
+        write_log(svc, ctx, id, query_id, draft, &result, trace, elapsed).await?;
     }
     match result? {
-        RunOutcome::Approval { approval, .. } => Ok(QueryAnswer::Approval(approval)),
+        RunOutcome::Approval(approval) => Ok(QueryAnswer::Approval(approval)),
         RunOutcome::Ran(Ran {
             columns,
             rows,
@@ -1124,104 +1144,29 @@ pub async fn query_at(
 }
 
 /// What a call that ran gives back.
+#[derive(Default)]
 struct Ran {
     columns: Vec<QueryColumn>,
     rows: Vec<Vec<serde_json::Value>>,
     truncated_reason: Option<&'static str>,
     rows_affected: Option<u64>,
-    /// The grant that allowed an agent's call (the query log).
-    grant_id: Option<Uuid>,
-    /// The approval that allowed an agent's destructive statement or schema change (card A-2W).
-    approval_id: Option<Uuid>,
 }
 
-impl Ran {
-    fn empty(grant_id: Option<Uuid>) -> Ran {
-        Ran {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            truncated_reason: None,
-            rows_affected: None,
-            grant_id,
-            approval_id: None,
-        }
-    }
-}
-
-/// Outcome of [`run`]: either the statement ran, or an agent's destructive statement / schema
-/// change created (or reused) a pending approval (`202`, card A-2W).
+/// The outcome of [`run`]: the statement ran, or it waits for a person (`202`, card A2W).
 enum RunOutcome {
     Ran(Ran),
-    Approval {
-        approval: DatabaseApproval,
-        grant_id: Option<Uuid>,
-    },
+    Approval(Box<DatabaseApproval>),
 }
 
-/// The reasons recorded on a statement approval (`DatabaseApproval.reasons`).
-fn approval_reasons(
-    statement: rules::StatementKind,
-    is_drop: bool,
-    destructive: &[ApprovalReason],
-) -> Vec<ApprovalReason> {
-    let mut out = Vec::new();
-    let mut push = |r: ApprovalReason| {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    };
-    if statement == rules::StatementKind::SchemaChange {
-        push(if is_drop {
-            ApprovalReason::Drop
-        } else {
-            ApprovalReason::SchemaChange
-        });
-    }
-    for &r in destructive {
-        push(r);
-    }
-    if out.is_empty() {
-        push(ApprovalReason::SchemaChange);
-    }
-    out
-}
-
-/// Best-effort row estimate for a destructive DML statement (`DELETE`/`UPDATE` without `WHERE`,
-/// `TRUNCATE`) using `SELECT count(*) FROM "<table>"` in a read-only transaction under the
-/// caller's read lens (never a test run of the statement, which would take write locks).
-/// Returns `None` on any error or timeout so estimation never blocks a `202` approval.
-async fn estimate_rows(
-    engine: &dyn DatabaseEngine,
-    row: &DatabaseRow,
-    key: &PseudonymKey,
-    read_kind: RoleKind,
-    tables: &[String],
-    timeout: Duration,
-) -> Option<i64> {
-    if tables.is_empty() {
-        return None;
-    }
-    let role = RoleRef::new(row.database_ref(), read_kind).ok()?;
-    let mut total: i64 = 0;
-    for table in tables {
-        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-        let request = StatementRequest {
-            sql: format!("SELECT count(*) FROM {quoted}"),
-            params: Vec::new(),
-            mode: StatementMode::Read,
-            timeout,
-            max_rows: 1,
-            max_bytes: Some(1024),
-        };
-        let out = engine.execute(&role, key, &request).await.ok()?;
-        let count = match out.rows.first().and_then(|r| r.first()) {
-            Some(Value::Int(n)) => *n,
-            Some(Value::Numeric(s) | Value::Text(s)) => s.parse::<i64>().ok()?,
-            _ => return None,
-        };
-        total = total.saturating_add(count.max(0));
-    }
-    Some(total)
+/// What a call used, for the query log: also of a call that failed after it (card A2W).
+#[derive(Clone, Copy, Default)]
+struct Trace {
+    /// The grant that allows the agent's call.
+    grant_id: Option<Uuid>,
+    /// The approval that the call made, or used up.
+    approval_id: Option<Uuid>,
+    /// The call used the approval up.
+    spent: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1235,6 +1180,7 @@ async fn run(
     req: &QueryRequest,
     analysis: rules::Analysis,
     public_url: &str,
+    trace: &mut Trace,
 ) -> Result<RunOutcome> {
     let d = svc.deps();
     let is_agent = ctx.actor.is_agent();
@@ -1243,7 +1189,8 @@ async fn run(
         verdict,
         tables,
         is_drop,
-        is_truncate,
+        truncate,
+        hides_text,
         ..
     } = analysis;
     // 2. The right for the mode (and `manage` for an agent's schema change on live / full branch,
@@ -1258,14 +1205,12 @@ async fn run(
         }
     }
     // 3. Agents: the grants (card Q-2).
-    let (kind, grant_id) = if is_agent {
+    let kind = if is_agent {
         let a = agent_access(svc, ctx, id, t.row.as_ref(), mode, public_url).await?;
-        (a.kind, a.grant_id)
+        trace.grant_id = a.grant_id;
+        a.kind
     } else {
-        (
-            person_kind(t.role, mode).ok_or_else(Error::permission_denied)?,
-            None,
-        )
+        person_kind(t.role, mode).ok_or_else(Error::permission_denied)?
     };
     // 4. The request limits, then the statement rules.
     if req.params.len() > MAX_PARAMS {
@@ -1317,9 +1262,16 @@ async fn run(
             .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
     // 6a. Writes that read or write a column the caller may not see; then whether an agent's
     // statement needs a person's approval (card A-2W).
-    let mut needs_approval = false;
-    if is_agent && statement == rules::StatementKind::SchemaChange {
-        needs_approval = true;
+    let schema_change = statement == rules::StatementKind::SchemaChange;
+    let mut needs_approval = is_agent && schema_change;
+    if needs_approval {
+        agent_statements::check_schema_change(engine, &req.sql, hides_text).await?;
+    }
+    // A `TRUNCATE` of an agent: the engine empties the tables as their owner, so the statement
+    // names plain tables and nothing else (card A2W; step 7d checks the tables).
+    let agent_truncate = is_agent && truncate.is_some();
+    if agent_truncate && (truncate != Some(rules::Truncate::Plain) || !req.params.is_empty()) {
+        return Err(refusal_error(agent_statements::truncate_refusal()).into());
     }
     // A query with a data-modifying `WITH` is classified as a read by the rules; the footprint
     // finds its writes.
@@ -1327,6 +1279,8 @@ async fn run(
         || (mode == StatementMode::Write && footprint.writes());
     if row_write {
         let limit = match kind {
+            // Plain table names only (above): it reads and writes no column.
+            _ if agent_truncate => None,
             RoleKind::MaskedWrite => Some(DataClass::Normal),
             RoleKind::Write => Some(DataClass::Personal),
             _ => None,
@@ -1400,57 +1354,81 @@ async fn run(
     if d.store.restoring(ctx.tenant, id).await? {
         return Err(not_ready_error().into());
     }
-    // 7c. Schema changes take no bound parameters: refuse before creating or taking an approval.
-    if statement == rules::StatementKind::SchemaChange
-        && (kind == RoleKind::Owner || needs_approval)
-        && !req.params.is_empty()
-    {
+    // 7c. Schema changes take no parameters: refuse before an approval is made or used.
+    if schema_change && (kind == RoleKind::Owner || needs_approval) && !req.params.is_empty() {
         return Err(validation_error(
             "a schema change takes no parameters",
             "/params: leave them out",
         )
         .into());
     }
-    // 7d. Statement approvals of agents (card A-2W): without `approval_id` make (or reuse) a
-    // pending request and return `202` (nothing runs); with `approval_id` consume the approval
-    // once for exactly this statement, parameters, agent and database within 15 minutes.
-    let mut used_approval_id = None;
+    // 7d. The tables of an agent's `TRUNCATE`: checked before a person is asked, and by the engine
+    // again when it runs.
+    if agent_truncate {
+        engine_impl
+            .truncate_tables(&row.database_ref(), &tables, timeout, true)
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+    }
+    // 7e. The approval (card A2W, [`agent_statements`]): without `approval_id` the call makes a
+    // request (or finds the one that waits) and nothing runs; with it, the approval is used up
+    // for exactly this statement, its parameters, its tables, this agent and this database.
     if needs_approval {
-        if let Some(approval_id) = req.approval_id {
-            svc.take_statement(ctx, &row, approval_id, &req.sql, &req.params)
-                .await?;
-            used_approval_id = Some(approval_id);
-        } else {
-            let reasons = approval_reasons(statement, is_drop, footprint.destructive_reasons());
-            let estimated_rows = if statement == rules::StatementKind::SchemaChange {
+        let catalog = engine_impl
+            .catalog(&row.database_ref())
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+        let schema = agent_statements::schema_fingerprint(engine, &req.sql, &catalog);
+        let Some(approval_id) = req.approval_id else {
+            let reasons = agent_statements::approval_reasons(
+                schema_change,
+                is_drop,
+                footprint.destructive_reasons(),
+            );
+            let estimated_rows = if schema_change {
                 None
             } else {
                 let read_kind = match kind {
                     RoleKind::Write => RoleKind::Read,
                     _ => RoleKind::MaskedRead,
                 };
-                estimate_rows(
+                let touched = agent_statements::Touched {
+                    tables: &tables,
+                    reasons: &reasons,
+                    truncate: agent_truncate,
+                };
+                agent_statements::estimate_rows(
                     &**engine_impl,
-                    &row,
+                    &row.database_ref(),
                     &key,
                     read_kind,
-                    &tables,
-                    timeout.min(ESTIMATE_TIMEOUT),
+                    &touched,
+                    timeout,
                 )
                 .await
             };
             let (approval, _) = svc
-                .request_statement(ctx, &row, &req.sql, &req.params, &reasons, estimated_rows)
+                .request_statement(
+                    ctx,
+                    &row,
+                    &req.sql,
+                    &req.params,
+                    &schema,
+                    &reasons,
+                    estimated_rows,
+                )
                 .await?;
-            return Ok(RunOutcome::Approval { approval, grant_id });
-        }
+            trace.approval_id = Some(approval.id);
+            return Ok(RunOutcome::Approval(Box::new(approval)));
+        };
+        svc.take_statement(ctx, &row, approval_id, &req.sql, &req.params, &schema)
+            .await?;
+        trace.approval_id = Some(approval_id);
+        trace.spent = true;
     }
-    // 8. A schema change by a person with manage, or an approved schema change of an agent:
-    // the migration path, with card K-1's sync and the manifest's classes on top (card Q-2,
-    // A-2W).
-    if statement == rules::StatementKind::SchemaChange
-        && (kind == RoleKind::Owner || used_approval_id.is_some())
-    {
+    // 8. A schema change by a person with manage, or the approved one of an agent: the migration
+    // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W).
+    if schema_change && (kind == RoleKind::Owner || trace.spent) {
         let sync = crate::privacy::postgres::strict_sync(svc, ctx.tenant, id, row.engine).await?;
         run_schema_change_with(
             &**engine_impl,
@@ -1463,19 +1441,16 @@ async fn run(
         .await
         .map_err(|e| engine_problem(e, manage))?;
         sync.columns().finish().await?;
-        let mut ran = Ran::empty(grant_id);
-        ran.approval_id = used_approval_id;
-        return Ok(RunOutcome::Ran(ran));
+        return Ok(RunOutcome::Ran(Ran::default()));
     }
-    // An approved top-level `TRUNCATE` runs as `owner` (the lens roles see views, which Postgres
-    // refuses to truncate); `tenant_code_on_live` was checked above and `TRUNCATE` holds no
-    // expressions, filters or `RETURNING`.
-    let exec_kind = if used_approval_id.is_some() && is_truncate {
-        RoleKind::Owner
-    } else {
-        kind
-    };
-    let role = RoleRef::new(row.database_ref(), exec_kind)
+    if agent_truncate {
+        engine_impl
+            .truncate_tables(&row.database_ref(), &tables, timeout, false)
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+        return Ok(RunOutcome::Ran(Ran::default()));
+    }
+    let role = RoleRef::new(row.database_ref(), kind)
         .map_err(|e| Error::Internal(format!("role: {e}")))?;
     // A masked session's statement that writes no row runs read-only, also in mode `write`: a
     // tenant function that it calls (through a view) cannot write or change the schema with the
@@ -1503,10 +1478,9 @@ async fn run(
         engine_masks: engine_impl.has_lens(),
         is_agent,
     };
-    let mut ran = shape(out, max_rows, &classes, &footprint, view);
-    ran.grant_id = grant_id;
-    ran.approval_id = used_approval_id;
-    Ok(RunOutcome::Ran(ran))
+    Ok(RunOutcome::Ran(shape(
+        out, max_rows, &classes, &footprint, view,
+    )))
 }
 
 /// The lens a role kind reads through.
@@ -1660,11 +1634,10 @@ fn shape(
         rows,
         truncated_reason,
         rows_affected: out.rows_affected,
-        grant_id: None,
-        approval_id: None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_log(
     svc: &DatabaseService,
     ctx: &Context,
@@ -1672,18 +1645,10 @@ async fn write_log(
     query_id: Uuid,
     draft: LogDraft,
     result: &Result<RunOutcome>,
+    trace: Trace,
     elapsed: Duration,
 ) -> Result<()> {
-    let (
-        outcome,
-        error_code,
-        sqlstate,
-        row_count,
-        rows_affected,
-        truncated,
-        grant_id,
-        approval_id,
-    ) = match result {
+    let (outcome, error_code, sqlstate, row_count, rows_affected, truncated) = match result {
         Ok(RunOutcome::Ran(r)) => (
             QueryOutcome::Ok,
             None,
@@ -1691,18 +1656,14 @@ async fn write_log(
             i32::try_from(r.rows.len()).ok(),
             r.rows_affected.and_then(|n| i64::try_from(n).ok()),
             r.truncated_reason.is_some(),
-            r.grant_id,
-            r.approval_id,
         ),
-        Ok(RunOutcome::Approval { approval, grant_id }) => (
+        Ok(RunOutcome::Approval(_)) => (
             QueryOutcome::ApprovalRequired,
             None,
             None,
             None,
             None,
             false,
-            *grant_id,
-            Some(approval.id),
         ),
         Err(e) => (
             log_outcome(e),
@@ -1711,8 +1672,6 @@ async fn write_log(
             None,
             None,
             false,
-            None,
-            None,
         ),
     };
     let entry = QueryLogEntry {
@@ -1730,8 +1689,8 @@ async fn write_log(
         rows_affected,
         truncated,
         elapsed_ms: i32::try_from(elapsed.as_millis()).ok(),
-        grant_id,
-        approval_id,
+        grant_id: trace.grant_id,
+        approval_id: trace.approval_id,
         by: ctx.actor,
         at: crate::now(),
     };

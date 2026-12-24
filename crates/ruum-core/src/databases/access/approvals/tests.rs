@@ -37,6 +37,9 @@ fn agent_actor_ctx(tenant: TenantId, agent: AgentId, user: UserId) -> Context {
     }
 }
 
+/// The form of the tables in the tests of the approval rows alone ([`statement_hash`]).
+const FORM: [u8; 32] = [9; 32];
+
 // ---------------------------------------------------------------------------- pure rules
 
 #[test]
@@ -52,14 +55,23 @@ fn review_url_holds_ids_only() {
 fn hashes_bind_the_statement_the_parameters_the_database_and_the_key() {
     let k = PseudonymKey::from_bytes([7; 32]);
     let n = NodeId::new();
-    let h = statement_hash(&k, n, "delete from t", &[json!("a")]);
-    assert_eq!(h, statement_hash(&k, n, "delete from t", &[json!("a")]));
-    assert_ne!(h, statement_hash(&k, n, "delete from t", &[json!("b")]));
-    assert_ne!(h, statement_hash(&k, n, "delete from t", &[]));
-    assert_ne!(h, statement_hash(&k, n, "delete from u", &[json!("a")]));
+    let h = statement_hash(&k, n, "delete from t", &[json!("a")], &[1; 32]);
+    assert_eq!(
+        h,
+        statement_hash(&k, n, "delete from t", &[json!("a")], &[1; 32])
+    );
     assert_ne!(
         h,
-        statement_hash(&k, NodeId::new(), "delete from t", &[json!("a")])
+        statement_hash(&k, n, "delete from t", &[json!("b")], &[1; 32])
+    );
+    assert_ne!(h, statement_hash(&k, n, "delete from t", &[], &[1; 32]));
+    assert_ne!(
+        h,
+        statement_hash(&k, n, "delete from u", &[json!("a")], &[1; 32])
+    );
+    assert_ne!(
+        h,
+        statement_hash(&k, NodeId::new(), "delete from t", &[json!("a")], &[1; 32])
     );
     assert_ne!(
         h,
@@ -67,8 +79,14 @@ fn hashes_bind_the_statement_the_parameters_the_database_and_the_key() {
             &PseudonymKey::from_bytes([8; 32]),
             n,
             "delete from t",
-            &[json!("a")]
+            &[json!("a")],
+            &[1; 32]
         )
+    );
+    // Another form of the tables is another request (card A2W).
+    assert_ne!(
+        h,
+        statement_hash(&k, n, "delete from t", &[json!("a")], &[2; 32])
     );
     // A keyed hash: not the plain BLAKE3 of the text.
     assert_ne!(&h, blake3::hash(b"delete from t").as_bytes());
@@ -477,6 +495,11 @@ fn new_request(s: &Setup, subject: ApprovalSubject, hash: u8) -> NewApproval {
             _ => ApprovalReason::DeleteWithoutWhere,
         }],
         estimated_rows: Some(2),
+        tables: if subject == ApprovalSubject::Statement {
+            vec!["t".into(), "My \"table\"".into()]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -1275,6 +1298,7 @@ async fn statements_and_migrations_wait_for_a_person() {
                 &row,
                 sql,
                 std::slice::from_ref(&secret),
+                &FORM,
                 &[ApprovalReason::UpdateWithoutWhere],
                 Some(3)
             )
@@ -1289,6 +1313,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             std::slice::from_ref(&secret),
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1302,6 +1327,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             std::slice::from_ref(&secret),
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1315,6 +1341,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             sql,
             &[json!("bob@example.test")],
+            &FORM,
             &[ApprovalReason::UpdateWithoutWhere],
             Some(3),
         )
@@ -1372,7 +1399,7 @@ async fn statements_and_migrations_wait_for_a_person() {
     // The take: other parameters, another statement, another agent: refused; then once.
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, &[json!("bob@example.test")])
+            db.take_statement(&ac, &row, a.id, sql, &[json!("bob@example.test")], &FORM)
                 .await
         )
         .0,
@@ -1385,7 +1412,8 @@ async fn statements_and_migrations_wait_for_a_person() {
                 &row,
                 a.id,
                 "update plants set notes =  ?",
-                std::slice::from_ref(&secret)
+                std::slice::from_ref(&secret),
+                &FORM
             )
             .await
         )
@@ -1394,20 +1422,20 @@ async fn statements_and_migrations_wait_for_a_person() {
     );
     assert_eq!(
         code(
-            db.take_statement(&bc, &row, a.id, sql, std::slice::from_ref(&secret))
+            db.take_statement(&bc, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
                 .await
         )
         .0,
         404
     );
     let used = db
-        .take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret))
+        .take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
         .await
         .unwrap();
     assert_eq!(used.status, ApprovalStatus::Used);
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret))
+            db.take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
                 .await
         )
         .0,
@@ -1422,6 +1450,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             "delete from plants",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             Some(1),
         )
@@ -1433,6 +1462,7 @@ async fn statements_and_migrations_wait_for_a_person() {
             &row,
             "drop table plants",
             &[],
+            &FORM,
             &[ApprovalReason::Drop],
             None,
         )
@@ -1748,6 +1778,7 @@ async fn the_waiting_list_shows_what_the_caller_may_decide() {
             &row,
             "delete from plants",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             None,
         )
@@ -1793,6 +1824,7 @@ async fn the_waiting_list_shows_what_the_caller_may_decide() {
             &row,
             "delete from beds",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             None,
         )
@@ -2152,7 +2184,10 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
     assert_eq!(err.hint.as_deref(), Some("/comment"));
     // Request stayed pending.
     assert_eq!(
-        db.get_approval(&alice, node, req_a.id).await.unwrap().status,
+        db.get_approval(&alice, node, req_a.id)
+            .await
+            .unwrap()
+            .status,
         ApprovalStatus::Pending
     );
 
@@ -2177,8 +2212,7 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
     let grant_event = entries
         .iter()
         .find(|e| {
-            e.event == EventType::DatabaseGrantCreated
-                && e.data["grant_id"] == json!(grant_id)
+            e.event == EventType::DatabaseGrantCreated && e.data["grant_id"] == json!(grant_id)
         })
         .expect("grant_created journal entry");
     assert_eq!(grant_event.data["approval_id"], json!(req_a.id));
@@ -2191,6 +2225,7 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
             &row,
             "DELETE FROM plants",
             &[],
+            &FORM,
             &[ApprovalReason::DeleteWithoutWhere],
             Some(4),
         )
@@ -2199,5 +2234,8 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
     assert_eq!(st.tables, vec!["plants".to_string()]);
     let fetched = db.get_approval(&alice, node, st.id).await.unwrap();
     assert_eq!(fetched.tables, vec!["plants".to_string()]);
-    assert_eq!(fetched.view("https://ruum.test", crate::now())["tables"], json!(["plants"]));
+    assert_eq!(
+        fetched.view("https://ruum.test", crate::now())["tables"],
+        json!(["plants"])
+    );
 }

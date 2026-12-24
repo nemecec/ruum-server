@@ -855,6 +855,17 @@ fn sweeper_ctx(g: &DatabaseAccessGrant) -> Context {
 
 // ---------------------------------------------------------------------------- Postgres
 
+macro_rules! grant_columns {
+    () => {
+        "id, tenant_id, node_id, kind::text as kind, agent_id, granted_by, reason, starts_at, \
+         expires_at, revoked_at, revoked_kind, revoked_by, revoked_obo, restore_point_id, \
+         (select rp.at from database_restore_points rp \
+          where rp.tenant_id = database_access_grants.tenant_id \
+            and rp.id = database_access_grants.restore_point_id) as restore_point_at, \
+         created_at"
+    };
+}
+
 /// The Postgres store. Every statement filters by `tenant_id` and runs in a transaction that
 /// sets the tenant (row-level security), except the sweeper's scan, which runs as the system.
 pub struct PgGrantStore {
@@ -942,17 +953,6 @@ impl PgGrantStore {
         .await?;
         Ok((g, e, ob))
     }
-}
-
-macro_rules! grant_columns {
-    () => {
-        "id, tenant_id, node_id, kind::text as kind, agent_id, granted_by, reason, starts_at, \
-         expires_at, revoked_at, revoked_kind, revoked_by, revoked_obo, restore_point_id, \
-         (select rp.at from database_restore_points rp \
-          where rp.tenant_id = database_access_grants.tenant_id \
-            and rp.id = database_access_grants.restore_point_id) as restore_point_at, \
-         created_at"
-    };
 }
 
 fn grant_of(r: &sqlx::postgres::PgRow) -> Result<DatabaseAccessGrant> {

@@ -653,7 +653,10 @@ fn cases() -> Vec<Case> {
                     a["requested_by"]["on_behalf_of_display_name"].is_string(),
                     "missing on_behalf_of_display_name: {a}"
                 );
-                check!(!asked.to_string().contains("Tulip"), "raw param leaked: {a}");
+                check!(
+                    !asked.to_string().contains("Tulip"),
+                    "raw param leaked: {a}"
+                );
 
                 // Pending approval does not run.
                 cx.refused(
@@ -790,7 +793,9 @@ fn cases() -> Vec<Case> {
 
                 // 3. Schema change by agent: 202 (`tables`, `estimated_rows: null`) -> approve -> 200.
                 let ddl = "alter table t3 add column note text";
-                let ddl_asked = cx.ok(Who::Agent, write_sql(&cx, &g.id, ddl), &[202]).await?;
+                let ddl_asked = cx
+                    .ok(Who::Agent, write_sql(&cx, &g.id, ddl), &[202])
+                    .await?;
                 check!(
                     ddl_asked["approval"]["tables"] == json!(["t3"])
                         && ddl_asked["approval"]["estimated_rows"].is_null(),
@@ -826,7 +831,9 @@ fn cases() -> Vec<Case> {
                 let grant = items(&grants)
                     .into_iter()
                     .find(|gr| gr["id"] == json!(grant_id))
-                    .ok_or_else(|| Fail::Failed(format!("grant {grant_id} not listed: {grants}")))?;
+                    .ok_or_else(|| {
+                        Fail::Failed(format!("grant {grant_id} not listed: {grants}"))
+                    })?;
                 check!(
                     grant["restore_point_at"].is_string(),
                     "write_live grant missing restore_point_at: {grant}"

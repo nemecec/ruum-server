@@ -46,7 +46,7 @@ macro_rules! approval_columns {
         "id, tenant_id, node_id, status::text as status, subject, migration_name, statement, \
          planned_columns, grant_kind::text as grant_kind, grant_minutes, grant_reason, grant_id, \
          statement_hash, params, reasons, estimated_rows, requested_kind, requested_by, \
-         requested_obo, decided_by, decided_at, comment, expires_at, used_at, created_at"
+         requested_obo, decided_by, decided_at, comment, expires_at, used_at, created_at, tables"
     };
 }
 
@@ -77,7 +77,7 @@ fn approval_of(r: &sqlx::postgres::PgRow) -> Result<DatabaseApproval> {
         status: ApprovalStatus::parse(&status)?,
         migration_name: r.try_get("migration_name")?,
         statement: r.try_get("statement")?,
-        tables: Vec::new(),
+        tables: r.try_get("tables")?,
         planned_columns: serde_json::from_value::<Vec<PlannedColumn>>(planned)
             .map_err(|e| Error::Internal(format!("planned_columns: {e}")))?,
         grant_kind: kind.as_deref().map(grant_kind).transpose()?,
@@ -276,9 +276,9 @@ impl ApprovalStore for PgApprovalStore {
             "insert into database_approvals (id, tenant_id, node_id, status, subject, \
              migration_name, statement, planned_columns, grant_kind, grant_minutes, \
              grant_reason, statement_hash, params, reasons, estimated_rows, requested_kind, \
-             requested_by, requested_obo, expires_at, created_at) \
+             requested_by, requested_obo, expires_at, created_at, tables) \
              values ($1, $2, $3, 'pending', $4, $5, $6, $7, $8::database_grant_kind, $9, $10, \
-             $11, $12, $13, $14, $15, $16, $17, $18, $19) returning ",
+             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) returning ",
             approval_columns!()
         ))
         .bind(Uuid::now_v7())
@@ -300,6 +300,7 @@ impl ApprovalStore for PgApprovalStore {
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
         .bind(at + time::Duration::hours(PENDING_HOURS))
         .bind(at)
+        .bind(&new.tables)
         .fetch_one(&mut *tx)
         .await?;
         let a = approval_of(&row)?;

@@ -121,7 +121,7 @@ impl ApprovalStore for MemoryApprovalStore {
             status: ApprovalStatus::Pending,
             migration_name: new.migration_name,
             statement: new.statement,
-            tables: Vec::new(),
+            tables: new.tables,
             planned_columns: new.planned_columns,
             grant_kind: new.grant_kind,
             grant_minutes: new.grant_minutes,

@@ -15,6 +15,7 @@ mod security;
 mod spike;
 mod tenant_code;
 mod tenant_types;
+mod truncate;
 
 use super::*;
 use crate::conformance::{self, Fixture};
