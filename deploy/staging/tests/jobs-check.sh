@@ -47,7 +47,7 @@ if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then printf '%s' "$(cat "$F/outside")"
 # reboot-at: the app restarts then, and its list starts again.
 b=0; [[ ! -f "$F/reboot-at" ]] || ((now < $(cat "$F/reboot-at"))) || b="$(cat "$F/reboot-at")"
 jq -Rn --argjson now "$now" --argjson b "$b" '{app: "ruum-node22-job", boot: "b\($b)", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now and (.[0] | tonumber) >= $b) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs" |
-  if [[ -f "$F/no-place" ]]; then printf '<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'
+  if [[ -f "$F/no-place" ]]; then printf '<!doctype html><meta charset="utf-8"><title>503</title><p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'
     [[ "$(cat "$F/no-place")" == always ]] || rm "$F/no-place"
   else cat; [[ "$*" != *'%{http_code}'* ]] || printf '\n200'; fi
 FAKE

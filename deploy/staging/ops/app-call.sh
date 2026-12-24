@@ -34,14 +34,22 @@ app_call() {
   [[ "$APP_CODE" =~ ^[0-9]{3}$ ]] || APP_CODE=000 APP_BODY=""
 }
 
-# app_state CODE BODY: "busy", "starting" or "other". The texts: over_limit and starting in
+# app_state CODE BODY: "busy", "starting" or "other". Only the platform's whole answer counts, never a part
+# of a body: the gateway's page, or the error object of the runtime API. An app that answers one of
+# these texts among others has a fault of its own. (An app could copy a whole answer. Then the check waits and
+# says BLOCKED; it never passes. The test apps do not hold the texts: tests/app-call.sh.) The texts: over_limit and starting in
 # crates/ruum-gateway/src/pages.rs, OverLimit and Starting in crates/ruum-runtime-api/src/internal.rs
 # (tests/app-call.sh holds them equal).
 app_state() {
-  if [[ "$1" != 503 ]]; then echo other
-  elif [[ "$2" == *"its space runs the most apps it can at the same time"* || "$2" == *"the called app is busy; try again"* ]]; then echo busy
-  elif [[ "$2" == *"This app is starting. Try again in a moment."* || "$2" == *"the called app is starting; try again"* ]]; then echo starting
-  else echo other; fi
+  local text=""
+  [[ "$1" == 503 ]] || { echo other; return; }
+  if [[ "$2" == '<!doctype html><meta charset="utf-8"><title>503</title><p>'*'</p>' ]]; then text="${2#*<p>}" text="${text%</p>}"
+  else text="$(jq -r 'select(type == "object" and keys == ["error"] and .error.code == "unavailable") | .error.message' <<<"$2" 2>/dev/null)" || text=""; fi
+  case "$text" in
+    "This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes." | "the called app is busy; try again") echo busy ;;
+    "This app is starting. Try again in a moment." | "the called app is starting; try again") echo starting ;;
+    *) echo other ;;
+  esac
 }
 
 # app_busy_note URL: says once that the check waits for a place.

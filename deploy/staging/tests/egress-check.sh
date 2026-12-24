@@ -73,7 +73,7 @@ cat >"$TMP/bin/curl" <<'FAKE'
 S="$FAKE_STATE" k=healthz; [[ "$*" != *"/egress"* ]] || k=egress
 if [[ -s "$S/busy-$k" ]] && (($(cat "$S/busy-$k") > 0)); then
   echo $(($(cat "$S/busy-$k") - 1)) >"$S/busy-$k"
-  printf '<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'; exit 0
+  printf '<!doctype html><meta charset="utf-8"><title>503</title><p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'; exit 0
 fi
 [[ $k == healthz ]] && printf ok || cat "$S/page"
 printf '\n200'
@@ -130,6 +130,12 @@ echo 999999 >"$S/busy-healthz"; echo '{"items":[]}' >"$S/pods"
 run
 code 2 "a first app that never gets a place is no pass and no fault"
 has "BLOCKED egress: the sandbox checks: the app at node22.team.apps.test did not start" "names the first app"
+setup noplaceunread
+echo 999999 >"$S/busy-healthz"; rm "$S/pods"
+run
+code 2 "a pod list that cannot be read is a read error, also while the app has no place"
+has "ERROR egress: could not list the sandbox pods of the app at node22.team.apps.test" "names the read, not a missing place"
+[[ "$OUT" != *BLOCKED* ]] && ok "egress-check: a failed read is not hidden as a missing place" || bad "egress-check: $OUT"
 setup off
 jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
 : >"$S/control"
