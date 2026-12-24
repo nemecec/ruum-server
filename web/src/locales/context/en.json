@@ -2609,6 +2609,11 @@
       "tone": "calm",
       "maxLength": 80
     },
+    "audit.action.agent_oauth_reuse_detected": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: an agent used an old refresh token again, so Ruum ended its connection.",
+      "tone": "calm",
+      "maxLength": 80
+    },
     "audit.action.agent_registered": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: created an agent.",
       "tone": "calm",
@@ -2666,6 +2671,16 @@
     },
     "audit.action.auth_app_password_used": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: used an app password.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "audit.action.auth_identity_email_changed": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the email address at the sign-in provider.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "audit.action.auth_identity_linked": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: added a new way to sign in to the account (an account at the sign-in provider).",
       "tone": "calm",
       "maxLength": 80
     },

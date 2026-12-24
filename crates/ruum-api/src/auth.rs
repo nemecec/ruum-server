@@ -540,6 +540,23 @@ async fn end_failed(
 /// stays taken.
 const AFTER_CLIENT_LEFT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// The same for a publish and for the restore of a version: a release goes on in a task of its own
+/// whatever happens here (card PUBLISH-2), and its migrations can take longer than
+/// [`AFTER_CLIENT_LEFT`]. So its key waits for its answer, and a retry gets that answer.
+/// Provisional, not measured.
+const AFTER_CLIENT_LEFT_RELEASE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
+/// How long the write at `path` may still run after its client went away.
+fn after_client_left(path: &str) -> std::time::Duration {
+    let release =
+        path.ends_with("/publish") || (path.contains("/versions/") && path.ends_with("/restore"));
+    if release {
+        AFTER_CLIENT_LEFT_RELEASE
+    } else {
+        AFTER_CLIENT_LEFT
+    }
+}
+
 /// How many writes may go on after their client went away: of one caller, and in this process.
 /// Without a limit a caller could start writes and disconnect, and each would hold its body (up to
 /// [`IDEMPOTENT_BODY_LIMIT`]) and its place in the queue for the database. A write over the limit
@@ -668,7 +685,7 @@ fn outside_idempotency(path: &str) -> bool {
 /// - The request runs in a task of its own from the claim of the key to the stored answer. When
 ///   the client goes away, or the server's request timeout ends the wait, the write still ends
 ///   and stores its answer, so a retry gets that answer and writes nothing twice. The time and the
-///   number of such writes are limited ([`AFTER_CLIENT_LEFT`], [`LEFT_WRITES_PER_CALLER`]).
+///   number of such writes are limited ([`after_client_left`], [`LEFT_WRITES_PER_CALLER`]).
 /// - A server error and a handler that panics give the key up. So does an answer marked
 ///   [`NothingWritten`]. But when the write is known to be committed
 ///   (`ruum_core::identity::idempotency::write_committed`), the key stays taken and a retry gets
@@ -749,6 +766,7 @@ pub async fn idempotency(
         }
     };
     let uri = parts.uri.to_string();
+    let left_for = after_client_left(parts.uri.path());
     let tenant_value = parts
         .headers
         .get(TENANT_HEADER)
@@ -774,7 +792,7 @@ pub async fn idempotency(
             let Some(_left) = LeftWrite::take(caller) else {
                 return "too many writes go on without their clients";
             };
-            tokio::time::sleep(AFTER_CLIENT_LEFT).await;
+            tokio::time::sleep(left_for).await;
             "it ran long after its client went away"
         };
         tokio::select! {
@@ -886,6 +904,26 @@ mod tests {
         assert_eq!(cookie(&h, "ruum_session").as_deref(), Some("abc"));
         assert_eq!(cookie(&h, "ruum_csrf").as_deref(), Some("x"));
         assert_eq!(cookie(&h, "nope"), None);
+    }
+
+    /// A release outlives its request, so its key waits longer for the answer (Kimi's review of the
+    /// integrated tip of run 47).
+    #[test]
+    fn a_release_keeps_its_key_longer_after_its_client_left() {
+        let id = "0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a";
+        for release in [
+            format!("/v1/apps/{id}/deployments/{id}/publish"),
+            format!("/v1/nodes/{id}/versions/{id}/restore"),
+        ] {
+            assert_eq!(after_client_left(&release), AFTER_CLIENT_LEFT_RELEASE);
+        }
+        for other in [
+            format!("/v1/nodes/{id}/restore"),
+            format!("/v1/nodes/{id}"),
+            format!("/v1/databases/{id}/restore"),
+        ] {
+            assert_eq!(after_client_left(&other), AFTER_CLIENT_LEFT, "{other}");
+        }
     }
 
     /// Kimi re-check 3 of PUBQ-2: the public read route runs outside the idempotency layer, so

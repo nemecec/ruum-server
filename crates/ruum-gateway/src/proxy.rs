@@ -544,6 +544,9 @@ pub struct Outgoing {
     /// The visitor's side of a WebSocket upgrade.
     pub upgrade: Option<hyper::upgrade::OnUpgrade>,
     chunked: bool,
+    /// It was sent once more already ([`may_retry_closed`]). The caller can send it to another address
+    /// after that, and there it has no further try: an app gets a request twice at most.
+    sent_again: bool,
 }
 
 impl Outgoing {
@@ -573,6 +576,7 @@ impl Outgoing {
             body: has_body.then_some(body),
             upgrade,
             chunked,
+            sent_again: false,
         })
     }
 }
@@ -846,7 +850,8 @@ pub async fn send(
             (holding(b, slot.clone()), upload)
         }
     };
-    let retryable = may_retry_closed(&out.method, had_body, out.upgrade.is_some());
+    let retryable =
+        !out.sent_again && may_retry_closed(&out.method, had_body, out.upgrade.is_some());
     let retry_headers = retryable.then(|| headers.clone());
     let retry_uri = retryable.then(|| uri.clone());
     let first_byte_deadline = tokio::time::Instant::now() + cfg.first_byte;
@@ -886,6 +891,7 @@ pub async fn send(
             // Backlog T-101: a kept connection failed before one byte of an answer came. Try once
             // more on a fresh (non-pooled) connection within the same first-byte deadline.
             tracing::debug!(target: "ruum::gateway", error = %e, "kept upstream connection closed; retrying once on a fresh connection");
+            out.sent_again = true;
             let mut retry_req = Request::new(Body::empty());
             *retry_req.method_mut() = out.method.clone();
             *retry_req.uri_mut() = retry_uri.expect("retry_uri present when retryable");

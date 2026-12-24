@@ -65,7 +65,3 @@ alter table app_release_runs force row level security;
 create policy tenant_isolation on app_release_runs
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());
-
--- When an app last went to the trash: a release and the repair of one ask it before they grant.
-create index provider_deliveries_trashed_idx
-    on provider_deliveries (tenant_id, node_id, seq) where hook = 'trashed';

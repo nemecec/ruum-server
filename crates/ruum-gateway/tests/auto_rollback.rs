@@ -814,6 +814,72 @@ async fn a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_faul
     }
 }
 
+/// A server that keeps its connections open and counts the requests in `hits`. Once `silent` is set, it
+/// closes a connection at its next request without an answer. The task takes connections; the open
+/// ones live on without it.
+async fn kept_open(
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (hits, silent) = (hits.clone(), silent.clone());
+            tokio::spawn(async move {
+                let (mut head, mut chunk) = (Vec::new(), [0u8; 1024]);
+                while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+                    head.extend_from_slice(&chunk[..n]);
+                    if !head.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    head.clear();
+                    hits.fetch_add(1, SeqCst);
+                    let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    if silent.load(SeqCst) || stream.write_all(ok).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, task)
+}
+
+/// GATEWAY-LOAD's new try (backlog T-101) next to the second address of a sandbox (Kimi's review of the
+/// integrated tip of run 47): a `GET` that a kept connection lost, and that went to another address
+/// because nobody listens at the first one any more, has no further try there. An app gets it twice at most.
+#[tokio::test]
+async fn a_request_that_was_sent_again_gets_no_further_try_at_another_address() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let sc = setup_scene(true).await;
+    let (hits, silent) = (Arc::default(), Arc::default());
+    let (first, stops) = kept_open(Arc::clone(&hits), Arc::clone(&silent)).await;
+    let (second, _stays) = kept_open(Arc::clone(&hits), Arc::clone(&silent)).await;
+    let who = Some("member-a");
+    let get = async || send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
+    // The gateway has an open connection to each address, and remembers the first one.
+    for url in [&second, &first] {
+        sc.gw.sandboxes.forget(&UpstreamQuery {
+            tenant_id: sc.tenant,
+            app_id: sc.app_id,
+            deployment_id: sc.v2_id,
+            environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+        });
+        sc.sandboxes.set(UpstreamAnswer::Ready { url: url.clone() });
+        assert_eq!(get().await, StatusCode::OK);
+    }
+    stops.abort();
+    let _ = stops.await;
+    sc.sandboxes.set(UpstreamAnswer::Ready { url: second });
+    silent.store(true, SeqCst);
+    hits.store(0, SeqCst);
+    assert_eq!(get().await, StatusCode::BAD_GATEWAY);
+    assert_eq!(hits.load(SeqCst), 2);
+}
+
 /// RELIABILITY-6 (Kimi r7, 4): no sandbox directory is the platform's fault.
 #[tokio::test]
 async fn a_gateway_without_a_sandbox_directory_blames_no_app() {
