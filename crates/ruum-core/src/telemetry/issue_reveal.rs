@@ -85,6 +85,25 @@ impl RawCopy for RawCopies {
             .await
     }
 
+    async fn hold_matches(
+        &self,
+        r: &ReportRawCopy,
+        until: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        self.days
+            .hold_matches(
+                r.tenant,
+                r.app,
+                &r.subject,
+                r.visit,
+                until,
+                r.generation,
+                now,
+            )
+            .await
+    }
+
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {
         if r.records.is_empty() {
             return Ok(false);

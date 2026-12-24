@@ -746,6 +746,10 @@ fn telemetry_settings() -> anyhow::Result<crate::telemetry::TelemetrySettings> {
         mimir_url: var("RUUM_MIMIR_URL").unwrap_or(d.mimir_url),
         tempo_url: var("RUUM_TEMPO_URL").unwrap_or(d.tempo_url),
         shipper_state: var("RUUM_TELEMETRY_SHIPPER_STATE").map(PathBuf::from),
+        metrics_traces_retention_delete: crate::telemetry::parse_named_switch(
+            "RUUM_METRICS_TRACES_RETENTION_DELETE",
+            var("RUUM_METRICS_TRACES_RETENTION_DELETE").as_deref(),
+        )?,
     })
 }
 

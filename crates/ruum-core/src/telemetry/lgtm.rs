@@ -330,6 +330,12 @@ struct WireLog {
     a: Vec<WireAttr>,
 }
 
+/// The Tempo protobuf payload of stored spans (tests of the read path on a fake Tempo).
+#[cfg(test)]
+pub(crate) fn traces_payload(identity: &SourceIdentity, spans: &[StoredSpan]) -> Vec<u8> {
+    LgtmStore::traces_request(identity, spans)
+}
+
 /// The Loki line of a stored log (tests of the read path on a fake Loki).
 /// (records written, written with a raw copy, skipped, written without their raw copy).
 #[cfg(test)]
@@ -337,7 +343,7 @@ pub(crate) fn logs_request_counts(
     identity: &SourceIdentity,
     logs: &[StoredLog],
 ) -> (usize, usize, usize, usize) {
-    let (body, skipped, stripped) = LgtmStore::logs_request(identity, logs);
+    let (body, _written, skipped, stripped) = LgtmStore::logs_request(identity, logs);
     let req = ExportLogsServiceRequest::decode(body.as_slice()).expect("a logs request");
     let records = &req.resource_logs[0].scope_logs[0].log_records;
     let lines =
@@ -603,14 +609,17 @@ impl LgtmStore {
     /// envelope small, so the second case is only a backstop: a line that is over the limit
     /// only because of its raw copy is written without it, never refused as a batch (review
     /// O-3b item 2). Its `RecordId` then reads as `raw_copy_gone`, which fails closed.
-    fn logs_request(identity: &SourceIdentity, logs: &[StoredLog]) -> (Vec<u8>, usize, usize) {
+    fn logs_request(
+        identity: &SourceIdentity,
+        logs: &[StoredLog],
+    ) -> (Vec<u8>, usize, usize, usize) {
         let mut skipped = 0;
         let mut stripped = 0;
         let line_of = |r: &StoredLog| {
             serde_json::to_string(&WireLog::from_stored(r))
                 .expect("a stored log serialises to JSON")
         };
-        let records = logs
+        let records: Vec<_> = logs
             .iter()
             .filter_map(|r| {
                 let mut line = line_of(r);
@@ -639,6 +648,7 @@ impl LgtmStore {
                 })
             })
             .collect();
+        let written = records.len();
         let req = ExportLogsServiceRequest {
             resource_logs: vec![otlp_logs::ResourceLogs {
                 resource: Some(resource_of(identity)),
@@ -649,10 +659,13 @@ impl LgtmStore {
                 ..Default::default()
             }],
         };
-        (req.encode_to_vec(), skipped, stripped)
+        (req.encode_to_vec(), written, skipped, stripped)
     }
 
-    fn metrics_request(identity: &SourceIdentity, metrics: &[StoredMetric]) -> (Vec<u8>, usize) {
+    fn metrics_request(
+        identity: &SourceIdentity,
+        metrics: &[StoredMetric],
+    ) -> (Vec<u8>, usize, usize) {
         let mut skipped = 0;
         // (series key, time ms, point) so the points of one series go in time order.
         let mut points: Vec<(String, i64, otlp_metrics::NumberDataPoint)> = Vec::new();
@@ -705,6 +718,7 @@ impl LgtmStore {
             last = Some((key, ms));
             data_points.push(p);
         }
+        let written = data_points.len();
         let _ = identity;
         let req = ExportMetricsServiceRequest {
             resource_metrics: vec![otlp_metrics::ResourceMetrics {
@@ -722,7 +736,7 @@ impl LgtmStore {
                 ..Default::default()
             }],
         };
-        (req.encode_to_vec(), skipped)
+        (req.encode_to_vec(), written, skipped)
     }
 
     fn traces_request(identity: &SourceIdentity, spans: &[StoredSpan]) -> Vec<u8> {
@@ -1051,6 +1065,9 @@ impl LgtmStore {
         limit: usize,
     ) -> Result<Vec<StoredMetric>> {
         let (from, to) = Self::range(f);
+        if from >= to {
+            return Ok(Vec::new());
+        }
         let range_ms = ((to - from).whole_milliseconds() as i64).max(1);
         let url = format!(
             "{}/prometheus/api/v1/query",
@@ -1088,6 +1105,9 @@ impl LgtmStore {
         limit: usize,
     ) -> Result<Vec<StoredSpan>> {
         let (from, to) = Self::range(f);
+        if from >= to {
+            return Ok(Vec::new());
+        }
         // Card O-2: one trace is read by its ID, without a search; a trace ID that is not of
         // the OTel form matches nothing.
         let ids = match f.trace_id.as_deref() {
@@ -1286,12 +1306,47 @@ impl LgtmStore {
 
 #[async_trait]
 impl TelemetryStore for LgtmStore {
+    fn filter_for_store(&self, batch: &mut ClassifiedBatch) -> WriteSkipped {
+        let mut skipped = WriteSkipped::default();
+        let line_len = |r: &StoredLog| {
+            serde_json::to_string(&WireLog::from_stored(r))
+                .expect("a stored log serialises to JSON")
+                .len()
+        };
+        batch.logs.retain_mut(|r| {
+            if line_len(r) > MAX_LOG_LINE && attr(&r.attributes, raw_copy::RAW).is_some() {
+                r.attributes
+                    .retain(|a| a.key != raw_copy::RAW && a.key != raw_copy::RECORD);
+                if line_len(r) <= MAX_LOG_LINE {
+                    skipped.raw_copies_stripped += 1;
+                    return true;
+                }
+            }
+            if line_len(r) > MAX_LOG_LINE {
+                skipped.logs += 1;
+                return false;
+            }
+            true
+        });
+        batch.metrics.retain(|m| {
+            let labels_len = serde_json::to_string(&wire_attrs(&m.labels))
+                .expect("stored labels serialise to JSON")
+                .len();
+            if labels_len > MAX_LABEL_VALUE || m.name.len() > MAX_LABEL_VALUE {
+                skipped.metrics += 1;
+                return false;
+            }
+            true
+        });
+        skipped
+    }
+
     async fn write(&self, identity: &SourceIdentity, batch: ClassifiedBatch) -> Result<()> {
         // The storage tenant comes only from the identity.
         let tenant = identity.tenant;
         let mut skipped = 0usize;
         if !batch.logs.is_empty() {
-            let (body, s, stripped) = Self::logs_request(identity, &batch.logs);
+            let (body, written, s, stripped) = Self::logs_request(identity, &batch.logs);
             skipped += s;
             if stripped > 0 {
                 tracing::warn!(
@@ -1301,12 +1356,16 @@ impl TelemetryStore for LgtmStore {
                     "telemetry store: log records over the line limit were written without their raw copy"
                 );
             }
-            self.post("/v1/logs", tenant, body).await?;
+            if written > 0 {
+                self.post("/v1/logs", tenant, body).await?;
+            }
         }
         if !batch.metrics.is_empty() {
-            let (body, s) = Self::metrics_request(identity, &batch.metrics);
+            let (body, written, s) = Self::metrics_request(identity, &batch.metrics);
             skipped += s;
-            self.post("/v1/metrics", tenant, body).await?;
+            if written > 0 {
+                self.post("/v1/metrics", tenant, body).await?;
+            }
         }
         if !batch.spans.is_empty() {
             let body = Self::traces_request(identity, &batch.spans);
@@ -1397,6 +1456,50 @@ impl TelemetryStore for LgtmStore {
         Ok(())
     }
 
+    /// Two requests, whatever the amount: Mimir counts the points, and Tempo names the traces
+    /// (at most [`TEMPO_TRACES`]). Only the [`DEFAULT_LOOKBACK`] before `before` is counted: the
+    /// stores refuse or cut longer ranges.
+    async fn count_old_metrics_and_traces(
+        &self,
+        tenant: TenantId,
+        before: OffsetDateTime,
+    ) -> Result<OldRecords> {
+        let from = before - DEFAULT_LOOKBACK;
+        let range_ms = DEFAULT_LOOKBACK.whole_milliseconds() as i64;
+        let at = (before.unix_timestamp_nanos() - 1_000_000) as f64 / 1e9;
+        let selector = Self::promql(&TelemetryFilter::default(), range_ms);
+        let body = self
+            .get(
+                &format!(
+                    "{}/prometheus/api/v1/query",
+                    Self::base(&self.cfg.mimir_url)
+                ),
+                tenant,
+                &[
+                    ("query", format!("sum(count_over_time({selector}))")),
+                    ("time", format!("{at:.3}")),
+                ],
+            )
+            .await?;
+        let ans: PromCount =
+            serde_json::from_slice(&body).map_err(|_| store_error("a Mimir count"))?;
+        // No series: no result.
+        let metrics = match ans.data.result.first() {
+            Some(r) => r
+                .value
+                .1
+                .parse::<f64>()
+                .map_err(|_| store_error("a Mimir count"))? as u64,
+            None => 0,
+        };
+        let traces = self.trace_ids(tenant, "{ }", from, before).await?.len() as u64;
+        Ok(OldRecords {
+            metrics,
+            traces,
+            counted_from: Some(from),
+        })
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let limit = f.limit.unwrap_or(MAX_READ).min(MAX_READ);
         let want = |s: Signal| f.signal.is_none_or(|w| w == s);
@@ -1472,6 +1575,23 @@ impl<'de> Deserialize<'de> for LokiEntry {
         let line = v.get(1).and_then(|x| x.as_str()).unwrap_or_default();
         Ok(LokiEntry(ts.to_owned(), line.to_owned()))
     }
+}
+
+/// The answer of a query with one number (an instant vector).
+#[derive(Deserialize)]
+struct PromCount {
+    data: PromCountData,
+}
+
+#[derive(Deserialize)]
+struct PromCountData {
+    #[serde(default)]
+    result: Vec<PromCountValue>,
+}
+
+#[derive(Deserialize)]
+struct PromCountValue {
+    value: (f64, String),
 }
 
 #[derive(Deserialize)]
