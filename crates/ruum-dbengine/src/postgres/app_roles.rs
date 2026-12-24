@@ -292,7 +292,9 @@ fn mark_of(comment: &str) -> (&str, Option<&str>) {
 
 /// The comment `rest` with the mark of `database` behind it ([`mark_of`]). Both stay: after a drop
 /// that failed the database lives on, and its roles still need their tenant, holder and order.
-/// `ruum_pooler.login()` (deploy/dev/postgres-data/initdb/10-ruum-data.sh) reads every form.
+/// `ruum_pooler.login()` (deploy/dev/postgres-data/initdb/10-ruum-data.sh) reads every form that this
+/// engine writes. It refuses the mark of an engine of before card DATA-STG, which no cluster with a
+/// pooler ever had; the next password of such a role (each start of its app) writes this form.
 fn marked(rest: &str, database: Option<&str>) -> String {
     match database {
         None => rest.to_string(),
