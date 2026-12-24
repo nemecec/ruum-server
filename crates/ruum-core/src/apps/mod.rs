@@ -63,8 +63,11 @@ pub mod runtime_api;
 pub mod runtime_tokens;
 pub mod sandboxes;
 pub mod secrets;
+mod sweep_lease;
 pub mod workload_tokens;
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;
 
@@ -222,6 +225,12 @@ pub struct AppDeployment {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub published_at: Option<OffsetDateTime>,
+    /// Nobody can go back to this version any more (card IMAGE-LIFE).
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reclaimed_at: Option<OffsetDateTime>,
 }
 
 /// `App`.
@@ -261,6 +270,18 @@ pub struct AppConfig {
     /// PUBLISH-2 left in `running` (they have no lease). Off: it only counts and logs them,
     /// because their stored files go with them (the owner decides).
     pub end_old_previews: bool,
+    /// Reclaim images and static files of published versions older than the live version and the
+    /// last [`store::KEPT_RELEASES`] versions (`RUUM_APP_VERSION_RECLAIM`, default `false`:
+    /// count-only until turned on; card IMAGE-LIFE, decision 0011-2, backlogs T-304 and W2S-4).
+    pub reclaim_old_versions: bool,
+    /// Erase repositories of purged apps backed by a durable purge tombstone without waiting for
+    /// the ghost brake/grace (`RUUM_APP_TOMBSTONE_ERASE`, default `false`: count-only until
+    /// turned on; card IMAGE-LIFE, backlog T-301).
+    pub tombstone_erase: bool,
+    /// Delete already-copied legacy static site objects from the blob bucket
+    /// (`RUUM_STATIC_DELETE_LEGACY`, default `false`: copies and counts what it would delete
+    /// until turned on; card IMAGE-LIFE, backlog I6-3D-3).
+    pub delete_legacy_static: bool,
 }
 
 impl Default for AppConfig {
@@ -274,6 +295,9 @@ impl Default for AppConfig {
             limits: limits::WorkspaceLimits::default(),
             custom_domains,
             end_old_previews: false,
+            reclaim_old_versions: false,
+            tombstone_erase: false,
+            delete_legacy_static: false,
         }
     }
 }
@@ -285,10 +309,24 @@ impl AppConfig {
     /// answers use it, so a server and its gateway must agree. `RUUM_APPS_END_OLD_PREVIEWS=true`
     /// sets [`Self::end_old_previews`].
     pub fn from_env() -> Self {
-        let mut c = Self::with_apps_domain(std::env::var("RUUM_APPS_DOMAIN").ok().as_deref());
-        c.custom_domains = domains::CustomDomainsConfig::from_env(&c.apps_domain);
-        c.end_old_previews = std::env::var("RUUM_APPS_END_OLD_PREVIEWS")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Reads the apps configuration using `get` (testable without mutating process env).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut c = Self::with_apps_domain(get("RUUM_APPS_DOMAIN").as_deref());
+        c.custom_domains = domains::CustomDomainsConfig::from_lookup(&c.apps_domain, &get);
+        c.end_old_previews = get("RUUM_APPS_END_OLD_PREVIEWS")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        if let Some(raw) = get("RUUM_APP_VERSION_RECLAIM") {
+            c.reclaim_old_versions = domains::parse_switch(&raw);
+        }
+        if let Some(raw) = get("RUUM_APP_TOMBSTONE_ERASE") {
+            c.tombstone_erase = domains::parse_switch(&raw);
+        }
+        if let Some(raw) = get("RUUM_STATIC_DELETE_LEGACY") {
+            c.delete_legacy_static = domains::parse_switch(&raw);
+        }
         c
     }
 
@@ -646,6 +684,15 @@ pub struct AppService {
     pub(crate) api_key_touches: apis::LastUsedThrottle,
     /// Runtime switch for custom domains (card W-5; initialized from `config.custom_domains.enabled`).
     custom_domains_enabled: std::sync::atomic::AtomicBool,
+    /// Reclaim images and static files of old published versions (`RUUM_APP_VERSION_RECLAIM`,
+    /// default `false`; card IMAGE-LIFE).
+    reclaim_old_versions: std::sync::atomic::AtomicBool,
+    /// Erase tombstoned purged-app repositories without waiting for the ghost brake/grace
+    /// (`RUUM_APP_TOMBSTONE_ERASE`, default `false`; card IMAGE-LIFE, backlog T-301).
+    tombstone_erase: std::sync::atomic::AtomicBool,
+    /// Delete already-copied legacy static site objects from the blob bucket
+    /// (`RUUM_STATIC_DELETE_LEGACY`, default `false`; card IMAGE-LIFE, backlog I6-3D-3).
+    delete_legacy_static: std::sync::atomic::AtomicBool,
     /// The server runs scheduled jobs (card R-5); without it a manifest with `jobs` is
     /// `runtime_not_ready`.
     jobs_enabled: std::sync::atomic::AtomicBool,
@@ -752,6 +799,11 @@ impl AppService {
     pub fn new(deps: AppDeps) -> Self {
         let custom_domains_enabled =
             std::sync::atomic::AtomicBool::new(deps.config.custom_domains.enabled);
+        let reclaim_old_versions =
+            std::sync::atomic::AtomicBool::new(deps.config.reclaim_old_versions);
+        let tombstone_erase = std::sync::atomic::AtomicBool::new(deps.config.tombstone_erase);
+        let delete_legacy_static =
+            std::sync::atomic::AtomicBool::new(deps.config.delete_legacy_static);
         Self {
             deps,
             changed: tokio::sync::Notify::new(),
@@ -774,6 +826,9 @@ impl AppService {
             secrets: std::sync::RwLock::new(None),
             api_key_touches: apis::LastUsedThrottle::default(),
             custom_domains_enabled,
+            reclaim_old_versions,
+            tombstone_erase,
+            delete_legacy_static,
             jobs_enabled: std::sync::atomic::AtomicBool::new(false),
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
@@ -830,6 +885,45 @@ impl AppService {
     /// Overrides the server switch for custom domains (used by testkit suites and unit tests).
     pub fn set_custom_domains_enabled(&self, enabled: bool) {
         self.custom_domains_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether old published versions beyond the retention window are reclaimed
+    /// (`RUUM_APP_VERSION_RECLAIM`, default `false`; card IMAGE-LIFE).
+    pub fn reclaim_old_versions(&self) -> bool {
+        self.reclaim_old_versions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Overrides the server switch for old-version reclamation (tests).
+    pub fn set_reclaim_old_versions(&self, enabled: bool) {
+        self.reclaim_old_versions
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether tombstoned purged-app repositories are erased without waiting for the ghost
+    /// brake/grace (`RUUM_APP_TOMBSTONE_ERASE`, default `false`; backlog T-301).
+    pub fn tombstone_erase(&self) -> bool {
+        self.tombstone_erase
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Overrides the server switch for tombstone-backed erasure (tests).
+    pub fn set_tombstone_erase(&self, enabled: bool) {
+        self.tombstone_erase
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether already-copied legacy static site objects are deleted from the blob bucket
+    /// (`RUUM_STATIC_DELETE_LEGACY`, default `false`; backlog I6-3D-3).
+    pub fn delete_legacy_static(&self) -> bool {
+        self.delete_legacy_static
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Overrides the server switch for legacy static site deletion (tests).
+    pub fn set_delete_legacy_static(&self, enabled: bool) {
+        self.delete_legacy_static
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2025,5 +2119,6 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         created_by: r.created_by,
         created_at: r.created_at,
         published_at: r.published_at,
+        reclaimed_at: r.artifacts_reclaimed_at,
     }
 }

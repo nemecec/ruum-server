@@ -170,11 +170,95 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
     })
 }
 
+/// The start of a query over the releases of `$1`, the tenant (of the app `$2`, when it is not null):
+/// `releases` has each one with its `content`, which makes two releases the same version. It is the
+/// archive of a static release, or the image. A rebuild gives a version a new image, and a release that
+/// commits at that moment, or a server of the release before, can leave another release of the version
+/// at the lost one: so all images that rebuilds of the app connect are one content (`links`, both ways),
+/// and the smallest digest names it.
+macro_rules! release_contents {
+    () => {
+        "with recursive links as ( \
+          select app_node_id, old_digest as a, coalesce(moved_to, new_digest) as b \
+          from app_image_heals where tenant_id = $1 and coalesce(moved_to, new_digest) is not null \
+          and ($2::uuid is null or app_node_id = $2) \
+          union select app_node_id, coalesce(moved_to, new_digest), old_digest \
+          from app_image_heals where tenant_id = $1 and coalesce(moved_to, new_digest) is not null \
+          and ($2::uuid is null or app_node_id = $2)), \
+         reach as ( \
+          select app_node_id, image_digest as digest, image_digest as other \
+          from app_deployments where tenant_id = $1 and environment = 'live' \
+          and version_id is not null and image_digest is not null \
+          and ($2::uuid is null or app_node_id = $2) \
+          union select r.app_node_id, r.digest, l.b from reach r join links l \
+          on l.app_node_id = r.app_node_id and l.a = r.other), \
+         images as (select app_node_id, digest, min(other) as content from reach \
+          group by app_node_id, digest), \
+         releases as (select d.app_node_id, d.id, d.created_at, \
+           coalesce(i.content, encode(d.archive_hash, 'hex')) as content \
+          from app_deployments d left join images i \
+          on i.app_node_id = d.app_node_id and i.digest = d.image_digest \
+          where d.tenant_id = $1 and d.environment = 'live' and d.version_id is not null \
+          and ($2::uuid is null or d.app_node_id = $2))"
+    };
+}
+
+/// The start of a query that names the releases that stay ([`KEPT_RELEASES`]) `retained`: `$1` the
+/// tenant, `$2` an app or null, `$3` [`kept_contents`]. The place of a content (`release_contents`) is
+/// the place of its newest release (the live one has the first).
+///
+/// The order of `created_at` is the order in which the releases went live, also when the clocks of the
+/// servers differ: the trigger `ruum_release_comes_last` (migration 0089) keeps it.
+///
+/// A request keeps its version until `kept_until`, which the database's clock wrote, or until
+/// `expires_at`, whichever is later (a server of the release before writes `expires_at` only).
+const RETAINED_RELEASES: &str = concat!(
+    release_contents!(),
+    ", newest as (select distinct on (app_node_id, content) app_node_id, content, created_at, id \
+      from releases order by app_node_id, content, created_at desc, id desc), \
+     places as (select app_node_id, content, row_number() over ( \
+       partition by app_node_id order by created_at desc, id desc) as place from newest), \
+     retained as (select r.id from releases r join places p \
+       on p.app_node_id = r.app_node_id and p.content = r.content where p.place <= $3 \
+      union select r.id from releases r where (r.app_node_id, r.content) in ( \
+       select q.app_node_id, q.content from releases q join app_approvals a \
+       on a.tenant_id = $1 and a.deployment_id = q.id \
+       where a.status in ('pending', 'approved') \
+       and greatest(a.expires_at, a.kept_until) > now()))"
+);
+
+/// Refuses an approval request that names a release a sweep gave up, and holds the release's row until
+/// the transaction ends: no sweep gives it up while the request is written, and the next one sees the
+/// request (`mark_versions_reclaimed`).
+async fn refuse_reclaimed(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    deployment: Uuid,
+) -> Result<()> {
+    let gone: Option<bool> = sqlx::query_scalar(
+        "select artifacts_reclaimed_at is not null from app_deployments \
+         where tenant_id = $1 and id = $2 for share",
+    )
+    .bind(tenant)
+    .bind(deployment)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if gone == Some(true) {
+        return Err(crate::apps::image_gc::version_reclaimed(deployment));
+    }
+    Ok(())
+}
+
+/// The live content and the [`KEPT_RELEASES`] before it.
+fn kept_contents() -> i64 {
+    KEPT_RELEASES as i64 + 1
+}
+
 const DEPLOYMENT_COLUMNS: &str = "tenant_id, id, app_node_id, environment::text as environment, \
     state::text as state, short_id, version_id, label, draft, source_kind, source_node_id, \
     source_version_id, source_files, archive_hash, archive_size, archive_chunks, manifest, stages, \
     migrations, check_result, published_from, approval_id, created_kind, created_by, created_obo, created_at, \
-    published_at, expires_at, image_digest";
+    published_at, expires_at, image_digest, artifacts_reclaimed_at";
 
 fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
     let env: String = r.try_get("environment")?;
@@ -228,6 +312,7 @@ fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
         published_at: r.try_get("published_at")?,
         expires_at: r.try_get("expires_at")?,
         image_digest: r.try_get("image_digest")?,
+        artifacts_reclaimed_at: r.try_get("artifacts_reclaimed_at")?,
     })
 }
 
@@ -1617,6 +1702,14 @@ impl AppStore for PgAppStore {
     async fn remove_app(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         for stmt in [
+            // The proof that this app was purged (backlog T-301), only for an app that may have
+            // images: before its rows go, and not again when the purge is delivered twice.
+            "insert into app_image_purge_tombstones (tenant_id, app_node_id) \
+             select a.tenant_id, a.node_id from apps a where a.tenant_id = $1 and a.node_id = $2 \
+             and exists (select 1 from app_deployments d where d.tenant_id = $1 \
+              and d.app_node_id = $2 \
+              and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) \
+             on conflict (tenant_id, app_node_id) do update set purged_at = now()",
             "update apps set live_deployment_id = null where tenant_id = $1 and node_id = $2",
             // An approval names its deployment (no cascade): it goes first, or a pending
             // approval of an agent would block the purge for ever (review W-2s, Kimi 2).
@@ -2775,6 +2868,8 @@ impl AppStore for PgAppStore {
             .bind(format!("app_approvals {tenant} {}", a.app_node_id))
             .execute(&mut *tx)
             .await?;
+        // Before the look for an equal request: that one may have run out by the database's clock.
+        refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
         let same = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {APPROVAL_COLUMNS} from app_approvals where tenant_id = $1 \
              and app_node_id = $2 and deployment_id = $3 and status = 'pending' \
@@ -2815,8 +2910,9 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_approvals (tenant_id, id, app_node_id, deployment_id, changes, \
              bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
-             requested_by, requested_obo, expires_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             requested_by, requested_obo, expires_at, kept_until) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+              clock_timestamp() + make_interval(secs => $13)) \
              returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
@@ -2831,6 +2927,7 @@ impl AppStore for PgAppStore {
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
         .bind(a.expires_at)
+        .bind((a.expires_at - at).as_seconds_f64())
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2923,11 +3020,17 @@ impl AppStore for PgAppStore {
         if crate::apps::approvals::status_at(&a, at) != "pending" {
             return Err(crate::apps::approvals::not_pending());
         }
+        if d.approve {
+            // The request may have run out by the database's clock, and a sweep gave its version up:
+            // a yes would open it again.
+            refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
+        }
         let a = crate::apps::approvals::decided(a, user, &d, at);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_approvals set status = $3::text::approval_status, decided_by = $4, \
              decided_at = $5, comment = $6, telemetry_fields = $7, classes = $8, \
-             expires_at = $9, trash_seq = $10 \
+             expires_at = $9, trash_seq = $10, \
+             kept_until = clock_timestamp() + make_interval(secs => $11) \
              where tenant_id = $1 and id = $2 returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
@@ -2940,6 +3043,7 @@ impl AppStore for PgAppStore {
         .bind(&a.classes)
         .bind(a.expires_at)
         .bind(a.trash_seq)
+        .bind((a.expires_at - at).as_seconds_f64())
         .fetch_one(&mut *tx)
         .await?;
         let a = approval_row(&row)?;
@@ -3341,24 +3445,41 @@ impl AppStore for PgAppStore {
 
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(
-            "select id, app_node_id, (environment = 'live' \
-             or state in ('pending', 'running', 'ready')) as reachable, \
-             case when state in ('pending', 'running') then created_at end as in_flight_since \
-             from app_deployments where tenant_id = $1",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RETAINED_RELEASES} \
+             select id, app_node_id, environment::text as environment, state::text as state, \
+              created_at, version_id is not null as published, \
+              (image_digest is not null or coalesce(manifest->>'runtime', '') = 'node22') as server, \
+              id in (select id from retained) as retained, \
+              artifacts_reclaimed_at is not null as reclaimed \
+             from app_deployments where tenant_id = $1"
+        )))
         .bind(tenant)
+        .bind(None::<Uuid>)
+        .bind(kept_contents())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         rows.iter()
             .map(|r| {
-                Ok(StaticDeployment {
-                    id: r.try_get("id")?,
-                    app_node_id: r.try_get("app_node_id")?,
-                    reachable: r.try_get("reachable")?,
-                    in_flight_since: r.try_get("in_flight_since")?,
-                })
+                let (env, state): (String, String) =
+                    (r.try_get("environment")?, r.try_get("state")?);
+                Ok(StaticDeployment::of(
+                    (
+                        r.try_get("id")?,
+                        r.try_get("app_node_id")?,
+                        Environment::parse(&env)
+                            .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
+                        DeploymentState::parse(&state).ok_or_else(|| {
+                            Error::Internal(format!("unknown deployment state {state}"))
+                        })?,
+                        r.try_get("created_at")?,
+                    ),
+                    r.try_get("published")?,
+                    r.try_get("server")?,
+                    r.try_get("retained")?,
+                    r.try_get("reclaimed")?,
+                ))
             })
             .collect()
     }
@@ -3366,38 +3487,49 @@ impl AppStore for PgAppStore {
     async fn image_deployments(
         &self,
         tenant: TenantId,
+        app: Option<NodeId>,
         clock: ImageClock,
     ) -> Result<Vec<ImageDeployment>> {
         // Card REG-CAP. One read of the tenant's rows (`app_deployments` by its primary key's
-        // tenant prefix) with the slot of each row (primary key of `sandbox_slots`). The
-        // database clock decides whether a slot still runs (as for the workspace limit), whether
-        // the grace time passed and whether a build may still be in flight.
-        let grace = interval_secs(clock.grace);
-        let drain = interval_secs(clock.drain);
+        // tenant prefix; only `app`'s, when it is set) with the slot of each row (primary key of
+        // `sandbox_slots`). The database clock decides whether a slot still runs (as for the
+        // workspace limit), whether the grace time passed and whether a build may still be in
+        // flight. Which releases stay: `RETAINED_RELEASES`.
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(
-            "select id, app_node_id, image_digest, keep, image_swept_at is not null as swept, \
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RETAINED_RELEASES} \
+             select id, app_node_id, image_digest, keep, image_swept_at is not null as swept, \
               image_unkept_at is not null as unkept, \
-              coalesce(image_unkept_at < now() - make_interval(secs => $2), false) as ripe, \
-              (state in ('pending', 'running') \
-               and created_at > now() - make_interval(secs => $3)) as in_flight, \
-              (environment = 'live' and version_id is not null) as release, \
-              state = 'live' as live, created_at \
-             from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
-              d.image_unkept_at, d.state, d.created_at, d.environment, d.version_id, \
-              ((d.environment = 'live' and (d.version_id is not null \
-                 or d.state in ('pending', 'running'))) \
-               or d.state in ('pending', 'running', 'ready') \
-               or exists (select 1 from sandbox_slots s where s.tenant_id = d.tenant_id \
-                 and s.deployment_id = d.id and (s.active_until > now() \
-                 or (s.pending_id is not null and s.lease_until > now())))) as keep \
-              from app_deployments d where d.tenant_id = $1 \
-              and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) r \
-             where keep or image_swept_at is null",
-        )
+              coalesce(image_unkept_at < now() - make_interval(secs => $4), false) as ripe, \
+              (starts and created_at > now() - make_interval(secs => $5)) as in_flight, \
+              release, state = 'live' as live, old_release, reclaimed, \
+              image_delete_failed_at is not null as delete_failed, created_at \
+             from (select o.*, not old_release \
+               and (release or starts or state = 'ready' or slot) as keep \
+              from (select r.*, (release and not starts and state <> 'live' \
+                and (reclaimed or id not in (select id from retained)) \
+                and not slot and not healing) as old_release \
+               from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
+                d.image_unkept_at, d.image_delete_failed_at, d.state, d.created_at, \
+                (d.environment = 'live' and d.version_id is not null) as release, \
+                d.state in ('pending', 'running') as starts, \
+                d.artifacts_reclaimed_at is not null as reclaimed, \
+                exists (select 1 from sandbox_slots s where s.tenant_id = d.tenant_id \
+                  and s.deployment_id = d.id and (s.active_until > now() \
+                  or (s.pending_id is not null and s.lease_until > now()))) as slot, \
+                exists (select 1 from app_image_heals h where h.tenant_id = d.tenant_id \
+                  and h.deployment_id = d.id and h.state = 'running' \
+                  and h.claimed_until > now()) as healing \
+                from app_deployments d where d.tenant_id = $1 \
+                and ($2::uuid is null or d.app_node_id = $2) \
+                and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) r) o) k \
+             where keep or image_swept_at is null"
+        )))
         .bind(tenant)
-        .bind(grace)
-        .bind(drain)
+        .bind(app)
+        .bind(kept_contents())
+        .bind(interval_secs(clock.grace))
+        .bind(interval_secs(clock.drain))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3414,6 +3546,9 @@ impl AppStore for PgAppStore {
                     in_flight: r.try_get("in_flight")?,
                     release: r.try_get("release")?,
                     live: r.try_get("live")?,
+                    old_release: r.try_get("old_release")?,
+                    reclaimed: r.try_get("reclaimed")?,
+                    delete_failed: r.try_get("delete_failed")?,
                     created_at: r.try_get("created_at")?,
                 })
             })
@@ -3454,6 +3589,219 @@ impl AppStore for PgAppStore {
             .bind(ids)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // All releases of these versions stay or go together, also when a rebuild left them at
+        // different images.
+        let versions: Vec<Uuid> = sqlx::query_scalar(concat!(
+            release_contents!(),
+            " select id from releases where (app_node_id, content) in ( \
+              select app_node_id, content from releases where id = any($3))"
+        ))
+        .bind(tenant)
+        .bind(None::<Uuid>)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        // A request for one of them holds its row (`request_app_approval`): wait for it, and look
+        // for requests in the next statement, which sees what it wrote.
+        sqlx::query(
+            "select id from app_deployments where tenant_id = $1 and id = any($2) \
+             order by id for update",
+        )
+        .bind(tenant)
+        .bind(&versions)
+        .execute(&mut *tx)
+        .await?;
+        // A version stays when one of its releases is live, is asked for, or came after the lock.
+        let marked: Vec<Uuid> = sqlx::query_scalar(concat!(
+            release_contents!(),
+            ", kept as (select q.app_node_id, q.content from releases q \
+              join app_deployments l on l.tenant_id = $1 and l.id = q.id \
+              where l.state = 'live' or q.id <> all($3) or exists (select 1 from app_approvals a \
+               where a.tenant_id = $1 and a.deployment_id = q.id \
+               and a.status in ('pending', 'approved') \
+               and greatest(a.expires_at, a.kept_until) > now())) \
+             update app_deployments d set artifacts_reclaimed_at = now() from releases r \
+             where d.tenant_id = $1 and d.id = any($3) and r.id = d.id \
+             and d.artifacts_reclaimed_at is null \
+             and not exists (select 1 from kept k \
+              where k.app_node_id = r.app_node_id and k.content = r.content) \
+             returning d.id"
+        ))
+        .bind(tenant)
+        .bind(None::<Uuid>)
+        .bind(&versions)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(marked)
+    }
+
+    async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_deployments set image_delete_failed_at = now() \
+             where tenant_id = $1 and id = any($2)",
+        )
+        .bind(tenant)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn claim_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_system(&self.pool).await?;
+        let secs = interval_secs(lease);
+        let won: Option<Uuid> = sqlx::query_scalar(
+            "insert into app_sweep_leases (kind, holder, claimed_until, next_run_at, updated_at) \
+             values ($1, $2, clock_timestamp() + make_interval(secs => $3), \
+                     clock_timestamp() + make_interval(secs => $3), clock_timestamp()) \
+             on conflict (kind) do update \
+             set holder = excluded.holder, \
+                 claimed_until = excluded.claimed_until, \
+                 next_run_at = excluded.next_run_at, \
+                 updated_at = excluded.updated_at \
+             where app_sweep_leases.claimed_until <= clock_timestamp() \
+               and app_sweep_leases.next_run_at <= clock_timestamp() \
+             returning holder",
+        )
+        .bind(kind.as_str())
+        .bind(holder)
+        .bind(secs)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(won.is_some())
+    }
+
+    async fn renew_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_system(&self.pool).await?;
+        let secs = interval_secs(lease);
+        let done = sqlx::query(
+            "update app_sweep_leases \
+             set claimed_until = clock_timestamp() + make_interval(secs => $3), \
+                 next_run_at = greatest(next_run_at, clock_timestamp() + make_interval(secs => $3)), \
+                 updated_at = clock_timestamp() \
+             where kind = $1 and holder = $2 and claimed_until > clock_timestamp()",
+        )
+        .bind(kind.as_str())
+        .bind(holder)
+        .bind(secs)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn finish_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        cooldown: std::time::Duration,
+    ) -> Result<()> {
+        let mut tx = begin_system(&self.pool).await?;
+        let secs = interval_secs(cooldown);
+        sqlx::query(
+            "update app_sweep_leases \
+             set claimed_until = clock_timestamp(), \
+                 next_run_at = clock_timestamp() + make_interval(secs => $3), \
+                 updated_at = clock_timestamp() \
+             where kind = $1 and holder = $2",
+        )
+        .bind(kind.as_str())
+        .bind(holder)
+        .bind(secs)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn purge_tombstone(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<OffsetDateTime>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let at: Option<OffsetDateTime> = sqlx::query_scalar(
+            "select purged_at from app_image_purge_tombstones \
+             where tenant_id = $1 and app_node_id = $2",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let apps: Vec<Uuid> = sqlx::query_scalar(
+            "select app_node_id from app_image_purge_tombstones \
+             where tenant_id = $1 order by app_node_id",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(apps.into_iter().map(NodeId).collect())
+    }
+
+    async fn old_purge_tombstones(
+        &self,
+        age: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId)>> {
+        let mut tx = begin_system(&self.pool).await?;
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select tenant_id, app_node_id from app_image_purge_tombstones \
+             where purged_at < now() - make_interval(secs => $1) order by purged_at limit $2",
+        )
+        .bind(interval_secs(age))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, a)| (TenantId(t), NodeId(a)))
+            .collect())
+    }
+
+    async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "delete from app_image_purge_tombstones \
+             where tenant_id = $1 and app_node_id = $2",
+        )
+        .bind(tenant)
+        .bind(app)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -4452,7 +4800,8 @@ impl AppStore for PgAppStore {
         let now = lock_workspace_limit(&mut tx, "image_heal", tenant).await?;
         let names: Option<bool> = sqlx::query_scalar(
             "select true from app_deployments where tenant_id = $1 and id = $2 \
-             and app_node_id = $3 and version_id is not null and image_digest = $4 \
+             and app_node_id = $3 and version_id is not null \
+             and artifacts_reclaimed_at is null and image_digest = $4 \
              and exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $3 \
               and n.trashed_at is null) for update",
         )
@@ -4652,17 +5001,18 @@ impl AppStore for PgAppStore {
     ) -> Result<bool> {
         super::check_image_digest(new)?;
         let mut tx = begin_tenant(&self.pool, heal.tenant_id).await?;
-        // The deployment first, then its rebuild: the lock order of `begin_image_heal`.
-        let names: Option<bool> = sqlx::query_scalar(
-            "select true from app_deployments where tenant_id = $1 and id = $2 \
-             and version_id is not null and image_digest = $3 for update",
+        // The deployments first (in the order of `mark_versions_reclaimed`), then the rebuild: the
+        // lock order of `begin_image_heal`.
+        let same: Vec<Uuid> = sqlx::query_scalar(
+            "select id from app_deployments where tenant_id = $1 and app_node_id = $2 \
+             and version_id is not null and image_digest = $3 order by id for update",
         )
         .bind(heal.tenant_id)
-        .bind(heal.deployment_id)
+        .bind(heal.app_node_id)
         .bind(&heal.old_digest)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if names.is_none() {
+        if !same.contains(&heal.deployment_id) {
             return Ok(false);
         }
         // The claim is locked with the write: a takeover or an end waits for this commit.
@@ -4679,23 +5029,19 @@ impl AppStore for PgAppStore {
         if held.is_none() {
             return Ok(false);
         }
-        let done = sqlx::query(
-            "update app_deployments set image_digest = $4, image_swept_at = null, \
-             image_unkept_at = null \
-             where tenant_id = $1 and id = $2 and version_id is not null and image_digest = $3",
+        sqlx::query(
+            "update app_deployments set image_digest = $3, image_swept_at = null, \
+             image_unkept_at = null where tenant_id = $1 and id = any($2)",
         )
         .bind(heal.tenant_id)
-        .bind(heal.deployment_id)
-        .bind(&heal.old_digest)
+        .bind(&same)
         .bind(new)
         .execute(&mut *tx)
         .await?;
-        if done.rows_affected() != 1 {
-            return Ok(false);
-        }
+        // The trigger `ruum_image_moved` writes `moved_to` of the rebuild in this transaction.
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
-        crate::audit::postgres::record_in(&mut tx, &ctx, super::image_rebuilt_entry(heal, new))
-            .await?;
+        let entry = super::image_rebuilt_entry(heal, new, &same);
+        crate::audit::postgres::record_in(&mut tx, &ctx, entry).await?;
         tx.commit().await?;
         Ok(true)
     }

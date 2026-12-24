@@ -307,7 +307,10 @@ enum SourceError {
 /// The release a rebuild needs: a live deployment of the release history (it has an app
 /// version) of a server runtime with a recorded image, and that image's digest.
 fn rebuildable(row: &DeploymentRow) -> Option<OciDigest> {
-    if row.environment != Environment::Live || row.version_id.is_none() {
+    if row.environment != Environment::Live
+        || row.version_id.is_none()
+        || row.artifacts_reclaimed_at.is_some()
+    {
         return None;
     }
     if !row

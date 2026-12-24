@@ -462,7 +462,12 @@ export function DeploymentActions({ d, app, numbers, onChanged }: { d: Deploymen
           {t('apps.publish')}
         </Button>
       )}
-      {canPublish && !preview && (d.state === 'superseded' || d.state === 'rolled_back') && (
+      {canPublish && d.reclaimed_at && (
+        <Text tone="muted" size="sm">
+          {t('apps.back.gone')}
+        </Text>
+      )}
+      {canPublish && !preview && !d.reclaimed_at && (d.state === 'superseded' || d.state === 'rolled_back') && (
         <Button size="sm" onClick={() => setAsking('back')} aria-label={t('apps.back.named', { name: deploymentTitle(d, numbers) })}>
           {t('apps.back')}
         </Button>

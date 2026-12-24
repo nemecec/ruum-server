@@ -1460,6 +1460,20 @@ impl AppService {
         .await
     }
 
+    /// Reads an old release again: `409 conflict`, reason `version_reclaimed`, when a sweep gave it
+    /// up since `dep` was read (card IMAGE-LIFE).
+    async fn refuse_given_up(&self, dep: &DeploymentRow) -> Result<()> {
+        let now = self
+            .deps
+            .store
+            .get_deployment(dep.tenant_id, dep.app_node_id, dep.id)
+            .await?;
+        if now.is_none_or(|d| d.artifacts_reclaimed_at.is_some()) {
+            return Err(super::image_gc::version_reclaimed(dep.id));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn release_as(
         &self,
@@ -1479,6 +1493,12 @@ impl AppService {
         let _working = self.background.begin();
         // A trash after the person's decision ends the release too.
         let seen = approval.map_or(seen, |a| seen.min(a.trash_seq));
+        // Card IMAGE-LIFE (decision 0011-2): refuse a reclaimed version immediately,
+        // before anything changes (secrets, migrations, live switch, or rebuild). The request of
+        // an agent is refused where it is written (`AppStore::request_app_approval`).
+        if dep.artifacts_reclaimed_at.is_some() {
+            return Err(super::image_gc::version_reclaimed(dep.id));
+        }
         let manifest = dep
             .manifest
             .clone()
@@ -1495,18 +1515,6 @@ impl AppService {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;
         }
-        let planned_migrations = if kind == ReleaseKind::Publish {
-            self.deployment_migrations(ctx.tenant, dep, &manifest)
-                .await?
-        } else {
-            Vec::new()
-        };
-        // Card W-4: every entered secret has a value, and the generated ones get their live
-        // values (made when missing) before anything switches. The options of the new manifest
-        // (generator, `rotate`, `overlap`) apply under the live switch, and a release that fails
-        // puts the live manifest's back (second review of W-4, A; Kimi re-check r1, round 4).
-        self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
-            .await?;
         let server = node22::is_server(&manifest);
         let image_digest = if server {
             Some(dep.image_digest.clone().ok_or_else(|| {
@@ -1520,9 +1528,33 @@ impl AppService {
         };
         // A release of the release history whose image is lost (card APP-HEAL): the platform
         // rebuilds it from the release's stored source, and the caller tries again then. A
-        // release whose image is there, or that cannot be rebuilt, goes on (the start and the
-        // check before the switch refuse a missing image).
+        // release whose image is there, or that cannot be rebuilt, goes on (the early check
+        // below and the check under the live switch refuse a missing image).
         self.refuse_a_lost_image(dep).await?;
+        // Card IMAGE-LIFE (backlog T-303): check that the image or static files exist
+        // BEFORE preparing secrets or running live migrations, so a missing version refuses
+        // clearly without changing anything.
+        if let Some(digest) = image_digest.as_deref() {
+            self.check_image_present(ctx.tenant, app.node_id, digest)
+                .await?;
+        } else if kind == ReleaseKind::Rollback {
+            self.deps
+                .sites
+                .check_site_present(ctx.tenant, dep.id)
+                .await?;
+        }
+        let planned_migrations = if kind == ReleaseKind::Publish {
+            self.deployment_migrations(ctx.tenant, dep, &manifest)
+                .await?
+        } else {
+            Vec::new()
+        };
+        // Card W-4: every entered secret has a value, and the generated ones get their live
+        // values (made when missing) before anything switches. The options of the new manifest
+        // (generator, `rotate`, `overlap`) apply under the live switch, and a release that fails
+        // puts the live manifest's back (second review of W-4, A; Kimi re-check r1, round 4).
+        self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
+            .await?;
         // The bindings with the publisher's right for the live principal (card B-1), on the
         // targets the deployment recorded.
         let planned = if auto.is_some() {
@@ -1569,6 +1601,10 @@ impl AppService {
             return Err(store::live_changed());
         }
         self.refuse_trashed(ctx.tenant, app.node_id, seen).await?;
+        // A sweep gave the version up while this one waited (card IMAGE-LIFE).
+        if kind == ReleaseKind::Rollback {
+            self.refuse_given_up(dep).await?;
+        }
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
@@ -1604,6 +1640,10 @@ impl AppService {
             let _sites = self
                 .lock_sites(ctx.tenant, false, super::static_gc::SITE_LOCK_WAIT)
                 .await?;
+            // The collection of static sites marks under this lock, not under the live switch.
+            if kind == ReleaseKind::Rollback {
+                self.refuse_given_up(dep).await?;
+            }
             let free = self.static_free_bytes(ctx.tenant).await?;
             Some(
                 self.deps
@@ -2210,10 +2250,10 @@ impl AppService {
                 Err(e) => tracing::warn!(error = %e, "the rotation of app secrets failed"),
             }
             // Static objects that a server of an earlier release wrote into the blob bucket
-            // (decision 0008-4) are copied; the copies there stay, so a rollback to that release
-            // still serves its sites (Kimi k14i6, 2; a later release deletes them, I6-3D-3).
+            // (decision 0008-4) are copied; deletion stays off by default behind
+            // `RUUM_STATIC_DELETE_LEGACY` (card IMAGE-LIFE, backlog I6-3D-3).
             if self.deps.sites.has_legacy()
-                && let Err(e) = self.migrate_legacy_sites(false).await
+                && let Err(e) = self.migrate_legacy_sites(self.delete_legacy_static()).await
             {
                 tracing::warn!(error = %e, "the move of static sites out of the blob bucket failed");
             }
