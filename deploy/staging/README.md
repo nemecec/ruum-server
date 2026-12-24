@@ -173,7 +173,8 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster: a marker of this run, the migrations, exact row counts, the content of the journal, and five chunks of the blob copy are compared with the live data ("Restore test"). `status.sh` shows its last passed run, or `NOT TESTED`. |
 | `tool.sh bash deploy/staging/ops/check-capacity.sh` | The N-1 sizing rule (below). |
 | `tool.sh bash deploy/staging/ops/restore-test-data.sh` | Monthly restore test of the data cluster ("The data cluster"). |
-| `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
+| `tool.sh bash deploy/staging/ops/image-gc-check.sh` | Before the kubelets clean images earlier (card OPS-12): every image on every node, except the pinned one, can be pulled again from where it came. Read-only, about 3 minutes; exit 1 on a FAIL, 2 when something could not be read. "Room on the nodes' disks". |
+| `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85), the point at which each kubelet starts to clean images (a NOTE while it is not the committed one) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
 | `ops/data-app-check.sh` | An app with a database from end to end ("The data cluster", "The test app"). |
 | `ops/check-backup.sh` | Bring-up check (`up.sh --apply` runs it after the platform): a forced WAL switch is archived into the COMPLIANCE-locked bucket and an on-demand base backup completes (code review F-7). |
 
@@ -375,7 +376,8 @@ the platform step installs the manifests and the deploy controller of this check
    stops the release, and so does a missing last line of `ops/jobs-check.sh` or a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
    or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line; an `ERROR ... (a cluster
    read, not a check result)` line stops it as a read error of the admin tunnel: run
-   `status.sh --checks` again), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
+   `status.sh --checks` again; a `BLOCKED ... (no place for a test app, not a check result)` line stops it
+   too: "The test apps of the checks"), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
 
 When a run of ci or images fails, the script saves the log of the failed jobs
 (`RUUM_RELEASE_LOG_DIR`, default `~/.cache/ruum/release`). It runs the failed jobs again once
@@ -398,6 +400,58 @@ gh gets the token of the gh user `nemecec` in `GH_TOKEN`, and git gets it only t
 credential helper of a push. The settings (repository, user, poll interval, timeouts) are in the
 header of the script. `tests/release.sh` (in `tests/run.sh`) tests it with a local origin and
 fake gh, docker and staging steps.
+
+### The test apps of the checks (card OPS-12)
+
+A space runs at most 4 apps at once (`RUUM_WORKSPACE_MAX_SANDBOXES`), and an app sleeps 15 minutes after its
+last call. The checks need four test apps of one space: the caller and the API that it calls
+(`ops/runtime-api-check.sh`), the egress app and the job app. So `status.sh --checks` gives the caller also to the
+checks that take any public node22 app (`smoke-apps.sh`, `egress-check.sh`). Without
+`STG_SMOKE_RTAPI_CALLER_HOST` they take `STG_SMOKE_NODE22_HOST`. Do not visit another app of that space
+in the 15 minutes before the checks.
+
+`ops/app-call.sh` holds the rules of a call of a test app:
+
+- **No place** (503 with the platform's text for a full space): the check says so in a NOTE and asks again until a
+  place is free, at most 22 minutes (`RUUM_APP_BUSY_WAIT`, seconds). Then it prints `BLOCKED ... (no place for a
+  test app, not a check result)`, its last line says `INCOMPLETE`, and it exits 2. It never passes without the
+  call. Let the other apps of the space sleep, then run `status.sh --checks` again. A call from one app to another has the
+  same answer when the space is over its usage cap; no wait ends that.
+- **Another answer that the check cannot use** (the first call to a sleeping app after a rollout can fail once): the
+  check asks again, at most 2 minutes (`RUUM_APP_RETRY_WAIT`). A `NOTE app call: ... was asked N times`
+  has the first answer's status, and `release.sh` prints it as a warning. After that it is a FAIL.
+
+### The waits of a release (measured at run 46, 2026-12-24)
+
+The three longest waits, and what card OPS-12 did:
+
+1. `ops/jobs-check.sh`, about 6 minutes: the next due time, and then 290 s in which a second start would show. The
+   290 s stay (they cover the claim's lease and the longest wake). The check now runs beside the other
+   checks; its output comes after theirs.
+2. The gVisor and rbac checks of the platform step, about 3 minutes. The pods of `ops/gvisor-check.sh` now start on
+   all nodes at once; every node still gives its own answer.
+3. The rollouts: the restarts of the platform step's Secret readers (about 70 s), its second pass over the
+   Helm releases (about 40 s; now Zitadel only, the one release that needs it) and the rollout of `ruum-server`
+   in the deploy (about 73 s). The rollouts stay as they are: they keep one pod serving.
+
+Run 46 needed a second run of all checks (9.5 minutes) because of false results. That was the longest wait of all.
+
+### Known warnings that are harmless
+
+Nothing hides these lines. A line that is not in this list needs a look.
+
+| Line | Where | Why it is harmless |
+|---|---|---|
+| `the egress proxy names a deployment that the core cannot charge; not counted` (`ruum::usage`, WARN) | the log of `ruum-server`, once or more for each release | `ops/egress-check.sh` runs `ruum-server build-check` with a made-up tenant. Nobody pays for its bytes. For a tenant that exists it is **not** harmless: use is not counted. |
+| `could not store the request counts of a space`, `could not store the runs of a space`, `could not store usage`, `could not count the egress ...` with `next flush` (`ruum::usage`, WARN) | the log of `ruum-server` during a rollout or a Postgres restart | The counts stay in memory or in the proxy and are sent again. Not harmless when they go on after the rollout. An ERROR of `ruum::usage` (`given up`) is a loss. |
+| `ExperimentalWarning: EnvHttpProxyAgent is experimental` | stderr of `node` in a sandbox | Node says it once for each process that uses the proxy settings. The checks find an answer by its own mark, not by its place. |
+| `Waited before sending request ... client-side throttling` | stderr of kubectl | kubectl slows itself down after many reads. |
+| `WARNING build-pod: ... refused paths were open in the pod's first moment` | `status.sh --netpol` | A known gap of the policy agent at the start of a pod (card SBX-2); the probe counts it at each release. |
+| `ORPHAN primary_ips: ...` (two) | `status.sh` | Addresses in the same Hetzner project without the label `env=staging`. Staging did not make them, and nothing deletes them. |
+| `restore test: NOT TESTED` | `status.sh` | Nobody has run `ops/restore-test.sh` yet. Harmless for a release; it is a gap ("Restore test"). |
+| `SKIP static app`, `SKIP the data cluster`, `SKIP jobs: no suspended app ...` | `status.sh --checks` | A part that has no test app or is off. It is not tested. |
+| Pods `blob-copy-*` with the status `Error` | namespace `ops` | Old runs of the copy job, kept for their logs. Harmless only when a later run is `Completed`. |
+| `NOTE disk of <node>: the kubelet removes unused images above 85 % ...` | `status.sh --checks` | The hand steps of "Room on the nodes' disks" are not done on that node. |
 
 ## Deploy rules
 
@@ -709,7 +763,7 @@ CA as a file, both named in the URL of its binding.
 | CPU requests | 0.95 to 1.05 of 1.95 per node | 0.12 | yes |
 | Memory requests | 1684, 2366 and 2036 of 3190 MiB | 800 MiB | on stg-3 (354 MiB left there) |
 | One node away | at most 4848 of 6381 MiB to place | 5648 MiB | yes (`ops/check-capacity.sh`) |
-| `/var` (images, logs) | 3.1, 3.2 and 5.1 GB free; eviction at 2.2 GB | about 1.3 GB for the image | on stg-3 only (backlog O-85) |
+| `/var` (images, logs) | 3.1, 3.2 and 5.1 GB free; eviction at 2.2 GB | about 1.3 GB for the image | on stg-3 only (backlog O-85; "Room on the nodes' disks") |
 | Disk for data | one partition of 22 GB per node, without a limit per volume | 20 GB | **no** |
 
 local-path gives a volume no size limit, and on stg-2 and stg-3 its partition holds the platform's Postgres. A
@@ -1474,8 +1528,8 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   core. So the pair between the steps is always the newer core with the older runtime API. The
   live runtime API image is in `ruum-release` (`runtimeApi`).
 - **On the cluster.** `ops/runtime-api-check.sh` (`status.sh --checks`; the release needs its
-  line `runtime-api-check: all checks passed`): it wakes the public node22 smoke app
-  (`STG_SMOKE_NODE22_HOST`) and finds its sandbox by the app's identity only: the platform
+  line `runtime-api-check: all checks passed`): it wakes a public node22 app (the caller below, or
+  `STG_SMOKE_NODE22_HOST` without it; "The test apps of the checks") and finds its sandbox by the app's identity only: the platform
   database names the tenant and app of the host, and the pod must carry those labels of the
   runtime driver (never another tenant's pod; none or two is a FAIL). It sends a request with the
   sandbox's own token from its own pod (200:
@@ -1489,7 +1543,8 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   that keeps failing (the sandbox's address or image, the runtime API's log, the own request or
   the port check through `kubectl exec` that keep losing the admin tunnel, a token copy that lost
   it) is an `ERROR ... (a cluster read, not a check result)` line, never a FAIL: the summary is
-  `INCOMPLETE`, there is no success line, and the exit status is 2 (a FAIL stays exit 1; the
+  `INCOMPLETE`, there is no success line, and the exit status is 2 (the same without a place for a
+  test app; a FAIL stays exit 1; the
   settings `KUBE_READ_TRIES`, `KUBE_READ_PAUSE` and `KUBE_POLL` are those of `gvisor-check.sh`).
   The token copy is never run again (it carries the token), and an answer it did give still
   counts: a copied token that is not refused is a FAIL also when the copy then lost the tunnel.
@@ -1549,7 +1604,8 @@ around the proxy, and its scripts do not see the build's credential; an app's ow
 credential opens a public host; the same address without it, another pod with a copy of it, the
 metadata address, a platform pod, a name of the cluster and another port are refused; and with step
 3, an app with a dependency works and an undeclared host is refused. It fails when the chart has the
-internet on and the running server has not. The check build needs room for a small build pod (300m,
+internet on and the running server has not. Without a place for a test app it says `INCOMPLETE` ("The
+test apps of the checks"). The check build needs room for a small build pod (300m,
 448 MiB with the gVisor overhead).
 
 **Turn it off at once** (an egress abuse, a fault of the proxy):
@@ -1613,7 +1669,8 @@ jobs, and both mount one Secret, `ruum/ruum-runtime-jobs`.
   made-up `Ruum-User` (the gateway removes it). In the test
   app's own space it also looks at apps with a job that are in the trash or suspended: no start of
   that due time and no new sandbox. When a runtime API pod or the test app restarts meanwhile, a part of the
-  evidence is gone: the check says INCOMPLETE (exit 2), run it again.
+  evidence is gone: the check says INCOMPLETE (exit 2), run it again. The same when the test app gets no
+  place in its space. In `status.sh --checks` it runs beside the other checks.
 - **The test app (the person, once).** Deploy `testapps/node22-job` as a folder in the test space and
   publish it (`access: public` needs the platform's approval, as for the node22 smoke app). Put its
   host in `secrets.env`: `STG_SMOKE_JOBS_HOST=<app>.<tenant slug>.apps.staging.ruumapps.net`. Until then
@@ -1872,6 +1929,107 @@ Do this one node at a time (no reboot is needed for the apply itself):
 
 A new cluster (`destroy.sh` and `up.sh --apply`) gets the right layout on first boot. A pending
 PVC binds by itself when a node has the volume: the provisioner retries.
+
+## Room on the nodes' disks (backlog O-85, card OPS-12)
+
+`/var` of a node has 15 GB: images, etcd, logs. The kubelet evicts pods when less than 15 % is free
+(2.24 GB). By default it starts to remove old images at 85 % used, which is the same point. So the clean-up
+never came before the pressure. `talos/patches/cluster.yaml` now sets:
+
+| Setting | Before | Now | On these nodes |
+|---|---|---|---|
+| `imageGCHighThresholdPercent` | 85 | 75 | the clean-up starts at about 3.7 GB free |
+| `imageGCLowThresholdPercent` | 80 | 65 | it stops at about 5.2 GB free |
+| `imageMaximumGCAge` | off | off | It would remove the images of sleeping apps also when there is room. |
+
+Measured on 2026-12-24 (read only):
+
+| | stg-1 | stg-2 | stg-3 |
+|---|---|---|---|
+| Free on `/var` | 2.42 GB | 2.55 GB | 4.17 GB |
+| Images on the disk | 10.24 GB, 279 images | 10.01 GB, 254 | 8.39 GB, 194 |
+| Of these in use (compressed size) | about 1.0 GB | about 1.3 GB | about 0.95 GB |
+
+Most of the rest are images of old releases. (`kubectl get node -o yaml` lists at most 50 images; that is
+the kubelet's limit for the report, not the number on the disk.)
+
+**What the clean-up removes.** Only an image that no container on that node uses, and never the pinned `pause`
+image. Talos keeps the images of etcd and the kubelet in another containerd namespace; the kubelet does not see
+them. An image that was removed is pulled again when a pod needs it. So every image must still be where it came
+from: `ops/image-gc-check.sh` proves that. On 2026-12-24 all 365 public images could be pulled.
+
+**What stays a risk.** The images of apps and of the build base are in the cluster's own registry, on stg-1. When stg-1 is
+down, a sleeping app cannot start on a node whose copy was removed. Before this change a copy on that node
+could still start it. The registry's own image is public, so the registry itself can always start again.
+
+**What applying it does.** Talos v1.14 applies a kubelet setting without a reboot. It writes the kubelet's config and
+restarts the service `kubelet` on that node only. The containers keep running. The node can be `NotReady` for a
+few seconds. The first clean-up comes within about 5 minutes. After a restart the kubelet does not know when
+an image was last used, so the first round may also remove images of apps that sleep.
+
+**The hand steps** (the orchestrator, once; not in a release, and not while a build runs). `up.sh --apply` alone
+would change all three nodes at the same time, so first do one node after the other:
+
+1. Check the images (about 3 minutes). Go on only after `image-gc-check: every image can be pulled again`:
+
+   ```sh
+   deploy/staging/tool.sh bash deploy/staging/ops/image-gc-check.sh
+   ```
+
+2. Look at the change on stg-3 without applying it, then apply it for a trial of 10 minutes. Talos takes a trial back by
+   itself when the time is over:
+
+   ```sh
+   P='{"apiVersion":"v1alpha1","kind":"KubeletConfig","config":{"imageGCHighThresholdPercent":75,"imageGCLowThresholdPercent":65}}'
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 patch mc --patch "$P" --mode=no-reboot --dry-run
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 patch mc --patch "$P" --mode=try --timeout=10m
+   ```
+
+3. Check the node. All of these must hold:
+
+   ```sh
+   deploy/staging/tool.sh kubectl get --raw /api/v1/nodes/stg-3/proxy/configz | jq '.kubeletconfig | {imageGCHighThresholdPercent, imageGCLowThresholdPercent}'
+   deploy/staging/tool.sh kubectl get nodes
+   deploy/staging/tool.sh kubectl get pods -A -o wide --field-selector spec.nodeName=stg-3
+   deploy/staging/tool.sh kubectl get --raw /api/v1/nodes/stg-3/proxy/stats/summary | jq '.node.fs.availableBytes / 1e9'
+   ```
+
+   - The two values are 75 and 65.
+   - The node is `Ready`, and no pod of it is in `ImagePullBackOff` or was restarted.
+   - stg-3 has 4.17 GB free, so its clean-up may not start yet. On stg-1 and stg-2 the last command gives about 5 or more
+     within 10 minutes.
+
+4. Make it permanent on stg-3 before the 10 minutes are over, and check again after the trial's end:
+
+   ```sh
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 patch mc --patch "$P" --mode=no-reboot
+   ```
+
+   `Apply was skipped: no changes detected.` is possible here, because the trial already runs with this config. In Talos
+   v1.14.5 the call was sent all the same: it writes the config to the disk and ends the trial. The check after the
+   10 minutes proves it.
+
+5. Do steps 3 and 4 for stg-2 (`10.20.1.12`), then for stg-1 (`10.20.1.11`: the registry and the Kubernetes API of the
+   tunnel). Wait for the check of a node before you change the next one.
+6. Bring the OpenTofu state to the same config. The plan must show an update in place of the three machine
+   configs and nothing else; the nodes already have it, so nothing restarts:
+
+   ```sh
+   deploy/staging/up.sh
+   RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply --infra-only
+   ```
+
+7. `status.sh --checks`: three lines `PASS disk of <node>: the kubelet removes unused images above 75 % of /var, down to 65 %`.
+
+**The way back**, one node after the other, with the kubelet's defaults:
+
+```sh
+B='{"apiVersion":"v1alpha1","kind":"KubeletConfig","config":{"imageGCHighThresholdPercent":85,"imageGCLowThresholdPercent":80}}'
+deploy/staging/tool.sh talosctl -n <node address> patch mc --patch "$B" --mode=no-reboot
+```
+
+Then revert the two lines in `talos/patches/cluster.yaml` on main and do step 6. An image that was removed comes back
+by itself at the next start of a pod that needs it.
 
 ## Known gaps
 

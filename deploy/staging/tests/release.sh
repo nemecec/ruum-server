@@ -1085,6 +1085,18 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR
 release ops/x "$SHA"
 code 1 "a check that could not read the cluster stops the release"
 has "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result)" "names it as a read error, not a check result"
+setup checksnoplace
+printf 'smoke: all checks passed\nBLOCKED node22: caller.x did not start: its space runs as many apps as it may (no place for a test app, not a check result)\r\nsmoke-apps: INCOMPLETE (a test app got no place in its space)\n' >"$S/checks-out"
+release ops/x "$SHA"
+code 1 "a test app without a place in its space stops the release (card OPS-12)"
+has "a test app got no place in its space (not a check result): let other apps of the space sleep" "says what to do, and that it is not a check result"
+has "BLOCKED node22: caller.x did not start" "names the app"
+not_called "status.sh --netpol" "no netpol probe after checks that could not look"
+setup checksasked
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nNOTE app call: https://caller.x/rtdeploy was asked 2 times in 15 s before it gave an answer to check; its first answer: HTTP 502 without the expected content\nruntime-api-check: all checks passed\negress-check: all checks passed\njobs-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
+release ops/x "$SHA"
+code 0 "an app that answered at the second call is no failure"
+has "WARNING: NOTE app call: https://caller.x/rtdeploy was asked 2 times in 15 s" "the release says that an app was asked twice (card OPS-12)"
 setup platformunread
 printf 'ERROR could not read the log of the supervisor check pod, which ended Failed: kubectl answered nothing (a cluster read, not a check result)\n' >"$S/platform-fail.1"
 release ops/x "$SHA"

@@ -68,14 +68,19 @@
 # answer is a network error runs again; a read that keeps failing (the runtime API's log, the
 # leftover stand-in) prints an ERROR line "(a cluster read, not a check result)", never a FAIL,
 # and no success line.
-# Prints PASS/FAIL/BLOCKED/ERROR lines and "runtime-api-check: all checks passed" when
+# An app without a place in its space (card OPS-12, ops/app-call.sh): the check waits until an idle app
+# sleeps, then goes on, or says BLOCKED with the reason and "INCOMPLETE", with no success line. An answer
+# that is not the caller's page is asked for again for a short time, and a NOTE says so.
+# Prints PASS/FAIL/BLOCKED/ERROR/NOTE lines and "runtime-api-check: all checks passed" when
 # nothing failed (with " (binding path BLOCKED)" before the person's step). Without the runtime
-# API's Service but with the app runtime: FAIL. Exit 1 on a FAIL, else 2 on an ERROR line. Writes
+# API's Service but with the app runtime: FAIL. Exit 1 on a FAIL, else 2 on an ERROR line or without a place. Writes
 # nothing but the stand-in pod (deleted at once) and one request to each app; reads two rows of
 # the platform database. No token or app value is printed.
 set -uo pipefail
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+# shellcheck source=app-call.sh
+. "$(dirname "${BASH_SOURCE[0]}")/app-call.sh"
 trap kread_cleanup EXIT
 NS=ruum-apps
 DATA_NS=data
@@ -90,9 +95,13 @@ blocked() { printf 'BLOCKED %s\n' "$*"; }
 readerr=0
 # unread WHAT: a cluster read that kept failing (card OPS-8): not a result about the system.
 unread() { printf 'ERROR %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
-binding=tested
+# noplace WHAT: a test app got no place in its space in the whole wait (card OPS-12). Nothing is proven,
+# so this BLOCKED line, unlike the others, leaves no success line; release.sh stops and names it.
+noplace() { printf 'BLOCKED %s: %s, also after %s s (no place for a test app, not a check result)\n' "$1" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"; busy=1; }
+binding=tested busy=0
 finish() {
   if [[ $failed != 0 ]]; then echo "runtime-api-check: FAILED"
+  elif [[ $busy != 0 ]]; then echo "runtime-api-check: INCOMPLETE (a test app got no place in its space: run it again when other apps of the space sleep)"; exit 2
   elif [[ $readerr != 0 ]]; then echo "runtime-api-check: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
   elif [[ $binding == blocked ]]; then echo "runtime-api-check: all checks passed (binding path BLOCKED)"
   else echo "runtime-api-check: all checks passed"
@@ -214,14 +223,24 @@ if [[ -z "$HOST" ]]; then
 fi
 ids="$(app_of "$HOST")"
 [[ -n "$ids" ]] || { fail "the platform database names no live app for $HOST (apps domain '${APPS_DOMAIN}', data cluster primary '${primary}'): no sandbox to test with"; finish; }
-pod=""
+pod="" waits=0
 deadline=$(( $(date +%s) + WAKE_WAIT ))
 while [[ -z "$pod" && $(date +%s) -lt $deadline ]]; do
-  curl -s -o /dev/null --max-time 20 "https://$HOST/healthz" || true
+  app_call 20 "https://$HOST/healthz"
   # shellcheck disable=SC2086 # two UUIDs
   pod="$(pod_of $ids)"
-  [[ -n "$pod" ]] || sleep 5
+  [[ -z "$pod" ]] || break
+  # No place in the space: a longer wait, once (card OPS-12).
+  if [[ $waits == 0 && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
+    app_busy_note "https://$HOST/healthz"
+    waits=1 deadline=$(( $(date +%s) + APP_BUSY_WAIT ))
+  fi
+  sleep 5
 done
+if [[ -z "$pod" && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
+  noplace "the sandbox checks: the app at $HOST did not start"
+  finish
+fi
 case "$pod" in
   "") fail "no running sandbox pod of the app at $HOST in $WAKE_WAIT s after a request to https://$HOST/healthz"; finish ;;
   MANY) fail "more than one running sandbox pod of the app at $HOST: the check takes exactly one"; finish ;;
@@ -256,13 +275,28 @@ refusal_reasons() {
     { grep -F 'a credential was refused' <<<"$log" | grep -v '^[[:space:]]*{' | sed -nE 's/.*reason="([^"]*)".*/\1/p'; } || true
   } | awk 'NF && !seen[$0]++ { printf "%s%s", (n++ ? "; " : ""), $0 }'
 }
-# in_sandbox COMMAND...: kubectl exec in the sandbox's app container, its last output line; run
-# again while that line is a network error of the admin tunnel (card OPS-8).
-in_sandbox() { knet kubectl -n $NS exec "$pod" -c app -- "$@" | tail -n 1; }
+# in_sandbox MARK COMMAND...: kubectl exec in the sandbox's app container; prints the line of its output
+# that has the form of the answer (MARK, a regular expression for a whole line), wherever it stands: the
+# output has kubectl's and the program's standard error too, before or after the answer (release run 46:
+# a warning of Node came after it, and the check said that it could not read the settings; card OPS-12).
+# Two different answers are none. Without an answer it prints the network error of the admin tunnel, or
+# else the last line. Run again while the output is a network error (card OPS-8). The exit status is the
+# command's.
+in_sandbox() {
+  local mark="$1" out rc=0 found
+  shift
+  out="$(knet kubectl -n $NS exec "$pod" -c app -- "$@")" || rc=$?
+  out="${out//$'\r'/}"
+  found="$(grep -E -- "^($mark)\$" <<<"$out" | sort -u)"
+  if [[ -n "$found" && "$found" != *$'\n'* ]]; then printf '%s\n' "$found"
+  elif net_error "$out"; then grep -Ei -- "$KUBE_NET_RE" <<<"$out" | tail -n 1
+  else tail -n 1 <<<"$out"; fi
+  return "$rc"
+}
 since_self="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-got="$(in_sandbox sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\" file" "$JS" "$RT_IP" 80)"
+got="$(in_sandbox 'status [0-9]{3}|error [A-Za-z0-9_]+' sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\" file" "$JS" "$RT_IP" 80)"
 # The sandbox listens on its port (a control for step 4: a closed port there is the policy's).
-listen="$(in_sandbox node -e "$JS_TCP" "$pod_ip" 8080)"
+listen="$(in_sandbox 'open|closed|refused' sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\"" "$JS_TCP" "$pod_ip" 8080)"
 if [[ "$got" == "status 200" ]]; then
   pass "a sandbox's own token from its own pod passes the runtime API ($pod: the runtime API sees the pod's address)"
 elif net_error "$got"; then
@@ -295,7 +329,7 @@ has_private() { jq -e '[.. | objects | has("d")] | any' >/dev/null 2>&1; }
 # Prints the file of the sandbox. No file is an exit status of its own, never a text: the app can
 # write any text into its file.
 NO_KEY_FILE=44
-JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then cat \"\$f\"; else exit $NO_KEY_FILE; fi"
+JWKS_CAT="f=/var/run/ruum/app-jwks.json; if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then printf 'app-jwks '; tr -d '\\n' <\"\$f\"; echo; else exit $NO_KEY_FILE; fi"
 # Whether another release started the sandbox (the one before, or after a rollback the newer one): its supervisor image is not the live server's. Exit 0
 # yes, 1 no, 2 when it cannot be read (an ERROR line is printed).
 other_release() {
@@ -318,8 +352,10 @@ while :; do
   want="$(key_ids <<<"$want")"
   [[ -n "$want" ]] || { keys_state=published-invalid; break; }
   file_rc=0
-  file="$(in_sandbox sh -c "$JWKS_CAT")" || file_rc=$?
-  if net_error "$file"; then keys_state=net; break; fi
+  file="$(in_sandbox 'app-jwks .*' sh -c "$JWKS_CAT")" || file_rc=$?
+  # Only a line without the mark can be an error of the tunnel: the app writes the rest of a marked line.
+  if [[ "$file" != "app-jwks "* ]] && net_error "$file"; then keys_state=net; break; fi
+  file="${file#app-jwks }"
   if has_private <<<"$file"; then keys_state=private; break; fi
   # No file: only a new start brings one, so there is nothing to wait for.
   [[ $file_rc != "$NO_KEY_FILE" ]] || { keys_state=none; break; }
@@ -361,7 +397,7 @@ const env=app?read(app,"environ"):"";
 if(!env)console.log("unread visitor-env");else{const v=env.split("\0"),bad=[];
 for(const n in want){const s=v.find(s=>s.startsWith(n+"=")&&s.length>n.length+1);if(!s)bad.push(n);else if(s.slice(n.length+1)!==want[n])bad.push("wrong:"+n)}
 console.log("visitor-env "+bad.join(","))}'
-missing="$(in_sandbox node -e "$JS_ENV" "${core%/}" "app:${ids#* }")"
+missing="$(in_sandbox 'visitor-env.*|unread visitor-env' sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\"" "$JS_ENV" "${core%/}" "app:${ids#* }")"
 if [[ "$missing" == "visitor-env " || "$missing" == "visitor-env" ]]; then
   pass "the app in the sandbox $pod has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV of this app's live run"
 elif net_error "$missing"; then
@@ -481,9 +517,22 @@ if [[ -z "$CALLER" ]]; then
 fi
 # The caller's page waits for its five calls: the bound call at most 35 s (the call's deadline of
 # 30 s while a cold called app wakes, card INT-COLD), the others at most 10 s each.
-body="$(curl -s --max-time 90 "https://$CALLER/rtdeploy" || true)"
-if ! jq -e . >/dev/null 2>&1 <<<"$body"; then
-  fail "https://$CALLER/rtdeploy did not answer JSON (is testapps/node22-caller deployed there?)"
+# rtdeploy_answer: the judge of app_ask. A page of the caller counts, whatever its results are, but one
+# whose bound call says that the called app has no place or still starts says nothing about the binding.
+rtdeploy_answer() {
+  if [[ "$APP_CODE" != 200 ]] || ! jq -e 'type == "object" and has("bound")' >/dev/null 2>&1 <<<"$APP_BODY"; then app_state "$APP_CODE" "$APP_BODY"; return; fi
+  local inner
+  inner="$(app_state "$(jq -r '.bound.status // empty' <<<"$APP_BODY")" "$(jq -r '.bound.body // "" | tostring' <<<"$APP_BODY")")"
+  [[ "$inner" == other ]] && echo ok || echo "$inner"
+}
+app_rc=0
+app_ask 90 "https://$CALLER/rtdeploy" rtdeploy_answer || app_rc=$?
+body="$APP_BODY"
+if [[ $app_rc == 3 ]]; then
+  noplace "the binding path: the caller at $CALLER or the app that it calls did not start"
+  finish
+elif [[ $app_rc != 0 ]] && ! jq -e 'type == "object" and has("bound")' >/dev/null 2>&1 <<<"$body"; then
+  fail "https://$CALLER/rtdeploy did not answer JSON in $APP_RETRY_WAIT s (HTTP $APP_CODE; is testapps/node22-caller deployed there?)"
   finish
 fi
 [[ "$(jq -r '.self.status // .self.error' <<<"$body")" == 200 ]] && pass "the caller reaches ruum.internal by its hosts line (GET /v1/self 200)" ||

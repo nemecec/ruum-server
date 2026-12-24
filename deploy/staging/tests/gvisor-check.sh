@@ -53,9 +53,9 @@ ns=""
 if [[ "$1" == -n ]]; then ns="$2"; shift 2; fi
 a="$*"
 case "$a" in
-  "get nodes -o jsonpath="*) echo "n1=10.0.0.1=6.1.0-talos" ;;
+  "get nodes -o jsonpath="*) printf '%b' "${FAKE_NODES:-n1=10.0.0.1=6.1.0-talos\n}" ;;
   "get runtimeclass gvisor --ignore-not-found -o name") echo runtimeclass.node.k8s.io/gvisor ;;
-  "get --raw /api/v1/nodes/n1/proxy/configz") echo '{"kubeletconfig":{"podPidsLimit":4096}}' ;;
+  "get --raw /api/v1/nodes/"n[123]"/proxy/configz") echo '{"kubeletconfig":{"podPidsLimit":4096}}' ;;
   "delete pod "*)
     name="$3"
     if [[ "$a" == *"--wait=true"* ]] && take DELETE_FAIL; then echo "$NET" >&2; exit 1; fi
@@ -72,6 +72,8 @@ case "$a" in
       echo 'Error from server (Forbidden): secrets is forbidden: ValidatingAdmissionPolicy ruum-apps-secrets denied: no Secret in ruum-apps'; exit 1
     fi
     name="$(jq -r .metadata.name <<<"$doc")"
+    # As the API server: a dry run of a name that exists is refused too (release run 45, card OPS-12).
+    [[ -f "$S/pod-ruum-apps-$name" ]] && { echo "Error from server (AlreadyExists): pods \"$name\" already exists"; exit 1; }
     [[ "$name" == gvisor-check-supervisor ]] && { echo "pod/$name created (server dry run)"; exit 0; }
     if jq -e '.spec as $s | $s.runtimeClassName == "gvisor" and $s.automountServiceAccountToken == false
         and $s.serviceAccountName == "ruum-sandbox" and ($s.volumes | length) == 2
@@ -99,13 +101,19 @@ case "$a" in
   "get pod gvisor-check-supervisor -o jsonpath={.status.containerStatuses[0].state.terminated.exitCode}")
     if take CODE_FAIL; then echo "$NET" >&2; exit 1; fi
     echo "${FAKE_SUP_CODE:-137}" ;;
+  "get pod gvisor-check-control-"*" -o jsonpath={.status.phase}")
+    # FAKE_TOGETHER: a control pod ends only when that many control pods were there at the same time.
+    seen="$(ls "$S" | grep -c '^pod-ops-gvisor-check-control-')"
+    [[ "$seen" -lt "${FAKE_TOGETHER:-1}" ]] || touch "$S/together"
+    [[ -z "${FAKE_TOGETHER:-}" || -f "$S/together" ]] && echo Succeeded || { /bin/sleep 0.05; echo Running; } ;;
   "get pod "*" -o jsonpath={.status.phase}") echo Succeeded ;;
   "logs gvisor-check-supervisor -c app")
     if take LOGS_FAIL; then echo "$NET" >&2; exit 1; fi
     if take LOGS_EMPTY; then exit 0; fi
     cat "$S/sup-log" ;;
-  "logs gvisor-check-control-n1") echo "6.1.0-talos" ;;
-  "logs gvisor-check-runsc-n1") echo "${FAKE_RUNSC_KERNEL:-4.4.0}" ;;
+  "logs gvisor-check-control-"n[123]) echo "6.1.0-talos" ;;
+  "logs gvisor-check-runsc-n3") echo "${FAKE_RUNSC_N3:-4.4.0}" ;;
+  "logs gvisor-check-runsc-"n[12]) echo "${FAKE_RUNSC_KERNEL:-4.4.0}" ;;
   *) echo "fake kubectl: unexpected -n $ns $a" >&2; exit 9 ;;
 esac
 EOF
@@ -181,6 +189,21 @@ hasnt "FAIL" "no FAIL line"
 has "gvisor check: INCOMPLETE" "the summary says incomplete"
 check stuckonce FAKE_DELETE_FAIL=2
 code 0 "two lost deletes in a row are retried and the check passes"
+
+echo "== gvisor-check.sh: the nodes at the same time (card OPS-12)"
+N3='n1=10.0.0.1=6.1.0-talos\nn2=10.0.0.2=6.1.0-talos\nn3=10.0.0.3=6.1.0-talos\n'
+check three FAKE_NODES="$N3" FAKE_TOGETHER=3
+code 0 "the pods of three nodes run at the same time"
+[[ "$(grep -oE "^PASS n[123]: a pod (without|of) the runtime class" <<<"$OUT" | cut -c6-7 | tr '\n' ' ')" == "n1 n1 n2 n2 n3 n3 " ]] &&
+  ok "gvisor-check: every node has its two lines, in the order of the nodes" || bad "gvisor-check: the lines of three nodes: $(grep -E '^PASS n[123]: a pod' <<<"$OUT")"
+hasnt "end 0 0" "no mark of a part in the output"
+check threebad FAKE_NODES="$N3" FAKE_RUNSC_N3=6.1.0-talos
+code 1 "a wrong kernel on the last of three nodes fails the check"
+has "FAIL n3: a pod of the runtime class gvisor sees the node's kernel" "names the node"
+printf 'touch pod-ops-gvisor-check-control-n%s\n' 1 2 3 >"$TMP/pre-threenet"
+check threenet FAKE_NODES="$N3" FAKE_DELETE_FAIL=999
+code 2 "a node whose pods cannot be made is a read error, never a pass"
+[[ "$(grep -c '^ERROR n[123]: could not run or read the control pod' <<<"$OUT")" == 3 ]] && ok "gvisor-check: each node says so" || bad "gvisor-check: $OUT"
 
 echo "== gvisor-check.sh: the log read through a dropping tunnel (run35b)"
 check emptylog FAKE_LOGS_EMPTY=2

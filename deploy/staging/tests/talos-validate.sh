@@ -86,10 +86,17 @@ for n in $(jq -r 'keys[]' mc.json); do
       END { out() }' "$n.yaml"
   }
   # The kubelet's PID limit of every pod (backlog I6-19), in the KubeletConfig document.
-  awk '/^---$/ { if (k) exit; d = ""; next } { d = d $0 "\n" } $0 == "kind: KubeletConfig" { k = 1 } END { if (k) printf "%s", d }' "$n.yaml" |
-    grep -qE '^ +podPidsLimit: 4096$' &&
+  kubelet="$(awk '/^---$/ { if (k) exit; d = ""; next } { d = d $0 "\n" } $0 == "kind: KubeletConfig" { k = 1 } END { if (k) printf "%s", d }' "$n.yaml")"
+  grep -qE '^ +podPidsLimit: 4096$' <<<"$kubelet" &&
     echo "ok   $n: the kubelet limits every pod to 4096 PIDs (I6-19)" ||
     { echo "FAIL $n: the kubelet limits every pod to 4096 PIDs (I6-19)"; failed=1; }
+  # The clean-up of old images must start well before the kubelet evicts pods (15 % of /var free, so
+  # 85 % used), and must free a real part of the disk (backlog O-85, card OPS-12).
+  high="$(sed -nE 's/^ +imageGCHighThresholdPercent: ([0-9]+)$/\1/p' <<<"$kubelet")"
+  low="$(sed -nE 's/^ +imageGCLowThresholdPercent: ([0-9]+)$/\1/p' <<<"$kubelet")"
+  [[ "$high" =~ ^[0-9]{2}$ && "$low" =~ ^[0-9]{2}$ ]] && ((high <= 80 && low >= 50 && low + 5 <= high)) &&
+    echo "ok   $n: the kubelet removes unused images above $high % of /var, down to $low % (O-85)" ||
+    { echo "FAIL $n: the kubelet removes unused images well before it evicts pods (thresholds '$high' and '$low', O-85)"; failed=1; }
   doc UserVolumeConfig local-path | grep -qE '^ +match: system_disk$' &&
     echo "ok   $n: user volume local-path on the system disk" ||
     { echo "FAIL $n: user volume local-path on the system disk"; failed=1; }

@@ -203,6 +203,7 @@ now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 case "$all" in
   *"get nodes -o"*) printf 'n1\n' ;;
   *stats/summary*) echo "{\"node\":{\"fs\":{\"availableBytes\":${NODE_FREE:-5000000000},\"capacityBytes\":14965000000}}}" ;;
+  *proxy/configz*) printf '%s' "${CONFIGZ-{\"kubeletconfig\":{\"imageGCHighThresholdPercent\":75,\"imageGCLowThresholdPercent\":65\}\}}" ;;
   *"get cluster data -o json") echo "{\"status\":{\"currentPrimary\":\"data-1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"${READY:-True}\"},{\"type\":\"ContinuousArchiving\",\"status\":\"${ARCH:-True}\"}]}}" ;;
   *"get cluster data-restore"*) printf '%s' "${RESTORING:-}" ;;
   *"get cluster data"*) printf data-1 ;;
@@ -231,13 +232,16 @@ chmod +x "$TMP/bin/kubectl"
 run() { local s="$1"; shift; local e=(); while [[ "${1:-}" == *=* && "${1:-}" != --* ]]; do e+=("$1"); shift; done; OUT="$(env PATH="$TMP/bin:$PATH" KUBECONFIG=/none KUBE_READ_TRIES=1 KUBE_READ_PAUSE=0 ${e[@]+"${e[@]}"} bash "$STG/ops/$s" "$@" 2>&1)"; RC=$?; }
 run data-cluster-check.sh DATA_CLUSTER=on
 [[ $RC == 0 ]] && ! grep -qE 'FAIL|NOTE' <<<"$OUT" && ok "the check of a healthy cluster passes" || bad "the check of a healthy cluster: $OUT"
-for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "RESTORING=2026-01-01T00:00:00Z" "RESTORING=x" "DATA_CLUSTER=maybe"; do
+for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "CONFIGZ=" "CONFIGZ=not json" 'CONFIGZ={"kubeletconfig":{}}' "RESTORING=2026-01-01T00:00:00Z" "RESTORING=x" "DATA_CLUSTER=maybe"; do
   run data-cluster-check.sh DATA_CLUSTER=on "$v"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the check fails with $v" || bad "the check passes with $v: $OUT"
 done
 run data-cluster-check.sh DATA_CLUSTER=on "RESTORING=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; [[ $RC == 0 ]] && has "NOTE data cluster: a restore test runs" "a restore test that runs is a NOTE"
 run data-cluster-check.sh DATA_CLUSTER=on TESTED=; [[ $RC == 0 ]] && has "NOTE data cluster: no restore test" "no restore test is a NOTE"
 run data-cluster-check.sh DATA_CLUSTER=off NODE_FREE=3000000000; [[ $RC == 0 ]] && has "NOTE disk of n1" "the disks of the nodes are checked with the switch off too (O-85)"
+has "PASS disk of n1: the kubelet removes unused images above 75 % of /var, down to 65 %" "the clean-up of images as committed passes (O-85)"
+run data-cluster-check.sh DATA_CLUSTER=off 'CONFIGZ={"kubeletconfig":{"imageGCHighThresholdPercent":85,"imageGCLowThresholdPercent":80}}'
+[[ $RC == 0 ]] && has "NOTE disk of n1: the kubelet removes unused images above 85 % of /var, not above 75 %" "a node with the kubelet's default thresholds is a NOTE"
 APP=0190f0f0-0000-7000-8000-000000000002
 run data-app-check.sh --app "$APP"
 [[ $RC == 0 ]] && has "all checks passed" "the test app passes" || bad "the test app: $OUT"

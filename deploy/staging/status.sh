@@ -41,6 +41,29 @@ if [[ "${1:-}" == --checks ]]; then
   # reads them through this script. RUUM_STAGING_SMOKE_NODE22_READY= (set and empty) prints them
   # as BLOCKED again, for a cluster where node22 apps are off.
   export RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY-1}"
+  rtapi_setting() { grep -E "^$1=" "${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
+  # A space runs at most 4 apps at once, and an app sleeps 15 minutes after its last call (card OPS-12).
+  # The checks need four: the caller, the API it calls, the egress app and the job app. So the checks that
+  # take any public node22 app take the caller when there is one; the smoke app would be a fifth, and the
+  # last app that a check wakes would find no place (release run 46).
+  any_app="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)"
+  if [[ -n "$any_app" ]]; then
+    if [[ -z "${RUUM_STAGING_SMOKE_NODE22:-}" ]]; then
+      export RUUM_STAGING_SMOKE_NODE22="$any_app" RUUM_STAGING_SMOKE_NODE22_PUBLIC=1 RUUM_STAGING_SMOKE_NODE22_BODY=ruum-rtdeploy-caller
+    fi
+  else
+    any_app="$(rtapi_setting STG_SMOKE_NODE22_HOST)"
+  fi
+  # The scheduled jobs of apps (card JOBS-1, backlog T-468): a due job starts once with two runtime API
+  # pods. STG_SMOKE_JOBS_HOST is the host of testapps/node22-job (a host name, not a secret); without
+  # it the part with the app SKIPs. With it the check waits for the next due time (up to 11 minutes), the
+  # longest wait of a release, so it runs beside the other checks (card OPS-12). It reads and calls its
+  # own app only. Its output comes below, whole, before the check that must be the last.
+  jobs_out="$(mktemp)"
+  bash "$STG_HERE/tool.sh" env RUUM_JOBS_HOST="$(rtapi_setting STG_SMOKE_JOBS_HOST)" \
+    bash "$STG_HERE/ops/jobs-check.sh" </dev/null >"$jobs_out" 2>&1 &
+  jobs_pid=$!
+  stg_on_exit '[[ -z "$jobs_pid" ]] || kill "$jobs_pid" 2>/dev/null || true; rm -f "$jobs_out"'
   bash "$STG_HERE/ops/smoke.sh" || true
   # The app runtime (card I-6): DNS, on-demand TLS of app hosts, the smoke apps.
   bash "$STG_HERE/ops/smoke-apps.sh" || true
@@ -55,26 +78,24 @@ if [[ "${1:-}" == --checks ]]; then
   # The runtime API on the real cluster (card RT-DEPLOY): one issuer, a sandbox's own request
   # passes, a copied token from another pod is refused, no path between sandboxes, and (with
   # the two test apps) an app calls a bound API through ruum.internal. Host names only.
-  rtapi_setting() { grep -E "^$1=" "${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
-  bash "$STG_HERE/tool.sh" env RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY:-}" RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
+  bash "$STG_HERE/tool.sh" env RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY:-}" RUUM_RTAPI_HOST="$any_app" \
     RUUM_RTAPI_CALLER_HOST="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)" \
     bash "$STG_HERE/ops/runtime-api-check.sh" || true
   # The internet of apps and builds (card EGRESS-1): an app's own credential opens a public host,
   # its address alone, another pod, the platform's addresses and an undeclared host are refused.
   # STG_SMOKE_EGRESS_HOST is the host of testapps/node22-egress (a host name, not a secret).
-  bash "$STG_HERE/tool.sh" env RUUM_EGRESS_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
+  bash "$STG_HERE/tool.sh" env RUUM_EGRESS_HOST="$any_app" \
     RUUM_EGRESS_APP_HOST="$(rtapi_setting STG_SMOKE_EGRESS_HOST)" \
     bash "$STG_HERE/ops/egress-check.sh" || true
-  # The scheduled jobs of apps (card JOBS-1, backlog T-468): a due job starts once with two runtime API
-  # pods. STG_SMOKE_JOBS_HOST is the host of testapps/node22-job (a host name, not a secret); without
-  # it the part with the app SKIPs. With it the check waits for the next due time (up to 11 minutes).
-  bash "$STG_HERE/tool.sh" env RUUM_JOBS_HOST="$(rtapi_setting STG_SMOKE_JOBS_HOST)" \
-    bash "$STG_HERE/ops/jobs-check.sh" || true
   # The report handoff across the two gateway replicas (card GW-SHARED, backlog T-326): a code
   # of one pod works once on the other, both orders, and a frame gets none. STG_SMOKE_REPORT_HOST
   # is the host of a public live app (a host name, not a secret); without it the check SKIPs.
   bash "$STG_HERE/tool.sh" env RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)" \
     bash "$STG_HERE/ops/report-replicas-check.sh" || true
+  # The jobs check from above: without its last line release.sh stops, also when it crashed.
+  wait "$jobs_pid" || true
+  jobs_pid=""
+  cat "$jobs_out"
   # A report request through the edge has a usable X-Forwarded-For (card REPORT-6, backlog T-348):
   # last, so a warning that any check above caused in the gateway's log fails it too.
   bash "$STG_HERE/tool.sh" env RUUM_REPORT_HOST="$(rtapi_setting STG_SMOKE_REPORT_HOST)" \

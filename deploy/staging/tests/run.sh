@@ -84,6 +84,9 @@
 # - (card RT-DEPLOY) ops/runtime-api-check.sh: the sandbox found by the app's identity only, the
 #   copied-token check with its pipe status and log line, the binding check with forged Hosts,
 #   with a fake kubectl and curl (tests/runtime-api-check.sh);
+# - (card OPS-12) ops/app-call.sh and its use in the checks: a test app without a place in its space is
+#   waited for or BLOCKED, never a pass; the apps that status.sh wakes (tests/app-call.sh);
+#   ops/image-gc-check.sh: every image of the nodes can be pulled again (tests/image-gc.sh);
 # - (backlog T-242) ops/report-headers-check.sh: the report pages' Referrer-Policy and
 #   frame-ancestors, the gateway's answer on /.ruum-report/*, the site-wide header, a failed
 #   request and no certificate, with a fake curl and openssl (tests/report-headers.sh);
@@ -3456,6 +3459,11 @@ echo "== image heal check (card APP-HEAL)"
 bash "$HERE/image-heal.sh" || bad "image-heal: tests/image-heal.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
 bash "$HERE/jobs-check.sh" || bad "jobs-check: tests/jobs-check.sh failed (above)"
+# Card OPS-12: a test app without a place in its space, a first call that fails, which apps the checks
+# wake; what the clean-up of images on the nodes may remove.
+echo "== card OPS-12"
+bash "$HERE/app-call.sh" || bad "app-call: tests/app-call.sh failed (above)"
+bash "$HERE/image-gc.sh" || bad "image-gc: tests/image-gc.sh failed (above)"
 # Backlog T-242 (card REPORT-4): the live report headers of the edge (ops/report-headers-check.sh).
 echo "== report headers check (backlog T-242)"
 bash "$HERE/report-headers.sh" || bad "report-headers: tests/report-headers.sh failed (above)"

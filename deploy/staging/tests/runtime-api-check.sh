@@ -44,6 +44,10 @@ cat >"$TMP/bin/kubectl" <<'FAKE'
 F="$FAKE_STATE"
 printf '%s\n' "$*" >>"$F/calls"
 a="$*"
+# noise: what Node and kubectl write on standard error after the answer (release run 46, card OPS-12).
+noise() {
+  [[ ! -f "$F/noise" ]] || { printf '%s\r\n' "(node:30) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time." "(Use \`node --trace-warnings ...\` to show where the warning was created)" >&2; }
+}
 case "$a" in
   "-n ruum get service ruum-runtime-api --ignore-not-found -o name") echo service/ruum-runtime-api ;;
   "-n ruum get deployment ruum-runtime-api -o name") [[ -f "$F/no-rt-deploy" ]] && exit 1; echo deployment.apps/ruum-runtime-api ;;
@@ -71,6 +75,8 @@ case "$a" in
     if [[ -s "$F/img-empty" ]] && (( $(cat "$F/img-empty") > 0 )); then echo $(($(cat "$F/img-empty") - 1)) >"$F/img-empty"; exit 0; fi
     echo "$FAKE_IMG" ;;
   "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
+  "-n ruum-apps exec "*" -c app -- "*visitor-env*) cat "$F/visitor-env"; noise ;;
+  "-n ruum-apps exec "*" -c app -- "*'require("net")'*) echo open; noise ;;
   "-n ruum-apps exec "*" -c app -- sh -c "*app-jwks.json*)
     # keys-error: the file is there, but cat cannot read it.
     [[ ! -f "$F/keys-error" ]] || { echo "cat: can't open '/var/run/ruum/app-jwks.json': Permission denied" >&2; echo "command terminated with exit code 1" >&2; exit 1; }
@@ -79,6 +85,7 @@ case "$a" in
     sh -c "${script//\/var\/run\/ruum\/app-jwks.json/$F/keys-sandbox}"; rc=$?
     # keys-next: the file of the sandbox after its next poll.
     [[ ! -f "$F/keys-next" ]] || mv "$F/keys-next" "$F/keys-sandbox"
+    noise
     [[ $rc == 0 ]] || echo "command terminated with exit code $rc" >&2
     exit "$rc" ;;
   "-n ruum-apps exec "*" -c app -- sh -c "*)
@@ -86,9 +93,7 @@ case "$a" in
     if [[ -s "$F/self-net" ]] && (( $(cat "$F/self-net") > 0 )); then
       echo $(($(cat "$F/self-net") - 1)) >"$F/self-net"; echo "error: unexpected EOF" >&2; exit 1
     fi
-    if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
-  "-n ruum-apps exec "*" -c app -- node -e "*visitor-env*) cat "$F/visitor-env" ;;
-  "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
+    if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi; noise ;;
   "-n ruum get configmap ruum-runtime-api-jwks -o jsonpath={.data.user\\.json}") cat "$F/keys-published" ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
     echo "$a" >>"$F/token-read"
@@ -115,7 +120,22 @@ esac
 FAKE
 cat >"$TMP/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
-for a in "$@"; do [[ "$a" == */rtdeploy ]] && cat "$FAKE_STATE/rtdeploy"; done
+F="$FAKE_STATE"
+printf 'curl %s\n' "$*" >>"$F/calls"
+# The answer N of a host: the file <name>.N (its first line is the status), else the good one. A file
+# <name>.N- counts from N on.
+answer() {
+  local n i
+  n=$(($(cat "$F/n-$1" 2>/dev/null || echo 0) + 1)); echo "$n" >"$F/n-$1"
+  if [[ -f "$F/$1.$n" ]]; then i="$F/$1.$n"; else i="$(ls "$F/$1".*- 2>/dev/null | head -n 1)"; [[ -n "$i" && "$n" -ge "$(sed 's/.*\.//; s/-$//' <<<"$i")" ]] || i=""; fi
+  if [[ -n "$i" ]]; then printf '%s\n%s' "$(sed 1d "$i")" "$(head -n 1 "$i")"; else printf '%s\n200' "$2"; fi
+}
+for a in "$@"; do
+  case "$a" in
+    */rtdeploy) answer caller "$(cat "$F/rtdeploy")" ;;
+    */healthz) answer healthz ok ;;
+  esac
+done
 exit 0
 FAKE
 printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
@@ -128,7 +148,7 @@ jwks() { # kid...: a public key set (each x from its kid, 43 characters)
 }
 reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
-    "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200"
+    "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200" "$F/noise" "$F"/n-* "$F"/caller.* "$F"/healthz.*
   echo "$IMG" >"$F/release-rtapi"
   echo 'visitor-env ' >"$F/visitor-env"
   rm -f "$F/keys-next" "$F/keys-error"; echo sup@sha256:new >"$F/pod-sup"
@@ -142,7 +162,7 @@ reset() {
 run() { # [caller host]
   rc=0
   out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
-    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_RTAPI_KEYS_WAIT="${KEYS_WAIT:-0}" RUUM_STAGING_SMOKE_NODE22_READY=1 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
+    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_RTAPI_KEYS_WAIT="${KEYS_WAIT:-0}" RUUM_APP_BUSY_WAIT="${BUSY_WAIT:-60}" RUUM_APP_RETRY_WAIT="${RETRY_WAIT:-60}" RUUM_STAGING_SMOKE_NODE22_READY=1 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
   [[ "$out" != *"$TOKEN"* ]] || bad "rtapi-check: the token is in the output"
 }
 
@@ -284,6 +304,50 @@ reset; jq -c '.forged_binding.status = 200' <<<"$GOOD_BODY" >"$F/rtdeploy"; run 
 [[ $rc == 1 && "$out" == *"with a Host it has no binding for (forged_binding)"* ]] && ok "rtapi-check: a forged Host that gets 200 fails" || bad "rtapi-check forged 200: $rc $out"
 reset; jq -c '.forged_api.status = 401' <<<"$GOOD_BODY" >"$F/rtdeploy"; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 1 && "$out" == *"(forged_api)"* ]] && ok "rtapi-check: a forged Host refused by the token check (401), not the binding check, fails" || bad "rtapi-check forged 401: $rc $out"
+
+# Card OPS-12, item 2: the answer counts by its form, not by its place among the lines.
+reset; touch "$F/noise"; run rtdeploy-caller.team.apps.ruum.test
+[[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* && "$out" == *"has RUUM_ISSUER, RUUM_AUDIENCE and RUUM_ENV"* && "$out" == *"has the published app-token keys"* ]] &&
+  ok "rtapi-check: a warning of Node after the answers changes nothing" || bad "rtapi-check noise: $rc $out"
+reset; touch "$F/noise"; echo 'visitor-env RUUM_AUDIENCE' >"$F/visitor-env"; run
+[[ $rc == 1 && "$out" == *"has no RUUM_AUDIENCE:"* ]] && ok "rtapi-check: a missing setting is found before a warning of Node too" || bad "rtapi-check noise, no audience: $rc $out"
+reset; touch "$F/noise"; : >"$F/visitor-env"; run
+[[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* ]] && ok "rtapi-check: a warning without an answer is no answer" || bad "rtapi-check noise only: $rc $out"
+reset; printf 'visitor-env \nvisitor-env RUUM_ENV\n' >"$F/visitor-env"; run
+[[ $rc == 1 && "$out" != *"PASS the app in the sandbox"* ]] && ok "rtapi-check: two different answers never pass" || bad "rtapi-check two answers: $rc $out"
+reset; touch "$F/noise"; echo 'connection refused' >"$F/keys-sandbox"; run
+[[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"* ]] && ok "rtapi-check: a key file with the text of a network error is a bad file, not a lost tunnel" || bad "rtapi-check key file net text: $rc $out"
+
+# Card OPS-12, items 3 and 4: no place in the space, and a first call that fails.
+CALLER_HOST=rtdeploy-caller.team.apps.ruum.test
+bound503() { jq -c --arg m "$1" '.bound = {status: 503, body: ({error: {code: "unavailable", message: $m}} | tojson)}' <<<"$GOOD_BODY"; }
+page() { printf '%s\n%s\n' "$1" "$2"; } # status, body: an answer of the fake curl
+FULL_PAGE='<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>'
+reset; page 200 "$(bound503 'the called app is busy; try again')" | tee "$F/caller.1" >"$F/caller.2"; run "$CALLER_HOST"
+[[ $rc == 0 && "$out" == *"PASS the caller reaches the bound API"* && "$out" == *"NOTE app call: https://$CALLER_HOST/rtdeploy has no place"* && "$out" == *"was asked 3 times"*"its first answer: HTTP 200, no place in its space"* && "$out" == *"runtime-api-check: all checks passed"* ]] &&
+  ok "rtapi-check: a called app without a place is waited for, then the binding passes, and it says so" || bad "rtapi-check busy then free: $rc $out"
+reset; page 200 "$(bound503 'the called app is busy; try again')" >"$F/caller.1-"; BUSY_WAIT=1 run "$CALLER_HOST"
+[[ $rc == 2 && "$out" == *"BLOCKED the binding path:"*"runs as many apps as it may"*"(no place for a test app, not a check result)"* && "$out" == *"runtime-api-check: INCOMPLETE (a test app got no place"* && "$out" != *FAIL* && "$out" != *"all checks passed"* && "$out" != *"PASS the caller reaches the bound API"* ]] &&
+  ok "rtapi-check: a called app that never gets a place is BLOCKED with the reason, exit 2, no success line" || bad "rtapi-check always busy: $rc $out"
+reset; page 503 "$FULL_PAGE" >"$F/caller.1"; run "$CALLER_HOST"
+[[ $rc == 0 && "$out" == *"first answer: HTTP 503, no place in its space"* ]] && ok "rtapi-check: a caller without a place is waited for" || bad "rtapi-check caller busy: $rc $out"
+reset; page 200 "$(bound503 'the called app broke')" >"$F/caller.1-"; run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"FAIL the caller's call of the bound API"* && "$out" != *BLOCKED* && "$(grep -c '/rtdeploy' "$F/calls")" == 1 ]] &&
+  ok "rtapi-check: a 503 with another text is a fault at once, not a missing place" || bad "rtapi-check other 503: $rc $out"
+reset; page 500 'the called app is busy; try again' >"$F/caller.1-"; RETRY_WAIT=0 run "$CALLER_HOST"
+[[ $rc == 1 && "$out" != *BLOCKED* ]] && ok "rtapi-check: the text with another status than 503 is a fault" || bad "rtapi-check busy text with 500: $rc $out"
+reset; page 502 '<html>' >"$F/caller.1"; run "$CALLER_HOST"
+[[ $rc == 0 && "$out" == *"NOTE app call: https://$CALLER_HOST/rtdeploy was asked 2 times"*"first answer: HTTP 502 without the expected content"* ]] &&
+  ok "rtapi-check: a first call that fails is asked again, and the check says so" || bad "rtapi-check first call: $rc $out"
+reset; page 502 '<html>' >"$F/caller.1-"; RETRY_WAIT=1 run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"FAIL https://$CALLER_HOST/rtdeploy did not answer JSON in 1 s (HTTP 502"* ]] && ok "rtapi-check: a caller that never answers its page fails after the bound" || bad "rtapi-check no JSON: $rc $out"
+reset; page 200 "$(bound503 'the called app is starting; try again')" >"$F/caller.1-"; RETRY_WAIT=1 run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"FAIL the caller's call of the bound API"* ]] && ok "rtapi-check: a called app that starts for ever fails after the bound" || bad "rtapi-check starting for ever: $rc $out"
+reset; jq -c '.forged_api.status = 200' <<<"$GOOD_BODY" >"$F/x"; page 200 "$(cat "$F/x")" >"$F/caller.1"; run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"(forged_api)"* ]] && ok "rtapi-check: a wrong result is never asked again" || bad "rtapi-check wrong result: $rc $out"
+reset; echo '{"items":[]}' >"$F/pods"; page 503 "$FULL_PAGE" >"$F/healthz.1-"; BUSY_WAIT=1 run
+[[ $rc == 2 && "$out" == *"BLOCKED the sandbox checks:"* && "$out" == *"INCOMPLETE"* && "$out" != *FAIL* && "$out" != *"all checks passed"* && ! -s "$F/token-read" ]] &&
+  ok "rtapi-check: a first app that gets no place is BLOCKED, exit 2, no success line" || bad "rtapi-check smoke app busy: $rc $out"
 
 # Card INT-COLD: workload tokens are renewed since backlog T-277, so a 401 of the sandbox's own
 # request names the sandbox's age only, never the stale "no renewal yet" hint.
