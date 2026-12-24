@@ -2,7 +2,7 @@
 # PEOPLE). Security rule: after a change at the provider, the old address can belong to somebody
 # else. Needs DATABASE_URL.
 DESCRIPTION="a session binds an address that the person no longer has"
-FILE="crates/ruum-core/src/identity/postgres.rs"
-PERL='s/"select u\.email, ",\s*holds_address!\("u"\),/"select u.email, u.email_verified",/'
-TESTS="-p ruum-core --lib tenants::tests::email_grants::postgres_only_the_same_verified_address_binds -- --exact"
+FILE="crates/ruum-core/src/tenants/postgres.rs"
+PERL='s/(async fn address_now\((?:(?!holds_address!).)*u\.deleted_at is null and ",\s*)holds_address!\("u"\)/${1}"u.email_verified"/s'
+TESTS="-p ruum-core --lib tenants::tests::email_grants::postgres_an_address_that_changes_meanwhile_decides_nothing -- --exact"
 PLACEHOLDER=0

@@ -3376,6 +3376,38 @@ mod email_grants {
         }
     }
 
+    /// Kimi's PEOPLE-R6-2: migration 0079 moves a removal of the previous release past the grants
+    /// that a server with a clock ahead dated after it, and not past the new ones.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_migration_covers_removals_of_the_previous_release(pool: sqlx::PgPool) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0079_removal_times.sql");
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let (who, address) = (t.member.id, t.member.email.clone());
+        a.tenants.remove_member(&oc, who).await.unwrap();
+        let old = email_grant(&pool, &t, &address, "view").await;
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        let new = email_role(&pool, &t, app, &address).await;
+        let mut tx = system(&pool).await;
+        for q in [
+            "update principal_names set updated_at = now() - interval '1 hour'",
+            "update grants set created_at = now() - interval '56 minutes' \
+             where grantee_kind = 'email'",
+        ] {
+            sqlx::query(q).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let (session, _) = a.identity.create_session(who, None).await.unwrap();
+        let bound = a.identity.bind_email_grants(who, session.id, true).await;
+        assert_eq!(bound.unwrap(), 1, "only the new one");
+        assert_eq!(grantee_kind(&pool, old).await.as_deref(), Some("email"));
+        assert_eq!(role_grantee_kind(&pool, new).await.as_deref(), Some("user"));
+    }
+
     /// Kimi's PEOPLE-R5-1 and R5-2: the address changes at the provider while a bind or a removal
     /// waits for the limit lock. What waits then for the address is not the person's.
     #[sqlx::test(migrations = "../../migrations")]

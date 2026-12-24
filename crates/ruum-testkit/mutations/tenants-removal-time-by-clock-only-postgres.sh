@@ -3,6 +3,6 @@
 # person. Needs DATABASE_URL.
 DESCRIPTION="a grant of before a removal, dated later, binds in Postgres"
 FILE="crates/ruum-core/src/tenants/postgres.rs"
-PERL='s/\(select max\(created_at\) from grants/(select min(created_at) from grants/'
+PERL='s/\(select max\(created_at\) from grants/(select max(created_at) filter (where false) from grants/'
 TESTS="-p ruum-core --lib tenants::tests::email_grants::postgres_an_address_of_the_past_decides_nothing -- --exact"
 PLACEHOLDER=0
