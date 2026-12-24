@@ -377,7 +377,8 @@ fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
     }
 }
 
-/// The words of a statement in lower case (names and keywords; no literal, no comment), for the
+/// The words of a statement in lower case (names and keywords; no comment, and no literal but a
+/// text on SQLite, which can be a name there), for the
 /// tables that it can mean (card A2W: an approval binds their form). A name is as the catalog has
 /// it: a doubled quote inside a quoted name is one quote, and Postgres cuts a name after 63 bytes.
 pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTreeSet<String> {
@@ -390,6 +391,8 @@ pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTree
         .filter_map(|t| match t {
             Token::Word(w) => Some(stored(&w.value)),
             Token::DoubleQuotedString(s) => Some(stored(s)),
+            // SQLite takes `from 'orders'` as the name of a table.
+            Token::SingleQuotedString(s) if engine == EngineKind::Sqlite => Some(stored(s)),
             _ => None,
         })
         .collect()
