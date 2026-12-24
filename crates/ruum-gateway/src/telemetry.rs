@@ -1532,6 +1532,12 @@ mod tests {
                 "{sent}"
             );
         }
+        // Private and link-local addresses in any mix of cases go as before.
+        for address in ["fdab::caFe", "feab::caFe", "xFebf::cafey", "FE80::abcd"] {
+            assert_eq!(redact_ips(address), redact_ips_before(address));
+            let sent = strip_text(&format!("peer {address} up"), MAX_MESSAGE_CHARS);
+            assert!(sent.contains("[redacted-ip]"), "{sent}");
+        }
         // A code path that the gateway cut before is whole now, so a secret around it is found.
         let secret = "Self::default-Kq7Zp4Wd";
         let sent = strip_text(&format!("bad key {secret}"), MAX_MESSAGE_CHARS);

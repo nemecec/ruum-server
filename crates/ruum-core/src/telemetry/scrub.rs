@@ -1305,13 +1305,14 @@ fn starts_an_address(group: &str) -> bool {
         }
 }
 
-/// Whether a private address (`fc00::/7`) starts with this group.
+/// Whether a private (`fc00::/7`) or link-local address (`fe80::/10`) starts with this group.
 fn is_private(group: &str) -> bool {
-    group.len() == 4
-        && matches!(
-            group.as_bytes()[..2],
-            [b'f' | b'F', b'c' | b'd' | b'C' | b'D']
-        )
+    let g = group.to_ascii_lowercase();
+    let b = g.as_bytes();
+    b.len() == 4
+        && b[0] == b'f'
+        && (matches!(b[1], b'c' | b'd')
+            || (b[1] == b'e' && matches!(b[2], b'8' | b'9' | b'a' | b'b')))
 }
 
 /// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
@@ -1344,7 +1345,7 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
         let alone = !touched && first.len() == 4 && second.len() == 4;
         let shape = starts_an_address(first) || alone;
         // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
-        // like a private address (`fdab`, `fcde`), so there any mix of cases is an address too.
+        // like a private address (`fdab`, `feab`), so there any mix of cases is an address too.
         return shape && (has_digit || is_private(first) || (one_case && !touched));
     }
     if lettered && touched {

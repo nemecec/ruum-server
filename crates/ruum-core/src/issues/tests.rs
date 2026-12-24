@@ -3833,6 +3833,50 @@ mod report_origin {
         );
     }
 
+    /// Kimi review of TELE-KEEP: a preview and a reveal ask for the tenant's plan once, not once for
+    /// each record.
+    #[tokio::test]
+    async fn the_plan_is_read_once_for_all_records() {
+        use crate::issues::reports::{RawCopy, ReportRawCopy};
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let id = Uuid::now_v7();
+        let mut records = Vec::new();
+        for order in ["order-1", "order-2", "order-3"] {
+            records.extend(sc.log(&me.subject, id, order_and_phone(order)).await);
+        }
+        assert_eq!(records.len(), 3);
+        let copies = sc.w.s.telemetry.raw_copies.clone();
+        let reads = || {
+            copies
+                .plan_reads
+                .swap(0, std::sync::atomic::Ordering::Relaxed)
+        };
+        reads();
+        let visit = sc.visit("v_priv2", id, records.clone());
+        let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        let text = serde_json::to_string(&p).unwrap();
+        for order in ["order-1", "order-2", "order-3"] {
+            assert!(text.contains(order), "{text}");
+        }
+        assert_eq!(reads(), 1);
+        let copy = ReportRawCopy {
+            tenant: sc.id.tenant,
+            app: sc.id.app,
+            subject: me.subject.clone(),
+            visit: t::raw_copy::ReportVisit {
+                visit: id,
+                report: Uuid::now_v7(),
+                filed_at: crate::now(),
+            },
+            records,
+            generation: 0,
+        };
+        let shown = copies.reveal(&copy, &["order".into()]).await.unwrap();
+        assert_eq!(shown["order"].len(), 3);
+        assert_eq!(reads(), 1);
+    }
+
     /// Review T-5, PV-4: a choice covers only values that the reporter saw. A record that
     /// arrives between the preview and the report is not attached, and its value is not shown.
     #[tokio::test]
