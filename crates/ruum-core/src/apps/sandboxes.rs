@@ -4365,9 +4365,12 @@ mod tests {
         asleep(new).await;
         tokio::time::sleep(old).await;
         let d3 = replica(1, idle);
+        let woken = wakes();
         let answer = d3.upstream(&q).await.unwrap();
         let third = d3.instance_of(&q).unwrap();
         assert_ne!(third, new);
+        // Stopped as it was: a wake only to stop it after would run the app with an ended password.
+        assert_eq!(wakes(), woken);
         assert_eq!(answer, ready_url(third));
         assert_eq!(r.starts(), starts + 3);
         assert_eq!(state(new).await, InstanceState::Stopped);
