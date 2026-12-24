@@ -268,13 +268,15 @@ pass "the cluster registry holds $there of the $own_refs images of its own on th
 [[ ${#gone[@]} -gt 0 ]] || finish
 # The digests have a fixed form (REF_RE), so they are safe in the query. Only digests and states. What
 # the platform keeps: the rule of the sweep (image_deployments in crates/ruum-core, apps/store/postgres.rs):
-# every release of an app, also one for a rollback, a preview that has not ended, and one with a sandbox
+# every release of an app that a rollback can still reach, a preview that has not ended, and one with a sandbox
 # that runs or starts. And every row whose image the platform has not swept itself: that holds its grace
-# time after the end too, whatever its length is.
+# time after the end too, whatever its length is. Not a release that the platform gave up to make room
+# (artifacts_reclaimed_at, card IMAGE-LIFE): its image goes, and nobody can go back to it. to_jsonb, because
+# a database from before migration 0091 has no such column.
 list="$(printf "'%s'," "${gone[@]}")"
 primary="$(kread --nonempty kubectl -n data get pods -l cnpg.io/instanceRole=primary -o 'jsonpath={.items[0].metadata.name}')" || { notread "the platform's database: $(kread_err)"; finish; }
 if ! rows="$(kread --nonempty kubectl -n data exec "${primary//[[:space:]]/}" -c postgres -- env PGOPTIONS='-c default_transaction_read_only=on' \
-  psql -U postgres -d ruum -tAX -v ON_ERROR_STOP=1 -c "select 'read' union all select 'kept ' || image_digest || ' ' || state || coalesce(' until ' || to_char(expires_at at time zone 'utc', 'YYYY-MM-DD HH24:MI'), '') from app_deployments where image_digest in (${list%,}) and (image_swept_at is null or (environment = 'live' and version_id is not null) or state in ('pending', 'running', 'ready') or exists (select 1 from sandbox_slots s where s.tenant_id = app_deployments.tenant_id and s.deployment_id = app_deployments.id and (s.active_until > now() or (s.pending_id is not null and s.lease_until > now()))))")" ||
+  psql -U postgres -d ruum -tAX -v ON_ERROR_STOP=1 -c "select 'read' union all select 'kept ' || image_digest || ' ' || state || coalesce(' until ' || to_char(expires_at at time zone 'utc', 'YYYY-MM-DD HH24:MI'), '') from app_deployments where image_digest in (${list%,}) and (((to_jsonb(app_deployments) ->> 'artifacts_reclaimed_at') is null and (image_swept_at is null or (environment = 'live' and version_id is not null))) or state in ('pending', 'running', 'ready') or exists (select 1 from sandbox_slots s where s.tenant_id = app_deployments.tenant_id and s.deployment_id = app_deployments.id and (s.active_until > now() or (s.pending_id is not null and s.lease_until > now()))))")" ||
   ! grep -qx read <<<"$rows"; then
   notread "which images the platform still keeps: $(kread_err)"; finish
 fi
