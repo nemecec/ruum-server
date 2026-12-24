@@ -454,6 +454,10 @@ impl crate::tenants::MemberCleanup for RoleMemberCleanup {
         let mut total = 0;
         for t in tenants {
             let _hold = self.tenants.hold_limits(t).await?;
+            // The provider can have changed the address meanwhile (Kimi PEOPLE-R5-1).
+            if !self.tenants.holds_address(user, email).await? {
+                break;
+            }
             let old = self.tenants.role_of(t, user).await?;
             if old.is_none() && !self.tenants.find(t).await?.policy.allow_guests {
                 continue;

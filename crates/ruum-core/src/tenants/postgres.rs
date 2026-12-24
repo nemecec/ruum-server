@@ -15,7 +15,9 @@ use crate::identity::postgres::{
     PgArea, TENANT_COLS, audit, enqueue, insert_owner_and_root, insert_tenant, offset, page,
     tenant_from, unique_to_conflict,
 };
-use crate::identity::{check_email, check_name, email_is, holds_address, normal_email, secret};
+use crate::identity::{
+    check_email, check_name, email_is, holds_address, normal_email, same_email, secret,
+};
 use crate::journal::{EventType, NewEntry};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
@@ -593,6 +595,26 @@ async fn left_at(
     .await?)
 }
 
+/// The address that `user` holds now ([`holds_address`]), if any. `conn` is a transaction in a
+/// tenant, which does not see the identities of its people: it is a system transaction for this
+/// one query.
+async fn address_now(conn: &mut PgConnection, user: UserId) -> Result<Option<String>> {
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *conn)
+        .await?;
+    let email = sqlx::query_scalar(concat!(
+        "select u.email from users u where u.id = $1 and u.deleted_at is null and ",
+        holds_address!("u")
+    ))
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?;
+    sqlx::query("select set_config('ruum.system', 'off', true)")
+        .execute(&mut *conn)
+        .await?;
+    Ok(email)
+}
+
 /// The person of tenant `t` who holds the address `email` now ([`holds_address`]), with their
 /// role. `conn` is a system transaction.
 pub(crate) async fn person_with_address(
@@ -648,6 +670,14 @@ async fn bind_in_tenant(area: &PgArea, t: TenantId, email: &str, user: UserId) -
     hold::lock_for_count(&mut tx, t).await?;
     let (old, may) = may_bind(&mut tx, t, user).await?;
     if !may {
+        return Ok(0);
+    }
+    // And the address again: the provider can have changed it since the caller read it, and what
+    // was given to the address after that is for its new owner (Kimi PEOPLE-R5-1).
+    if !address_now(&mut tx, user)
+        .await?
+        .is_some_and(|a| same_email(&a, email))
+    {
         return Ok(0);
     }
     let actor = Actor::user(user);
@@ -852,17 +882,6 @@ impl PgTenantStore {
     async fn remove_member_once(&self, ctx: &Context, user: UserId) -> Result<()> {
         let caller = require_user_actor(ctx)?;
         let t = ctx.tenant;
-        // The address that a sign-in of this person binds: the one that they hold now. What waits
-        // for an address of the past is for somebody else.
-        let mut tx = self.area.system().await?;
-        let email: Option<String> = sqlx::query_scalar(concat!(
-            "select trim(u.email) from users u where u.id = $1 and ",
-            holds_address!("u")
-        ))
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
         let mut tx = self.area.ctx(ctx).await?;
         // The limit lock first, before any role is read, as in `update_member`: a role change, a
         // second removal and a new agent of this person wait, so the owner count is right and no
@@ -884,6 +903,9 @@ impl PgTenantStore {
             target_role,
             owner_count(&mut tx, t).await?,
         )?;
+        // The address that a sign-in of this person binds: the one that they hold now, under the
+        // limit lock. What waits for an address of the past is for somebody else.
+        let email = address_now(&mut tx, user).await?;
 
         let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read

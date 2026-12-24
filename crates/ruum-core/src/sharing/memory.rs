@@ -62,8 +62,9 @@ pub struct MemorySharingStore {
     tenants: Arc<dyn TenantStore>,
     journal: Arc<MemoryJournal>,
     state: Mutex<State>,
-    /// Held across a whole grant change (`update_grant`, `remove_grant`), so two concurrent
-    /// changes of one grant never both act on the same old role.
+    /// Held across a whole grant change (a new grant, `update_grant`, `remove_grant`, a bind, a
+    /// removal of a person), so two concurrent changes of one grant never both act on the same
+    /// old state. Taken after the limit lock and `NodeStore::hold_writes`.
     grant_writes: tokio::sync::Mutex<()>,
     /// The mailer and the public URL of share emails ([`MemorySharingStore::set_mail`]).
     /// Without them no share email is sent (`notified: false`).
@@ -254,6 +255,9 @@ impl MemorySharingStore {
             scope: None,
             idempotency_key: None,
         };
+        // The nodes stay as they are, and so do the grants, until the tuples are written.
+        let _nodes = self.nodes.hold_writes().await;
+        let _write = self.grant_writes.lock().await;
         let waiting: Vec<NodeId> = {
             let st = self.state();
             let theirs = st.grants.iter().filter(|g| {
@@ -263,9 +267,7 @@ impl MemorySharingStore {
             });
             theirs.map(|g| g.grant.node_id).collect()
         };
-        // The nodes that are live, and stay so until the tuples are written. A purged one, or an
-        // answer that fails, is not live.
-        let _writes = self.nodes.hold_writes().await;
+        // A purged node, or an answer that fails, is not live.
         let left = self.tenants.left_at(tenant, user).await?;
         let mut live = Vec::new();
         for node in waiting {
@@ -413,6 +415,7 @@ impl SharingStore for MemorySharingStore {
         // membership checks or waits until after the insert, and then ends the grant to the person
         // or to their address (backlog S-53, card PEOPLE).
         let hold = self.tenants.hold_limits(ctx.tenant).await?;
+        let write = self.grant_writes.lock().await;
         self.check_caller(ctx).await?;
         match &grantee {
             Grantee::User { id } => {
@@ -488,6 +491,7 @@ impl SharingStore for MemorySharingStore {
                 ))])
                 .await?;
         }
+        drop(write);
         drop(hold);
         let change = self.append(
             ctx,
@@ -896,6 +900,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
     /// Removes the user's direct grants in the tenant and revokes the share links that the user
     /// or the user's agents made there. Grants the user made for others stay.
     async fn member_removed(&self, ctx: &Context, user: UserId) -> Result<()> {
+        let _write = self.grant_writes.lock().await;
         let tenant = ctx.tenant;
         let me = Grantee::User { id: user };
         let made_by = |a: &Actor| {
@@ -961,6 +966,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
     }
 
     async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _write = self.grant_writes.lock().await;
         let gone: Vec<Grant> = {
             let mut st = self.state();
             let (gone, stay) = std::mem::take(&mut st.grants).into_iter().partition(|g| {
@@ -1007,6 +1013,10 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
         let mut total = 0;
         for t in tenants {
             let _hold = self.tenants.hold_limits(t).await?;
+            // The provider can have changed the address meanwhile (Kimi PEOPLE-R5-1).
+            if !self.tenants.holds_address(user, email).await? {
+                break;
+            }
             let old = self.tenants.role_of(t, user).await?;
             if old.is_none() && !self.tenants.find(t).await?.policy.allow_guests {
                 continue;

@@ -2504,3 +2504,66 @@ async fn a_memory_grant_on_a_purged_node_does_not_bind() {
     let person = w.s.identity.upsert_from_login(&newcomer).await.unwrap().id;
     assert_eq!(w.s.tenants.role_of(w.team.id, person).await.unwrap(), None);
 }
+
+/// Kimi's PEOPLE-R5-1 and R5-3 (in memory): a bind that waits sees an address that changed and a
+/// role grant that was removed meanwhile.
+#[tokio::test]
+async fn a_memory_bind_sees_what_changed_while_it_waited() {
+    let w = world().await;
+    let (tid, oc, app) = (w.team.id, w.c(w.owner), w.app);
+    let give = |email: String| {
+        let req = AddRoleGrant {
+            role: "approver".into(),
+            grantee: Grantee::Email { email },
+            notify: false,
+        };
+        let (apps, oc) = (w.s.apps.clone(), oc.clone());
+        async move { apps.add_app_role_grant(&oc, app, req).await.unwrap() }
+    };
+    let bind = |user: UserId, session: Uuid| {
+        let identity = w.s.identity.clone();
+        tokio::spawn(async move { identity.bind_email_grants(user, session, true).await })
+    };
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+
+    let mut moves = login("moves");
+    moves.email_verified = true;
+    let person = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    give(person.email.clone()).await;
+    let share = crate::sharing::NewGrant {
+        grantee: Grantee::Email {
+            email: person.email.clone(),
+        },
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    w.s.sharing.share(&oc, app, share).await.unwrap();
+    let (session, _) = w.s.identity.create_session(person.id, None).await.unwrap();
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let waits = bind(person.id, session.id);
+    pause().await;
+    moves.email = Some("moved@example.test".into());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    assert!(!waits.is_finished());
+    drop(hold);
+    assert_eq!(waits.await.unwrap().unwrap(), 0);
+
+    let mut other = login("other");
+    other.email_verified = true;
+    let other = w.s.identity.upsert_from_login(&other).await.unwrap();
+    let grant = give(other.email.clone()).await.value.id;
+    let (session, _) = w.s.identity.create_session(other.id, None).await.unwrap();
+    let nodes = w.s.nodes.hold_writes().await;
+    assert!(nodes.is_some());
+    let waits = bind(other.id, session.id);
+    pause().await;
+    assert!(!waits.is_finished());
+    w.s.apps
+        .remove_app_role_grant(&oc, app, grant)
+        .await
+        .unwrap();
+    drop(nodes);
+    assert_eq!(waits.await.unwrap().unwrap(), 0);
+    assert_eq!(w.s.tenants.role_of(tid, other.id).await.unwrap(), None);
+}

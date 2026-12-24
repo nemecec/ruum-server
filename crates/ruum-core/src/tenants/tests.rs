@@ -3376,6 +3376,52 @@ mod email_grants {
         }
     }
 
+    /// Kimi's PEOPLE-R5-1 and R5-2: the address changes at the provider while a bind or a removal
+    /// waits for the limit lock. What waits then for the address is not the person's.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_an_address_that_changes_meanwhile_decides_nothing(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        for what in ["bind", "removal"] {
+            let address = format!("{what}-{}@example.test", Uuid::now_v7().simple());
+            let mut moves = login(&address);
+            let person = a.identity.upsert_from_login(&moves).await.unwrap().id;
+            let (_, token) = a
+                .tenants
+                .invite(&oc, "other@example.test".into(), MemberRole::Member, None)
+                .await
+                .unwrap();
+            a.tenants
+                .accept_invitation(&Actor::user(person), &token)
+                .await
+                .unwrap();
+            let grant = email_grant(&pool, &t, &address, "view").await;
+            let (session, _) = a.identity.create_session(person, None).await.unwrap();
+
+            let mut held = system(&pool).await;
+            hold::lock_for_count(&mut held, tid).await.unwrap();
+            let (identity, tenants, c) = (a.identity.clone(), a.tenants.clone(), oc.clone());
+            let waits = tokio::spawn(async move {
+                if what == "removal" {
+                    return tenants.remove_member(&c, person).await.map(|_| 0);
+                }
+                identity.bind_email_grants(person, session.id, true).await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(!waits.is_finished(), "{what}");
+            moves.email = Some(format!("new-{address}"));
+            a.identity.upsert_from_login(&moves).await.unwrap();
+            held.commit().await.unwrap();
+            assert_eq!(waits.await.unwrap().unwrap(), 0, "{what}");
+            assert_eq!(
+                grantee_kind(&pool, grant).await.as_deref(),
+                Some("email"),
+                "{what}"
+            );
+        }
+    }
+
     /// Kimi's PEOPLE-R4-2: grants to an address whose transactions begin before a removal and
     /// insert after it are new ones, so they count.
     #[sqlx::test(migrations = "../../migrations")]

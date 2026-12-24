@@ -435,6 +435,13 @@ pub trait TenantStore: Send + Sync {
         let _ = (tenant, email);
         Ok(None)
     }
+    /// Whether `user` holds the address `email` now: verified, and still theirs at the provider.
+    /// The in-memory binds ask under the limit lock; the Postgres stores read it in SQL. The
+    /// default says no, so nothing binds.
+    async fn holds_address(&self, user: UserId, email: &str) -> Result<bool> {
+        let _ = (user, email);
+        Ok(false)
+    }
     /// When `user` last left the tenant or was removed, if ever. What waited for their address
     /// before that never binds to them: the removal ends it, or could not know that the address
     /// is theirs (card PEOPLE; Kimi PEOPLE-R3-1). The default knows of no removal; the Postgres

@@ -290,6 +290,11 @@ impl TenantStore for MemoryTenantStore {
             .find(|u| st.address_of(*u).is_some_and(|e| same_email(&e, email))))
     }
 
+    async fn holds_address(&self, user: UserId, email: &str) -> Result<bool> {
+        let held = self.area.lock().address_of(user);
+        Ok(held.is_some_and(|e| same_email(&e, email)))
+    }
+
     async fn left_at(&self, tenant: TenantId, user: UserId) -> Result<Option<OffsetDateTime>> {
         Ok(self.area.lock().left_at.get(&(tenant, user)).copied())
     }

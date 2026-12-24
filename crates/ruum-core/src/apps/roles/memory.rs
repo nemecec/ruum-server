@@ -10,6 +10,10 @@ use std::sync::Mutex;
 pub struct MemoryRoleStore {
     journal: Option<Arc<MemoryJournal>>,
     rows: Mutex<BTreeMap<(TenantId, Uuid), RoleGrant>>,
+    /// Held across each whole change (rows, tuples, journal), so a bind never brings back a grant
+    /// that was removed meanwhile (Kimi PEOPLE-R5-3). Taken after the limit lock and
+    /// `NodeStore::hold_writes`.
+    changes: tokio::sync::Mutex<()>,
     stores: std::sync::OnceLock<(
         Arc<dyn crate::tenants::TenantStore>,
         Arc<dyn crate::nodes::NodeStore>,
@@ -21,6 +25,7 @@ impl MemoryRoleStore {
         Self {
             journal,
             rows: Mutex::new(BTreeMap::new()),
+            changes: tokio::sync::Mutex::new(()),
             stores: std::sync::OnceLock::new(),
         }
     }
@@ -90,6 +95,7 @@ impl RoleStore for MemoryRoleStore {
         authz: &dyn Authz,
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
+        let _change = self.changes.lock().await;
         let grantee = grant.stored_grantee();
         let row = RoleGrant {
             tenant_id: ctx.tenant,
@@ -181,6 +187,7 @@ impl RoleStore for MemoryRoleStore {
         app: NodeId,
         id: Uuid,
     ) -> Result<Option<Written<RoleGrant>>> {
+        let _change = self.changes.lock().await;
         let Some(row) = self.get(ctx.tenant, app, id).await? else {
             return Ok(None);
         };
@@ -266,6 +273,15 @@ impl RoleStore for MemoryRoleStore {
         email: &str,
         user: UserId,
     ) -> Result<BoundRoleGrants> {
+        // The apps and the grants stay as they are until the tuples are written.
+        let (left, _writes) = match self.stores.get() {
+            Some((tenants, nodes)) => (
+                tenants.left_at(ctx.tenant, user).await?,
+                nodes.hold_writes().await,
+            ),
+            None => (None, None),
+        };
+        let _change = self.changes.lock().await;
         let mut email_grants: Vec<RoleGrant> = self
             .rows()
             .values()
@@ -278,14 +294,6 @@ impl RoleStore for MemoryRoleStore {
             .collect();
         email_grants.sort_by_key(|g| g.id);
         let mut bound = BoundRoleGrants::default();
-        // The apps stay as they are until the tuples are written.
-        let (left, _writes) = match self.stores.get() {
-            Some((tenants, nodes)) => (
-                tenants.left_at(ctx.tenant, user).await?,
-                nodes.hold_writes().await,
-            ),
-            None => (None, None),
-        };
         for g in email_grants {
             // A grant on an app in the trash waits for the restore, and one of before the
             // person's last removal never binds to them (as in the Postgres store).
@@ -325,6 +333,7 @@ impl RoleStore for MemoryRoleStore {
     }
 
     async fn remove_email(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _change = self.changes.lock().await;
         let gone: Vec<RoleGrant> = self
             .rows()
             .values()
@@ -343,6 +352,7 @@ impl RoleStore for MemoryRoleStore {
     }
 
     async fn remove_user(&self, ctx: &Context, authz: &dyn Authz, user: UserId) -> Result<usize> {
+        let _change = self.changes.lock().await;
         let me = Grantee::User { id: user };
         let gone: Vec<RoleGrant> = self
             .rows()
@@ -372,6 +382,7 @@ impl RoleStore for MemoryRoleStore {
         app: NodeId,
         also: Vec<RelationshipUpdate>,
     ) -> Result<usize> {
+        let _change = self.changes.lock().await;
         let gone: Vec<RoleGrant> = self
             .rows()
             .values()
