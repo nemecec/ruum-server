@@ -242,7 +242,7 @@ impl Services {
         let agents: Arc<dyn AgentStore> = Arc::new(MemoryAgentStore::new(area.clone()));
         let (providers, databases) = build_databases(
             nodes.clone(),
-            authz.clone(),
+            (authz.clone(), Arc::new(NoFreshness)),
             tenants.clone(),
             agents.clone(),
             &parts,

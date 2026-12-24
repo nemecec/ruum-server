@@ -338,6 +338,7 @@ pub async fn access_now(
     needed: Role,
     public_url: &str,
 ) -> Result<AgentAccess> {
+    svc.fresh_rights(ctx.tenant).await?;
     let d = svc.deps();
     let id = crate::ids::AgentId(ctx.actor.actor.id.0);
     let same = d.agents.peek(ctx.tenant, id).await?.is_some_and(|a| {

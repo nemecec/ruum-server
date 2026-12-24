@@ -1696,6 +1696,7 @@ impl DatabaseService {
         node: NodeId,
         approval: Uuid,
     ) -> Result<()> {
+        self.fresh_rights(tenant).await?;
         let d = self.deps();
         let Some(a) = d.approvals.get(tenant, node, approval).await? else {
             return Ok(());

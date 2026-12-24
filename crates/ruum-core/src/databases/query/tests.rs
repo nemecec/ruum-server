@@ -1754,6 +1754,43 @@ async fn agent_statement_approvals_follow_every_rule() {
     assert!(plants.columns.iter().any(|c| c.name == "height"));
 }
 
+/// Integration of run 48: the last checks of an approved statement read the rights as they are
+/// after the wait, not as they were when the request came. Another server can apply the end of a
+/// right during the wait; SpiceDB answers for the floor of the request, so both checks raise it.
+#[tokio::test]
+async fn the_checks_after_the_wait_read_the_newest_rights() {
+    use crate::authz::with_request_freshness;
+    use crate::authz::{ConsistencyToken, Freshness, raise_request_floor, request_floor};
+
+    struct AfterTheWait;
+    #[async_trait::async_trait]
+    impl Freshness for AfterTheWait {
+        async fn tenant_token(&self, _: TenantId) -> Result<Option<ConsistencyToken>> {
+            Ok(Some(ConsistencyToken("after the wait".into())))
+        }
+    }
+    let q = setup().await;
+    let bot = agent(&q.w, q.w.bob, Role::Edit).await;
+    let mut deps = q.w.s.databases.deps().clone();
+    deps.freshness = Arc::new(AfterTheWait);
+    let svc = DatabaseService::new(deps);
+    let row = svc.deps().store.get(bot.tenant, q.db).await.unwrap();
+    let row = row.expect("the database is ready");
+    let start = || raise_request_floor(&ConsistencyToken("start".into()));
+    let floor = || request_floor().map(|t| t.0);
+    with_request_freshness(async {
+        start();
+        let _ = agent_statements::access_now(&svc, &bot, &row, Role::Edit, "").await;
+        assert_eq!(floor().as_deref(), Some("after the wait"), "the agent");
+        start();
+        svc.require_approver(bot.tenant, q.db, Uuid::now_v7())
+            .await
+            .unwrap();
+        assert_eq!(floor().as_deref(), Some("after the wait"), "the approver");
+    })
+    .await;
+}
+
 /// Card A2W: what holds between the person's decision and the run. Every right is checked again
 /// when the statement runs, the decision is about the tables as they were, and an approval whose
 /// run fails is used up, logged and explained.

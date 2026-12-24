@@ -1869,6 +1869,8 @@ impl DatabaseStore for PgDatabaseStore {
 pub struct DatabaseDeps {
     pub nodes: Arc<dyn NodeStore>,
     pub authz: Arc<dyn Authz>,
+    /// The newest relationship write of a tenant, read again after a wait ([`DatabaseService::fresh_rights`]).
+    pub freshness: Arc<dyn crate::authz::Freshness>,
     pub tenants: Arc<dyn TenantStore>,
     /// For the live scope of an agent whose approved request runs (card A2W).
     pub agents: Arc<dyn crate::agents::AgentStore>,
@@ -1971,6 +1973,13 @@ impl DatabaseService {
     /// ([`Self::end_outdated_roles`]; `AppService::set_database_bindings` calls it).
     pub(crate) fn set_app_roles(&self, roles: Arc<app_roles::AppRoles>) {
         *self.app_roles.write().unwrap_or_else(|e| e.into_inner()) = Some(roles);
+    }
+
+    /// The checks from here on see every relationship write of the tenant up to now, also the ones
+    /// that another server applied while this request waited (the floor of a request is the state
+    /// at its start, decision 0002-4). An error of the lookup fails the request.
+    pub(crate) async fn fresh_rights(&self, tenant: TenantId) -> Result<()> {
+        crate::authz::load_request_floor(&*self.deps.freshness, tenant).await
     }
 
     pub fn deps(&self) -> &DatabaseDeps {
@@ -2455,7 +2464,7 @@ pub fn throwaway_kek() -> Arc<dyn crate::privacy::keys::KeyWrapper> {
 /// typed-node hooks of the registry to `nodes` (card P-3; only the first call counts).
 pub fn build(
     nodes: Arc<dyn NodeStore>,
-    authz: Arc<dyn Authz>,
+    (authz, freshness): (Arc<dyn Authz>, Arc<dyn crate::authz::Freshness>),
     tenants: Arc<dyn TenantStore>,
     agents: Arc<dyn crate::agents::AgentStore>,
     parts: &DatabaseParts,
@@ -2496,6 +2505,7 @@ pub fn build(
     let service = DatabaseService::new(DatabaseDeps {
         nodes,
         authz,
+        freshness,
         tenants,
         agents,
         store: parts.store.clone(),
@@ -2523,7 +2533,7 @@ pub fn build(
 pub fn install(services: &mut crate::Services, parts: DatabaseParts) -> Result<()> {
     let (registry, service) = build(
         services.nodes.clone(),
-        services.authz.clone(),
+        (services.authz.clone(), services.freshness.clone()),
         services.tenants.clone(),
         services.agents.clone(),
         &parts,
