@@ -1848,11 +1848,7 @@ async fn a_guest_owning_a_member_link_source_gets_default_role_with_wildcard() {
                 "collection",
                 SubjectRef::object(ObjectRef::node(owned)),
             ),
-            touch(
-                ObjectRef::node(owned),
-                "owner",
-                SubjectRef::user(w.guest),
-            ),
+            touch(ObjectRef::node(owned), "owner", SubjectRef::user(w.guest)),
         ])
         .await
         .unwrap();
@@ -1888,7 +1884,11 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
     let mut unverified_login = login("unverified");
     unverified_login.email = Some(unverified_email.clone());
     unverified_login.email_verified = false;
-    let unverified = w.s.identity.upsert_from_login(&unverified_login).await.unwrap();
+    let unverified =
+        w.s.identity
+            .upsert_from_login(&unverified_login)
+            .await
+            .unwrap();
     assert_eq!(
         w.s.tenants.role_of(w.team.id, unverified.id).await.unwrap(),
         None,
@@ -1899,22 +1899,21 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
 
     // 2. First sign-in with a verified email binds automatically, with no node share at all.
     let first_email = format!("first-{}@example.test", Uuid::now_v7().simple());
-    let grant = w
-        .s
-        .apps
-        .add_app_role_grant(
-            &m,
-            w.app,
-            AddRoleGrant {
-                role: "approver".into(),
-                grantee: Grantee::Email {
-                    email: first_email.to_uppercase(),
+    let grant =
+        w.s.apps
+            .add_app_role_grant(
+                &m,
+                w.app,
+                AddRoleGrant {
+                    role: "approver".into(),
+                    grantee: Grantee::Email {
+                        email: first_email.to_uppercase(),
+                    },
+                    notify: false,
                 },
-                notify: false,
-            },
-        )
-        .await
-        .unwrap();
+            )
+            .await
+            .unwrap();
     let mut first_login = login("first");
     first_login.email = Some(first_email.clone());
     first_login.email_verified = true;
@@ -1925,22 +1924,21 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
     );
     assert_eq!(w.roles_of(Some(newcomer.id)).await, ["approver"]);
     assert!(uses(&w, newcomer.id).await);
-    let audit = w
-        .s
-        .audit
-        .list(
-            &w.c(w.owner),
-            crate::audit::AuditQuery {
-                page: PageRequest {
-                    cursor: None,
-                    limit: Some(100),
+    let audit =
+        w.s.audit
+            .list(
+                &w.c(w.owner),
+                crate::audit::AuditQuery {
+                    page: PageRequest {
+                        cursor: None,
+                        limit: Some(100),
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .items;
+            )
+            .await
+            .unwrap()
+            .items;
     let target_id = newcomer.id.to_string();
     let added = audit
         .iter()
@@ -1960,13 +1958,16 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
     assert_eq!(bound_audit.data["app_role_grants_bound"], 1);
 
     // 3. An existing verified user given an email app role grant binds on web-session check.
-    let existing = w.s.identity.upsert_from_login(&login("existing")).await.unwrap();
-    let (session, _) = w
-        .s
-        .identity
-        .create_session(existing.id, None)
-        .await
-        .unwrap();
+    let existing =
+        w.s.identity
+            .upsert_from_login(&login("existing"))
+            .await
+            .unwrap();
+    let (session, _) =
+        w.s.identity
+            .create_session(existing.id, None)
+            .await
+            .unwrap();
     w.s.apps
         .add_app_role_grant(
             &m,
@@ -1996,7 +1997,11 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
     assert_eq!(w.roles_of(Some(existing.id)).await, ["approver"]);
 
     // 4. Accepting an invitation also binds pending email app role grants for that email.
-    let invited_user = w.s.identity.upsert_from_login(&login("invited")).await.unwrap();
+    let invited_user =
+        w.s.identity
+            .upsert_from_login(&login("invited"))
+            .await
+            .unwrap();
     w.s.apps
         .add_app_role_grant(
             &m,
@@ -2011,17 +2016,16 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
         )
         .await
         .unwrap();
-    let (_, inv_token) = w
-        .s
-        .tenants
-        .invite(
-            &w.c(w.owner),
-            invited_user.email.clone(),
-            MemberRole::Member,
-            None,
-        )
-        .await
-        .unwrap();
+    let (_, inv_token) =
+        w.s.tenants
+            .invite(
+                &w.c(w.owner),
+                invited_user.email.clone(),
+                MemberRole::Member,
+                None,
+            )
+            .await
+            .unwrap();
     w.s.tenants
         .accept_invitation(&Actor::user(invited_user.id), &inv_token)
         .await
@@ -2058,7 +2062,11 @@ async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
     let mut blocked_login = login("blocked");
     blocked_login.email = Some(blocked_email);
     blocked_login.email_verified = true;
-    let blocked = w.s.identity.upsert_from_login(&blocked_login).await.unwrap();
+    let blocked =
+        w.s.identity
+            .upsert_from_login(&blocked_login)
+            .await
+            .unwrap();
     assert_eq!(
         w.s.tenants.role_of(w.team.id, blocked.id).await.unwrap(),
         None
@@ -2149,34 +2157,129 @@ async fn memory_grants_race_with_remove_member() {
     assert!(!uses(&w, target).await);
     assert!(
         !w.s.authz
-            .check(&SubjectRef::user(target), "view", &ObjectRef::node(app), None)
+            .check(
+                &SubjectRef::user(target),
+                "view",
+                &ObjectRef::node(app),
+                None
+            )
             .await
             .unwrap()
     );
-    let left_roles = w
-        .s
-        .apps
-        .list_app_role_grants(&w.c(owner), app, None, PageRequest::default())
-        .await
-        .unwrap()
-        .items;
+    let left_roles =
+        w.s.apps
+            .list_app_role_grants(&w.c(owner), app, None, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
     assert!(
         !left_roles
             .iter()
             .any(|g| g.grantee == Grantee::User { id: target }),
         "removed member has no app role grant"
     );
-    let left_grants = w
-        .s
-        .sharing
-        .list_grants(&w.c(owner), app, PageRequest::default())
-        .await
-        .unwrap()
-        .items;
+    let left_grants =
+        w.s.sharing
+            .list_grants(&w.c(owner), app, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
     assert!(
         !left_grants
             .iter()
             .any(|g| g.grantee == Grantee::User { id: target }),
         "removed member has no node grant"
     );
+}
+
+/// Card PEOPLE, rules 1 and 5 (in memory): a removal ends what waits for the person's verified
+/// address, and only the same address, verified now, binds.
+#[tokio::test]
+async fn a_removal_ends_what_waits_and_only_the_same_address_binds() {
+    let w = world().await;
+    let oc = w.c(w.owner);
+    let give = |email: &str| {
+        let req = AddRoleGrant {
+            role: "approver".into(),
+            grantee: Grantee::Email {
+                email: email.to_string(),
+            },
+            notify: false,
+        };
+        let (apps, oc, app) = (w.s.apps.clone(), oc.clone(), w.app);
+        async move { apps.add_app_role_grant(&oc, app, req).await.unwrap() }
+    };
+    let share = |email: &str| {
+        let req = crate::sharing::NewGrant {
+            grantee: Grantee::Email {
+                email: email.to_string(),
+            },
+            role: Role::View,
+            notify: false,
+            message: None,
+        };
+        let (sharing, oc, app) = (w.s.sharing.clone(), oc.clone(), w.app);
+        async move { sharing.share(&oc, app, req).await.unwrap() }
+    };
+    let waiting = || async {
+        let roles =
+            w.s.apps
+                .list_app_role_grants(&oc, w.app, None, PageRequest::default())
+                .await
+                .unwrap()
+                .items;
+        roles
+            .into_iter()
+            .filter(|g| matches!(g.grantee, Grantee::Email { .. }))
+            .count()
+    };
+
+    // The rights came while the person was outside; they join by an invitation to another
+    // address, so the rights still wait.
+    let gone =
+        w.s.identity
+            .upsert_from_login(&login("gone"))
+            .await
+            .unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite(&oc, "other@example.test".into(), MemberRole::Member, None)
+            .await
+            .unwrap();
+    give(&gone.email).await;
+    share(&gone.email).await;
+    w.s.tenants
+        .accept_invitation(&Actor::user(gone.id), &token)
+        .await
+        .unwrap();
+    assert_eq!(waiting().await, 1);
+    w.s.tenants.remove_member(&oc, gone.id).await.unwrap();
+    assert_eq!(waiting().await, 0);
+    let (session, _) = w.s.identity.create_session(gone.id, None).await.unwrap();
+    let bind = || w.s.identity.bind_email_grants(gone.id, session.id, true);
+    assert_eq!(bind().await.unwrap(), 0);
+    assert_eq!(w.s.tenants.role_of(w.team.id, gone.id).await.unwrap(), None);
+    give(&gone.email).await;
+    assert_eq!(bind().await.unwrap(), 1, "a new grant counts");
+
+    // A look-alike (the Kelvin sign), and a person whose address at the provider changed.
+    let kate = format!("kate-{}@example.test", Uuid::now_v7().simple());
+    give(&kate).await;
+    let mut alike = login("alike");
+    alike.email = Some(kate.replacen('k', "\u{212a}", 1));
+    alike.email_verified = true;
+    let alike = w.s.identity.upsert_from_login(&alike).await.unwrap();
+    let mut moves = login("mover");
+    moves.email_verified = true;
+    let mover = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    moves.email = Some(kate.clone());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    give(&mover.email).await;
+    for u in [alike.id, mover.id] {
+        let (session, _) = w.s.identity.create_session(u, None).await.unwrap();
+        let bound = w.s.identity.bind_email_grants(u, session.id, true).await;
+        assert_eq!(bound.unwrap(), 0);
+        assert_eq!(w.s.tenants.role_of(w.team.id, u).await.unwrap(), None);
+    }
+    assert_eq!(waiting().await, 2);
 }

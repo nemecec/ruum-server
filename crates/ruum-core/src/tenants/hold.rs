@@ -47,6 +47,34 @@
 //! short work under the hold: counts and row writes, never a call to an object store or a
 //! runtime (the plan change reads the bytes of static sites before it takes the hold).
 //!
+//! # The lock order of people and rights (Postgres)
+//!
+//! Who is in a space and what they may do are in several tables, and many operations lock some of
+//! them: `removeMember`, `updateMember`, `acceptInvitation`, `addGrant`, `addAppRoleGrant`, the
+//! consent for an agent, the bind at a sign-in, the trash and a purge. Each takes the locks that it
+//! needs in this order (card PEOPLE):
+//!
+//! 1. the limit lock of the tenant ([`lock_for_count`]);
+//! 2. the invitation;
+//! 3. the publication lock and the tree lock (`crate::publication`, "Lock order");
+//! 4. nodes;
+//! 5. the membership;
+//! 6. `grants` (with `share_index`), then `app_role_grants`;
+//! 7. `share_links`;
+//! 8. `agents`, then `agent_oauth_grants`;
+//! 9. the journal counter of the tenant, which `journal::postgres::append` holds until the commit.
+//!
+//! Three rules follow. **No row lock after the first journal entry**: lock or change every row
+//! first, then write the entries. Several rows of one table: lock them `order by id`. And a right
+//! for a person is given with the membership row locked `for share`, or under the limit lock, so a
+//! removal sees the right and ends it, or the right sees the removal.
+//!
+//! Two exceptions, neither of which can be part of a cycle. `acceptInvitation` writes the
+//! membership before it locks nodes: it locks them `for share`, and nobody who holds a node
+//! exclusively (the trash, a purge) waits for a membership. `removeMember` ends the invitations
+//! that the person made last of all rows: it holds the limit lock, and so does each accept.
+//! A new membership that a bind inserts after its entries is safe for the same reason.
+//!
 //! # The grace period of versions
 //!
 //! A plan change that lowers `version_days` or `version_count` keeps the old limits for

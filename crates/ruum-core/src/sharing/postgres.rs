@@ -16,6 +16,7 @@ use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::authz::{self, Authz, Permission, RelationshipUpdate, outbox, tuples};
 use crate::error::{Error, ErrorCode};
+use crate::identity::email_is;
 use crate::ids::PrincipalId;
 use crate::journal::{ChangeInfo, EventType, NewEntry};
 use crate::nodes::NodeStore;
@@ -202,7 +203,8 @@ async fn member_role(
 
 /// Like [`member_role`], locking the membership row `for share` until the commit so a concurrent
 /// `removeMember` either finishes before this check or waits until after the grant is inserted
-/// and deletes it (backlog S-53).
+/// and deletes it (backlog S-53). The caller holds the node already (`tenants::hold`, "The lock
+/// order of people and rights").
 async fn lock_member_role(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -612,11 +614,12 @@ impl SharingStore for PgSharingStore {
             Grantee::Email { email } if is_inside(caller_role) => {
                 // (a) A caller who may list the members gets a user grant for the verified
                 // email of a person of the tenant; the answer tells them nothing new.
-                let person: Option<uuid::Uuid> = sqlx::query_scalar(
+                let person: Option<uuid::Uuid> = sqlx::query_scalar(concat!(
                     "select m.user_id from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND u.email_verified and u.deleted_at is null \
-                     and lower(u.email) = lower($2) limit 1",
-                )
+                     where m.tenant_id = $1 AND u.email_verified and u.deleted_at is null and ",
+                    email_is!("u.email", "$2"),
+                    " limit 1"
+                ))
                 .bind(ctx.tenant.0)
                 .bind(&email)
                 .fetch_optional(&mut *tx)
@@ -657,11 +660,12 @@ impl SharingStore for PgSharingStore {
                 }
             }
             Grantee::Email { email } => {
-                let inside: bool = sqlx::query_scalar(
+                let inside: bool = sqlx::query_scalar(concat!(
                     "select exists (select 1 from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND m.role <> 'guest' and u.email_verified \
-                     and lower(u.email) = lower($2))",
-                )
+                     where m.tenant_id = $1 AND m.role <> 'guest' and u.email_verified and ",
+                    email_is!("u.email", "$2"),
+                    ")"
+                ))
                 .bind(ctx.tenant.0)
                 .bind(email)
                 .fetch_one(&mut *tx)

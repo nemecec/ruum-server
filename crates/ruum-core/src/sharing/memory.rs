@@ -249,7 +249,7 @@ impl MemorySharingStore {
             let mut bound = Vec::new();
             for g in st.grants.iter_mut().filter(|g| g.tenant == tenant) {
                 if let Grantee::Email { email: e } = &g.grant.grantee
-                    && e.eq_ignore_ascii_case(email)
+                    && crate::identity::same_email(e, email)
                     && !taken.contains(&g.grant.node_id)
                 {
                     g.grant.grantee = Grantee::User { id: user };
@@ -921,6 +921,32 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
         Ok(())
     }
 
+    async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let gone: Vec<Grant> = {
+            let mut st = self.state();
+            let (gone, stay) = std::mem::take(&mut st.grants).into_iter().partition(|g| {
+                g.tenant == ctx.tenant
+                    && matches!(&g.grant.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            });
+            st.grants = stay;
+            let gone: Vec<_> = gone;
+            gone.into_iter().map(|g| g.grant).collect()
+        };
+        for g in &gone {
+            self.journal.append(
+                ctx,
+                NewEntry {
+                    node_id: Some(g.node_id),
+                    revision: None,
+                    event: EventType::GrantRemoved,
+                    data: json!({ "grant_id": g.id, "grantee": g.grantee, "role": g.role }),
+                },
+            )?;
+        }
+        Ok(gone.len())
+    }
+
     async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
         self.bind_email_grants(ctx.tenant, email, user).await?;
         Ok(())
@@ -934,7 +960,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
             .state()
             .grants
             .iter()
-            .filter(|g| matches!(&g.grant.grantee, Grantee::Email { email: e } if e.eq_ignore_ascii_case(email)))
+            .filter(|g| matches!(&g.grant.grantee, Grantee::Email { email: e } if crate::identity::same_email(e, email)))
             .map(|g| g.tenant)
             .collect();
         tenants.sort();
@@ -972,11 +998,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
                     .await?;
             }
             self.tenants
-                .record_email_grants_bound(
-                    t,
-                    user,
-                    json!({ "email_grants_bound": bound.len() }),
-                )
+                .record_email_grants_bound(t, user, json!({ "email_grants_bound": bound.len() }))
                 .await?;
             total += bound.len();
         }

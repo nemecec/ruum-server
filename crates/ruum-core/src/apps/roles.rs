@@ -27,8 +27,9 @@
 //!   before the provider deletes the app rows.
 //! - `removeMember` (a member or guest who leaves or is removed) deletes the user's grant rows
 //!   and their `holder` tuples in the same operation (backlog S-43): the Postgres tenant store
-//!   in its transaction through the outbox ([`postgres::remove_user_grants`]), the in-memory
-//!   one through [`RoleMemberCleanup`]. Email and `tenant_members` grants stay.
+//!   in its transaction through the outbox ([`postgres::delete_grants_of`]), the in-memory
+//!   one through [`RoleMemberCleanup`]. The grants that wait for the person's verified address
+//!   go too (card PEOPLE); other email grants and `tenant_members` grants stay.
 //!
 //! # Who may change grants
 //!
@@ -404,7 +405,7 @@ impl RolePurge {
 /// grants bind in every tenant where the person is a member or where `allow_guests` is true
 /// (making them a guest with `member.added` and `email_grants.bound` audit entries). The
 /// Postgres tenant store does the same in its own transactions
-/// ([`postgres::remove_user_grants`], [`postgres::bind_email_grants`]).
+/// ([`postgres::delete_grants_of`], [`postgres::bind_email_grants`]).
 pub struct RoleMemberCleanup {
     authz: Arc<dyn Authz>,
     roles: Arc<dyn RoleStore>,
@@ -432,6 +433,10 @@ impl crate::tenants::MemberCleanup for RoleMemberCleanup {
             .remove_user(ctx, self.authz.as_ref(), user)
             .await
             .map(|_| ())
+    }
+
+    async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        self.roles.remove_email(ctx, email).await
     }
 
     async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
@@ -569,12 +574,12 @@ pub struct NewRoleGrant {
 }
 
 impl NewRoleGrant {
-    /// The grantee as the stores keep it: an email in lower case, so the unique index of the
+    /// The grantee as the stores keep it: an email in its normal form, so the unique index of the
     /// table compares emails without case in both stores.
     pub fn stored_grantee(&self) -> Grantee {
         match &self.grantee {
             Grantee::Email { email } => Grantee::Email {
-                email: email.trim().to_lowercase(),
+                email: crate::identity::normal_email(email),
             },
             other => other.clone(),
         }
@@ -586,7 +591,7 @@ pub fn event_data(g: &RoleGrant) -> Value {
     let grantee = match &g.grantee {
         Grantee::User { id } => serde_json::json!({ "type": "user", "id": id }),
         Grantee::Email { email } => {
-            serde_json::json!({ "type": "email", "email": email.to_lowercase() })
+            serde_json::json!({ "type": "email", "email": crate::identity::normal_email(email) })
         }
         Grantee::TenantMembers => serde_json::json!({ "type": "tenant_members" }),
     };
@@ -706,6 +711,15 @@ pub trait RoleStore: Send + Sync {
     ) -> Result<BoundRoleGrants> {
         let _ = self.bind_email(ctx, authz, email, user).await?;
         Ok(BoundRoleGrants::default())
+    }
+
+    /// Deletes the grants in `ctx.tenant` that wait for `email`, the verified address of a removed
+    /// member, with an `app.role_revoked` entry each (card PEOPLE). For the in-memory hook only:
+    /// the Postgres tenant store deletes the same rows in its own transaction
+    /// ([`postgres::delete_grants_of`]). Returns how many.
+    async fn remove_email(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _ = (ctx, email);
+        Ok(0)
     }
 
     /// Deletes every user grant of `user` in `ctx.tenant` (the app role part of `removeMember`,

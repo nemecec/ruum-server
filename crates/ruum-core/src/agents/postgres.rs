@@ -1035,23 +1035,24 @@ impl OAuthServer for PgOAuthServer {
         }
         let (agent, mut outbox) = match (consent.agent_id, consent.new_agent) {
             (Some(id), _) => {
-                // Take the tenant's limit lock and lock the membership and agent rows `for share`
-                // in the same order as `removeMember` (`tenants`, `memberships`, `agents`,
-                // `agent_oauth_grants`) so a concurrent removal either finishes first or waits
-                // and ends the new grant too (card PEOPLE, AUTHZ-3 / AUTH-4).
+                // The limit lock, then the membership and the agent again: a removal of this
+                // person is finished and seen here, or it waits and ends the new grant too (card
+                // PEOPLE, AUTH-4). The agent before its grants, and no disable between the check
+                // and the grant (`tenants::hold`, "The lock order of people and rights").
                 crate::tenants::hold::lock_for_count(&mut tx, tenant).await?;
-                let still_member: Option<i32> = sqlx::query_scalar(
-                    "select 1 from memberships where tenant_id = $1 and user_id = $2 for share",
+                let still_member: bool = sqlx::query_scalar(
+                    "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
                 )
                 .bind(tenant)
                 .bind(user)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-                if still_member.is_none() {
+                if !still_member {
                     return Err(Error::not_found("tenant"));
                 }
                 let row = sqlx::query(crate::sql!(
-                    "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2 for share"
+                    "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2 \
+                     for no key update"
                 ))
                 .bind(tenant)
                 .bind(id)

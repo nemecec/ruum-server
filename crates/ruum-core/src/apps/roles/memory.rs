@@ -218,7 +218,7 @@ impl RoleStore for MemoryRoleStore {
             .rows()
             .values()
             .filter(|g| {
-                matches!(&g.grantee, Grantee::Email { email: e } if e.eq_ignore_ascii_case(email))
+                matches!(&g.grantee, Grantee::Email { email: e } if crate::identity::same_email(e, email))
             })
             .map(|g| g.tenant_id)
             .collect();
@@ -234,7 +234,10 @@ impl RoleStore for MemoryRoleStore {
         email: &str,
         user: UserId,
     ) -> Result<usize> {
-        Ok(self.bind_email_details(ctx, authz, email, user).await?.count())
+        Ok(self
+            .bind_email_details(ctx, authz, email, user)
+            .await?
+            .count())
     }
 
     async fn bind_email_details(
@@ -250,7 +253,7 @@ impl RoleStore for MemoryRoleStore {
             .filter(|g| {
                 g.tenant_id == ctx.tenant
                     && matches!(&g.grantee, Grantee::Email { email: e }
-                        if e.to_lowercase() == email.to_lowercase())
+                        if crate::identity::same_email(e, email))
             })
             .cloned()
             .collect();
@@ -282,6 +285,24 @@ impl RoleStore for MemoryRoleStore {
             }
         }
         Ok(bound)
+    }
+
+    async fn remove_email(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let gone: Vec<RoleGrant> = self
+            .rows()
+            .values()
+            .filter(|g| {
+                g.tenant_id == ctx.tenant
+                    && matches!(&g.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            })
+            .cloned()
+            .collect();
+        for g in &gone {
+            self.change(ctx, g.app_id, EventType::AppRoleRevoked, event_data(g))?;
+            self.rows().remove(&(ctx.tenant, g.id));
+        }
+        Ok(gone.len())
     }
 
     async fn remove_user(&self, ctx: &Context, authz: &dyn Authz, user: UserId) -> Result<usize> {

@@ -600,6 +600,38 @@ pub(crate) fn address_moved(stored: Option<&str>, email: &str) -> bool {
     !stored.is_some_and(|s| s.eq_ignore_ascii_case(email))
 }
 
+/// The normal form of an address: trimmed, with the letters A to Z in lower case and every other
+/// character as it is. Unicode case rules would make two addresses one: they map the Kelvin sign
+/// to `k`, for example. Rights that wait for an address are stored in this form.
+pub fn normal_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+/// Whether two addresses are the same one ([`normal_email`]). In SQL: [`email_is`].
+pub fn same_email(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// [`same_email`] in SQL, for the column `$col` and the parameter `$param` (trimmed by the
+/// caller). The first half uses the indexes on `lower(..)`. `lower` follows Unicode in the
+/// databases' collation, so the second half compares with the letters A to Z only.
+macro_rules! email_is {
+    ($col:literal, $param:literal) => {
+        concat!(
+            "(lower(",
+            $col,
+            ") = lower(",
+            $param,
+            ") and lower(",
+            $col,
+            " collate \"C\") = lower(",
+            $param,
+            " collate \"C\"))"
+        )
+    };
+}
+pub(crate) use email_is;
+
 /// A web session checks for email grants to bind at most once in this many seconds
 /// ([`IdentityStore::bind_email_grants`] without `force`).
 pub const BIND_CHECK_SECONDS: i64 = 60;

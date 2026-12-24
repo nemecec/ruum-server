@@ -302,6 +302,12 @@ pub const INVITATION_PREFIX: &str = "ruum_inv_";
 #[async_trait]
 pub trait MemberCleanup: Send + Sync {
     async fn member_removed(&self, ctx: &Context, user: UserId) -> Result<()>;
+    /// The grants that wait for `email`, the verified address of a member who is removed, end too
+    /// (card PEOPLE). Returns how many.
+    async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _ = (ctx, email);
+        Ok(0)
+    }
     async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
         let _ = (ctx, email, user);
         Ok(())

@@ -2359,7 +2359,14 @@ pub(crate) mod tests {
         let (app, oidc, _state) = app();
         let (cookie, csrf, _user, home) = signed_in(&app, &oidc, "sluggy@example.test").await;
 
-        let list = call(&app, Method::GET, "/v1/tenants", &[("cookie", &cookie)], None).await;
+        let list = call(
+            &app,
+            Method::GET,
+            "/v1/tenants",
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
         assert_eq!(list.status, StatusCode::OK);
         let before = list.body["items"][0]["tenant"].clone();
         assert_eq!(
@@ -2373,7 +2380,7 @@ pub(crate) mod tests {
             &app,
             Method::PATCH,
             &format!("/v1/tenants/{home}"),
-            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+            &[("cookie", &cookie), ("ruum-csrf", &csrf)],
             Some(json!({ "app_slug": "sluggy-apps" })),
         )
         .await;
@@ -2388,7 +2395,14 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(one.status, StatusCode::OK);
-        let list = call(&app, Method::GET, "/v1/tenants", &[("cookie", &cookie)], None).await;
+        let list = call(
+            &app,
+            Method::GET,
+            "/v1/tenants",
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
         assert_eq!(list.status, StatusCode::OK);
         let listed = list.body["items"]
             .as_array()

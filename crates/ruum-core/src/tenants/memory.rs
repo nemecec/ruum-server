@@ -11,7 +11,7 @@ use crate::actor::{PrincipalKind, require_user_actor};
 use crate::agents::DisabledReason;
 use crate::error::{Error, ErrorCode};
 use crate::identity::memory::{InvitationRow, MembershipRow, MemoryArea, page_of};
-use crate::identity::{check_email, check_name, secret};
+use crate::identity::{check_email, check_name, same_email, secret};
 use crate::ids::AgentId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -276,9 +276,10 @@ impl TenantStore for MemoryTenantStore {
         Ok(st.memberships.iter().any(|((t, u), m)| {
             *t == tenant
                 && m.role != MemberRole::Guest
-                && st.users.get(u).is_some_and(|r| {
-                    r.user.email_verified && r.user.email.eq_ignore_ascii_case(email)
-                })
+                && st
+                    .users
+                    .get(u)
+                    .is_some_and(|r| r.user.email_verified && same_email(&r.user.email, email))
         }))
     }
 
@@ -290,9 +291,9 @@ impl TenantStore for MemoryTenantStore {
             .filter(|(t, _)| *t == tenant)
             .map(|(_, u)| *u)
             .find(|u| {
-                st.users.get(u).is_some_and(|r| {
-                    r.user.email_verified && r.user.email.eq_ignore_ascii_case(email.trim())
-                })
+                st.users
+                    .get(u)
+                    .is_some_and(|r| r.user.email_verified && same_email(&r.user.email, email))
             }))
     }
 
@@ -562,6 +563,23 @@ impl TenantStore for MemoryTenantStore {
         if let Some(cleanup) = cleanup {
             cleanup.member_removed(ctx, user).await?;
         }
+        // And what waits for the person's verified address, or a later sign-in lets them in
+        // again as a guest (card PEOPLE).
+        let address = {
+            let st = self.area.lock();
+            let r = st.users.get(&user).filter(|r| r.user.email_verified);
+            r.map(|r| r.user.email.clone())
+                .filter(|e| !e.trim().is_empty())
+        };
+        let (mut waiting_grants, mut waiting_roles) = (0, 0);
+        if let Some(email) = &address {
+            if let Some(c) = self.area.cleanup_hook() {
+                waiting_grants = c.end_waiting_grants(ctx, email).await?;
+            }
+            if let Some(c) = self.area.role_cleanup_hook() {
+                waiting_roles = c.end_waiting_grants(ctx, email).await?;
+            }
+        }
         let (ended_agents, invitations): (Vec<AgentId>, usize) = {
             let mut st = self.area.lock();
             let now = crate::now();
@@ -605,6 +623,8 @@ impl TenantStore for MemoryTenantStore {
                 user,
                 serde_json::json!({
                     "role": old,
+                    "waiting_grants_ended": waiting_grants,
+                    "waiting_app_role_grants_ended": waiting_roles,
                     "agents_disabled": ended_agents,
                     "invitations_revoked": invitations,
                 }),

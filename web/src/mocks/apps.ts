@@ -280,7 +280,7 @@ function seed(): Map<string, AppState> {
   }
   const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2), manifest: structuredClone(liveManifest) })
   const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1), manifest: structuredClone(liveManifest) })
-  const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0 })
+  const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0, manifest: structuredClone(liveManifest) })
   s.deployments = [preview, live2, live1]
   for (const d of s.deployments) {
     d.url = address(s, d)

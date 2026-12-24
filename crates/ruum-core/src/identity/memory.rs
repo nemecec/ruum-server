@@ -988,7 +988,19 @@ impl IdentityStore for MemoryIdentityStore {
                 return Ok(0);
             }
             match st.users.get(&user) {
-                Some(r) if r.user.email_verified => r.user.email.clone(),
+                // Verified now: an identity of the user still has the address (as in Postgres).
+                Some(r)
+                    if r.user.email_verified
+                        && st.identities.iter().any(|i| {
+                            i.user_id == user
+                                && i.email_verified
+                                && i.email
+                                    .as_deref()
+                                    .is_some_and(|e| same_email(e, &r.user.email))
+                        }) =>
+                {
+                    r.user.email.clone()
+                }
                 _ => return Ok(0),
             }
         };

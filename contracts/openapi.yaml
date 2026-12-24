@@ -824,7 +824,11 @@ paths:
         - revokes the user's app passwords for this tenant;
         - ends the open invitations that the user made in this tenant, for any role and any
           address: with one of them the person could come back. `invitations_revoked` in the
-          `member.removed` audit entry says how many.
+          `member.removed` audit entry says how many;
+        - ends the grants and app role grants of this tenant that wait for the user's verified email
+          (`grant.removed`, `app.role_revoked`): one of them could let the person in again as a
+          guest at a later sign-in. `waiting_grants_ended` and `waiting_app_role_grants_ended` in
+          the audit entry say how many. A grant to that email made after the removal counts.
         Grants and member links that the user made for other people stay: they were made for the
         tenant. The actor of these entries is the caller.
       parameters:
@@ -926,8 +930,8 @@ paths:
       description: |
         Users only (agents and share links get `user_required`). The signed-in user joins the tenant
         with the role of the invitation. The token binds the invitation to the user who presents
-        it; the email of the user does not have to match. Email grants (`addGrant` with an email)
-        to this invitation's email become grants to this user. An invitation works only while the
+        it; the email of the user does not have to match. Email grants (`addGrant` and
+        `addAppRoleGrant` with an email) to this invitation's email become grants to this user. An invitation works only while the
         person who made it may still invite (`admin` or `owner`); otherwise it is `not_found`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
