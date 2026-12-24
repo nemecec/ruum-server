@@ -479,12 +479,14 @@ async fn start_platform_login(
     }
     let language = match q.ui_locales.as_deref() {
         None => None,
-        Some(tag) => Some(PageLanguage::of_tag(tag).ok_or_else(|| {
-            bad_request(
+        Some("en") => Some(PageLanguage::En),
+        Some("et") => Some(PageLanguage::Et),
+        Some(_) => {
+            return Err(bad_request(
                 "ui_locales must be en or et",
                 "leave ui_locales out to follow the browser",
-            )
-        })?),
+            ));
+        }
     };
     let mut start = state
         .services

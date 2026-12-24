@@ -325,7 +325,14 @@ paths:
               schema:
                 type: string
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: The request is malformed. A page for a browser (see `loginCallback`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
 
   /v1/auth/callback:
     get:
@@ -370,9 +377,23 @@ paths:
               schema:
                 type: string
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: The request is malformed. A page for a browser (see `loginCallback`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
         '401':
-          $ref: '#/components/responses/Unauthenticated'
+          description: The sign-in was refused (`unauthenticated`). A page for a browser.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
 
   /v1/auth/logout:
     post:

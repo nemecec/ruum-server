@@ -22,8 +22,21 @@ pub(super) fn wants_page(headers: &HeaderMap) -> bool {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     match text("sec-fetch-mode") {
         Some(mode) => mode.eq_ignore_ascii_case("navigate"),
-        None => text("accept").is_some_and(|a| a.contains("text/html")),
+        None => text("accept").is_some_and(|a| a.split(',').any(accepts_html)),
     }
+}
+
+/// Whether an item of `Accept` asks for HTML. `text/html;q=0` refuses it.
+fn accepts_html(item: &str) -> bool {
+    let mut parts = item.split(';').map(str::trim);
+    parts
+        .next()
+        .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
+        && !parts.any(|p| {
+            p.strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                == Some(0.0)
+        })
 }
 
 /// The language of the page: the one that the sign-in started with, else the browser's.
@@ -365,14 +378,15 @@ mod tests {
                 assert!(!html.contains("secret-code"), "{html}");
             }
         }
-        // A script gets JSON, whatever it accepts.
-        let (_, _, json) = get(
-            &app,
-            "/v1/auth/callback?code=c&state=s",
-            &[("sec-fetch-mode", "cors"), ("accept", "text/html")],
-        )
-        .await;
-        assert!(json.starts_with("{\"error\""), "{json}");
+        // A script gets JSON, whatever it accepts; so does a program that does not ask for HTML.
+        for program in [
+            vec![("sec-fetch-mode", "cors"), ("accept", "text/html")],
+            vec![("accept", "application/json, text/html;q=0")],
+            vec![("accept", "*/*")],
+        ] {
+            let (_, _, json) = get(&app, "/v1/auth/callback?code=c&state=s", &program).await;
+            assert!(json.starts_with("{\"error\""), "{program:?}: {json}");
+        }
     }
 
     /// The back button and a second tab after the sign-in: the page says that the person is
@@ -456,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn another_language_is_refused() {
         let (app, _, _) = app();
-        for bad in ["de", "etu", "et%26prompt%3Dnone", ""] {
+        for bad in ["de", "etu", "en-US", "ET", "et%26prompt%3Dnone", ""] {
             let uri = format!("/v1/auth/login?ui_locales={bad}");
             let (status, _, _) = get(&app, &uri, &[]).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
