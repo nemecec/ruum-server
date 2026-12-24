@@ -32,13 +32,18 @@
 #    line says so. The app needs an npm dependency, so it can be built only after the first release
 #    with the internet on. Once the setting is there, a failure here fails the release.
 #
-# Prints PASS/FAIL/ERROR lines, and "egress-check: all checks passed" when nothing failed (with
+# An app without a place in its space (card OPS-12, ops/app-call.sh): the check waits until an idle app
+# sleeps, or says BLOCKED with the reason and "INCOMPLETE", with no success line.
+#
+# Prints PASS/FAIL/BLOCKED/ERROR/NOTE lines, and "egress-check: all checks passed" when nothing failed (with
 # "(app path SKIPPED)" without the app of step 5). Exit 1 on a FAIL, else 2 on an ERROR line
-# (a cluster read that kept failing, ops/kube-read.sh). Writes nothing but the stand-in pod
+# (a cluster read that kept failing, ops/kube-read.sh) or without a place. Writes nothing but the stand-in pod
 # (deleted at once) and the build pod, and sends one request to each app. No credential is printed.
 set -uo pipefail
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+# shellcheck source=app-call.sh
+. "$(dirname "${BASH_SOURCE[0]}")/app-call.sh"
 trap kread_cleanup EXIT
 NS=ruum-apps
 DATA_NS=data
@@ -46,12 +51,16 @@ HOST="${RUUM_EGRESS_HOST:-}"
 APP="${RUUM_EGRESS_APP_HOST:-}"
 WAKE_WAIT="${RUUM_EGRESS_WAKE_WAIT:-240}"
 [[ "$WAKE_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "egress-check: RUUM_EGRESS_WAKE_WAIT must be a number" >&2; exit 64; }
-failed=0 readerr=0 skipped=0
+failed=0 readerr=0 skipped=0 busy=0
 pass() { printf 'PASS egress: %s\n' "$*"; }
 fail() { printf 'FAIL egress: %s\n' "$*"; failed=1; }
 unread() { printf 'ERROR egress: %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
+# noplace WHAT: a test app got no place in its space in the whole wait (card OPS-12): nothing is proven, so
+# there is no success line, and release.sh stops and names it.
+noplace() { printf 'BLOCKED egress: %s: %s, also after %s s (no place for a test app, not a check result)\n' "$1" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"; busy=1; }
 finish() {
   if [[ $failed != 0 ]]; then echo "egress-check: FAILED"; exit 1
+  elif [[ $busy != 0 ]]; then echo "egress-check: INCOMPLETE (a test app got no place in its space: run it again when other apps of the space sleep)"; exit 2
   elif [[ $readerr != 0 ]]; then echo "egress-check: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
   elif [[ $skipped != 0 ]]; then echo "egress-check: all checks passed (app path SKIPPED)"
   else echo "egress-check: all checks passed"
@@ -111,17 +120,26 @@ ids="$(kread kubectl -n $DATA_NS exec "$primary" -c postgres -- psql -U postgres
   "select tenant_id || ' ' || app_id from ruum_app_host_lookup('$tenant', '$app')")" ||
   { unread "could not ask the platform database for the app at $HOST: $(kread_err)"; finish; }
 [[ "$ids" =~ ^$UUID_RE\ $UUID_RE$ ]] || { fail "the platform database names no live app for $HOST"; finish; }
-pod="" list=""
+pod="" list="" waits=0
 deadline=$(($(date +%s) + WAKE_WAIT))
 while :; do
-  curl -s -o /dev/null --max-time 20 "https://$HOST/healthz" || true
+  app_call 20 "https://$HOST/healthz"
   if list="$(kread kubectl -n $NS get pods -l "ruum.managed=ruum-runtime,ruum.tenant=${ids% *},ruum.app=${ids#* },ruum.env=live" -o json)"; then
     pod="$(jq -r '[.items[] | select(.status.phase == "Running" and .metadata.deletionTimestamp == null)
       | select(any(.status.containerStatuses[]?; .name == "app" and .ready == true))] | if length == 1 then .[0].metadata.name else "" end' <<<"$list")"
   fi
-  [[ -z "$pod" && $(date +%s) -lt $deadline ]] || break
+  [[ -z "$pod" ]] || break
+  # No place in the space: a longer wait, once (card OPS-12).
+  if [[ $waits == 0 && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
+    app_busy_note "https://$HOST/healthz"
+    waits=1 deadline=$(($(date +%s) + APP_BUSY_WAIT))
+  fi
+  [[ $(date +%s) -lt $deadline ]] || break
   sleep 5
 done
+if [[ -z "$pod" && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
+  noplace "the sandbox checks: the app at $HOST did not start"; finish
+fi
 [[ -n "$pod" ]] || { fail "not exactly one running sandbox pod of the app at $HOST within $WAKE_WAIT s (with the internet on an app runs only once it is registered at the egress proxy)"; finish; }
 image="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')" ||
   { unread "could not read the image of the sandbox $pod: $(kread_err)"; finish; }
@@ -185,16 +203,15 @@ echo "SKIP egress: NOT TESTED: the internet is on, but no app with a dependency 
   skipped=1
   finish
 fi
-page=""
-deadline=$(($(date +%s) + WAKE_WAIT))
-while :; do
-  page="$(curl -s --max-time 90 "https://$APP/egress" || true)"
-  jq -e '.app == "ruum-node22-egress"' <<<"$page" >/dev/null 2>&1 && break
-  page=""
-  [[ $(date +%s) -lt $deadline ]] || break
-  sleep 5
-done
-[[ -n "$page" ]] || { fail "the test app at $APP did not answer /egress within $WAKE_WAIT s"; finish; }
+# egress_answer: the judge of app_ask: the page of the test app, whatever its results are.
+egress_answer() { if jq -e '.app == "ruum-node22-egress"' <<<"$APP_BODY" >/dev/null 2>&1; then echo ok; else app_state "$APP_CODE" "$APP_BODY"; fi; }
+app_rc=0
+# shellcheck disable=SC2034 # app_ask reads it
+APP_RETRY_WAIT="$WAKE_WAIT"
+app_ask 90 "https://$APP/egress" egress_answer || app_rc=$?
+page="$APP_BODY"
+if [[ $app_rc == 3 ]]; then noplace "the app path: the test app at $APP did not start"; finish
+elif [[ $app_rc != 0 ]]; then fail "the test app at $APP did not answer /egress within $WAKE_WAIT s (HTTP $APP_CODE)"; finish; fi
 field() { jq -r "$1" <<<"$page" 2>/dev/null; }
 app_want() { # app_want FILTER WANT TEXT
   local got

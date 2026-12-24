@@ -669,7 +669,10 @@ set -e
 log "deployments that read a changed Secret or CA (ops/secret-readers.sh)"
 ruum_restart_secret_readers
 
-helmfile --file "$HERE/helmfile.yaml.gotmpl" sync
+# Only what the first pass left out: the other releases have the same values as some minutes ago, and
+# their second sync took 40 seconds of every release for nothing (card OPS-12). A new release of the
+# helmfile must be named in one of the passes (tests/ops9.sh).
+helmfile --file "$HERE/helmfile.yaml.gotmpl" --selector name=zitadel sync
 
 # Zitadel's only administrator is a machine user whose token ends after 90 days (OPS-3): a new one
 # while the old one is valid. A failure does not stop the platform: status.sh --checks fails with

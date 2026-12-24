@@ -658,6 +658,11 @@ fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 unread="$(grep -F '(a cluster read, not a check result)' "$out" || true)"
 [[ -z "$unread" ]] ||
   die "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result): run deploy/staging/status.sh --checks again:"$'\n'"$unread"
+# A test app got no place in its space (card OPS-12, ops/app-call.sh): the check could not look, which is
+# neither a pass nor a fault of the release.
+noplace="$(grep -E '^BLOCKED .*\(no place for a test app, not a check result\)' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$noplace" ]] ||
+  die "status.sh --checks could not check everything: a test app got no place in its space (not a check result): let other apps of the space sleep (15 minutes without a visit), then run deploy/staging/status.sh --checks again:"$'\n'"$noplace"
 # A release tests the report path: without its host the two report checks SKIP and prove nothing
 # (Kimi review of REPORT-6). status.sh --checks alone may SKIP them.
 skips="$(grep -E '^SKIP report (replicas|edge): ' < <(tr -d '\r' <"$out") || true)"
@@ -701,6 +706,9 @@ fi
 if grep -qx 'jobs-check: scheduled jobs are off' < <(tr -d '\r' <"$out"); then
   echo "WARNING: scheduled jobs are off: an app with jobs cannot be deployed (jobs.enabled of charts/ruum, README \"Scheduled jobs on staging\")" >&2
 fi
+# A test app that gave its answer only after more than one call (card OPS-12): the release says it.
+notes="$(grep -E '^NOTE app call: .* was asked ' < <(tr -d '\r' <"$out") || true)"
+[[ -z "$notes" ]] || sed 's/^/WARNING: /' <<<"$notes" >&2
 notes="$(grep -E '^NOTE jobs: ' < <(tr -d '\r' <"$out") || true)"
 [[ -z "$notes" ]] || sed 's/^/WARNING: /' <<<"$notes" >&2
 # A log of the gateway that is not complete proves less, but it is no failure (an app can make the

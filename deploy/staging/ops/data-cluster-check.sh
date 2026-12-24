@@ -6,6 +6,8 @@
 #
 # 1. Every node: the free room of /var (images, logs, etcd). The kubelet starts to evict pods at 15 %.
 #    FAIL within DISK_MARGIN_MB (default 200) of that, NOTE under 1000 MB above it.
+#    And the two thresholds of its clean-up of unused images: as in talos/patches/cluster.yaml, else a
+#    NOTE (the hand step of card OPS-12 is not done on that node); FAIL when they cannot be read.
 # 2. With DATA_CLUSTER=on: the cluster is Ready, its WAL is archived, the newest base backup is younger
 #    than 26 hours, its disk is less than 80 % full, the pooler runs, ruum-server has the settings, and a
 #    Postgres process has its memory limit. A NOTE while no restore test has passed in 35 days, a FAIL
@@ -21,6 +23,10 @@ trap kread_cleanup EXIT
 MARGIN="${DISK_MARGIN_MB:-200}"
 [[ "$MARGIN" =~ ^[0-9]{1,5}$ ]] || { echo "DISK_MARGIN_MB must be a number" >&2; exit 64; }
 on="${DATA_CLUSTER:-$(sed -n 's/^DATA_CLUSTER=//p' "$HERE/../versions.env")}"
+# gc_set NAME: the committed threshold of the image clean-up (empty when the patch has none).
+gc_set() { sed -nE "s/^  $1: ([0-9]{1,3})\$/\1/p" "$HERE/../talos/patches/cluster.yaml"; }
+gc_want="$(gc_set imageGCHighThresholdPercent) $(gc_set imageGCLowThresholdPercent)"
+[[ "$gc_want" =~ ^[0-9]+\ [0-9]+$ ]] || { echo "talos/patches/cluster.yaml has no thresholds of the image clean-up" >&2; exit 64; }
 fail=0
 pass() { printf 'PASS %s\n' "$*"; }
 note() { printf 'NOTE %s\n' "$*"; }
@@ -38,6 +44,11 @@ else
     elif ((free < evict + MARGIN)); then bad "disk of $n: /var has $free MB free; the kubelet evicts pods at $evict MB (backlog O-85)"
     elif ((free < evict + 1000)); then note "disk of $n: /var has $free MB free, $((free - evict)) MB above the kubelet's limit (backlog O-85)"
     else pass "disk of $n: /var has $free MB free"; fi
+    gc="$(kread --nonempty kubectl get --raw "/api/v1/nodes/$n/proxy/configz" |
+      jq -r '.kubeletconfig | "\(.imageGCHighThresholdPercent) \(.imageGCLowThresholdPercent)"' 2>/dev/null)" || gc=""
+    if ! [[ "$gc" =~ ^[0-9]+\ [0-9]+$ ]]; then bad "disk of $n: cannot read when the kubelet removes unused images: $(kread_err)"
+    elif [[ "$gc" != "$gc_want" ]]; then note "disk of $n: the kubelet removes unused images above ${gc% *} % of /var, not above ${gc_want% *} % (README \"Room on the nodes' disks\": the hand step is not done)"
+    else pass "disk of $n: the kubelet removes unused images above ${gc% *} % of /var, down to ${gc#* } %"; fi
   done
 fi
 

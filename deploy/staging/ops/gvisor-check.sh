@@ -190,19 +190,22 @@ run_on() {
   printf '%s\n' "$out" | tr -d '\r' | head -n 1
 }
 
-# 2. A gVisor pod and a control pod on each node.
-while IFS='=' read -r name _ kernel; do
-  [[ -n "$name" ]] || continue
+# 2. A gVisor pod and a control pod on each node. The nodes at the same time (card OPS-12: one after the
+# other took a minute and a half of every release); each pod has the name of its node. node_pods prints the
+# lines of one node and, last, its end mark with the two flags: without the mark (the part ended early)
+# the node was not checked, which is a FAIL.
+node_pods() {
+  local name="$1" kernel="$2" rc control sandboxed
   rc=0
   control="$(run_on "$name" "gvisor-check-control-$name" </dev/null)" || rc=$?
   if [[ $rc == 2 ]]; then
     unread "$name: could not run or read the control pod gvisor-check-control-$name: $(kread_err)"
-    continue
+    return
   elif [[ $rc == 0 && -n "$kernel" && "$control" == "$kernel" ]]; then
     pass "$name: a pod without the runtime class sees the node's kernel ($kernel)"
   else
     bad "$name: the control pod saw '${control:-nothing}', not the node's kernel '$kernel'; the check proves nothing on this node"
-    continue
+    return
   fi
   rc=0
   sandboxed="$(run_on "$name" "gvisor-check-runsc-$name" gvisor </dev/null)" || rc=$?
@@ -215,6 +218,28 @@ while IFS='=' read -r name _ kernel; do
   else
     pass "$name: a pod of the runtime class gvisor sees gVisor's kernel ($sandboxed), not the node's"
   fi
+}
+parts="$(mktemp -d "${TMPDIR:-/tmp}/gvisor-check.XXXXXX")" || { echo "gvisor-check: cannot make a temporary folder" >&2; exit 1; }
+trap 'kread_cleanup; rm -rf "$parts"' EXIT
+while IFS='=' read -r name _ kernel; do
+  [[ -n "$name" ]] || continue
+  (
+    KREAD_ERR="$parts/$name.err" # its own last error, not the one of another node
+    fail=0 readerr=0
+    node_pods "$name" "$kernel"
+    printf 'end %s %s\n' "$fail" "$readerr"
+  ) </dev/null >"$parts/$name.out" 2>&1 &
+done <<<"$nodes"
+wait
+while IFS='=' read -r name _ _; do
+  [[ -n "$name" ]] || continue
+  sed '$ { /^end [01] [01]$/d; }' "$parts/$name.out"
+  case "$(tail -n 1 "$parts/$name.out")" in
+    "end 0 0") ;;
+    "end 1 "[01]) fail=1 ;;
+    "end 0 1") readerr=1 ;;
+    *) bad "$name: the check of its two pods did not end" ;;
+  esac
 done <<<"$nodes"
 
 # 3. The admission rules of ruum-apps (backlog S-83): dry runs on the API server, nothing is made.
@@ -434,6 +459,11 @@ elif [[ -n "$sup_skip" ]]; then
   printf 'SKIP %s\n' "the supervisor under gVisor (step 7): $sup_skip; README \"Turning the Kubernetes runtime driver on\" step 7 runs it with --supervisor-image before the switch"
 elif [[ ! "$SUPERVISOR_IMAGE" =~ ^ghcr\.io/nemecec/ruum-supervisor@sha256:[0-9a-f]{64}$ ]]; then
   bad "the supervisor protections under gVisor were not checked: give --supervisor-image ghcr.io/nemecec/ruum-supervisor@sha256:<digest> (images.yml, the deployed commit)"
+# A leftover pod of the same name goes first, before the dry run too: the API server answers a dry run
+# of a name that exists with AlreadyExists (card OPS-12; release run 45, where the attach had lost the
+# tunnel and the pod stayed).
+elif ! pod_gone "$NS" "$SUP_POD"; then
+  unread "could not remove a leftover supervisor check pod $NS/$SUP_POD (the cleanup of an earlier run was lost), so the check did not run: $(kread_err)"
 elif ! out="$(knet sup_dry_run)"; then
   if net_error "$out"; then unread "could not dry-run the supervisor check pod: $(tail -n 1 <<<"$out")"
   else bad "the supervisor check pod did not pass the admission rules: $out"; fi
@@ -444,12 +474,10 @@ else
     '{v: 1, argv: ["/bin/sh", "-c", $script], env: [["S", $s]], redact: [], pids_limit: $pids}')"
   logs="" code="" phase=""
   # The pod ends Succeeded (Linux semantics: PID 1 ignores the app's SIGKILL) or Failed with 137
-  # (gVisor's: the app's SIGKILL ends the sandbox, backlog I620-15). A leftover pod of the same
-  # name goes first; the reads of its phase, log and exit code are tried again on a flaky tunnel,
-  # and a read that keeps failing is an ERROR line, not a FAIL (card OPS-8).
-  if ! pod_gone "$NS" "$SUP_POD"; then
-    unread "could not remove a leftover supervisor check pod $NS/$SUP_POD (the cleanup of an earlier run was lost), so the check did not run: $(kread_err)"
-  elif ! out="$(sup_pod | kubectl create -f - 2>&1 >/dev/null)"; then
+  # (gVisor's: the app's SIGKILL ends the sandbox, backlog I620-15). The reads of its phase, log
+  # and exit code are tried again on a flaky tunnel, and a read that keeps failing is an ERROR
+  # line, not a FAIL (card OPS-8).
+  if ! out="$(sup_pod | kubectl create -f - 2>&1 >/dev/null)"; then
     if net_error "$out"; then unread "could not create the supervisor check pod: $(tail -n 1 <<<"$out")"
     else bad "the supervisor check pod was not created: $out"; fi
   else

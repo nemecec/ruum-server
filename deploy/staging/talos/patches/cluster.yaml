@@ -24,6 +24,15 @@ apiVersion: v1alpha1
 kind: KubeletConfig
 config:
   podPidsLimit: 4096
+  # The kubelet removes old images when /var is more than 75 % full, down to 65 % (backlog O-85,
+  # card OPS-12). Its default is 85 %, which is the same point at which it starts to evict pods
+  # (15 % free): the clean-up then never came before the pressure. It removes only images that no
+  # container on the node uses, and never the pinned pause image. Talos's own images (etcd, the
+  # kubelet) are in another containerd namespace, which it does not see. imageMaximumGCAge stays
+  # unset: it would remove the images of sleeping apps also when there is room. The hand steps, the
+  # check before them (ops/image-gc-check.sh) and the way back: README "Room on the nodes' disks".
+  imageGCHighThresholdPercent: 75
+  imageGCLowThresholdPercent: 65
 ---
 apiVersion: v1alpha1
 kind: KubeNodeConfig

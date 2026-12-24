@@ -46,7 +46,10 @@ if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then printf '%s' "$(cat "$F/outside")"
 # runs: "<time> <run>" lines; the app shows those that have come.
 # reboot-at: the app restarts then, and its list starts again.
 b=0; [[ ! -f "$F/reboot-at" ]] || ((now < $(cat "$F/reboot-at"))) || b="$(cat "$F/reboot-at")"
-jq -Rn --argjson now "$now" --argjson b "$b" '{app: "ruum-node22-job", boot: "b\($b)", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now and (.[0] | tonumber) >= $b) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs"
+jq -Rn --argjson now "$now" --argjson b "$b" '{app: "ruum-node22-job", boot: "b\($b)", runs: [inputs | split(" ") | select((.[0] | tonumber) <= $now and (.[0] | tonumber) >= $b) | {run: .[1], at: (.[0] | tonumber)}], refused: 0}' <"$F/runs" |
+  if [[ -f "$F/no-place" ]]; then printf '<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'
+    [[ "$(cat "$F/no-place")" == always ]] || rm "$F/no-place"
+  else cat; [[ "$*" != *'%{http_code}'* ]] || printf '\n200'; fi
 FAKE
 cat >"$TMP/bin/kubectl" <<'FAKE'
 #!/usr/bin/env bash
@@ -182,6 +185,12 @@ reset; echo 0 >"$F/step"; run
 want 1 'jobs-check: FAILED' 'the queue did not go on' "a queue that does not go on fails"
 reset; touch "$F/no-row"; run
 want 1 'jobs-check: FAILED' 'no next due time' "an app without a row in the queue fails"
+# Card OPS-12: no place in the space, for a time and for ever.
+reset; echo once >"$F/no-place"; run
+want 0 "$PASSED" 'was asked 2 times' "a test app that waits for a place is asked again, and the check says so"
+reset; echo always >"$F/no-place"; run
+want 2 'jobs-check: INCOMPLETE (the test app got no place in its space: run it again when other apps of the space sleep)' 'BLOCKED jobs: the test app at jobs.team.apps.ruum.test did not start: its space runs as many apps as it may' "a test app that never gets a place is BLOCKED with the reason, no success line"
+[[ "$out" != *FAIL* ]] && (($(cat "$F/now") - START >= 1320 && $(cat "$F/now") - START < 1400)) && ok "the wait for a place has a bound (22 minutes)" || bad "the wait for a place: $(($(cat "$F/now") - START)) s: $out"
 reset; touch "$F/app-down"; run
 want 1 'jobs-check: FAILED' 'does not answer as testapps/node22-job' "an app that does not answer fails"
 # One side alone, and off.

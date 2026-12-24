@@ -69,8 +69,14 @@ esac
 FAKE
 cat >"$TMP/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
-[[ "$*" == *"/egress"* ]] && cat "$FAKE_STATE/page"
-exit 0
+# busy-egress, busy-healthz: how many of the next calls find no place in the space.
+S="$FAKE_STATE" k=healthz; [[ "$*" != *"/egress"* ]] || k=egress
+if [[ -s "$S/busy-$k" ]] && (($(cat "$S/busy-$k") > 0)); then
+  echo $(($(cat "$S/busy-$k") - 1)) >"$S/busy-$k"
+  printf '<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>\n503'; exit 0
+fi
+[[ $k == healthz ]] && printf ok || cat "$S/page"
+printf '\n200'
 FAKE
 chmod +x "$TMP/bin/"*
 
@@ -81,7 +87,7 @@ setup() { S="$TMP/$1"; mkdir -p "$S"; echo "$SERVER" >"$S/server"; echo "$PODS" 
 run() { # run [VAR=VALUE...]
   RC=0
   OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" FAKE_PORT="$PORT" FAKE_T="$T" FAKE_A="$A" KUBE_READ_PAUSE=0 KUBE_READ_TRIES=2 \
-    RUUM_EGRESS_WAKE_WAIT=0 RUUM_EGRESS_HOST=node22.team.apps.test RUUM_EGRESS_APP_HOST=egress.team.apps.test "$@" bash "$CHECK" 2>&1)" || RC=$?
+    RUUM_EGRESS_WAKE_WAIT=0 RUUM_APP_POLL=0 RUUM_APP_BUSY_WAIT=1 RUUM_EGRESS_HOST=node22.team.apps.test RUUM_EGRESS_APP_HOST=egress.team.apps.test "$@" bash "$CHECK" 2>&1)" || RC=$?
   # Never the credential, whatever happens.
   [[ "$OUT" != *"${CRED#*:}"* ]] || bad "egress-check: the output holds the credential"
 }
@@ -106,6 +112,24 @@ setup appdown
 : >"$S/page"
 run
 code 1 "once the setting names the app, an app that does not answer fails"
+# Card OPS-12: no place in the space.
+setup waits
+echo 2 >"$S/busy-egress"
+run RUUM_APP_BUSY_WAIT=60
+code 0 "an app that waits for a place is asked again and then passes"
+has "NOTE app call: https://egress.team.apps.test/egress was asked 3 times" "says that it asked again"
+setup noplace
+echo 999999 >"$S/busy-egress"
+run
+code 2 "an app that never gets a place is no pass and no fault"
+has "BLOCKED egress: the app path: the test app at egress.team.apps.test did not start: its space runs as many apps as it may" "names the reason"
+has "egress-check: INCOMPLETE (a test app got no place in its space" "the last line is no success line"
+[[ "$OUT" != *FAIL* && "$OUT" != *"all checks passed"* ]] && ok "egress-check: no FAIL and no success line without a place" || bad "egress-check: without a place: $OUT"
+setup noplacefirst
+echo 999999 >"$S/busy-healthz"; echo '{"items":[]}' >"$S/pods"
+run
+code 2 "a first app that never gets a place is no pass and no fault"
+has "BLOCKED egress: the sandbox checks: the app at node22.team.apps.test did not start" "names the first app"
 setup off
 jq -c 'del(.spec.template.spec.containers[0].env[1])' <<<"$SERVER" >"$S/server"
 : >"$S/control"

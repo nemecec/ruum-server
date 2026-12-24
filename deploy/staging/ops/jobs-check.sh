@@ -24,12 +24,15 @@
 #    0005): apps with a job that are suspended or in the trash get no run and no sandbox at that due
 #    time. None there: a SKIP line for each kind.
 #
-# It writes nothing. Prints PASS/FAIL/NOTE/SKIP/ERROR lines. Exit 1 on a FAIL, else 2 on an ERROR line
-# (a cluster read that kept failing, not a check result; card OPS-8). No token is read or printed.
+# It writes nothing. Prints PASS/FAIL/NOTE/SKIP/BLOCKED/ERROR lines. Exit 1 on a FAIL, else 2 on an ERROR line
+# (a cluster read that kept failing, not a check result; card OPS-8) or when the test app got no place in
+# its space (BLOCKED with the reason, no success line; card OPS-12). No token is read or printed.
 # Tests: tests/jobs-check.sh (offline, a fake kubectl).
 set -uo pipefail
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+# shellcheck source=app-call.sh
+. "$(dirname "${BASH_SOURCE[0]}")/app-call.sh"
 trap kread_cleanup EXIT
 HOST="${RUUM_JOBS_HOST:-}"
 # The longest wait for a due time (the job's 5 minutes and some room), then how long its runs are
@@ -43,7 +46,7 @@ AGAIN_WAIT="${RUUM_JOBS_AGAIN_WAIT:-20}"
 POLL="${RUUM_JOBS_POLL:-5}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 SLUG_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
-failed=0 readerr=0 tested=skipped
+failed=0 readerr=0 tested=skipped busy=0
 pass() { printf 'PASS jobs: %s\n' "$*"; }
 fail() { printf 'FAIL jobs: %s\n' "$*"; failed=1; }
 note() { printf 'NOTE jobs: %s\n' "$*"; }
@@ -51,6 +54,7 @@ skip() { printf 'SKIP jobs: %s\n' "$*"; }
 unread() { printf 'ERROR jobs: %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
 finish() {
   if [[ $failed != 0 ]]; then echo "jobs-check: FAILED"; exit 1
+  elif [[ $busy != 0 ]]; then echo "jobs-check: INCOMPLETE (the test app got no place in its space: run it again when other apps of the space sleep)"; exit 2
   elif [[ $readerr != 0 ]]; then echo "jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
   elif [[ "${1:-}" == off ]]; then echo "jobs-check: scheduled jobs are off"
   elif [[ $tested == skipped ]]; then echo "jobs-check: all checks passed (job app SKIPPED)"
@@ -140,18 +144,22 @@ T="${ids% *}" A="${ids#* }"
 # app_runs: puts the runs the app got into $runs, one ID per line for each time, and the ID of its
 # process into $boot (its list is gone when it changes). Exit 1 without the test app's answer.
 runs="" boot=""
+jobs_page() { jq -e '.app == "ruum-node22-job"' <<<"$APP_BODY" >/dev/null 2>&1; }
 app_runs() {
-  local body
-  body="$(curl -sS --max-time 40 "https://$HOST/jobs" 2>/dev/null)" || return 1
-  jq -e '.app == "ruum-node22-job"' <<<"$body" >/dev/null 2>&1 || return 1
-  runs="$(jq -r '.runs[].run' <<<"$body")" boot="$(jq -r '.boot' <<<"$body")"
+  app_call 40 "https://$HOST/jobs"
+  jobs_page || return 1
+  runs="$(jq -r '.runs[].run' <<<"$APP_BODY")" boot="$(jq -r '.boot' <<<"$APP_BODY")"
 }
-awake=no
-for _ in 1 2 3 4 5 6; do
-  if app_runs; then awake=yes; break; fi
-  sleep "$POLL"
-done
-[[ $awake == yes ]] || { fail "https://$HOST/jobs does not answer as testapps/node22-job"; finish; }
+# The first call may wake the app, and may find no place in its space (card OPS-12, ops/app-call.sh).
+jobs_answer() { if jobs_page; then echo ok; else app_state "$APP_CODE" "$APP_BODY"; fi; }
+app_rc=0
+app_ask 40 "https://$HOST/jobs" jobs_answer || app_rc=$?
+if [[ $app_rc == 3 ]]; then
+  printf 'BLOCKED jobs: the test app at %s did not start: %s, also after %s s (no place for a test app, not a check result)\n' "$HOST" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"
+  busy=1; finish
+elif [[ $app_rc != 0 ]] || ! app_runs; then
+  fail "https://$HOST/jobs does not answer as testapps/node22-job (HTTP $APP_CODE)"; finish
+fi
 # With a made-up Ruum-User of the app itself: the gateway takes it off (it removes every incoming
 # Ruum-* header) and sends its own token of the visitor, which the app refuses. The test app does
 # not check signatures, so a 200 here means that such a header reached it.

@@ -121,9 +121,14 @@ unset -f k log die
 ap="$STG/k8s/apply.sh"
 line_of() { grep -nF -- "$1" "$ap" | tail -n 1 | cut -d: -f1; }
 l1="$(line_of 'log "secret $ns/pg-ca (CNPG CA)"')" l2="$(line_of '| secret ruum ruum-registry-sweep')" l3="$(grep -nx 'ruum_restart_secret_readers' "$ap" | cut -d: -f1)"
-l4="$(grep -nx 'helmfile --file "$HERE/helmfile.yaml.gotmpl" sync' "$ap" | cut -d: -f1)" l5="$(line_of 'zitadel-bootstrap.sh" renew-if-due')"
+l4="$(grep -nx 'helmfile --file "$HERE/helmfile.yaml.gotmpl" --selector name=zitadel sync' "$ap" | cut -d: -f1)" l5="$(line_of 'zitadel-bootstrap.sh" renew-if-due')"
 [[ -n "$l1" && -n "$l2" && -n "$l3" && -n "$l4" && -n "$l5" ]] && (( l1 < l3 && l2 < l3 && l3 < l4 && l4 < l5 )) &&
   ok "apply.sh restarts the readers after the last Secret and before the charts, then renews Zitadel's token" || bad "apply.sh: the order ($l1 $l2 $l3 $l4 $l5)"
+# Card OPS-12: the passes of the helmfile together install every release, each once.
+in_file="$(sed -nE 's/^  - name: ([a-z0-9-]+)$/\1/p' <(sed -n '/^releases:/,$p' "$STG/k8s/helmfile.yaml.gotmpl") | sort)"
+in_passes="$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$ap" | grep '^helmfile ' | grep -oE -- '--selector name=[a-z0-9-]+' | sed 's/.*=//' | sort)"
+[[ "$(wc -l <<<"$in_file")" -ge 5 && "$in_file" == "$in_passes" && "$(grep -c '^helmfile ' "$ap")" == "$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$ap" | grep '^helmfile ' | grep -c -- '--selector')" ]] &&
+  ok "apply.sh installs every release of the helmfile once" || bad "apply.sh: the passes install '$(tr '\n' ' ' <<<"$in_passes")', the helmfile has '$(tr '\n' ' ' <<<"$in_file")'"
 grep -qE '^    EXPIRING_CHECK_THRESHOLD: "30"$' "$STG/k8s/values/cnpg.yaml" &&
   ok "the operator renews its CA 30 days before the end, before the alarm at 14 days" || bad "k8s/values/cnpg.yaml: the renewal is not before the alarm"
 # release.sh relies on the exit status of the Zitadel check, the last command of status-steps.sh.

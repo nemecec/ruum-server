@@ -2,7 +2,8 @@
 # Smoke checks of the app runtime on staging (card I-6, milestone M2), without any sign-in. Runs on
 # the Mac (curl, openssl, dig or host); reads only public endpoints. status.sh --checks runs it.
 #
-#   ops/smoke-apps.sh       exit 1 when a check fails; a BLOCKED line is not a failure
+#   ops/smoke-apps.sh       exit 1 when a check fails; 2 when a test app got no place in its space
+#                           (BLOCKED, and no success line; card OPS-12); another BLOCKED line is no failure
 #
 # 1. DNS: any name under the apps domain resolves to the load balancer (the addresses of the
 #    platform host).
@@ -38,6 +39,9 @@ SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
 failed=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
+# shellcheck source=app-call.sh
+. "$(dirname "${BASH_SOURCE[0]}")/app-call.sh"
+busy=0
 secret() { grep -E "^$1=" "$SECRETS" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
 
 # The A and AAAA records of a name, sorted, one line.
@@ -65,6 +69,9 @@ issuer="$(echo | openssl s_client -connect "$PUBLIC:443" -servername "$PUBLIC" 2
 K=()
 case "$issuer" in *STAGING* | *"Fake LE"*) K=(-k) ;; esac
 c() { curl -sS --max-time 30 ${K[@]+"${K[@]}"} "$@"; }
+
+# shellcheck disable=SC2034 # app_call reads it
+APP_CURL=(${K[@]+"${K[@]}"})
 
 # 2. No certificate for an app host that no app has (ask endpoint, fails closed).
 if echo | openssl s_client -connect "$PUBLIC:443" -servername "$rnd" 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
@@ -118,6 +125,19 @@ hsts_app() {
   fi
 }
 
+# app_awake KIND HOST: waits until the app answers (200) or the gateway starts its sign-in (302). An app
+# without a place in its space (card OPS-12, ops/app-call.sh) is BLOCKED with the reason, and the last line
+# is no success line. Any other answer stays for the checks below, which fail it.
+app_ready() { case "$APP_CODE" in 200 | 302) echo ok ;; *) app_state "$APP_CODE" "$APP_BODY" ;; esac; }
+app_awake() {
+  local rc=0
+  app_ask 40 "https://$2/" app_ready || rc=$?
+  [[ $rc == 3 ]] || return 0
+  printf 'BLOCKED %s: %s did not start: %s, also after %s s (no place for a test app, not a check result)\n' "$1" "$2" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"
+  busy=1
+  return 1
+}
+
 # app_checks KIND HOST: the checks of a live app host without a session.
 app_checks() {
   local kind="$1" host="$2" cert head code loc hsts problem
@@ -167,8 +187,11 @@ body="${RUUM_STAGING_SMOKE_NODE22_BODY:-$(secret STG_SMOKE_NODE22_BODY)}"
 if [[ "${RUUM_STAGING_SMOKE_NODE22_READY:-}" != 1 ]]; then
   echo "BLOCKED node22 app: RUUM_STAGING_SMOKE_NODE22_READY is not 1 (status.sh --checks sets it; empty only where node22 apps are off, README \"node22 apps on staging\")"
 elif [[ -n "$node" && "$node" == *".$APPS" ]]; then
-  app_checks node22 "$node"
-  if [[ "$public" == 1 ]]; then
+  # (not a pass: without a place the checks of the app do not run)
+  awake=1
+  app_awake node22 "$node" || awake=0
+  [[ $awake == 0 ]] || app_checks node22 "$node"
+  if [[ $awake == 1 && "$public" == 1 ]]; then
     page="$(c -o - -w '\n%{http_code}' "https://$node/" 2>/dev/null || true)"
     code="${page##*$'\n'}"
     if [[ "$code" != 200 ]]; then
@@ -183,5 +206,7 @@ else
   fail "node22 app: RUUM_STAGING_SMOKE_NODE22_READY=1 needs STG_SMOKE_NODE22_HOST under $APPS"
 fi
 
-[[ $failed == 0 ]] && echo "smoke-apps: all checks passed" || echo "smoke-apps: FAILED"
-exit "$failed"
+if [[ $failed != 0 ]]; then echo "smoke-apps: FAILED"; exit 1
+elif [[ $busy != 0 ]]; then echo "smoke-apps: INCOMPLETE (a test app got no place in its space: run it again when other apps of the space sleep)"; exit 2
+fi
+echo "smoke-apps: all checks passed"

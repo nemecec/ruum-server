@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Tests of card OPS-12, offline: ops/app-call.sh (a test app without a place in its space, and a first
+# call that fails), ops/smoke-apps.sh with it (fake curl, openssl and dig), and status.sh --checks (which
+# apps the checks wake, and the jobs check beside the others). The other checks have their cases in
+# their own tests (runtime-api-check.sh, egress-check.sh, jobs-check.sh).
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STG="$(cd "$HERE/.." && pwd)"
+ROOT="$(cd "$STG/../.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+failed=0
+ok() { printf 'ok   app-call: %s\n' "$*"; }
+bad() { printf 'FAIL app-call: %s\n' "$*"; failed=1; }
+
+# --- the texts ---------------------------------------------------------------------------------
+# The gateway and the runtime API give the texts; a changed text would turn "no place" into a FAIL.
+. "$STG/ops/app-call.sh"
+over="$(sed -n '/^pub fn over_limit(/,/^}/s/^ *"\(This app .*\)",$/\1/p' "$ROOT/crates/ruum-gateway/src/pages.rs")"
+starting="$(sed -n 's/^ *"\(This app is starting\. .*\)",$/\1/p' "$ROOT/crates/ruum-gateway/src/pages.rs")"
+inner() { sed -n "/^        ApiCallAnswer::$1/,/^        }/s/^ *\"\\(the called app .*\\)\",\$/\\1/p" "$ROOT/crates/ruum-runtime-api/src/internal.rs"; }
+[[ -n "$over" && "$(app_state 503 "<p>$over</p>")" == busy ]] && ok "the gateway's page of a full space is 'busy'" || bad "the gateway's page of a full space: '$over'"
+[[ -n "$starting" && "$(app_state 503 "<p>$starting</p>")" == starting ]] && ok "the gateway's page of a starting app is 'starting'" || bad "the gateway's page of a starting app: '$starting'"
+[[ -n "$(inner OverLimit)" && "$(app_state 503 "$(inner OverLimit)")" == busy ]] && ok "the runtime API's answer for a full space is 'busy'" || bad "the runtime API's OverLimit: '$(inner OverLimit)'"
+[[ -n "$(inner Starting)" && "$(app_state 503 "$(inner Starting)")" == starting ]] && ok "the runtime API's answer for a starting app is 'starting'" || bad "the runtime API's Starting: '$(inner Starting)'"
+[[ "$(app_state 200 "$over") $(app_state 502 "$over") $(app_state 503 'something else') $(app_state 503 'This app is busy. Try again in a moment.')" == "other other other other" ]] &&
+  ok "the text with another status, and another 503, are not a missing place" || bad "another status or text counts as a missing place"
+for v in RUUM_APP_BUSY_WAIT=x RUUM_APP_RETRY_WAIT=-1; do
+  env "$v" bash -c '. "$1"' _ "$STG/ops/app-call.sh" 2>/dev/null; [[ $? == 64 ]] && ok "a bad setting stops the check ($v)" || bad "a bad setting passes ($v)"
+done
+
+# --- smoke-apps.sh -----------------------------------------------------------------------------
+mkdir -p "$TMP/bin"
+printf '#!/usr/bin/env bash\n[[ "$2" == A ]] && echo 192.0.2.1\nexit 0\n' >"$TMP/bin/dig"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+cat >"$TMP/bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "rand -hex 4") echo 0a0b0c0d ;;
+  s_client*app.apps.staging*) echo 'BEGIN CERTIFICATE' ;;
+  s_client*) : ;;
+  *"-noout -issuer") echo 'issuer=CN=Test CA' ;;
+  *"-noout -text") grep -q CERT && echo 'DNS:app.apps.staging.ruumapps.net' ;;
+esac
+EOF
+# answers: one line per call, "<status> <text>"; the last one stays.
+cat >"$TMP/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+line="$(head -n 1 "$S/answers")"; [[ "$(wc -l <"$S/answers")" -le 1 ]] || { sed 1d "$S/answers" >"$S/a"; mv "$S/a" "$S/answers"; }
+echo "$line" >>"$S/given"
+case "$*" in
+  *"-D -"*) printf 'HTTP/2 %s\r\nstrict-transport-security: max-age=31536000\r\n\r\n' "${line%% *}" ;;
+  *) printf '%s\n%s' "${line#* }" "${line%% *}" ;;
+esac
+EOF
+chmod +x "$TMP/bin/"*
+smoke() { # smoke ANSWER...
+  export S="$TMP/s"; rm -rf "$S"; mkdir -p "$S"; printf '%s\n' "$@" >"$S/answers"
+  RC=0; OUT="$(env PATH="$TMP/bin:$PATH" RUUM_SECRETS_FILE=/none RUUM_STAGING_SMOKE_NODE22=app.apps.staging.ruumapps.net RUUM_STAGING_SMOKE_NODE22_PUBLIC=1 \
+    RUUM_STAGING_SMOKE_NODE22_BODY=hello RUUM_STAGING_SMOKE_NODE22_READY=1 RUUM_APP_BUSY_WAIT="${BUSY_WAIT:-60}" RUUM_APP_RETRY_WAIT=1 bash "$STG/ops/smoke-apps.sh" 2>&1)" || RC=$?
+}
+smoke "200 hello"
+[[ $RC == 0 && "$OUT" == *"answers 200 from its sandbox with the expected text"* && "$OUT" == *"smoke-apps: all checks passed"* && "$OUT" != *NOTE* ]] && ok "smoke-apps: an app that answers passes" || bad "smoke-apps good: $RC $OUT"
+smoke "503 $over" "503 $starting" "200 hello"
+[[ $RC == 0 && "$OUT" == *"NOTE app call: https://app.apps.staging.ruumapps.net/ has no place"* && "$OUT" == *"was asked 3 times"* && "$OUT" == *"smoke-apps: all checks passed"* ]] &&
+  ok "smoke-apps: an app that waits for a place passes when it has one, and the check says so" || bad "smoke-apps waits: $RC $OUT"
+BUSY_WAIT=1 smoke "503 $over"
+[[ $RC == 2 && "$OUT" == *"BLOCKED node22: app.apps.staging.ruumapps.net did not start:"*"(no place for a test app, not a check result)"* && "$OUT" == *"smoke-apps: INCOMPLETE"* && "$OUT" != *FAIL* && "$OUT" != *"all checks passed"* && "$OUT" != *"PASS node22"* ]] &&
+  ok "smoke-apps: an app that never gets a place is BLOCKED with the reason, exit 2, no success line" || bad "smoke-apps no place: $RC $OUT"
+smoke "502 broken"
+[[ $RC == 1 && "$OUT" == *"FAIL node22: app.apps.staging.ruumapps.net answers 502"* && "$OUT" == *"smoke-apps: FAILED"* ]] && ok "smoke-apps: an app that stays broken fails" || bad "smoke-apps broken: $RC $OUT"
+
+# --- status.sh --checks ------------------------------------------------------------------------
+W="$TMP/stg"; mkdir -p "$W/ops"
+cp "$STG/status.sh" "$W/status.sh"
+cat >"$W/lib.sh" <<'EOF'
+STG_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; STG_TUNNEL_KEY=/dev/null STG_TUNNEL_KNOWN_HOSTS=/dev/null STG_NAMES_TOFU=(A)
+stg_tunnel_up() { :; }; stg_warn() { :; }; stg_secret_stream() { :; }; stg_run() { :; }
+stg_on_exit() { trap "$1" EXIT; }
+EOF
+cat >"$W/tool.sh" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+for c in smoke smoke-apps report-headers-check error-log-check runtime-api-check egress-check jobs-check report-replicas-check report-edge-check; do
+  cat >"$W/ops/$c.sh" <<EOF
+echo "start $c smoke=\${RUUM_STAGING_SMOKE_NODE22:-} \${RUUM_STAGING_SMOKE_NODE22_PUBLIC:-} \${RUUM_STAGING_SMOKE_NODE22_BODY:-} rtapi=\${RUUM_RTAPI_HOST:-} caller=\${RUUM_RTAPI_CALLER_HOST:-} egress=\${RUUM_EGRESS_HOST:-},\${RUUM_EGRESS_APP_HOST:-} jobs=\${RUUM_JOBS_HOST:-}" >>"$W/log"
+$([[ $c != jobs-check ]] || echo "for _ in \$(seq 1 100); do grep -q 'start egress-check' '$W/log' && break; sleep 0.1; done")
+echo "end $c" >>"$W/log"
+echo "$c: done"
+exit 1
+EOF
+done
+printf '%s\n' STG_SMOKE_NODE22_HOST=smoke.x STG_SMOKE_RTAPI_CALLER_HOST=caller.x STG_SMOKE_EGRESS_HOST=egress.x STG_SMOKE_JOBS_HOST=job.x >"$TMP/secrets"
+: >"$W/log"; OUT="$(RUUM_SECRETS_FILE="$TMP/secrets" bash "$W/status.sh" --checks 2>&1)"; RC=$?
+[[ $RC == 0 && "$(grep -c ': done$' <<<"$OUT")" == 9 ]] && ok "status.sh runs every check, also after a failed one, and prints each output once" || bad "status.sh: $RC $OUT"
+apps="$(grep -oE '[a-z]+\.x' "$W/log" | sort -u | tr '\n' ' ')"
+[[ "$apps" == "caller.x egress.x job.x " ]] && ok "the checks name three apps (and the caller's API is the fourth): as many as a space may run" || bad "the checks wake: $apps"
+grep -q 'start smoke-apps smoke=caller.x 1 ruum-rtdeploy-caller ' "$W/log" && grep -qF "res.end('ruum-rtdeploy-caller\\n')" "$STG/testapps/node22-caller/server.js" &&
+  ok "the smoke check takes the caller, public, with the text of its page" || bad "the smoke check: $(grep 'start smoke-apps' "$W/log")"
+at() { grep -n "^$1 $2" "$W/log" | cut -d: -f1; }
+(($(at end jobs-check) > $(at start egress-check) && $(at end jobs-check) < $(at start report-edge-check) && $(at start jobs-check) < $(at end egress-check))) &&
+  ok "the jobs check runs beside the others and has ended before the last check starts" || bad "status.sh order: $(cat "$W/log")"
+(($(grep -n '^jobs-check: done' <<<"$OUT" | cut -d: -f1) == 8)) && ok "its output comes whole, before the last check's" || bad "the order of the output: $OUT"
+printf 'STG_SMOKE_NODE22_HOST=smoke.x\n' >"$TMP/secrets"
+: >"$W/log"; RUUM_SECRETS_FILE="$TMP/secrets" bash "$W/status.sh" --checks >/dev/null 2>&1
+grep -q 'start runtime-api-check .* rtapi=smoke.x caller= ' "$W/log" && grep -q 'start egress-check .* egress=smoke.x, ' "$W/log" && grep -q 'start smoke-apps smoke= ' "$W/log" &&
+  ok "without the caller the checks take the smoke app" || bad "status.sh without the caller: $(cat "$W/log")"
+[[ $failed == 0 ]] && echo "app-call: all passed"
+exit "$failed"
