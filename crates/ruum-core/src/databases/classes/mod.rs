@@ -1820,6 +1820,30 @@ impl DatabaseService {
         req: ConfirmRequest,
         if_revision: Option<i64>,
     ) -> Result<Written<super::Database>> {
+        self.confirm_all(ctx, public_url, id, req, if_revision, true)
+            .await
+    }
+
+    /// [`Self::confirm_columns`] for a migration that holds the migration lock of the database and has
+    /// synced its columns: a sync here would wait for that same lock until it gives up.
+    pub(in crate::databases) async fn confirm_columns_locked(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: ConfirmRequest,
+    ) -> Result<Written<super::Database>> {
+        self.confirm_all(ctx, "", id, req, None, false).await
+    }
+
+    async fn confirm_all(
+        &self,
+        ctx: &Context,
+        public_url: &str,
+        id: NodeId,
+        req: ConfirmRequest,
+        if_revision: Option<i64>,
+        sync: bool,
+    ) -> Result<Written<super::Database>> {
         refuse_share_link(ctx)?;
         if !ctx.actor.is_user() || ctx.scope.is_some() {
             return Err(confirm_user_required(public_url, ctx.tenant, id));
@@ -1846,7 +1870,9 @@ impl DatabaseService {
             }
             columns.push((col, c.class));
         }
-        self.sync_for_request(ctx.tenant, id).await;
+        if sync {
+            self.sync_for_request(ctx.tenant, id).await;
+        }
         let rows = d.columns.list(ctx.tenant, id).await?;
         for (i, (c, _)) in columns.iter().enumerate() {
             if !rows.iter().any(|r| r.is_live() && &r.column == c) {

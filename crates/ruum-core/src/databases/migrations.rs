@@ -2132,7 +2132,7 @@ impl DatabaseService {
         // person confirms them again (backlog D2-4).
         let mut last = None;
         for _ in 0..2 {
-            match self.confirm_columns(ctx, "", node, req.clone(), None).await {
+            match self.confirm_columns_locked(ctx, node, req.clone()).await {
                 Ok(_) => return,
                 Err(e) => last = Some(e),
             }
