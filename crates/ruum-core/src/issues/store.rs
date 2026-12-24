@@ -684,6 +684,12 @@ pub trait IssueStore: Send + Sync {
     #[cfg(test)]
     fn set_test_fail_error_groups(&self, _fail: bool) {}
 
+    /// The calls of [`IssueStore::error_group`] so far (the in-memory store counts them).
+    #[cfg(test)]
+    fn test_error_group_reads(&self) -> usize {
+        0
+    }
+
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
 

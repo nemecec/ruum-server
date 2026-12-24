@@ -331,9 +331,6 @@ pub(super) struct Monitor {
     /// Batches that took an app's admission lock.
     #[cfg(test)]
     pub(super) admissions: std::sync::atomic::AtomicUsize,
-    /// Reads of a group by its fingerprint.
-    #[cfg(test)]
-    pub(super) group_lookups: std::sync::atomic::AtomicUsize,
     archive_slot: Arc<tokio::sync::Semaphore>,
     deployments: Mutex<DeploymentCache>,
     archive_reads: Mutex<HashMap<(TenantId, Environment), std::time::Instant>>,
@@ -353,8 +350,6 @@ impl Monitor {
             flushes: Default::default(),
             #[cfg(test)]
             admissions: Default::default(),
-            #[cfg(test)]
-            group_lookups: Default::default(),
             archive_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployments: Mutex::new(VecDeque::new()),
             archive_reads: Mutex::new(HashMap::new()),
@@ -641,7 +636,8 @@ impl Monitor {
                     browser: is_browser_log(r),
                 };
                 // Each fingerprint of the batch counts, also one that found no group: a batch
-                // reads at most this many groups, whatever the admission lock does.
+                // looks for at most this many, whatever the admission lock does. Only the first
+                // new one is read twice (again under the lock).
                 let target = if targets.len() + unrouted.len() >= MAX_ROUTED_PER_BATCH {
                     if unmapped || no_overflow {
                         None
@@ -794,9 +790,6 @@ impl Monitor {
         id: &SourceIdentity,
         fp: &str,
     ) -> Result<Option<crate::issues::store::IssueRow>> {
-        #[cfg(test)]
-        self.group_lookups
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         services
             .issues
             .store()

@@ -50,6 +50,8 @@ pub struct MemoryIssueStore {
     admission_pool: Mutex<Option<(Arc<tokio::sync::Semaphore>, std::time::Duration)>>,
     #[cfg(test)]
     fail_error_groups: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    error_group_reads: std::sync::atomic::AtomicUsize,
     inner: Mutex<Inner>,
 }
 
@@ -69,6 +71,8 @@ impl MemoryIssueStore {
             admission_pool: Mutex::new(None),
             #[cfg(test)]
             fail_error_groups: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            error_group_reads: Default::default(),
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -185,6 +189,9 @@ impl IssueStore for MemoryIssueStore {
         app: NodeId,
         fp: &str,
     ) -> Result<Option<IssueRow>> {
+        #[cfg(test)]
+        self.error_group_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         if self
             .fail_error_groups
@@ -778,6 +785,12 @@ impl IssueStore for MemoryIssueStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) =
             Some((Arc::new(tokio::sync::Semaphore::new(connections)), wait));
+    }
+
+    #[cfg(test)]
+    fn test_error_group_reads(&self) -> usize {
+        self.error_group_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]

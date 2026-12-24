@@ -230,7 +230,8 @@ fn parts<'a, 'v>(values: &'a [&'v str]) -> impl Iterator<Item = &'a [&'v str]> {
 }
 
 /// [`CompiledRedactor::redact`] with one small automaton in memory at a time. Only the values
-/// that occur in the text get one.
+/// that occur in the text get one: the search for one value is linear in the text and builds
+/// nothing, and it costs much less than the automaton of the value.
 fn redact_in_parts(text: &str, values: &[String]) -> String {
     let present = |text: &str| -> Vec<&str> {
         values

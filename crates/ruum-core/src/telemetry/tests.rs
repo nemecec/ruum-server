@@ -1657,6 +1657,8 @@ fn addresses_go_and_code_paths_stay() {
             "node:[redacted-ip]:443",
         ),
         ("2001:db8::1:2:3:4:5:51234", "[redacted-ip]:51234"),
+        ("remote:::1", "remote:[redacted-ip]"),
+        ("2001:db8:::443", "[redacted-ip]:443"),
         // A private address in mixed case and without a digit.
         ("peer fdab::caFe up", "peer [redacted-ip] up"),
         ("peer=xFdab::cafey", "peer=x[redacted-ip]y"),

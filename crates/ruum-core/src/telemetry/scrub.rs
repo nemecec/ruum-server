@@ -1450,12 +1450,10 @@ fn scan_ip_runs(
         }
         // A word or a port joined with one `:` to a full address (`remote:2001:...`,
         // `2001:...:1234:51234`) is one group too many: try without the first group, without the
-        // last one, and without both.
-        let single = |k: usize| {
-            core.as_bytes().get(k + 1) != Some(&b':') && (k == 0 || core.as_bytes()[k - 1] != b':')
-        };
-        let head = core.find(':').filter(|&k| single(k)).map(|k| k + 1);
-        let tail = core.rfind(':').filter(|&k| single(k));
+        // last one, and without both. A cut inside a `::` leaves a lone `:`, which no address has;
+        // a cut at `:::` leaves the address's own `::` (`remote:::1`, `2001:db8:::443`).
+        let head = core.find(':').map(|k| k + 1);
+        let tail = core.rfind(':');
         for (from, to) in [(head, None), (None, tail), (head, tail)] {
             if from.is_some() || to.is_some() {
                 cands.push((
