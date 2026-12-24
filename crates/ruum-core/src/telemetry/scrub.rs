@@ -1315,6 +1315,12 @@ fn is_private(group: &str) -> bool {
             || (b[1] == b'e' && matches!(b[2], b'8' | b'9' | b'a' | b'b')))
 }
 
+/// Whether a group that an address starts with ([`starts_an_address`]), as a whole word, is no name
+/// that code uses. `Feed::face` is a path; `ffAe::caFe` is an address in any mix of cases.
+fn is_no_name(group: &str) -> bool {
+    starts_an_address(group) && !group.eq_ignore_ascii_case("feed")
+}
+
 /// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
 /// not a piece of a code path such as `Self::default`, `Sha256::decode`, `f64::add`, `std::fmt` or
 /// `Vec::new` (backlog T-176, T-180).
@@ -1346,7 +1352,8 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
         let shape = starts_an_address(first) || alone;
         // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
         // like a private address (`fdab`, `feab`), so there any mix of cases is an address too.
-        return shape && (has_digit || is_private(first) || (one_case && !touched));
+        return shape
+            && (has_digit || is_private(first) || (!touched && (one_case || is_no_name(first))));
     }
     if lettered && touched {
         // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
@@ -1359,7 +1366,7 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
         || colons > 2
         || (!cand.starts_with(':')
             && starts_an_address(groups[0])
-            && (one_case || is_private(groups[0])))
+            && (one_case || is_no_name(groups[0])))
 }
 
 /// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first

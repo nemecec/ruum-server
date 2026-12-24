@@ -1673,6 +1673,9 @@ fn addresses_go_and_code_paths_stay() {
         // A link-local address too.
         ("peer feab::caFe up", "peer [redacted-ip] up"),
         ("peer=xFebf::cafey", "peer=x[redacted-ip]y"),
+        // Multicast.
+        ("peer ffae::caFe up", "peer [redacted-ip] up"),
+        ("route ffAe:: up", "route [redacted-ip] up"),
     ] {
         assert_eq!(redact_ips(text), clean, "{text}");
     }
@@ -1682,6 +1685,7 @@ fn addresses_go_and_code_paths_stay() {
         "Vec::new",
         "Abc::face",
         "Dead::beef",
+        "Feed::face",
         "std::f64::consts",
         "f64::add",
         "i32::default",
