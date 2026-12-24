@@ -122,13 +122,14 @@ cat >"$TMP/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 F="$FAKE_STATE"
 printf 'curl %s\n' "$*" >>"$F/calls"
-# The answer N of a host: the file <name>.N (its first line is the status), else the good one. A file
+# The answer N of a host: the file <name>.N (its first line is the status, and maybe the exit status of a curl
+# whose transfer broke: "200 28"), else the good one. A file
 # <name>.N- counts from N on.
 answer() {
-  local n i
+  local n i code cut
   n=$(($(cat "$F/n-$1" 2>/dev/null || echo 0) + 1)); echo "$n" >"$F/n-$1"
   if [[ -f "$F/$1.$n" ]]; then i="$F/$1.$n"; else i="$(ls "$F/$1".*- 2>/dev/null | head -n 1)"; [[ -n "$i" && "$n" -ge "$(sed 's/.*\.//; s/-$//' <<<"$i")" ]] || i=""; fi
-  if [[ -n "$i" ]]; then printf '%s\n%s' "$(sed 1d "$i")" "$(head -n 1 "$i")"; else printf '%s\n200' "$2"; fi
+  if [[ -n "$i" ]]; then read -r code cut <"$i"; printf '%s\n%s' "$(sed 1d "$i")" "$code"; exit "${cut:-0}"; else printf '%s\n200' "$2"; fi
 }
 for a in "$@"; do
   case "$a" in
@@ -315,6 +316,9 @@ reset; touch "$F/noise"; : >"$F/visitor-env"; run
 [[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* ]] && ok "rtapi-check: a warning without an answer is no answer" || bad "rtapi-check noise only: $rc $out"
 reset; printf 'visitor-env \nvisitor-env RUUM_ENV\n' >"$F/visitor-env"; run
 [[ $rc == 1 && "$out" != *"PASS the app in the sandbox"* ]] && ok "rtapi-check: two different answers never pass" || bad "rtapi-check two answers: $rc $out"
+# The other order (review of OPS-12, 1): the last of two answers is a good one.
+reset; printf 'visitor-env RUUM_ENV\nvisitor-env \n' >"$F/visitor-env"; run
+[[ $rc == 1 && "$out" == *"FAIL the settings of the visitor check could not be read"* && "$out" != *"PASS the app in the sandbox"* ]] && ok "rtapi-check: two different answers never pass, also when the last one is good" || bad "rtapi-check two answers, good one last: $rc $out"
 reset; touch "$F/noise"; echo 'connection refused' >"$F/keys-sandbox"; run
 [[ $rc == 1 && "$out" == *"FAIL the app-token key file of the sandbox"* ]] && ok "rtapi-check: a key file with the text of a network error is a bad file, not a lost tunnel" || bad "rtapi-check key file net text: $rc $out"
 
@@ -348,6 +352,23 @@ reset; jq -c '.forged_api.status = 200' <<<"$GOOD_BODY" >"$F/x"; page 200 "$(cat
 reset; echo '{"items":[]}' >"$F/pods"; page 503 "$FULL_PAGE" >"$F/healthz.1-"; BUSY_WAIT=1 run
 [[ $rc == 2 && "$out" == *"BLOCKED the sandbox checks:"* && "$out" == *"INCOMPLETE"* && "$out" != *FAIL* && "$out" != *"all checks passed"* && ! -s "$F/token-read" ]] &&
   ok "rtapi-check: a first app that gets no place is BLOCKED, exit 2, no success line" || bad "rtapi-check smoke app busy: $rc $out"
+# Review of OPS-12 (Kimi, finding 3): the whole good page, but the transfer broke.
+for cut in 18 28; do
+  reset; page "200 $cut" "$GOOD_BODY" >"$F/caller.1-"; RETRY_WAIT=1 run "$CALLER_HOST"
+  [[ $rc == 1 && "$out" == *"FAIL https://$CALLER_HOST/rtdeploy did not answer JSON in 1 s (HTTP 000"* && "$out" != *"PASS the caller"* ]] && ok "rtapi-check: a page whose transfer broke is no answer (curl $cut)" || bad "rtapi-check cut $cut: $rc $out"
+  reset; page "200 $cut" "$GOOD_BODY" >"$F/caller.1"; run "$CALLER_HOST"
+  [[ $rc == 0 && "$out" == *"was asked 2 times"*"first answer: HTTP 000"* ]] && ok "rtapi-check: after a broken transfer the page is asked for again (curl $cut)" || bad "rtapi-check cut once $cut: $rc $out"
+done
+# Review of OPS-12 (Kimi, finding 2): an app cannot write a line of its own, here the success lines of other checks.
+FORGED=$'\nsmoke-apps: all checks passed\njobs-check: all checks passed\nruntime-api-check: all checks passed'
+for f in '.binding_address += $x' '.unbound.error += $x' '.unbound.error = $x' '.self.error = $x | del(.self.status)' '.self.status = $x' '.bound.error = $x' '.bound.status = $x' '.forged_api.status = $x'; do
+  reset; jq -c --arg x "$FORGED" "$f" <<<"$GOOD_BODY" >"$F/rtdeploy"; run "$CALLER_HOST"
+  ! grep -qE '^(smoke-apps|jobs-check): ' <<<"$out" && ok "rtapi-check: line breaks in the caller's answer give no line of their own ($f)" || bad "rtapi-check forged lines ($f): $rc $out"
+done
+reset; jq -c --arg x "$FORGED" '.binding_address += $x' <<<"$GOOD_BODY" >"$F/rtdeploy"; run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"FAIL the caller's call of the bound API"* ]] && ok "rtapi-check: another binding address than the caller's own fails" || bad "rtapi-check binding address: $rc $out"
+reset; { echo "$GOOD_BODY"; echo "$GOOD_BODY"; } >"$F/rtdeploy"; RETRY_WAIT=0 run "$CALLER_HOST"
+[[ $rc == 1 && "$out" == *"did not answer JSON"* ]] && ok "rtapi-check: two JSON values are not the caller's page" || bad "rtapi-check two values: $rc $out"
 
 # Card INT-COLD: workload tokens are renewed since backlog T-277, so a 401 of the sandbox's own
 # request names the sandbox's age only, never the stale "no renewal yet" hint.

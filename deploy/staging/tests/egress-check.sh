@@ -77,6 +77,7 @@ if [[ -s "$S/busy-$k" ]] && (($(cat "$S/busy-$k") > 0)); then
 fi
 [[ $k == healthz ]] && printf ok || cat "$S/page"
 printf '\n200'
+[[ $k == healthz || ! -f "$S/cut" ]] || exit 28
 FAKE
 chmod +x "$TMP/bin/"*
 
@@ -112,6 +113,16 @@ setup appdown
 : >"$S/page"
 run
 code 1 "once the setting names the app, an app that does not answer fails"
+setup cut
+touch "$S/cut"
+run
+code 1 "a good page whose transfer breaks at the end is no answer"
+[[ "$OUT" != *"all checks passed"* ]] && ok "egress-check: no success line after a broken transfer" || bad "egress-check: a broken transfer: $OUT"
+setup forged
+jq -c '.fetch = {error: "x\njobs-check: all checks passed"}' <<<"$PAGE" >"$S/page"
+run
+code 1 "a wrong result fails"
+! grep -q '^jobs-check' <<<"$OUT" && ok "egress-check: a line break in the app's answer gives no line of its own" || bad "egress-check: a forged line: $OUT"
 # Card OPS-12: no place in the space.
 setup waits
 echo 2 >"$S/busy-egress"

@@ -241,7 +241,7 @@ run data-cluster-check.sh DATA_CLUSTER=on TESTED=; [[ $RC == 0 ]] && has "NOTE d
 run data-cluster-check.sh DATA_CLUSTER=off NODE_FREE=3000000000; [[ $RC == 0 ]] && has "NOTE disk of n1" "the disks of the nodes are checked with the switch off too (O-85)"
 has "PASS disk of n1: the kubelet removes unused images above 75 % of /var, down to 65 %" "the clean-up of images as committed passes (O-85)"
 run data-cluster-check.sh DATA_CLUSTER=off 'CONFIGZ={"kubeletconfig":{"imageGCHighThresholdPercent":85,"imageGCLowThresholdPercent":80}}'
-[[ $RC == 0 ]] && has "NOTE disk of n1: the kubelet removes unused images above 85 % of /var, not above 75 %" "a node with the kubelet's default thresholds is a NOTE"
+[[ $RC == 0 ]] && has "NOTE disk of n1: the kubelet removes unused images above 85 % of /var, down to 80 %; wanted: above 75 %, down to 65 % (" "a node with the kubelet's default thresholds is a NOTE"
 APP=0190f0f0-0000-7000-8000-000000000002
 run data-app-check.sh --app "$APP"
 [[ $RC == 0 ]] && has "all checks passed" "the test app passes" || bad "the test app: $OUT"

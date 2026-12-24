@@ -47,7 +47,7 @@ else
     gc="$(kread --nonempty kubectl get --raw "/api/v1/nodes/$n/proxy/configz" |
       jq -r '.kubeletconfig | "\(.imageGCHighThresholdPercent) \(.imageGCLowThresholdPercent)"' 2>/dev/null)" || gc=""
     if ! [[ "$gc" =~ ^[0-9]+\ [0-9]+$ ]]; then bad "disk of $n: cannot read when the kubelet removes unused images: $(kread_err)"
-    elif [[ "$gc" != "$gc_want" ]]; then note "disk of $n: the kubelet removes unused images above ${gc% *} % of /var, not above ${gc_want% *} % (README \"Room on the nodes' disks\": the hand step is not done)"
+    elif [[ "$gc" != "$gc_want" ]]; then note "disk of $n: the kubelet removes unused images above ${gc% *} % of /var, down to ${gc#* } %; wanted: above ${gc_want% *} %, down to ${gc_want#* } % (README \"Room on the nodes' disks\": the hand step is not done)"
     else pass "disk of $n: the kubelet removes unused images above ${gc% *} % of /var, down to ${gc#* } %"; fi
   done
 fi

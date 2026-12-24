@@ -14,7 +14,8 @@ bad() { printf 'FAIL image-gc: %s\n' "$*"; failed=1; }
 d() { printf 'sha256:%064d' "$1"; }
 APP=ruum/01a1ce73-276a-77f7-a184-9ef89962a6b0/01a23346-fda7-7686-9bdb-cce9e11fd88d
 REG=registry.ruum.internal:5000
-mkdir -p "$TMP/bin"
+mkdir -p "$TMP/bin" "$TMP/broken"
+export REAL="$PATH"
 cat >"$TMP/bin/talosctl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -80,6 +81,20 @@ cat >"$TMP/bin/sha256sum" <<'EOF'
 [[ "$*" == "-c --status" ]] || exit 9
 read -r want file; grep -qF "\"is\":\"sha256:$want\"" "$file"
 EOF
+# The fakes themselves use the real tools, also when the check gets a broken one.
+for f in talosctl kubectl curl sha256sum; do { echo '#!/usr/bin/env bash'; echo 'PATH="$REAL"'; sed 1d "$TMP/bin/$f"; } >"$TMP/bin/x"; mv "$TMP/bin/x" "$TMP/bin/$f"; done
+# broken_tool NAME: a tool that fails as with an I/O error at its call number $BREAK_AT, or at every call (all).
+broken_tool() {
+  rm -f "$TMP/broken/"*
+  cat >"$TMP/broken/$1" <<'EOF'
+#!/usr/bin/env bash
+PATH="$REAL" t="${0##*/}"
+echo x >>"$S/calls-$t"; n="$(grep -c x "$S/calls-$t")"
+[[ "$BREAK_AT" != all && "$BREAK_AT" != "$n" ]] || { echo "$t: Input/output error" >&2; exit 2; }
+exec "$t" "$@"
+EOF
+  chmod +x "$TMP/broken/$1"
+}
 chmod +x "$TMP/bin/"*
 export S="$TMP/state"
 row() { printf '10.0.0.1   %s   %s   1.0 MB   %s   2026-11-11T00:00:00Z\n' "$1" "$2" "${3:-io.cri-containerd.image=managed}"; }
@@ -140,5 +155,21 @@ grep -qF "in ('$(d 4)')" "$S/sql" && grep -qF 'default_transaction_read_only=on'
 gone; run ROWS="read\nkept $(d 4) ready until 2026-12-24 16:14\n"; is 1 "FAIL the app image $(d 4) is not in the cluster registry, and the platform keeps it (ready until 2026-12-24 16:14 UTC)" "an app image that only the nodes have and the platform keeps fails"
 gone; run DB_FAIL=1; is 2 "NOT READ which images the platform still keeps" "a database that cannot be asked is no result"
 gone; run ROWS=; is 2 "NOT READ which images the platform still keeps" "an empty answer of the database is no result"
+# Review of OPS-12 (Kimi, finding 1): a tool that fails in the middle leaves images without an answer. That is
+# never "every image can be pulled again", also with images that only the nodes have. BREAK_CALLS="$(seq 1 45)"
+# breaks every single call (minutes; done by hand for the review; there one failed jq of an index.json passes,
+# rightly: that read is made again).
+for tool in sort grep sed awk jq; do
+  broken_tool "$tool"
+  for at in ${BREAK_CALLS:-all 1 2 3}; do
+    for case in reset gone; do
+      $case; run PATH="$TMP/broken:$TMP/bin:$REAL" BREAK_AT="$at"
+      calls="$(cat "$S/calls-$tool" 2>/dev/null | wc -l | tr -d ' ')"
+      if [[ $at != all && "$calls" -lt "$at" ]]; then continue; fi
+      [[ $RC != 0 && "$OUT" != *"every image can be pulled again"* ]] && ok "a broken $tool (call: $at, $case) is no pass" || bad "a broken $tool (call: $at, $case) passes: $OUT"
+    done
+  done
+done
+gone; run ROWS="read\nsomething else\n"; is 2 "its answer has another form" "an answer of the database of another form is no result"
 [[ $failed == 0 ]] && echo "image-gc: all passed"
 exit "$failed"

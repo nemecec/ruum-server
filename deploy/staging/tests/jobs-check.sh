@@ -41,7 +41,12 @@ cat >"$TMP/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 F="$FAKE_STATE"; now="$(cat "$F/now")"
 echo "$*" >>"$F/curl-calls"
-if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then printf '%s' "$(cat "$F/outside")"; exit 0; fi
+if [[ "$*" == *"-X POST"*"/jobs/tick" ]]; then
+  # outside-cut: how many of the next calls break off after the status.
+  printf '%s' "$(cat "$F/outside")"; n="$(cat "$F/outside-cut" 2>/dev/null || echo 0)"
+  ((n > 0)) || exit 0
+  echo $((n - 1)) >"$F/outside-cut"; exit 28
+fi
 [[ -f "$F/app-down" ]] && exit 7
 # runs: "<time> <run>" lines; the app shows those that have come.
 # reboot-at: the app restarts then, and its list starts again.
@@ -181,6 +186,11 @@ reset; echo $((DUE + 30)) >"$F/pod-gone-at"; run
 want 2 'jobs-check: INCOMPLETE (a cluster read failed, not a check result: run it again)' 'was replaced or restarted' "a runtime API pod that goes away meanwhile makes the check incomplete (Kimi review 11)"
 reset; printf 200 >"$F/outside"; run
 want 1 'jobs-check: FAILED' "answered 200, want the app's 403" "an app that lets anybody start its job fails"
+# Review of OPS-12 (Kimi, finding 3): a status whose transfer broke is no answer.
+reset; echo 99 >"$F/outside-cut"; run
+want 1 'jobs-check: FAILED' "answered nothing whole, want the app's 403" "a 403 whose transfer always breaks does not count"
+reset; echo 1 >"$F/outside-cut"; run
+want 0 "$PASSED" 'refused by the app (403)' "a request from outside that broke off once is sent again"
 reset; echo 0 >"$F/step"; run
 want 1 'jobs-check: FAILED' 'the queue did not go on' "a queue that does not go on fails"
 reset; touch "$F/no-row"; run

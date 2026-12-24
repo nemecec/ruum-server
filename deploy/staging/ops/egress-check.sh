@@ -52,9 +52,9 @@ APP="${RUUM_EGRESS_APP_HOST:-}"
 WAKE_WAIT="${RUUM_EGRESS_WAKE_WAIT:-240}"
 [[ "$WAKE_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "egress-check: RUUM_EGRESS_WAKE_WAIT must be a number" >&2; exit 64; }
 failed=0 readerr=0 skipped=0 busy=0
-pass() { printf 'PASS egress: %s\n' "$*"; }
-fail() { printf 'FAIL egress: %s\n' "$*"; failed=1; }
-unread() { printf 'ERROR egress: %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
+pass() { app_say "PASS egress: $*"; }
+fail() { app_say "FAIL egress: $*"; failed=1; }
+unread() { app_say "ERROR egress: $* (a cluster read, not a check result)"; readerr=1; }
 # noplace WHAT: a test app got no place in its space in the whole wait (card OPS-12): nothing is proven, so
 # there is no success line, and release.sh stops and names it.
 noplace() { printf 'BLOCKED egress: %s: %s, also after %s s (no place for a test app, not a check result)\n' "$1" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"; busy=1; }

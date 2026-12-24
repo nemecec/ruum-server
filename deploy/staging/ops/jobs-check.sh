@@ -47,11 +47,11 @@ POLL="${RUUM_JOBS_POLL:-5}"
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 SLUG_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 failed=0 readerr=0 tested=skipped busy=0
-pass() { printf 'PASS jobs: %s\n' "$*"; }
-fail() { printf 'FAIL jobs: %s\n' "$*"; failed=1; }
-note() { printf 'NOTE jobs: %s\n' "$*"; }
-skip() { printf 'SKIP jobs: %s\n' "$*"; }
-unread() { printf 'ERROR jobs: %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
+pass() { app_say "PASS jobs: $*"; }
+fail() { app_say "FAIL jobs: $*"; failed=1; }
+note() { app_say "NOTE jobs: $*"; }
+skip() { app_say "SKIP jobs: $*"; }
+unread() { app_say "ERROR jobs: $* (a cluster read, not a check result)"; readerr=1; }
 finish() {
   if [[ $failed != 0 ]]; then echo "jobs-check: FAILED"; exit 1
   elif [[ $busy != 0 ]]; then echo "jobs-check: INCOMPLETE (the test app got no place in its space: run it again when other apps of the space sleep)"; exit 2
@@ -165,9 +165,9 @@ fi
 # not check signatures, so a 200 here means that such a header reached it.
 b64url() { base64 | tr '+/' '-_' | tr -d '=\n'; }
 forged="$(printf '{"alg":"EdDSA"}' | b64url).$(printf '{"actor":"app","env":"live","sub":"app:%s","aud":"app:%s"}' "$A" "$A" | b64url).eA"
-code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 40 -X POST -H "Ruum-User: $forged" "https://$HOST/jobs/tick" 2>/dev/null || true)"
+code="$(app_whole -o /dev/null -w '%{http_code}' --max-time 40 -X POST -H "Ruum-User: $forged" "https://$HOST/jobs/tick")" || code=""
 [[ "$code" == 403 ]] && pass "a request from outside to the path of the job, with a made-up Ruum-User, is refused by the app (403)" ||
-  fail "a request from outside to the path of the job answered ${code:-nothing}, want the app's 403"
+  fail "a request from outside to the path of the job answered ${code:-nothing whole}, want the app's 403"
 
 # stopped_apps: all stopped apps with jobs of the same space (the plan bounds its apps): "<app> <suspended|trashed>".
 stopped_apps() {
