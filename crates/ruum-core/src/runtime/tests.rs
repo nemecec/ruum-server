@@ -7,9 +7,9 @@ use super::memory::{
 };
 use super::program::{self, Step};
 use super::redact::{
-    LineRedactor, MAX_LINE_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRET_VALUE_BYTES,
-    MAX_SECRET_VALUES, REDACTED, check_secret_set, check_secret_value, find_matches,
-    find_matches_naive, marker_for, redact,
+    LARGEST_AUTOMATON, LineRedactor, MAX_AUTOMATON_BYTES, MAX_LINE_BYTES, MAX_SECRET_TOTAL_BYTES,
+    MAX_SECRET_VALUE_BYTES, MAX_SECRET_VALUES, REDACTED, check_secret_set, check_secret_value,
+    find_matches, find_matches_naive, marker_for, redact,
 };
 use super::*;
 use bytes::Bytes;
@@ -761,6 +761,54 @@ fn a_value_the_marker_rebuilds_hides_the_line() {
     let mut lines = texts(r.push("ok\nsecret>xx\n", at()));
     lines.extend(texts(r.finish(at())));
     assert_eq!(lines, vec!["ok".to_owned(), REDACTED.to_owned()]);
+}
+
+/// Values above [`MAX_AUTOMATON_BYTES`] never form one automaton, and the result is the same as
+/// with one (Kimi review of TELE-KEEP, finding 1).
+#[test]
+fn many_large_values_are_redacted_without_one_large_automaton() {
+    let values: Vec<String> = (0..100)
+        .map(|i| format!("{i:03}-").repeat(2048))
+        .chain([
+            "short-value".into(),
+            "short-value-longer".into(),
+            "secret>x".into(),
+        ])
+        .collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let text = format!(
+        "a {} b short-value-longer c\nd {}{} short-value\nsecret>xx\nend",
+        values[7], values[8], values[99]
+    );
+    LARGEST_AUTOMATON.with(|m| m.set(0));
+    let out = redact(&text, &values);
+    let largest = LARGEST_AUTOMATON.with(|m| m.get());
+    assert!(
+        (2..=MAX_AUTOMATON_BYTES + 1).contains(&largest),
+        "{largest} nodes in one automaton"
+    );
+    let r = REDACTED;
+    assert_eq!(out, format!("a {r} b {r} c\nd {r}{r} {r}\n{r}\nend"));
+    // Overlapping values of different parts: the leftmost, then the longest one wins, as in the
+    // reference search. Two values of 12,000 bytes never share an automaton.
+    let (x, y) = ("x".repeat(6000), "y".repeat(6000));
+    let (one, two, three) = (format!("{x}{y}"), format!("{y}{x}"), format!("{x}{y}{x}"));
+    let set = [one.as_str(), two.as_str(), three.as_str()];
+    for text in [
+        format!("{x}{y}{x}{y}"),
+        format!("-{y}{x}{y}-"),
+        format!("{x}{y}-{y}{x}"),
+    ] {
+        let mut want = text.clone();
+        for m in find_matches_naive(&text, &set).into_iter().rev() {
+            want.replace_range(m, REDACTED);
+        }
+        assert_eq!(redact(&text, &set), want);
+    }
+    // No value in the text: nothing is built.
+    LARGEST_AUTOMATON.with(|m| m.set(0));
+    assert_eq!(redact("nothing here", &values), "nothing here");
+    assert_eq!(LARGEST_AUTOMATON.with(|m| m.get()), 0);
 }
 
 #[test]

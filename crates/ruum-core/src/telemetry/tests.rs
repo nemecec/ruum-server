@@ -1599,7 +1599,8 @@ async fn server_logs_redact_ips_and_keep_code_paths() {
             &id,
             Batch {
                 logs: vec![text_log(
-                    "panic in Self::default -> Vec::decode (Abc::face) peer=203.0.113.42 v6=2001:db8::7",
+                    "panic in Self::default -> Vec::decode (Abc::face) peer=203.0.113.42 v6=2001:db8::7 \
+                     remote:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:51234 closed",
                 )],
                 ..Default::default()
             },
@@ -1614,6 +1615,7 @@ async fn server_logs_redact_ips_and_keep_code_paths() {
     let text = stored.logs[0].text.as_deref().unwrap();
     assert!(!text.contains("203.0.113.42"), "{text}");
     assert!(!text.contains("2001:db8::7"), "{text}");
+    assert!(!text.contains("7d0:8a2b"), "{text}");
     assert!(text.contains("Self::default"), "{text}");
     assert!(text.contains("Vec::decode"), "{text}");
     assert!(text.contains("Abc::face"), "{text}");
@@ -1641,6 +1643,24 @@ fn addresses_go_and_code_paths_stay() {
             "[[redacted-ip]]:80 [redacted-ip]",
         ),
         ("1203.0.113.7", "1[redacted-ip]"),
+        // A full address with one more group: a port, a word that ends in a to f, or both.
+        (
+            "client 2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:51234 closed",
+            "client [redacted-ip]:51234 closed",
+        ),
+        (
+            "remote:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234",
+            "remote:[redacted-ip]",
+        ),
+        (
+            "node:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:443",
+            "node:[redacted-ip]:443",
+        ),
+        ("2001:db8::1:2:3:4:5:51234", "[redacted-ip]:51234"),
+        // A private address in mixed case and without a digit.
+        ("peer fdab::caFe up", "peer [redacted-ip] up"),
+        ("peer=xFdab::cafey", "peer=x[redacted-ip]y"),
+        ("route fdAb:: up", "route [redacted-ip] up"),
     ] {
         assert_eq!(scrub::redact_ips(text), clean, "{text}");
     }

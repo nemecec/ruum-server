@@ -3380,6 +3380,42 @@ mod monitoring {
         assert_eq!(groups(&w, id.app).await.len(), 2);
     }
 
+    /// Kimi review of TELE-KEEP, finding 4: while the admission lock is not free, a batch of
+    /// distinct new errors still reads at most MAX_ROUTED_PER_BATCH groups and the overflow
+    /// parent once, and every record is stored.
+    #[tokio::test]
+    async fn admission_timeout_keeps_the_limit_of_group_lookups() {
+        let w = world().await;
+        w.s.issues
+            .store()
+            .configure_test_admission_pool(1, std::time::Duration::from_millis(60));
+        let id = source(&w).await;
+        let _held =
+            w.s.issues
+                .store()
+                .lock_error_groups(TenantId::new(), NodeId::new())
+                .await
+                .unwrap();
+        let limit = super::super::errors::MAX_ROUTED_PER_BATCH;
+        let n = 2 * limit;
+        let logs = (0..n)
+            .map(|i| {
+                let mut r = exception("o-1");
+                r.attributes[0] = Attribute::new("exception.type", format!("Kind{i}Error"));
+                r
+            })
+            .collect();
+        let batch = Batch {
+            logs,
+            ..Default::default()
+        };
+        let report = w.s.telemetry.ingest(&w.s, &id, batch).await.unwrap();
+        assert_eq!(report.stored_logs, n as u64);
+        assert_eq!(w.s.telemetry.monitoring_admissions(), 1);
+        assert_eq!(w.s.telemetry.monitoring_group_lookups(), limit + 1);
+        assert!(groups(&w, id.app).await.is_empty());
+    }
+
     /// Backlog T-202: a batch refused during monitoring preparation is not charged to
     /// `Meter::TelemetryBytes`.
     #[tokio::test]

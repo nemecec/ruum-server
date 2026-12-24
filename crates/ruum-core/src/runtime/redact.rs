@@ -194,9 +194,89 @@ impl CompiledRedactor {
 /// [`marker_for`] the values). At each position the longest value wins. A line in which a value
 /// appears again after the replacement (a value that overlaps the marker text) becomes the
 /// marker as a whole.
+///
+/// An automaton takes about 100 times the bytes of its values. So values of more than
+/// [`MAX_AUTOMATON_BYTES`] together never form one automaton: the text goes through one small
+/// automaton after another, with the same result.
 pub fn redact(text: &str, values: &[&str]) -> String {
     let values = normalize(values.iter().copied());
-    CompiledRedactor::new(&values).redact(text)
+    if values.iter().map(String::len).sum::<usize>() <= MAX_AUTOMATON_BYTES {
+        CompiledRedactor::new(&values).redact(text)
+    } else {
+        redact_in_parts(text, &values)
+    }
+}
+
+/// The most bytes of values that [`redact`] puts into one automaton (a longer single value has
+/// an automaton of its own).
+pub(crate) const MAX_AUTOMATON_BYTES: usize = 16 * 1024;
+
+/// The values in groups of at most [`MAX_AUTOMATON_BYTES`], or of one longer value.
+fn parts<'a, 'v>(values: &'a [&'v str]) -> impl Iterator<Item = &'a [&'v str]> {
+    let mut rest = values;
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fit = rest
+            .iter()
+            .take_while(|v| {
+                bytes += v.len();
+                bytes <= MAX_AUTOMATON_BYTES
+            })
+            .count();
+        let (part, left) = rest.split_at(fit.max(1).min(rest.len()));
+        rest = left;
+        (!part.is_empty()).then_some(part)
+    })
+}
+
+/// [`CompiledRedactor::redact`] with one small automaton in memory at a time. Only the values
+/// that occur in the text get one.
+fn redact_in_parts(text: &str, values: &[String]) -> String {
+    let present = |text: &str| -> Vec<&str> {
+        values
+            .iter()
+            .map(String::as_str)
+            .filter(|v| text.contains(v))
+            .collect()
+    };
+    let found = present(text);
+    if found.is_empty() {
+        return text.to_owned();
+    }
+    let marker = marker_for(values);
+    let mut best = vec![0u32; text.len()];
+    for part in parts(&found) {
+        Automaton::new(part).record_all(text.as_bytes(), &mut best);
+    }
+    let out = replace(text, &greedy(&best, 0, text.len()), marker);
+    let again = present(&out);
+    if again.is_empty() {
+        return out;
+    }
+    let mut lines: Vec<(&str, bool)> = out.split('\n').map(|l| (l, false)).collect();
+    for part in parts(&again) {
+        let ac = Automaton::new(part);
+        for (line, hit) in &mut lines {
+            *hit = *hit || ac.any(line.as_bytes());
+        }
+    }
+    let out = lines
+        .iter()
+        .map(|(line, hit)| if *hit { marker } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if present(&out).is_empty() {
+        out
+    } else {
+        marker.to_owned()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most nodes of one automaton that this thread built (for the tests).
+    pub(crate) static LARGEST_AUTOMATON: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Longest first, no empty values, no duplicates.
@@ -238,7 +318,7 @@ struct Automaton {
 }
 
 impl Automaton {
-    fn new(values: &[String]) -> Self {
+    fn new<S: AsRef<str>>(values: &[S]) -> Self {
         let mut a = Automaton {
             edges: vec![Vec::new()],
             fail: vec![ROOT],
@@ -249,7 +329,7 @@ impl Automaton {
         };
         for v in values {
             let mut n = ROOT;
-            for &b in v.as_bytes() {
+            for &b in v.as_ref().as_bytes() {
                 n = match a.edge(n, b) {
                     Some(next) => next,
                     None => {
@@ -269,6 +349,8 @@ impl Automaton {
             }
             a.terminal[n as usize] = true;
         }
+        #[cfg(test)]
+        LARGEST_AUTOMATON.with(|m| m.set(m.get().max(a.edges.len())));
         // Breadth first: a node's failure link is shallower, so it is done before the node.
         let mut queue: VecDeque<u32> = VecDeque::new();
         for &(_, child) in &a.edges[ROOT as usize] {
@@ -375,12 +457,18 @@ impl Automaton {
     /// The matches of the whole text, leftmost first, the longest value at each position.
     fn find_all(&self, text: &[u8]) -> Vec<Range<usize>> {
         let mut best = vec![0u32; text.len()];
+        self.record_all(text, &mut best);
+        greedy(&best, 0, text.len())
+    }
+
+    /// Notes every value of this automaton in `text` ([`record`]); `best` can hold the values of
+    /// other automatons already.
+    fn record_all(&self, text: &[u8], best: &mut [u32]) {
         let mut n = ROOT;
         for (i, &b) in text.iter().enumerate() {
             n = self.step(n, b);
-            self.matches_at(n, |len| record(&mut best, i + 1, len));
+            self.matches_at(n, |len| record(best, i + 1, len));
         }
-        greedy(&best, 0, text.len())
     }
 }
 

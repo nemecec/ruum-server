@@ -15,7 +15,7 @@
 //! | Estonian mobile numbers without `+372`: 7 or 8 digits that start with 5, in two groups (`5123 4567`), or in any form after a word such as `tel` or `phone` | pseudonym |
 //! | Long hex runs (32 or more, with a digit and a letter) | hidden |
 //! | Long base64 runs (40 or more, with a digit, an upper and a lower case letter) | hidden |
-//! | IPv4 and IPv6 addresses (excluding Rust/C++ code paths like `Self::default`, `Vec::decode`, `Abc::face`) | hidden |
+//! | IPv4 and IPv6 addresses (excluding Rust/C++ code paths like `Self::default`, `Vec::decode`, `Abc::face`; a version of four numbers such as `120.0.0.0` is a valid address and goes too) | hidden |
 //!
 //! A hidden match becomes [`REDACTED`] (`<hidden secret>`), a pseudonym match becomes
 //! `<person 8f3a91c2d4e5>` (the 12 hex characters of the pseudonym ID).
@@ -1343,6 +1343,15 @@ fn starts_an_address(group: &str) -> bool {
         }
 }
 
+/// Whether a private address (`fc00::/7`) starts with this group.
+fn is_private(group: &str) -> bool {
+    group.len() == 4
+        && matches!(
+            group.as_bytes()[..2],
+            [b'f' | b'F', b'c' | b'd' | b'C' | b'D']
+        )
+}
+
 /// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
 /// not a piece of a code path such as `Self::default`, `Sha256::decode`, `f64::add`, `std::fmt` or
 /// `Vec::new` (backlog T-176, T-180).
@@ -1373,12 +1382,8 @@ pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> 
         let alone = !touched && first.len() == 4 && second.len() == 4;
         let shape = starts_an_address(first) || alone;
         // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
-        // like a private address (`fdab`, `fcde`).
-        let private = matches!(
-            first.as_bytes(),
-            [b'f' | b'F', b'c' | b'd' | b'C' | b'D', ..]
-        );
-        return shape && (has_digit || (one_case && (private || !touched)));
+        // like a private address (`fdab`, `fcde`), so there any mix of cases is an address too.
+        return shape && (has_digit || is_private(first) || (one_case && !touched));
     }
     if lettered && touched {
         // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
@@ -1389,7 +1394,9 @@ pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> 
     has_digit
         || groups.len() > 2
         || colons > 2
-        || (one_case && !cand.starts_with(':') && starts_an_address(groups[0]))
+        || (!cand.starts_with(':')
+            && starts_an_address(groups[0])
+            && (one_case || is_private(groups[0])))
 }
 
 /// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first
@@ -1419,7 +1426,7 @@ fn scan_ip_runs(
         if run.as_bytes().iter().filter(|&&b| b == min_delim.0).count() < min_delim.1 {
             continue;
         }
-        let mut cands: Vec<(usize, usize)> = Vec::with_capacity(28);
+        let mut cands: Vec<(usize, usize)> = Vec::with_capacity(31);
         let trims: [&[char]; 3] = [&[], &['.'], &[':', '.']];
         for t in trims {
             let lead = run.len() - run.trim_start_matches(t).len();
@@ -1439,6 +1446,22 @@ fn scan_ip_runs(
                         }
                     }
                 }
+            }
+        }
+        // A word or a port joined with one `:` to a full address (`remote:2001:...`,
+        // `2001:...:1234:51234`) is one group too many: try without the first group, without the
+        // last one, and without both.
+        let single = |k: usize| {
+            core.as_bytes().get(k + 1) != Some(&b':') && (k == 0 || core.as_bytes()[k - 1] != b':')
+        };
+        let head = core.find(':').filter(|&k| single(k)).map(|k| k + 1);
+        let tail = core.rfind(':').filter(|&k| single(k));
+        for (from, to) in [(head, None), (None, tail), (head, tail)] {
+            if from.is_some() || to.is_some() {
+                cands.push((
+                    core_start + from.unwrap_or(0),
+                    core_start + to.unwrap_or(core.len()),
+                ));
             }
         }
         for (start, stop) in cands {

@@ -331,6 +331,9 @@ pub(super) struct Monitor {
     /// Batches that took an app's admission lock.
     #[cfg(test)]
     pub(super) admissions: std::sync::atomic::AtomicUsize,
+    /// Reads of a group by its fingerprint.
+    #[cfg(test)]
+    pub(super) group_lookups: std::sync::atomic::AtomicUsize,
     archive_slot: Arc<tokio::sync::Semaphore>,
     deployments: Mutex<DeploymentCache>,
     archive_reads: Mutex<HashMap<(TenantId, Environment), std::time::Instant>>,
@@ -350,6 +353,8 @@ impl Monitor {
             flushes: Default::default(),
             #[cfg(test)]
             admissions: Default::default(),
+            #[cfg(test)]
+            group_lookups: Default::default(),
             archive_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployments: Mutex::new(VecDeque::new()),
             archive_reads: Mutex::new(HashMap::new()),
@@ -517,6 +522,8 @@ impl Monitor {
         let mut skipped = 0usize;
         let mut admission_timed_out = false;
         let mut admission_skipped = 0usize;
+        // The hour's overflow issue was looked for without success and cannot be made now.
+        let mut no_overflow = false;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -633,8 +640,10 @@ impl Monitor {
                     location: frames.first().map(|f| format!("{}:{}", f.file, f.line)),
                     browser: is_browser_log(r),
                 };
-                let target = if targets.len() >= MAX_ROUTED_PER_BATCH {
-                    if unmapped {
+                // Each fingerprint of the batch counts, also one that found no group: a batch
+                // reads at most this many groups, whatever the admission lock does.
+                let target = if targets.len() + unrouted.len() >= MAX_ROUTED_PER_BATCH {
+                    if unmapped || no_overflow {
                         None
                     } else if let Some(t) = &more {
                         Some(Target {
@@ -648,11 +657,7 @@ impl Monitor {
                         // needs no admission lock (backlog T-202).
                         let overflow = crate::issues::errors::more_fp(received);
                         if !parents.contains_key(&overflow)
-                            && let Some(row) = services
-                                .issues
-                                .store()
-                                .error_group(id.tenant, id.app, &overflow)
-                                .await?
+                            && let Some(row) = self.known_group(services, id, &overflow).await?
                         {
                             parents.insert(overflow.clone(), row);
                         }
@@ -663,7 +668,10 @@ impl Monitor {
                                 .await?
                         };
                         match admitted {
-                            Admit::TimedOut => None,
+                            Admit::TimedOut => {
+                                no_overflow = true;
+                                None
+                            }
                             Admit::Held => {
                                 let t = services
                                     .issues
@@ -684,11 +692,7 @@ impl Monitor {
                     // lock is taken only for a fingerprint without a group, and route_error
                     // looks again under it.
                     let known = if guards.is_none() || unmapped {
-                        services
-                            .issues
-                            .store()
-                            .error_group(id.tenant, id.app, &fp)
-                            .await?
+                        self.known_group(services, id, &fp).await?
                     } else {
                         None
                     };
@@ -781,6 +785,23 @@ impl Monitor {
                 "error group admission timed out; unrouted records were stored without an issue");
         }
         Ok(rows)
+    }
+
+    /// The group of a fingerprint, when the app has one.
+    async fn known_group(
+        &self,
+        services: &crate::Services,
+        id: &SourceIdentity,
+        fp: &str,
+    ) -> Result<Option<crate::issues::store::IssueRow>> {
+        #[cfg(test)]
+        self.group_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        services
+            .issues
+            .store()
+            .error_group(id.tenant, id.app, fp)
+            .await
     }
 
     /// Takes the app's admission lock for the rest of the batch, once. When it is not free in time

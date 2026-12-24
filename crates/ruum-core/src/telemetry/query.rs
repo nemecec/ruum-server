@@ -1137,6 +1137,14 @@ impl TelemetryService {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Reads of an error group by its fingerprint (tests).
+    #[cfg(test)]
+    pub(crate) fn monitoring_group_lookups(&self) -> usize {
+        self.monitor
+            .group_lookups
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Records an authenticated app-to-app API call in the called app's telemetry store with the
     /// calling app as actor (card B-3b + G-3; design 9.10).
     ///
