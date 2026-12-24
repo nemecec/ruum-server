@@ -85,6 +85,25 @@ impl RawCopy for RawCopies {
             .await
     }
 
+    async fn hold_matches(
+        &self,
+        r: &ReportRawCopy,
+        until: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        self.days
+            .hold_matches(
+                r.tenant,
+                r.app,
+                &r.subject,
+                r.visit,
+                until,
+                r.generation,
+                now,
+            )
+            .await
+    }
+
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {
         if r.records.is_empty() {
             return Ok(false);
@@ -107,13 +126,15 @@ impl RawCopy for RawCopies {
         fields: &[String],
     ) -> Result<BTreeMap<String, Vec<RevealedEntry>>> {
         let key = self.keys.tenant_key(r.tenant).await?;
+        let readable = self.readable(r.tenant).await?;
         let mut out: BTreeMap<String, Vec<RevealedEntry>> = BTreeMap::new();
         for (record, own) in per_record(&r.records, fields) {
             let source = self.source_of(r.tenant, r.app, record).await?;
             let p = HmacPseudonymizer::new(source_telemetry_key(&key, &source));
             let paths: Vec<String> = own.iter().map(|(path, _)| path.clone()).collect();
             let opened = self
-                .reveal_into_issue(
+                .reveal_readable(
+                    &readable,
                     r.tenant,
                     r.app,
                     &r.subject,

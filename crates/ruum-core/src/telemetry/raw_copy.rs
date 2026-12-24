@@ -233,7 +233,15 @@ pub struct RawCopies {
     /// Every app of a tenant, for the erasure job (backlog T-183): the "never again" marker
     /// goes to each app, also to apps where the person has no key yet.
     pub(super) apps: Option<Arc<dyn crate::apps::store::AppStore>>,
+    /// Tenant plan lookup, so raw-copy reveals also refuse records older than the plan's days
+    /// (backlog T-323, T-512).
+    tenants: Option<Arc<dyn crate::tenants::TenantStore>>,
+    #[cfg(test)]
+    pub(crate) plan_reads: std::sync::atomic::AtomicUsize,
 }
+
+/// The oldest record whose values open for a tenant ([`RawCopies::readable`]).
+pub(crate) struct Readable(Option<OffsetDateTime>);
 
 impl RawCopies {
     pub(super) fn new(
@@ -246,12 +254,21 @@ impl RawCopies {
             keys,
             store,
             apps: None,
+            tenants: None,
+            #[cfg(test)]
+            plan_reads: Default::default(),
         }
     }
 
     /// The app directory of the erasure job (card G-4, backlog T-183).
     pub(super) fn with_apps(mut self, apps: Arc<dyn crate::apps::store::AppStore>) -> Self {
         self.apps = Some(apps);
+        self
+    }
+
+    /// Tenant lookup for plan-based retention checks on raw-copy reads (backlog T-323, T-512).
+    pub(super) fn with_tenants(mut self, tenants: Arc<dyn crate::tenants::TenantStore>) -> Self {
+        self.tenants = Some(tenants);
         self
     }
 
@@ -378,12 +395,42 @@ impl RawCopies {
             .await
     }
 
-    /// The caller verifies the reporter's consent and passes locators from its
-    /// trusted visit map. A missing record, key or requested field fails the whole request.
-    /// Crate-private: the issue reveal (`telemetry/issue_reveal.rs`, card X-2) is the only
-    /// caller outside tests (backlog T-173).
+    /// The days of the tenant's plan as a limit for [`Self::reveal_readable`]: one read of the
+    /// tenant for a whole preview or reveal, however many records it opens.
+    pub(crate) async fn readable(&self, tenant: TenantId) -> Result<Readable> {
+        let Some(tenants) = &self.tenants else {
+            return Ok(Readable(None));
+        };
+        #[cfg(test)]
+        self.plan_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let plan = tenants.find(tenant).await?.plan;
+        let floor = super::retention::readable_from(plan, crate::now());
+        Ok(Readable(Some(floor)))
+    }
+
+    /// [`Self::reveal_readable`] for one call.
     pub(crate) async fn reveal_into_issue(
         &self,
+        tenant: TenantId,
+        app: NodeId,
+        subject: &str,
+        records: &[RecordId],
+        fields: &[String],
+    ) -> Result<BTreeMap<Uuid, BTreeMap<String, AttrValue>>> {
+        let readable = self.readable(tenant).await?;
+        self.reveal_readable(&readable, tenant, app, subject, records, fields)
+            .await
+    }
+
+    /// The caller verifies the reporter's consent and passes locators from its
+    /// trusted visit map. A missing record, key or requested field fails the whole request.
+    /// `readable` comes from [`Self::readable`] of the same tenant: an older record is gone.
+    /// Crate-private: the issue reveal (`telemetry/issue_reveal.rs`, card X-2) and the preview of a
+    /// report are the only callers outside tests (backlog T-173).
+    pub(crate) async fn reveal_readable(
+        &self,
+        readable: &Readable,
         tenant: TenantId,
         app: NodeId,
         subject: &str,
@@ -396,6 +443,12 @@ impl RawCopies {
                 ErrorCode::ValidationFailed,
                 "Too many records or fields.",
             )));
+        }
+        if readable
+            .0
+            .is_some_and(|floor| records.iter().any(|r| r.time < floor))
+        {
+            return Err(gone());
         }
         let mut result = BTreeMap::new();
         for record in records {

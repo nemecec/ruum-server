@@ -15,6 +15,7 @@
 //! | Estonian mobile numbers without `+372`: 7 or 8 digits that start with 5, in two groups (`5123 4567`), or in any form after a word such as `tel` or `phone` | pseudonym |
 //! | Long hex runs (32 or more, with a digit and a letter) | hidden |
 //! | Long base64 runs (40 or more, with a digit, an upper and a lower case letter) | hidden |
+//! | IPv4 and IPv6 addresses (excluding Rust/C++ code paths like `Self::default`, `Vec::decode`, `Abc::face`; a version of four numbers such as `120.0.0.0` is a valid address and goes too) | hidden |
 //!
 //! A hidden match becomes [`REDACTED`] (`<hidden secret>`), a pseudonym match becomes
 //! `<person 8f3a91c2d4e5>` (the 12 hex characters of the pseudonym ID).
@@ -44,6 +45,8 @@
 use crate::privacy::HmacPseudonymizer;
 use crate::runtime::redact::REDACTED;
 use std::borrow::Cow;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -68,6 +71,7 @@ pub enum Pattern {
     Card,
     PersonalCode,
     Phone,
+    Ip,
     LongHex,
     LongBase64,
 }
@@ -297,6 +301,7 @@ fn scan(text: &str) -> Vec<Hit> {
     personal_codes(b, &mut all);
     phones(b, &mut all);
     estonian_mobiles(b, &mut all);
+    ips(text, &mut all);
     runs(b, &mut all);
     settle(
         all.into_iter()
@@ -1283,4 +1288,197 @@ fn runs(b: &[u8], out: &mut Vec<Match>) {
         }
         i = end.max(i + 1);
     }
+}
+
+/// Whether an IPv6 address of the public internet or of a private network can start with this
+/// group: the ranges in use (`2001`, `2400` to `2fff`, `3ffe`), private, link-local and multicast
+/// addresses. `a256` of `Sha256::default` and `2048` are none.
+fn starts_an_address(group: &str) -> bool {
+    let g = group.to_ascii_lowercase();
+    let b = g.as_bytes();
+    b.len() == 4
+        && match b[0] {
+            b'2' => g.starts_with("200") || b[1] >= b'4',
+            b'3' => g.starts_with("3ff"),
+            b'f' => matches!(b[1], b'c' | b'd' | b'f') || (b[1] == b'e' && b[2] >= b'8'),
+            _ => false,
+        }
+}
+
+/// Whether a private (`fc00::/7`) or link-local address (`fe80::/10`) starts with this group.
+fn is_private(group: &str) -> bool {
+    let g = group.to_ascii_lowercase();
+    let b = g.as_bytes();
+    b.len() == 4
+        && b[0] == b'f'
+        && (matches!(b[1], b'c' | b'd')
+            || (b[1] == b'e' && matches!(b[2], b'8' | b'9' | b'a' | b'b')))
+}
+
+/// Whether a group that an address starts with ([`starts_an_address`]), as a whole word, is no name
+/// that code uses. `Feed::face` is a path; `ffAe::caFe` is an address in any mix of cases.
+fn is_no_name(group: &str) -> bool {
+    starts_an_address(group) && !group.eq_ignore_ascii_case("feed")
+}
+
+/// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
+/// not a piece of a code path such as `Self::default`, `Sha256::decode`, `f64::add`, `std::fmt` or
+/// `Vec::new` (backlog T-176, T-180).
+///
+/// A path of two names is the hard case: `name::name`, where the second name starts with a letter
+/// (no name starts with a digit). Such a run is an address only when its first group is one that
+/// addresses in use start with, or when it stands alone with two groups of four.
+fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
+    let colons = cand.matches(':').count();
+    if colons < 2 || !cand.bytes().any(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if Ipv6Addr::from_str(cand).is_err() {
+        return false;
+    }
+    let groups: Vec<&str> = cand.split([':', '.']).filter(|g| !g.is_empty()).collect();
+    let has_digit = cand.bytes().any(|b| b.is_ascii_digit());
+    let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
+    let one_case = !cand.bytes().any(|b| b.is_ascii_uppercase())
+        || !cand.bytes().any(|b| b.is_ascii_lowercase());
+    let touched = [prev, next]
+        .iter()
+        .any(|c| c.is_some_and(|c| c.is_ascii_alphanumeric()));
+    let path = cand.split_once("::").filter(|(a, b)| {
+        colons == 2 && !a.is_empty() && b.starts_with(|c: char| c.is_alphabetic())
+    });
+    if let Some((first, second)) = path {
+        let alone = !touched && first.len() == 4 && second.len() == 4;
+        let shape = starts_an_address(first) || alone;
+        // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
+        // like a private address (`fdab`, `feab`), so there any mix of cases is an address too.
+        return shape
+            && (has_digit || is_private(first) || (!touched && (one_case || is_no_name(first))));
+    }
+    if lettered && touched {
+        // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
+        return groups.len() >= 3
+            || (groups.len() == 2 && has_digit && groups.iter().any(|g| g.len() >= 3));
+    }
+    // `fdab::` is an address, `face::` and `::add` are pieces of a path.
+    has_digit
+        || groups.len() > 2
+        || colons > 2
+        || (!cand.starts_with(':')
+            && starts_an_address(groups[0])
+            && (one_case || is_no_name(groups[0])))
+}
+
+/// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first
+/// matching candidate in each run. Linear in `raw`: runs without the required delimiter count
+/// are skipped immediately, and each qualifying run tries a bounded number of slices.
+fn scan_ip_runs(
+    raw: &str,
+    in_run: impl Fn(char) -> bool,
+    min_delim: (u8, usize),
+    is_ip: impl Fn(&str, Option<char>, Option<char>) -> bool,
+    mut on_match: impl FnMut(usize, usize),
+) {
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !in_run(c) {
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        while let Some(&(j, d)) = chars.peek() {
+            if !in_run(d) {
+                break;
+            }
+            end = j + d.len_utf8();
+            chars.next();
+        }
+        let run = &raw[i..end];
+        if run.as_bytes().iter().filter(|&&b| b == min_delim.0).count() < min_delim.1 {
+            continue;
+        }
+        let mut cands: Vec<(usize, usize)> = Vec::with_capacity(31);
+        let trims: [&[char]; 3] = [&[], &['.'], &[':', '.']];
+        for t in trims {
+            let lead = run.len() - run.trim_start_matches(t).len();
+            let len = run.trim_matches(t).len();
+            cands.push((lead, lead + len));
+        }
+        let (core_start, core_end) = cands[2];
+        let core = &run[core_start..core_end];
+        let first = core.find([':', '.']).unwrap_or(core.len());
+        let last = core.len() - core.rfind([':', '.']).map_or(0, |k| k + 1);
+        if first < core.len() {
+            for a in (first.saturating_sub(4)..first).filter(|&a| first - a <= 4) {
+                for b in (last.saturating_sub(4)..last).filter(|&b| last - b <= 4) {
+                    for (sa, sb) in [(a, 0), (0, b), (a, b)] {
+                        if sa > 0 || sb > 0 {
+                            cands.push((core_start + sa, core_end - sb));
+                        }
+                    }
+                }
+            }
+        }
+        // A word or a port joined with one `:` to a full address (`remote:2001:...`,
+        // `2001:...:1234:51234`) is one group too many: try without the first group, without the
+        // last one, and without both. A cut inside a `::` leaves a lone `:`, which no address has;
+        // a cut at `:::` leaves the address's own `::` (`remote:::1`, `2001:db8:::443`).
+        let head = core.find(':').map(|k| k + 1);
+        let tail = core.rfind(':');
+        for (from, to) in [(head, None), (None, tail), (head, tail)] {
+            if from.is_some() || to.is_some() {
+                cands.push((
+                    core_start + from.unwrap_or(0),
+                    core_start + to.unwrap_or(core.len()),
+                ));
+            }
+        }
+        for (start, stop) in cands {
+            if start >= stop {
+                continue;
+            }
+            let cand = &run[start..stop];
+            let prev = raw[..i + start].chars().next_back();
+            let next = raw[i + stop..].chars().next();
+            if is_ip(cand, prev, next) {
+                on_match(i + start, i + stop);
+                break;
+            }
+        }
+    }
+}
+
+/// The IPv6 addresses in `text`, in order, without the code paths that only look like one
+/// ([`is_ipv6_candidate`]; backlog T-176, T-180).
+pub fn ipv6_addresses(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    scan_ip_runs(
+        text,
+        |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
+        (b':', 2),
+        is_ipv6_candidate,
+        |start, end| found.push(start..end),
+    );
+    found
+}
+
+/// Finds IPv4 and IPv6 addresses in `text` for the core free-text scrubber (backlog T-180).
+fn ips(text: &str, out: &mut Vec<Match>) {
+    out.extend(ipv6_addresses(text).into_iter().map(|r| Match {
+        start: r.start,
+        end: r.end,
+        pattern: Pattern::Ip,
+    }));
+    scan_ip_runs(
+        text,
+        |c| c.is_ascii_digit() || c == '.',
+        (b'.', 3),
+        |cand, _, _| Ipv4Addr::from_str(cand).is_ok(),
+        |start, end| {
+            out.push(Match {
+                start,
+                end,
+                pattern: Pattern::Ip,
+            });
+        },
+    );
 }

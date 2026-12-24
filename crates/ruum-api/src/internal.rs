@@ -913,7 +913,7 @@ pub mod gateway {
         }
         // A slot of this process: the work of all browser batches together stays bounded
         // (independent review of G-2, finding 6). The gateway answers the visitor `503`.
-        let Some(_slot) = s.services.telemetry.browser_slot() else {
+        let Some(_slot) = s.services.telemetry.browser_slot(req.tenant_id) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         // 3. Check the deployment in the core's own store (fail closed on unknown/non-serving).

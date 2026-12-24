@@ -264,7 +264,7 @@ impl Services {
             apps.usage().clone(),
             Some(journal.clone()),
         );
-        telemetry.configure_visits(apps.store().clone(), None);
+        telemetry.configure_visits(apps.store().clone(), tenants.clone(), None);
         tenants.set_raw_copy_cleanup(telemetry.raw_copies.clone());
         let telemetry = Arc::new(telemetry);
         // Deployments write the suggestions of their privacy file into it (card O-2).

@@ -1202,8 +1202,12 @@ build and deploy events ──────────────────�
 - **Retention** by plan (`AppPlanLimits.telemetry_days`): once a day `telemetry::retention` deletes
   each tenant's log records (backend and browser) one day before they reach the limit, through
   Loki's deletion requests (T-323). The encrypted raw copies are in the log records, so a hold for
-  a report ends with them too (`retention::holds_for`: 5 days on Free, 28 on Team). Metrics and traces end with the stores' own retention for all
-  tenants, which must not be longer than the longest plan. **Loki needs these settings** (only
+  a report ends with them too (`retention::holds_for`: 5 days on Free, 28 on Team). Every read (logs, metrics,
+  traces, the values of a report) hides records older than the plan's days, so a record that a store
+  still has is not shown. Old metrics and traces are only counted once a day, with the counted window
+  in the log line; `RUUM_METRICS_TRACES_RETENTION_DELETE` (off by default) asks the store to delete
+  them, which Mimir and Tempo cannot do for one tenant (T-512): there they end with the stores' own
+  retention for all tenants, which must not be longer than the longest plan. **Loki needs these settings** (only
   `deploy/dev/telemetry/loki.yaml` has them today): `retention_enabled: true` and a
   `delete_request_store` in the compactor, or each deletion request fails and only a warning in the
   log says so; a `delete_request_cancel_period` of minutes (`10m`), because the default of 24 hours
@@ -1271,10 +1275,13 @@ do not federate in the first version of federation (typed nodes are read-only pl
   the build input and output. A record whose declared maps were not read counts only under an
   existing group, else it is stored with `ruum.issue.unmapped` and no issue. Admission: a lock
   per (tenant, app) and a share of 2 of the 8 lock-pool connections per tenant, only for a
-  fingerprint without a group, at most 10 s, then `503` (backlog T-202). Counting is best effort:
+  fingerprint without a group, at most 10 s; then the batch is stored, and its new errors carry
+  `ruum.issue.unmapped`: the app's log (`searchAppLogs`) shows them, and the next batch with the same
+  error makes the issue (backlog T-202). Counting is best effort:
   a worker per tenant coalesces counts for up to 1 s, one transaction per group per flush; a
-  stored batch never fails for its counts. The ingest meters first, then reserves queue space,
-  then routes, then stores. `listIssueEvents` reads the classified store only (masked like
+  stored batch never fails for its counts. The ingest reserves queue space, routes, meters, then
+  stores logs, metrics and traces in this order: a batch that is refused before the metering is not
+  charged; what a store refuses after it is charged (P-98). `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
   Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
 - **Reports as built (G-4, run 29; provisional)**: the gateway serves the handoff
@@ -3377,7 +3384,7 @@ Choices of run 27 (OPS-5, O-3a, W-3a-m, W-5, V-1a, M-2a, U-4a; provisional,
   the Postgres permission matrix, `RUUM_SUITE_SHARD`); the test kit shares one database and app
   store per run (T-198).
 - **O-3a**: no pseudonym in the platform database (the user sketch); counts are best effort; an
-  admission timeout answers `503` (T-202); the numbers wait for a staging measurement (O-70).
+  admission timeout stores the new errors without an issue (T-202); the numbers wait for a staging measurement (O-70).
 - **W-3a-m**: the publish rollback is D-4's in-place restore job; without a safety point the
   migrations are kept (P-193); a forced rollback is bound into the agent's approval.
 - **W-5**: merged behind its switch; certificates from the edge's on-demand TLS; a `tls_ask` or an
