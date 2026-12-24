@@ -185,19 +185,14 @@ impl UsageSink for BufferedSink {
     }
 
     /// Holds the rows of a new counter, also when the counter is open already: a flush can take
-    /// it before the commit. Without room an open counter still goes on, as in `record`.
+    /// it before the commit. So a full buffer refuses this for an open counter too, and what waits
+    /// never passes the room.
     async fn hold(&self, event: UsageEvent) -> Result<Box<dyn HeldUsage + '_>> {
         let counter = counter_of(&event)?;
-        let mut b = self.lock();
-        let most = 1 + usize::from(event.meter.is_event());
-        let now = b.new_rows(&event, &counter);
-        let rows = if b.quota.take(event.tenant, most) {
-            most
-        } else if b.quota.take(event.tenant, now) {
-            now
-        } else {
+        let rows = 1 + usize::from(event.meter.is_event());
+        if !self.lock().quota.take(event.tenant, rows) {
             return Err(no_room());
-        };
+        }
         Ok(Box::new(Held {
             sink: self,
             event,
@@ -221,10 +216,6 @@ impl HeldUsage for Held<'_> {
         let sink = self.sink;
         let mut b = sink.lock();
         let new = b.new_rows(&self.event, &self.counter);
-        // One row over the limit, when there was room only for the open counter and a flush took
-        // it: at most one per app and hour, and the batch is charged.
-        b.quota
-            .take_over(self.event.tenant, new.saturating_sub(self.rows));
         b.add(&self.event, self.counter);
         drop(b);
         // The drop gives the rest back.
