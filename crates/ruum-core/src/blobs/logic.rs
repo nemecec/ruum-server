@@ -22,7 +22,7 @@ pub fn api(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>)
     Error::Api(ApiError::new(code, message).with_hint(hint))
 }
 
-/// A refusal before the first write that the client repairs, and then sends the same request again
+/// A refusal before the change is stored that the client repairs, and then sends the same request again
 /// ([`ApiError::send_again`]).
 pub fn send_again(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>) -> Error {
     Error::Api(
