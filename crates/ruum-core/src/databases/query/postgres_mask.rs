@@ -2036,7 +2036,19 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
             })
     };
     // Words that are often the name of a column.
-    let common = ["EXCLUDE", "FIRST", "GROUPS", "KEY", "LAST", "LOCKED"];
+    let common = [
+        "EXCLUDE",
+        "FIRST",
+        "GROUPS",
+        "KEY",
+        "LAST",
+        "LOCKED",
+        "NEXT",
+        "PARTITION",
+        "RANGE",
+        "ROWS",
+        "SHARE",
+    ];
     let reserved = |k: &str| RESERVED.contains(&k) && !common.contains(&k);
     ts[i].kw().is_some_and(reserved)
         || other_name(before(1))
