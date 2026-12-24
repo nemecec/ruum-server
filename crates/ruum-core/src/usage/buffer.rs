@@ -13,7 +13,7 @@
 
 use super::quota::{Quota, Room};
 use super::store::{Batch, Counter, EventRow, Payer, UsageStore};
-use super::{UsageEvent, UsageSink, hour_of};
+use super::{HeldUsage, UsageEvent, UsageSink, hour_of};
 use crate::error::{Error, Result};
 use crate::ids::TenantId;
 use async_trait::async_trait;
@@ -115,34 +115,40 @@ impl BufferedSink {
     }
 }
 
-#[async_trait]
-impl UsageSink for BufferedSink {
-    async fn record(&self, event: UsageEvent) -> Result<()> {
-        if event.quantity < 0 {
-            return Err(Error::Internal(format!(
-                "a usage quantity is never negative ({:?}: {})",
-                event.meter, event.quantity
-            )));
-        }
-        let payer = Payer::of(event.charged)?;
-        let counter = Counter {
-            hour: hour_of(event.at),
-            app: event.app,
-            meter: event.meter,
-            payer,
-        };
-        let mut b = self.lock();
-        let known = b
+/// The counter of an event; refuses what no counter takes.
+fn counter_of(event: &UsageEvent) -> Result<Counter> {
+    if event.quantity < 0 {
+        return Err(Error::Internal(format!(
+            "a usage quantity is never negative ({:?}: {})",
+            event.meter, event.quantity
+        )));
+    }
+    Ok(Counter {
+        hour: hour_of(event.at),
+        app: event.app,
+        meter: event.meter,
+        payer: Payer::of(event.charged)?,
+    })
+}
+
+fn no_room() -> Error {
+    Error::Internal("too much usage of the space waits for the store".into())
+}
+
+impl Buffer {
+    /// The rows that an event adds: a counter that is not open yet, and an action.
+    fn new_rows(&self, event: &UsageEvent, counter: &Counter) -> usize {
+        let known = self
             .open
             .get(&event.tenant)
-            .is_some_and(|o| o.counters.contains_key(&counter));
-        let new = usize::from(!known) + usize::from(event.meter.is_event());
-        if !b.quota.take(event.tenant, new) {
-            return Err(Error::Internal(
-                "too much usage of the space waits for the store".into(),
-            ));
-        }
-        let open = b.open.entry(event.tenant).or_insert_with(|| Batch {
+            .is_some_and(|o| o.counters.contains_key(counter));
+        usize::from(!known) + usize::from(event.meter.is_event())
+    }
+
+    /// Adds an event whose rows the quota has already.
+    fn add(&mut self, event: &UsageEvent, counter: Counter) {
+        let payer = counter.payer;
+        let open = self.open.entry(event.tenant).or_insert_with(|| Batch {
             id: Uuid::now_v7(),
             tenant: event.tenant,
             made_at: event.at,
@@ -162,6 +168,77 @@ impl UsageSink for BufferedSink {
                 at: event.at,
             });
         }
+    }
+}
+
+#[async_trait]
+impl UsageSink for BufferedSink {
+    async fn record(&self, event: UsageEvent) -> Result<()> {
+        let counter = counter_of(&event)?;
+        let mut b = self.lock();
+        let new = b.new_rows(&event, &counter);
+        if !b.quota.take(event.tenant, new) {
+            return Err(no_room());
+        }
+        b.add(&event, counter);
         Ok(())
+    }
+
+    /// Holds the rows of a new counter, also when the counter is open already: a flush can take
+    /// it before the commit. Without room an open counter still goes on, as in `record`.
+    async fn hold(&self, event: UsageEvent) -> Result<Box<dyn HeldUsage + '_>> {
+        let counter = counter_of(&event)?;
+        let mut b = self.lock();
+        let most = 1 + usize::from(event.meter.is_event());
+        let now = b.new_rows(&event, &counter);
+        let rows = if b.quota.take(event.tenant, most) {
+            most
+        } else if b.quota.take(event.tenant, now) {
+            now
+        } else {
+            return Err(no_room());
+        };
+        Ok(Box::new(Held {
+            sink: self,
+            event,
+            counter,
+            rows,
+        }))
+    }
+}
+
+/// An event with its rows taken from the quota.
+struct Held<'a> {
+    sink: &'a BufferedSink,
+    event: UsageEvent,
+    counter: Counter,
+    /// The rows that the quota holds for it and that no batch has yet.
+    rows: usize,
+}
+
+impl HeldUsage for Held<'_> {
+    fn commit(mut self: Box<Self>) {
+        let sink = self.sink;
+        let mut b = sink.lock();
+        let new = b.new_rows(&self.event, &self.counter);
+        // One row over the limit, when there was room only for the open counter and a flush took
+        // it: at most one per app and hour, and the batch is charged.
+        b.quota
+            .take_over(self.event.tenant, new.saturating_sub(self.rows));
+        b.add(&self.event, self.counter);
+        drop(b);
+        // The drop gives the rest back.
+        self.rows = self.rows.saturating_sub(new);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.rows > 0 {
+            self.sink
+                .lock()
+                .quota
+                .give_back(self.event.tenant, self.rows);
+        }
     }
 }

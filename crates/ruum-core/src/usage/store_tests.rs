@@ -597,6 +597,53 @@ async fn a_tenant_fills_only_its_share() {
     assert_eq!((bytes(&*store, a).await, bytes(&*store, b).await), (4, 1));
 }
 
+/// Card TELE-KEEP: an event with held room is always recorded, also when the buffer is full or
+/// flushed in the meantime; without a commit nothing is recorded and the room is free again.
+#[tokio::test]
+async fn held_room_is_kept_until_the_commit() {
+    let store = Arc::new(MemoryUsageStore::new());
+    let room = Room {
+        all: 2,
+        shared: 2,
+        tenant: 2,
+        reserved: 2,
+    };
+    let sink = BufferedSink::with_room(store.clone(), room);
+    let t = TenantId::new();
+    let apps = [NodeId::new(), NodeId::new(), NodeId::new()];
+    let tele = |app| event(t, app, Charged::App, Meter::TelemetryBytes, 1);
+    let held = sink.hold(tele(apps[0])).await.unwrap();
+    sink.record(tele(apps[1])).await.unwrap();
+    // The held row counts: no other counter gets it.
+    assert!(sink.record(tele(apps[2])).await.is_err());
+    assert!(sink.hold(tele(apps[2])).await.is_err());
+    held.commit();
+    // Full: a counter that waits already goes on, and a drop records nothing.
+    drop(sink.hold(tele(apps[0])).await.unwrap());
+    let held = sink.hold(tele(apps[0])).await.unwrap();
+    sink.flush().await;
+    assert_eq!(bytes(&*store, t).await, 2);
+    // The flush took the counter: the event opens it again.
+    held.commit();
+    // A row that was not used is free again, once.
+    let two = [
+        sink.hold(tele(apps[0])).await.unwrap(),
+        sink.hold(tele(apps[0])).await.unwrap(),
+    ];
+    drop(two);
+    sink.record(tele(apps[1])).await.unwrap();
+    assert!(sink.record(tele(apps[2])).await.is_err());
+    sink.flush().await;
+    assert_eq!(bytes(&*store, t).await, 4);
+    // Nothing is held any more.
+    sink.record(tele(apps[1])).await.unwrap();
+    sink.record(tele(apps[2])).await.unwrap();
+    let e = event(t, apps[0], Charged::App, Meter::TelemetryBytes, -1);
+    assert!(sink.hold(e).await.is_err());
+    sink.flush().await;
+    assert_eq!(bytes(&*store, t).await, 6);
+}
+
 #[test]
 fn names_hours_and_months() {
     for m in Meter::ALL {

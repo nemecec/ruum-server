@@ -1676,6 +1676,10 @@ fn addresses_go_and_code_paths_stay() {
         // Multicast.
         ("peer ffae::caFe up", "peer [redacted-ip] up"),
         ("route ffAe:: up", "route [redacted-ip] up"),
+        // Site-local.
+        ("peer=xfeca::cafey", "peer=x[redacted-ip]y"),
+        ("peer=xffae::caFey", "peer=x[redacted-ip]y"),
+        ("peer Feed::face up", "peer [redacted-ip] up"),
     ] {
         assert_eq!(redact_ips(text), clean, "{text}");
     }
@@ -1685,7 +1689,9 @@ fn addresses_go_and_code_paths_stay() {
         "Vec::new",
         "Abc::face",
         "Dead::beef",
-        "Feed::face",
+        "Feed::default",
+        "NewsFeed::decode",
+        "Coffee::decode",
         "std::f64::consts",
         "f64::add",
         "i32::default",
@@ -1700,6 +1706,27 @@ fn addresses_go_and_code_paths_stay() {
     ] {
         for text in [path.to_owned(), format!("at {path}<u8>() (src/a.rs:10:5)")] {
             assert_eq!(redact_ips(&text), text);
+        }
+    }
+    // Every private, link-local, site-local and multicast address without a digit goes, in any mix
+    // of cases, alone and inside a longer word. Only the endings of words stay there.
+    let letters = ["a", "b", "c", "d", "e", "f"];
+    for second in ["c", "d", "e", "f"] {
+        for (third, fourth) in letters.iter().flat_map(|a| letters.map(|b| (*a, b))) {
+            let first = format!("f{second}{third}{fourth}");
+            for address in [
+                format!("{first}::caFe"),
+                format!("{}::cafe", first.to_uppercase()),
+                format!("F{}::cafe", &first[1..]),
+            ] {
+                assert_eq!(redact_ips(&address), "[redacted-ip]", "{address}");
+                let inside = format!("x{address}y");
+                let ending = ["feed", "ffed", "ffee"].contains(&first.as_str());
+                let clean = if ending { &inside } else { "x[redacted-ip]y" };
+                assert_eq!(redact_ips(&inside), clean);
+            }
+            let alone = format!("f{}::", first[1..].to_uppercase());
+            assert_eq!(redact_ips(&alone), "[redacted-ip]", "{alone}");
         }
     }
 }

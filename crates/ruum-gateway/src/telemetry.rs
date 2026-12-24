@@ -39,7 +39,6 @@ use ruum_core::{NodeId, TenantId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -600,54 +599,33 @@ pub fn strip_route(raw: &str) -> String {
 
 /// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, also inside a longer
 /// token (`client=203.0.113.42`, `ip:10.0.0.1:8080`, `/peer/2001:db8::1`, `peer=[::1]:443`).
-/// Code paths such as `Self::default` and `Vec::decode` stay readable (backlog T-176). Linear in the
-/// input.
-///
-/// It takes out nothing else than before that rule: the core looks for the app's secrets only
-/// after this step, so an address that only the core's wider scanner finds
-/// (`ruum_core::telemetry::scrub`: a full address next to one more group) stays for the core, which
-/// replaces it after its secret check.
+/// Linear in the input.
 pub fn redact_ips(raw: &str) -> String {
-    let addresses = ruum_core::telemetry::scrub::ipv6_addresses(raw);
-    // The addresses are in order, at most one in a run.
-    let holds_address = |run: &Range<usize>| {
-        let i = addresses.partition_point(|a| a.end <= run.start);
-        addresses.get(i).is_some_and(|a| a.start < run.end)
-    };
-    let v6 = redact_runs(raw, in_ipv6_run, |cand, prev, next, run| {
-        looks_like_ipv6(cand, prev, next) && holds_address(run)
-    });
-    redact_ipv4(&v6)
-}
-
-fn redact_ipv4(raw: &str) -> String {
-    redact_runs(
+    let v6 = redact_runs(
         raw,
+        |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
+        |cand, prev, next| {
+            // A name like `std::fmt` holds the run `d::f`, and `Vec::new` the run `ec::`: a run
+            // with hex letters that another letter or digit touches counts only when it looks
+            // like an address, not a path of short names: two groups or more, one of them at
+            // least three hex digits (`x2001:db8::1` is redacted, `std::fmt` is kept;
+            // independent review of G-2, finding 4).
+            let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
+            let touched = prev.is_some_and(|c| c.is_ascii_alphanumeric())
+                || next.is_some_and(|c| c.is_ascii_alphanumeric());
+            let groups = || cand.split([':', '.']).filter(|g| !g.is_empty());
+            let address_like = groups().count() >= 2 && groups().any(|g| g.len() >= 3);
+            cand.matches(':').count() >= 2
+                && cand.bytes().any(|b| b.is_ascii_hexdigit())
+                && (!(lettered && touched) || address_like)
+                && Ipv6Addr::from_str(cand).is_ok()
+        },
+    );
+    redact_runs(
+        &v6,
         |c| c.is_ascii_digit() || c == '.',
-        |cand, _, _, _| Ipv4Addr::from_str(cand).is_ok(),
+        |cand, _, _| Ipv4Addr::from_str(cand).is_ok(),
     )
-}
-
-fn in_ipv6_run(c: char) -> bool {
-    c.is_ascii_hexdigit() || c == ':' || c == '.'
-}
-
-/// Whether `cand` is written like an IPv6 address; some code paths are too (`f::defa`).
-fn looks_like_ipv6(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
-    // A name like `std::fmt` holds the run `d::f`, and `Vec::new` the run `ec::`: a run
-    // with hex letters that another letter or digit touches counts only when it looks
-    // like an address, not a path of short names: two groups or more, one of them at
-    // least three hex digits (`x2001:db8::1` is redacted, `std::fmt` is kept;
-    // independent review of G-2, finding 4).
-    let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
-    let touched = prev.is_some_and(|c| c.is_ascii_alphanumeric())
-        || next.is_some_and(|c| c.is_ascii_alphanumeric());
-    let groups = || cand.split([':', '.']).filter(|g| !g.is_empty());
-    let address_like = groups().count() >= 2 && groups().any(|g| g.len() >= 3);
-    cand.matches(':').count() >= 2
-        && cand.bytes().any(|b| b.is_ascii_hexdigit())
-        && (!(lettered && touched) || address_like)
-        && Ipv6Addr::from_str(cand).is_ok()
 }
 
 /// Replaces the IP address in each maximal run of `in_run` characters (ASCII only). The whole
@@ -656,11 +634,11 @@ fn looks_like_ipv6(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
 /// when the first or last group of that run is too long to be part of an address, up to four
 /// of its outer characters are kept as they are (`a2001:db8::1`, `1203.0.113.7`; independent
 /// review of G-2, finding 4). `is_ip` gets the candidate and the characters just before and
-/// after it, and the run's place in `raw`. Each run gets a fixed number of tries, so the scan stays linear.
+/// after it. Each run gets a fixed number of tries, so the scan stays linear.
 fn redact_runs(
     raw: &str,
     in_run: impl Fn(char) -> bool,
-    is_ip: impl Fn(&str, Option<char>, Option<char>, &Range<usize>) -> bool,
+    is_ip: impl Fn(&str, Option<char>, Option<char>) -> bool,
 ) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.char_indices().peekable();
@@ -709,7 +687,7 @@ fn redact_runs(
             let cand = &run[start..stop];
             let prev = raw[..i + start].chars().next_back();
             let next = raw[i + stop..].chars().next();
-            if is_ip(cand, prev, next, &(i..end)) {
+            if is_ip(cand, prev, next) {
                 out.push_str(&run[..start]);
                 out.push_str("[redacted-ip]");
                 out.push_str(&run[stop..]);
@@ -791,11 +769,6 @@ fn is_ipv6_token(token: &str) -> bool {
     Ipv6Addr::from_str(inner).is_ok()
 }
 
-/// Whether an IPv6-like `token` is a code path such as `Abc::face` (backlog T-176).
-fn is_code_path(token: &str) -> bool {
-    ruum_core::telemetry::scrub::ipv6_addresses(token).is_empty()
-}
-
 /// Whether `token` holds a gateway cookie anywhere (`Cookie:__Host-ruum_app=...` too).
 fn is_gateway_cookie_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
@@ -867,7 +840,7 @@ pub fn strip_text(raw: &str, max_chars: usize) -> String {
             // (`https://..`, `/api?..`, `url=https://..`, `api/orders?..`, `?token=..`,
             // `#private`): cut its query string and fragment, its user info and an IP host.
             out.push_str(&redact_url_host(&strip_url_token(tok)));
-        } else if is_ipv4_token(tok) || (is_ipv6_token(tok) && !is_code_path(tok)) {
+        } else if is_ipv4_token(tok) || is_ipv6_token(tok) {
             out.push_str("[redacted-ip]");
         } else {
             out.push_str(tok);
@@ -1486,14 +1459,6 @@ mod tests {
         );
     }
 
-    /// The rule for IP addresses before backlog T-176, as the reference of the next two tests.
-    fn redact_ips_before(raw: &str) -> String {
-        let v6 = redact_runs(raw, in_ipv6_run, |cand, prev, next, _| {
-            looks_like_ipv6(cand, prev, next)
-        });
-        redact_ipv4(&v6)
-    }
-
     /// Card TELE-KEEP: the core looks for secrets after the gateway's cleaning. So the gateway
     /// leaves an address that only the core's wider scanner finds; a secret around it is still
     /// whole when the core looks, and the core takes the address out after that.
@@ -1512,7 +1477,7 @@ mod tests {
             // Short groups that letters touch.
             "xa:2::3y",
         ] {
-            assert_eq!(redact_ips_before(address), address);
+            assert_eq!(redact_ips(address), address);
             for secret in [
                 format!("hook/{address}/Kq7Zp4Wd"),
                 format!("https://hooks.example/{address}/Kq7Zp4Wd"),
@@ -1532,74 +1497,27 @@ mod tests {
                 "{sent}"
             );
         }
-        // Every private, link-local, site-local and multicast address without a digit goes as
-        // before, in any mix of cases. Only `Feed::` is a name.
-        let letters = ["a", "b", "c", "d", "e", "f"];
-        for second in ["c", "d", "e", "f"] {
-            for (third, fourth) in letters.iter().flat_map(|a| letters.map(|b| (*a, b))) {
-                let first = format!("f{second}{third}{fourth}");
-                for address in [
-                    format!("{first}::caFe"),
-                    format!("{}::cafe", first.to_uppercase()),
-                    format!("F{}::cafe", &first[1..]),
-                    format!("f{}::", first[1..].to_uppercase()),
-                ] {
-                    let kept = redact_ips(&address) == address;
-                    assert_eq!(kept, first == "feed", "{address}");
-                    assert_eq!(redact_ips_before(&address), "[redacted-ip]");
-                }
-            }
-        }
-        for address in ["fdab::caFe", "feab::caFe", "xFebf::cafey", "FE80::abcd"] {
-            assert_eq!(redact_ips(address), redact_ips_before(address));
-            let sent = strip_text(&format!("peer {address} up"), MAX_MESSAGE_CHARS);
-            assert!(sent.contains("[redacted-ip]"), "{sent}");
-        }
-        // A code path that the gateway cut before is whole now, so a secret around it is found.
-        let secret = "Self::default-Kq7Zp4Wd";
-        let sent = strip_text(&format!("bad key {secret}"), MAX_MESSAGE_CHARS);
-        assert!(SecretMatcher::new([secret]).contains(&sent), "{sent}");
     }
 
-    /// Whatever the text, a run of address characters is cleaned as before T-176 or, when it is a
-    /// code path, not at all: never in a new way.
+    /// Kimi review of TELE-KEEP, round 2, finding 1: a secret of 4 to 7 characters is found only as
+    /// a word of its own. The gateway cuts a code path that is written like an address (`Abc::face`),
+    /// so a short secret next to it is such a word. Code paths can stay here only when the check for
+    /// secrets comes first (backlog T-175, T-176).
     #[test]
-    fn the_gateway_cuts_no_address_in_a_new_way() {
-        let parts = [
-            ":", ":", "::", ".", "x", "y", "Self", "f", "fd", "fdAb", "2001", "db8", "1", "10",
-            "255", "abcd", "caFe", "51234",
-        ];
-        // A fixed pseudo-random walk (xorshift).
-        let mut n = 0x2545_f491_4f6c_dd1du64;
-        let mut kept = 0;
-        for _ in 0..20_000 {
-            let mut text = String::new();
-            for _ in 0..(n % 12 + 2) {
-                n ^= n << 13;
-                n ^= n >> 7;
-                n ^= n << 17;
-                text.push_str(parts[(n >> 20) as usize % parts.len()]);
-            }
-            // One run at a time: the characters around it stay.
-            let mut from = 0;
-            while let Some(a) = text[from..].find(in_ipv6_run).map(|k| from + k) {
-                let b = text[a..]
-                    .find(|c| !in_ipv6_run(c))
-                    .map_or(text.len(), |k| a + k);
-                let around = |s: usize, e: usize| {
-                    let s = s.saturating_sub(1);
-                    &text[s..(e + 1).min(text.len())]
-                };
-                let run = around(a, b);
-                let now = redact_ips(run);
-                if now != redact_ips_before(run) {
-                    assert_eq!(now, redact_ipv4(run), "{run}");
-                    kept += 1;
+    fn a_short_secret_next_to_a_code_path_is_found() {
+        use ruum_core::telemetry::secrets::SecretMatcher;
+        for secret in ["Kq7Z", "Zp4Wq", "Wq7ZpW", "Zq7Zp4W"] {
+            let matcher = SecretMatcher::new([secret]);
+            for path in ["Abc::face", "Dead::beef", "a256::face", "Feed::face"] {
+                for glued in [format!("{path}{secret}"), format!("{secret}{path}")] {
+                    let sent = strip_text(&format!("at {glued} failed"), MAX_MESSAGE_CHARS);
+                    let stored = matcher.redact(&sent).expect(&sent);
+                    assert!(!stored.contains(secret), "{stored}");
+                    let route = strip_route(&format!("/at/{glued}"));
+                    assert!(matcher.contains(&route), "{route}");
                 }
-                from = b;
             }
         }
-        assert!(kept > 0, "no code path was made");
     }
 
     /// Independent review of G-2, findings 1 to 4.
@@ -1648,15 +1566,13 @@ mod tests {
             "v=[redacted-cookie]/[redacted-cookie]"
         );
         assert_eq!(redact_exact("short text", &["short"]), "short text");
-        // 4. An IPv6 address that a letter or digit touches; code paths stay (backlog T-176).
+        // 4. An IPv6 address that a letter or digit touches.
         assert_eq!(
             strip_text(
-                "x2001:db8::1 and id7fe80::1:2 near std::fmt, Vec::new, Self::deref, \
-                 Self::default, Vec::decode, Abc::face",
+                "x2001:db8::1 and id7fe80::1:2 near std::fmt, Vec::new, Self::deref",
                 MAX_MESSAGE_CHARS
             ),
-            "x[redacted-ip] and id7[redacted-ip] near std::fmt, Vec::new, Self::deref, \
-             Self::default, Vec::decode, Abc::face"
+            "x[redacted-ip] and id7[redacted-ip] near std::fmt, Vec::new, Self::deref"
         );
         assert_eq!(
             strip_route("/clients/x2001:db8::1"),

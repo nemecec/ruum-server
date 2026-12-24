@@ -1279,7 +1279,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
   `ruum.issue.unmapped`: the app's log (`searchAppLogs`) shows them, and the next batch with the same
   error makes the issue (backlog T-202). Counting is best effort:
   a worker per tenant coalesces counts for up to 1 s, one transaction per group per flush; a
-  stored batch never fails for its counts. The ingest reserves queue space, routes, meters, then
+  stored batch never fails for its counts. The ingest takes room for the charge and queue space, routes, meters, then
   stores logs, metrics and traces in this order: a batch that is refused before the metering is not
   charged; what a store refuses after it is charged (P-98). `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
