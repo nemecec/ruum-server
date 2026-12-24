@@ -173,6 +173,9 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
 /// The start of a query that names the releases that stay ([`KEPT_RELEASES`]) `retained`: `$1` the
 /// tenant, `$2` an app or null, `$3` [`kept_contents`]. A content is an image, or the archive of a
 /// static release; its place is the place of its newest release (the live one has the first).
+///
+/// The order of `created_at` is the order in which the releases went live, also when the clocks of the
+/// servers differ: the trigger `ruum_release_comes_last` (migration 0077) keeps it.
 const RETAINED_RELEASES: &str = "with releases as ( \
       select app_node_id, id, created_at, \
        coalesce(image_digest, encode(archive_hash, 'hex')) as content \
@@ -210,14 +213,6 @@ async fn refuse_reclaimed(
     }
     Ok(())
 }
-
-/// When a new deployment was created (`$24`, the clock of this server). A release always comes after
-/// the releases of its app that are there, also when the clock of the server that made them was
-/// ahead: the order of the versions, and so which are the last ones ([`KEPT_RELEASES`]), is the order
-/// in which they went live. Two releases of one app never insert at the same time (the app's row).
-const WENT_LIVE: &str = "case when $7::uuid is null then $24::timestamptz else greatest($24::timestamptz, \
-     (select max(l.created_at) + interval '1 microsecond' from app_deployments l \
-      where l.tenant_id = $1 and l.app_node_id = $3 and l.environment = 'live')) end";
 
 /// The live content and the [`KEPT_RELEASES`] before it.
 fn kept_contents() -> i64 {
@@ -467,8 +462,7 @@ async fn insert_row(
          published_from, created_kind, created_by, created_obo, created_at, published_at, \
          expires_at, image_digest, run_lease_until) values ($1, $2, $3, $4::text::app_environment, \
          $5::text::app_deployment_state, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         $17, $18, $19, $20, $21, $22, $23, {WENT_LIVE}, \
-         case when $25::timestamptz is null then null else {WENT_LIVE} end, $26, $27, \
+         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, \
          clock_timestamp() + make_interval(secs => $28::float8)) returning {DEPLOYMENT_COLUMNS}"
     )))
     .bind(ctx.tenant)

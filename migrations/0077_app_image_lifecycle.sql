@@ -30,6 +30,12 @@
 --    distinguish a late push to a purged app's repository from a wrong or restored database.
 --    The sweep deletes it once no build of the app can push any more and the repository is
 --    empty. Tenant-scoped with forced row-level security.
+--
+-- 5. The trigger `ruum_release_comes_last`:
+--    Which versions are the last 10 follows `created_at` of the releases, and each server writes it
+--    from its own clock. A release always comes after the newest one of its app that is there. In
+--    the database, so that it holds for a server of the previous release too, whose rows are there
+--    when the deletion is turned on later. The releases of one app take turns (the app's row).
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
@@ -60,3 +66,24 @@ alter table app_image_purge_tombstones force row level security;
 create policy tenant_isolation on app_image_purge_tombstones
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());
+
+create function ruum_release_comes_last() returns trigger
+language plpgsql as $$
+declare
+    newest timestamptz;
+begin
+    select max(d.created_at) into newest from app_deployments d
+        where d.tenant_id = new.tenant_id and d.app_node_id = new.app_node_id
+        and d.environment = 'live' and d.version_id is not null;
+    if newest >= new.created_at then
+        new.created_at := newest + interval '1 microsecond';
+        new.published_at := new.created_at;
+    end if;
+    return new;
+end
+$$;
+
+create trigger app_deployments_release_comes_last
+    before insert on app_deployments
+    for each row when (new.environment = 'live' and new.version_id is not null)
+    execute function ruum_release_comes_last();

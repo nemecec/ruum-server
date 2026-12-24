@@ -8385,6 +8385,7 @@ pub(crate) mod tests {
         let next = s.insert_deployment(&c, release()).await.unwrap();
         assert!(next.created_at > ahead.created_at);
         assert_eq!(next.published_at, Some(next.created_at));
+        assert!(next.created_at < ahead.created_at + time::Duration::seconds(1));
         // A preview has the time of its server.
         let preview = deployment(n, Environment::Preview, DeploymentState::Ready);
         let preview = s.insert_deployment(&c, preview).await.unwrap();
