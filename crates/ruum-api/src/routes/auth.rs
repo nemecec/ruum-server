@@ -15,6 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use ruum_core::audit::events;
+use ruum_core::identity::page_language::PageLanguage;
 use ruum_core::identity::{
     CSRF_COOKIE, LOGIN_COOKIE, LOGIN_COOKIE_PREFIX, LoginStart, SESSION_COOKIE, SESSION_DAYS,
     secret,
@@ -25,8 +26,16 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// How long the sign-in state cookie lives.
-const LOGIN_SECONDS: i64 = 600;
+mod sign_in_page;
+
+use sign_in_page::Problem;
+
+/// How long a sign-in may take: 20 minutes, because a first sign-in also makes an account and
+/// waits for a code by email at the identity provider (backlog A-32). A stolen flow cookie is of
+/// use for as long, but only together with the `code` of the same flow: that works once, at the
+/// identity provider, and only with the PKCE verifier and the nonce of this cookie. The cookie
+/// alone signs nobody in, and the callback clears it in the browser at the first use.
+const LOGIN_SECONDS: i64 = 1200;
 /// The most sign-in flows that one browser keeps at a time. The login route clears the oldest
 /// flow cookies above this number, so a browser does not collect them.
 const LOGIN_FLOWS_MAX: usize = 5;
@@ -112,6 +121,9 @@ struct LoginFlow {
     /// Unix time in milliseconds. It orders the flows for [`LOGIN_FLOWS_MAX`].
     #[serde(default)]
     issued_ms: i64,
+    /// The language that the sign-in was started with, for the page of a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<PageLanguage>,
 }
 
 /// Seals a sign-in flow for its cookie. `None` when the cookie would be longer than
@@ -139,6 +151,7 @@ pub(crate) fn sign_in_can_return_to(state: &AppState, return_to: &str) -> ApiRes
             return_to: return_to.to_string(),
         },
         issued_ms: i64::MAX,
+        language: Some(PageLanguage::Et),
     };
     Ok(seal_login_flow(state, &login_cookie_name(&random), &flow)?.is_some())
 }
@@ -219,6 +232,8 @@ fn login_cookies_to_clear(state: &AppState, headers: &HeaderMap) -> Vec<String> 
 pub struct LoginQuery {
     return_to: Option<String>,
     idp: Option<String>,
+    /// The language of the identity provider's pages and of the page of a failure: `en` or `et`.
+    ui_locales: Option<String>,
     /// The app audience of the code flow of an app origin (card G-1a): the tenant, the app node,
     /// the deployment that the host resolves to, and the gateway's state.
     app_tenant: Option<String>,
@@ -288,6 +303,7 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
         let normal = LoginQuery {
             return_to: Some(return_to),
             idp: None,
+            ui_locales: q.ui_locales,
             app_tenant: None,
             app_id: None,
             app_deployment: None,
@@ -461,10 +477,19 @@ async fn start_platform_login(
             "leave idp out to choose at the identity provider",
         ));
     }
+    let language = match q.ui_locales.as_deref() {
+        None => None,
+        Some(tag) => Some(PageLanguage::of_tag(tag).ok_or_else(|| {
+            bad_request(
+                "ui_locales must be en or et",
+                "leave ui_locales out to follow the browser",
+            )
+        })?),
+    };
     let mut start = state
         .services
         .oidc
-        .start_login(Some(return_to), q.idp)
+        .start_login(Some(return_to), q.idp, language)
         .await?;
     // The callback does not read the URL, and it takes about 500 bytes of the cookie.
     let authorize_url = std::mem::take(&mut start.authorize_url);
@@ -472,12 +497,23 @@ async fn start_platform_login(
         start,
         issued_ms: i64::try_from(ruum_core::now().unix_timestamp_nanos() / 1_000_000)
             .unwrap_or(i64::MAX),
+        language,
     };
     let name = login_cookie_name(&flow.start.state);
     let Some(sealed) = seal_login_flow(state, &name, &flow)? else {
-        return Err(bad_request(
+        let error = bad_request(
             "the address to return to after the sign-in is too long",
             "sign in first at /v1/auth/login, then open the link again",
+        );
+        if !sign_in_page::wants_page(headers) {
+            return Err(error);
+        }
+        return Ok(sign_in_page::page(
+            state,
+            error.into_response(),
+            Problem::ReturnToTooLong,
+            sign_in_page::page_language(language, headers),
+            None,
         ));
     };
     let mut cookies = login_cookies_to_clear(state, headers);
@@ -502,9 +538,53 @@ pub struct CallbackQuery {
 /// A sign-in that failed before a known user was found (bad state, bad code, an error of the
 /// identity provider). It goes to no tenant: a row there would let anyone write into a victim's
 /// log (decision 0003-4). It is a `tracing` security event with a short reason code.
-fn login_refused(reason: &'static str, error: HttpError) -> HttpError {
+fn login_refused(reason: &'static str, problem: Problem, error: HttpError) -> CallbackError {
     tracing::warn!(target: "ruum::security", event = "auth.login_failed", reason, "a sign-in failed");
-    error
+    CallbackError { problem, error }
+}
+
+/// Why a callback failed: the answer, and what the page says to a person in a browser.
+struct CallbackError {
+    problem: Problem,
+    error: HttpError,
+}
+
+impl<E: Into<HttpError>> From<E> for CallbackError {
+    fn from(e: E) -> Self {
+        CallbackError {
+            problem: Problem::Failed,
+            error: e.into(),
+        }
+    }
+}
+
+/// The page of a failed callback. The flow of this callback, when the browser still has it, says
+/// where to go after the next sign-in and in which language.
+async fn callback_page(
+    state: &AppState,
+    headers: &HeaderMap,
+    failed: CallbackError,
+    flow: Option<LoginFlow>,
+) -> Response {
+    let answer = failed.error.into_response();
+    let problem = match failed.problem {
+        // The provider could not be asked: the sign-in itself may be fine.
+        Problem::Expired if answer.status().is_server_error() => Problem::Failed,
+        Problem::Expired => match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
+            Some(secret)
+                if ruum_core::identity::auth::authenticate_session(&state.services, &secret)
+                    .await
+                    .is_ok() =>
+            {
+                Problem::SignedInAlready
+            }
+            _ => Problem::Expired,
+        },
+        other => other,
+    };
+    let language = sign_in_page::page_language(flow.as_ref().and_then(|f| f.language), headers);
+    let return_to = flow.map(|f| f.start.return_to);
+    sign_in_page::page(state, answer, problem, language, return_to.as_deref())
 }
 
 /// OIDC callback. `GET /v1/auth/callback` (operationId `loginCallback`).
@@ -527,9 +607,20 @@ pub async fn login_callback(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(login_cookie_name);
+    let state_param = q.state.clone().unwrap_or_default();
     let mut res = match finish_callback(&state, &headers, q, flow_cookie.as_deref()).await {
         Ok(res) => res,
-        Err(e) => e.into_response(),
+        Err(failed) if sign_in_page::wants_page(&headers) => {
+            let flow = flow_cookie
+                .as_deref()
+                .and_then(|name| cookie(&headers, name))
+                .and_then(|sealed| open_login_flow(&state, &sealed))
+                .filter(|f| {
+                    secret::constant_time_eq(state_param.as_bytes(), f.start.state.as_bytes())
+                });
+            callback_page(&state, &headers, failed, flow).await
+        }
+        Err(failed) => failed.error.into_response(),
     };
     let sent = request_cookies(&headers);
     for name in flow_cookie.iter().map(String::as_str).chain([LOGIN_COOKIE]) {
@@ -550,10 +641,14 @@ async fn finish_callback(
     headers: &HeaderMap,
     q: CallbackQuery,
     flow_cookie: Option<&str>,
-) -> ApiResult<Response> {
+) -> Result<Response, CallbackError> {
     if let Some(e) = q.error {
         return Err(login_refused(
             "provider_error",
+            match e.as_str() {
+                "access_denied" => Problem::Cancelled,
+                _ => Problem::Failed,
+            },
             HttpError(Error::Api(
                 ApiError::new(
                     ErrorCode::Unauthenticated,
@@ -570,6 +665,7 @@ async fn finish_callback(
         .ok_or_else(|| {
             login_refused(
                 "state_missing",
+                Problem::Expired,
                 bad_request(
                     "the sign-in state cookie is missing",
                     "start the sign-in again at /v1/auth/login",
@@ -581,6 +677,7 @@ async fn finish_callback(
         .ok_or_else(|| {
             login_refused(
                 "state_invalid",
+                Problem::Expired,
                 bad_request(
                     "the sign-in state is not valid or has expired",
                     "start the sign-in again at /v1/auth/login",
@@ -591,6 +688,7 @@ async fn finish_callback(
     if !secret::constant_time_eq(state_param.as_bytes(), start.state.as_bytes()) {
         return Err(login_refused(
             "state_mismatch",
+            Problem::Expired,
             bad_request(
                 "the sign-in state does not match",
                 "start the sign-in again at /v1/auth/login",
@@ -600,6 +698,7 @@ async fn finish_callback(
     let code = q.code.filter(|c| !c.is_empty()).ok_or_else(|| {
         login_refused(
             "code_missing",
+            Problem::Failed,
             bad_request("the code is missing", "start the sign-in again"),
         )
     })?;
@@ -608,7 +707,7 @@ async fn finish_callback(
         .oidc
         .finish_login(&code, &start)
         .await
-        .map_err(|e| login_refused("code_refused", HttpError(e)))?;
+        .map_err(|e| login_refused("code_refused", Problem::Expired, HttpError(e)))?;
     // The allow-list of a closed server (staging, review 1 B-5): an address that is not on it
     // gets no user, no personal tenant and no session. The check runs before the upsert, so
     // nothing is written for a refused address.
@@ -617,6 +716,7 @@ async fn finish_callback(
     {
         return Err(login_refused(
             "email_not_allowed",
+            Problem::NotInvited,
             HttpError(Error::Api(
                 ApiError::new(
                     ErrorCode::Unauthenticated,
@@ -657,7 +757,7 @@ async fn finish_callback(
         {
             tracing::warn!(error = %end, "could not end the session of a failed sign-in");
         }
-        return Err(HttpError(e));
+        return Err(e.into());
     }
     // Every sign-in binds the email grants of the user's verified email (decision 0003-2
     // (b)). A failure does not fail the sign-in; the grants stay email grants.
@@ -677,13 +777,14 @@ async fn finish_callback(
     } else {
         "/".into()
     };
-    redirect(
+    let done = redirect(
         &return_to,
         &[
             set_cookie(state, SESSION_COOKIE, &session_secret, "/", max_age, true),
             set_cookie(state, CSRF_COOKIE, &csrf, "/", max_age, false),
         ],
-    )
+    )?;
+    Ok(done)
 }
 
 /// Sign out. `POST /v1/auth/logout` (operationId `logout`).
@@ -1194,7 +1295,7 @@ pub(crate) mod tests {
             .expect("a flow cookie");
         for attr in [
             "Path=/v1/auth",
-            "Max-Age=600",
+            "Max-Age=1200",
             "SameSite=Lax",
             "HttpOnly",
             "Secure",

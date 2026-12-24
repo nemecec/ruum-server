@@ -16,6 +16,7 @@
 //! (`deploy/staging/ops/zitadel-bootstrap.sh`), so no organization scope is needed. Without an ID,
 //! and for `passkey`, Zitadel shows its own choice on its login page.
 
+use super::page_language::PageLanguage;
 use super::{LoginStart, OidcClient, OidcSettings, VerifiedLogin, secret, unauthenticated};
 use crate::error::{Error, Result};
 use async_trait::async_trait;
@@ -122,6 +123,7 @@ impl HttpOidcClient {
     pub fn new(settings: OidcSettings, post_logout_redirect_uri: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| Error::Internal(format!("http client: {e}")))?;
         Ok(Self {
@@ -246,6 +248,7 @@ impl OidcClient for HttpOidcClient {
         &self,
         return_to: Option<String>,
         idp_hint: Option<String>,
+        language: Option<PageLanguage>,
     ) -> Result<LoginStart> {
         let d = self.discovery().await?;
         let state = secret::random_secret("");
@@ -263,6 +266,9 @@ impl OidcClient for HttpOidcClient {
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &secret::pkce_challenge(&pkce_verifier))
             .append_pair("code_challenge_method", "S256");
+        if let Some(l) = language {
+            url.query_pairs_mut().append_pair("ui_locales", l.tag());
+        }
         Ok(LoginStart {
             authorize_url: url.to_string(),
             state,
@@ -409,9 +415,8 @@ mod login_url_tests {
         }
     }
 
-    /// Starts a login against a stub discovery document and returns the `scope` parameter of the
-    /// authorization URL, with the URL's checked host and path.
-    async fn scope_of(s: OidcSettings, hint: Option<&str>) -> String {
+    /// A client that has read a stub discovery document.
+    fn stub_client(s: OidcSettings) -> HttpOidcClient {
         let client = HttpOidcClient::new(s, None).unwrap();
         client
             .discovery
@@ -424,8 +429,15 @@ mod login_url_tests {
                 id_token_signing_alg_values_supported: vec![],
             })
             .unwrap();
+        client
+    }
+
+    /// Starts a login against a stub discovery document and returns the `scope` parameter of the
+    /// authorization URL, with the URL's checked host and path.
+    async fn scope_of(s: OidcSettings, hint: Option<&str>) -> String {
+        let client = stub_client(s);
         let start = client
-            .start_login(None, hint.map(str::to_string))
+            .start_login(None, hint.map(str::to_string), None)
             .await
             .unwrap();
         let url = url::Url::parse(&start.authorize_url).unwrap();
@@ -438,6 +450,18 @@ mod login_url_tests {
             .collect();
         assert_eq!(scopes.len(), 1, "one scope parameter");
         scopes.into_iter().next().unwrap()
+    }
+
+    /// Backlog ET1-6: the provider's pages speak the person's language when it has it.
+    #[tokio::test]
+    async fn the_language_becomes_ui_locales() {
+        for (language, sent) in [(Some(PageLanguage::Et), Some("et")), (None, None)] {
+            let client = stub_client(settings(&[]));
+            let start = client.start_login(None, None, language).await.unwrap();
+            let url = url::Url::parse(&start.authorize_url).unwrap();
+            let found = url.query_pairs().find(|(k, _)| k == "ui_locales");
+            assert_eq!(found.map(|(_, v)| v.into_owned()).as_deref(), sent);
+        }
     }
 
     #[tokio::test]

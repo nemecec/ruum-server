@@ -24,6 +24,7 @@ pub mod auth;
 pub mod idempotency;
 pub mod memory;
 pub mod oidc;
+pub mod page_language;
 pub mod postgres;
 pub mod secret;
 pub mod setup;
@@ -262,10 +263,13 @@ pub struct VerifiedLogin {
 #[async_trait]
 pub trait OidcClient: Send + Sync {
     /// Builds the authorization URL. `idp_hint` selects Google, Microsoft or passkeys.
+    /// `language` asks for the language of the provider's own pages (`ui_locales` of OIDC); a
+    /// provider without that language takes another one.
     async fn start_login(
         &self,
         return_to: Option<String>,
         idp_hint: Option<String>,
+        language: Option<page_language::PageLanguage>,
     ) -> Result<LoginStart>;
     /// Exchanges the code and verifies the ID token (signature, issuer, audience, nonce).
     async fn finish_login(&self, code: &str, start: &LoginStart) -> Result<VerifiedLogin>;

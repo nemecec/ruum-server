@@ -1,7 +1,7 @@
 import { useSearchParams } from 'react-router'
-import { loginUrl, safeReturnTo, type Idp } from '../app/auth'
+import { loginLanguage, loginUrl, safeReturnTo, type Idp } from '../app/auth'
 import { ButtonAnchor, Note, Page, Stack, Text } from '../ui'
-import { t, type MessageKey } from '../i18n'
+import { t, useLocale, type MessageKey } from '../i18n'
 import { invitationToken, useInvitationPreview, type PreviewState } from './invitationPreview'
 
 const providers: { idp: Idp; label: MessageKey }[] = [
@@ -26,6 +26,7 @@ function invitedText(preview: PreviewState): string {
 /** The sign-in page. Each button starts `loginStart` with a full page load. */
 export function SignInPage() {
   const [params] = useSearchParams()
+  const { language } = useLocale()
   const returnTo = safeReturnTo(params.get('return_to'))
   const error = params.get('error')
   const signedOut = params.has('signed_out')
@@ -55,7 +56,7 @@ export function SignInPage() {
       <Stack as="ul" gap={2}>
         {providers.map((p, i) => (
           <li key={p.idp}>
-            <ButtonAnchor wide variant={i === 0 ? 'primary' : 'secondary'} href={loginUrl(returnTo, p.idp)}>
+            <ButtonAnchor wide variant={i === 0 ? 'primary' : 'secondary'} href={loginUrl(returnTo, p.idp, loginLanguage(language))}>
               {t(p.label)}
             </ButtonAnchor>
           </li>

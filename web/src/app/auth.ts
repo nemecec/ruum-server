@@ -1,7 +1,19 @@
 import type { paths } from '../api/client'
+import { browserLanguages, resolveLocale, SOURCE_LANGUAGE } from '../i18n/config'
 
 type LoginQuery = NonNullable<paths['/v1/auth/login']['get']['parameters']['query']>
 export type Idp = NonNullable<LoginQuery['idp']>
+type LoginLanguage = NonNullable<LoginQuery['ui_locales']>
+
+/**
+ * The language to ask the identity provider for (`ui_locales`): only when it is not plain English
+ * in an English browser. A person who picked another language than the browser's gets it too.
+ */
+export function loginLanguage(language: string): LoginLanguage | undefined {
+  const byBrowser = resolveLocale(null, browserLanguages()).language
+  if (language !== 'en' && language !== 'et') return undefined
+  return language === SOURCE_LANGUAGE && byBrowser === SOURCE_LANGUAGE ? undefined : language
+}
 
 /** The contract allows only relative paths in the UI (`^/[^/\\]`) as `return_to`. */
 export function safeReturnTo(value: string | null | undefined): string {
@@ -13,9 +25,10 @@ export function safeReturnTo(value: string | null | undefined): string {
  * the identity provider, which comes back to `loginCallback`, which sets the session cookie and
  * redirects to `return_to`.
  */
-export function loginUrl(returnTo: string, idp?: Idp): string {
+export function loginUrl(returnTo: string, idp?: Idp, language?: LoginLanguage): string {
   const q = new URLSearchParams({ return_to: safeReturnTo(returnTo) })
   if (idp) q.set('idp', idp)
+  if (language) q.set('ui_locales', language)
   return `/v1/auth/login?${q}`
 }
 

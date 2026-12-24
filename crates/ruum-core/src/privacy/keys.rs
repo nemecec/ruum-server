@@ -419,6 +419,7 @@ impl OpenBaoTransitWrapper {
     pub fn new(addr: &str, token: String, mount: &str, key: &str) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| key_error(&format!("OpenBao client: {e}")))?;
         let mount = mount.trim_matches('/').to_string();

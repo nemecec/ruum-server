@@ -1,0 +1,595 @@
+//! The page that a browser gets when a sign-in does not work (card SIGN-IN, backlog A-32): what
+//! happened, and one click to go on. A program gets the error JSON as before.
+//!
+//! - The page takes the **status** (and the reference of a `5xx`) from the JSON answer it stands
+//!   for, so the two never differ, and it says no more than that answer about accounts.
+//! - Nothing of the request gets into the page but a checked `return_to`, escaped, inside a link
+//!   to our own `/v1/auth/login` or `/signin`. The identity provider's `error` is never shown.
+//! - The language is one of [`PageLanguage`], never a text of the request.
+//! - The page has no script.
+
+use super::{sign_in_can_return_to, valid_return_to};
+use crate::error::ErrorReference;
+use crate::state::AppState;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::Response;
+use ruum_core::identity::page_language::PageLanguage;
+use ruum_core::tenants::mail::html_escape;
+
+/// Whether a browser opens this address as a page, so a person reads the answer.
+pub(super) fn wants_page(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match text("sec-fetch-mode") {
+        Some(mode) => mode.eq_ignore_ascii_case("navigate"),
+        None => text("accept").is_some_and(|a| a.contains("text/html")),
+    }
+}
+
+/// The language of the page: the one that the sign-in started with, else the browser's.
+pub(super) fn page_language(flow: Option<PageLanguage>, headers: &HeaderMap) -> PageLanguage {
+    flow.unwrap_or_else(|| {
+        PageLanguage::of_accept_language(
+            headers
+                .get(header::ACCEPT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+        )
+    })
+}
+
+/// What the page tells the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Problem {
+    /// The sign-in ran out of time or was finished already (the back button, an old link).
+    Expired,
+    /// The same, but this browser is signed in.
+    SignedInAlready,
+    /// The person stopped at the identity provider.
+    Cancelled,
+    /// Anything else that failed.
+    Failed,
+    /// The address is not on the list of a closed server. Checked before any account is looked
+    /// up, so the page says nothing about accounts.
+    NotInvited,
+    /// `return_to` does not fit into the cookie of the sign-in.
+    ReturnToTooLong,
+}
+
+struct Texts {
+    title: &'static str,
+    body: &'static str,
+}
+
+fn texts(problem: Problem, language: PageLanguage) -> Texts {
+    use PageLanguage::{En, Et};
+    let (title, body) = match (problem, language) {
+        (Problem::Expired, En) => (
+            "Sign-in expired",
+            "This sign-in has expired or was already used. Sign in again to continue.",
+        ),
+        (Problem::Expired, Et) => (
+            "Sisselogimine aegus",
+            "See sisselogimine on aegunud või juba kasutatud. Jätkamiseks logi uuesti sisse.",
+        ),
+        (Problem::SignedInAlready, En) => (
+            "You're already signed in",
+            "This sign-in was already used or has expired, but you're signed in. You can go on.",
+        ),
+        (Problem::SignedInAlready, Et) => (
+            "Oled juba sisse logitud",
+            "See sisselogimine on juba kasutatud või aegunud, aga sa oled sisse logitud. Võid jätkata.",
+        ),
+        (Problem::Cancelled, En) => (
+            "Sign-in cancelled",
+            "Sign-in was cancelled. You can start again whenever you're ready.",
+        ),
+        (Problem::Cancelled, Et) => (
+            "Sisselogimine katkestati",
+            "Sisselogimine katkestati. Kui oled valmis, võid uuesti alustada.",
+        ),
+        (Problem::Failed, En) => (
+            "Sign-in didn't work",
+            "Something went wrong during sign-in. Try again, or pick another way to sign in.",
+        ),
+        (Problem::Failed, Et) => (
+            "Sisselogimine ei õnnestunud",
+            "Sisselogimisel läks midagi valesti. Proovi uuesti või vali mõni muu sisselogimisviis.",
+        ),
+        (Problem::NotInvited, En) => (
+            "This server is by invitation only",
+            "Right now only invited addresses can sign in here. Ask the person who runs this server for access, or sign in with another address.",
+        ),
+        (Problem::NotInvited, Et) => (
+            "Siia pääseb ainult kutsega",
+            "Praegu saavad siin sisse logida ainult kutsutud aadressid. Küsi ligipääsu serveri haldajalt või logi sisse teise aadressiga.",
+        ),
+        (Problem::ReturnToTooLong, En) => (
+            "This link is too long",
+            "The link you opened is too long to keep during sign-in. Sign in first, then open the link again.",
+        ),
+        (Problem::ReturnToTooLong, Et) => (
+            "See link on liiga pikk",
+            "Avatud link on liiga pikk, et seda sisselogimise ajal meeles pidada. Logi kõigepealt sisse ja ava siis link uuesti.",
+        ),
+    };
+    Texts { title, body }
+}
+
+/// The link that starts the sign-in again. `return_to` stays when it fits into the cookie of the
+/// new sign-in.
+fn login_link(state: &AppState, return_to: Option<&str>, language: PageLanguage) -> String {
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(r) = return_to
+        && sign_in_can_return_to(state, r).unwrap_or(false)
+    {
+        q.append_pair("return_to", r);
+    }
+    q.append_pair("ui_locales", language.tag());
+    format!("/v1/auth/login?{}", q.finish())
+}
+
+/// The sign-in page of the web UI, where the person picks a way to sign in.
+fn choose_link(return_to: Option<&str>) -> String {
+    match return_to {
+        Some(r) => {
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("return_to", r);
+            format!("/signin?{}", q.finish())
+        }
+        None => "/signin".into(),
+    }
+}
+
+/// The page for `problem` in place of `answer`, the JSON answer of the same failure.
+pub(super) fn page(
+    state: &AppState,
+    answer: Response,
+    problem: Problem,
+    language: PageLanguage,
+    return_to: Option<&str>,
+) -> Response {
+    // The sign-in checked it when it started; a page never links to another site either way.
+    let return_to = return_to.filter(|r| valid_return_to(r));
+    let en = language == PageLanguage::En;
+    let again = if en {
+        "Sign in again"
+    } else {
+        "Logi uuesti sisse"
+    };
+    let other_way = if en {
+        "Pick another way to sign in"
+    } else {
+        "Vali muu sisselogimisviis"
+    };
+    let (first, second) = match problem {
+        Problem::Expired | Problem::Cancelled | Problem::Failed => (
+            (login_link(state, return_to, language), again),
+            Some((choose_link(return_to), other_way)),
+        ),
+        Problem::SignedInAlready => (
+            (
+                return_to.unwrap_or("/").to_string(),
+                if en { "Open Ruum" } else { "Ava Ruum" },
+            ),
+            Some((choose_link(return_to), again)),
+        ),
+        Problem::NotInvited => ((choose_link(return_to), other_way), None),
+        Problem::ReturnToTooLong => (
+            (
+                login_link(state, None, language),
+                if en { "Sign in" } else { "Logi sisse" },
+            ),
+            None,
+        ),
+    };
+    let link = |class: &str, (href, label): (String, &str)| {
+        format!(
+            "<a class=\"{class}\" href=\"{}\">{}</a>",
+            html_escape(&href),
+            html_escape(label)
+        )
+    };
+    let links = link("first", first) + &second.map(|s| link("second", s)).unwrap_or_default();
+    let (mut parts, _) = answer.into_parts();
+    let reference = parts
+        .extensions
+        .get::<ErrorReference>()
+        .map(|r| {
+            format!(
+                "<p>{}: {}</p>",
+                if en { "Reference" } else { "Viide" },
+                html_escape(&r.0)
+            )
+        })
+        .unwrap_or_default();
+    let Texts { title, body } = texts(problem, language);
+    let html = format!(
+        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title} - Ruum</title><style>\
+         :root{{color-scheme:light dark}}\
+         body{{font:1rem/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem}}\
+         h1{{font-size:1.4rem}}\
+         a{{display:block;margin:.75rem 0;padding:.75rem 1rem;border:1px solid;border-radius:.5rem;\
+         text-align:center;color:inherit;text-decoration:none}}\
+         .first{{font-weight:600;border-width:2px}}\
+         </style><main><h1>{title}</h1><p>{body}</p>{links}{reference}</main></html>",
+        lang = language.tag(),
+        title = html_escape(title),
+        body = html_escape(body),
+    );
+    // The status, the reference (`crate::error::request_span` looks for it) and `Retry-After` of
+    // the answer stay; the headers of its body go.
+    parts.headers.remove(header::CONTENT_LENGTH);
+    for (name, value) in [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        parts.headers.insert(name, HeaderValue::from_static(value));
+    }
+    Response::from_parts(parts, Body::from(html))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{app, sign_in};
+    use super::super::{LOGIN_SECONDS, LoginFlow, login_cookie_name};
+    use crate::{AppState, router};
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use ruum_core::identity::memory::MemoryOidcClient;
+    use ruum_core::identity::page_language::PageLanguage;
+    use ruum_core::identity::{LoginStart, VerifiedLogin};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const BROWSER: (&str, &str) = ("sec-fetch-mode", "navigate");
+
+    async fn get(
+        app: &axum::Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut b = Request::builder().uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let res = app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = res.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    /// A flow cookie that is good for `seconds` more.
+    fn flow_cookie(
+        state: &AppState,
+        name: &str,
+        return_to: &str,
+        language: Option<PageLanguage>,
+        seconds: i64,
+    ) -> String {
+        let flow = LoginFlow {
+            start: LoginStart {
+                authorize_url: String::new(),
+                state: name.into(),
+                nonce: "nonce".into(),
+                pkce_verifier: "verifier".into(),
+                return_to: return_to.into(),
+            },
+            issued_ms: 0,
+            language,
+        };
+        let sealed = state
+            .services
+            .tokens
+            .seal("login", &serde_json::to_value(&flow).unwrap(), seconds)
+            .unwrap();
+        format!("{}={sealed}", login_cookie_name(name))
+    }
+
+    fn verified(email: &str) -> VerifiedLogin {
+        VerifiedLogin {
+            issuer: MemoryOidcClient::ISSUER.into(),
+            subject: email.into(),
+            email: Some(email.into()),
+            email_verified: true,
+            name: None,
+            id_token: None,
+        }
+    }
+
+    fn is_page(headers: &HeaderMap, html: &str) {
+        assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.starts_with("default-src 'none';"), "{csp}");
+        assert!(!html.contains("<script"), "{html}");
+    }
+
+    /// Backlog A-32: a sign-in that takes 11 minutes ends well; the same code and state never
+    /// work a second time, also inside the 20 minutes and with the old cookie.
+    #[tokio::test]
+    async fn a_slow_sign_in_ends_well_and_works_once() {
+        let (app, oidc, state) = app();
+        oidc.add_login("slow", verified("slow@example.test"));
+        let fc = flow_cookie(&state, "s1", "/files", None, LOGIN_SECONDS - 11 * 60);
+        let uri = "/v1/auth/callback?code=slow&state=s1";
+        let (status, headers, _) = get(&app, uri, &[("cookie", &fc), BROWSER]).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(headers["location"], "/files");
+
+        let (status, headers, html) = get(&app, uri, &[("cookie", &fc), BROWSER]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(html.contains("Sign-in expired"), "{html}");
+        assert!(
+            html.contains("href=\"/v1/auth/login?return_to=%2Ffiles&amp;ui_locales=en\""),
+            "{html}"
+        );
+        is_page(&headers, &html);
+    }
+
+    /// Time ran out, an old link, another browser: one page, the status of the JSON answer.
+    #[tokio::test]
+    async fn an_expired_or_unknown_sign_in_starts_again_with_one_click() {
+        let (app, _, state) = app();
+        let old = flow_cookie(&state, "s1", "/files", None, -60);
+        for cookies in [old.as_str(), "x=1"] {
+            let uri = "/v1/auth/callback?code=secret-code&state=s1";
+            let (json_status, _, json) = get(&app, uri, &[("cookie", cookies)]).await;
+            assert!(json.starts_with("{\"error\""), "{json}");
+            for browser in [BROWSER, ("accept", "text/html,*/*;q=0.8")] {
+                let (status, headers, html) = get(&app, uri, &[("cookie", cookies), browser]).await;
+                assert_eq!((status, status), (json_status, StatusCode::BAD_REQUEST));
+                is_page(&headers, &html);
+                assert!(html.contains("Sign-in expired"), "{html}");
+                assert!(
+                    html.contains("href=\"/v1/auth/login?ui_locales=en\""),
+                    "{html}"
+                );
+                assert!(!html.contains("secret-code"), "{html}");
+            }
+        }
+        // A script gets JSON, whatever it accepts.
+        let (_, _, json) = get(
+            &app,
+            "/v1/auth/callback?code=c&state=s",
+            &[("sec-fetch-mode", "cors"), ("accept", "text/html")],
+        )
+        .await;
+        assert!(json.starts_with("{\"error\""), "{json}");
+    }
+
+    /// The back button and a second tab after the sign-in: the page says that the person is
+    /// signed in, but only with a live session.
+    #[tokio::test]
+    async fn a_used_sign_in_of_a_signed_in_browser_goes_on() {
+        let (app, oidc, state) = app();
+        let (session, _) = sign_in(&app, &oidc, "back@example.test").await;
+        let uri = "/v1/auth/callback?code=used&state=s1";
+        let live = format!("ruum_session={session}");
+        let (status, _, html) = get(&app, uri, &[("cookie", &live), BROWSER]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(html.contains("already signed in"), "{html}");
+        assert!(html.contains("href=\"/\">Open Ruum"), "{html}");
+        // The flow is still there, but its code was used: go on to where it went.
+        let both = format!("{live}; {}", flow_cookie(&state, "s1", "/files", None, 60));
+        let (status, _, html) = get(&app, uri, &[("cookie", &both), BROWSER]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(html.contains("href=\"/files\">Open Ruum"), "{html}");
+
+        let (_, _, html) = get(&app, uri, &[("cookie", "ruum_session=dead"), BROWSER]).await;
+        assert!(html.contains("Sign-in expired"), "{html}");
+    }
+
+    /// A person who stops at the provider keeps the way back and the language of the sign-in;
+    /// the provider's error text is never shown.
+    #[tokio::test]
+    async fn a_cancelled_sign_in_keeps_the_way_back_and_the_language() {
+        let (app, _, _) = app();
+        let (status, headers, _) = get(
+            &app,
+            "/v1/auth/login?return_to=%2Ffiles&ui_locales=et",
+            &[BROWSER],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let to = url::Url::parse(headers["location"].to_str().unwrap()).unwrap();
+        let param = |name: &str| {
+            let mut v = to.query_pairs().filter(|(k, _)| k == name);
+            v.next().map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(param("ui_locales").as_deref(), Some("et"));
+        let fc = headers["set-cookie"].to_str().unwrap();
+        let fc = fc.split(';').next().unwrap();
+        let (status, headers, html) = get(
+            &app,
+            &format!(
+                "/v1/auth/callback?error=access_denied&state={}",
+                param("state").unwrap()
+            ),
+            &[("cookie", fc), ("accept-language", "en"), BROWSER],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        is_page(&headers, &html);
+        assert!(html.contains("<html lang=\"et\">"), "{html}");
+        assert!(html.contains("Sisselogimine katkestati"), "{html}");
+        assert!(
+            html.contains("href=\"/v1/auth/login?return_to=%2Ffiles&amp;ui_locales=et\""),
+            "{html}"
+        );
+        assert!(
+            headers["set-cookie"]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+
+        let (status, headers, html) = get(
+            &app,
+            "/v1/auth/callback?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=x",
+            &[BROWSER],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        is_page(&headers, &html);
+        assert!(!html.contains("alert(1)"), "{html}");
+    }
+
+    /// Only a language of ours starts a sign-in with a language.
+    #[tokio::test]
+    async fn another_language_is_refused() {
+        let (app, _, _) = app();
+        for bad in ["de", "etu", "et%26prompt%3Dnone", ""] {
+            let uri = format!("/v1/auth/login?ui_locales={bad}");
+            let (status, _, _) = get(&app, &uri, &[]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+    }
+
+    /// A long `return_to`: the person signs in without it and opens the link again (S-52).
+    #[tokio::test]
+    async fn a_return_address_that_is_too_long_offers_a_plain_sign_in() {
+        let (app, _, _) = app();
+        let uri = format!("/v1/auth/login?return_to=%2F{}", "a".repeat(6000));
+        let (status, headers, html) = get(
+            &app,
+            &uri,
+            &[BROWSER, ("accept-language", "et-EE,en;q=0.8")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        is_page(&headers, &html);
+        assert!(html.contains("See link on liiga pikk"), "{html}");
+        assert!(
+            html.contains("href=\"/v1/auth/login?ui_locales=et\""),
+            "{html}"
+        );
+        assert!(!html.contains("aaaaaaaaaa"), "{html}");
+    }
+
+    /// No link of the page leaves our origin, and a path cannot break out of its attribute.
+    #[tokio::test]
+    async fn the_page_links_only_to_this_origin() {
+        let (app, oidc, state) = app();
+        for bad in [
+            "https://evil.example/",
+            "//evil.example/",
+            "/\\evil.example",
+        ] {
+            let q: String = url::form_urlencoded::byte_serialize(bad.as_bytes()).collect();
+            let uri = format!("/v1/auth/login?return_to={q}");
+            let (status, headers, _) = get(&app, &uri, &[BROWSER]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert!(!headers.contains_key("location"));
+        }
+        let (session, _) = sign_in(&app, &oidc, "links@example.test").await;
+        let page = async |return_to: &str| {
+            let fc = flow_cookie(&state, "s1", return_to, None, 60);
+            let cookies = format!("ruum_session={session}; {fc}");
+            let uri = "/v1/auth/callback?code=used&state=s1";
+            get(&app, uri, &[("cookie", &cookies), BROWSER]).await.2
+        };
+        // A sealed flow never holds such an address; the page does not count on it.
+        for bad in [
+            "https://evil.example/",
+            "//evil.example/",
+            "/\\evil.example",
+        ] {
+            let html = page(bad).await;
+            assert!(html.contains("href=\"/\">Open Ruum"), "{html}");
+            assert!(!html.contains("evil"), "{html}");
+        }
+        let html = page("/a\"><script>alert(1)</script>").await;
+        assert!(
+            html.contains("href=\"/a&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\""),
+            "{html}"
+        );
+    }
+
+    /// The closed server answers the same to an address with an account and to one without.
+    #[tokio::test]
+    async fn a_closed_server_says_nothing_about_accounts() {
+        let (app, oidc, state) = app();
+        sign_in(&app, &oidc, "known@example.test").await;
+        let list =
+            crate::signup::EmailAllowList::from_settings(Some("ok@example.test"), None).unwrap();
+        let closed = router(AppState::new(
+            state.services.clone(),
+            crate::ApiConfig {
+                signup: Some(Arc::new(list)),
+                ..crate::ApiConfig::default()
+            },
+        ));
+        let mut pages = Vec::new();
+        for email in ["known@example.test", "stranger@example.test"] {
+            oidc.add_login("c", verified(email));
+            let fc = flow_cookie(&state, "s1", "/files", None, 60);
+            let (status, headers, html) = get(
+                &closed,
+                "/v1/auth/callback?code=c&state=s1",
+                &[("cookie", &fc), BROWSER],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            is_page(&headers, &html);
+            assert!(html.contains("by invitation only"), "{html}");
+            assert!(
+                html.contains("href=\"/signin?return_to=%2Ffiles\""),
+                "{html}"
+            );
+            assert!(!html.contains(email), "{html}");
+            pages.push(html);
+        }
+        assert_eq!(pages[0], pages[1]);
+    }
+
+    /// A server error keeps its status and shows the reference of its log line.
+    #[tokio::test]
+    async fn a_server_error_shows_its_reference() {
+        let (_, _, state) = app();
+        let answer = axum::response::IntoResponse::into_response(crate::error::HttpError(
+            ruum_core::Error::Internal("a secret detail".into()),
+        ));
+        let reference = answer
+            .extensions()
+            .get::<crate::error::ErrorReference>()
+            .unwrap()
+            .0
+            .clone();
+        let flow = None;
+        let res = super::page(
+            &state,
+            answer,
+            super::Problem::Failed,
+            PageLanguage::Et,
+            flow,
+        );
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            res.extensions()
+                .get::<crate::error::ErrorReference>()
+                .is_some()
+        );
+        let html = res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(html.to_vec()).unwrap();
+        assert!(html.contains(&format!("Viide: {reference}")), "{html}");
+        assert!(!html.contains("secret detail"), "{html}");
+    }
+}

@@ -4,8 +4,9 @@
 //! - `GET /.ruum/v1/auth/start?return_to=<path>`: `return_to` must be a path on this origin
 //!   ([`valid_return_to`]; `//host`, a scheme, a backslash or a control byte is `400`). The gateway
 //!   seals a state (the host, `return_to`, the hash of a nonce, the tenant, the app and the deployment the
-//!   host resolves to; 10 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
-//!   the platform's `loginStart` with the app audience.
+//!   host resolves to; 20 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
+//!   the platform's `loginStart` with the app audience. A `return_to` that makes the state too
+//!   long ([`STATE_MAX`]) gets a page that says so and signs in without it (backlog S-52).
 //! - `POST /.ruum/v1/auth/callback` with `code` and `state` in the body: the platform's page sends
 //!   the browser here. App code runs on this origin, so the code is never in an address, which a
 //!   window's opener or the page after it could read (card GATEWAY-3); `crate::paths` keeps service
@@ -32,6 +33,7 @@
 //! sealed reference to the page (`crate::reports::page_ref`).
 
 use crate::core_api::credential_key;
+use crate::pages::SignInStop;
 use crate::proxy::gateway_cookie;
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
@@ -41,6 +43,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ruum_core::identity::app_sign_in::wire::RedeemRequest;
 use ruum_core::identity::app_sign_in::{APP_CODE_SECONDS, AppEnv, valid_state};
+use ruum_core::identity::page_language::PageLanguage;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -56,8 +59,14 @@ pub const OLD_VISIT_COOKIE: &str = "__Host-ruum_visit";
 pub const AUTH_COOKIE: &str = "__Host-ruum_auth";
 /// The cookie with the code and the state between the two requests to the callback.
 pub const CODE_COOKIE: &str = "__Host-ruum_code";
-/// How long a sign-in may take from start to callback.
-pub const STATE_SECONDS: i64 = 600;
+/// How long a sign-in may take from start to callback: as long as the sign-in at the platform,
+/// which runs inside it (backlog A-32).
+pub const STATE_SECONDS: i64 = 1200;
+/// The longest sealed state (backlog S-52). The platform takes up to `APP_STATE_MAX`, but for a visitor
+/// without a session it also keeps the whole request, with this state in it, in its own flow cookie
+/// (4000 bytes, in base64), so the state must stay well under that.
+pub const STATE_MAX: usize = 1800;
+const _: () = assert!(STATE_MAX <= ruum_core::identity::app_sign_in::APP_STATE_MAX);
 
 /// A `Set-Cookie` value of the gateway: `__Host-` rules, `HttpOnly`, `SameSite=Lax`.
 pub fn set_cookie(name: &str, value: &str, max_age: Option<i64>) -> String {
@@ -136,7 +145,7 @@ pub async fn gateway_path(
     headers: &HeaderMap,
 ) -> Response {
     match (method.as_str(), uri.path()) {
-        ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri),
+        ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri, headers),
         // The `POST` has a body and is routed before this ([`take_code`]).
         ("GET", CALLBACK_PATH) => callback(gw, site, uri, headers).await,
         ("POST", "/.ruum/v1/auth/logout") => logout(gw, site, headers).await,
@@ -152,7 +161,16 @@ fn nonce_hash(nonce: &str) -> String {
     URL_SAFE_NO_PAD.encode(credential_key(&format!("ruum-auth-nonce\0{nonce}")))
 }
 
-fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
+/// The language of a page for this browser.
+fn language(headers: &HeaderMap) -> PageLanguage {
+    PageLanguage::of_accept_language(
+        headers
+            .get(header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
+fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri, headers: &HeaderMap) -> Response {
     let q = query(uri);
     let return_to = q.get("return_to").map(String::as_str).unwrap_or("/");
     if !valid_return_to(return_to) {
@@ -170,6 +188,10 @@ fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     let Ok(sealed) = gw.tokens.seal(&state, STATE_SECONDS) else {
         return pages::unavailable(site.look());
     };
+    if sealed.len() > STATE_MAX {
+        // The link of the page asks for `/`, whose state always fits.
+        return pages::sign_in_again(site.look(), SignInStop::TooLong, language(headers));
+    }
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer
         .append_pair("app_tenant", &site.resolved.tenant_id.to_string())
@@ -267,7 +289,7 @@ async fn callback(
     headers: &HeaderMap,
 ) -> Response {
     let refuse = || {
-        let mut r = pages::bad_request(site.look());
+        let mut r = pages::sign_in_again(site.look(), SignInStop::Expired, language(headers));
         add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
         add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
         r

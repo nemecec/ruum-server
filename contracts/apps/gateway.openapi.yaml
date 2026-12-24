@@ -192,6 +192,10 @@ paths:
       responses:
         '302':
           description: Redirect to the platform sign-in with a signed state.
+        '400':
+          description: |
+            `return_to` is not a path on this origin, or it is too long to keep during the sign-in
+            (about 1000 characters): the page then says so and starts the sign-in without it.
   /.ruum/v1/auth/callback:
     post:
       tags: [auth]
@@ -246,7 +250,7 @@ paths:
         '302':
           description: Sets `__Host-ruum_app` and redirects to `return_to`.
         '400':
-          description: A bad or expired state, or not the browser that started. The code is spent.
+          description: A bad or expired state (it lives 20 minutes), or not the browser that started. The code is spent. The page has a link that starts the sign-in again.
   /.ruum/v1/auth/logout:
     post:
       tags: [auth]

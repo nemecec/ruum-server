@@ -266,6 +266,15 @@ paths:
           schema:
             type: string
             enum: [google, microsoft, passkey]
+        - name: ui_locales
+          in: query
+          description: >-
+            The language of the person, for the pages of the identity provider (`ui_locales` of
+            OIDC, when it has the language) and for the page of a sign-in that does not work.
+            Without it, both follow the browser.
+          schema:
+            type: string
+            enum: [en, et]
         - name: app_tenant
           in: query
           description: 'The app audience: the tenant of the app (with `app_id`, `app_deployment` and `app_state`).'
@@ -327,6 +336,12 @@ paths:
         Exchanges the code, verifies the ID token, finds or makes the user (a new user gets a
         personal tenant) and starts a session. Identities are linked only by an explicit action or
         by a verified email from a trusted provider.
+
+        A sign-in has 20 minutes from `loginStart` to here. When it does not work, a browser that opens
+        this address as a page (`Sec-Fetch-Mode: navigate`, or `Accept: text/html`) gets an HTML page
+        with the same status, which says what happened and starts the sign-in again with one click.
+        `loginStart` does so too for a `return_to` that is too long. Every other caller gets
+        the error JSON.
       security: []
       parameters:
         - name: code

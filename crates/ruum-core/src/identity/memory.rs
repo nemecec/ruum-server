@@ -1229,6 +1229,7 @@ impl OidcClient for MemoryOidcClient {
         &self,
         return_to: Option<String>,
         idp_hint: Option<String>,
+        language: Option<super::page_language::PageLanguage>,
     ) -> Result<LoginStart> {
         let state = secret::random_secret("");
         let nonce = secret::random_secret("");
@@ -1244,6 +1245,9 @@ impl OidcClient for MemoryOidcClient {
             .append_pair("code_challenge_method", "S256");
         if let Some(h) = idp_hint {
             url.query_pairs_mut().append_pair("idp_hint", &h);
+        }
+        if let Some(l) = language {
+            url.query_pairs_mut().append_pair("ui_locales", l.tag());
         }
         Ok(LoginStart {
             authorize_url: url.to_string(),
