@@ -1670,6 +1670,9 @@ fn addresses_go_and_code_paths_stay() {
         ("peer fdab::caFe up", "peer [redacted-ip] up"),
         ("peer=xFdab::cafey", "peer=x[redacted-ip]y"),
         ("route fdAb:: up", "route [redacted-ip] up"),
+        // A link-local address too.
+        ("peer feab::caFe up", "peer [redacted-ip] up"),
+        ("peer=xFebf::cafey", "peer=x[redacted-ip]y"),
     ] {
         assert_eq!(redact_ips(text), clean, "{text}");
     }
