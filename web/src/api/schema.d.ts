@@ -6678,7 +6678,7 @@ export interface components {
             restore_point_at?: components["schemas"]["Timestamp"] | null;
             /**
              * Format: int64
-             * @description How many statements ran under this grant (from the query log; failed and refused calls and requests for an approval do not count).
+             * @description How many statements ran under this grant (counted in the query log, so entries that the retention deleted are missing; failed and refused calls and requests for an approval do not count).
              */
             use_count?: number;
             created_at: components["schemas"]["Timestamp"];
