@@ -4803,8 +4803,9 @@ pub(crate) async fn a_request_of_a_server_that_is_behind_keeps_its_version(h: &d
 }
 
 /// Card IMAGE-LIFE (review, 1): a rebuild gives a version a new image. Every release of that version
-/// moves to it, so the version still counts once and none of the last 10 falls out. A release of
-/// another app that names the same digest stays as it is.
+/// moves to it, and one that commits at that moment with the lost image is still the same version, also
+/// after a rebuild of its own. So the version counts once and none of the last 10 falls out. A release
+/// of another app that names the same digest stays as it is.
 pub(crate) async fn a_rebuilt_version_still_counts_once(h: &dyn Harness) {
     let s = h.store();
     let (t, u) = h.tenant().await;
@@ -4837,34 +4838,25 @@ pub(crate) async fn a_rebuilt_version_still_counts_once(h: &dyn Harness) {
     };
     let old = || async move {
         let rows = s.image_deployments(t, Some(n), clock).await.unwrap();
-        assert_eq!(rows.len(), KEPT_RELEASES + 5);
         rows.into_iter().filter(|r| r.old_release).count()
     };
     assert_eq!(old().await, 0);
     // The images of the newest two are lost; one release of each is rebuilt.
-    let log = crate::audit::memory::MemoryAuditLog::default();
-    for (at, content, new) in [(newest - 1, newest, 901), (newest - 2, newest - 1, 902)] {
+    let rebuild = |release: Uuid, lost: usize, new: usize| async move {
+        let log = crate::audit::memory::MemoryAuditLog::default();
         let bound = crate::apps::image_heal::heal_bound();
         let HealBegin::Started(heal) = s
-            .begin_image_heal(
-                t,
-                n,
-                releases[at].0,
-                HealTrigger::Sweep,
-                &digest(content),
-                bound,
-                5,
-            )
+            .begin_image_heal(t, n, release, HealTrigger::Sweep, &digest(lost), bound, 5)
             .await
             .unwrap()
         else {
             panic!("a rebuild begins");
         };
-        assert!(
-            s.replace_image_digest(&heal, &digest(new), &log)
-                .await
-                .unwrap()
-        );
+        let moved = s.replace_image_digest(&heal, &digest(new), &log).await;
+        assert!(moved.unwrap());
+    };
+    for (at, content, new) in [(newest - 1, newest, 901), (newest - 2, newest - 1, 902)] {
+        rebuild(releases[at].0, content, new).await;
         assert_eq!(old().await, 0, "version {content} still counts once");
         for (id, _) in releases.iter().filter(|(_, c)| *c == content) {
             let d = s.get_deployment(t, n, *id).await.unwrap().unwrap();
@@ -4873,6 +4865,24 @@ pub(crate) async fn a_rebuilt_version_still_counts_once(h: &dyn Harness) {
     }
     let d = s.get_deployment(t, other, elsewhere).await.unwrap();
     assert_eq!(d.unwrap().image_digest, Some(digest(newest)));
+    // A release that found the lost image still there commits now, and is rebuilt on its own.
+    let late = publish(n, newest).await;
+    assert_eq!(old().await, 0, "a late release is the same version");
+    rebuild(late, newest, 903).await;
+    let d = s.get_deployment(t, n, late).await.unwrap().unwrap();
+    assert_eq!(d.image_digest, Some(digest(903)));
+    assert_eq!(old().await, 0, "two rebuilds of one image are one version");
+    // A request for one of them keeps all.
+    s.request_app_approval(&c, new_approval(n, late), 10, crate::now())
+        .await
+        .unwrap();
+    let marked = s
+        .mark_versions_reclaimed(t, &[releases[newest - 1].0])
+        .await;
+    assert_eq!(marked.unwrap(), Vec::<Uuid>::new());
+    // Another version is another content.
+    publish(n, 904).await;
+    assert_eq!(old().await, 1);
 }
 
 /// Card IMAGE-LIFE (backlog T-303): platform-wide sweep leases ensure two replicas never
@@ -8505,6 +8515,68 @@ pub(crate) mod tests {
         tx.commit().await.unwrap();
         let e = ask.await.unwrap().unwrap_err().to_api();
         assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
+    }
+
+    /// Card IMAGE-LIFE (Kimi's second review of the fixes, 1): a server of the release before moves only
+    /// one release of a version to the rebuilt image, and records the rebuild as it always did. The
+    /// version still counts once.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_rebuild_of_the_release_before_splits_no_version(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let n = h.app_node(a, ua).await;
+        s.insert_app(&c, app(n, &unique("mixed")))
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = |i: usize| format!("sha256:{i:064x}");
+        let newest = KEPT_RELEASES + 1;
+        let mut releases = Vec::new();
+        for content in (1..=newest).chain([newest - 1, newest]) {
+            let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+            d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+            d.image_digest = Some(digest(content));
+            releases.push(s.insert_deployment(&c, d).await.unwrap().id);
+        }
+        let live = *releases.last().unwrap();
+        let bound = crate::apps::image_heal::heal_bound();
+        let HealBegin::Started(heal) = s
+            .begin_image_heal(a, n, live, HealTrigger::Start, &digest(newest), bound, 5)
+            .await
+            .unwrap()
+        else {
+            panic!("a rebuild begins");
+        };
+        // `replace_image_digest` of the release before.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update app_deployments set image_digest = $3 where tenant_id = $1 and id = $2",
+        )
+        .bind(a)
+        .bind(live)
+        .bind(digest(901))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let (token, new) = (heal.claim_token, digest(901));
+        let ended = s.end_image_heal(a, heal.id, token, HealState::Done, Some(&new), None);
+        assert!(ended.await.unwrap());
+        let hour = std::time::Duration::from_secs(3600);
+        let clock = ImageClock {
+            grace: hour,
+            drain: hour,
+        };
+        let rows = s.image_deployments(a, Some(n), clock).await.unwrap();
+        assert_eq!(rows.len(), releases.len());
+        assert!(rows.iter().all(|r| r.keep && !r.old_release));
     }
 
     /// Card IMAGE-LIFE (Kimi round 1): the clocks of two servers differ. A release comes after the

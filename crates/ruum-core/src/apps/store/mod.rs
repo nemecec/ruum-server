@@ -805,7 +805,7 @@ pub struct NewReleaseRun {
 /// The rule: the live version and the last 10 different versions before it stay, in the order in
 /// which they last went live. Going back to a version makes it the newest one again (a rollback is
 /// a release of its own), and releases with the same content (the same image, or for a static app
-/// the same archive) count once and stay or go together. A release that an open approval request
+/// the same archive) count once and stay or go together; an image and its rebuild are the same content. A release that an open approval request
 /// names stays too: for the whole time of the request, or of its approval, also when the clock of the
 /// server that wrote its end (`expires_at`) is behind (`app_approvals.kept_until`, the store's clock).
 pub const KEPT_RELEASES: usize = 10;
@@ -2688,8 +2688,8 @@ pub trait AppStore: Send + Sync {
     /// Moves the release of the rebuild `heal` (a row with an app version) from its lost image
     /// `heal.old_digest` to the rebuilt image `new` (card APP-HEAL): only while it still names
     /// the lost one and while `heal` runs under its live claim, in one unit. Every other release
-    /// of the app that names the lost image moves with it: they are one version, and stay one
-    /// ([`KEPT_RELEASES`], card IMAGE-LIFE). Their sweep marks are cleared (the new image is kept
+    /// of the app that names the lost image moves with it (card IMAGE-LIFE). The two images stay
+    /// connected: releases that name one or the other are one version ([`KEPT_RELEASES`]). Their sweep marks are cleared (the new image is kept
     /// as the rows are). False otherwise. `new` is checked as [`check_image_digest`].
     ///
     /// The change is in the tenant's audit log, in the same unit ([`image_rebuilt_entry`], actor:

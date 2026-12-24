@@ -1,8 +1,8 @@
 -- App version lifecycle, sweep leases and durable purge tombstones (card IMAGE-LIFE;
 -- decision 0011-2; backlogs T-304, W2S-4 of 2026-11-13, T-303, T-311, T-301).
 --
--- Expand only (design 12.7, decision 42): new nullable columns on `app_deployments` and
--- `app_approvals`, and two new tables. The previous release does not read or write them; its inserts leave the new
+-- Expand only (design 12.7, decision 42): new nullable columns on `app_deployments`,
+-- `app_approvals` and `app_image_heals`, and two new tables. The previous release does not read or write them; its inserts leave the new
 -- columns null, and a rollback to the previous release ignores them.
 --
 -- 1. `app_deployments.artifacts_reclaimed_at`:
@@ -43,10 +43,16 @@
 --    Until when a request keeps the version it names, written with the database's clock. The sweep
 --    also uses that clock, and `expires_at` comes from the clock of a server, which may be behind.
 --    Null in the rows of the previous release: `expires_at` alone counts then.
+--
+-- 7. `app_image_heals.moved_to`:
+--    The image that the releases got, written with the move. `new_digest` comes later, at the end of
+--    the rebuild. It connects the two images: releases that name one or the other are one version. The
+--    previous release writes only `new_digest`, which counts as well.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
 alter table app_approvals add column kept_until timestamptz;
+alter table app_image_heals add column moved_to text check (moved_to ~ '^sha256:[0-9a-f]{64}$');
 
 create table app_sweep_leases (
     kind            text primary key check (kind in ('image_gc', 'static_gc')),

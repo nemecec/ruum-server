@@ -1824,8 +1824,8 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   they last went live. Going back to a version is a new release, so that version is the newest again.
   Releases with the same content (the same image; for a static app the same archive) count once and stay
   or go together, so going back and forth pushes nothing out. When a lost image is rebuilt, every release that named it
-  moves to the new one, so the version still counts once. The rebuild waits for a release that runs (the live switch, at
-  most 10 minutes), so that one moves too. A release also stays while an open request of an
+  moves to the new one, and the two images count as the same content (`app_image_heals`), so the version still counts
+  once, also when a release commits at that moment or a server of the release before rebuilt it. A release also stays while an open request of an
   agent names it (24 hours, or 15 minutes after a yes), counted with the database's clock (`app_approvals.kept_until`), so
   also when the server that wrote the request is behind, and its image while a sandbox still runs on it (a
   visitor, a scheduled job). A digest that anything kept names is never deleted. `KEPT_RELEASES` holds the 10.
@@ -1876,9 +1876,7 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   `artifacts_reclaimed_at`. It refuses a rollback to a deleted version too, because it looks for the image
   (`image_gone`) or copies the files of the site (an internal error; nothing goes live). But its sweep takes the image for a
   lost one and rebuilds it. So `RUUM_APP_VERSION_RECLAIM` goes on only when this release is the oldest one
-  that can run: one release later, and off again before a rollback of the platform past it. That server also moves
-  only one release to a rebuilt image. The other releases of a version that it rebuilt keep the lost image, so such a version
-  can count as two.
+  that can run: one release later, and off again before a rollback of the platform past it.
 - **`RUUM_STATIC_DELETE_LEGACY` first, for static sites.** While the old copies are there, the sweeper copies
   the deleted files of an old version back every 5 minutes. The versions stay refused, but the space frees nothing.
   The release before card I6-3D cannot serve its sites after this deletion.

@@ -170,21 +170,51 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
     })
 }
 
+/// The start of a query over the releases of `$1`, the tenant (of the app `$2`, when it is not null):
+/// `releases` has each one with its `content`, which makes two releases the same version. It is the
+/// archive of a static release, or the image. A rebuild gives a version a new image, and a release that
+/// commits at that moment, or a server of the release before, can leave another release of the version
+/// at the lost one: so all images that rebuilds of the app connect are one content (`links`, both ways),
+/// and the smallest digest names it.
+macro_rules! release_contents {
+    () => {
+        "with recursive links as ( \
+          select app_node_id, old_digest as a, coalesce(moved_to, new_digest) as b \
+          from app_image_heals where tenant_id = $1 and coalesce(moved_to, new_digest) is not null \
+          and ($2::uuid is null or app_node_id = $2) \
+          union select app_node_id, coalesce(moved_to, new_digest), old_digest \
+          from app_image_heals where tenant_id = $1 and coalesce(moved_to, new_digest) is not null \
+          and ($2::uuid is null or app_node_id = $2)), \
+         reach as ( \
+          select app_node_id, image_digest as digest, image_digest as other \
+          from app_deployments where tenant_id = $1 and environment = 'live' \
+          and version_id is not null and image_digest is not null \
+          and ($2::uuid is null or app_node_id = $2) \
+          union select r.app_node_id, r.digest, l.b from reach r join links l \
+          on l.app_node_id = r.app_node_id and l.a = r.other), \
+         images as (select app_node_id, digest, min(other) as content from reach \
+          group by app_node_id, digest), \
+         releases as (select d.app_node_id, d.id, d.created_at, \
+           coalesce(i.content, encode(d.archive_hash, 'hex')) as content \
+          from app_deployments d left join images i \
+          on i.app_node_id = d.app_node_id and i.digest = d.image_digest \
+          where d.tenant_id = $1 and d.environment = 'live' and d.version_id is not null \
+          and ($2::uuid is null or d.app_node_id = $2))"
+    };
+}
+
 /// The start of a query that names the releases that stay ([`KEPT_RELEASES`]) `retained`: `$1` the
-/// tenant, `$2` an app or null, `$3` [`kept_contents`]. A content is an image, or the archive of a
-/// static release; its place is the place of its newest release (the live one has the first).
+/// tenant, `$2` an app or null, `$3` [`kept_contents`]. The place of a content (`release_contents`) is
+/// the place of its newest release (the live one has the first).
 ///
 /// The order of `created_at` is the order in which the releases went live, also when the clocks of the
 /// servers differ: the trigger `ruum_release_comes_last` (migration 0077) keeps it.
 ///
 /// A request keeps its version until `kept_until`, which the database's clock wrote, or until
 /// `expires_at`, whichever is later (a server of the release before writes `expires_at` only).
-const RETAINED_RELEASES: &str = "with releases as ( \
-      select app_node_id, id, created_at, \
-       coalesce(image_digest, encode(archive_hash, 'hex')) as content \
-      from app_deployments where tenant_id = $1 and environment = 'live' \
-      and version_id is not null and ($2::uuid is null or app_node_id = $2)), \
-     newest as (select distinct on (app_node_id, content) app_node_id, content, created_at, id \
+const RETAINED_RELEASES: &str = concat!(
+    release_contents!(),
+    ", newest as (select distinct on (app_node_id, content) app_node_id, content, created_at, id \
       from releases order by app_node_id, content, created_at desc, id desc), \
      places as (select app_node_id, content, row_number() over ( \
        partition by app_node_id order by created_at desc, id desc) as place from newest), \
@@ -194,7 +224,8 @@ const RETAINED_RELEASES: &str = "with releases as ( \
        select q.app_node_id, q.content from releases q join app_approvals a \
        on a.tenant_id = $1 and a.deployment_id = q.id \
        where a.status in ('pending', 'approved') \
-       and greatest(a.expires_at, a.kept_until) > now()))";
+       and greatest(a.expires_at, a.kept_until) > now()))"
+);
 
 /// Refuses an approval request that names a release a sweep gave up, and holds the release's row until
 /// the transaction ends: no sweep gives it up while the request is written, and the next one sees the
@@ -3518,22 +3549,21 @@ impl AppStore for PgAppStore {
         .bind(ids)
         .execute(&mut *tx)
         .await?;
-        let marked: Vec<Uuid> = sqlx::query_scalar(
-            "update app_deployments d set artifacts_reclaimed_at = now() \
-             where d.tenant_id = $1 and d.id = any($2) and d.environment = 'live' \
-             and d.version_id is not null and d.state <> 'live' \
-             and d.artifacts_reclaimed_at is null \
-             and not exists (select 1 from app_approvals a join app_deployments q \
-              on q.tenant_id = $1 and q.id = a.deployment_id \
-              and q.environment = 'live' and q.version_id is not null \
-              where a.tenant_id = $1 and a.app_node_id = d.app_node_id \
-              and a.status in ('pending', 'approved') \
-              and greatest(a.expires_at, a.kept_until) > now() \
-              and coalesce(q.image_digest, encode(q.archive_hash, 'hex')) \
-               = coalesce(d.image_digest, encode(d.archive_hash, 'hex'))) \
-             returning d.id",
-        )
+        let marked: Vec<Uuid> = sqlx::query_scalar(concat!(
+            release_contents!(),
+            " update app_deployments d set artifacts_reclaimed_at = now() from releases r \
+                 where d.tenant_id = $1 and d.id = any($3) and r.id = d.id \
+                 and d.environment = 'live' and d.version_id is not null and d.state <> 'live' \
+                 and d.artifacts_reclaimed_at is null \
+                 and not exists (select 1 from app_approvals a \
+                  join releases q on q.id = a.deployment_id \
+                  where a.tenant_id = $1 and q.app_node_id = r.app_node_id \
+                  and q.content = r.content and a.status in ('pending', 'approved') \
+                  and greatest(a.expires_at, a.kept_until) > now()) \
+                 returning d.id"
+        ))
         .bind(tenant)
+        .bind(None::<Uuid>)
         .bind(ids)
         .fetch_all(&mut *tx)
         .await?;
@@ -4934,6 +4964,13 @@ impl AppStore for PgAppStore {
         .bind(new)
         .execute(&mut *tx)
         .await?;
+        // What connects the two images, also when this server stops before `end_image_heal`.
+        sqlx::query("update app_image_heals set moved_to = $3 where tenant_id = $1 and id = $2")
+            .bind(heal.tenant_id)
+            .bind(heal.id)
+            .bind(new)
+            .execute(&mut *tx)
+            .await?;
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
         let entry = super::image_rebuilt_entry(heal, new, &same);
         crate::audit::postgres::record_in(&mut tx, &ctx, entry).await?;

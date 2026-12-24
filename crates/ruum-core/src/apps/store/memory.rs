@@ -66,6 +66,8 @@ struct Inner {
     /// The rebuilds of lost app images (card APP-HEAL), by tenant and row ID, with the end of
     /// a `running` row's claim.
     image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
+    /// The app, the lost and the new image of each rebuild (`app_image_heals.moved_to`).
+    images_moved: Vec<((TenantId, NodeId), String, String)>,
 }
 
 /// Calls that fail before they change anything, as a database that is out of reach.
@@ -260,12 +262,23 @@ struct MemSweepLease {
     next_run_at: std::time::Instant,
 }
 
-/// What makes two releases of an app the same version for the platform: the image, or for a static
-/// app the archive.
-fn content_of(d: &DeploymentRow) -> String {
-    match &d.image_digest {
-        Some(i) => i.clone(),
-        None => crate::blobs::Hash(d.archive.content_hash).to_hex(),
+/// What makes two releases of an app the same version for the platform: for a static app the archive,
+/// else the image, where all images that rebuilds of the app connect are one (the smallest names it).
+fn content_of(st: &Inner, d: &DeploymentRow) -> String {
+    let Some(image) = &d.image_digest else {
+        return crate::blobs::Hash(d.archive.content_hash).to_hex();
+    };
+    let mut same = std::collections::BTreeSet::from([image.clone()]);
+    loop {
+        let before = same.len();
+        for (app, old, new) in &st.images_moved {
+            if *app == (d.tenant_id, d.app_node_id) && (same.contains(old) || same.contains(new)) {
+                same.extend([old.clone(), new.clone()]);
+            }
+        }
+        if same.len() == before {
+            return same.pop_first().unwrap_or_default();
+        }
     }
 }
 
@@ -293,7 +306,7 @@ fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(No
         .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
         .filter_map(|a| st.deployments.get(&(tenant, a.deployment_id)))
         .filter(|d| d.environment == Environment::Live && d.version_id.is_some())
-        .map(|d| (d.app_node_id, content_of(d)))
+        .map(|d| (d.app_node_id, content_of(st, d)))
         .collect()
 }
 
@@ -321,7 +334,7 @@ fn retained_releases(
         list.sort_by_key(|d| std::cmp::Reverse((d.created_at, d.id)));
         let mut newest: Vec<String> = Vec::new();
         for d in list.iter() {
-            let c = content_of(d);
+            let c = content_of(st, d);
             if !newest.contains(&c) && newest.len() <= KEPT_RELEASES {
                 newest.push(c.clone());
             }
@@ -2498,12 +2511,15 @@ impl AppStore for MemoryAppStore {
         let asked = asked_contents(&st, tenant);
         let mut marked = Vec::new();
         for id in ids {
-            if let Some(d) = st.deployments.get_mut(&(tenant, *id))
+            let key = (tenant, *id);
+            let content = st.deployments.get(&key).map(|d| content_of(&st, d));
+            if let Some(content) = content
+                && let Some(d) = st.deployments.get_mut(&key)
                 && d.environment == Environment::Live
                 && d.version_id.is_some()
                 && d.state != DeploymentState::Live
                 && d.artifacts_reclaimed_at.is_none()
-                && !asked.contains(&(d.app_node_id, content_of(d)))
+                && !asked.contains(&(d.app_node_id, content))
             {
                 d.artifacts_reclaimed_at = Some(now);
                 marked.push(*id);
@@ -3508,6 +3524,9 @@ impl AppStore for MemoryAppStore {
                 return Ok(false);
             }
             ids.sort();
+            let app = (tenant, heal.app_node_id);
+            let link = (app, heal.old_digest.clone(), new.to_owned());
+            st.images_moved.push(link);
             ids.into_iter()
                 .map(|id| {
                     let key = (tenant, id);
@@ -3523,7 +3542,12 @@ impl AppStore for MemoryAppStore {
         // As the rollback of the Postgres transaction: a failed audit record puts the releases
         // back, while they still name what this call wrote.
         let (old, named) = (heal.old_digest.clone(), new.to_owned());
+        let app = (tenant, heal.app_node_id);
         let undo = Undo::new(self, move |st: &mut Inner| {
+            let link = (app, old.clone(), named.clone());
+            if let Some(i) = st.images_moved.iter().rposition(|l| *l == link) {
+                st.images_moved.remove(i);
+            }
             for (id, swept, unkept) in same {
                 let key = (tenant, id);
                 if let Some(d) = st.deployments.get_mut(&key)
