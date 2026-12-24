@@ -1680,6 +1680,7 @@ fn addresses_go_and_code_paths_stay() {
         ("peer=xfeca::cafey", "peer=x[redacted-ip]y"),
         ("peer=xffae::caFey", "peer=x[redacted-ip]y"),
         ("peer Feed::face up", "peer [redacted-ip] up"),
+        ("peer=xfd12::y", "peer=x[redacted-ip]y"),
     ] {
         assert_eq!(redact_ips(text), clean, "{text}");
     }
@@ -1691,6 +1692,9 @@ fn addresses_go_and_code_paths_stay() {
         "Dead::beef",
         "Feed::default",
         "NewsFeed::decode",
+        "NewsFeed::new",
+        "Sha2512::new",
+        "Coffee::new",
         "Coffee::decode",
         "std::f64::consts",
         "f64::add",
@@ -1727,6 +1731,10 @@ fn addresses_go_and_code_paths_stay() {
             }
             let alone = format!("f{}::", first[1..].to_uppercase());
             assert_eq!(redact_ips(&alone), "[redacted-ip]", "{alone}");
+            let inside = format!("x{alone}y");
+            let ending = ["feed", "ffed", "ffee"].contains(&first.as_str());
+            let clean = if ending { &inside } else { "x[redacted-ip]y" };
+            assert_eq!(redact_ips(&inside), clean);
         }
     }
 }
