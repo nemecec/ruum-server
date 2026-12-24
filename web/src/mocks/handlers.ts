@@ -236,7 +236,7 @@ function nameTaken(parentId: string | null, name: string, tenant: string, except
 
 export function placeName(parentId: string, name: string, tenant: string, onConflict: string | undefined, except?: string) {
   if (!nameTaken(parentId, name, tenant, except)) return name
-  if (onConflict !== 'rename') throw new Fail(409, 'name_taken', `A node named "${name}" already exists here.`)
+  if (onConflict !== 'rename') throw new Fail(409, 'name_taken', `A node named "${name}" already exists here.`, undefined, { name })
   const dot = name.lastIndexOf('.')
   const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
   for (let i = 2; ; i++) {

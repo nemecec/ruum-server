@@ -445,7 +445,9 @@ Journeys J7 to J14 (`databases/journeys.md`), screens S1 to S10 (`databases/scre
 The UI maps each API error `code` (`crates/ruum-core/src/error.rs`) to copy for people. The API's
 `message` and `hint` are written for agents and developers; the UI does not show them as they
 are. It shows them only inside the "Details" disclosure of an error note, together with the code
-and the request ID.
+and the request ID. Use stable hints and typed details for more specific copy. Use the localised
+retry message for an unknown code. The name of a conflicting item comes from the current form
+or the structured name. A plan refusal without a known limit kind gets the general plan message.
 
 | Code | Copy for people | Action |
 |---|---|---|

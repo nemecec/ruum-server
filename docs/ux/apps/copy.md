@@ -118,8 +118,13 @@ the action noun in -mine.
 
 | Hint or code | Copy for people |
 |---|---|
-| `validation_failed` with `pointer` | app.yaml or the app's files aren't right. Details say where. Fix it, then make a new preview. (The place and the server's message go under Details, never into the sentence: rule R7, card UX-3.) |
-| `validation_failed`, no app.yaml at the top | The folder “*Garden site*” has no app.yaml at its top level. |
+| `validation_failed`, invalid manifest | Ask the person to check app.yaml. Name the location when the server supplies a structured pointer. |
+| `manifest_too_large` / `manifest_not_utf8` | Ask the person to make app.yaml smaller or save it as UTF-8. |
+| `quota_exceeded`, scope `app_images` | End unused previews and try again after the next image cleanup. |
+| `conflict`, reason `registry_full` / `registry_unavailable` | Explain the delay in storing app images and when to try again. |
+| `conflict`, reason `image_gone` | Make a new preview and publish it. |
+| `conflict`, hint `force_rollback` | Explain that the tables stay as they are and ask for a separate confirmation. |
+| `manifest_missing` | The folder “*Garden site*” has no app.yaml at its top level. |
 | archive too large (`payload_too_large`) | The code is larger than *50 MB*, the most your plan allows. Leave out what the app doesn't need, like node_modules. |
 | `binding_not_allowed` | You can't give the app *Can change data* on *tracker*: you can only read it. Ask *owner name*, or give the app *Can read*. |
 | a binding target not found (`not_found`) | app.yaml names *../garden*, which isn't there or which you can't see. |

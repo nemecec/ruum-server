@@ -6,9 +6,9 @@ import { useApi, type ApiState } from '../../api/useApi'
 import { formatTime } from '../../components/format'
 import { t } from '../../i18n'
 import { getApp, listDeployments, type App, type Deployment } from './api'
-import { isRunning, previewName } from './status'
+import { isRunning, previewName, withPreviewExpiry } from './status'
 
-/** The newest previews that the pages read (one page): previews end after 7 days. */
+/** Page size and number of recent previews kept regardless of state. */
 export const PREVIEW_LIMIT = 200
 
 /** A stop for the loop over the pages of live versions, on bad data only (1000 versions a page). */
@@ -30,9 +30,22 @@ async function liveDeployments(appId: string): Promise<Deployment[]> {
   return out
 }
 
-/** The newest previews (one bounded page): an agent may make many, and ended ones stay in the list. */
+/** Keep one page of history plus open previews on later pages. */
 async function recentPreviews(appId: string): Promise<Deployment[]> {
-  return (await listDeployments(appId, { environment: 'preview', limit: PREVIEW_LIMIT })).items
+  const first = await listDeployments(appId, { environment: 'preview', limit: PREVIEW_LIMIT })
+  const previews = new Map(first.items.map((d) => [d.id, withPreviewExpiry(d)]))
+  let cursor = first.next_cursor
+  const seen = new Set<string>()
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor)
+    const page = await listDeployments(appId, { environment: 'preview', cursor, limit: PREVIEW_LIMIT })
+    for (const item of page.items) {
+      const d = withPreviewExpiry(item)
+      if (previews.has(d.id) || d.state === 'ready' || isRunning(d)) previews.set(d.id, d)
+    }
+    cursor = page.next_cursor
+  }
+  return [...previews.values()]
 }
 
 export type AppData = {

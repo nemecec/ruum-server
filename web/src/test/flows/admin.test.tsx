@@ -198,6 +198,15 @@ describe('tenant admin', () => {
     ])
   })
 
+  it('shows calls between apps only when their filter is selected', async () => {
+    db.audit.unshift({ ...db.audit[0], tenant_id: ids.team, id: crypto.randomUUID(), action: 'app.api_call', target_type: 'app', target_id: crypto.randomUUID(), data: {} })
+    const { user } = renderApp(`${team}/admin/audit`)
+    await screen.findByText('signed in')
+    expect(screen.queryByText(/called an app/)).not.toBeInTheDocument()
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'app.api_call')
+    expect(await screen.findByText(/called an app/)).toBeInTheDocument()
+  })
+
   it('shows sign-ins in the activity log, with where they came from (0003-4)', async () => {
     const { user } = renderApp(`${team}/admin/audit`)
     await user.selectOptions(await screen.findByRole('combobox', { name: 'Show' }), 'auth.')

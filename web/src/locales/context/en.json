@@ -1045,9 +1045,9 @@
       "maxLength": 120
     },
     "apps.error.secretMissing": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a secret has no value.",
+      "description": "Publish or deployment step refused when a required secret is missing and its name is unavailable.",
       "tone": "calm",
-      "maxLength": 180
+      "maxLength": 110
     },
     "apps.error.slugRetired": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the app address was used before.",
@@ -9818,6 +9818,116 @@
       "description": "Report page: main heading naming the app ({app}) the reporter came from.",
       "tone": "calm",
       "maxLength": 45
+    },
+    "scope.picker.everywhere": {
+      "description": "Scope picker root row and confirm button. {space} is the space name.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "scope.picker.everywhereHere": {
+      "description": "Scope picker root row and confirm button when the name is unavailable.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "error.imageQuota": {
+      "description": "Preview or build refused because this space has filled its image storage.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "error.registryFull": {
+      "description": "Build or preview refused because shared image storage is full.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "error.registryUnavailable": {
+      "description": "Build or publish could not reach the image registry.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "error.imageGone": {
+      "description": "Publish failed because the selected deployment image has gone.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.error.secretMissingNamed": {
+      "description": "Publish refusal. {name} is the declared secret name, never its value.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.error.manifestLarge": {
+      "description": "Preview validation refused the size of the app manifest.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.error.manifestEncoding": {
+      "description": "Preview validation could not read app.yaml as UTF-8 text.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.error.manifestAt": {
+      "description": "Preview validation. {pointer} is the machine-readable location of the invalid manifest field.",
+      "tone": "calm",
+      "maxLength": 125
+    },
+    "files.trashApp.more": {
+      "description": "Trash confirmation. {names} lists the first three apps and {n} counts the rest.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "files.failed.delete": {
+      "description": "Confirmation for the first of two steps to remove a failed app or database copy.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "report.sendUnavailable": {
+      "description": "Shown inside the report form after a temporary gateway refusal on Send.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.new.reuse.browserData": {
+      "description": "Additional warning before the person reuses a former app address.",
+      "tone": "calm",
+      "maxLength": 125
+    },
+    "files.newMenu": {
+      "description": "Folder toolbar menu with actions to start work in the selected folder.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "fileType.project": {
+      "description": "Item details for a folder whose type is project.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "audit.filter.general": {
+      "description": "Default activity log filter. Calls between apps have their own filter.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "audit.filter.appCalls": {
+      "description": "Activity log filter showing calls made by one app to another.",
+      "tone": "neutral",
+      "maxLength": 58
+    },
+    "audit.action.appCall": {
+      "description": "Activity log verb after the actor for a call to another app.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
+    "files.failed.databaseCopy": {
+      "description": "Database page when the provider marks the copy as failed.",
+      "tone": "calm",
+      "maxLength": 105
+    },
+    "files.failed.app": {
+      "description": "App page for a failed app, including a failed copy.",
+      "tone": "calm",
+      "maxLength": 105
+    },
+    "apps.error.manifestInvalid": {
+      "description": "Preview validation refused the manifest without identifying a specific field.",
+      "tone": "calm",
+      "maxLength": 95
     }
   }
 }

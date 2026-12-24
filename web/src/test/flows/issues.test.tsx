@@ -150,6 +150,25 @@ describe('issues UI (card U-4a)', () => {
     })
   })
 
+  it('reads only own values for tenant template fields', async () => {
+    const id = crypto.randomUUID()
+    server.use(http.get('*/v1/templates', () => HttpResponse.json({ items: [{
+      id, kind: 'issue', source: 'tenant', name: 'Repair', description: '', version: '1', node_id: id,
+      manifest: { issue: { schema: { properties: { constructor: {}, toString: {} }, required: ['constructor'] } } },
+    }], next_cursor: null })))
+    const { user } = renderApp(`${app}/issues`)
+    await user.click(await screen.findByRole('button', { name: 'New issue' }))
+    const d = await dialog('New issue')
+    await within(d).findByRole('option', { name: 'Repair' })
+    await user.selectOptions(within(d).getByLabelText('Kind'), id)
+    const field = within(d).getByLabelText('constructor')
+    expect(field).toHaveValue('')
+    expect(within(d).getByLabelText('toString')).toHaveValue('')
+    await user.type(within(d).getByLabelText('Title'), 'Repair request')
+    await user.click(within(d).getByRole('button', { name: 'Create issue' }))
+    expect(field).toHaveAttribute('aria-invalid', 'true')
+  })
+
   it('allows a guest with comment access on a folder to file an issue without sending assignee or app_id', async () => {
     const seen = recordRequests()
     // Make Ada a guest with only `comment` access on the shared folder in the guest space.

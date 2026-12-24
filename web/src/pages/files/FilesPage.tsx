@@ -9,6 +9,7 @@ import { useSession } from '../../app/useSession'
 import { formatBytes, formatDate, formatWhen } from '../../components/format'
 import {
   Actions,
+  Badge,
   BareCheckbox,
   Breadcrumbs,
   Button,
@@ -56,6 +57,7 @@ import {
   trashNodes,
   type Node,
 } from './api'
+import { templatesPath } from '../templates/api'
 import { NewAppDialog } from '../apps/AppsPage'
 import { hasDeployableApps } from '../apps/api'
 import { UpdateFromFolderDialog } from '../apps/UpdateFromFolder'
@@ -449,7 +451,17 @@ export function FilesPage() {
                 <Toolbar>
                   <h1>{isRoot ? t('shell.nav.files') : folder.name}</h1>
                   {/* The one action bar of the page (rules R1, R3): nothing below repeats it. */}
-                  {canEdit && <UploadMenu onFiles={onUpload} onFolder={onUploadFolder} onNewFolder={() => setNewFolder(true)} />}
+                  {canEdit && (
+                    <UploadMenu
+                      onFiles={onUpload}
+                      onFolder={onUploadFolder}
+                      onNewFolder={() => setNewFolder(true)}
+                      onNewIssue={() => setNewIssue(true)}
+                      onNewProject={role !== 'guest' || tenant.policy.guests_create_resources
+                        ? () => navigate(templatesPath(tenant.id, folder.id))
+                        : undefined}
+                    />
+                  )}
                   {!canEdit && canFileInFolder(folder.my_role) && (
                     <Actions>
                       <Button variant="primary" icon="plus" onClick={() => setNewIssue(true)}>
@@ -672,7 +684,8 @@ function EmptyFolder(props: { isRoot: boolean; canEdit: boolean }) {
  * decision 0006: `retired_app_slugs`).
  */
 function trashAppMessage(nodes: Node[], apps: Node[]): string {
-  const names = apps.map((a) => a.name).join(', ')
+  const first = apps.slice(0, 3).map((a) => a.name).join(', ')
+  const names = apps.length > 3 ? t('files.trashApp.more', { names: first, n: apps.length - 3 }) : first
   const one = nodes.length === 1 ? nodes[0] : null
   const which =
     one && isAppNode(one)
@@ -841,7 +854,10 @@ function FileTable(props: {
                   }
                 >
                   {n.kind === 'folder' ? (
-                    <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
+                    <>
+                      <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
+                      {n.type === 'project' && <Badge>{t('fileType.project')}</Badge>}
+                    </>
                   ) : n.kind === 'typed' && n.type === 'database' ? (
                     <Link to={tenantPath(props.tenantId, 'databases', n.id)}>{n.name}</Link>
                   ) : isAppNode(n) ? (

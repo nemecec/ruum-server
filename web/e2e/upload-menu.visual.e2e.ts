@@ -45,6 +45,17 @@ test('Upload > Folder... uploads a folder of 4 files as a folder', async ({ page
   await expect(page.getByRole('link', { name: 'assets' })).toBeVisible()
 })
 
+test('a pointer click on the upload chevron lets the finished panel close after the pointer leaves', async ({ page }) => {
+  await page.goto(`${personal}/files`)
+  await page.getByLabel('Upload files', { exact: true }).setInputFiles({
+    name: 'panel-focus.txt', mimeType: 'text/plain', buffer: Buffer.from('done'),
+  })
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await panel.getByRole('button', { name: 'Hide details' }).click()
+  await page.getByRole('heading', { name: 'Files', level: 1 }).hover()
+  await expect(panel).toBeHidden({ timeout: 15_000 })
+})
+
 test('on the phone, Upload fills the row and holds New folder', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(`${personal}/files`)

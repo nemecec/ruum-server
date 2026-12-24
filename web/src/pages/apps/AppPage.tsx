@@ -43,7 +43,7 @@ import { AppAccessTab } from './AppAccessTab'
 import { AppApiKeysTab } from './AppApiKeysTab'
 import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
 import { AppDomainsTab } from './AppDomainsTab'
-import { AppErrorNote, appErrorText } from './AppError'
+import { AppErrorNote } from './AppError'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
 import { shownName } from '../databases/helpers'
@@ -56,6 +56,7 @@ import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
+import { FailedItem } from '../files/FailedItem'
 import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
 import { issuePath, listIssues, loadTargetFolder, type Issue } from '../issues/api'
@@ -134,6 +135,7 @@ function AppView({ data, tab, approvalId, tenantId, reload }: { data: AppData; t
           )}
         </Actions>
       </Toolbar>
+      {app.status.state === 'failed' && <FailedItem node={app.node} />}
       {app.live_deployment ? (
         <CopyField label={t('apps.address')} value={app.url} />
       ) : (
@@ -588,13 +590,11 @@ export function PublishDialog(props: {
         return
       }
       // A rollback across a table change needs `force` (publishAppDeployment).
-      if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
+      if (back && !force && e instanceof RuumApiError && e.status === 409 && e.code === 'conflict' && e.hint === 'force_rollback') {
         setForce(true)
-        setError(new Error(t('apps.back.migration')))
         return
       }
-      const text = e instanceof RuumApiError && e.hint ? appErrorText(e, tenant.name) : null
-      setError(text ? new Error(text) : e)
+      setError(e)
       return
     }
     props.onClose()
@@ -673,7 +673,7 @@ export function PublishDialog(props: {
         )}
         {(asksPublic || alreadyPublic) && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
         {needsWriter && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
-        <ErrorNote error={error} />
+        <AppErrorNote error={error} space={tenant.name} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>
             {t('common.cancel')}

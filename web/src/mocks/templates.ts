@@ -225,7 +225,7 @@ export const templateHandlers: HttpHandler[] = [
         parent_id: parent.id,
         name,
         kind: 'folder',
-        type: null,
+        type: 'project',
         head_version: null,
         size_bytes: 0,
         revision: 1,

@@ -112,10 +112,12 @@ describe('one upload control (card UX-1)', () => {
     expect({ atRoot, inSub, viewOnly: barButtons() }).toMatchInlineSnapshot(`
       {
         "atRoot": [
+          "New",
           "New folder",
           "Upload",
         ],
         "inSub": [
+          "New",
           "New folder",
           "Upload",
         ],
@@ -138,12 +140,20 @@ describe('one upload control (card UX-1)', () => {
     phone()
     const { user } = renderApp(`${personal}/files`)
     await screen.findByRole('link', { name: 'Documents' })
-    expect(barButtons()).toEqual(['Upload'])
+    expect(barButtons()).toEqual(['Upload', 'New'])
     await user.click(screen.getByRole('button', { name: 'Upload' }))
     const menu = await screen.findByRole('menu')
     expect(within(menu).getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Files...', 'Folder...', 'New folder'])
     await user.click(within(menu).getByRole('menuitem', { name: 'New folder' }))
     expect(await dialog('New folder')).toBeInTheDocument()
+  })
+
+  it('opens the project gallery with the current folder selected', async () => {
+    const { user, router } = renderApp(`${personal}/files/${ids.documents}`)
+    await user.click(await screen.findByRole('button', { name: 'New' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'New project from template' }))
+    expect(router.state.location.pathname).toBe(`${personal}/templates`)
+    expect(new URLSearchParams(router.state.location.search).get('parent')).toBe(ids.documents)
   })
 
   it('says files or folders on the drop target', async () => {

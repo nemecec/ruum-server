@@ -13,7 +13,7 @@
 // |----------|--------------------------------|---------------------------------------------------|------------------|
 // | build    | build_failed                   | validation_failed                                 | buildFailed      |
 // | build    | build_timed_out                | internal, runtime_error build_timed_out           | buildTimedOut    |
-// | build    | build_unavailable (no slot)    | internal, hint "try again in a few minutes",      | buildUnavailable |
+// | build    | build_unavailable (no slot)    | internal,      | buildUnavailable |
 // |          |                                | runtime_error runtime_unavailable                 |                  |
 // | build    | build_unavailable (other)      | internal, another runtime_error, or none          | ourSide          |
 // | build    | runtime_not_ready              | internal                                          | ourSide          |
@@ -62,13 +62,14 @@
 // failed; {@link stepWaitingFor} reads it.
 
 import { t, type MessageKey } from '../../i18n'
+import { imageErrorKey } from '../../api/errors'
 import type { Stage } from './api'
 
 /** The plain message of a failed step, and whether the page knew the error. */
 export type StepProblem = { text: string; known: boolean }
 
 /** The `details` field of a step error that the server types (never names from the archive). */
-function detail(s: Stage, field: 'runtime_error' | 'exit_code'): unknown {
+function detail(s: Stage, field: 'runtime_error' | 'exit_code' | 'scope' | 'reason' | 'secret'): unknown {
   const details = s.error?.details
   return details && typeof details === 'object' ? (details as Record<string, unknown>)[field] : undefined
 }
@@ -78,6 +79,8 @@ export function stepProblemKey(s: Stage): MessageKey | null {
   const code: string = s.error?.code ?? ''
   const hint = s.error?.hint ?? ''
   const runtime = detail(s, 'runtime_error')
+  const imageKey = imageErrorKey(code, detail(s, 'scope'), detail(s, 'reason'))
+  if (imageKey) return imageKey
   // The hints and codes that say the same thing in every step.
   if (hint === 'interrupted') return 'apps.stepError.interrupted'
   if (hint === 'secret_missing') return 'apps.error.secretMissing'
@@ -147,6 +150,10 @@ export function stepWaitingFor(s: Stage): number | null {
 /** The plain message of a failed step: a known error's copy, else the generic one with its code. */
 export function stepProblem(s: Stage): StepProblem {
   const key = stepProblemKey(s)
+  if (key === 'apps.error.secretMissing') {
+    const name = detail(s, 'secret')
+    if (typeof name === 'string' && name) return { text: t('apps.error.secretMissingNamed', { name }), known: true }
+  }
   if (key) return { text: t(key), known: true }
   return { text: t('apps.stepError.unknown', { code: s.error?.code || s.name }), known: false }
 }

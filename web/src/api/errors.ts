@@ -27,21 +27,25 @@ export type ErrorContext = {
 
 type Code = ApiError['code']
 
-/** A name in the message of a `name_taken` answer: `... named "Plan" ...`. */
-function nameInMessage(message: string): string | undefined {
-  return /named "([^"]+)"/.exec(message)?.[1] ?? /"([^"]+)"/.exec(message)?.[1]
-}
+type ErrorFields = Pick<RuumApiError, 'details'>
 
-/** The limit of a `plan_limit_reached` answer: `... its limit of 1 members ...` gives "members". */
-function limitInMessage(message: string): string | undefined {
-  return /limit of \d+ ([a-z ]+?)(?:[.,;]|\s+(?:invite|remove|move|or)\b|$)/i.exec(message)?.[1]?.trim()
+/** The same storage refusals can arrive directly or on a failed build step. */
+export function imageErrorKey(code: string, scope: unknown, reason: unknown): MessageKey | null {
+  if (code === 'quota_exceeded' && scope === 'app_images') return 'error.imageQuota'
+  if (code !== 'conflict') return null
+  switch (reason) {
+    case 'registry_full': return 'error.registryFull'
+    case 'registry_unavailable': return 'error.registryUnavailable'
+    case 'image_gone': return 'error.imageGone'
+    default: return null
+  }
 }
 
 /** The limits of a plan that the copy names. Another limit gets the copy without a name. */
 const knownLimits = new Set(['members', 'agents'])
 
 /** The copy of an error code that needs only the context. */
-const simple = (key: MessageKey) => (_e: { message: string }, ctx: ErrorContext) =>
+const simple = (key: MessageKey) => (_e: ErrorFields, ctx: ErrorContext) =>
   t(key, {
     name: ctx.name ?? '',
     space: ctx.space ?? '',
@@ -53,9 +57,9 @@ const simple = (key: MessageKey) => (_e: { message: string }, ctx: ErrorContext)
 /**
  * The copy of each error code, from the catalogue (`error.<code>`). Codes marked "agents only"
  * never reach people in the web UI; the entry is a safe fallback all the same. A code that the UI
- * does not know (a newer server) shows the server's message.
+ * does not know (a newer server) gets localised retry copy.
  */
-export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext) => string> = {
+export const errorCopy: Record<Code, (e: ErrorFields, ctx: ErrorContext) => string> = {
   bad_request: simple('error.bad_request'),
   validation_failed: simple('error.validation_failed'),
   unauthenticated: simple('error.unauthenticated'),
@@ -66,7 +70,7 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
   not_found: simple('error.not_found'),
   conflict: simple('error.conflict'),
   name_taken: (e, ctx) => {
-    const name = ctx.name ?? nameInMessage(e.message)
+    const name = ctx.name ?? (typeof e.details?.name === 'string' ? e.details.name : undefined)
     const itemKind = ctx.takenKind ?? 'other'
     return name ? t('error.name_taken.named', { name, itemKind }) : t('error.name_taken', { itemKind })
   },
@@ -78,8 +82,8 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
   cursor_expired: simple('error.try_again'),
   quota_exceeded: simple('error.quota_exceeded'),
   plan_limit_reached: (e) => {
-    const what = limitInMessage(e.message)
-    return t('error.plan_limit_reached', { limit: what && knownLimits.has(what) ? what : 'other' })
+    const what = e.details?.limit_kind ?? e.details?.limit
+    return t('error.plan_limit_reached', { limit: typeof what === 'string' && knownLimits.has(what) ? what : 'other' })
   },
   rate_limited: (e, ctx) => (ctx.share ? t('share.rateLimited') : simple('error.rate_limited')(e, ctx)),
   agent_disabled: simple('error.agent_disabled'),
@@ -124,7 +128,7 @@ export type ErrorTextOptions = {
 
 /**
  * The text of an error for people: the localised copy of its code. Never the API's message or
- * hint, except for a code the UI does not know: then the server's message is the best there is.
+ * hint. Unknown codes use the generic retry message.
  * A server error with a reference (card ERR-1) says in plain words that the fault is on Ruum's
  * side, and names the reference (unless `withReference` is false); never the cause.
  */
@@ -139,21 +143,15 @@ export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOpt
     const copy = Object.hasOwn(errorCopy, e.code)
       ? (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
       : undefined
-    // The copy of a 5xx never reads the server's message (a name in it, for example).
-    const text = copy ? copy(e.status >= 500 ? { message: '' } : e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
+    const fields: ErrorFields = e.status >= 500 ? {} : e
+    const imageKey = imageErrorKey(e.code, fields.details?.scope, fields.details?.reason)
+    const text = imageKey ? t(imageKey) : copy ? copy(fields, ctx) : t('error.try_again')
     return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
   }
   if (e instanceof DOMException && e.name === 'AbortError') return t('error.cancelled')
   if (e instanceof TypeError) return t('error.network')
   if (e instanceof Error && e.message) return e.message
   return t('error.network')
-}
-
-/** A server message as a sentence: a capital first letter and a full stop. */
-function sentence(message: string): string {
-  const m = message.trim()
-  const s = m.charAt(0).toUpperCase() + m.slice(1)
-  return /[.!?]$/.test(s) ? s : `${s}.`
 }
 
 /** The facts for the "Details" disclosure: code, the API's message and hint. */

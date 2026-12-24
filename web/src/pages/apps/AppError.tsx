@@ -13,7 +13,7 @@ import { t } from '../../i18n'
  * `folder`: the name of the folder of a new preview, for the copy of a folder without app.yaml.
  */
 export function appErrorText(e: unknown, space: string, deploy = false, folder?: string): string | null {
-  if (!(e instanceof RuumApiError)) return null
+  if (!(e instanceof RuumApiError) || e.status >= 500) return null
   switch (e.hint) {
     case 'public_apps_not_allowed':
       return t('apps.error.publicNotApproved', { space })
@@ -26,17 +26,24 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
     case 'binding_not_allowed':
       return t('apps.error.bindingNotAllowed')
     case 'secret_missing':
-      return t('apps.error.secretMissing')
+      return typeof e.details?.secret === 'string' && e.details.secret
+        ? t('apps.error.secretMissingNamed', { name: e.details.secret })
+        : t('apps.error.secretMissing')
     case 'approval_stale':
       return t('apps.error.stale')
   }
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')
   if (deploy && e.code === 'validation_failed' && e.status === 422) {
-    // No app.yaml at the top of the folder: the server's text speaks of an "archive" (the packed
-    // folder), so the copy is our own. Matched on the server's message, which is stable.
-    if (/no app\.yaml/i.test(e.message)) return t('apps.error.noManifest', { folder: folder ?? '', hasFolder: folder ? 'yes' : 'no' })
-    // Any other bad app.yaml or source: the place (`/bindings/db`) is in Details.
+    if (e.hint === 'manifest_missing') return t('apps.error.noManifest', { folder: folder ?? '', hasFolder: folder ? 'yes' : 'no' })
+    if (e.hint === 'manifest_too_large') return t('apps.error.manifestLarge')
+    if (e.hint === 'manifest_not_utf8') return t('apps.error.manifestEncoding')
+    const invalid = e.hint === 'manifest_invalid' || (e.details?.stage === 'validate' &&
+      (typeof e.details.code === 'string' || typeof e.details.line === 'number'))
+    if (invalid && typeof e.details?.pointer === 'string' && e.details.pointer) {
+      return t('apps.error.manifestAt', { pointer: e.details.pointer })
+    }
+    if (invalid) return t('apps.error.manifestInvalid')
     return t('apps.error.manifest')
   }
   return null

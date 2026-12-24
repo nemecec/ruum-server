@@ -8,8 +8,9 @@ import { tenantPath, useTenant } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
 import { formatBytes, formatTime } from '../../components/format'
 import { t, tr } from '../../i18n'
-import { Badge, Breadcrumbs, Crumb, CurrentCrumb, EmptyState, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
+import { Badge, Breadcrumbs, Crumb, CurrentCrumb, EmptyState, ErrorNote, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
 import { NotFoundPage } from '../NotFound'
+import { FailedItem } from '../files/FailedItem'
 import { loadAncestors } from '../files/api'
 import { AgentAccess } from './AgentAccess'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
@@ -38,15 +39,22 @@ const statusTone: Record<Database['status']['state'], BadgeTone> = {
 export function DatabasePage({ tab }: { tab: 'overview' | 'access' | 'backups' }) {
   const { nodeId = '' } = useParams()
   const { tenant } = useTenant()
-  const database = useApi(() => getDatabase(tenant.id, nodeId), [tenant.id, nodeId])
+  return <DatabaseResource key={tenant.id + '/' + nodeId} nodeId={nodeId} tenantId={tenant.id} tab={tab} />
+}
 
-  if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenant.id} nodeId={nodeId} />
+function DatabaseResource({ nodeId, tenantId, tab }: { nodeId: string; tenantId: string; tab: 'overview' | 'access' | 'backups' }) {
+  const database = useApi(() => getDatabase(tenantId, nodeId), [tenantId, nodeId])
+
+  if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenantId} nodeId={nodeId} />
   if (database.error instanceof RuumApiError && database.error.status === 403) return <NoPermission />
 
+  const stale = database.data !== undefined && Boolean(database.error) &&
+    (!(database.error instanceof RuumApiError) || [408, 429].includes(database.error.status) || database.error.status >= 500)
   return (
     <PageBody>
-      <Loaded state={database} skeleton={4}>
-        {(db) => <DatabaseView key={db.node.id} db={db} tab={tab} tenantId={tenant.id} reloadDatabase={database.reload} />}
+      <ErrorNote error={stale ? database.error : undefined} onRetry={database.reload} />
+      <Loaded state={stale ? { ...database, error: undefined } : database} skeleton={4}>
+        {(db) => <DatabaseView key={db.node.id} db={db} tab={tab} tenantId={tenantId} reloadDatabase={database.reload} />}
       </Loaded>
     </PageBody>
   )
@@ -111,7 +119,9 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
           { to: databasePath(tenantId, nodeId, 'backups'), label: t('database.tab.backups') },
         ]}
       />
-      <StatusLine db={db} />
+      {db.status.state === 'failed' && db.status.reason === 'copy_failed'
+        ? <FailedItem node={db.node} />
+        : <StatusLine db={db} />}
       {db.branch_of && <BranchBanner db={db} tenantId={tenantId} />}
       {tab === 'overview' ? (
         <Overview db={db} tenantId={tenantId} waiting={waiting} onReview={(id) => setSearch({ request: id })} version={version} />

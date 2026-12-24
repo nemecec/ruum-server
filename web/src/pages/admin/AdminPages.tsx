@@ -664,8 +664,8 @@ function AppAddressCard() {
       await unwrap(client.PATCH('/v1/tenants/{tenant_id}', { params: { path: { tenant_id: tenant.id } }, body: { app_slug: wanted } }))
     } catch (err) {
       if (!(err instanceof RuumApiError)) throw err
-      if (err.hint?.includes('app_slug_taken')) return setProblem(t('appAddress.taken', { slug: wanted }))
-      if (err.hint?.includes('app_slug_fixed')) {
+      if (err.hint === 'app_slug_taken') return setProblem(t('appAddress.taken', { slug: wanted }))
+      if (err.hint === 'app_slug_fixed') {
         toast(t('appAddress.fixedNow'))
         return current.reload()
       }
@@ -793,12 +793,12 @@ export function AuditPage() {
   const [filter, setFilter] = useState('')
   // The activity log also comes as NDJSON (for export); the UI asks for JSON pages.
   const audit = usePagedApi(
-    async (cursor) =>
-      (await unwrap(
-        client.GET('/v1/tenants/{tenant_id}/audit', {
-          params: { path: { tenant_id: tenant.id }, query: { ...(filter ? { action: filter } : {}), ...(cursor ? { cursor } : {}) } },
-        }),
-      )) as Schemas['AuditPage'],
+    async (cursor) => {
+      const page = await unwrap(client.GET('/v1/tenants/{tenant_id}/audit', {
+        params: { path: { tenant_id: tenant.id }, query: { ...(filter ? { action: filter } : {}), ...(cursor ? { cursor } : {}) } },
+      })) as Schemas['AuditPage']
+      return filter ? page : { ...page, items: page.items.filter((a) => a.action !== 'app.api_call') }
+    },
     [tenant.id, filter],
   )
   // The items that entries name, by ID: their name and whether they are a folder. An item the
@@ -825,7 +825,8 @@ export function AuditPage() {
       <h2 id="audit-title">{t('admin.audit')}</h2>
       <Field label={t('audit.show')} hint={filter === 'auth.' ? t('audit.signIns.help') : undefined} hintId="audit-filter-help">
         <Select width="auto" value={filter} onChange={(e) => setFilter(e.target.value)} aria-describedby={filter === 'auth.' ? 'audit-filter-help' : undefined}>
-            <option value="">{t('audit.filter.all')}</option>
+            <option value="">{t('audit.filter.general')}</option>
+            <option value="app.api_call">{t('audit.filter.appCalls')}</option>
             <option value="auth.">{t('audit.filter.auth')}</option>
             <option value="member.">{t('admin.members')}</option>
             <option value="invitation.">{t('admin.invitations')}</option>
@@ -839,7 +840,7 @@ export function AuditPage() {
       <Loaded state={audit} skeleton={6} label={t('admin.audit')}>
         {({ items }) => (
           <>
-            {items.length === 0 ? (
+            {items.length === 0 && !audit.data?.nextCursor ? (
               <EmptyState title={t('audit.none.title')} text={t('audit.none.text', { space: tenant.name })} />
             ) : (
               <List>

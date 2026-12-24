@@ -368,7 +368,9 @@ export function FloatingPanel(props: {
       aria-label={props.label}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
-      onFocus={() => setFocus(true)}
+      onFocus={(e) => setFocus(e.target.matches(':focus-visible'))}
+      onPointerDown={() => setFocus(false)}
+      onKeyUp={(e) => setFocus(e.target instanceof HTMLElement && e.target.matches(':focus-visible'))}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null)) setFocus(false)
       }}

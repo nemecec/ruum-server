@@ -223,10 +223,9 @@ C3; `ruum-server-wt/panel/ux-review.md` section (c)). Card UX-1 built R1 to R3 o
 
 **R1. Action bar.** Each page has one action bar, in the header, right of the title.
 - Desktop order: the secondary actions first, then "More ▾" if needed, then the one primary on
-  the right. Files: [New folder] [Upload ▾].
+  the right. Files: [New ▾] [New folder] [Upload ▾]. The New menu includes projects from templates.
 - Phone (640 px and less): the bar sits under the title and aligns to the start. The primary
-  comes first and takes the full width; the rest go into its menu or into "More". Files: one
-  full-width [Upload ▾] whose menu ends with "New folder".
+  comes first and takes the full width; the rest go into its menu or into "More". Files: full-width [Upload ▾] whose menu ends with "New folder", then [New ▾].
 - An action shown in the bar does not appear again in the empty state, a card or a banner on the
   same screen. A card may explain the action and link to other places, but has no button for it.
 - The order is the same in every folder: the root, a subfolder, a shared folder. A view-only
@@ -298,8 +297,8 @@ details panel, where the actions are (the main ones as buttons, the rest in its 
 the phone the Changed column moves under the name as a second line, with the agent mark. Folders
 first. Column headers are sort buttons. Above the list: the selection bar when something is
 selected ("3 selected", Move, Download, Move to trash, Clear), and filter chips ("Changed by
-agents"). The page header holds the action bar of 4.0 (R1, R3): [New folder] [Upload ▾] on
-desktop, one full-width [Upload ▾] on the phone.
+agents"). The page header holds the action bar of 4.0 (R1, R3): [New ▾] [New folder] [Upload ▾] on
+desktop, full-width [Upload ▾] followed by [New ▾] on the phone.
 
 **Anatomy (grid).** Cards of 160 px: a thumbnail for images (from the content URL, lazy), the type
 icon for others, the name (two lines at most), and the checkbox at the top left on hover or
@@ -340,15 +339,15 @@ uploading: the browser's "Leave site?" warning.
 - While uploads run, or when one failed, the panel stays. The failure header says what happened:
   "2 files didn't upload".
 - When every upload of the batch succeeded, the toast tells it ("Uploaded 4 files to Pärna 12."
-  with "Show", which opens the folder) and the panel closes by itself 5 s later. Hover, the focus
+  with "Show", which opens the folder) and the panel closes by itself 5 s later. Hover, visible keyboard focus
   inside the panel and a hidden browser tab hold the timer; it then starts again in full.
 - The X closes the panel when nothing runs. While uploads run, it asks first: "Stop all uploads?"
   with "Keep uploading" and the danger button "Stop uploads". Finished files stay.
-- A closed panel leaves nothing at the bottom of the screen, also on the phone.
+- Closing or stopping uploads returns focus to the main heading when the focused control disappears.
 
 **Accessibility.** `section aria-label="Uploads"`. Progress bars have labels. The header is not a
 live region. The panel has its own polite status region, throttled: it announces the start and
-each 25 % of the files of the batch, not each percent. A failed row is an alert with its reason.
+each 25 % of the files of the batch, not each percent. A failed row is an alert with its reason. When the batch ends with failures, the polite status gives the number of failed files once.
 The end of a batch that went well is announced once, by the toast, not by the panel too.
 The "Try again" button's accessible name starts with its visible text ("Try again: plan.txt").
 The panel never covers the focused element (WCAG 2.2 SC 2.4.11, Focus Not Obscured): when the

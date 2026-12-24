@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import spec from '../../../contracts/openapi.yaml?raw'
+import { appErrorText } from '../pages/apps/AppError'
 import { RuumApiError } from '../api/client'
 import { errorCopy, errorDetails, errorReference, errorText } from '../api/errors'
 
@@ -14,25 +15,43 @@ describe('error copy (copy.md section 4)', () => {
   it.each(codes)('never shows the API message or hint for %s', (code) => {
     const e = new RuumApiError(400, { code: code as never, message: 'the node has an internal problem', hint: 'send on_conflict: rename' })
     const text = errorText(e)
+    const rewritten = new RuumApiError(400, { code: e.code, hint: e.hint, message: 'A new sentence about a limit of 1 agents and an item named "Wrong".' })
+    expect(errorText(rewritten)).toBe(text)
     expect(text).not.toMatch(/node|tenant|on_conflict|hint/i)
     expect(text[0]).toBe(text[0].toUpperCase())
     expect(text.endsWith('.')).toBe(true)
   })
 
-  it('names the item of a name conflict, from the context or the message', () => {
-    const e = new RuumApiError(409, { code: 'name_taken', message: 'the folder already has a node named "Pärna 12"', hint: 'pick another name, or send on_conflict: rename' })
+  it('names the item of a name conflict, from the context or structured details', () => {
+    const e = new RuumApiError(409, { code: 'name_taken', message: 'the folder already has a node named "Wrong"', details: { name: 'Pärna 12' }, hint: 'pick another name, or send on_conflict: rename' })
     expect(errorText(e)).toBe("There's already an item called Pärna 12 here. Pick another name.")
     expect(errorText(e, { name: 'Plan' })).toBe("There's already an item called Plan here. Pick another name.")
   })
 
   it('names the limit of a plan', () => {
-    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the tenant has reached its limit of 1 members', hint: 'invite the person as a guest, or move to a team plan' })
+    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the limit of 1 agents', details: { limit_kind: 'members', limit: 1 }, hint: 'invite the person as a guest, or move to a team plan' })
     expect(errorText(e)).toBe("You've reached the member limit of your plan. Remove a member, or an admin can change the plan.")
   })
 
-  it('falls back to the server message for a code the UI does not know', () => {
+  it('uses structured image, secret and manifest refusals after a server wording change', () => {
+    for (const message of ['Original refusal', 'Completely different wording']) {
+      const error = (code: RuumApiError['code'], hint: string, details?: Record<string, unknown>) =>
+        new RuumApiError(code === 'validation_failed' ? 422 : code === 'quota_exceeded' ? 403 : 409, { code, hint, details, message })
+      expect(errorText(error('quota_exceeded', '', { scope: 'app_images' }))).toMatch(/storage limit for app images/)
+      expect(errorText(error('conflict', '', { reason: 'registry_full' }))).toContain('Storage for app images is full')
+      expect(errorText(error('conflict', '', { reason: 'registry_unavailable' }))).toContain('Storage for app images is unavailable')
+      expect(errorText(error('conflict', '', { reason: 'image_gone' }))).toMatch(/Make a new preview/)
+      expect(appErrorText(error('conflict', 'secret_missing', { secret: 'MAIL_KEY' }), '')).toContain('Enter the secret MAIL_KEY')
+      expect(appErrorText(error('validation_failed', 'manifest_not_utf8'), '', true)).toContain('UTF-8')
+      expect(appErrorText(error('validation_failed', 'manifest_too_large'), '', true)).toContain('too large')
+      expect(appErrorText(error('validation_failed', 'manifest_invalid', { pointer: '/runtime' }), '', true)).toContain('/runtime')
+      expect(appErrorText(error('validation_failed', ''), '', true)).toMatch(/app.yaml or the app's files/)
+    }
+  })
+
+  it('uses localised retry copy for a code the UI does not know', () => {
     const e = new RuumApiError(409, { code: 'branch_locked' as never, message: 'the branch is locked by a migration', hint: 'wait' })
-    expect(errorText(e)).toBe('The branch is locked by a migration.')
+    expect(errorText(e)).toBe("Ruum couldn't do this just now. Try again in a moment.")
   })
 
   it('shows the copy in the language of the UI', async () => {
@@ -41,7 +60,7 @@ describe('error copy (copy.md section 4)', () => {
     const before = currentIntl()
     setCurrentIntl(makeIntl('et', await loadMessages('et')))
     try {
-      const e = new RuumApiError(409, { code: 'name_taken', message: 'the folder already has a node named "Plaan"', hint: '' })
+      const e = new RuumApiError(409, { code: 'name_taken', message: 'the folder already has a node named "Wrong"', details: { name: 'Plaan' }, hint: '' })
       expect(errorText(e)).toBe('Siin on juba fail või kaust nimega Plaan. Vali teine nimi.')
       expect(errorText(new RuumApiError(403, { code: 'permission_denied', message: 'no', hint: '' }), { space: 'Pärn' })).toBe(
         'Sul pole selleks ligipääsu. Küsi ruumi Pärn omanikult või administraatorilt.',
@@ -74,7 +93,7 @@ describe('error copy (copy.md section 4)', () => {
       const e = new RuumApiError(500, { code: code as never, message: 'the upstream at 10.0.0.1 broke', reference: 'ABCDEFGHJK' })
       expect(errorText(e)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support. Reference: ABCDEFGHJK')
       const c = new RuumApiError(400, { code: code as never, message: 'Not a Ruum code' })
-      expect(errorText(c)).toBe('Not a Ruum code.')
+      expect(errorText(c)).toBe("Ruum couldn't do this just now. Try again in a moment.")
     }
   })
 

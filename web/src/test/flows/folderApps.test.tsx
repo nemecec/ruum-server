@@ -132,6 +132,21 @@ describe('a folder with an app goes to the trash (card UI-3)', () => {
     expect(await screen.findByText('Moved Garden site to the trash.')).toBeInTheDocument()
   })
 
+  it('names only three apps and counts the others before moving a folder', async () => {
+    const original = node(appIds.app)
+    for (const name of ['App A', 'App B', 'App C', 'App D']) {
+      db.nodes.push({ ...original, id: crypto.randomUUID(), name })
+    }
+    const { user } = renderApp(`${team}/files`)
+    const r = await row('Garden site')
+    await user.click(within(r).getByRole('button', { name: 'Actions for Garden site' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Move to trash' }))
+    const d = await dialog('Move Garden site to the trash?')
+    expect(d).toHaveTextContent(/holds 5 apps: .* and 2 more/)
+    const named = [original.name, 'App A', 'App B', 'App C', 'App D'].filter((name) => d.textContent?.includes(name))
+    expect(named).toHaveLength(3)
+  })
+
   it('moves nothing when it cannot tell whether apps go along (Kimi review)', async () => {
     server.use(http.get('*/v1/search', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
     const { user } = renderApp(`${team}/files`)

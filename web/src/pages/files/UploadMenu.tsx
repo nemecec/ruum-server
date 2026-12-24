@@ -20,8 +20,8 @@ function pick(input: RefObject<HTMLInputElement | null>) {
  * The action bar of a folder the person can change (design-system 4.0, rules R1 and R3): one
  * upload control and New folder, always in this order.
  *
- * - Desktop: [New folder] [Upload ▾]: the secondary first, the primary last, on the right.
- * - Phone: [Upload ▾] alone, full width; New folder is the last item of its menu.
+ * - Desktop: New, New folder, then Upload on the right.
+ * - Phone: Upload first, full width, with New folder in its menu. New also offers projects.
  *
  * "Upload" is a menu button with "Files..." and "Folder..."; the hidden file inputs keep their
  * own names ("Upload files", "Upload a folder") for assistive technology and tests.
@@ -30,6 +30,8 @@ export function UploadMenu(props: {
   onFiles: (e: ChangeEvent<HTMLInputElement>) => void
   onFolder: (e: ChangeEvent<HTMLInputElement>) => void
   onNewFolder: () => void
+  onNewIssue: () => void
+  onNewProject?: () => void
 }) {
   const narrow = useNarrow()
   const filesInput = useRef<HTMLInputElement>(null)
@@ -39,15 +41,20 @@ export function UploadMenu(props: {
     ...(canPickFolder() ? [{ label: t('files.uploadMenu.folder'), onSelect: () => pick(folderInput) }] : []),
     ...(narrow ? [{ label: t('files.newFolder'), onSelect: props.onNewFolder }] : []),
   ]
+  const newMenu = <Menu label={t('files.newMenu')} items={[
+    { label: t('issues.new'), onSelect: props.onNewIssue },
+    ...(props.onNewProject ? [{ label: t('templates.newProject'), onSelect: props.onNewProject }] : []),
+  ]} />
   const menu = (
     <Menu variant="primary" icon="upload" label={t('files.uploadMenu')} items={items} align={narrow ? 'start' : 'end'} fill={narrow} />
   )
   return (
     <>
       {narrow ? (
-        menu
+        <>{menu}{newMenu}</>
       ) : (
         <Actions>
+          {newMenu}
           <Button onClick={props.onNewFolder}>{t('files.newFolder')}</Button>
           {menu}
         </Actions>

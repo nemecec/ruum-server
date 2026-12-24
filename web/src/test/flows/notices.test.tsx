@@ -153,6 +153,7 @@ describe('upload panel (rule R6)', () => {
     rerender(failed)
     advance(60_000)
     const p = region()!
+    expect(within(p).getByRole('status')).toHaveTextContent('1 fail jäi üles laadimata')
     expect(within(p).getByRole('heading', { name: '1 fail jäi üles laadimata' })).toBeInTheDocument()
     fireEvent.click(within(p).getByRole('button', { name: 'Proovi uuesti: photo-4.jpg' }))
     expect(onRetry).toHaveBeenCalledWith('id-4')
@@ -318,6 +319,7 @@ describe('the upload queue (Try again, Stop uploads)', () => {
     await user.click(within(panel).getByRole('button', { name: 'Close uploads' }))
     await user.click(within(await screen.findByRole('dialog', { name: 'Stop all uploads?' })).getByRole('button', { name: 'Stop uploads' }))
     expect(screen.queryByRole('region', { name: 'Uploads' })).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toHaveFocus())
     await waitFor(() => expect(aborted).toBe(true))
     // The page still gets the file that did go up and lists it.
     expect(await screen.findByRole('button', { name: 'fresh.txt' })).toBeInTheDocument()

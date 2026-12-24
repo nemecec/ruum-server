@@ -21,6 +21,9 @@ function failed(name: Stage['name'], code: string, hint: string | null = null, d
 
 /** Every server reason (comment of stepErrors.ts) and the message it gets. */
 const cases: [string, Stage, MessageKey][] = [
+  ['image quota', failed('build', 'quota_exceeded', null, { scope: 'app_images' }), 'error.imageQuota'],
+  ['registry full', failed('build', 'conflict', null, { reason: 'registry_full' }), 'error.registryFull'],
+  ['registry unavailable', failed('build', 'conflict', null, { reason: 'registry_unavailable' }), 'error.registryUnavailable'],
   ['build_failed', failed('build', 'validation_failed', null, { runtime_error: 'build_failed' }), 'apps.stepError.buildFailed'],
   ['build_timed_out', failed('build', 'internal', null, { runtime_error: 'build_timed_out' }), 'apps.stepError.buildTimedOut'],
   [
@@ -92,6 +95,7 @@ describe('step errors (card P-142)', () => {
   it.each(cases)('%s has its own plain message', (_, s, key) => {
     expect(stepProblemKey(s)).toBe(key)
     expect(stepProblem(s).known).toBe(true)
+    expect(stepProblem({ ...s, message: 'A rewritten step description.' })).toEqual(stepProblem(s))
   })
 
   it('has every message in English and Estonian', () => {

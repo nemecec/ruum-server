@@ -7,6 +7,7 @@ import { useNavigate } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { holdReload } from '../../app/version'
 import { errorText } from '../../api/errors'
+import { focusPageHeading } from '../../components/dom'
 import { formatBytes } from '../../components/format'
 import {
   Actions,
@@ -333,7 +334,12 @@ export function UploadPanel(props: {
     setSeen({ empty, quarter })
     // A new batch after the panel closed starts open.
     if (empty) setOpen(true)
-    if (seen.quarter !== quarter) setSaid(quarter >= 0 ? now : '')
+    if (!running && asking) setAsking(false)
+    setSaid(running || failed > 0 ? now : '')
+  }
+  function dismiss() {
+    props.onClear()
+    focusPageHeading()
   }
   if (empty) return null
   return (
@@ -343,7 +349,7 @@ export function UploadPanel(props: {
         title={now}
         open={open}
         toggle={{ onToggle: () => setOpen(!open), showLabel: t('uploads.show'), hideLabel: t('uploads.hide') }}
-        close={{ label: t('uploads.close'), onClose: () => (running ? setAsking(true) : props.onClear()) }}
+        close={{ label: t('uploads.close'), onClose: () => (running ? setAsking(true) : dismiss()) }}
         autoClose={!running && !failed ? { onClose: props.onClear } : null}
         announce={said}
       >
@@ -408,6 +414,7 @@ export function UploadPanel(props: {
                 onClick={() => {
                   setAsking(false)
                   props.onCancelAll()
+                  focusPageHeading()
                 }}
               >
                 {t('uploads.stopAll.confirm')}

@@ -25,6 +25,17 @@ async function expectNoAxeViolations() {
 }
 
 describe('database page', () => {
+  it('lets the manager of a failed database copy move it to the trash for deletion', async () => {
+    const db = databaseState().databases.find((d) => d.node.id === dbIds.garden)!
+    db.status = { ...db.status, state: 'failed', reason: 'copy_failed' }
+    const { user, router } = renderApp(garden)
+    await screen.findByText('The database copy failed. It still counts toward the plan limit.')
+    await user.click(screen.getByRole('button', { name: 'Move to trash' }))
+    const confirm = await dialog('Move garden to the trash?')
+    await user.click(within(confirm).getByRole('button', { name: 'Move to trash' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe(`${personal}/trash`))
+  })
+
   it('shows the header, the breadcrumbs and the tabs with the count of requests the person may decide', async () => {
     renderApp(garden)
     expect(await screen.findByRole('heading', { name: 'garden', level: 1 })).toBeInTheDocument()
@@ -206,6 +217,19 @@ describe('request dialog', () => {
     const decided = screen.getByRole('region', { name: 'Requests, decided' })
     expect(await within(decided).findByText('DELETE FROM plants')).toBeInTheDocument()
     expect(within(decided).getByText('Approved')).toBeInTheDocument()
+  })
+
+  it('keeps the open request and its comment after a transient focus reload failure', async () => {
+    const { user } = renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    const comment = within(d).getByRole('textbox', { name: 'Comment for Claude Desktop (optional)' })
+    await user.type(comment, 'Keep the rows')
+    server.use(http.get(`*/v1/databases/${dbIds.garden}`, () =>
+      HttpResponse.json({ error: { code: 'unavailable', message: 'Temporary failure' } }, { status: 503 })))
+    fireEvent.focus(window)
+    await screen.findByRole('button', { name: 'Try again' })
+    expect(await dialog('Review the change from Claude Desktop')).toBe(d)
+    expect(comment).toHaveValue('Keep the rows')
   })
 
   it('denies with a comment, counted in the field', async () => {
