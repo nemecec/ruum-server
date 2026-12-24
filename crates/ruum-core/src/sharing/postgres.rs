@@ -16,7 +16,6 @@ use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::authz::{self, Authz, Permission, RelationshipUpdate, outbox, tuples};
 use crate::error::{Error, ErrorCode};
-use crate::identity::email_is;
 use crate::ids::PrincipalId;
 use crate::journal::{ChangeInfo, EventType, NewEntry};
 use crate::nodes::NodeStore;
@@ -603,9 +602,30 @@ impl SharingStore for PgSharingStore {
             Some(email) => Grantee::Email { email },
             None => grantee,
         };
+        // The person of the tenant who holds the address (their role is read again below).
+        let holder = match &grantee {
+            Grantee::Email { email } => {
+                let mut tx = begin_system(&self.pool).await?;
+                let found =
+                    crate::tenants::postgres::person_with_address(&mut tx, ctx.tenant, email)
+                        .await?;
+                tx.commit().await?;
+                found.map(|(user, _)| user)
+            }
+            _ => None,
+        };
         let mut tx = begin(&self.pool, ctx).await?;
+        if matches!(grantee, Grantee::Email { .. }) {
+            // A removal ends what waits for the person's address: under the limit lock it sees
+            // this grant, or this grant is a new one (card PEOPLE).
+            crate::tenants::hold::lock_for_count(&mut tx, ctx.tenant).await?;
+        }
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
         let policy = policy_of(&mut tx, ctx.tenant).await?;
+        let holder = match holder {
+            Some(u) => member_role(&mut tx, ctx.tenant, u).await?.map(|r| (u, r)),
+            None => None,
+        };
         let caller_role = match ctx.actor.effective_user() {
             Some(u) => member_role(&mut tx, ctx.tenant, u).await?,
             None => None,
@@ -614,18 +634,8 @@ impl SharingStore for PgSharingStore {
             Grantee::Email { email } if is_inside(caller_role) => {
                 // (a) A caller who may list the members gets a user grant for the verified
                 // email of a person of the tenant; the answer tells them nothing new.
-                let person: Option<uuid::Uuid> = sqlx::query_scalar(concat!(
-                    "select m.user_id from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND u.email_verified and u.deleted_at is null and ",
-                    email_is!("u.email", "$2"),
-                    " limit 1"
-                ))
-                .bind(ctx.tenant.0)
-                .bind(&email)
-                .fetch_optional(&mut *tx)
-                .await?;
-                match person {
-                    Some(u) => Grantee::User { id: UserId(u) },
+                match holder {
+                    Some((id, _)) => Grantee::User { id },
                     None => Grantee::Email { email },
                 }
             }
@@ -659,17 +669,8 @@ impl SharingStore for PgSharingStore {
                     return Err(rules::guests_refused());
                 }
             }
-            Grantee::Email { email } => {
-                let inside: bool = sqlx::query_scalar(concat!(
-                    "select exists (select 1 from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND m.role <> 'guest' and u.email_verified and ",
-                    email_is!("u.email", "$2"),
-                    ")"
-                ))
-                .bind(ctx.tenant.0)
-                .bind(email)
-                .fetch_one(&mut *tx)
-                .await?;
+            Grantee::Email { .. } => {
+                let inside = is_inside(holder.map(|(_, role)| role));
                 if !inside && !policy.allow_guests {
                     return Err(rules::guests_refused());
                 }
@@ -927,6 +928,13 @@ impl SharingStore for PgSharingStore {
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
+        // A removal of the person ends their links: it waits for this one, or it came first
+        // (card PEOPLE).
+        if let Some(u) = ctx.actor.effective_user()
+            && lock_member_role(&mut tx, ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
         let policy = policy_of(&mut tx, ctx.tenant).await?;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();

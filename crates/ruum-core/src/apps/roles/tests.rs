@@ -2283,3 +2283,91 @@ async fn a_removal_ends_what_waits_and_only_the_same_address_binds() {
     }
     assert_eq!(waiting().await, 2);
 }
+
+/// Card PEOPLE (in memory): a grant to an address and a share link wait for the limit lock, so a
+/// removal that came first is seen; and an address that the person no longer has at the provider
+/// decides nothing.
+#[tokio::test]
+async fn memory_requests_wait_for_a_removal_and_old_addresses_decide_nothing() {
+    let w = world().await;
+    let (tid, oc, app) = (w.team.id, w.c(w.owner), w.app);
+    let to = |email: &str| Grantee::Email {
+        email: email.to_string(),
+    };
+    let view = |grantee: Grantee| crate::sharing::NewGrant {
+        grantee,
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    let role = |grantee: Grantee| AddRoleGrant {
+        role: "approver".into(),
+        grantee,
+        notify: false,
+    };
+
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let (sharing, c, req) = (w.s.sharing.clone(), oc.clone(), view(to("a@example.test")));
+    let grant = tokio::spawn(async move { sharing.share(&c, app, req).await });
+    let (apps, c, req) = (w.s.apps.clone(), oc.clone(), role(to("a@example.test")));
+    let role_grant = tokio::spawn(async move { apps.add_app_role_grant(&c, app, req).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!grant.is_finished() && !role_grant.is_finished());
+    drop(hold);
+    grant.await.unwrap().unwrap();
+    role_grant.await.unwrap().unwrap();
+
+    // The member may share the app; the removal comes first, then the link.
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let (tenants, c, member) = (w.s.tenants.clone(), oc.clone(), w.member);
+    let remove = tokio::spawn(async move { tenants.remove_member(&c, member).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (sharing, c) = (w.s.sharing.clone(), w.c(w.member));
+    let link = tokio::spawn(async move {
+        let link = crate::sharing::NewShareLink {
+            role: crate::sharing::ShareLinkRole::View,
+            expires_at: None,
+            password: None,
+        };
+        sharing.create_share_link(&c, app, link).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!link.is_finished());
+    drop(hold);
+    remove.await.unwrap().unwrap();
+    assert!(link.await.unwrap().is_err(), "no link of a removed person");
+
+    let mut moves = login("moves");
+    moves.email_verified = true;
+    let person = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    let old = person.email.clone();
+    let (_, token) =
+        w.s.tenants
+            .invite(&oc, old.clone(), MemberRole::Member, None)
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(person.id), &token)
+        .await
+        .unwrap();
+    let known = w.s.tenants.verified_person(tid, &old).await.unwrap();
+    assert_eq!(known, Some(person.id));
+    moves.email = Some("moved@example.test".into());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    assert_eq!(w.s.tenants.verified_person(tid, &old).await.unwrap(), None);
+    let is_member = w.s.tenants.is_verified_member_email(tid, &old).await;
+    assert!(!is_member.unwrap());
+    let req = role(to(&old));
+    let waiting = w.s.apps.add_app_role_grant(&oc, app, req).await.unwrap();
+    assert_eq!(waiting.value.grantee, to(&old));
+    w.s.tenants
+        .remove_member(&w.c(person.id), person.id)
+        .await
+        .unwrap();
+    let left =
+        w.s.apps
+            .list_app_role_grants(&oc, app, None, PageRequest::default())
+            .await
+            .unwrap();
+    assert!(left.items.iter().any(|g| g.id == waiting.value.id));
+}

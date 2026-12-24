@@ -376,7 +376,7 @@ function useOpenInvitationsBy(tenantId: string, userId: string | null): number {
     if (!userId) return 0
     let count = 0
     let cursor: string | null | undefined = undefined
-    for (let page = 0; page < 20; page++) {
+    do {
       const r = await unwrap(
         client.GET('/v1/tenants/{tenant_id}/invitations', {
           params: { path: { tenant_id: tenantId }, query: cursor ? { cursor } : {} },
@@ -386,9 +386,8 @@ function useOpenInvitationsBy(tenantId: string, userId: string | null): number {
         const sender = inv.invited_by.on_behalf_of ?? inv.invited_by.actor.id
         if (sender === userId) count++
       }
-      if (!r.next_cursor) break
       cursor = r.next_cursor
-    }
+    } while (cursor)
     return count
   }, [tenantId, userId])
   return res.data ?? 0

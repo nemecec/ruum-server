@@ -965,6 +965,17 @@ async fn seed_pg(pool: &PgPool, w: &World) {
         .execute(&mut *tx)
         .await
         .unwrap();
+        // Their provider says so too: only then the address decides about rights (card PEOPLE).
+        sqlx::query(
+            "insert into identities (id, tenant_id, user_id, issuer, subject, email, \
+             email_verified) values ($1, $2, $1, 'https://idp.ruum.test', $1::text, $3, true)",
+        )
+        .bind(u.0)
+        .bind(home.0)
+        .bind(email_of(u))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     }
     let roles = w.tenants.roles.read().unwrap().clone();
     for ((t, u), role) in roles {

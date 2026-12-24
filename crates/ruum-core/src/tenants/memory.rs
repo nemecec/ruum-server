@@ -276,10 +276,7 @@ impl TenantStore for MemoryTenantStore {
         Ok(st.memberships.iter().any(|((t, u), m)| {
             *t == tenant
                 && m.role != MemberRole::Guest
-                && st
-                    .users
-                    .get(u)
-                    .is_some_and(|r| r.user.email_verified && same_email(&r.user.email, email))
+                && st.address_of(*u).is_some_and(|e| same_email(&e, email))
         }))
     }
 
@@ -290,11 +287,7 @@ impl TenantStore for MemoryTenantStore {
             .keys()
             .filter(|(t, _)| *t == tenant)
             .map(|(_, u)| *u)
-            .find(|u| {
-                st.users
-                    .get(u)
-                    .is_some_and(|r| r.user.email_verified && same_email(&r.user.email, email))
-            }))
+            .find(|u| st.address_of(*u).is_some_and(|e| same_email(&e, email))))
     }
 
     async fn add_guest_from_email_grant(
@@ -565,12 +558,7 @@ impl TenantStore for MemoryTenantStore {
         }
         // And what waits for the person's verified address, or a later sign-in lets them in
         // again as a guest (card PEOPLE).
-        let address = {
-            let st = self.area.lock();
-            let r = st.users.get(&user).filter(|r| r.user.email_verified);
-            r.map(|r| r.user.email.clone())
-                .filter(|e| !e.trim().is_empty())
-        };
+        let address = self.area.lock().address_of(user);
         let (mut waiting_grants, mut waiting_roles) = (0, 0);
         if let Some(email) = &address {
             if let Some(c) = self.area.cleanup_hook() {

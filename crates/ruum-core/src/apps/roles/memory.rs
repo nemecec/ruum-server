@@ -144,6 +144,11 @@ impl RoleStore for MemoryRoleStore {
             }
             return self.add(ctx, authz, grant).await;
         }
+        if let (Grantee::Email { .. }, Some(tenants)) = (&grant.grantee, self.tenants.get()) {
+            // A removal ends what waits for the person's address (card PEOPLE).
+            let _hold = tenants.hold_limits(ctx.tenant).await?;
+            return self.add(ctx, authz, grant).await;
+        }
         self.add(ctx, authz, grant).await
     }
 

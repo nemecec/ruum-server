@@ -328,6 +328,11 @@ impl RoleStore for PgRoleStore {
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        if matches!(grant.grantee, Grantee::Email { .. }) {
+            // A removal ends what waits for the person's address: under the limit lock it sees
+            // this grant, or this grant is a new one (card PEOPLE).
+            crate::tenants::hold::lock_for_count(&mut tx, ctx.tenant).await?;
+        }
         let live: Option<Uuid> = sqlx::query_scalar(
             // The node, then the membership (`tenants::hold`, "The lock order of people and
             // rights").

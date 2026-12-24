@@ -15,7 +15,7 @@ use crate::identity::postgres::{
     PgArea, TENANT_COLS, audit, enqueue, insert_owner_and_root, insert_tenant, offset, page,
     tenant_from, unique_to_conflict,
 };
-use crate::identity::{check_email, check_name, email_is, normal_email, secret};
+use crate::identity::{check_email, check_name, email_is, holds_address, normal_email, secret};
 use crate::journal::{EventType, NewEntry};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
@@ -572,6 +572,27 @@ pub(crate) async fn bind_email_grants_on_sign_in(
     Ok(total)
 }
 
+/// The person of tenant `t` who holds the address `email` now ([`holds_address`]), with their
+/// role. `conn` is a system transaction.
+pub(crate) async fn person_with_address(
+    conn: &mut PgConnection,
+    t: TenantId,
+    email: &str,
+) -> Result<Option<(UserId, MemberRole)>> {
+    Ok(sqlx::query_as(concat!(
+        "select m.user_id, m.role from memberships m join users u on u.id = m.user_id \
+         where m.tenant_id = $1 and u.deleted_at is null and ",
+        email_is!("u.email", "$2"),
+        " and ",
+        holds_address!("u"),
+        " limit 1"
+    ))
+    .bind(t)
+    .bind(email.trim())
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// The bind of a sign-in in one tenant ([`bind_email_grants_on_sign_in`]).
 async fn bind_in_tenant(area: &PgArea, t: TenantId, email: &str, user: UserId) -> Result<usize> {
     let mut tx = area.tenant(t, Some(user)).await?;
@@ -808,6 +829,17 @@ impl PgTenantStore {
     async fn remove_member_once(&self, ctx: &Context, user: UserId) -> Result<()> {
         let caller = require_user_actor(ctx)?;
         let t = ctx.tenant;
+        // The address that a sign-in of this person binds: the one that they hold now. What waits
+        // for an address of the past is for somebody else.
+        let mut tx = self.area.system().await?;
+        let email: Option<String> = sqlx::query_scalar(concat!(
+            "select trim(u.email) from users u where u.id = $1 and ",
+            holds_address!("u")
+        ))
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
         let mut tx = self.area.ctx(ctx).await?;
         // The limit lock first, before any role is read, as in `update_member`: a role change, a
         // second removal and a new agent of this person wait, so the owner count is right and no
@@ -842,13 +874,6 @@ impl PgTenantStore {
         .bind(t)
         .bind(user)
         .execute(&mut *tx)
-        .await?;
-        // The address that a sign-in of this person binds, read for the same reason.
-        let email: Option<String> = sqlx::query_scalar(
-            "select trim(email) from users where id = $1 and email_verified and trim(email) <> ''",
-        )
-        .bind(user)
-        .fetch_optional(&mut *tx)
         .await?;
         sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")
             .bind(t)
@@ -1424,35 +1449,16 @@ impl TenantStore for PgTenantStore {
 
     async fn is_verified_member_email(&self, tenant: TenantId, email: &str) -> Result<bool> {
         let mut tx = self.area.system().await?;
-        // The same query as the email grant of `sharing::postgres::add_grant`.
-        let inside: bool = sqlx::query_scalar(concat!(
-            "select exists (select 1 from memberships m join users u on u.id = m.user_id \
-             where m.tenant_id = $1 and m.role <> 'guest' and u.email_verified and ",
-            email_is!("u.email", "$2"),
-            ")"
-        ))
-        .bind(tenant.0)
-        .bind(email)
-        .fetch_one(&mut *tx)
-        .await?;
+        let person = person_with_address(&mut tx, tenant, email).await?;
         tx.commit().await?;
-        Ok(inside)
+        Ok(person.is_some_and(|(_, role)| role != MemberRole::Guest))
     }
 
     async fn verified_person(&self, tenant: TenantId, email: &str) -> Result<Option<UserId>> {
-        let mut tx = self.area.tenant(tenant, None).await?;
-        let user: Option<UserId> = sqlx::query_scalar(concat!(
-            "select m.user_id from memberships m join users u on u.id = m.user_id \
-             where m.tenant_id = $1 and u.email_verified and u.deleted_at is null and ",
-            email_is!("u.email", "$2"),
-            " limit 1"
-        ))
-        .bind(tenant)
-        .bind(email.trim())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let mut tx = self.area.system().await?;
+        let person = person_with_address(&mut tx, tenant, email).await?;
         tx.commit().await?;
-        Ok(user)
+        Ok(person.map(|(user, _)| user))
     }
 
     async fn principal_names(

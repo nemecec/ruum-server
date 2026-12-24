@@ -2356,8 +2356,8 @@ pub(crate) mod tests {
     /// that `GET /v1/tenants/{tenant_id}` adds.
     #[tokio::test]
     async fn list_tenants_includes_app_approval_and_slug() {
-        let (app, oidc, _state) = app();
-        let (cookie, csrf, _user, home) = signed_in(&app, &oidc, "sluggy@example.test").await;
+        let (app, oidc, state) = app();
+        let (cookie, _, _, home) = signed_in(&app, &oidc, "sluggy@example.test").await;
 
         let list = call(
             &app,
@@ -2375,16 +2375,11 @@ pub(crate) mod tests {
         );
         assert_eq!(before["app_slug"], json!(null));
 
-        // Choose a slug on the personal tenant, then verify `listTenants` matches `getTenant`.
-        let patch = call(
-            &app,
-            Method::PATCH,
-            &format!("/v1/tenants/{home}"),
-            &[("cookie", &cookie), ("ruum-csrf", &csrf)],
-            Some(json!({ "app_slug": "sluggy-apps" })),
-        )
-        .await;
-        assert_eq!(patch.status, StatusCode::OK);
+        // With a slug, `listTenants` still says what `getTenant` says. (The apps service of this
+        // fixture has its own tenant store, so the slug goes to its settings directly.)
+        let slug = ["sluggy-apps".to_string()];
+        let apps = state.services.apps.store();
+        apps.ensure_tenant_settings(home, &slug).await.unwrap();
 
         let one = call(
             &app,

@@ -979,10 +979,12 @@ impl IdentityStore for PgIdentityStore {
         let row: Option<(String, bool)> = sqlx::query_as(
             // Verified now: an identity of the user still has the address at its provider. After a
             // change there, the address can belong to another person (card PEOPLE).
-            "select u.email, u.email_verified and exists (select 1 from identities i \
-             where i.user_id = u.id and i.email_verified \
-             and lower(i.email collate \"C\") = lower(u.email collate \"C\")) \
-             from users u where u.id = $1 and u.deleted_at is null",
+            concat!(
+                "select u.email, ",
+                holds_address!("u"),
+                " \
+             from users u where u.id = $1 and u.deleted_at is null"
+            ),
         )
         .bind(user)
         .fetch_optional(&mut *tx)
@@ -1037,14 +1039,16 @@ impl IdentityStore for PgIdentityStore {
             return Err(invalid("expires_at must be in the future"));
         }
         let mut tx = self.area.ctx(ctx).await?;
-        let member: bool = sqlx::query_scalar(
-            "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
+        // `for share`: a removal of the person waits and then ends this password too, or it came
+        // first (card PEOPLE).
+        let member: Option<i32> = sqlx::query_scalar(
+            "select 1 from memberships where tenant_id = $1 and user_id = $2 for share",
         )
         .bind(ctx.tenant)
         .bind(user)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !member {
+        if member.is_none() {
             return Err(Error::not_found("tenant"));
         }
         let secret_value = secret::random_secret(APP_PASSWORD_PREFIX);

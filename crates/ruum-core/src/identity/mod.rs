@@ -632,6 +632,28 @@ macro_rules! email_is {
 }
 pub(crate) use email_is;
 
+/// Whether the user row `$u` holds its address now: the user is verified, and an identity of the
+/// user still has the address as verified at its provider. `users.email` stays when the address
+/// changes there (backlog A-33), and then it can belong to another person: it decides nothing
+/// about rights any more (card PEOPLE). For a system transaction: a tenant does not see the
+/// identities of its people.
+macro_rules! holds_address {
+    ($u:literal) => {
+        concat!(
+            "(",
+            $u,
+            ".email_verified and trim(",
+            $u,
+            ".email) <> '' and exists (select 1 from identities i where i.user_id = ",
+            $u,
+            ".id and i.email_verified and lower(trim(i.email) collate \"C\") = lower(trim(",
+            $u,
+            ".email) collate \"C\")))"
+        )
+    };
+}
+pub(crate) use holds_address;
+
 /// A web session checks for email grants to bind at most once in this many seconds
 /// ([`IdentityStore::bind_email_grants`] without `force`).
 pub const BIND_CHECK_SECONDS: i64 = 60;

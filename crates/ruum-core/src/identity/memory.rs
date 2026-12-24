@@ -186,6 +186,20 @@ impl State {
         self.memberships.get(&(t, u)).map(|m| m.role)
     }
 
+    /// The address that `user` holds now: verified, and an identity of the user still has it as
+    /// verified at its provider (as `holds_address!` of the Postgres stores).
+    pub fn address_of(&self, user: UserId) -> Option<String> {
+        let u = &self.users.get(&user)?.user;
+        let held = u.email_verified
+            && !u.email.trim().is_empty()
+            && self.identities.iter().any(|i| {
+                i.user_id == user
+                    && i.email_verified
+                    && i.email.as_deref().is_some_and(|e| same_email(e, &u.email))
+            });
+        held.then(|| u.email.clone())
+    }
+
     /// Owners, admins and members of a tenant (not guests).
     pub fn member_count(&self, t: TenantId) -> u32 {
         self.memberships
@@ -987,21 +1001,9 @@ impl IdentityStore for MemoryIdentityStore {
             if !live {
                 return Ok(0);
             }
-            match st.users.get(&user) {
-                // Verified now: an identity of the user still has the address (as in Postgres).
-                Some(r)
-                    if r.user.email_verified
-                        && st.identities.iter().any(|i| {
-                            i.user_id == user
-                                && i.email_verified
-                                && i.email
-                                    .as_deref()
-                                    .is_some_and(|e| same_email(e, &r.user.email))
-                        }) =>
-                {
-                    r.user.email.clone()
-                }
-                _ => return Ok(0),
+            match st.address_of(user) {
+                Some(email) => email,
+                None => return Ok(0),
             }
         };
         {

@@ -370,13 +370,13 @@ impl SharingStore for MemorySharingStore {
             }
             other => other,
         };
-        // Hold the tenant's limit lock for a user grant so a concurrent `removeMember` either
-        // finishes before the membership check or waits until after the insert and deletes the
-        // grant and its tuple (backlog S-53).
-        let hold = if matches!(grantee, Grantee::User { .. }) {
-            Some(self.tenants.hold_limits(ctx.tenant).await?)
-        } else {
+        // Hold the tenant's limit lock, so a concurrent `removeMember` either finishes before the
+        // membership check or waits until after the insert, and then ends the grant to the person
+        // or to their address (backlog S-53, card PEOPLE).
+        let hold = if matches!(grantee, Grantee::TenantMembers) {
             None
+        } else {
+            Some(self.tenants.hold_limits(ctx.tenant).await?)
         };
         match &grantee {
             Grantee::User { id } => {
@@ -585,6 +585,13 @@ impl SharingStore for MemorySharingStore {
     ) -> Result<Written<ShareLink>> {
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let n = self.nodes.get(ctx, node).await?;
+        // A removal of the person ends their links (as in the Postgres store).
+        let _hold = self.tenants.hold_limits(ctx.tenant).await?;
+        if let Some(u) = ctx.actor.effective_user()
+            && self.tenants.role_of(ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
         let policy = self.tenants.find(ctx.tenant).await?.policy;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();
