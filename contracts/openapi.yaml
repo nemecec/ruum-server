@@ -828,7 +828,11 @@ paths:
         - ends the grants and app role grants of this tenant that wait for the user's verified email
           (`grant.removed`, `app.role_revoked`): one of them could let the person in again as a
           guest at a later sign-in. `waiting_grants_ended` and `waiting_app_role_grants_ended` in
-          the audit entry say how many. A grant to that email made after the removal counts.
+          the audit entry say how many. A grant to that email made after the removal counts;
+        - ends the open invitations of this tenant to the user's verified email, whoever sent them
+          (`waiting_invitations_ended` in the audit entry). The user can also not accept an open
+          invitation to another address that was made before the removal (`not_found`). A new
+          invitation works.
         Grants and member links that the user made for other people stay: they were made for the
         tenant. The actor of these entries is the caller.
       parameters:
@@ -931,8 +935,12 @@ paths:
         Users only (agents and share links get `user_required`). The signed-in user joins the tenant
         with the role of the invitation. The token binds the invitation to the user who presents
         it; the email of the user does not have to match. Email grants (`addGrant` and
-        `addAppRoleGrant` with an email) to this invitation's email become grants to this user. An invitation works only while the
-        person who made it may still invite (`admin` or `owner`); otherwise it is `not_found`.
+        `addAppRoleGrant` with an email) to this invitation's email become grants to this user,
+        except those made before the user last left the tenant or was removed (`addGrant`, (d)).
+
+        An invitation works only while the person who made it may still invite (`admin` or
+        `owner`), and not for a user who left the tenant or was removed after it was made.
+        Otherwise it is `not_found`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -3103,6 +3111,10 @@ paths:
           (`createInvitation`) also binds it when it is accepted.
         - (c) A bind makes the person a guest only while the tenant policy has
           `allow_guests: true`; otherwise the grant stays an email grant.
+        - (d) A bind takes only grants made after the person last left the tenant or was removed.
+          An older one that `removeMember` did not end (the email was not the person's verified
+          email then) stays an email grant in the list, and the same grant again is a `conflict`
+          until someone removes the old one.
 
         Anyone who may share the node may add an email grant, and so may cause a guest
         membership while `allow_guests` is true. The `grant.added` entry of an email grant has
@@ -5644,7 +5656,8 @@ paths:
         manifest marks `grants_roles` (all roles), checked as `app_role#grant`. An app role
         always includes the right to use the app (`use`, schema.zed): a grant of `approver` alone
         opens the app. The role must be in the live manifest (`422 validation_failed`). An email
-        grantee becomes a guest invitation as for `addGrant`. Agents follow the rule of
+        grantee becomes a guest invitation as for `addGrant`, with the same rule for grants made
+        before the person last left the tenant or was removed ((d) there). Agents follow the rule of
         `addGrant` (their user's right intersected with the scope). Writes `app.role_granted`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'

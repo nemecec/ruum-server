@@ -1635,9 +1635,14 @@ async fn postgres_mail_outbox_worker(pool: PgPool) {
         .unwrap();
     assert!(r.notified);
     let mut tx = postgres::begin(&pool, &o).await.unwrap();
-    postgres::bind_email_grants(&mut tx, w.a, &email_of(w.outsider), w.outsider)
+    use crate::tenants::postgres::{bind_email_grants, lock_waiting};
+    let waiting = lock_waiting(&mut tx, w.a, &email_of(w.outsider), w.outsider)
         .await
         .unwrap();
+    let (_, bound) = bind_email_grants(&mut tx, &w.user(w.outsider), &waiting.grants, w.outsider)
+        .await
+        .unwrap();
+    assert_eq!(bound.count(), 1);
     tx.commit().await.unwrap();
     assert_eq!(run_once(&pool, &flaky, URL).await.unwrap().sent, 1);
     let sent = flaky.inner.sent();

@@ -1761,6 +1761,61 @@ async fn a_removed_or_demoted_admin_leaves_no_open_invitation(a: Area) {
     }
 }
 
+/// Card PEOPLE: an open invitation lets nobody in again who was removed or left after it was made.
+/// Those to their address end, those to another address work for others only, and a new one works.
+async fn an_open_invitation_does_not_bring_a_removed_person_back(a: Area) {
+    for leaves in [false, true] {
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let who = &t.member;
+        let other = user(&a, "other-address").await;
+        let mut tokens = Vec::new();
+        for to in [who.email.to_ascii_uppercase(), other.email.clone()] {
+            let invited = a.tenants.invite(&oc, to, MemberRole::Admin, None).await;
+            tokens.push(invited.unwrap());
+        }
+        let caller = if leaves { ctx(tid, who.id) } else { oc.clone() };
+        a.tenants.remove_member(&caller, who.id).await.unwrap();
+
+        let open = a
+            .tenants
+            .list_invitations(&oc, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(
+            open.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![tokens[1].0.id]
+        );
+        let entry = crate::identity::tests::audit_actions(&a, tid)
+            .await
+            .into_iter()
+            .rfind(|e| e.action == "member.removed")
+            .unwrap();
+        assert_eq!(entry.data["waiting_invitations_ended"], 1);
+        assert_eq!(entry.data["invitations_revoked"], 0);
+
+        let me = Actor::user(who.id);
+        for (_, token) in &tokens {
+            let back = a.tenants.accept_invitation(&me, token).await;
+            assert_eq!(code(back), ErrorCode::NotFound);
+        }
+        assert_eq!(a.tenants.role_of(tid, who.id).await.unwrap(), None);
+        let theirs = a
+            .tenants
+            .accept_invitation(&Actor::user(other.id), &tokens[1].1)
+            .await;
+        assert_eq!(theirs.unwrap().role, MemberRole::Admin);
+        let (_, new) = a
+            .tenants
+            .invite(&oc, who.email.clone(), MemberRole::Guest, None)
+            .await
+            .unwrap();
+        let back = a.tenants.accept_invitation(&me, &new).await.unwrap();
+        assert_eq!(back.role, MemberRole::Guest);
+    }
+}
+
 /// Card MAIL-1, AUTH-3, the second guard: an invitation that is still open although its inviter
 /// may no longer invite (committed during the removal, or left by the previous release) does not
 /// work.
@@ -2076,6 +2131,7 @@ crate::conformance!(
     a_removed_person_gets_no_live_agent,
     a_removed_member_gets_no_oauth_grant_during_removal,
     a_removed_or_demoted_admin_leaves_no_open_invitation,
+    an_open_invitation_does_not_bring_a_removed_person_back,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,
@@ -3325,7 +3381,12 @@ mod email_grants {
         let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
         let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
         let (authz, sharing) = stores(&pool, &t, app).await;
-        for what in ["grant", "role"] {
+        let to = Grantee::Email {
+            email: "colleague@example.test".into(),
+        };
+        let shared = sharing.share(&oc, app, view_for(to)).await.unwrap();
+        let colleague = shared.written.value.id;
+        for what in ["grant", "role", "raise"] {
             let person = user(&a, "leaves").await;
             let (_, token) = a
                 .tenants
@@ -3341,13 +3402,27 @@ mod email_grants {
             sharing.share(&oc, app, manage).await.unwrap();
 
             let mut held = system(&pool).await;
-            hold::lock_for_count(&mut held, tid).await.unwrap();
+            if what == "raise" {
+                // A change takes no limit lock: the removal stops later, at the journal counter,
+                // when the membership is gone, and the change waits for the membership.
+                sqlx::query("select 1 from journal_counters where tenant_id = $1 for update")
+                    .bind(tid)
+                    .execute(&mut *held)
+                    .await
+                    .unwrap();
+            } else {
+                hold::lock_for_count(&mut held, tid).await.unwrap();
+            }
             let (tenants, oc2) = (a.tenants.clone(), oc.clone());
             let remove = tokio::spawn(async move { tenants.remove_member(&oc2, person.id).await });
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             let (sharing, authz, pool2) = (sharing.clone(), authz.clone(), pool.clone());
             let (pc, email) = (ctx(tid, person.id), person.email.clone());
             let request = tokio::spawn(async move {
+                if what == "raise" {
+                    let raised = sharing.update_grant(&pc, app, colleague, Role::Edit).await;
+                    return raised.map(|_| ());
+                }
                 let to = Grantee::Email { email };
                 if what == "grant" {
                     return sharing.share(&pc, app, view_for(to)).await.map(|_| ());
@@ -3376,6 +3451,33 @@ mod email_grants {
         }
     }
 
+    /// The time of a removal covers an open invitation that a server of the previous release, with
+    /// a clock ahead, dated after it.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_removal_covers_an_invitation_dated_later(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let oc = ctx(t.tenant.id, t.owner.id);
+        let (inv, token) = a
+            .tenants
+            .invite(&oc, "second@example.test".into(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let mut tx = system(&pool).await;
+        sqlx::query(
+            "update invitations set created_at = now() + interval '1 minute' where id = $1",
+        )
+        .bind(inv.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        a.tenants.remove_member(&oc, t.member.id).await.unwrap();
+        let me = Actor::user(t.member.id);
+        let back = a.tenants.accept_invitation(&me, &token).await;
+        assert_eq!(code(back), ErrorCode::NotFound);
+    }
+
     /// Kimi's PEOPLE-R6-2: migration 0079 moves a removal of the previous release past the grants
     /// that a server with a clock ahead dated after it, and not past the new ones.
     #[sqlx::test(migrations = "../../migrations")]
@@ -3389,11 +3491,19 @@ mod email_grants {
         let old = email_grant(&pool, &t, &address, "view").await;
         let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
         let new = email_role(&pool, &t, app, &address).await;
+        // An invitation to another address, dated a little later than the grant.
+        let (_, invitation) = a
+            .tenants
+            .invite(&oc, "second@example.test".into(), MemberRole::Admin, None)
+            .await
+            .unwrap();
         let mut tx = system(&pool).await;
         for q in [
             "update principal_names set updated_at = now() - interval '1 hour'",
             "update grants set created_at = now() - interval '56 minutes' \
              where grantee_kind = 'email'",
+            "update invitations set created_at = now() - interval '55.5 minutes' \
+             where accepted_at is null",
         ] {
             sqlx::query(q).execute(&mut *tx).await.unwrap();
         }
@@ -3406,6 +3516,9 @@ mod email_grants {
         assert_eq!(bound.unwrap(), 1, "only the new one");
         assert_eq!(grantee_kind(&pool, old).await.as_deref(), Some("email"));
         assert_eq!(role_grantee_kind(&pool, new).await.as_deref(), Some("user"));
+        let me = Actor::user(who);
+        let accepted = a.tenants.accept_invitation(&me, &invitation).await;
+        assert_eq!(code(accepted), ErrorCode::NotFound);
     }
 
     /// Kimi's PEOPLE-R5-1 and R5-2: the address changes at the provider while a bind or a removal

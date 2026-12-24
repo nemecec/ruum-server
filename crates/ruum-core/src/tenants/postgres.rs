@@ -245,6 +245,26 @@ async fn revoke_invitations_of(
     .rows_affected())
 }
 
+/// Ends the open invitations of `tenant` to `email`, the address of a person who leaves, in the
+/// caller's transaction. Returns how many. The mail in their inbox would let them in again (card
+/// PEOPLE).
+async fn revoke_invitations_to(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    email: &str,
+) -> Result<u64> {
+    Ok(sqlx::query(concat!(
+        "update invitations set revoked_at = now() where tenant_id = $1 \
+         and accepted_at is null and revoked_at is null and ",
+        email_is!("email", "$2")
+    ))
+    .bind(tenant)
+    .bind(email)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Switches a transaction that started as a system lookup to tenant `t` and `user`, so the
 /// writes that follow are under the row-level security of that tenant.
 pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: UserId) -> Result<()> {
@@ -580,7 +600,8 @@ pub(crate) async fn bind_email_grants_on_sign_in(
 }
 
 /// When `user` last left `t` or was removed ([`TenantStore::left_at`]): the time of the row that
-/// each removal, and nothing else, writes to `principal_names`.
+/// each removal, and nothing else, writes to `principal_names`. Rights depend on this time: a
+/// change that renames, erases or cleans these rows must keep it.
 async fn left_at(
     conn: &mut PgConnection,
     t: TenantId,
@@ -910,9 +931,11 @@ impl PgTenantStore {
         let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
         // before the membership goes: then the user is no longer visible here. Its time is the end
-        // of all that waits for an address of this person (`left_at`). Under the limit lock, every
-        // grant that waits is in the tables, so none is newer, also one that the previous release
-        // dated by the clock of a server that is ahead.
+        // of all that waits for an address of this person and of the invitations that they could
+        // still accept (`left_at`). Under the limit lock, every grant that waits is in the tables,
+        // so none is newer, also one that the previous release dated by the clock of a server that
+        // is ahead. An invitation takes no limit lock: one that commits later has the time of the
+        // database, so it is from before this time, or it is a new one.
         sqlx::query(
             "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
              updated_at) \
@@ -920,7 +943,9 @@ impl PgTenantStore {
              (select max(created_at) from grants \
               where tenant_id = $1 and grantee_kind = 'email'), \
              (select max(created_at) from app_role_grants \
-              where tenant_id = $1 and grantee_kind = 'email')) \
+              where tenant_id = $1 and grantee_kind = 'email'), \
+             (select max(created_at) from invitations where tenant_id = $1 \
+              and accepted_at is null and revoked_at is null)) \
              from users u where u.id = $2 \
              on conflict (tenant_id, principal_id) do update \
              set display_name = excluded.display_name, updated_at = excluded.updated_at",
@@ -1021,6 +1046,11 @@ impl PgTenantStore {
         // The open invitations that the person made: with one of them they could come back, also
         // as an admin (card MAIL-1, AUTH-3).
         let invitations = revoke_invitations_of(&mut tx, t, user).await?;
+        // And those that others sent to their address (card PEOPLE).
+        let waiting_invitations = match &email {
+            Some(email) => revoke_invitations_to(&mut tx, t, email).await?,
+            None => 0,
+        };
 
         // From here on only new rows: the journal, the outbox and the audit entry.
         let mut waiting_grants = 0;
@@ -1110,6 +1140,7 @@ impl PgTenantStore {
                 "app_role_grants_removed": role_grants.len() - waiting_roles,
                 "waiting_grants_ended": waiting_grants,
                 "waiting_app_role_grants_ended": waiting_roles,
+                "waiting_invitations_ended": waiting_invitations,
                 "agents_disabled": agents,
                 "invitations_revoked": invitations,
             }),
@@ -1181,6 +1212,15 @@ impl PgTenantStore {
             None => None,
         };
         if !rules::may_invite(inviter) {
+            return Err(Error::not_found("invitation"));
+        }
+        // An invitation of before the person left or was removed does not let them in again. The
+        // removal ends those to their address; the token works for whoever has it, so this covers
+        // one to another address (card PEOPLE).
+        if left_at(&mut tx, t, user)
+            .await?
+            .is_some_and(|left| inv.created_at <= left)
+        {
             return Err(Error::not_found("invitation"));
         }
         let current = access_in(&mut tx, t, user).await?;
@@ -1676,7 +1716,8 @@ impl TenantStore for PgTenantStore {
             let members = member_count(&mut tx, ctx.tenant).await?;
             check_member_limit(tenant_limits(t.plan, members).members, members)?;
         }
-        // An expired open invitation does not block a new one.
+        // An expired open invitation does not block a new one. `lower` as in the unique index of
+        // the open invitations (`invitations_open_email_key`).
         sqlx::query(
             "update invitations set revoked_at = now() where tenant_id = $1 \
              and lower(email) = lower($2) and accepted_at is null and revoked_at is null \
@@ -1687,26 +1728,26 @@ impl TenantStore for PgTenantStore {
         .execute(&mut *tx)
         .await?;
         let token = secret::random_secret(INVITATION_PREFIX);
-        let now = crate::now();
         let (kind, by, obo) = crate::identity::postgres::actor_cols(&ctx.actor);
         // The token returned here is stored as a hash in `invitation_tokens` and goes into no
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
-        // worker mints its own token when it sends (decision 0003-3).
+        // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
+        // insert, as it dates a removal: an accept compares the two (`left_at`).
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {INVITATION_COLS}"
+             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, c.at + make_interval(days => $9), $10 \
+             from (select clock_timestamp() as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)
         .bind(&email)
         .bind(role)
         .bind(&message)
-        .bind(now)
         .bind(kind)
         .bind(by)
         .bind(obo)
-        .bind(now + time::Duration::days(INVITATION_DAYS))
+        .bind(INVITATION_DAYS as i32)
         .bind(content_role)
         .fetch_one(&mut *tx)
         .await

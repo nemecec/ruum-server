@@ -524,6 +524,9 @@ impl SharingStore for MemorySharingStore {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let n = self.nodes.get(ctx, node).await?;
+        // A person whose removal came first changes no right (card PEOPLE).
+        let _limits = self.tenants.hold_limits(ctx.tenant).await?;
+        self.check_caller(ctx).await?;
         let _write = self.grant_writes.lock().await;
         let old = self.find_grant(ctx.tenant, node, grant)?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;

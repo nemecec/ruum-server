@@ -266,58 +266,6 @@ fn grant_subject(tenant: TenantId, grantee: &Grantee) -> Option<authz::SubjectRe
     }
 }
 
-/// Binds the email grants of `email` in the tenant to `user`: the invitation token was accepted,
-/// or the user signed in with that email as a verified email of a trusted provider. Runs in the
-/// caller's transaction (which has set `ruum.tenant_id`); returns the outbox row to apply after
-/// the commit, if any. A grant whose node already has a grant to the user stays an email grant.
-pub async fn bind_email_grants(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    email: &str,
-    user: UserId,
-) -> Result<Option<i64>> {
-    let rows = sqlx::query(concat!("update grants g set grantee_kind = 'user', grantee_user_id = $3, grantee_email = null \
-         where g.tenant_id = $1 AND g.grantee_kind = 'email' and lower(g.grantee_email) = lower($2) \
-         and not exists (select 1 from grants o where o.tenant_id = g.tenant_id \
-             and o.node_id = g.node_id and o.grantee_kind = 'user' and o.grantee_user_id = $3) \
-         returning ", grant_columns!(), ""))
-    .bind(tenant.0)
-    .bind(email)
-    .bind(user.0)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut updates = Vec::new();
-    for row in &rows {
-        let g = grant_of(row)?;
-        sqlx::query(
-            "insert into share_index (tenant_id, principal_kind, principal_id, node_id, grant_id, \
-             role, shared_at, shared_kind, shared_by, shared_obo) \
-             values ($1, 'user', $2, $3, $4, $5::grant_role, $6, $7, $8, $9) \
-             on conflict (tenant_id, principal_id, node_id) do nothing",
-        )
-        .bind(tenant.0)
-        .bind(user.0)
-        .bind(g.node_id.0)
-        .bind(g.id.0)
-        .bind(role_text(g.role))
-        .bind(g.created_at)
-        .bind(g.created_by.actor.kind)
-        .bind(g.created_by.actor.id.0)
-        .bind(g.created_by.on_behalf_of.map(|u| u.0))
-        .execute(&mut *conn)
-        .await?;
-        updates.push(RelationshipUpdate::Touch(tuples::grant(
-            g.node_id,
-            g.role,
-            tuples::grant_subject_user(user),
-        )));
-    }
-    if updates.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(outbox::enqueue(conn, tenant, &updates).await?))
-}
-
 /// The sharing part of `removeMember` (`TenantStore::remove_member`), in the caller's
 /// transaction (which has set `ruum.tenant_id`): removes the user's direct grants in the tenant
 /// (`grant.removed` each) and revokes the share links that the user or the user's agents made
@@ -802,6 +750,8 @@ impl SharingStore for PgSharingStore {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
+        // A person whose removal came first changes no right (card PEOPLE).
+        caller_role(&mut tx, ctx).await?;
         let old = self.load_grant(&mut tx, ctx.tenant, node, grant).await?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;
         sqlx::query(
