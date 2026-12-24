@@ -36,10 +36,11 @@
 //!
 //! - A value split across two records or two values (`"sk_" + rest` in two fields).
 //! - A value that app code transformed in another way: hashed, encrypted, compressed, cut (except
-//!   the cut of a query string or fragment, which keeps the `?` or `#`: see [`SecretMatcher::new`]),
-//!   reversed, upper-cased, or in an encoding not listed above (base32, UTF-16, a custom
-//!   escape, more than two rounds of percent-encoding, a mix of two encodings other than the
-//!   decoded forms above).
+//!   in [`SecretMatcher::for_browser`], which adds the cut form up to `?`/`#` and the gateway's
+//!   IP/cookie-header redacted forms — backlog T-175; combinations of gateway transformations with
+//!   other encodings remain a known limit), reversed, upper-cased, or in an encoding not listed
+//!   above (base32, UTF-16, a custom escape, more than two rounds of percent-encoding, a mix of
+//!   two encodings other than the decoded forms above).
 //! - A short secret or a short form inside a longer run of letters and digits (`xabcx` for the
 //!   secret `abc`), and the 1-character encodings of a 1-byte secret. The real fix is a minimum
 //!   length when a secret is entered (a contract change, for the panel).
@@ -62,14 +63,16 @@ pub const MIN_ENCODED_BYTES: usize = 8;
 /// (the secret `secret`, Kimi review of run 12, finding 1). The empty marker holds none.
 const MARKERS: [&str; 4] = [redact::REDACTED, "<hidden>", "***", ""];
 
-/// Finds the secret values and their encodings in text. `Debug` shows the counts only.
+/// Finds the secret values and their encodings in text using compiled Aho-Corasick automatons
+/// built once per secret set (backlog T-178). `Debug` shows the counts only.
 #[derive(Clone, Default)]
 pub struct SecretMatcher {
-    /// Found anywhere in a text.
-    needles: Vec<String>,
-    /// The lower case hex form of each secret: also found in an ASCII-lowercased copy of the
-    /// text (mixed-case hex).
-    hex: Vec<String>,
+    /// Compiled multi-pattern automaton over the needles found anywhere in a text.
+    needles_ac: Option<redact::CompiledRedactor>,
+    /// Count of needles (for `Debug` and `is_empty`).
+    needle_count: usize,
+    /// Compiled multi-pattern automaton over the lower-case hex forms (mixed-case hex check).
+    hex_ac: Option<redact::CompiledRedactor>,
     /// Short secrets and short forms: found only as a whole value, word or run of letters and
     /// digits.
     whole: HashSet<String>,
@@ -80,14 +83,27 @@ impl fmt::Debug for SecretMatcher {
         write!(
             f,
             "SecretMatcher({} needles, {} whole forms)",
-            self.needles.len(),
+            self.needle_count,
             self.whole.len()
         )
     }
 }
 
 impl SecretMatcher {
+    /// Builds a matcher for backend telemetry (no browser `?`/`#` cut forms or gateway
+    /// transformation needles; backlog T-175).
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::build(values, false)
+    }
+
+    /// Builds a matcher for browser telemetry, adding the `?`/`#` cut forms and gateway
+    /// IP/cookie-header transformed forms so gateway cleaning cannot split a secret before core
+    /// redaction (card G-2, backlog T-175, T-178).
+    pub fn for_browser<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::build(values, true)
+    }
+
+    fn build<'a>(values: impl IntoIterator<Item = &'a str>, browser_forms: bool) -> Self {
         let mut needles = Vec::new();
         let mut hex = Vec::new();
         let mut whole = HashSet::new();
@@ -95,17 +111,27 @@ impl SecretMatcher {
             if v.is_empty() {
                 continue;
             }
-            // The browser script and the app gateway cut a query string or fragment where it
-            // starts and keep the `?` or `#` (card G-2): a value with one inside reaches the
-            // core as its part up to and including the first `?` or `#`. That cut form is a
-            // needle at any length (at least one byte before the `?` or `#`), also when the
-            // `?` or `#` ends the value: the scrubbers keep it right after the part, so a
-            // short one may hide a few more bytes of ordinary text, never show a secret (Kimi
-            // re-checks of the G-2 review fixes).
-            if let Some(i) = v.find(['?', '#'])
-                && i > 0
-            {
-                needles.push(v[..=i].to_owned());
+            // Browser-only needles (backlog T-175): the browser script and gateway strip query
+            // strings / fragments (keeping `?` or `#`), redact IP addresses to `[redacted-ip]`,
+            // and redact `cookie:`/`cookie=` headers to `[redacted-cookie]`. Adding those forms
+            // here catches secrets split by gateway transformations without over-redacting backend
+            // telemetry.
+            if browser_forms {
+                if let Some(i) = v.find(['?', '#'])
+                    && i > 0
+                {
+                    needles.push(v[..=i].to_owned());
+                }
+                let ip_form = super::scrub::redact_ips(v);
+                if ip_form != v
+                    && ip_form != "[redacted-ip]"
+                    && ip_form.replace("[redacted-ip]", "").len() >= MIN_RAW_BYTES
+                {
+                    needles.push(ip_form);
+                }
+                if let Some(cookie_form) = gateway_cookie_form(v) {
+                    needles.push(cookie_form);
+                }
             }
             if v.len() < MIN_RAW_BYTES {
                 whole.insert(v.to_owned());
@@ -129,15 +155,19 @@ impl SecretMatcher {
         needles.dedup();
         hex.sort();
         hex.dedup();
+        let needle_count = needles.len();
+        let needles_ac = (!needles.is_empty()).then(|| redact::CompiledRedactor::new(&needles));
+        let hex_ac = (!hex.is_empty()).then(|| redact::CompiledRedactor::new(&hex));
         SecretMatcher {
-            needles,
-            hex,
+            needles_ac,
+            needle_count,
+            hex_ac,
             whole,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.needles.is_empty() && self.whole.is_empty()
+        self.needle_count == 0 && self.whole.is_empty()
     }
 
     /// Whether the text holds a secret in any form: a needle in the text or in one of its
@@ -150,18 +180,21 @@ impl SecretMatcher {
     }
 
     fn contains_needle(&self, text: &str) -> bool {
-        self.needles.iter().any(|n| text.contains(n.as_str()))
+        self.needles_ac.as_ref().is_some_and(|ac| ac.any(text))
             || self.mixed_case_hex(text)
             || self.whole_match(text)
     }
 
     /// A hex form in any mix of cases (`5275756D...6f`).
     fn mixed_case_hex(&self, text: &str) -> bool {
-        if self.hex.is_empty() || !text.bytes().any(|c| c.is_ascii_uppercase()) {
+        let Some(hex_ac) = &self.hex_ac else {
+            return false;
+        };
+        if !text.bytes().any(|c| c.is_ascii_uppercase()) {
             return false;
         }
         let lower = text.to_ascii_lowercase();
-        self.hex.iter().any(|h| lower.contains(h.as_str()))
+        hex_ac.any(&lower)
     }
 
     /// A short secret or short form as the whole (trimmed) text, a whitespace-separated word
@@ -196,11 +229,9 @@ impl SecretMatcher {
         if !self.contains(text) {
             return None;
         }
-        let out = if self.needles.is_empty() {
-            text.to_owned()
-        } else {
-            let refs: Vec<&str> = self.needles.iter().map(String::as_str).collect();
-            redact::redact(text, &refs)
+        let out = match &self.needles_ac {
+            Some(ac) => ac.redact(text),
+            None => text.to_owned(),
         };
         if !self.contains(&out) {
             return Some(out);
@@ -423,6 +454,33 @@ fn percent(bytes: &[u8], upper: bool) -> String {
     s
 }
 
+/// The transformed form that the gateway's `redact_cookie_headers` produces when a secret holds
+/// `cookie:` or `cookie=` after a non-empty prefix (backlog T-175). If the secret starts at
+/// `cookie:`, the gateway already redacted the entire value to `cookie: [redacted-cookie]`.
+fn gateway_cookie_form(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut search = 0;
+    while let Some(off) = lower[search..].find("cookie") {
+        let at = search + off;
+        let mut k = at + "cookie".len();
+        if k < b.len() && b[k] == b's' {
+            k += 1;
+        }
+        while k < b.len() && matches!(b[k], b'"' | b'\'' | b' ' | b'\t') {
+            k += 1;
+        }
+        if k < b.len() && matches!(b[k], b':' | b'=') {
+            if at > 0 {
+                return Some(format!("{} [redacted-cookie]", &v[..=k]));
+            }
+            return None;
+        }
+        search = at + "cookie".len();
+    }
+    None
+}
+
 /// The value as the inside of a JSON string.
 fn json_escape(value: &str) -> String {
     let quoted = serde_json::to_string(value).unwrap_or_default();
@@ -437,8 +495,9 @@ fn json_escape(value: &str) -> String {
 mod cut_tests {
     use super::*;
 
-    /// Kimi re-checks of the G-2 review fixes: the cut form of a secret with a `?` or `#`, at
-    /// any length, with punctuation, and when the `?` or `#` ends the value.
+    /// Kimi re-checks of the G-2 review fixes & backlog T-175: the cut form of a secret with a `?`
+    /// or `#` is redacted by the browser matcher, while the backend matcher does not over-redact
+    /// short cut prefixes like `a?` for `a?xyz`.
     #[test]
     fn cut_forms_of_secrets_are_redacted() {
         for (secret, text) in [
@@ -451,11 +510,39 @@ mod cut_tests {
             ("ab?", "/keys/ab?"),
             ("kq7zw?tail", "key=kq7zw?"),
         ] {
-            let m = SecretMatcher::new([secret]);
+            let m = SecretMatcher::for_browser([secret]);
             let out = m.redact(text).unwrap_or_else(|| text.to_owned());
             let before = &secret[..secret.find(['?', '#']).unwrap()];
             assert!(!out.contains(before), "{secret:?}: {out:?}");
         }
+        // Backend matcher must not apply cut forms (T-175).
+        let backend = SecretMatcher::new(["a?xyz"]);
+        assert!(!backend.contains("is a? ok"));
+        assert!(backend.contains("leak a?xyz here"));
+    }
+
+    /// Backlog T-175: browser matcher also catches secrets split by the gateway's IP or
+    /// cookie-header redaction, without over-redacting ordinary `[redacted-ip]` or
+    /// `Cookie: [redacted-cookie]` text.
+    #[test]
+    fn browser_matcher_catches_gateway_ip_and_cookie_split_secrets() {
+        let ip_secret = "tok-10.0.0.1-tail";
+        let cookie_secret = "prefix99-cookie:secretval";
+        let m = SecretMatcher::for_browser([ip_secret, cookie_secret]);
+
+        let ip_transformed = super::super::scrub::redact_ips(&format!("err {ip_secret} end"));
+        assert_eq!(ip_transformed, "err tok-[redacted-ip]-tail end");
+        let redacted = m.redact(&ip_transformed).expect("ip-split secret redacted");
+        assert!(!redacted.contains("tok-"), "{redacted}");
+        assert!(!redacted.contains("-tail"), "{redacted}");
+        assert!(!m.contains("peer [redacted-ip] ok"));
+
+        let cookie_transformed = "msg prefix99-cookie: [redacted-cookie]";
+        let redacted = m
+            .redact(cookie_transformed)
+            .expect("cookie-split secret redacted");
+        assert!(!redacted.contains("prefix99"), "{redacted}");
+        assert!(!m.contains("Cookie: [redacted-cookie]"));
     }
 
     /// The memory estimate of a browser batch (`BROWSER_SECRET_EXPANSION` in `query.rs`, 128)

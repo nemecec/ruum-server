@@ -1217,6 +1217,21 @@ impl IssueStore for PgIssueStore {
         Ok(out)
     }
 
+    async fn try_lock_report_sweep(&self) -> Result<Option<Box<dyn Send>>> {
+        let mut tx = self.pool.begin().await?;
+        crate::db_pool::hold_while_idle(&mut tx).await?;
+        let got: bool = sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtextextended('ruum.issue_report_sweep', 0))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if got {
+            Ok(Some(Box::new(tx)))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let name: Option<String> = sqlx::query_scalar(

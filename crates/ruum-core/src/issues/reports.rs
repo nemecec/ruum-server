@@ -244,6 +244,17 @@ pub trait RawCopy: Send + Sync {
     /// after the report), `None` releases it (the issue closed).
     async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()>;
 
+    /// Whether O-3b already has this report's generation and hold state, so the sweep can skip
+    /// both the hold upsert and the key-existence unwrap (backlog T-185).
+    async fn hold_matches(
+        &self,
+        _r: &ReportRawCopy,
+        _until: Option<OffsetDateTime>,
+        _now: OffsetDateTime,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the encrypted values of the report can still be decrypted.
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool>;
 
@@ -270,6 +281,10 @@ struct MemoryRawCopyInner {
     holds: HashMap<(TenantId, NodeId), (Option<OffsetDateTime>, i64)>,
     /// Number of releases (`hold(None)`) for `(tenant, issue_node_id)`.
     releases: HashMap<(TenantId, NodeId), usize>,
+    /// Total `hold` calls observed (for tests verifying T-185 skips).
+    hold_calls: usize,
+    /// Total `exists` calls observed (for tests verifying T-185 skips).
+    exists_calls: usize,
     /// Tests: every `hold` call fails while set.
     fail_holds: bool,
     /// Tests: visits whose raw copy is erased right after their next `exists` (an erasure that
@@ -389,6 +404,14 @@ impl MemoryRawCopy {
             .copied()
             .unwrap_or(0)
     }
+
+    pub fn hold_calls(&self) -> usize {
+        self.lock().hold_calls
+    }
+
+    pub fn exists_calls(&self) -> usize {
+        self.lock().exists_calls
+    }
 }
 
 #[async_trait]
@@ -396,6 +419,7 @@ impl RawCopy for MemoryRawCopy {
     async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()> {
         let issue = (r.tenant, NodeId(r.visit.report));
         let mut inner = self.lock();
+        inner.hold_calls += 1;
         if inner.fail_holds {
             return Err(Error::Internal("the raw-copy store is unavailable".into()));
         }
@@ -414,9 +438,31 @@ impl RawCopy for MemoryRawCopy {
         Ok(())
     }
 
+    async fn hold_matches(
+        &self,
+        r: &ReportRawCopy,
+        until: Option<OffsetDateTime>,
+        _now: OffsetDateTime,
+    ) -> Result<bool> {
+        let issue = (r.tenant, NodeId(r.visit.report));
+        let key = (r.tenant, r.visit.visit, r.subject.clone());
+        let inner = self.lock();
+        if inner.fail_holds {
+            return Ok(false);
+        }
+        if until.is_some() && inner.gone.contains(&key) {
+            return Ok(false);
+        }
+        Ok(inner
+            .holds
+            .get(&issue)
+            .is_some_and(|(h, g)| *g == r.generation && *h == until))
+    }
+
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {
         let key = (r.tenant, r.visit.visit, r.subject.clone());
         let mut inner = self.lock();
+        inner.exists_calls += 1;
         let found = !inner.gone.contains(&key);
         if inner.erase_after_exists.remove(&key) {
             inner.records.remove(&key);
@@ -1006,7 +1052,8 @@ impl IssueService {
 
     /// Makes the O-3b hold of one report follow its issue's status as read: released when the
     /// issue is closed, held until `raw_copy_hold_until` when it is open. O-3b's hold call is
-    /// idempotent and keeps its 30-day ceiling.
+    /// idempotent and keeps its 30-day ceiling. Returns `Ok(true)` when a hold sync ran and
+    /// `Ok(false)` when O-3b already had this generation and state (backlog T-185).
     async fn sync_report_hold(
         &self,
         s: &Services,
@@ -1014,9 +1061,9 @@ impl IssueService {
         status: super::IssueStatus,
         report: &FullReportRow,
         now: OffsetDateTime,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(raw) = report_raw_copy(report.tenant_id, app, report) else {
-            return Ok(());
+            return Ok(false);
         };
         // A smaller plan keeps the log records, and the copies in them, for a shorter time: the
         // hold follows it, and so does the time that the reporter sees.
@@ -1047,6 +1094,11 @@ impl IssueService {
         }
         let rc = self.raw_copy(s);
         let hold = until.filter(|_| !holds_no_key(removes_a_field(&report.choices), &raw.records));
+        // Skip both the O-3b hold upsert and the key-unwrapping `exists` check when O-3b already
+        // has this report's exact generation and hold state (backlog T-185).
+        if (until.is_none() || hold.is_some()) && rc.hold_matches(&raw, hold, now).await? {
+            return Ok(false);
+        }
         rc.hold(&raw, hold).await?;
         // An open issue whose raw copy is gone (its close released the hold and the base
         // retention had passed before the reopen's hold landed: the close did happen, and O-3b
@@ -1061,7 +1113,7 @@ impl IssueService {
                 )
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// [`Self::sync_report_hold`] for `issue` right after its status write committed, from
@@ -1073,7 +1125,8 @@ impl IssueService {
                 return Ok(());
             };
             self.sync_report_hold(s, app, status, &report, crate::now())
-                .await
+                .await?;
+            Ok(())
         }
         .await;
         if let Err(e) = result {
@@ -1089,11 +1142,13 @@ impl IssueService {
     /// Deletes due `reporter_email` values and the values that the reporter shared (30 days after
     /// close; the person's decision 6 of 2026-12-22), clears the shown hold time of
     /// holds that reached their end (O-3b ends a hold at its `until` by itself), and makes the
-    /// O-3b hold of every report of the last 30 days follow its issue's status. A sync after a
-    /// status change that failed, crashed or raced with another one is therefore corrected by
-    /// the next sweep, at most [`SWEEP_EVERY`] later (Kimi reviews of X-2: no flag protocol, so
-    /// nothing can leave a report out of the sweep).
+    /// O-3b hold of every report of the last 30 days follow its issue's status. Runs under a
+    /// cluster-wide non-blocking advisory lock so only one replica sweeps at a time, and skips
+    /// reports whose generation and hold state O-3b already has (backlog T-185).
     pub async fn sweep_reports(&self, s: &Services, now: OffsetDateTime) -> Result<ReportSweep> {
+        let Some(_lock) = self.store().try_lock_report_sweep().await? else {
+            return Ok(ReportSweep::default());
+        };
         let res = self.store().sweep_reports(now).await?;
         let since = now - MAX_RAW_COPY_HOLD - Duration::days(1);
         let mut after = None;
@@ -1103,7 +1158,8 @@ impl IssueService {
             let full = page.len() as i64 == SYNC_PAGE;
             for (app, status, report) in &page {
                 match self.sync_report_hold(s, *app, *status, report, now).await {
-                    Ok(()) => holds_synced += 1,
+                    Ok(true) => holds_synced += 1,
+                    Ok(false) => {}
                     Err(e) => tracing::warn!(
                         tenant = %report.tenant_id,
                         issue = %report.issue_node_id,

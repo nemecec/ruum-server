@@ -3271,6 +3271,138 @@ mod monitoring {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 2);
     }
+
+    /// Backlog T-202: when four busy tenants fill the 8-connection admission lock pool, a fifth
+    /// tenant's batch with a new unknown fingerprint still succeeds and stores its unrouted
+    /// record with `ruum.issue.unmapped = "true"` instead of failing with `503`, while known
+    /// fingerprints in the same batch still route to their issue.
+    #[tokio::test]
+    async fn five_busy_tenants_admission_timeout_stores_unmapped_instead_of_503() {
+        let w = world().await;
+        w.s.issues
+            .store()
+            .configure_test_admission_pool(8, std::time::Duration::from_millis(60));
+        let id = source(&w).await;
+        // Seed one known fingerprint for tenant 5.
+        send(&w, &id, &["known-before"]).await;
+        assert_eq!(groups(&w, id.app).await.len(), 1);
+
+        // Four other busy tenants hold all 8 admission lock slots (2 per tenant).
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let busy_tenant = TenantId::new();
+            held.push(
+                w.s.issues
+                    .store()
+                    .lock_error_groups(busy_tenant, NodeId::new())
+                    .await
+                    .unwrap(),
+            );
+            held.push(
+                w.s.issues
+                    .store()
+                    .lock_error_groups(busy_tenant, NodeId::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // Tenant 5 sends a batch with both the known error and a brand-new unknown error.
+        let mut unknown = exception("new-failure");
+        unknown.attributes = vec![
+            Attribute::new("exception.type", "NewError"),
+            Attribute::new("exception.stacktrace", "at boom (src/new_bug.ts:99:1)"),
+        ];
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                &id,
+                Batch {
+                    logs: vec![exception("known-during"), unknown],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("admission timeout must not fail the ingest with 503");
+
+        let stored = w
+            .s
+            .telemetry
+            .store()
+            .read(id.tenant, &t::TelemetryFilter::app(id.app))
+            .await
+            .unwrap();
+        assert_eq!(stored.logs.len(), 3, "all logs must be stored");
+        let unmapped_count = stored
+            .logs
+            .iter()
+            .filter(|l| {
+                l.attributes.iter().any(|a| {
+                    a.key == "ruum.issue.unmapped" && a.value.as_text() == Some("true")
+                })
+            })
+            .count();
+        assert_eq!(
+            unmapped_count, 1,
+            "the unrouted record must carry ruum.issue.unmapped = true"
+        );
+        // The known group still received its second occurrence without taking the lock.
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 2);
+        drop(held);
+    }
+
+    /// Backlog T-202: a batch refused during monitoring preparation is not charged to
+    /// `Meter::TelemetryBytes`.
+    #[tokio::test]
+    async fn a_refused_batch_is_not_charged() {
+        use crate::usage::{Charged, MemoryUsageSink, Meter};
+
+        let mut w = world().await;
+        let usage = Arc::new(MemoryUsageSink::default());
+        let keys = (*w.s.tenant_keys).clone();
+        w.s.telemetry = Arc::new(t::query::TelemetryService::memory(
+            keys,
+            usage.clone(),
+            None,
+        ));
+        let id = source(&w).await;
+        w.s.issues.store().set_test_fail_error_groups(true);
+        let res = w
+            .s
+            .telemetry
+            .ingest(
+                &w.s,
+                &id,
+                Batch {
+                    logs: vec![exception("refused")],
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(res.is_err(), "monitoring store failure must refuse the batch");
+        assert_eq!(
+            usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes),
+            0,
+            "a refused batch must not be charged"
+        );
+
+        // Positive control: once the store recovers, the retried batch succeeds and is charged once.
+        w.s.issues.store().set_test_fail_error_groups(false);
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                &id,
+                Batch {
+                    logs: vec![exception("accepted")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes) > 0);
+    }
 }
 
 /// Card G-4: the core side of the report origin (`issues::app_reports`) on the memory
@@ -4675,4 +4807,66 @@ async fn revealed_values_and_reveal_requests_need_edit_on_the_app() {
         assert_eq!(revealed[0].values, vec![json!("kati@example.test")]);
         ask(c).await.unwrap();
     }
+}
+
+/// Backlog T-185: the report sweep takes a non-blocking advisory lock so only one replica sweeps
+/// at a time, and skips reports whose generation and hold state O-3b already has without extra
+/// hold upserts or key-unwrapping `exists` checks.
+#[tokio::test]
+async fn report_sweep_skips_unchanged_holds_and_serializes_replicas() {
+    let w = world().await;
+    let app = w.app().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let now = crate::now();
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+
+    // First sweep syncs the hold.
+    let s1 = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(s1.holds_synced, 1);
+    let holds_after_first = raw.hold_calls();
+    let exists_after_first = raw.exists_calls();
+    assert_eq!(holds_after_first, 1);
+    assert_eq!(exists_after_first, 1);
+
+    // Second sweep with no status or plan change skips both `hold` and `exists`.
+    let s2 = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(s2.holds_synced, 0);
+    assert_eq!(raw.hold_calls(), holds_after_first);
+    assert_eq!(raw.exists_calls(), exists_after_first);
+
+    // While another replica holds the sweep lock, a concurrent sweep returns immediately without
+    // touching O-3b even after the issue closes.
+    raw.fail_holds(true);
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    raw.fail_holds(false);
+    let replica_lock = w
+        .s
+        .issues
+        .store()
+        .try_lock_report_sweep()
+        .await
+        .unwrap()
+        .expect("first replica acquires the lock");
+    let skipped = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(skipped, ReportSweep::default());
+    assert!(raw.hold_until(w.team.id, issue.node.id).is_some());
+
+    // Once the first replica releases the lock, the next sweep syncs the close.
+    drop(replica_lock);
+    let s3 = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
+    assert_eq!(s3.holds_synced, 1);
+    assert!(raw.hold_until(w.team.id, issue.node.id).is_none());
 }

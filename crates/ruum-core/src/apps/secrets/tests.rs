@@ -2343,3 +2343,179 @@ async fn a_start_never_goes_without_a_generated_value() {
             .expect("refused");
     assert_eq!(code(&e), (409, Some("secret_changed".into())));
 }
+
+/// Backlog T-177 / T-178: a new secret value is hidden at once (both via in-process eviction and
+/// via `secrets_revision` key across replicas), while unchanged revisions reuse the same compiled
+/// `SecretMatcher`.
+#[tokio::test]
+async fn a_new_secret_is_hidden_at_once_inside_the_cache_window() {
+    let w = world().await;
+    let app = w.app("FreshSecret").await;
+    // Warm the cache at revision 0.
+    let (v0, m0) = w
+        .s
+        .apps
+        .secret_redaction_for_browser(w.team.id, app)
+        .await
+        .unwrap();
+    assert!(v0.is_empty());
+    let (_, m0_again) = w
+        .s
+        .apps
+        .secret_redaction_for_browser(w.team.id, app)
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&m0, &m0_again),
+        "unchanged revision must reuse the compiled SecretMatcher (T-178)"
+    );
+
+    // Set a new secret: it must be hidden immediately inside REDACTION_CACHE_TTL.
+    let first = "fresh-secret-value-alpha-1234";
+    w.s.apps
+        .set_app_secret(
+            &w.o(),
+            app,
+            "API_KEY",
+            SetSecretInput {
+                value: Some(SecretValue::new(first)),
+                preview: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (v1, m1) = w
+        .s
+        .apps
+        .secret_redaction_for_browser(w.team.id, app)
+        .await
+        .unwrap();
+    assert!(v1.iter().any(|s| s.expose() == first));
+    assert!(
+        m1.contains(first),
+        "new secret must be hidden at once after setAppSecret"
+    );
+
+    // Simulate a write on another replica (direct store write that bumps secrets_revision without
+    // calling in-process eviction): the revision-keyed cache must still miss at once.
+    let second = "other-replica-secret-beta-5678";
+    let secrets = w.s.apps.secrets().unwrap();
+    let sealer = secrets.sealer(w.team.id, app).await.unwrap();
+    let sealed = sealer.seal("SECOND_KEY", Environment::Live, 1, second).unwrap();
+    secrets
+        .store()
+        .write(
+            &w.o(),
+            app,
+            Write::new(
+                Declared::entered("SECOND_KEY"),
+                Change::Value {
+                    environment: Environment::Live,
+                    sealed,
+                    version: 1,
+                    previous_until: None,
+                    rotated: false,
+                    next_rotation_at: None,
+                },
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    let (v2, m2) = w
+        .s
+        .apps
+        .secret_redaction_for_browser(w.team.id, app)
+        .await
+        .unwrap();
+    assert!(v2.iter().any(|s| s.expose() == second));
+    assert!(
+        m2.contains(second),
+        "secret written on another replica must be hidden at once via secrets_revision"
+    );
+}
+
+/// A `SecretStore` wrapper that blocks `values()` for one slow app until released (T-177).
+struct SlowAppStore {
+    inner: Arc<dyn SecretStore>,
+    slow: (TenantId, NodeId),
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl SecretStore for SlowAppStore {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        if (tenant, app) == self.slow {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.values(tenant, app).await
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        self.inner.write(ctx, app, w).await
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// Backlog T-177: one app's slow secret load does not block or refuse other tenants' batches.
+#[tokio::test]
+async fn one_slow_app_secret_load_does_not_block_other_tenants() {
+    let w = world().await;
+    let slow_app = w.app("SlowApp").await;
+    let other_tenant = TenantId::new();
+    let other_app = NodeId::new();
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(SlowAppStore {
+            inner,
+            slow: (w.team.id, slow_app),
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+
+    let apps = w.s.apps.clone();
+    let slow_tenant = w.team.id;
+    let slow_task = tokio::spawn(async move {
+        apps.secret_redaction_for_browser(slow_tenant, slow_app)
+            .await
+            .unwrap()
+    });
+    entered.notified().await;
+
+    // While slow_app is stuck inside values(), another tenant's load must complete at once.
+    let fast = tokio::time::timeout(
+        Duration::from_millis(500),
+        w.s.apps
+            .secret_redaction_for_browser(other_tenant, other_app),
+    )
+    .await
+    .expect("another tenant's secret load must not wait on a slow app")
+    .unwrap();
+    assert!(fast.0.is_empty());
+
+    release.notify_one();
+    slow_task.await.unwrap();
+}

@@ -676,6 +676,11 @@ fn scrub_pattern_table() {
             ["h ke", "y-0123456789abcdef", "0123456789ABCDEF"].concat(),
             LongHex,
         ),
+        ("ip 192.168.100.200".into(), Ip),
+        ("client=203.0.113.42 failed".into(), Ip),
+        ("peer 2001:db8::1 connected".into(), Ip),
+        ("peer x2001:db8::1 connected".into(), Ip),
+        ("peer [::1]:443 connected".into(), Ip),
         (
             "b QmFzZTY0IGZpeHR1cmUgb25seSwgbm90IHJlYWwgOkQ1==".into(),
             LongBase64,
@@ -711,7 +716,10 @@ fn scrub_pattern_table() {
         "id 14155552671x",
         "ratio 14155552671.5",
         "v 2.1.415.555.2671",
-        "ip 192.168.100.200",
+        "Self::default",
+        "Vec::decode",
+        "Abc::face",
+        "std::fmt",
         "id 0198c2e4-6a2b-7c3d-8e4f-123456789abc",
         "short deadbeef",
         "AKIASHORT",
@@ -744,6 +752,17 @@ fn scrub_replaces_with_markers() {
     // Multi-byte text around a match keeps its characters.
     let (out, _) = scrub::scrub("päev ☕ bob@example.com ✓", &p);
     assert!(out.starts_with("päev ☕ <person ") && out.ends_with("> ✓"));
+    // Backlog T-180 / T-176: IP addresses in server logs are replaced, while code paths stay readable.
+    let (out, counts) = scrub::scrub(
+        "failed in Self::default and Vec::decode (Abc::face) from 203.0.113.42 and 2001:db8::9",
+        &p,
+    );
+    assert!(out.contains("Self::default"), "{out}");
+    assert!(out.contains("Vec::decode"), "{out}");
+    assert!(out.contains("Abc::face"), "{out}");
+    assert!(!out.contains("203.0.113.42"), "{out}");
+    assert!(!out.contains("2001:db8::9"), "{out}");
+    assert_eq!(counts.hidden, 2);
 }
 
 #[test]
@@ -1567,4 +1586,62 @@ async fn an_app_call_record_joins_no_person_to_a_pseudonym() {
     let found = |w: &str| log_has_words(&log, &[w.to_owned()]);
     assert!(found("orders") && found("200"));
     assert!(!found(&call.to_string()) && !found("Subject_of_the_person_"));
+}
+
+/// Backlog T-180 / T-176: an IP address in a server log is replaced by the core pipeline, while
+/// code paths like `Self::default` and `Vec::decode` stay readable.
+#[tokio::test]
+async fn server_logs_redact_ips_and_keep_code_paths() {
+    let f = Fixture::new();
+    let id = identity();
+    f.ingest
+        .ingest(
+            &id,
+            Batch {
+                logs: vec![text_log(
+                    "panic in Self::default -> Vec::decode (Abc::face) peer=203.0.113.42 v6=2001:db8::7",
+                )],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let stored = f
+        .store
+        .read(id.tenant, &TelemetryFilter::app(id.app))
+        .await
+        .unwrap();
+    let text = stored.logs[0].text.as_deref().unwrap();
+    assert!(!text.contains("203.0.113.42"), "{text}");
+    assert!(!text.contains("2001:db8::7"), "{text}");
+    assert!(text.contains("Self::default"), "{text}");
+    assert!(text.contains("Vec::decode"), "{text}");
+    assert!(text.contains("Abc::face"), "{text}");
+}
+
+/// Backlog T-178: `WorkloadSecretSource` compiles the Aho-Corasick `SecretMatcher` once per
+/// app and secret set, reusing it across batches and rebuilding immediately when secrets change.
+#[tokio::test]
+async fn workload_secret_source_caches_compiled_matcher_until_secrets_change() {
+    let current = Arc::new(std::sync::Mutex::new(vec![SecretValue::new(
+        "backend-secret-one-1234",
+    )]));
+    let view = current.clone();
+    let source = processor::WorkloadSecretSource::new(Arc::new(move |_| {
+        view.lock().unwrap().clone()
+    }));
+    let id = identity();
+    let m1 = source.matcher(&id).await.unwrap();
+    let m2 = source.matcher(&id).await.unwrap();
+    assert_eq!(source.matcher_builds(), 1);
+    assert!(Arc::ptr_eq(&m1, &m2));
+    assert!(m1.contains("backend-secret-one-1234"));
+
+    current
+        .lock()
+        .unwrap()
+        .push(SecretValue::new("backend-secret-two-5678"));
+    let m3 = source.matcher(&id).await.unwrap();
+    assert_eq!(source.matcher_builds(), 2);
+    assert!(m3.contains("backend-secret-two-5678"));
 }

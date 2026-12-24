@@ -109,6 +109,16 @@ pub struct TelemetrySettings {
     /// `RUUM_TELEMETRY_SHIPPER_STATE`: the shipper's position file. Without it the positions
     /// live in memory (a restart reads the driver's buffer again).
     pub shipper_state: Option<PathBuf>,
+    /// `RUUM_TELEMETRY_RETENTION_DELETE` (`on` or `off`, default `off`): when off, the daily
+    /// telemetry retention sweep runs as a dry run that only counts records past the plan's days.
+    /// Real deletion starts only when the owner turns this on (card TELE-KEEP).
+    pub retention_delete: bool,
+    /// `RUUM_MIMIR_OVERRIDES_FILE`: optional path for per-tenant Mimir block retention overrides
+    /// YAML written when `retention_delete` is on (T-512).
+    pub mimir_overrides_file: Option<PathBuf>,
+    /// `RUUM_TEMPO_OVERRIDES_FILE`: optional path for per-tenant Tempo block retention overrides
+    /// YAML written when `retention_delete` is on (T-512).
+    pub tempo_overrides_file: Option<PathBuf>,
 }
 
 impl Default for TelemetrySettings {
@@ -123,6 +133,9 @@ impl Default for TelemetrySettings {
             mimir_url: "http://127.0.0.1:9009".into(),
             tempo_url: "http://127.0.0.1:3200".into(),
             shipper_state: None,
+            retention_delete: false,
+            mimir_overrides_file: None,
+            tempo_overrides_file: None,
         }
     }
 }
@@ -132,16 +145,21 @@ pub fn starts_with_server(settings: &TelemetrySettings) -> bool {
     settings.enabled
 }
 
-/// Reads `RUUM_TELEMETRY` (`on`/`off`, also `true`/`false`).
-pub fn parse_switch(value: Option<&str>) -> anyhow::Result<bool> {
+/// Reads a named `on`/`off` (or `true`/`false`) switch, defaulting to `false`.
+pub fn parse_named_switch(name: &str, value: Option<&str>) -> anyhow::Result<bool> {
     match value {
         None => Ok(false),
         Some(v) => match v.to_ascii_lowercase().as_str() {
             "on" | "true" => Ok(true),
             "off" | "false" => Ok(false),
-            _ => anyhow::bail!("RUUM_TELEMETRY must be on or off"),
+            _ => anyhow::bail!("{name} must be on or off"),
         },
     }
+}
+
+/// Reads `RUUM_TELEMETRY` (`on`/`off`, also `true`/`false`).
+pub fn parse_switch(value: Option<&str>) -> anyhow::Result<bool> {
+    parse_named_switch("RUUM_TELEMETRY", value)
 }
 
 // ---------------------------------------------------------------------------- receiver

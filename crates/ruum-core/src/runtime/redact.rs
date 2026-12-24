@@ -142,26 +142,50 @@ pub fn check_secret_value(field: &str, value: &str) -> Result<(), super::Runtime
     Ok(())
 }
 
+/// A compiled Aho-Corasick exact-match redactor built once and reused across many texts
+/// (backlog T-178).
+#[derive(Clone)]
+pub(crate) struct CompiledRedactor {
+    ac: Automaton,
+    marker: &'static str,
+}
+
+impl CompiledRedactor {
+    pub(crate) fn new(values: &[String]) -> Self {
+        let marker = marker_for(values);
+        let ac = Automaton::new(values);
+        Self { ac, marker }
+    }
+
+    pub(crate) fn any(&self, text: &str) -> bool {
+        self.ac.any(text.as_bytes())
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let matches = self.ac.find_all(text.as_bytes());
+        let out = replace(text, &matches, self.marker);
+        if !self.ac.any(out.as_bytes()) {
+            return out;
+        }
+        let lines: Vec<String> = out
+            .split('\n')
+            .map(|l| scrub(l, &self.ac, self.marker))
+            .collect();
+        let out = lines.join("\n");
+        if self.ac.any(out.as_bytes()) {
+            return self.marker.to_owned();
+        }
+        out
+    }
+}
+
 /// Replaces every exact match of a value in `text` with the marker ([`REDACTED`], or
 /// [`marker_for`] the values). At each position the longest value wins. A line in which a value
 /// appears again after the replacement (a value that overlaps the marker text) becomes the
 /// marker as a whole.
 pub fn redact(text: &str, values: &[&str]) -> String {
     let values = normalize(values.iter().copied());
-    let marker = marker_for(&values);
-    let ac = Automaton::new(&values);
-    let matches = ac.find_all(text.as_bytes());
-    let out = replace(text, &matches, marker);
-    if !ac.any(out.as_bytes()) {
-        return out;
-    }
-    let lines: Vec<String> = out.split('\n').map(|l| scrub(l, &ac, marker)).collect();
-    let out = lines.join("\n");
-    if ac.any(out.as_bytes()) {
-        // A value with a line end that the marker rebuilt across two lines.
-        return marker.to_owned();
-    }
-    out
+    CompiledRedactor::new(&values).redact(text)
 }
 
 /// Longest first, no empty values, no duplicates.
@@ -187,6 +211,7 @@ const NONE: u32 = u32::MAX;
 /// that is a node too. Feeding the output byte by byte keeps the state at the longest end of the
 /// output that is a node; the matches that end at a byte are the state and the terminal nodes
 /// on its failure chain ([`Automaton::dict`]). The amortized cost per byte is constant.
+#[derive(Clone)]
 struct Automaton {
     /// The edges of each node, sorted by byte.
     edges: Vec<Vec<(u8, u32)>>,

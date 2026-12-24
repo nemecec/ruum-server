@@ -264,7 +264,7 @@ impl Services {
             apps.usage().clone(),
             Some(journal.clone()),
         );
-        telemetry.configure_visits(apps.store().clone(), None);
+        telemetry.configure_visits(apps.store().clone(), tenants.clone(), None);
         tenants.set_raw_copy_cleanup(telemetry.raw_copies.clone());
         let telemetry = Arc::new(telemetry);
         // Deployments write the suggestions of their privacy file into it (card O-2).
@@ -290,9 +290,10 @@ impl Services {
         .expect("the issue provider registers");
         // Reveal-request emails go through the area's mailer in memory (sent at once).
         issues.set_mailer(area.deps.mailer.clone());
-        issues.set_events(Arc::new(crate::telemetry::errors::EventReader::new(
-            telemetry.store().clone(),
-        )));
+        issues.set_events(Arc::new(
+            crate::telemetry::errors::EventReader::new(telemetry.store().clone())
+                .with_tenants(tenants.clone()),
+        ));
         let pub_store = Arc::new(crate::publication::memory::MemoryPublicationStore::new(
             nodes.clone(),
             apps.store().clone(),

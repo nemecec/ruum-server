@@ -45,6 +45,11 @@ pub struct MemoryIssueStore {
     typed: Arc<MemoryTypedNodeStore>,
     journal: Arc<MemoryJournal>,
     admission: super::admission::Admission,
+    report_sweep_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    admission_pool: Mutex<Option<(Arc<tokio::sync::Semaphore>, std::time::Duration)>>,
+    #[cfg(test)]
+    fail_error_groups: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -59,6 +64,11 @@ impl MemoryIssueStore {
             typed,
             journal,
             admission: super::admission::Admission::new(2),
+            report_sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            admission_pool: Mutex::new(None),
+            #[cfg(test)]
+            fail_error_groups: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -113,6 +123,30 @@ impl IssueStore for MemoryIssueStore {
     }
 
     async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
+        #[cfg(test)]
+        if let Some((pool, wait)) = self
+            .admission_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let busy = || {
+                Error::api(
+                    crate::ErrorCode::Unavailable,
+                    "error monitoring is busy; try again",
+                )
+            };
+            return tokio::time::timeout(wait, async {
+                let local = self.admission.enter(tenant, app).await;
+                let conn = pool
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| busy())?;
+                Ok::<Box<dyn Send>, Error>(Box::new((conn, local)))
+            })
+            .await
+            .map_err(|_| busy())?;
+        }
         Ok(Box::new(self.admission.enter(tenant, app).await))
     }
 
@@ -153,6 +187,13 @@ impl IssueStore for MemoryIssueStore {
         app: NodeId,
         fp: &str,
     ) -> Result<Option<IssueRow>> {
+        #[cfg(test)]
+        if self
+            .fail_error_groups
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("simulated monitoring store failure".into()));
+        }
         Ok(self
             .lock()
             .rows
@@ -721,6 +762,30 @@ impl IssueStore for MemoryIssueStore {
             })
             .take(limit.max(0) as usize)
             .collect())
+    }
+
+    async fn try_lock_report_sweep(&self) -> Result<Option<Box<dyn Send>>> {
+        Ok(self
+            .report_sweep_lock
+            .clone()
+            .try_lock_owned()
+            .ok()
+            .map(|g| Box::new(g) as Box<dyn Send>))
+    }
+
+    #[cfg(test)]
+    fn configure_test_admission_pool(&self, connections: usize, wait: std::time::Duration) {
+        *self
+            .admission_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::new(tokio::sync::Semaphore::new(connections)), wait));
+    }
+
+    #[cfg(test)]
+    fn set_test_fail_error_groups(&self, fail: bool) {
+        self.fail_error_groups
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {

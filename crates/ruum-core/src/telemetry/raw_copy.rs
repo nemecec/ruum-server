@@ -233,6 +233,9 @@ pub struct RawCopies {
     /// Every app of a tenant, for the erasure job (backlog T-183): the "never again" marker
     /// goes to each app, also to apps where the person has no key yet.
     pub(super) apps: Option<Arc<dyn crate::apps::store::AppStore>>,
+    /// Tenant plan lookup, so raw-copy reveals also refuse records older than the plan's days
+    /// (backlog T-323, T-512).
+    tenants: Option<Arc<dyn crate::tenants::TenantStore>>,
 }
 
 impl RawCopies {
@@ -246,12 +249,22 @@ impl RawCopies {
             keys,
             store,
             apps: None,
+            tenants: None,
         }
     }
 
     /// The app directory of the erasure job (card G-4, backlog T-183).
     pub(super) fn with_apps(mut self, apps: Arc<dyn crate::apps::store::AppStore>) -> Self {
         self.apps = Some(apps);
+        self
+    }
+
+    /// Tenant lookup for plan-based retention checks on raw-copy reads (backlog T-323, T-512).
+    pub(super) fn with_tenants(
+        mut self,
+        tenants: Arc<dyn crate::tenants::TenantStore>,
+    ) -> Self {
+        self.tenants = Some(tenants);
         self
     }
 
@@ -396,6 +409,13 @@ impl RawCopies {
                 ErrorCode::ValidationFailed,
                 "Too many records or fields.",
             )));
+        }
+        if let Some(tenants) = &self.tenants {
+            let plan = tenants.find(tenant).await?.plan;
+            let floor = super::retention::readable_from(plan, crate::now());
+            if records.iter().any(|r| r.time < floor) {
+                return Err(gone());
+            }
         }
         let mut result = BTreeMap::new();
         for record in records {

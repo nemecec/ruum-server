@@ -1814,6 +1814,21 @@ async fn fake_store(
                     }
                     n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let head = String::from_utf8_lossy(&head).to_string();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if content_len > 0 {
+                        let mut discard = vec![0u8; content_len];
+                        if sock.read_exact(&mut discard).await.is_err() {
+                            return;
+                        }
+                    }
                     let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
                     let (status, body) = answer(&path);
                     match body {
@@ -2403,4 +2418,414 @@ async fn the_shipper_path_keeps_secrets_out_of_the_real_stores() {
     let dump = f.dump().await.unwrap();
     let found = conformance::scan_for_secrets(&dump, &secrets);
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// Backlog T-323 / T-512: records older than the plan's days cannot be read from Loki, Mimir or
+/// Tempo even if the store still returns them, and dry-run retention (default) sends no delete
+/// request to Loki.
+#[tokio::test]
+async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
+    use crate::actor::{Actor, Context};
+    use crate::apps::CreateApp;
+    use crate::audit::NewAuditEntry;
+    use crate::identity::VerifiedLogin;
+    use crate::nodes::OnConflict;
+    use crate::telemetry::query::{LogQuery, METRIC_REQUESTS, MetricsQuery};
+    use crate::telemetry::retention::LogRetention;
+    use crate::tenants::Plan;
+
+    let mut s = crate::Services::in_memory();
+    let owner = s
+        .identity
+        .upsert_from_login(&VerifiedLogin {
+            issuer: "https://test.ruum.localhost".into(),
+            subject: format!("lgtm-ret-{}", Uuid::now_v7().simple()),
+            email: Some(format!("lgtm-ret-{}@example.test", Uuid::now_v7().simple())),
+            email_verified: true,
+            name: Some("Owner".into()),
+            id_token: None,
+        })
+        .await
+        .unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(owner.id), "LGTM Retention".into())
+        .await
+        .unwrap();
+    let ctx = Context {
+        tenant: team.id,
+        actor: Actor::user(owner.id),
+        scope: None,
+        idempotency_key: None,
+    };
+    let hold = s.tenants.hold_limits(team.id).await.unwrap();
+    s.tenants
+        .set_plan_audited(
+            &ctx,
+            hold,
+            Plan::Free,
+            None,
+            NewAuditEntry::new("platform.plan_changed"),
+        )
+        .await
+        .unwrap();
+    let app = s
+        .apps
+        .create(
+            &ctx,
+            CreateApp {
+                reuse_retired_address: false,
+                parent_id: team.root_node_id,
+                name: "lgtm-app".into(),
+                settings: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+
+    let now = crate::now();
+    let fresh_at = now - time::Duration::days(1);
+    let old_at = now - time::Duration::days(10);
+    let fresh_tid = "0af7651916cd43dd8448eb211c80319c";
+    let old_tid = "1af7651916cd43dd8448eb211c80319c";
+    let src = SourceIdentity {
+        tenant: team.id,
+        app,
+        deployment: Uuid::now_v7(),
+        environment: Environment::Live,
+    };
+
+    // Build real stored records through the pipeline so wire encodings match production.
+    let mem = Fixture::new();
+    for (at, tid, msg) in [(fresh_at, fresh_tid, "fresh"), (old_at, old_tid, "old")] {
+        mem.ingest
+            .ingest(
+                &src,
+                Batch {
+                    logs: vec![LogRecord {
+                        time: at,
+                        severity: Severity::Info,
+                        body: LogBody::Text(msg.into()),
+                        attributes: Vec::new(),
+                    }],
+                    metrics: vec![MetricPoint {
+                        time: at,
+                        name: METRIC_REQUESTS.into(),
+                        kind: MetricKind::Counter,
+                        value: 3.0,
+                        labels: Vec::new(),
+                    }],
+                    spans: vec![SpanRecord {
+                        trace_id: tid.into(),
+                        span_id: "00f067aa0ba902b7".into(),
+                        parent_span_id: None,
+                        name: "GET /".into(),
+                        kind: SpanKind::Server,
+                        start: at,
+                        end: at + time::Duration::milliseconds(5),
+                        status: StatusCode::Ok,
+                        status_message: None,
+                        attributes: Vec::new(),
+                        events: Vec::new(),
+                        links: Vec::new(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let stored = mem
+        .store
+        .read(team.id, &TelemetryFilter::app(app))
+        .await
+        .unwrap();
+    let loki_values: Vec<serde_json::Value> = stored
+        .logs
+        .iter()
+        .map(|l| {
+            serde_json::json!([
+                l.time.unix_timestamp_nanos().to_string(),
+                crate::telemetry::lgtm::wire_log_line(l)
+            ])
+        })
+        .collect();
+    let loki_body = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": {"resultType": "streams", "result": [{"stream": {}, "values": loki_values}]}
+    }))
+    .unwrap();
+    let mimir_labels = crate::telemetry::lgtm::mimir_series_labels(&stored.metrics[0]);
+    let mimir_values: Vec<serde_json::Value> = stored
+        .metrics
+        .iter()
+        .map(|m| {
+            let secs = (m.time.unix_timestamp_nanos() / 1_000_000) as f64 / 1000.0;
+            serde_json::json!([secs, m.value.to_string()])
+        })
+        .collect();
+    let mimir_body = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": {"resultType": "matrix", "result": [{"metric": mimir_labels, "values": mimir_values}]}
+    }))
+    .unwrap();
+    let fresh_span = stored
+        .spans
+        .iter()
+        .find(|sp| sp.trace_id == fresh_tid)
+        .unwrap()
+        .clone();
+    let old_span = stored
+        .spans
+        .iter()
+        .find(|sp| sp.trace_id == old_tid)
+        .unwrap()
+        .clone();
+    let fresh_trace = crate::telemetry::lgtm::traces_payload(&src, &[fresh_span]);
+    let old_trace = crate::telemetry::lgtm::traces_payload(&src, &[old_span]);
+    let tempo_search = serde_json::to_vec(&serde_json::json!({
+        "traces": [{"traceID": fresh_tid}, {"traceID": old_tid}]
+    }))
+    .unwrap();
+
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = paths.clone();
+    let (url, _) = fake_store(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        if path.starts_with("/loki/api/v1/query_range") {
+            (200, FakeBody::Full(loki_body.clone()))
+        } else if path.starts_with("/prometheus/api/v1/query") {
+            (200, FakeBody::Full(mimir_body.clone()))
+        } else if path.starts_with("/api/search") {
+            (200, FakeBody::Full(tempo_search.clone()))
+        } else if path.contains(fresh_tid) {
+            (200, FakeBody::Full(fresh_trace.clone()))
+        } else if path.contains(old_tid) {
+            (200, FakeBody::Full(old_trace.clone()))
+        } else {
+            (204, FakeBody::Full(Vec::new()))
+        }
+    })
+    .await;
+
+    let store = Arc::new(fake_lgtm(&url, Duration::from_secs(5)));
+    crate::telemetry::query::install(
+        &mut s,
+        store.clone(),
+        Arc::new(crate::telemetry::classes::MemoryFieldStore::new(None)),
+    );
+
+    // Even when the fake Loki/Mimir/Tempo return both 1d and 10d records, Free plan (7d) hides 10d.
+    let logs = s
+        .telemetry
+        .search_logs(
+            &s,
+            &ctx,
+            app,
+            LogQuery {
+                since: Some(now - time::Duration::days(11)),
+                until: Some(now - time::Duration::days(8)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(logs.items.is_empty(), "old Loki logs must be hidden");
+    let recent_logs = s
+        .telemetry
+        .search_logs(
+            &s,
+            &ctx,
+            app,
+            LogQuery {
+                since: Some(now - time::Duration::days(5)),
+                until: Some(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recent_logs.items.len(), 1);
+
+    let old_metrics = s
+        .telemetry
+        .metrics(
+            &s,
+            &ctx,
+            app,
+            MetricsQuery {
+                since: Some(now - time::Duration::days(11)),
+                until: Some(now - time::Duration::days(8)),
+                step: Some(3600),
+                deployment: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        old_metrics
+            .series
+            .iter()
+            .find(|s| s.name == "requests")
+            .unwrap()
+            .points
+            .is_empty(),
+        "old Mimir metrics must be hidden"
+    );
+    let recent_metrics = s
+        .telemetry
+        .metrics(
+            &s,
+            &ctx,
+            app,
+            MetricsQuery {
+                since: Some(now - time::Duration::days(5)),
+                until: Some(now),
+                step: Some(3600),
+                deployment: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        recent_metrics
+            .series
+            .iter()
+            .find(|s| s.name == "requests")
+            .unwrap()
+            .points
+            .iter()
+            .any(|(_, v)| v.is_some())
+    );
+
+    assert!(s.telemetry.trace(&s, &ctx, app, fresh_tid).await.is_ok());
+    assert!(
+        s.telemetry.trace(&s, &ctx, app, old_tid).await.is_err(),
+        "old Tempo trace must be hidden"
+    );
+
+    // Dry-run retention (the default) counts without sending any DELETE request to Loki.
+    paths.lock().unwrap().clear();
+    let retention = LogRetention::new(store.clone());
+    let outcome = retention
+        .sweep_with_report(team.id, Plan::Free, now)
+        .await
+        .unwrap();
+    assert!(outcome.ran && !outcome.deleted);
+    assert!(
+        !paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/loki/api/v1/delete")),
+        "dry run must not send Loki delete requests"
+    );
+}
+
+/// Backlog P-98: records skipped for Loki/Mimir size limits are neither counted as stored nor
+/// metered, and a mixed batch whose metrics fail after logs succeed reports partial success so
+/// the sender does not retry and duplicate the stored logs.
+#[tokio::test]
+async fn store_limit_skips_are_not_metered_and_mixed_writes_split_per_signal() {
+    use crate::usage::{Charged, MemoryUsageSink, Meter};
+
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let fail_metrics = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = paths.clone();
+    let fm = fail_metrics.clone();
+    let (url, _) = fake_store(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        if path == "/v1/metrics" && fm.load(std::sync::atomic::Ordering::SeqCst) {
+            (500, FakeBody::Full(Vec::new()))
+        } else {
+            (200, FakeBody::Full(Vec::new()))
+        }
+    })
+    .await;
+
+    let store = Arc::new(fake_lgtm(&url, Duration::from_secs(5)));
+    let classes = Arc::new(MemoryFieldClasses::new());
+    let usage = Arc::new(MemoryUsageSink::default());
+    let id = identity(Environment::Live);
+    classes.set(
+        id.tenant,
+        id.app,
+        FieldKind::MetricLabel,
+        "big",
+        FieldClassEntry::confirmed(FieldClass::Normal),
+    );
+    let ingest = PipelineIngest::new(
+        store,
+        classes,
+        Arc::new(MemorySecretSource::new()),
+        tenant_keys(),
+        usage.clone(),
+    );
+
+    // 1. A metric whose labels exceed Mimir's MAX_LABEL_VALUE is skipped before metering/posting.
+    let report = ingest
+        .ingest(
+            &id,
+            Batch {
+                metrics: vec![MetricPoint {
+                    time: crate::now(),
+                    name: "http.server.requests".into(),
+                    kind: MetricKind::Counter,
+                    value: 1.0,
+                    labels: vec![Attribute::new("big", "a".repeat(lgtm::MAX_LABEL_VALUE + 64))],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.stored_metrics, 0);
+    assert_eq!(report.dropped(DropReason::ValueTooLong), 1);
+    assert_eq!(report.bytes, 0);
+    assert_eq!(
+        usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes),
+        0,
+        "skipped metric must not be metered"
+    );
+    assert!(
+        paths.lock().unwrap().is_empty(),
+        "all-skipped batch must not post an empty request"
+    );
+
+    // 2. A mixed batch where logs succeed and metrics fail returns partial success (no duplicate
+    // log retry) and drops only the failed signal from the stored counts.
+    fail_metrics.store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = ingest
+        .ingest(
+            &id,
+            Batch {
+                logs: vec![LogRecord {
+                    time: crate::now(),
+                    severity: Severity::Info,
+                    body: LogBody::Text("kept".into()),
+                    attributes: Vec::new(),
+                }],
+                metrics: vec![MetricPoint {
+                    time: crate::now(),
+                    name: "http.server.requests".into(),
+                    kind: MetricKind::Counter,
+                    value: 1.0,
+                    labels: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("partial write must not fail and trigger duplicate logs");
+    assert_eq!(report.stored_logs, 1);
+    assert_eq!(report.stored_metrics, 0);
+    let posted = paths.lock().unwrap().clone();
+    assert_eq!(posted.iter().filter(|p| p.as_str() == "/v1/logs").count(), 1);
+    assert_eq!(
+        posted.iter().filter(|p| p.as_str() == "/v1/metrics").count(),
+        1
+    );
 }

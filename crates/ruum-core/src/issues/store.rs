@@ -672,6 +672,18 @@ pub trait IssueStore: Send + Sync {
         limit: i64,
     ) -> Result<Vec<(Option<NodeId>, IssueStatus, FullReportRow)>>;
 
+    /// Tries to take the cluster-wide report-sweep lock without waiting (backlog T-185).
+    /// Returns `Ok(None)` when another server replica already holds it.
+    async fn try_lock_report_sweep(&self) -> Result<Option<Box<dyn Send>>> {
+        Ok(Some(Box::new(())))
+    }
+
+    #[cfg(test)]
+    fn configure_test_admission_pool(&self, _connections: usize, _wait: std::time::Duration) {}
+
+    #[cfg(test)]
+    fn set_test_fail_error_groups(&self, _fail: bool) {}
+
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
 

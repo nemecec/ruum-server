@@ -15,6 +15,7 @@
 //! | Estonian mobile numbers without `+372`: 7 or 8 digits that start with 5, in two groups (`5123 4567`), or in any form after a word such as `tel` or `phone` | pseudonym |
 //! | Long hex runs (32 or more, with a digit and a letter) | hidden |
 //! | Long base64 runs (40 or more, with a digit, an upper and a lower case letter) | hidden |
+//! | IPv4 and IPv6 addresses (excluding Rust/C++ code paths like `Self::default`, `Vec::decode`, `Abc::face`) | hidden |
 //!
 //! A hidden match becomes [`REDACTED`] (`<hidden secret>`), a pseudonym match becomes
 //! `<person 8f3a91c2d4e5>` (the 12 hex characters of the pseudonym ID).
@@ -44,6 +45,8 @@
 use crate::privacy::HmacPseudonymizer;
 use crate::runtime::redact::REDACTED;
 use std::borrow::Cow;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -68,6 +71,7 @@ pub enum Pattern {
     Card,
     PersonalCode,
     Phone,
+    Ip,
     LongHex,
     LongBase64,
 }
@@ -297,6 +301,7 @@ fn scan(text: &str) -> Vec<Hit> {
     personal_codes(b, &mut all);
     phones(b, &mut all);
     estonian_mobiles(b, &mut all);
+    ips(text, &mut all);
     runs(b, &mut all);
     settle(
         all.into_iter()
@@ -1283,4 +1288,182 @@ fn runs(b: &[u8], out: &mut Vec<Match>) {
         }
         i = end.max(i + 1);
     }
+}
+
+/// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is a real IPv6 address
+/// rather than a Rust/C++ code path such as `Self::default`, `Vec::decode`, `Abc::face`,
+/// `std::fmt` or `Vec::new` (backlog T-176, T-180).
+pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
+    if cand.matches(':').count() < 2 || !cand.bytes().any(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if Ipv6Addr::from_str(cand).is_err() {
+        return false;
+    }
+    let groups: Vec<&str> = cand.split([':', '.']).filter(|g| !g.is_empty()).collect();
+    let has_digit = cand.bytes().any(|b| b.is_ascii_digit());
+    let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
+    let prev_alnum = prev.is_some_and(|c| c.is_ascii_alphanumeric());
+    let next_alnum = next.is_some_and(|c| c.is_ascii_alphanumeric());
+    let touched_both = prev_alnum && next_alnum;
+    let touched_either = prev_alnum || next_alnum;
+
+    if lettered && touched_both {
+        // Letters/digits touch both sides (`Self::default` -> `f::defa`, `Vec::decode` -> `ec::dec`):
+        // require at least 3 groups, or at least 2 groups with a 4-char group containing a digit.
+        let has_four_with_digit = groups
+            .iter()
+            .any(|g| g.len() == 4 && g.bytes().any(|b| b.is_ascii_digit()));
+        if !(groups.len() >= 3 || (groups.len() >= 2 && has_four_with_digit)) {
+            return false;
+        }
+    } else if lettered && touched_either {
+        // Touched on one side (`x2001:db8::1`, `id7fe80::1:2`, vs `Code::dead`):
+        // require at least 3 groups, or at least 2 groups with a digit and a group of >= 3 chars.
+        let has_three_plus = groups.iter().any(|g| g.len() >= 3);
+        if !(groups.len() >= 3 || (groups.len() >= 2 && has_digit && has_three_plus)) {
+            return false;
+        }
+    } else if !has_digit && groups.len() <= 2 && cand.matches(':').count() == 2 {
+        // Untouched `X::Y` with hex letters only and no digits (`Abc::face`, `Dead::beef`):
+        // accept only uniform-case 4-hex-digit pairs (e.g. `fdab::cafe`), never identifier paths.
+        let all_four = groups.len() == 2 && groups.iter().all(|g| g.len() == 4);
+        let uniform_case = cand.bytes().all(|b| !b.is_ascii_uppercase())
+            || cand.bytes().all(|b| !b.is_ascii_lowercase());
+        if !(all_four && uniform_case) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first
+/// matching candidate in each run. Linear in `raw`: runs without the required delimiter count
+/// are skipped immediately, and each qualifying run tries a bounded number of slices.
+fn scan_ip_runs(
+    raw: &str,
+    in_run: impl Fn(char) -> bool,
+    min_delim: (u8, usize),
+    is_ip: impl Fn(&str, Option<char>, Option<char>) -> bool,
+    mut on_match: impl FnMut(usize, usize),
+) {
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !in_run(c) {
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        while let Some(&(j, d)) = chars.peek() {
+            if !in_run(d) {
+                break;
+            }
+            end = j + d.len_utf8();
+            chars.next();
+        }
+        let run = &raw[i..end];
+        if run.as_bytes().iter().filter(|&&b| b == min_delim.0).count() < min_delim.1 {
+            continue;
+        }
+        let mut cands: Vec<(usize, usize)> = Vec::with_capacity(28);
+        let trims: [&[char]; 3] = [&[], &['.'], &[':', '.']];
+        for t in trims {
+            let lead = run.len() - run.trim_start_matches(t).len();
+            let len = run.trim_matches(t).len();
+            cands.push((lead, lead + len));
+        }
+        let (core_start, core_end) = cands[2];
+        let core = &run[core_start..core_end];
+        let first = core.find([':', '.']).unwrap_or(core.len());
+        let last = core.len() - core.rfind([':', '.']).map_or(0, |k| k + 1);
+        if first < core.len() {
+            for a in (first.saturating_sub(4)..first).filter(|&a| first - a <= 4) {
+                for b in (last.saturating_sub(4)..last).filter(|&b| last - b <= 4) {
+                    for (sa, sb) in [(a, 0), (0, b), (a, b)] {
+                        if sa > 0 || sb > 0 {
+                            cands.push((core_start + sa, core_end - sb));
+                        }
+                    }
+                }
+            }
+        }
+        for (start, stop) in cands {
+            if start >= stop {
+                continue;
+            }
+            let cand = &run[start..stop];
+            let prev = raw[..i + start].chars().next_back();
+            let next = raw[i + stop..].chars().next();
+            if is_ip(cand, prev, next) {
+                on_match(i + start, i + stop);
+                break;
+            }
+        }
+    }
+}
+
+/// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, while preserving
+/// code paths like `Self::default`, `Vec::decode` and `Abc::face` (backlog T-176, T-180).
+pub fn redact_ips(raw: &str) -> String {
+    let apply = |text: &str,
+                 in_run: fn(char) -> bool,
+                 min_delim: (u8, usize),
+                 is_ip: fn(&str, Option<char>, Option<char>) -> bool|
+     -> String {
+        let mut ranges = Vec::new();
+        scan_ip_runs(text, in_run, min_delim, is_ip, |s, e| ranges.push((s, e)));
+        if ranges.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for (s, e) in ranges {
+            out.push_str(&text[at..s]);
+            out.push_str("[redacted-ip]");
+            at = e;
+        }
+        out.push_str(&text[at..]);
+        out
+    };
+    let v6 = apply(
+        raw,
+        |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
+        (b':', 2),
+        is_ipv6_candidate,
+    );
+    apply(
+        &v6,
+        |c| c.is_ascii_digit() || c == '.',
+        (b'.', 3),
+        |cand, _, _| Ipv4Addr::from_str(cand).is_ok(),
+    )
+}
+
+/// Finds IPv4 and IPv6 addresses in `text` for the core free-text scrubber (backlog T-180).
+fn ips(text: &str, out: &mut Vec<Match>) {
+    scan_ip_runs(
+        text,
+        |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
+        (b':', 2),
+        is_ipv6_candidate,
+        |start, end| {
+            out.push(Match {
+                start,
+                end,
+                pattern: Pattern::Ip,
+            });
+        },
+    );
+    scan_ip_runs(
+        text,
+        |c| c.is_ascii_digit() || c == '.',
+        (b'.', 3),
+        |cand, _, _| Ipv4Addr::from_str(cand).is_ok(),
+        |start, end| {
+            out.push(Match {
+                start,
+                end,
+                pattern: Pattern::Ip,
+            });
+        },
+    );
 }

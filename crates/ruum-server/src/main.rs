@@ -370,7 +370,10 @@ async fn main() -> anyhow::Result<()> {
         sweep_pool.clone(),
         services.tenants.clone(),
         services.telemetry.raw_copies.clone(),
-        ruum_core::telemetry::retention::LogRetention::new(services.telemetry.store().clone()),
+        ruum_core::telemetry::retention::LogRetention::new(services.telemetry.store().clone())
+            .with_delete(config.telemetry.retention_delete)
+            .with_mimir_overrides(config.telemetry.mimir_overrides_file.clone())
+            .with_tempo_overrides(config.telemetry.tempo_overrides_file.clone()),
     ));
 
     // The sweeper deletes what has ended: unused OAuth clients, OAuth codes, idempotency keys

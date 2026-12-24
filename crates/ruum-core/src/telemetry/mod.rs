@@ -288,6 +288,48 @@ pub trait FieldClassSource: Send + Sync {
 #[async_trait]
 pub trait SecretSource: Send + Sync {
     async fn secrets(&self, identity: &SourceIdentity) -> Result<Vec<SecretValue>>;
+
+    /// The compiled secret matcher for backend telemetry of `identity` (backlog T-178).
+    /// Caching implementations reuse one [`Arc<secrets::SecretMatcher>`] while the secrets are
+    /// unchanged.
+    async fn matcher(&self, identity: &SourceIdentity) -> Result<Arc<secrets::SecretMatcher>> {
+        let values = self.secrets(identity).await?;
+        Ok(Arc::new(secrets::SecretMatcher::new(
+            values.iter().map(|s| s.expose()),
+        )))
+    }
+
+    /// The compiled secret matcher for browser telemetry of `identity` (backlog T-175, T-178).
+    async fn browser_matcher(
+        &self,
+        identity: &SourceIdentity,
+    ) -> Result<Arc<secrets::SecretMatcher>> {
+        let values = self.secrets(identity).await?;
+        Ok(Arc::new(secrets::SecretMatcher::for_browser(
+            values.iter().map(|s| s.expose()),
+        )))
+    }
+}
+
+/// A [`SecretSource`] that directly yields a pre-compiled matcher (backlog T-178).
+pub(crate) struct CompiledSecretSource(pub(crate) Arc<secrets::SecretMatcher>);
+
+#[async_trait]
+impl SecretSource for CompiledSecretSource {
+    async fn secrets(&self, _identity: &SourceIdentity) -> Result<Vec<SecretValue>> {
+        Ok(Vec::new())
+    }
+
+    async fn matcher(&self, _identity: &SourceIdentity) -> Result<Arc<secrets::SecretMatcher>> {
+        Ok(self.0.clone())
+    }
+
+    async fn browser_matcher(
+        &self,
+        _identity: &SourceIdentity,
+    ) -> Result<Arc<secrets::SecretMatcher>> {
+        Ok(self.0.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------- input records
@@ -958,9 +1000,39 @@ pub trait TelemetryIngest: Send + Sync {
     }
 }
 
+/// Records dropped by a store's size limits (Loki `MAX_LOG_LINE`, Mimir `MAX_LABEL_VALUE`)
+/// before metering and writing (backlog P-98).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteSkipped {
+    pub logs: u64,
+    pub metrics: u64,
+    pub raw_copies_stripped: u64,
+}
+
+/// Counts of telemetry records older than a retention cutoff, per signal (backlog T-323, T-512).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RetentionCounts {
+    pub logs: u64,
+    pub metrics: u64,
+    pub spans: u64,
+}
+
+impl RetentionCounts {
+    pub fn total(self) -> u64 {
+        self.logs + self.metrics + self.spans
+    }
+}
+
 /// The telemetry store: one storage tenant per Ruum tenant.
 #[async_trait]
 pub trait TelemetryStore: Send + Sync {
+    /// Drops records that exceed this store's size limits (Loki `MAX_LOG_LINE`, Mimir
+    /// `MAX_LABEL_VALUE`) before metering and writing, so skipped records are neither counted
+    /// as stored nor metered (backlog P-98). The default drops nothing (memory store).
+    fn filter_for_store(&self, _batch: &mut ClassifiedBatch) -> WriteSkipped {
+        WriteSkipped::default()
+    }
+
     /// Writes classified records into the storage tenant of `identity.tenant`. The storage
     /// tenant comes only from the identity.
     async fn write(&self, identity: &SourceIdentity, batch: ClassifiedBatch) -> Result<()>;
@@ -990,6 +1062,28 @@ pub trait TelemetryStore: Send + Sync {
     /// T-323, [`retention`]). A store may take minutes to leave them out of its answers and longer
     /// to delete them from its files; the day between two sweeps covers both.
     async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()>;
+
+    /// Counts records of `tenant` older than `before` without deleting any (dry run; backlog
+    /// T-323, T-512).
+    async fn count_expired(
+        &self,
+        _tenant: TenantId,
+        _before: OffsetDateTime,
+    ) -> Result<RetentionCounts> {
+        Ok(RetentionCounts::default())
+    }
+
+    /// Deletes records of `tenant` older than `before` across all signals the store deletes
+    /// directly (logs, metrics, spans in memory; logs in Loki; Mimir and Tempo use per-tenant
+    /// override files). Returns the counts deleted when the store knows them.
+    async fn expire_telemetry(
+        &self,
+        tenant: TenantId,
+        before: OffsetDateTime,
+    ) -> Result<RetentionCounts> {
+        self.expire_logs(tenant, before).await?;
+        Ok(RetentionCounts::default())
+    }
 }
 
 // ---------------------------------------------------------------------------- keys
@@ -1159,8 +1253,7 @@ impl PipelineIngest {
         let classes = self.classes.classes(identity.tenant, identity.app).await?;
         let tenant_key = self.keys.tenant_key(identity.tenant).await?;
         let pseudonymizer = HmacPseudonymizer::new(source_telemetry_key(&tenant_key, identity));
-        let secret_values = self.secrets.secrets(identity).await?;
-        let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
+        let matcher = self.secrets.matcher(identity).await?;
         let subject = visit.as_ref().map(|(_, v, _)| v.subject());
         let visit = visit.filter(|(_, _, days)| *days > 0);
         let mut captured = raw_copy::CapturedBatch::default();
@@ -1181,47 +1274,194 @@ impl PipelineIngest {
             }
             None => Vec::new(),
         };
+        let store_skipped = self.store.filter_for_store(&mut out);
+        apply_store_skipped(&mut report, store_skipped);
         if !out.is_empty() {
+            self.meter_and_write(
+                identity,
+                &target,
+                out,
+                &mut report,
+                &matcher,
+                &pseudonymizer,
+                errors::Visitor::Workload(subject),
+            )
+            .await?;
+        }
+        Ok((report, records))
+    }
+
+    /// Meters and writes `out` to `self.store`. For single-signal batches (the OTLP endpoints
+    /// and single-signal browser batches), writes in one call. For multi-signal batches (e.g.
+    /// browser errors + Web Vitals), splits the write per signal so a failure in a later store
+    /// (such as Mimir) does not cause the sender to retry and duplicate already-stored logs
+    /// (backlog P-98). Reserves and prepares monitoring before metering so a refused batch is
+    /// never charged (backlog T-202), while metering still runs before storage.
+    #[allow(clippy::too_many_arguments)]
+    async fn meter_and_write(
+        &self,
+        identity: &SourceIdentity,
+        target: &SourceIdentity,
+        mut out: ClassifiedBatch,
+        report: &mut IngestReport,
+        matcher: &secrets::SecretMatcher,
+        pseudonymizer: &HmacPseudonymizer,
+        visitor: errors::Visitor<'_>,
+    ) -> Result<()> {
+        let signal_count = usize::from(!out.logs.is_empty())
+            + usize::from(!out.metrics.is_empty())
+            + usize::from(!out.spans.is_empty());
+        if signal_count <= 1 {
             let bytes = out.byte_size();
-            report.bytes = bytes as u64;
-            // Meter first: when metering fails, nothing is stored (no stored telemetry without
-            // usage) and no error reaches an issue. A store failure after this charges bytes
-            // that were not stored; that is the safe side for budgets and hard caps (design
-            // 21.5). The monitoring attributes added below are not charged.
-            self.usage
-                .record(UsageEvent {
-                    tenant: identity.tenant,
-                    app: identity.app,
-                    deployment: None,
-                    charged: Charged::App,
-                    meter: Meter::TelemetryBytes,
-                    quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
-                    at: crate::now(),
-                })
-                .await?;
             if let Some(s) = &self.services {
                 let monitor = &s.telemetry.monitor;
-                // Queue space first, so a busy queue leaves no issue write behind.
                 let reserved = monitor.reserve(s, identity, &out.logs).await?;
+                let counts = monitor
+                    .prepare(s, identity, &mut out.logs, matcher, pseudonymizer, visitor)
+                    .await?;
+                report.bytes = bytes as u64;
+                self.record_usage(identity, bytes).await?;
+                monitor
+                    .write(self.store.as_ref(), target, out, counts, reserved)
+                    .await?;
+            } else {
+                report.bytes = bytes as u64;
+                self.record_usage(identity, bytes).await?;
+                self.store.write(target, out).await?;
+            }
+            return Ok(());
+        }
+
+        // Mixed-signal batch: prepare logs (if any) before metering anything, then write each
+        // non-empty signal independently. If at least one signal succeeds and another fails,
+        // subtract the failed signal from the report rather than failing the whole batch and
+        // causing the sender to duplicate already-stored signals (backlog P-98).
+        let logs = std::mem::take(&mut out.logs);
+        let metrics = std::mem::take(&mut out.metrics);
+        let spans = std::mem::take(&mut out.spans);
+        let mut succeeded = 0usize;
+        let mut first_err: Option<crate::Error> = None;
+
+        if !logs.is_empty() {
+            let mut logs_batch = ClassifiedBatch {
+                logs,
+                metrics: Vec::new(),
+                spans: Vec::new(),
+            };
+            let bytes = logs_batch.byte_size();
+            let log_count = logs_batch.logs.len() as u64;
+            let write_res = if let Some(s) = &self.services {
+                let monitor = &s.telemetry.monitor;
+                let reserved = monitor.reserve(s, identity, &logs_batch.logs).await?;
                 let counts = monitor
                     .prepare(
                         s,
                         identity,
-                        &mut out.logs,
-                        &matcher,
-                        &pseudonymizer,
-                        errors::Visitor::Workload(subject),
+                        &mut logs_batch.logs,
+                        matcher,
+                        pseudonymizer,
+                        visitor,
                     )
                     .await?;
+                self.record_usage(identity, bytes).await?;
                 monitor
-                    .write(self.store.as_ref(), &target, out, counts, reserved)
-                    .await?;
+                    .write(self.store.as_ref(), target, logs_batch, counts, reserved)
+                    .await
             } else {
-                self.store.write(&target, out).await?;
+                self.record_usage(identity, bytes).await?;
+                self.store.write(target, logs_batch).await
+            };
+            match write_res {
+                Ok(()) => {
+                    report.bytes += bytes as u64;
+                    succeeded += 1;
+                }
+                Err(e) => {
+                    report.stored_logs = report.stored_logs.saturating_sub(log_count);
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        Ok((report, records))
+        if !metrics.is_empty() {
+            let metrics_batch = ClassifiedBatch {
+                logs: Vec::new(),
+                metrics,
+                spans: Vec::new(),
+            };
+            let bytes = metrics_batch.byte_size();
+            let metric_count = metrics_batch.metrics.len() as u64;
+            self.record_usage(identity, bytes).await?;
+            match self.store.write(target, metrics_batch).await {
+                Ok(()) => {
+                    report.bytes += bytes as u64;
+                    succeeded += 1;
+                }
+                Err(e) => {
+                    report.stored_metrics = report.stored_metrics.saturating_sub(metric_count);
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if !spans.is_empty() {
+            let spans_batch = ClassifiedBatch {
+                logs: Vec::new(),
+                metrics: Vec::new(),
+                spans,
+            };
+            let bytes = spans_batch.byte_size();
+            let span_count = spans_batch.spans.len() as u64;
+            self.record_usage(identity, bytes).await?;
+            match self.store.write(target, spans_batch).await {
+                Ok(()) => {
+                    report.bytes += bytes as u64;
+                    succeeded += 1;
+                }
+                Err(e) => {
+                    report.stored_spans = report.stored_spans.saturating_sub(span_count);
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            if succeeded == 0 {
+                return Err(err);
+            }
+            tracing::warn!(
+                tenant = %identity.tenant,
+                app = %identity.app,
+                succeeded_signals = succeeded,
+                error = %err,
+                "telemetry store: partial multi-signal write; failed signal was dropped to avoid duplicating stored signals"
+            );
+        }
+        Ok(())
     }
+
+    async fn record_usage(&self, identity: &SourceIdentity, bytes: usize) -> Result<()> {
+        self.usage
+            .record(UsageEvent {
+                tenant: identity.tenant,
+                app: identity.app,
+                deployment: None,
+                charged: Charged::App,
+                meter: Meter::TelemetryBytes,
+                quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
+                at: crate::now(),
+            })
+            .await
+    }
+}
+
+fn apply_store_skipped(report: &mut IngestReport, skipped: WriteSkipped) {
+    if skipped.logs > 0 {
+        report.stored_logs = report.stored_logs.saturating_sub(skipped.logs);
+        *report.dropped.entry(DropReason::ValueTooLong).or_default() += skipped.logs;
+    }
+    if skipped.metrics > 0 {
+        report.stored_metrics = report.stored_metrics.saturating_sub(skipped.metrics);
+        *report.dropped.entry(DropReason::ValueTooLong).or_default() += skipped.metrics;
+    }
+    report.raw_copies_skipped += skipped.raw_copies_stripped;
 }
 
 // ---------------------------------------------------------------------------- browser ingest (G-2)
@@ -1314,8 +1554,7 @@ impl PipelineIngest {
         let classes = self.classes.classes(identity.tenant, identity.app).await?;
         let tenant_key = self.keys.tenant_key(identity.tenant).await?;
         let pseudonymizer = HmacPseudonymizer::new(source_telemetry_key(&tenant_key, identity));
-        let secret_values = self.secrets.secrets(identity).await?;
-        let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
+        let matcher = self.secrets.browser_matcher(identity).await?;
 
         // The raw copy: a verified visit of this source and an app that keeps the copy.
         let raw = match (visit, &self.visit_keys) {
@@ -1475,40 +1714,19 @@ impl PipelineIngest {
             None => Vec::new(),
         };
 
+        let store_skipped = self.store.filter_for_store(&mut out);
+        apply_store_skipped(&mut report, store_skipped);
         if !out.is_empty() {
-            let bytes = out.byte_size();
-            report.bytes = bytes as u64;
-            // Charged to the app, never a visitor (decision 0006-18, card G-2).
-            self.usage
-                .record(UsageEvent {
-                    tenant: identity.tenant,
-                    app: identity.app,
-                    deployment: None,
-                    charged: Charged::App,
-                    meter: Meter::TelemetryBytes,
-                    quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
-                    at: crate::now(),
-                })
-                .await?;
-            if let Some(s) = &self.services {
-                let monitor = &s.telemetry.monitor;
-                let reserved = monitor.reserve(s, identity, &out.logs).await?;
-                let counts = monitor
-                    .prepare(
-                        s,
-                        identity,
-                        &mut out.logs,
-                        &matcher,
-                        &pseudonymizer,
-                        errors::Visitor::Browser(meta),
-                    )
-                    .await?;
-                monitor
-                    .write(self.store.as_ref(), &target, out, counts, reserved)
-                    .await?;
-            } else {
-                self.store.write(&target, out).await?;
-            }
+            self.meter_and_write(
+                identity,
+                &target,
+                out,
+                &mut report,
+                &matcher,
+                &pseudonymizer,
+                errors::Visitor::Browser(meta),
+            )
+            .await?;
         }
         Ok((report, records))
     }

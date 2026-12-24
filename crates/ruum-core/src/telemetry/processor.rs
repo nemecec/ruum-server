@@ -33,30 +33,88 @@ use std::time::{Duration, Instant};
 /// values and the workload token) of the running instances of an identity.
 pub type SecretLookup = Arc<dyn Fn(&SourceIdentity) -> Vec<SecretValue> + Send + Sync>;
 
+/// The most apps whose compiled backend [`secrets::SecretMatcher`] are cached at once
+/// (backlog T-178).
+const MATCHER_CACHE_APPS: usize = 1024;
+
+type MatcherCache = HashMap<(TenantId, NodeId), ([u8; 32], Arc<secrets::SecretMatcher>)>;
+
 /// [`SecretSource`] over the values that the driver holds for the running workloads. The values
-/// stay in memory; the type has no `Debug` and logs nothing.
+/// stay in memory; the type has no `Debug` and logs nothing. Caches the compiled Aho-Corasick
+/// [`secrets::SecretMatcher`] per `(tenant, app)` keyed by a BLAKE3 digest of the sorted secret
+/// values (backlog T-178).
 pub struct WorkloadSecretSource {
     lookup: SecretLookup,
+    cache: std::sync::Mutex<MatcherCache>,
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl WorkloadSecretSource {
     pub fn new(lookup: SecretLookup) -> Self {
-        WorkloadSecretSource { lookup }
+        WorkloadSecretSource {
+            lookup,
+            cache: std::sync::Mutex::default(),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// A source without values (no driver wired yet). The deny-list, the classes and the
     /// scrubber still run.
     pub fn empty() -> Self {
-        WorkloadSecretSource {
-            lookup: Arc::new(|_| Vec::new()),
-        }
+        WorkloadSecretSource::new(Arc::new(|_| Vec::new()))
     }
+
+    #[cfg(test)]
+    pub(crate) fn matcher_builds(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn secrets_digest(values: &[SecretValue]) -> [u8; 32] {
+    let mut refs: Vec<&str> = values.iter().map(|s| s.expose()).collect();
+    refs.sort_unstable();
+    refs.dedup();
+    let mut h = blake3::Hasher::new();
+    h.update(b"ruum.telemetry.secrets.v1");
+    for s in refs {
+        h.update(&(s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    }
+    *h.finalize().as_bytes()
 }
 
 #[async_trait]
 impl SecretSource for WorkloadSecretSource {
     async fn secrets(&self, identity: &SourceIdentity) -> Result<Vec<SecretValue>> {
         Ok((self.lookup)(identity))
+    }
+
+    async fn matcher(&self, identity: &SourceIdentity) -> Result<Arc<secrets::SecretMatcher>> {
+        let values = (self.lookup)(identity);
+        let digest = secrets_digest(&values);
+        let key = (identity.tenant, identity.app);
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_digest, matcher)) = cache.get(&key)
+                && *cached_digest == digest
+            {
+                return Ok(matcher.clone());
+            }
+        }
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let matcher = Arc::new(secrets::SecretMatcher::new(
+            values.iter().map(|s| s.expose()),
+        ));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(&key) && cache.len() >= MATCHER_CACHE_APPS {
+            cache.clear();
+        }
+        cache.insert(key, (digest, matcher.clone()));
+        Ok(matcher)
     }
 }
 

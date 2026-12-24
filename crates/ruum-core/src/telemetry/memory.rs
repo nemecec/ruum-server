@@ -145,6 +145,44 @@ impl TelemetryStore for MemoryTelemetryStore {
         Ok(())
     }
 
+    async fn count_expired(
+        &self,
+        tenant: TenantId,
+        before: OffsetDateTime,
+    ) -> Result<RetentionCounts> {
+        let tenants = self.tenants.lock().expect("telemetry store lock");
+        let Some(st) = tenants.get(&tenant) else {
+            return Ok(RetentionCounts::default());
+        };
+        Ok(RetentionCounts {
+            logs: st.logs.iter().filter(|r| r.time < before).count() as u64,
+            metrics: st.metrics.iter().filter(|r| r.time < before).count() as u64,
+            spans: st.spans.iter().filter(|r| r.start < before).count() as u64,
+        })
+    }
+
+    async fn expire_telemetry(
+        &self,
+        tenant: TenantId,
+        before: OffsetDateTime,
+    ) -> Result<RetentionCounts> {
+        let mut tenants = self.tenants.lock().expect("telemetry store lock");
+        let Some(st) = tenants.get_mut(&tenant) else {
+            return Ok(RetentionCounts::default());
+        };
+        let logs_before = st.logs.len();
+        let metrics_before = st.metrics.len();
+        let spans_before = st.spans.len();
+        st.logs.retain(|r| r.time >= before);
+        st.metrics.retain(|r| r.time >= before);
+        st.spans.retain(|r| r.start >= before);
+        Ok(RetentionCounts {
+            logs: (logs_before - st.logs.len()) as u64,
+            metrics: (metrics_before - st.metrics.len()) as u64,
+            spans: (spans_before - st.spans.len()) as u64,
+        })
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let tenants = self.tenants.lock().expect("telemetry store lock");
         let Some(st) = tenants.get(&tenant) else {

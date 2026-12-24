@@ -1005,12 +1005,13 @@ pub mod gateway {
                 trace_id: ev.trace_id,
             });
         }
-        // The app's secret values: an app's API may echo one into an error that the browser
-        // records; the pipeline redacts them (Kimi review of G-2, finding 1).
-        let secrets = match s
+        // The app's secret values and compiled matcher (cached per revision, backlog T-177, T-178):
+        // an app's API may echo a secret into an error that the browser records; the pipeline
+        // redacts them (Kimi review of G-2, finding 1).
+        let (secrets, matcher) = match s
             .services
             .apps
-            .secret_values_for_redaction(req.tenant_id, req.app_id)
+            .secret_redaction_for_browser(req.tenant_id, req.app_id)
             .await
         {
             Ok(v) => v,
@@ -1022,13 +1023,13 @@ pub mod gateway {
         match s
             .services
             .telemetry
-            .ingest_browser_visit(
+            .ingest_browser_visit_with_matcher(
                 &s.services,
                 &proof,
                 &identity,
                 &meta,
                 input,
-                secrets,
+                matcher,
                 raw_visit.as_ref(),
             )
             .await
