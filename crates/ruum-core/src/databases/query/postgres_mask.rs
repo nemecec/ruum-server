@@ -2035,6 +2035,18 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
                     || k.ends_with("_USER")
             })
     };
+    // A value that starts after a name: the name is a part of a call (`document cast(...)`).
+    let starts = |t: &T| {
+        t.kw().is_some_and(|k| {
+            [
+                "ARRAY", "CASE", "CAST", "EXISTS", "FALSE", "INTERVAL", "NULL", "ROW", "TRUE",
+                "USER",
+            ]
+            .contains(&k)
+                || k.starts_with("CURRENT_")
+                || k.ends_with("_USER")
+        })
+    };
     // Words that are often the name of a column.
     let common = [
         "EXCLUDE",
@@ -2054,6 +2066,9 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
         || other_name(before(1))
         || other_name(ts.get(i + 1))
         || before(1).is_some_and(value)
+        || ts.get(i + 1).is_some_and(starts)
+        || (["XMLPARSE", "XMLSERIALIZE"].iter().any(|k| after(2, k))
+            && (is("CONTENT") || is("DOCUMENT")))
         || ts.get(i + 1) == Some(&T::Arg)
         || after(1, "INTERVAL")
         || after(1, "IS")
@@ -2727,6 +2742,8 @@ mod tests {
             "glob",
             "value",
             "key",
+            "document",
+            "content",
         ] {
             odd.add("odd", c, DataClass::Normal);
         }
@@ -2760,6 +2777,8 @@ mod tests {
             "('a') glob cast('a' as text)",
             "null glob cast('a' as text) is null",
             "json_object(('a') value -1) is not null",
+            "xmlparse(document cast('<x/>' as text)) is not null",
+            "xmlparse(content cast('<x/>' as text)) is not null",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
@@ -2780,6 +2799,8 @@ mod tests {
             "\"C\" similar to 'a'",
             "days at time zone 'utc' is null",
             "key = 'a'",
+            "content is null",
+            "lower(content) = 'a'",
             "lower(value) = 'a'",
             "not days is null",
         ] {
