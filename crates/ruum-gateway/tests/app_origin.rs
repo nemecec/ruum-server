@@ -702,19 +702,38 @@ async fn a_refused_callback_leaves_another_sign_in_alone() {
     let (new, nonce) = code_for(&w, &u, &host).await;
     let nonce = format!("__Host-ruum_auth={nonce}");
     let callback = "/.ruum/v1/auth/callback";
-    for target in [&old, callback, &format!("{callback}?code=x&state=y")] {
-        let r = w.gateway_get(&host, target, Some(&nonce)).await.unwrap();
+    let code = post_code(&w, &host, &new).await;
+    let cookies = format!("{code}; {nonce}");
+    for (target, cookies) in [
+        (old.as_str(), &cookies),
+        ("/.ruum/v1/auth/callback?code=x&state=y", &cookies),
+        (callback, &nonce),
+    ] {
+        let r = w.gateway_get(&host, target, Some(cookies)).await.unwrap();
         assert_eq!(r.status, 400, "{target}");
         assert!(!has_session(&r));
         assert_eq!(cookie_value(&r, "__Host-ruum_auth"), None, "{target}");
+        if target != callback {
+            assert_eq!(cookie_value(&r, "__Host-ruum_code"), None, "{target}");
+        }
     }
-    let r = w.gateway_get(&host, &new, Some(&nonce)).await.unwrap();
+    let r = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
     assert_eq!(r.status, 302, "{}", r.text());
     assert!(has_session(&r));
     // The nonce ends with its own sign-in, also when the code was used already.
     assert_eq!(cookie_value(&r, "__Host-ruum_auth").as_deref(), Some(""));
-    let again = w.gateway_get(&host, &new, Some(&nonce)).await.unwrap();
+    let again = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
     assert_eq!(again.status, 400);
+    assert_eq!(
+        cookie_value(&again, "__Host-ruum_code").as_deref(),
+        Some("")
+    );
     assert_eq!(
         cookie_value(&again, "__Host-ruum_auth").as_deref(),
         Some("")

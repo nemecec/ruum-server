@@ -290,17 +290,21 @@ async fn callback(
     uri: &axum::http::Uri,
     headers: &HeaderMap,
 ) -> Response {
+    let q = query(uri);
     // The nonce goes only with its own sign-in: one browser has one, so a callback of an older tab
-    // must not end the sign-in that runs in a newer one.
+    // must not end the sign-in that runs in a newer one. The code cookie goes when its code was
+    // used, not for a code in the address.
+    let code_of_cookie = !q.contains_key("code");
     let refuse = |own_nonce: bool| {
         let mut r = pages::sign_in_again(site.look(), SignInStop::Expired, language(headers));
         if own_nonce {
             add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
         }
-        add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
+        if code_of_cookie {
+            add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
+        }
         r
     };
-    let q = query(uri);
     let (code, state) = match (q.get("code"), gateway_cookie(headers, CODE_COOKIE)) {
         (Some(code), _) => (code.clone(), q.get("state").cloned().unwrap_or_default()),
         (None, Some(both)) => match both.split_once('.') {
