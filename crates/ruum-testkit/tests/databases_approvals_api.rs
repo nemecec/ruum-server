@@ -52,6 +52,10 @@ fn fixture_request(cx: &Ctx) -> String {
 }
 
 /// The IDs of the pending requests that `who` sees across the tenant.
+fn get_on(cx: &Ctx, database: &str, approval: &str) -> RequestSpec {
+    RequestSpec::get(db_path(database, &format!("/approvals/{approval}"))).tenant(cx.a().id)
+}
+
 async fn waiting(cx: &Ctx, who: Who) -> Result<Vec<String>, Fail> {
     let page = cx
         .ok(
@@ -842,6 +846,54 @@ fn cases() -> Vec<Case> {
                     grant["use_count"].as_u64().is_some_and(|n| n >= 2),
                     "expected use_count >= 2: {grant}"
                 );
+                Ok(())
+            }
+        ),
+        case!(
+            "a_disabled_agent_runs_nothing_with_its_approval",
+            [
+                "getDatabase",
+                "createDatabase",
+                "applyDatabaseMigration",
+                "queryDatabase",
+                "updateAgent",
+                "disableAgent",
+                "enableAgent",
+                "createDatabaseAccessGrant",
+                "decideDatabaseApproval",
+                "getDatabaseApproval",
+            ],
+            "card A2W: an approval holds only while the agent may call: a disabled agent gets 403 \
+             agent_disabled, the approval stays unused, and the rows stay",
+            |cx| {
+                let g = garden(&cx, "a2w disabled").await?;
+                set_scope(&cx, Who::Agent, Some(cx.a().projects), "manage").await?;
+                give_grant(&cx, &g.id, "write_live", Who::Agent).await?;
+                let sql = "delete from plants";
+                let asked = cx
+                    .ok(Who::Agent, write_sql(&cx, &g.id, sql), &[202])
+                    .await?;
+                let aid = approval_of(&asked)?;
+                let yes = decide_on(&cx, &g.id, &aid, "approve", None);
+                cx.ok(Who::Member, yes, &[200]).await?;
+                let run = json!({ "sql": sql, "mode": "write", "approval_id": aid });
+                let switch = |to: &str| {
+                    RequestSpec::post(format!("/v1/agents/{}/{to}", cx.p(Who::Agent).id))
+                        .tenant(cx.a().id)
+                };
+                cx.ok(Who::Member, switch("disable"), &[200]).await?;
+                let refused = cx
+                    .refused(
+                        Who::Agent,
+                        query_body(&cx, &g.id, run),
+                        403,
+                        &["agent_disabled"],
+                    )
+                    .await;
+                cx.ok(Who::Member, switch("enable"), &[200]).await?;
+                refused?;
+                let a = cx.ok(Who::Member, get_on(&cx, &g.id, &aid), &[200]).await?;
+                check!(a["status"] == "approved", "the approval was used: {a}");
                 Ok(())
             }
         ),
