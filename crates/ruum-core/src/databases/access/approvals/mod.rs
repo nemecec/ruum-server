@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use ruum_dbengine::{DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, ObjectName, Statement};
+use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ObjectName, Statement};
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -552,7 +552,9 @@ fn parse_planned(
             Statement::CreateTable(c) => {
                 let (schema, table) = schema_and_table(engine, &c.name);
                 for col in &c.columns {
-                    if c.if_not_exists && there(&schema, &table, &ident(engine, &col.name)) {
+                    if c.if_not_exists
+                        && there(&schema, &table, &rules::ident_text(engine, &col.name))
+                    {
                         continue;
                     }
                     push(
@@ -572,7 +574,11 @@ fn parse_planned(
                             if_not_exists: true,
                             column_def,
                             ..
-                        } if there(&schema, &table, &ident(engine, &column_def.name)) => {}
+                        } if there(
+                            &schema,
+                            &table,
+                            &rules::ident_text(engine, &column_def.name),
+                        ) => {}
                         AlterTableOperation::AddColumn { column_def, .. } => push(
                             &schema,
                             &table,
