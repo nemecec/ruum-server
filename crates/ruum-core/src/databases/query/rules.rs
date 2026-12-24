@@ -707,11 +707,11 @@ fn stored_length(engine: EngineKind, name: &str) -> &str {
 }
 
 /// An identifier as the engine stores it: Postgres cuts a long name and folds an unquoted one to
-/// lower case. The parser made one quote of a doubled one already.
+/// lower case (ASCII letters only). The parser made one quote of a doubled one already.
 fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
     let name = stored_length(engine, &i.value);
     if engine == EngineKind::Postgres && i.quote_style.is_none() {
-        name.to_lowercase()
+        name.to_ascii_lowercase()
     } else {
         name.to_string()
     }
@@ -3232,6 +3232,7 @@ mod tests {
         assert_eq!(names(PG, &long), ["a".repeat(63)]);
         let long = format!("drop table {}", "õ".repeat(40));
         assert_eq!(names(PG, &long), ["õ".repeat(31)]);
+        assert_eq!(names(PG, "delete from ÄB"), ["Äb"]);
         assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
         assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
         assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
