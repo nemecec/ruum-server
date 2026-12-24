@@ -240,12 +240,13 @@ isolation() {
     out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}")"
     check "sandbox@$n" "$out" "$eg" open
     for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
-    # This pod tries from its container's start (after the init container), where a sandbox runs its
-    # supervisor, which waits for the policies before it starts the app (iso_wait). The wait is
-    # not in this pod, so a path that is open only then stays a FAIL: what the wait must cover.
+    # This pod has no wait: it tries from its container's start (after the init container), where a
+    # sandbox runs its supervisor, which starts the app only once the policies hold. So a path that
+    # is open only then shows the known window that the wait covers, and is a WARNING, as for the
+    # build pod below. The proof is iso_wait, which stays strict (decision of run 46, P-266).
     v="$(iso_start "$out" "${closed[@]}" | tr '\n' ' ')"
     if [[ -n "$v" ]]; then
-      echo "FAIL sandbox@$n: refused paths were open in the container's first moment: $v"; fail=1
+      echo "WARNING sandbox@$n: refused paths were open in the container's first moment, before the policy agent knew the pod: $v(known; a sandbox starts no app until they are closed, see \"the wait of a sandbox\"; not in this probe's result)"
     fi
   done
 

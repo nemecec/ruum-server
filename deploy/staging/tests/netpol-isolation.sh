@@ -170,7 +170,12 @@ section start FAKE_START=10.20.1.1:6443
 has "WARNING build-pod: 1 refused paths were open in the pod's first moment" "a path open to a build only at its start is a warning (known, N-1)"
 has "fail=0 infra=0" "and no failure"
 section sbstart FAKE_SANDBOX_START=10.20.1.1:6443
-has "FAIL sandbox@n1: refused paths were open in the container's first moment: 10.20.1.1:6443" "a path open to a sandbox only at its start fails"
+has "WARNING sandbox@n1: refused paths were open in the container's first moment, before the policy agent knew the pod: 10.20.1.1:6443 " "a path open to a pod without the wait only at its start is a warning (decision of run 46)"
+has "PASS the wait of a sandbox@n1: " "and the strict proof is the wait of the supervisor"
+has "fail=0 infra=0" "and no failure"
+section sbstartnowait FAKE_SANDBOX_START=10.20.1.1:6443 FAKE_WAIT=
+has "FAIL the wait of a sandbox@n1" "with a supervisor that does not wait the same path fails the probe"
+has "fail=1" "by the row of the wait"
 echo "== netpol-isolation.sh: the wait of the sandboxes"
 section waits
 for n in n1 n2; do has "PASS the wait of a sandbox@$n: the network policies hold after 412 ms (before: " "the wait on $n is read from the log of the supervisor's own pod"; done
