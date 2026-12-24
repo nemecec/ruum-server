@@ -875,7 +875,8 @@ only names with `IF NOT EXISTS` is not in the list, and no decision changes its 
 `default` and `grants_roles` of a role, before and after), `runtime`, `source` (another folder),
 `egress` (the internet addresses that the server may reach) and `jobs_changed` (scheduled jobs).
 The approval is bound to them. A request that was made before the server knew these keys is stale,
-and the agent asks again.
+and the agent asks again. A server of the release before refuses the approval of a new request too
+(the bound manifest hash has a version), so a rollout never uses one by the old rules.
 
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`

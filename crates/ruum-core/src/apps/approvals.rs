@@ -6,8 +6,8 @@
 //!
 //! An agent's publish of a ready preview, or of an older live deployment (a rollback), answers
 //! `202` with a pending request ([`super::deployments`]). The row of `app_approvals` is bound to
-//! the deployment's archive hash, the hash of its parsed manifest (BLAKE3 of the canonical
-//! JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
+//! the deployment's archive hash, the hash of its parsed manifest (BLAKE3 of [`BOUND_VERSION`] and the
+//! canonical JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
 //! changes against the live deployment ([`AppService::requested`]). A second publish call of
 //! the same agent (and the same user it acts for) for the same deployment, while its request is
 //! pending and all of that still matches, returns that request; no second row is made. An app
@@ -282,6 +282,21 @@ pub struct Requested {
     pub changes: Value,
     pub bound_bindings: Value,
     pub manifest_hash: [u8; 32],
+}
+
+/// The version of what an approval is bound to, in its manifest hash. Give it a new number with every
+/// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
+/// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
+/// it by the old rules (Kimi r23). The agent asks again.
+const BOUND_VERSION: &[u8] = b"ruum approval 2\n";
+
+/// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
+/// canonical JSON.
+fn manifest_hash(manifest: &Value) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(BOUND_VERSION);
+    h.update(&super::deployments::canonical(manifest));
+    *h.finalize().as_bytes()
 }
 
 /// The parts of `changes` that say what the publish does. The counts of unconfirmed fields are
@@ -978,7 +993,7 @@ impl AppService {
         Ok(Requested {
             changes,
             bound_bindings,
-            manifest_hash: *blake3::hash(&super::deployments::canonical(&manifest)).as_bytes(),
+            manifest_hash: manifest_hash(&manifest),
         })
     }
 

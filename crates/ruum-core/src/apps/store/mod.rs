@@ -609,7 +609,7 @@ pub struct NewApproval {
     /// `AppApproval.changes` (names only).
     pub changes: Value,
     pub bound_archive_hash: [u8; 32],
-    /// BLAKE3 of the canonical JSON of the parsed manifest.
+    /// BLAKE3 of a version and the canonical JSON of the parsed manifest ([`crate::apps::approvals`]).
     pub bound_manifest_hash: [u8; 32],
     /// The binding targets resolved at preview time (none until card B-1).
     pub bound_bindings: Value,

@@ -2102,6 +2102,37 @@ fn powers_and_the_runtime_are_compared() {
     assert!(same_changes(&new, &new));
 }
 
+/// Kimi r23: a server of the release before compares the plain hash of the canonical JSON and fewer
+/// `changes`. The hash of today differs, so that server refuses the approval of a new request.
+#[tokio::test]
+async fn a_server_of_the_release_before_refuses_a_new_approval() {
+    let w = world().await;
+    let app = w.app("Rollout").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let a = w.row(app, id).await;
+    let store = w.s.apps.store();
+    let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
+    let d = d.unwrap();
+    let canonical = crate::apps::deployments::canonical(d.manifest.as_ref().unwrap());
+    let before = Requested {
+        changes: a.changes.clone(),
+        bound_bindings: a.bound_bindings.clone(),
+        manifest_hash: *blake3::hash(&canonical).as_bytes(),
+    };
+    let e = check_bound(&a, &d.archive.content_hash, &before).unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    let now = Requested {
+        manifest_hash: a.bound_manifest_hash,
+        ..before
+    };
+    check_bound(&a, &d.archive.content_hash, &now).unwrap();
+}
+
 /// Where the server may connect: no list is every address, an empty list is none, and a site
 /// without a server says nothing.
 #[test]
