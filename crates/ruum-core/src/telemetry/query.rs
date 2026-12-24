@@ -1490,8 +1490,9 @@ impl TelemetryService {
 
     /// A slot for one browser batch of `tenant` in this process, or `None` when
     /// [`MAX_BROWSER_INGESTS_IN_FLIGHT`] batches, or [`MAX_BROWSER_INGESTS_PER_TENANT`] of the
-    /// tenant, are already in work (the internal route then answers `503`). Each batch reads and opens the app's secrets and builds a matcher, so
-    /// the work of all apps together stays bounded (independent review of G-2, finding 6).
+    /// tenant, are already in work (the internal route then answers `503`). Each batch reads and
+    /// opens the app's secrets and builds a matcher, so the work of all apps together stays bounded
+    /// (independent review of G-2, finding 6).
     pub fn browser_slot(&self, tenant: TenantId) -> Option<BrowserSlot> {
         let mut tenants = self
             .browser_tenants

@@ -4,6 +4,6 @@
 # app's records (T-4 injection case, docs/STEP3.md "Telemetry and privacy").
 DESCRIPTION="searchAppLogs reads without the path's app"
 FILE="crates/ruum-core/src/telemetry/query.rs"
-PERL='s/signal: Some\(Signal::Logs\),\n(\s*)app: Some\(app\),/signal: Some(Signal::Logs),\n$1app: None,/; s/\.filter\(\|r\| r\.source\.tenant == ctx\.tenant && r\.source\.app == app\)/.filter(|r| r.source.tenant == ctx.tenant)/'
+PERL='s/signal: Some\(Signal::Logs\),\n(\s*)app: Some\(app\),/signal: Some(Signal::Logs),\n$1app: None,/; s/\.filter\(\|r\| r\.source\.tenant == ctx\.tenant && r\.source\.app == app && r\.time/.filter(|r| r.source.tenant == ctx.tenant \&\& r.time/'
 TESTS="-p ruum-testkit --test apps_telemetry"
 PLACEHOLDER=0
