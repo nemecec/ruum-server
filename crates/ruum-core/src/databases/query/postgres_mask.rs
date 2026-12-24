@@ -1850,6 +1850,87 @@ fn destructive_reasons(
     out
 }
 
+/// Whether the name at `i` of a condition is a word of the grammar, a type or a field, although a
+/// column can have the same name (`where true` in a database with a column `"true"`). An unquoted
+/// column with such a name is not seen as one, so the statement asks a person.
+fn is_grammar(ts: &[T], i: usize) -> bool {
+    const WORDS: &[&str] = &[
+        "ALL",
+        "AND",
+        "ANY",
+        "ARRAY",
+        "AS",
+        "AT",
+        "BETWEEN",
+        "CASE",
+        "CAST",
+        "COLLATE",
+        "CURRENT_CATALOG",
+        "CURRENT_DATE",
+        "CURRENT_ROLE",
+        "CURRENT_SCHEMA",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_USER",
+        "DISTINCT",
+        "ELSE",
+        "END",
+        "ESCAPE",
+        "EXISTS",
+        "FALSE",
+        "FROM",
+        "ILIKE",
+        "IN",
+        "INTERVAL",
+        "IS",
+        "ISNULL",
+        "LIKE",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        "NOT",
+        "NOTNULL",
+        "NULL",
+        "OPERATOR",
+        "OR",
+        "ROW",
+        "SELECT",
+        "SESSION_USER",
+        "SIMILAR",
+        "SOME",
+        "SYMMETRIC",
+        "THEN",
+        "TO",
+        "TRUE",
+        "UNKNOWN",
+        "USER",
+        "WHEN",
+    ];
+    let word = |t: &T| t.kw().is_some_and(|k| WORDS.contains(&k));
+    // `at time zone x`, `extract(year from x)`, `collate "C"`.
+    let before = |n: usize| i.checked_sub(n).map(|p| &ts[p]);
+    let after = |n: usize, k: &str| before(n).is_some_and(|t| t.is_kw(k));
+    if word(&ts[i])
+        || after(1, "AT")
+        || (after(2, "AT") && ts[i].is_kw("ZONE"))
+        || after(1, "COLLATE")
+        || (after(2, "EXTRACT") && before(1) == Some(&T::LParen))
+    {
+        return true;
+    }
+    // A type, also of more words: `true::double precision`, `cast(x as "t")`.
+    let mut j = i;
+    while let Some(p) = j.checked_sub(1) {
+        match &ts[p] {
+            T::DoubleColon => return true,
+            t if t.is_kw("AS") => return true,
+            t if t.is_name() && !word(t) => j = p,
+            T::Period => j = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
 /// an `OR` that names no known column (`true`, `1 = 1`, `$1`, `cast(true as boolean)`), or that
 /// compares one column with itself and nothing else (`id = id`, `id is not distinct from id`).
@@ -1880,7 +1961,9 @@ fn takes_every_row(ts: &[T], is_column: &dyn Fn(&T) -> bool) -> bool {
     let columns: Vec<usize> = (0..ts.len())
         .filter(|&i| {
             let next = ts.get(i + 1);
-            is_column(&ts[i]) && next != Some(&T::LParen) && next != Some(&T::Period)
+            is_column(&ts[i])
+                && !matches!(next, Some(T::LParen | T::Period | T::Lit))
+                && !is_grammar(ts, i)
         })
         .collect();
     if columns.is_empty() {
@@ -2421,6 +2504,45 @@ mod tests {
             "exists (select 1 from people where people.id = orders.id)",
         ] {
             assert!(!d(&format!("delete from orders where {some}")), "{some}");
+        }
+        // A column with the name of a word or a type does not make these a condition.
+        let mut odd = map();
+        for c in [
+            "true",
+            "boolean",
+            "precision",
+            "year",
+            "zone",
+            "C",
+            "between",
+        ] {
+            odd.add("odd", c, DataClass::Normal);
+        }
+        for all in [
+            "true",
+            "true::boolean",
+            "cast(true as boolean)",
+            "1::double precision = 1",
+            "boolean 'true'",
+            "extract(year from now()) > 0",
+            "now() at time zone 'utc' is not null",
+            "'a' collate \"C\" = 'a'",
+            "2 between 1 and 3",
+        ] {
+            let f = Footprint::of(
+                EngineKind::Postgres,
+                &format!("delete from odd where {all}"),
+                &odd,
+            );
+            assert!(f.destructive(), "{all}");
+        }
+        for some in ["\"true\"", "year = 2020", "id::text = 'a'", "boolean"] {
+            let f = Footprint::of(
+                EngineKind::Postgres,
+                &format!("delete from odd where {some}"),
+                &odd,
+            );
+            assert!(!f.destructive(), "{some}");
         }
         assert!(!d("delete from orders where id = 1"));
         assert!(!d("update orders set amount = 0 where id = 1"));
