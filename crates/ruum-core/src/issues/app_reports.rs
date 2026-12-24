@@ -358,6 +358,10 @@ pub async fn preview(
 ) -> Result<ReportPreviewWire> {
     let records = visit_records(s, v, reporter).await?;
     let raw_copy = reporter.signed_in() && keeps_raw_copy(s, v).await?;
+    let readable = match raw_copy {
+        true => Some(s.telemetry.raw_copies.readable(v.tenant_id).await?),
+        false => None,
+    };
     let mut out = ReportPreviewWire {
         raw_copy,
         ..Default::default()
@@ -370,13 +374,14 @@ pub async fn preview(
         // Every value of a name: a record can have two fields of one name.
         let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut shown = None;
-        if raw_copy && let Some(id) = &r.raw {
+        if let (Some(readable), Some(id)) = (&readable, &r.raw) {
             // The reporter's own values: the day key is bound to the reporter's subject, so a
             // copy of anybody else never opens. A copy that is gone shows `null`.
             if let Ok(opened) = s
                 .telemetry
                 .raw_copies
-                .reveal_into_issue(
+                .reveal_readable(
+                    readable,
                     v.tenant_id,
                     v.app_id,
                     &reporter.subject,
