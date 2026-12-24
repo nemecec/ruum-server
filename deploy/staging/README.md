@@ -1980,14 +1980,14 @@ would change all three nodes at the same time, so first do one node after the ot
    deploy/staging/tool.sh bash deploy/staging/ops/image-gc-check.sh
    ```
 
-   It does not log in at the cluster registry. So pull the app image that it names (`for the pull test of the hand
-   steps: ...`) on stg-3. The answer must be the image, without an error:
+2. Prove that stg-3 can log in at the cluster registry (the check of step 1 does not log in): pull the app image that step
+   1 names (`for the pull test of the hand steps: ...`). It must end without an error:
 
    ```sh
    deploy/staging/tool.sh talosctl -n 10.20.1.13 image pull --namespace cri <the image>
    ```
 
-2. Look at the change on stg-3 without applying it, then apply it for a trial of 10 minutes. Talos takes a trial back by
+   Then look at the change on stg-3 without applying it, then apply it for a trial of 10 minutes. Talos takes a trial back by
    itself when the time is over:
 
    ```sh
