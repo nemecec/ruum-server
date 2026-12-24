@@ -859,6 +859,11 @@
       "tone": "calm",
       "maxLength": 90
     },
+    "apps.changes.hiddenChars": {
+      "description": "App page: publish dialog and agent publish request. Warning: a name of an agent, person, app, or from app.yaml has invisible characters.",
+      "tone": "calm",
+      "maxLength": 180
+    },
     "apps.changes.job.changed": {
       "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml changes when a scheduled job runs or what it calls. {job} is its name, {path} a path of the app such as /tasks/clean, {schedule} a cron expression such as 0 3 * * *. {seconds} is the time limit of one run.",
       "tone": "calm",
@@ -878,6 +883,56 @@
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). When nothing but the code changes.",
       "tone": "calm",
       "maxLength": 90
+    },
+    "apps.changes.offeredApi.audience": {
+      "description": "App page: publish dialog and agent publish request. One audience entry of an external API declared in app.yaml.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.changes.offeredApi.events": {
+      "description": "App page: publish dialog and agent publish request. Suffix on an offered API line {text} when the API sends events (AsyncAPI) and takes no HTTP requests.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "apps.changes.offeredApi.external.changed": {
+      "description": "App page: publish dialog and agent publish request. app.yaml changes an external API {api} offered to {audience} with {scopes}.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.changes.offeredApi.external.new": {
+      "description": "App page: publish dialog and agent publish request. app.yaml offers a new external API {api} to {audience} with {scopes}.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.changes.offeredApi.granter": {
+      "description": "App page: publish dialog and agent publish request. Suffix on an offered API line when app.yaml names a role {role} in granted_by.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.changes.offeredApi.internal.changed": {
+      "description": "App page: publish dialog and agent publish request. app.yaml changes an internal API {api} with {scopes}.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.changes.offeredApi.internal.new": {
+      "description": "App page: publish dialog and agent publish request. app.yaml offers a new internal API {api} with {scopes}.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.changes.offeredApi.noAudience": {
+      "description": "App page: publish dialog and agent publish request. Audience placeholder when an external API has an empty audience list.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.changes.offeredApi.previews": {
+      "description": "App page: publish dialog and agent publish request. Suffix on an offered API line {text}: the scopes that previews of other apps may use (preview_scopes of app.yaml).",
+      "tone": "calm",
+      "maxLength": 220
+    },
+    "apps.changes.offeredApi.removed": {
+      "description": "App page: publish dialog and agent publish request. app.yaml no longer offers the API {api}.",
+      "tone": "calm",
+      "maxLength": 60
     },
     "apps.changes.role.defaultOff": {
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml stops making {role} the default role.",
@@ -953,6 +1008,11 @@
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). When the app.yaml of the deployment is not read yet; the Publish button stays off.",
       "tone": "calm",
       "maxLength": 130
+    },
+    "apps.changes.untrustedMark": {
+      "description": "App publish approval dialog: quiet caption under 'What changes' noting that names and settings come from untrusted app.yaml.",
+      "tone": "calm",
+      "maxLength": 120
     },
     "apps.check": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the post-deploy browser check.",
@@ -1063,6 +1123,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings: only owners and admins may make an app public.",
       "tone": "calm",
       "maxLength": 120
+    },
+    "apps.error.reviewRules": {
+      "description": "Apps page and app pages. Error after Approve in the approval dialog: the page is older than the server, so it did not show everything that the request asks for.",
+      "tone": "calm",
+      "maxLength": 130
     },
     "apps.error.secretMissing": {
       "description": "Publish or deployment step refused when a required secret is missing and its name is unavailable.",
@@ -1608,6 +1673,11 @@
       "description": "Shown before an app is opened to everyone on the internet, above the paragraph to copy.",
       "tone": "calm",
       "maxLength": 160
+    },
+    "apps.publish.agentPreviewMark": {
+      "description": "App publish dialog: quiet caption shown when a person publishes a preview that an agent created.",
+      "tone": "calm",
+      "maxLength": 120
     },
     "apps.publish.columnsHelp": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog, under the heading 'Who can see the new columns': the version changes database tables, and the person picks a privacy class (Normal, Personal, Secret) for each listed column before it goes live.",
@@ -8395,9 +8465,9 @@
       "maxLength": 110
     },
     "apps.approvals.changesUnknown": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning in the dialog where a person approves an agent's publish: the request is from before Ruum listed these changes. The runtime is how the app runs (static or node22).",
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning in the dialog where a person approves an agent's publish: the request is from before Ruum listed these changes, so its approval is refused. {agent} is the agent's name. The runtime is how the app runs (static or node22). The last sentence shows only while the request waits ({pending} is yes).",
       "tone": "calm",
-      "maxLength": 260
+      "maxLength": 330
     },
     "apps.approvals.classLabel": {
       "description": "App publish approval dialog: privacy class radio option label for {cls}.",
@@ -8488,6 +8558,46 @@
       "description": "App publish approval dialog: badge text for the approval status ({status}).",
       "tone": "neutral",
       "maxLength": 25
+    },
+    "apps.approvals.telemetryAlwaysSecret": {
+      "description": "App publish approval dialog: line under a log field whose name is on Ruum's deny-list (for example password); Secret is its only class.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.approvals.telemetryLabel": {
+      "description": "App publish approval dialog: line under a new metric label (a name that splits the app's numbers, for example region), above the choice Leave out / Record (Normal).",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.approvals.telemetryLabelNever": {
+      "description": "App publish approval dialog: line under a new metric label whose name is on Ruum's deny-list (for example password); there is no choice.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.approvals.telemetryLabelOff": {
+      "description": "App publish approval dialog: radio button of a new metric label: Ruum does not record it.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "apps.approvals.telemetryLabelOn": {
+      "description": "App publish approval dialog: radio button of a new metric label: Ruum records its real values. Normal is the name of the privacy class.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.approvals.telemetryLater": {
+      "description": "App publish approval dialog: quiet line that says what happens to log fields that the app sends after this decision.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.approvals.telemetryMoreUnknown": {
+      "description": "App publish approval dialog: note under the first 100 unconfirmed telemetry fields when there are more. An unconfirmed log field shows agents a stand-in; the values of an unconfirmed metric label are dropped.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "apps.approvals.telemetryNeedsManage": {
+      "description": "App publish approval dialog: note for an approver without manage permission: the new telemetry fields wait for a person who can manage the app.",
+      "tone": "calm",
+      "maxLength": 160
     },
     "apps.approvals.telemetryTitle": {
       "description": "App publish approval dialog: heading above unconfirmed telemetry log fields.",
@@ -8733,6 +8843,16 @@
       "description": "App Logs tab, person lookup dialog: explanation that Ruum computes a stand-in and never stores the input.",
       "tone": "calm",
       "maxLength": 140
+    },
+    "apps.logs.lookup.moreFields": {
+      "description": "App Logs tab, person lookup dialog: note when the app has more log fields than the dialog reads.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.logs.lookup.noPersonalFields": {
+      "description": "App Logs tab, person lookup dialog: note shown when the app has no Personal log fields yet and lookup is disabled.",
+      "tone": "calm",
+      "maxLength": 100
     },
     "apps.logs.lookup.rateLimited": {
       "description": "App Logs tab, person lookup dialog: error when the hourly lookup rate limit is hit.",

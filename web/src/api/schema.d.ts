@@ -7221,6 +7221,16 @@ export interface components {
                     from: components["schemas"]["AppJobTerms"] | null;
                     to: components["schemas"]["AppJobTerms"] | null;
                 }[];
+                /** @description The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change. */
+                apis_changed?: {
+                    api: string;
+                    from: components["schemas"]["AppApiTerms"] | null;
+                    to: components["schemas"]["AppApiTerms"] | null;
+                }[];
+                /** @description The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added. */
+                secrets_added?: components["schemas"]["AppSecretName"][];
+                /** @description The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets. */
+                secrets_removed?: components["schemas"]["AppSecretName"][];
                 secrets_missing: components["schemas"]["AppSecretName"][];
                 migrations: components["schemas"]["AppMigrationRun"][];
                 /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
@@ -7265,6 +7275,21 @@ export interface components {
             /** @description The time limit of one run, also when app.yaml names none. */
             timeout_seconds: number;
         };
+        /** @description What an API declared in `apis` of app.yaml exposes. */
+        AppApiTerms: {
+            /** @enum {string} */
+            visibility: "internal" | "external";
+            /** @enum {string} */
+            protocol: "http" | "events";
+            /** @description Sorted audience of an `external` API (`["users"]` when omitted); empty for an `internal` API. */
+            audience: ("users" | "agents" | "partners" | "public")[];
+            /** @description The scopes of the API, sorted. */
+            scopes: string[];
+            /** @description The scopes that previews of calling apps may use, which run code that no person approved; sorted, empty when omitted. */
+            preview_scopes: string[];
+            /** @description The app role whose active holders may grant the scopes to other apps, besides people with `manage`; `null` when there is none. */
+            granted_by: string | null;
+        };
         FlagChange: {
             from: boolean;
             to: boolean;
@@ -7292,6 +7317,14 @@ export interface components {
                 database_id: components["schemas"]["Uuid"];
                 class: components["schemas"]["DataClass"];
             })[];
+            /**
+             * @description The version of the review rules that the client was written for: what it shows of
+             *     `changes`. An approval needs the version of the server; without it, or with another
+             *     one, the answer is `409 conflict` (hint `approval_stale`, `details.reason`
+             *     `review_rules`), nothing is written and the request stays pending: the person did not
+             *     see all that the request names and reloads the page. A deny does not need it.
+             */
+            review_rules?: number;
         };
         AppMetricSummary: {
             /** Format: int64 */
@@ -7506,6 +7539,8 @@ export interface components {
             kind: components["schemas"]["TelemetryFieldKind"];
             class: components["schemas"]["DataClass"];
             confirmed: boolean;
+            /** @description The classes that a person can confirm for this field. A metric label takes only `normal`, a name on the platform deny-list only `secret`, a label on the deny-list none. An answer without this key is from an older server. */
+            confirmable_classes?: components["schemas"]["DataClass"][];
             suggested_class: components["schemas"]["DataClass"] | null;
             suggestion_reason: string | null;
             first_seen_at: components["schemas"]["Timestamp"] | null;

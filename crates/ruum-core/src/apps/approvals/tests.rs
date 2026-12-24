@@ -289,7 +289,20 @@ impl World {
         }
     }
 
-    async fn decide(&self, c: &Context, app: NodeId, id: Uuid, body: Value) -> Result<Value> {
+    /// A decision on the current page: it names the review rules that it knows.
+    async fn decide(&self, c: &Context, app: NodeId, id: Uuid, mut body: Value) -> Result<Value> {
+        body["review_rules"] = json!(REVIEW_RULES);
+        self.decide_from_page(c, app, id, body).await
+    }
+
+    /// A decision with exactly this body.
+    async fn decide_from_page(
+        &self,
+        c: &Context,
+        app: NodeId,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value> {
         let req: DecideAppApproval = serde_json::from_value(body).unwrap();
         self.s
             .apps
@@ -373,7 +386,11 @@ fn row(actor: Actor, dep: Uuid, status: &str, decided: Option<OffsetDateTime>) -
         status: status.into(),
         changes: json!({ "roles_added": ["member"], "unconfirmed_telemetry_fields": 0 }),
         bound_archive_hash: [1; 32],
-        bound_manifest_hash: [2; 32],
+        bound_manifest_hash: if status == "approved" {
+            decided_hash(&[2; 32])
+        } else {
+            [2; 32]
+        },
         bound_bindings: json!([]),
         requested_by: actor,
         decided_by: decided.map(|_| Uuid::now_v7()),
@@ -1329,6 +1346,10 @@ async fn who_decides_and_with_which_rights() {
             .iter()
             .any(|f| serde_json::to_value(f).unwrap()["field"] == "order_id")
     );
+    assert_eq!(
+        serde_json::to_value(&fields.items[0]).unwrap()["confirmable_classes"],
+        json!(["normal", "personal", "secret"])
+    );
     // Decided: a second decision is 409.
     let e = w
         .decide(&w.o(), app, id, json!({ "decision": "deny" }))
@@ -2114,6 +2135,9 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     let agent = w.agent(w.owner).await;
     let dep = w.preview(&agent, app, site).await;
     let id = w.ask(&agent, app, dep).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
     let a = w.row(app, id).await;
     let store = w.s.apps.store();
     let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
@@ -2126,11 +2150,120 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     };
     let e = check_bound(&a, &d.archive.content_hash, &before).unwrap_err();
     assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    // Also a server of the PUBLISH-2 release (`ruum approval 2\n`) computes a different hash.
+    let mut v2_hasher = blake3::Hasher::new();
+    v2_hasher.update(b"ruum approval 2\n");
+    v2_hasher.update(&canonical);
+    let publish2 = Requested {
+        manifest_hash: *v2_hasher.finalize().as_bytes(),
+        ..before.clone()
+    };
+    let e = check_bound(&a, &d.archive.content_hash, &publish2).unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    // The agent reads that it has to ask again, not that somebody changed its app.yaml.
+    let said = e.to_string();
+    assert!(said.contains("Ruum was updated"), "{said}");
+    assert!(said.contains("without approval_id"), "{said}");
     let now = Requested {
-        manifest_hash: a.bound_manifest_hash,
+        manifest_hash: manifest_hash(d.manifest.as_ref().unwrap()),
         ..before
     };
     check_bound(&a, &d.archive.content_hash, &now).unwrap();
+}
+
+/// Kimi, card APPROVER, 1: a server of the release before takes the decision on a new request. It
+/// shows not all that the request names, and leaves the hash of the request as it is.
+#[tokio::test]
+async fn a_decision_of_a_server_of_the_release_before_is_refused() {
+    let w = world().await;
+    let app = w.app("Rollout decision").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let asked = w.row(app, id).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    let decided = w.row(app, id).await;
+    assert_ne!(decided.bound_manifest_hash, asked.bound_manifest_hash);
+    let store = w.s.apps.store();
+    let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
+    let d = d.unwrap();
+    let now = Requested {
+        changes: asked.changes.clone(),
+        bound_bindings: asked.bound_bindings.clone(),
+        manifest_hash: asked.bound_manifest_hash,
+    };
+    let old = ApprovalRow {
+        bound_manifest_hash: asked.bound_manifest_hash,
+        ..decided.clone()
+    };
+    let e = check_bound(&old, &d.archive.content_hash, &now).unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    check_bound(&decided, &d.archive.content_hash, &now).unwrap();
+    w.publish(&agent, app, dep, Some(id)).await.unwrap();
+}
+
+/// Independent Kimi review of card APPROVER: a page from before an update does not show all that a new
+/// request names, so its approval is refused and writes nothing; the reloaded page can approve.
+#[tokio::test]
+async fn an_approval_from_a_page_of_the_release_before_is_refused() {
+    let w = world().await;
+    let app = w.app("Old page").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let asked = w.row(app, id).await;
+    let field = json!([{ "field": "order_id", "kind": "log_field", "class": "normal" }]);
+    for rules in [None, Some(REVIEW_RULES - 1), Some(REVIEW_RULES + 1)] {
+        let mut body = json!({ "decision": "approve", "telemetry_fields": field.clone() });
+        if let Some(r) = rules {
+            body["review_rules"] = json!(r);
+        }
+        let e = w.decide_from_page(&w.o(), app, id, body).await.unwrap_err();
+        assert_eq!(e.http_status(), 409, "{rules:?}: {e:?}");
+        assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{rules:?}");
+        assert_eq!(e.to_api().details.unwrap()["reason"], "review_rules");
+        assert_eq!(w.row(app, id).await, asked, "{rules:?}");
+        let fields =
+            w.s.telemetry
+                .list_fields(&w.s, &w.o(), app, false, PageRequest::default())
+                .await
+                .unwrap();
+        assert!(fields.items.is_empty(), "nothing is confirmed: {rules:?}");
+    }
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // An old page can always deny.
+    let second = w.app("Old page, deny").await;
+    let dep = w.preview(&agent, second, site).await;
+    let id = w.ask(&agent, second, dep).await;
+    w.decide_from_page(&w.o(), second, id, json!({ "decision": "deny" }))
+        .await
+        .unwrap();
+}
+
+/// The version of the bound hash, the number that an approval names and the number in the web page are
+/// one: a change of the rules that forgets the page would refuse every approval.
+#[test]
+fn the_page_and_the_server_have_the_same_review_rules() {
+    assert_eq!(
+        BOUND_VERSION,
+        format!("ruum approval {REVIEW_RULES}\n").as_bytes()
+    );
+    let page = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/src/pages/apps/changes.ts"
+    );
+    let page = std::fs::read_to_string(page).unwrap();
+    assert!(page.contains(&format!("export const REVIEW_RULES = {REVIEW_RULES}\n")));
 }
 
 /// Where the server may connect: no list is every address, an empty list is none, and a site
@@ -2280,4 +2413,435 @@ async fn an_agent_confirms_no_classes_with_its_publish() {
             .unwrap_err();
     assert_eq!(e.http_status(), 422);
     assert_eq!(hint(&e).as_deref(), Some("/classes"));
+}
+
+/// Backlog W3B-1: an agent's publish request reports the real count of unconfirmed telemetry
+/// fields of the app (not a constant 0). The count is not bound: confirming a field, or a field
+/// that comes in after the decision, does not make the approval stale.
+#[tokio::test]
+async fn a_request_counts_unconfirmed_telemetry_fields() {
+    use crate::telemetry::FieldKind;
+
+    let w = world().await;
+    let app = w.app("Telemetry count").await;
+    let site = w
+        .site(
+            "telemetry count site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    // Before any field is recorded: 0.
+    let id0 = w.ask(&agent, app, dep).await;
+    assert_eq!(
+        w.row(app, id0).await.changes["unconfirmed_telemetry_fields"],
+        0
+    );
+    w.decide(&w.o(), app, id0, json!({ "decision": "deny" }))
+        .await
+        .unwrap();
+    // Record one unconfirmed telemetry field via the telemetry field store.
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "customer_email".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+    let id1 = w.ask(&agent, app, dep).await;
+    assert_eq!(
+        w.row(app, id1).await.changes["unconfirmed_telemetry_fields"],
+        1
+    );
+    // Another field comes in, and the agent sends the same call again: still one request.
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "customer_city".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.ask(&agent, app, dep).await, id1);
+    // Approving and confirming the field in the same decision lets the publish succeed (the
+    // unconfirmed field count is intentionally not in CHANGE_KEYS).
+    w.decide(
+        &w.o(),
+        app,
+        id1,
+        json!({
+            "decision": "approve",
+            "telemetry_fields": [{
+                "field": "customer_email",
+                "kind": "log_field",
+                "class": "personal",
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    // A field that comes in after the decision does not end the approval; it stays unconfirmed.
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "customer_phone".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+    w.publish(&agent, app, dep, Some(id1)).await.unwrap();
+    // The next request counts the two that nobody confirmed.
+    let dep2 = w.preview(&agent, app, site).await;
+    let id2 = w.ask(&agent, app, dep2).await;
+    assert_eq!(
+        w.row(app, id2).await.changes["unconfirmed_telemetry_fields"],
+        2
+    );
+}
+
+/// Pure rules for `apis_changed` and `secret_names` (card APPROVER).
+#[test]
+fn apis_and_secrets_are_compared() {
+    let live = json!({
+        "apis": {
+            "orders": {
+                "visibility": "external",
+                "protocol": "http",
+                "spec": "o.yaml",
+                "scopes": ["orders.write", "orders.read"],
+                "audience": ["partners", "users"],
+                "granted_by": "approver",
+            },
+            "internal_only": {
+                "visibility": "internal",
+                "protocol": "http",
+                "spec": "i.yaml",
+                "scopes": ["i.read"],
+            },
+        },
+        "secrets": ["ALPHA", "BETA"],
+    });
+    // Same semantics with different array order and object-form secrets: no change.
+    let same = json!({
+        "apis": {
+            "orders": {
+                "visibility": "external",
+                "protocol": "http",
+                "spec": "o.yaml",
+                "scopes": ["orders.read", "orders.write"],
+                "audience": ["users", "partners"],
+                "granted_by": "approver",
+            },
+            "internal_only": {
+                "visibility": "internal",
+                "protocol": "http",
+                "spec": "i.yaml",
+                "scopes": ["i.read"],
+            },
+        },
+        "secrets": { "BETA": {}, "ALPHA": { "generate": "random-32-bytes" } },
+    });
+    assert_eq!(apis_changed(&same, Some(&live)), Vec::<Value>::new());
+    assert_eq!(secret_names(Some(&same)), secret_names(Some(&live)));
+    // Changing audience (default `["users"]`), removing an API, adding a new one.
+    let changed = json!({
+        "apis": {
+            "orders": {
+                "visibility": "external",
+                "protocol": "http",
+                "spec": "o.yaml",
+                "scopes": ["orders.read"],
+            },
+            "billing": {
+                "visibility": "internal",
+                "protocol": "http",
+                "spec": "b.yaml",
+                "scopes": ["b.read"],
+            },
+        },
+    });
+    let diff = apis_changed(&changed, Some(&live));
+    assert_eq!(diff.len(), 3, "{diff:?}");
+    assert_eq!(diff[0]["api"], "billing");
+    assert_eq!(diff[0]["from"], Value::Null);
+    assert_eq!(diff[0]["to"]["audience"], json!([]));
+    assert_eq!(diff[0]["to"]["preview_scopes"], json!([]));
+    assert_eq!(diff[1]["api"], "internal_only");
+    assert_eq!(diff[1]["to"], Value::Null);
+    assert_eq!(diff[2]["api"], "orders");
+    assert_eq!(diff[2]["to"]["audience"], json!(["users"]));
+    assert_eq!(diff[2]["to"]["granted_by"], Value::Null);
+    // Missing key in an older request differs from an empty array.
+    let old = json!({ "roles_added": [] });
+    let with_apis = json!({ "roles_added": [], "apis_changed": [] });
+    let with_secrets = json!({ "roles_added": [], "secrets_added": [], "secrets_removed": [] });
+    assert!(!same_changes(&old, &with_apis));
+    assert!(!same_changes(&old, &with_secrets));
+}
+
+/// Card APPROVER: an agent's approval is bound to `apis_changed` (visibility, audience, scopes,
+/// `granted_by`, previews, protocol, or an API brought back after live removed it). Uses one folder so only
+/// `apis_changed` differs when live changes between decision and use.
+#[tokio::test]
+async fn a_request_names_offered_apis_and_binds_them() {
+    const SPEC: &[u8] = b"openapi: 3.1.0\ninfo:\n  title: Orders\n  version: 1.0.0\npaths: {}\n";
+    const FULL: &str = "runtime: static\nroles:\n  approver:\n    description: Can grant\napis:\n  orders:\n    visibility: external\n    protocol: http\n    spec: o.yaml\n    scopes: [orders.read, orders.write]\n    audience: [users, partners]\n    granted_by: approver\n";
+    let removed = "runtime: static\nroles:\n  approver:\n    description: Can grant\n";
+    let internal = "runtime: static\nroles:\n  approver:\n    description: Can grant\napis:\n  orders:\n    visibility: internal\n    protocol: http\n    spec: o.yaml\n    scopes: [orders.read, orders.write]\n    granted_by: approver\n";
+    let narrow_audience = FULL.replace("audience: [users, partners]", "audience: [users]");
+    let narrow_scopes = FULL.replace(
+        "scopes: [orders.read, orders.write]",
+        "scopes: [orders.read]",
+    );
+    let no_granter = FULL.replace("    granted_by: approver\n", "");
+    let preview = format!("{FULL}    preview_scopes: [orders.read]\n");
+    let events = FULL.replace("protocol: http", "protocol: events");
+    let full_terms = json!({
+        "visibility": "external",
+        "protocol": "http",
+        "audience": ["partners", "users"],
+        "scopes": ["orders.read", "orders.write"],
+        "preview_scopes": [],
+        "granted_by": "approver",
+    });
+    // The live version differs in exactly one term; `from` is the full terms with that one.
+    let with = |term: &str, value: Value| {
+        let mut t = full_terms.clone();
+        t[term] = value;
+        t
+    };
+    let mut internal_terms = with("visibility", json!("internal"));
+    internal_terms["audience"] = json!([]);
+
+    for (case_name, live_yaml, expected_from) in [
+        ("brought_back", removed.to_owned(), Value::Null),
+        ("visibility", internal.to_owned(), internal_terms),
+        (
+            "audience",
+            narrow_audience,
+            with("audience", json!(["users"])),
+        ),
+        (
+            "scopes",
+            narrow_scopes,
+            with("scopes", json!(["orders.read"])),
+        ),
+        ("granted_by", no_granter, with("granted_by", Value::Null)),
+        (
+            "preview_scopes",
+            preview,
+            with("preview_scopes", json!(["orders.read"])),
+        ),
+        ("protocol", events, with("protocol", json!("events"))),
+    ] {
+        let w = world().await;
+        let app = w.app(&format!("Apis {case_name}")).await;
+        let folder = w
+            .node(w.folder, &format!("apis-{case_name}"), NodeKind::Folder)
+            .await;
+        let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
+        let idx = w.node(folder, "index.html", NodeKind::File).await;
+        let spec = w.node(folder, "o.yaml", NodeKind::File).await;
+        w.s.transfers
+            .put_content(&w.o(), idx, bytes::Bytes::from_static(INDEX), None, None)
+            .await
+            .unwrap();
+        w.s.transfers
+            .put_content(&w.o(), spec, bytes::Bytes::from_static(SPEC), None, None)
+            .await
+            .unwrap();
+        w.s.transfers
+            .put_content(
+                &w.o(),
+                yaml,
+                bytes::Bytes::from(FULL.as_bytes().to_vec()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let first = w.preview(&w.o(), app, folder).await;
+        w.publish(&w.o(), app, first, None).await.unwrap();
+        let agent = w.agent(w.owner).await;
+        let dep = w.preview(&agent, app, folder).await;
+        let id = w.ask(&agent, app, dep).await;
+        assert_eq!(
+            w.row(app, id).await.changes["apis_changed"],
+            json!([]),
+            "{case_name}"
+        );
+        w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+            .await
+            .unwrap();
+        // Change only the live manifest in the same folder between decision and use.
+        w.s.transfers
+            .put_content(
+                &w.o(),
+                yaml,
+                bytes::Bytes::from(live_yaml.into_bytes()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let other = w.preview(&w.o(), app, folder).await;
+        w.publish(&w.o(), app, other, None).await.unwrap();
+        let live = w.live(app).await;
+        let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+        assert_eq!(
+            hint(&e).as_deref(),
+            Some("approval_stale"),
+            "{case_name}: {e:?}"
+        );
+        assert_eq!(w.live(app).await, live, "{case_name}");
+        // Asking again names the API change against the new live version.
+        let id2 = w.ask(&agent, app, dep).await;
+        assert_eq!(
+            w.row(app, id2).await.changes["apis_changed"],
+            json!([{ "api": "orders", "from": expected_from, "to": full_terms }]),
+            "{case_name}"
+        );
+    }
+}
+
+/// Card APPROVER: an agent's approval is bound to `secrets_added` (if the live version drops a
+/// secret between decision and use, the approved version would bring it back and is stale).
+#[tokio::test]
+async fn a_request_names_new_secrets_and_binds_them() {
+    const WITH_SECRET: &[u8] = b"runtime: static\nsecrets: [STRIPE_KEY]\n";
+    let w = world().await;
+    let app = w.app("Secrets added").await;
+    w.s.apps
+        .set_app_secret(
+            &w.o(),
+            app,
+            "STRIPE_KEY",
+            crate::apps::secrets::SetSecretInput {
+                value: Some(crate::runtime::SecretValue::new("example-value")),
+                preview: None,
+            },
+        )
+        .await
+        .unwrap();
+    let folder = w.node(w.folder, "secrets-added", NodeKind::Folder).await;
+    let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
+    let idx = w.node(folder, "index.html", NodeKind::File).await;
+    w.s.transfers
+        .put_content(&w.o(), idx, bytes::Bytes::from_static(INDEX), None, None)
+        .await
+        .unwrap();
+    w.s.transfers
+        .put_content(
+            &w.o(),
+            yaml,
+            bytes::Bytes::from_static(WITH_SECRET),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let first = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, first, None).await.unwrap();
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, folder).await;
+    let id = w.ask(&agent, app, dep).await;
+    assert_eq!(w.row(app, id).await.changes["secrets_added"], json!([]));
+    assert_eq!(w.row(app, id).await.changes["secrets_removed"], json!([]));
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // Live drops STRIPE_KEY between decision and use (same folder, so only `secrets_added` differs).
+    w.s.transfers
+        .put_content(
+            &w.o(),
+            yaml,
+            bytes::Bytes::from_static(MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let other = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, other, None).await.unwrap();
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
+    // Asking again names STRIPE_KEY as a new secret.
+    let id2 = w.ask(&agent, app, dep).await;
+    assert_eq!(
+        w.row(app, id2).await.changes["secrets_added"],
+        json!(["STRIPE_KEY"])
+    );
+    assert_eq!(w.row(app, id2).await.changes["secrets_removed"], json!([]));
+}
+
+/// Card APPROVER: an agent's approval is bound to `secrets_removed` (if the live version already
+/// dropped a secret between decision and use, the approval's changes no longer match).
+#[tokio::test]
+async fn a_request_names_removed_secrets_and_binds_them() {
+    const TWO: &[u8] = b"runtime: static\nsecrets: [OTHER_KEY, STRIPE_KEY]\n";
+    const ONE: &[u8] = b"runtime: static\nsecrets: [STRIPE_KEY]\n";
+    let w = world().await;
+    let app = w.app("Secrets removed").await;
+    for name in ["STRIPE_KEY", "OTHER_KEY"] {
+        w.s.apps
+            .set_app_secret(
+                &w.o(),
+                app,
+                name,
+                crate::apps::secrets::SetSecretInput {
+                    value: Some(crate::runtime::SecretValue::new("example-value")),
+                    preview: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let folder = w.node(w.folder, "secrets-removed", NodeKind::Folder).await;
+    let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
+    let idx = w.node(folder, "index.html", NodeKind::File).await;
+    w.s.transfers
+        .put_content(&w.o(), idx, bytes::Bytes::from_static(INDEX), None, None)
+        .await
+        .unwrap();
+    w.s.transfers
+        .put_content(&w.o(), yaml, bytes::Bytes::from_static(TWO), None, None)
+        .await
+        .unwrap();
+    let first = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, first, None).await.unwrap();
+    // Preview removes OTHER_KEY.
+    w.s.transfers
+        .put_content(&w.o(), yaml, bytes::Bytes::from_static(ONE), None, None)
+        .await
+        .unwrap();
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, folder).await;
+    let id = w.ask(&agent, app, dep).await;
+    assert_eq!(w.row(app, id).await.changes["secrets_added"], json!([]));
+    assert_eq!(
+        w.row(app, id).await.changes["secrets_removed"],
+        json!(["OTHER_KEY"])
+    );
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // Live also removes OTHER_KEY between decision and use.
+    let other = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, other, None).await.unwrap();
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
+    let id2 = w.ask(&agent, app, dep).await;
+    assert_eq!(w.row(app, id2).await.changes["secrets_removed"], json!([]));
 }

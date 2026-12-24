@@ -585,14 +585,6 @@ pub fn app_ctx(tenant: TenantId, app: NodeId) -> Context {
     }
 }
 
-/// The names of the bindings of a manifest.
-fn binding_names(m: Option<&Value>) -> Vec<String> {
-    m.and_then(|m| m.get("bindings"))
-        .and_then(Value::as_object)
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 /// What a live manifest plans for one binding (without target resolution).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BindingShape {
@@ -701,41 +693,6 @@ pub fn app_binding_json(b: &BindingRow) -> Value {
         "scopes": b.scopes,
         "granted_by": b.granted_by,
     })
-}
-
-/// What an agent's publish request names about bindings (`AppApproval.changes`) and the
-/// bindings the approval is bound to: the bindings added against the live manifest (as
-/// `AppBinding` objects, from the preview's rows), the names removed, and the preview's
-/// resolved rows. An added name without a row (none today: a database or API binding stops
-/// the preview before it is ready) is left out, because an `AppBinding` needs its target.
-pub fn approval_bindings(
-    manifest: &Value,
-    live: Option<&Value>,
-    rows: &[BindingRow],
-) -> (Vec<Value>, Vec<String>, Value) {
-    let new = binding_names(Some(manifest));
-    let old = binding_names(live);
-    let added = new
-        .iter()
-        .filter(|n| !old.contains(n))
-        .filter_map(|n| rows.iter().find(|b| &b.name == n))
-        .map(app_binding_json)
-        .collect();
-    let removed = old.iter().filter(|n| !new.contains(n)).cloned().collect();
-    let bound = rows
-        .iter()
-        .map(|b| {
-            json!({
-                "name": b.name,
-                "kind": b.kind.as_str(),
-                "target_node_id": b.target_node_id,
-                "role": b.role,
-                "api": b.api,
-                "scopes": b.scopes,
-            })
-        })
-        .collect();
-    (added, removed, Value::Array(bound))
 }
 
 // ---------------------------------------------------------------------------- the service

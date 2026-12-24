@@ -189,4 +189,16 @@ describe('use another folder from the app page (card APP-2)', () => {
     expect(within(within(d).getByRole('list', { name: 'What changes' })).getByText('Runs as: node22, not static')).toBeInTheDocument()
     expect(await within(d).findByText(/This version comes from another folder/)).toBeInTheDocument()
   })
+
+  it('marks hidden characters in the name of the other folder, and says what the marks are (S-106)', async () => {
+    const v2 = folder('Garden\u202E site ⟨U+200B⟩', ['app.yaml'])
+    const s = appState(appIds.app)
+    s.deployments.find((d) => d.id === appIds.preview)!.source = { kind: 'folder', node_id: v2, version_id: null, files: [] }
+    const { user } = renderApp(`${appPage}/versions`)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    // A name that writes a marker itself does not look like one.
+    expect(await within(d).findByRole('link', { name: '/Garden⟨U+202E⟩ site ⟨U+27E8⟩U+200B⟩' })).toBeInTheDocument()
+    expect(within(d).getByText(/Some names here have characters that you can't see/)).toBeInTheDocument()
+  })
 })

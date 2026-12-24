@@ -30,6 +30,7 @@ import {
   Note,
   Row,
   Select,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -45,6 +46,7 @@ import {
   type Deployment,
   type LogLevel,
   type LogRecord,
+  type TelemetryField,
 } from './api'
 import { formatLogTime, versionNumbers } from './status'
 import { deploymentTitle } from './useAppData'
@@ -383,7 +385,20 @@ function LogRecordPanel({
   )
 }
 
-/** "Look up a person" (APP-14): computes a stand-in once and clears the typed value immediately. */
+/** Reads the telemetry fields of an app, at most 2,000 (backlog P-194). `more`: there are others. */
+async function listAllTelemetryFields(appId: string): Promise<{ items: TelemetryField[]; more: boolean }> {
+  const items: TelemetryField[] = []
+  let cursor: string | undefined
+  for (let i = 0; i < 20; i++) {
+    const page = await listTelemetryFields(appId, { limit: 100, ...(cursor ? { cursor } : {}) })
+    items.push(...page.items)
+    if (!page.next_cursor) return { items, more: false }
+    cursor = page.next_cursor
+  }
+  return { items, more: true }
+}
+
+/** "Look up a person" (APP-14, P-194): computes a stand-in once and clears the typed value immediately. */
 function LookupPersonDialog({
   appId,
   onFound,
@@ -393,20 +408,25 @@ function LookupPersonDialog({
   onFound: (standIn: string) => void
   onClose: () => void
 }) {
-  const fields = useApi(() => listTelemetryFields(appId, { limit: 100 }).catch(() => ({ items: [], next_cursor: null })), [appId])
-  const personalFields = (fields.data?.items ?? []).filter((f) => f.class === 'personal').map((f) => f.field)
-  const options = personalFields.length > 0 ? personalFields : ['email']
+  const fields = useApi(() => listAllTelemetryFields(appId), [appId])
+  const personalFields = useMemo(
+    // Not metric labels: Ruum drops their values and never stores a stand-in.
+    () => [...new Set((fields.data?.items ?? []).filter((f) => f.class === 'personal' && f.kind !== 'metric_label').map((f) => f.field))],
+    [fields.data],
+  )
   const [field, setField] = useState('')
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
 
-  const selectedField = field || options[0]
+  const selectedField = field && personalFields.includes(field) ? field : (personalFields[0] ?? '')
+  const noPersonal = !fields.loading && !fields.error && personalFields.length === 0
+  const ready = !fields.loading && !fields.error && personalFields.length > 0
 
   async function submit(e: FormEvent) {
     e.preventDefault()
     const sent = value.trim()
-    if (!sent) return
+    if (!sent || !selectedField) return
     // Clear the typed personal value from state right away so it is never kept in memory.
     setValue('')
     setBusy(true)
@@ -430,30 +450,39 @@ function LookupPersonDialog({
         <Text tone="muted" size="sm">
           {t('apps.logs.lookup.help')}
         </Text>
-        <Field label={t('apps.logs.lookup.field')}>
-          <Select value={selectedField} onChange={(e) => setField(e.target.value)} disabled={busy}>
-            {options.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label={t('apps.logs.lookup.value')}>
-          <TextInput
-            autoComplete="off"
-            required
-            value={value}
-            disabled={busy}
-            onChange={(e) => setValue(e.target.value)}
-          />
-        </Field>
+        {fields.error ? (
+          <ErrorNote error={fields.error} onRetry={fields.reload} />
+        ) : noPersonal ? (
+          <Note>{t('apps.logs.lookup.noPersonalFields')}</Note>
+        ) : (
+          <>
+            <Field label={t('apps.logs.lookup.field')}>
+              <Select value={selectedField} onChange={(e) => setField(e.target.value)} disabled={busy || fields.loading}>
+                {personalFields.map((name) => (
+                  <option key={name} value={name}>
+                    {shownName(name)}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label={t('apps.logs.lookup.value')}>
+              <TextInput
+                autoComplete="off"
+                required
+                value={value}
+                disabled={busy}
+                onChange={(e) => setValue(e.target.value)}
+              />
+            </Field>
+          </>
+        )}
+        {fields.data?.more && <Note>{t('apps.logs.lookup.moreFields', { n: fields.data.items.length })}</Note>}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" variant="primary" busy={busy} disabled={busy || !value.trim()}>
+          <Button type="submit" variant="primary" busy={busy} disabled={busy || !ready || !value.trim()}>
             {t('apps.logs.lookup.submit')}
           </Button>
         </Actions>

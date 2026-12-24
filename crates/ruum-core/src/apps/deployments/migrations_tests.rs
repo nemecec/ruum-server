@@ -1998,6 +1998,7 @@ async fn an_approved_agent_publish_runs_the_migrations(
 
     let decide_req: crate::apps::approvals::DecideAppApproval = serde_json::from_value(json!({
         "decision": "approve",
+        "review_rules": crate::apps::approvals::REVIEW_RULES,
         "classes": [
             {
                 "database_id": live,
@@ -2362,7 +2363,7 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
             &w.a(),
             app,
             early_id,
-            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap(),
             "https://ruum.test",
         )
         .await
@@ -2409,7 +2410,7 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
             &w.a(),
             app,
             forced_id,
-            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap(),
             "https://ruum.test",
         )
         .await
@@ -2433,7 +2434,7 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
             &w.a(),
             app,
             barrier_id,
-            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap(),
             "https://ruum.test",
         )
         .await

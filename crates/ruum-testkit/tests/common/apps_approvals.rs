@@ -5,6 +5,7 @@
 use super::apps::*;
 use super::{Case, Ctx, Fail};
 use crate::{case, check};
+use ruum_core::apps::approvals::REVIEW_RULES;
 use ruum_testkit::client::RequestSpec;
 use ruum_testkit::fixtures::Who;
 use serde_json::{Value, json};
@@ -81,7 +82,12 @@ pub fn cases() -> Vec<Case> {
                 let v = cx
                     .ok(
                         Who::Member,
-                        decide(&cx, &app, &id, json!({ "decision": "approve" })),
+                        decide(
+                            &cx,
+                            &app,
+                            &id,
+                            json!({ "decision": "approve", "review_rules": REVIEW_RULES }),
+                        ),
                         &[200],
                     )
                     .await?;
@@ -144,7 +150,12 @@ pub fn cases() -> Vec<Case> {
                 super::api::set_scope(&cx, Who::AgentOut, Some(cx.a().projects), "edit").await?;
                 cx.ok(
                     Who::Member,
-                    decide(&cx, &app, &id, json!({ "decision": "approve" })),
+                    decide(
+                        &cx,
+                        &app,
+                        &id,
+                        json!({ "decision": "approve", "review_rules": REVIEW_RULES }),
+                    ),
                     &[200],
                 )
                 .await?;
@@ -211,7 +222,7 @@ pub fn cases() -> Vec<Case> {
              request is 409 approval_stale (decideAppApproval)",
             |cx| {
                 let (app, dep, id) = asked(&cx, "decided").await?;
-                let approve = json!({ "decision": "approve" });
+                let approve = json!({ "decision": "approve", "review_rules": REVIEW_RULES });
                 cx.refused(
                     Who::Agent,
                     decide(&cx, &app, &id, approve.clone()),
@@ -232,7 +243,7 @@ pub fn cases() -> Vec<Case> {
                         &cx,
                         &app,
                         &id,
-                        json!({ "decision": "approve", "comment": "x".repeat(501) }),
+                        json!({ "decision": "approve", "review_rules": REVIEW_RULES, "comment": "x".repeat(501) }),
                     ),
                     422,
                     &["validation_failed"],
@@ -291,7 +302,12 @@ pub fn cases() -> Vec<Case> {
                 let (app, dep, id) = asked(&cx, "raced").await?;
                 cx.ok(
                     Who::Member,
-                    decide(&cx, &app, &id, json!({ "decision": "approve" })),
+                    decide(
+                        &cx,
+                        &app,
+                        &id,
+                        json!({ "decision": "approve", "review_rules": REVIEW_RULES }),
+                    ),
                     &[200],
                 )
                 .await?;
@@ -355,7 +371,12 @@ pub fn cases() -> Vec<Case> {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     cx.ok(
                         Who::Member,
-                        decide(&cx, &app, &id, json!({ "decision": "approve" })),
+                        decide(
+                            &cx,
+                            &app,
+                            &id,
+                            json!({ "decision": "approve", "review_rules": REVIEW_RULES }),
+                        ),
                         &[200],
                     )
                     .await
@@ -444,7 +465,7 @@ pub fn cases() -> Vec<Case> {
                         &app,
                         &approval_id,
                         json!({
-                            "decision": "approve",
+                            "decision": "approve", "review_rules": REVIEW_RULES,
                             "classes": [{
                                 "database_id": db,
                                 "schema": "public",

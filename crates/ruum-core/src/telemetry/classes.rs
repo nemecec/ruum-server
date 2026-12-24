@@ -221,6 +221,9 @@ pub trait TelemetryFieldStore: Send + Sync {
     /// Every row of `app` (bounded), for the class source.
     async fn all(&self, tenant: TenantId, app: NodeId) -> Result<Vec<FieldRow>>;
 
+    /// The number of unconfirmed telemetry fields of `app` (card APPROVER, backlog W3B-1).
+    async fn count_unconfirmed(&self, tenant: TenantId, app: NodeId) -> Result<usize>;
+
     /// A person's classes, in one transaction with the journal entry
     /// `app.telemetry_fields_confirmed` (counts per class). Each confirmed row loses its
     /// suggestion. Returns the rows in the order of `list`. The caller checks the rules (users
@@ -312,6 +315,14 @@ impl TelemetryFieldStore for MemoryFieldStore {
             .get(&(tenant, app))
             .map(|rows| rows.values().take(MAX_READ_ROWS).cloned().collect())
             .unwrap_or_default())
+    }
+
+    async fn count_unconfirmed(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
+        let apps = self.lock();
+        Ok(apps
+            .get(&(tenant, app))
+            .map(|rows| rows.values().filter(|r| !r.confirmed()).count())
+            .unwrap_or(0))
     }
 
     async fn confirm(
@@ -552,6 +563,20 @@ impl TelemetryFieldStore for PgFieldStore {
         .await?;
         tx.commit().await?;
         rows.into_iter().map(from_pg).collect()
+    }
+
+    async fn count_unconfirmed(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from telemetry_fields \
+             where tenant_id = $1 and app_node_id = $2 and confirmed_at is null",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
     }
 
     async fn confirm(
@@ -1125,11 +1150,15 @@ pub fn privacy_suggestions(data: &[u8]) -> std::result::Result<Vec<Suggestion>, 
     Ok(out)
 }
 
-/// Where the deploy step writes the suggestions of an archive's privacy file (card O-2). The
-/// apps area holds one ([`crate::apps::AppService::set_privacy_suggestions`]).
+/// Where the deploy step writes the suggestions of an archive's privacy file (card O-2), and
+/// where an agent's publish request reads the unconfirmed field count (backlog W3B-1). The apps
+/// area holds one ([`crate::apps::AppService::set_privacy_suggestions`]).
 #[async_trait]
 pub trait PrivacySuggestions: Send + Sync {
     async fn suggest(&self, tenant: TenantId, app: NodeId, list: &[Suggestion]) -> Result<()>;
+
+    /// The number of unconfirmed telemetry fields of `app` (backlog W3B-1).
+    async fn count_unconfirmed(&self, tenant: TenantId, app: NodeId) -> Result<usize>;
 }
 
 /// [`PrivacySuggestions`] over a field store and the class cache of the pipeline: the rows,
@@ -1146,6 +1175,10 @@ impl PrivacySuggestions for StoreSuggestions {
         self.store.suggest(tenant, app, list).await?;
         self.cache.invalidate(tenant, app);
         Ok(())
+    }
+
+    async fn count_unconfirmed(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
+        self.store.count_unconfirmed(tenant, app).await
     }
 }
 
@@ -1402,6 +1435,8 @@ mod tests {
             ["customer", "order_id"]
         );
         // Tenant B with A's app ID reads nothing and writes nothing.
+        assert_eq!(s.count_unconfirmed(a, na).await.unwrap(), 2);
+        assert_eq!(s.count_unconfirmed(b, na).await.unwrap(), 0);
         assert!(s.all(b, na).await.unwrap().is_empty());
         assert!(s.page(b, na, false, None, 10).await.unwrap().is_empty());
         assert_eq!(
@@ -1746,5 +1781,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, MAX_ROWS_PER_APP);
+    }
+
+    /// Backlog W3B-1: `count_unconfirmed` counts suggested and seen rows that have no confirmation,
+    /// drops them once confirmed, and isolates both apps and tenants.
+    async fn unconfirmed_count_tracks_confirmations_and_tenants(
+        s: Arc<dyn TelemetryFieldStore>,
+        ctx_a: &Context,
+        by_a: UserId,
+        app_a: NodeId,
+        app_a2: NodeId,
+        tenant_b: TenantId,
+        app_b: NodeId,
+    ) {
+        let ta = ctx_a.tenant;
+        assert_eq!(s.count_unconfirmed(ta, app_a).await.unwrap(), 0);
+        // One suggested field and one seen field on `app_a`, plus fields on another app and tenant.
+        s.suggest(ta, app_a, &[suggestion("customer", FieldClass::Personal)])
+            .await
+            .unwrap();
+        s.record_seen(
+            ta,
+            app_a,
+            &[(FieldKind::LogField, "order_id".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+        s.suggest(ta, app_a2, &[suggestion("other_app", FieldClass::Personal)])
+            .await
+            .unwrap();
+        s.suggest(
+            tenant_b,
+            app_b,
+            &[suggestion("other_tenant", FieldClass::Personal)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.count_unconfirmed(ta, app_a).await.unwrap(), 2);
+        assert_eq!(s.count_unconfirmed(ta, app_a2).await.unwrap(), 1);
+        assert_eq!(s.count_unconfirmed(tenant_b, app_b).await.unwrap(), 1);
+        // Confirming one drops the count to 1; confirming both brings it to 0.
+        s.confirm(
+            ctx_a,
+            by_a,
+            app_a,
+            &[Confirmation {
+                field: "customer".into(),
+                kind: FieldKind::LogField,
+                class: FieldClass::Personal,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.count_unconfirmed(ta, app_a).await.unwrap(), 1);
+        s.confirm(
+            ctx_a,
+            by_a,
+            app_a,
+            &[Confirmation {
+                field: "order_id".into(),
+                kind: FieldKind::LogField,
+                class: FieldClass::Normal,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.count_unconfirmed(ta, app_a).await.unwrap(), 0);
+        assert_eq!(s.count_unconfirmed(tenant_b, app_b).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn memory_unconfirmed_count_tracks_confirmations_and_tenants() {
+        let (ta, app_a) = t();
+        let app_a2 = NodeId::new();
+        let (tb, app_b) = t();
+        let by_a = UserId(uuid::Uuid::now_v7());
+        let ctx_a = crate::apps::store::conformance::ctx(ta, by_a);
+        let s: Arc<dyn TelemetryFieldStore> = Arc::new(MemoryFieldStore::new(None));
+        unconfirmed_count_tracks_confirmations_and_tenants(
+            s, &ctx_a, by_a, app_a, app_a2, tb, app_b,
+        )
+        .await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_unconfirmed_count_tracks_confirmations_and_tenants(pool: sqlx::PgPool) {
+        use crate::apps::store::AppStore;
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::apps::store::conformance::{app, ctx};
+        let (ta, ua) = pg_tenant(&pool).await;
+        let na = pg_app_node(&pool, ta, ua).await;
+        let na2 = pg_app_node(&pool, ta, ua).await;
+        let (tb, ub) = pg_tenant(&pool).await;
+        let nb = pg_app_node(&pool, tb, ub).await;
+        let apps = crate::apps::store::postgres::PgAppStore::new(pool.clone());
+        apps.insert_app(&ctx(ta, ua), app(na, "planner"))
+            .await
+            .unwrap()
+            .unwrap();
+        apps.insert_app(&ctx(ta, ua), app(na2, "other"))
+            .await
+            .unwrap()
+            .unwrap();
+        apps.insert_app(&ctx(tb, ub), app(nb, "tenant-b"))
+            .await
+            .unwrap()
+            .unwrap();
+        let s: Arc<dyn TelemetryFieldStore> = Arc::new(PgFieldStore::new(pool.clone()));
+        unconfirmed_count_tracks_confirmations_and_tenants(s, &ctx(ta, ua), ua, na, na2, tb, nb)
+            .await;
     }
 }

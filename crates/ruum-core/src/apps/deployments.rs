@@ -152,7 +152,8 @@ pub use stages::{STAGE_NAMES, StageError};
 ///
 /// `before` is the parsed manifest (`app.yaml` as JSON) of the live deployment before the
 /// change (`None` for the first publish); `after` is the manifest of the new live deployment.
-/// `actor` is the person who published or rolled back (an agent's publish waits for a person).
+/// `actor` is the person who published or rolled back, or the agent whose publish a person
+/// approved (with its user as `on_behalf_of`; backlog W3B-3).
 #[async_trait]
 pub trait LiveReleaseHook: Send + Sync {
     async fn live_changed(

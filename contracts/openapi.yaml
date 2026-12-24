@@ -11383,6 +11383,33 @@ components:
                     oneOf:
                       - $ref: '#/components/schemas/AppJobTerms'
                       - type: 'null'
+            apis_changed:
+              type: array
+              description: The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change.
+              items:
+                type: object
+                required: [api, from, to]
+                properties:
+                  api:
+                    type: string
+                  from:
+                    oneOf:
+                      - $ref: '#/components/schemas/AppApiTerms'
+                      - type: 'null'
+                  to:
+                    oneOf:
+                      - $ref: '#/components/schemas/AppApiTerms'
+                      - type: 'null'
+            secrets_added:
+              type: array
+              description: The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added.
+              items:
+                $ref: '#/components/schemas/AppSecretName'
+            secrets_removed:
+              type: array
+              description: The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets.
+              items:
+                $ref: '#/components/schemas/AppSecretName'
             secrets_missing:
               type: array
               items:
@@ -11468,6 +11495,36 @@ components:
         timeout_seconds:
           type: integer
           description: The time limit of one run, also when app.yaml names none.
+    AppApiTerms:
+      type: object
+      description: What an API declared in `apis` of app.yaml exposes.
+      required: [visibility, protocol, audience, scopes, preview_scopes, granted_by]
+      properties:
+        visibility:
+          type: string
+          enum: [internal, external]
+        protocol:
+          type: string
+          enum: [http, events]
+        audience:
+          type: array
+          description: Sorted audience of an `external` API (`["users"]` when omitted); empty for an `internal` API.
+          items:
+            type: string
+            enum: [users, agents, partners, public]
+        scopes:
+          type: array
+          description: The scopes of the API, sorted.
+          items:
+            type: string
+        preview_scopes:
+          type: array
+          description: The scopes that previews of calling apps may use, which run code that no person approved; sorted, empty when omitted.
+          items:
+            type: string
+        granted_by:
+          description: The app role whose active holders may grant the scopes to other apps, besides people with `manage`; `null` when there is none.
+          type: [string, 'null']
     FlagChange:
       type: object
       required: [from, to]
@@ -11526,6 +11583,15 @@ components:
                     $ref: '#/components/schemas/Uuid'
                   class:
                     $ref: '#/components/schemas/DataClass'
+        review_rules:
+          type: integer
+          minimum: 1
+          description: |
+            The version of the review rules that the client was written for: what it shows of
+            `changes`. An approval needs the version of the server; without it, or with another
+            one, the answer is `409 conflict` (hint `approval_stale`, `details.reason`
+            `review_rules`), nothing is written and the request stays pending: the person did not
+            see all that the request names and reloads the page. A deny does not need it.
     AppMetricSummary:
       type: object
       required: [requests, error_rate, p50_ms, p95_ms, cold_starts, memory_mb_max]
@@ -11978,6 +12044,11 @@ components:
           $ref: '#/components/schemas/DataClass'
         confirmed:
           type: boolean
+        confirmable_classes:
+          type: array
+          description: The classes that a person can confirm for this field. A metric label takes only `normal`, a name on the platform deny-list only `secret`, a label on the deny-list none. An answer without this key is from an older server.
+          items:
+            $ref: '#/components/schemas/DataClass'
         suggested_class:
           oneOf:
             - $ref: '#/components/schemas/DataClass'

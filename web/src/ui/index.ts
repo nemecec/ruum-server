@@ -65,3 +65,5 @@ export { NameCell, NarrowLine, NarrowMeta, SortHeader, Table, TBody, Td, Th, THe
 export { Code, ProseList, Text, VisuallyHidden, type Tone } from './text/Text'
 export { ToastProvider, ToastRegion, ToastView } from './toast/Toast'
 export { useToast, type ToastApi, type ToastOptions } from './toast/useToast'
+export { hasHidden, revealHidden, shownName } from './untrusted/hidden'
+export { UntrustedNote, UntrustedText } from './untrusted/UntrustedText'
