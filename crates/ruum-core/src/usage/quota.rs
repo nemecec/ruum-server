@@ -67,14 +67,6 @@ impl Quota {
         true
     }
 
-    /// Takes `n` rows whatever the room: for a row that was promised already.
-    pub fn take_over(&mut self, tenant: TenantId, n: usize) {
-        if n > 0 {
-            *self.held.entry(tenant).or_insert(0) += n;
-            self.all += n;
-        }
-    }
-
     pub fn give_back(&mut self, tenant: TenantId, n: usize) {
         self.all = self.all.saturating_sub(n);
         if let Some(h) = self.held.get_mut(&tenant) {

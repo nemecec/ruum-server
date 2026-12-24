@@ -597,8 +597,8 @@ async fn a_tenant_fills_only_its_share() {
     assert_eq!((bytes(&*store, a).await, bytes(&*store, b).await), (4, 1));
 }
 
-/// Card TELE-KEEP: an event with held room is always recorded, also when the buffer is full or
-/// flushed in the meantime; without a commit nothing is recorded and the room is free again.
+/// Card TELE-KEEP: an event with held room is always recorded, also when the buffer is flushed in
+/// the meantime; without a commit nothing is recorded and the room is free again.
 #[tokio::test]
 async fn held_room_is_kept_until_the_commit() {
     let store = Arc::new(MemoryUsageStore::new());
@@ -618,30 +618,55 @@ async fn held_room_is_kept_until_the_commit() {
     assert!(sink.record(tele(apps[2])).await.is_err());
     assert!(sink.hold(tele(apps[2])).await.is_err());
     held.commit();
-    // Full: a counter that waits already goes on, and a drop records nothing.
-    drop(sink.hold(tele(apps[0])).await.unwrap());
-    let held = sink.hold(tele(apps[0])).await.unwrap();
     sink.flush().await;
     assert_eq!(bytes(&*store, t).await, 2);
-    // The flush took the counter: the event opens it again.
-    held.commit();
-    // A row that was not used is free again, once.
-    let two = [
-        sink.hold(tele(apps[0])).await.unwrap(),
-        sink.hold(tele(apps[0])).await.unwrap(),
-    ];
-    drop(two);
-    sink.record(tele(apps[1])).await.unwrap();
-    assert!(sink.record(tele(apps[2])).await.is_err());
+    // A drop records nothing and gives the row back.
+    drop(sink.hold(tele(apps[0])).await.unwrap());
+    // The counter is open already: the commit gives the row back.
+    sink.record(tele(apps[0])).await.unwrap();
+    sink.hold(tele(apps[0])).await.unwrap().commit();
+    // A flush takes the open counter before the commit: the event opens it again.
+    let held = sink.hold(tele(apps[0])).await.unwrap();
     sink.flush().await;
     assert_eq!(bytes(&*store, t).await, 4);
-    // Nothing is held any more.
+    held.commit();
+    // One row waits, so there is room for one more.
     sink.record(tele(apps[1])).await.unwrap();
-    sink.record(tele(apps[2])).await.unwrap();
+    assert!(sink.record(tele(apps[2])).await.is_err());
     let e = event(t, apps[0], Charged::App, Meter::TelemetryBytes, -1);
     assert!(sink.hold(e).await.is_err());
     sink.flush().await;
     assert_eq!(bytes(&*store, t).await, 6);
+}
+
+/// Kimi's second re-check of TELE-KEEP: while the store does not answer, events with held room
+/// never add up to more rows than the buffer may keep.
+#[tokio::test]
+async fn held_room_never_passes_the_limit() {
+    let store = Arc::new(MemoryUsageStore::new());
+    let room = Room {
+        all: 3,
+        shared: 3,
+        tenant: 3,
+        reserved: 3,
+    };
+    let sink = BufferedSink::with_room(Faulty::new(store.clone(), 100), room);
+    let (t, app) = (TenantId::new(), NodeId::new());
+    let tele = || event(t, app, Charged::App, Meter::TelemetryBytes, 1);
+    let mut taken = 0;
+    for _ in 0..10 {
+        // An open counter, held again, and a failed flush before the commit.
+        let _ = sink.record(tele()).await;
+        let held = sink.hold(tele()).await;
+        let waiting = sink.flush().await.waiting;
+        assert!(waiting <= room.all, "{waiting} batches wait");
+        if let Ok(held) = held {
+            held.commit();
+            taken += 1;
+        }
+    }
+    assert!(taken < 10, "a full buffer must refuse");
+    assert!(sink.flush().await.waiting <= room.all);
 }
 
 #[test]
