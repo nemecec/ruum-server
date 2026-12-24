@@ -888,19 +888,23 @@ impl PgTenantStore {
         let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
         // before the membership goes: then the user is no longer visible here. Its time is the end
-        // of all that waits for an address of this person (`left_at`): after the limit lock, by
-        // the later one of the two clocks that date grants.
+        // of all that waits for an address of this person (`left_at`). Under the limit lock, every
+        // grant that waits is in the tables, so none is newer, also one that the previous release
+        // dated by the clock of a server that is ahead.
         sqlx::query(
             "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
              updated_at) \
-             select $1, u.id, 'user', u.display_name, greatest(clock_timestamp(), $3) \
+             select $1, u.id, 'user', u.display_name, greatest(clock_timestamp(), \
+             (select max(created_at) from grants \
+              where tenant_id = $1 and grantee_kind = 'email'), \
+             (select max(created_at) from app_role_grants \
+              where tenant_id = $1 and grantee_kind = 'email')) \
              from users u where u.id = $2 \
              on conflict (tenant_id, principal_id) do update \
              set display_name = excluded.display_name, updated_at = excluded.updated_at",
         )
         .bind(t)
         .bind(user)
-        .bind(crate::now())
         .execute(&mut *tx)
         .await?;
         sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")

@@ -688,7 +688,7 @@ impl SharingStore for PgSharingStore {
             }
             Grantee::TenantMembers => {}
         }
-        let grant = Grant {
+        let mut grant = Grant {
             id: GrantId::new(),
             node_id: node,
             grantee: grantee.clone(),
@@ -702,10 +702,13 @@ impl SharingStore for PgSharingStore {
             Grantee::Email { email } => ("email", None, Some(email.clone())),
             Grantee::TenantMembers => ("tenant_members", None, None),
         };
-        let r = sqlx::query(
+        // The time of the insert, by the clock that also dates a removal (`left_at` in
+        // `tenants::postgres`): the servers' clocks can differ.
+        let r = sqlx::query_scalar(
             "insert into grants (id, tenant_id, node_id, grantee_kind, grantee_user_id, \
              grantee_email, role, created_at, created_kind, created_by, created_obo) \
-             values ($1, $2, $3, $4::grantee_kind, $5, $6, $7::grant_role, $8, $9, $10, $11)",
+             values ($1, $2, $3, $4::grantee_kind, $5, $6, $7::grant_role, clock_timestamp(), \
+             $8, $9, $10) returning created_at",
         )
         .bind(grant.id.0)
         .bind(ctx.tenant.0)
@@ -714,14 +717,13 @@ impl SharingStore for PgSharingStore {
         .bind(user)
         .bind(email)
         .bind(role_text(role))
-        .bind(grant.created_at)
         .bind(ctx.actor.actor.kind)
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await;
         match r {
-            Ok(_) => {}
+            Ok(at) => grant.created_at = at,
             Err(e) if is_unique_violation(&e) => {
                 return Err(Error::api(
                     ErrorCode::Conflict,

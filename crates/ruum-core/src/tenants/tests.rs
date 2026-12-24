@@ -3376,6 +3376,46 @@ mod email_grants {
         }
     }
 
+    /// Kimi's PEOPLE-R4-2: grants to an address whose transactions begin before a removal and
+    /// insert after it are new ones, so they count.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_grant_after_a_removal_counts_whenever_it_began(pool: sqlx::PgPool) {
+        use crate::apps::roles::{NewRoleGrant, RoleStore as _, postgres::PgRoleStore};
+        use crate::sharing::{Grantee, SharingStore as _};
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        let (authz, sharing) = stores(&pool, &t, app).await;
+        let to = Grantee::Email {
+            email: t.member.email.clone(),
+        };
+        let mut held = system(&pool).await;
+        hold::lock_for_count(&mut held, tid).await.unwrap();
+        let (tenants, c, who) = (a.tenants.clone(), oc.clone(), t.member.id);
+        let remove = tokio::spawn(async move { tenants.remove_member(&c, who).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (c, req) = (oc.clone(), view_for(to.clone()));
+        let grant = tokio::spawn(async move { sharing.share(&c, app, req).await.map(|_| ()) });
+        let (roles, c) = (PgRoleStore::new(pool.clone()), oc.clone());
+        let req = NewRoleGrant {
+            id: Uuid::now_v7(),
+            app_id: app,
+            role: "approver".into(),
+            grantee: to,
+        };
+        let role = tokio::spawn(async move { roles.add_checked(&c, authz.as_ref(), req).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!remove.is_finished() && !grant.is_finished() && !role.is_finished());
+        held.commit().await.unwrap();
+        remove.await.unwrap().unwrap();
+        grant.await.unwrap().unwrap();
+        role.await.unwrap().unwrap();
+        let (session, _) = a.identity.create_session(who, None).await.unwrap();
+        let bound = a.identity.bind_email_grants(who, session.id, true).await;
+        assert_eq!(bound.unwrap(), 2);
+    }
+
     /// Kimi's PEOPLE-2 and PEOPLE-3: after a change at the provider, the old address is no more
     /// the person's. A grant to it waits, also from a member, and a removal leaves it.
     #[sqlx::test(migrations = "../../migrations")]
@@ -3417,6 +3457,15 @@ mod email_grants {
         assert_eq!(added.written.value.grantee, to);
         let grant = added.written.value.id.0;
         let role = email_role(&pool, &t, app, &old).await;
+        // Kimi's PEOPLE-R4-1 and R4-2: a server of the previous release whose clock is ahead made
+        // one of the two, and a request that began before the removal gives a role after it.
+        let mut tx = system(&pool).await;
+        sqlx::query("update grants set created_at = now() + interval '2 seconds' where id = $1")
+            .bind(grant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         a.tenants
             .remove_member(&ctx(tid, person.id), person.id)
             .await
@@ -3436,6 +3485,7 @@ mod email_grants {
         assert_eq!(bind().await.unwrap(), 0);
         assert_eq!(a.tenants.role_of(tid, person.id).await.unwrap(), None);
         let second = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         email_role(&pool, &t, second, &old).await;
         assert_eq!(bind().await.unwrap(), 1, "only the new one");
         assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));

@@ -266,10 +266,12 @@ impl PgRoleStore {
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
         let (kind, user, email) = grantee_columns(&grant.stored_grantee());
+        // The time of the insert, not of the transaction's start, which can be before a removal
+        // that this call waited for (`left_at` in `tenants::postgres`).
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_role_grants (tenant_id, id, app_node_id, role, grantee_kind, \
-             grantee_id, grantee_email, granted_kind, granted_by, granted_obo) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {COLUMNS}"
+             grantee_id, grantee_email, granted_kind, granted_by, granted_obo, created_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp()) returning {COLUMNS}"
         )))
         .bind(ctx.tenant)
         .bind(grant.id)
