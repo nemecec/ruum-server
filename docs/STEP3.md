@@ -275,6 +275,42 @@ sum; in it, the sizes of telemetry batches and session requests are calculated, 
 **Held call bodies.** The internal gateway's budget of held bytes counts the memory of the bodies
 (blocks that never grow), not their length.
 
+### Lookups of values that Ruum does not know (card GATEWAY-LOAD; T-189, G1A-3; the numbers are provisional)
+
+Each new host name, custom domain, session cookie, sign-in code, bearer token and partner key costs the
+database or the core a question. So a client that sends a new value with each request could take these from
+everybody. Each gateway replica counts for each source (an IPv4 address, or an IPv6 `/64` and its `/48`):
+
+- **Only values that are not valid count**, each once a minute. An office behind one address uses up
+  nothing, however many people it has. The limits are in `lookup_limits.rs`.
+- **A source over its limit gets `429` with `Retry-After`**, and a page that says what happened and that a
+  sign-in stays good. It is never the `401` of a bad key: a partner must not throw a good key away.
+- **What was valid in the last hour goes on**, also from the address of a flood. The check itself still runs
+  each time, so a sign-out or a revoked key works as fast as before.
+- **A burst waits**: a source (also a whole `/48`) has few lookups in progress at once, so it reaches its
+  limit before the others are sent. That holds for values that were valid too: while the database or the
+  core is slow, one source has only these few questions open. Who gets no turn in 5 s gets the `429`.
+- There is no limit per app: with one, anybody could lock out an app's real partners.
+- The tokens of calling apps have no count, only few checks in progress at once for each called app. The
+  calls of all apps leave the platform through one address, and the gateway cannot tell who made a bad
+  token: with a count, one app could lock out another. The core checks the signature before it asks any
+  store, and has a rate for each caller that is proven. The checks for all called apps together have a
+  bound for each source (64) and for each replica (128).
+- A sign-out of a good session counts nowhere.
+- A client that asks and hangs up is counted too. A failure of the database or the core is not.
+- The recheck of an open WebSocket has no limit: it asks once a second for what the handshake proved.
+
+A full cache of the gateway lets its oldest entries go, never all.
+
+The gateway opens the 4 database connections of its report store at the start and keeps them. While a flood
+keeps a gateway busy, a new connection can take longer than a report waits for it (measured in a test).
+
+**A request goes to an app twice only when nothing can happen twice (T-101).** An app can close a kept
+connection at the moment when the gateway sends a request into it. The gateway sends the request once more,
+on a new connection, only when it is a `GET`, `HEAD` or `OPTIONS` without a body, the connection had
+answered before, and not one byte of an answer came. Before a request with a body goes to a cached address
+of a sandbox, the gateway makes one connection to see that it runs (P-92).
+
 ### App code on the gateway's origin (card GATEWAY-3; deep review GATEWAY-2 to GATEWAY-8, T-243)
 
 App code runs on the same origin as the gateway's own paths. The rules that follow from it:
@@ -1308,7 +1344,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
 - **Reports across gateway replicas (GW-SHARED, run 38; provisional, P-232)**: the handoff
   codes (60 s), the report sessions (15 min) and the report limit windows live in the platform's
   Postgres (migration 0045, tables `gateway_report_pending` and `gateway_report_windows`), which
-  every gateway replica reaches through nine `SECURITY DEFINER` functions `ruum_gateway_report_*`;
+  every gateway replica reaches through `SECURITY DEFINER` functions `ruum_gateway_report_*`;
   the role `ruum_gateway` still reads and writes no table. Keys are BLAKE3 hashes of the code or
   the cookie; the payload is sealed (AES-256-GCM, a key derived from the user-token seed, bound
   to kind, key and tenant). Each map is bounded in all and per tenant; a full map lets go only

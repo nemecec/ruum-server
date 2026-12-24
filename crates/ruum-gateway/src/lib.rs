@@ -38,11 +38,13 @@
 //! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
 pub mod activity;
+mod cache;
 pub mod check;
 pub mod connections;
 pub mod core_api;
 pub mod domains;
 pub mod host;
+pub mod lookup_limits;
 pub mod metrics;
 pub mod own_bodies;
 pub mod pages;
@@ -55,6 +57,7 @@ pub mod session;
 pub mod static_files;
 pub mod telemetry;
 pub mod token;
+mod turns;
 mod uploads;
 pub mod visit_store;
 
@@ -143,6 +146,8 @@ pub struct Gateway {
     pub partner_keys: partner::PartnerKeyCache,
     /// Per-key 1-minute rate limiter for partner API keys (card B-3a).
     pub partner_rates: partner::PartnerRateLimiter,
+    /// How many values that are not valid one source may have looked up (card GATEWAY-LOAD).
+    pub lookup_limits: lookup_limits::LookupLimits,
     /// The core's answers where sandboxes run, and the hold of cold starts (card G-1b).
     pub sandboxes: SandboxHold,
     /// The settings of the proxy to an upstream.
@@ -160,6 +165,9 @@ pub struct Gateway {
     /// The deployments whose open connections move data (card LR-2).
     pub activity: Arc<activity::Activity>,
     upstream_http: connections::Client,
+    /// Non-pooling client for the single fresh-connection retry of a safe, idempotent bodyless
+    /// request after a kept connection closes before the app answers (backlog T-101).
+    upstream_http_fresh: connections::Client,
 }
 
 impl Gateway {
@@ -184,12 +192,14 @@ impl Gateway {
             shared_visits: visit_store::SharedVisits::off(),
             partner_keys: partner::PartnerKeyCache::new(Arc::new(partner::NoPartnerKeys)),
             partner_rates: partner::PartnerRateLimiter::default(),
+            lookup_limits: lookup_limits::LookupLimits::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
             telemetry: telemetry::TelemetryState::disabled(),
             reports: reports::ReportState::disabled(),
             metrics: metrics::DeploymentMetrics::new(),
             activity: Arc::default(),
             upstream_http: proxy::client(&proxy),
+            upstream_http_fresh: proxy::fresh_client(&proxy),
             proxy,
             connections: connections::ConnectionConfig::default(),
             own_bodies: own_bodies::OwnBodies::default(),
@@ -267,6 +277,7 @@ impl Gateway {
     /// The settings of the proxy (timeouts, the body limit, WebSockets).
     pub fn with_proxy(mut self, proxy: proxy::ProxyConfig) -> Self {
         self.upstream_http = proxy::client(&proxy);
+        self.upstream_http_fresh = proxy::fresh_client(&proxy);
         self.proxy = proxy;
         self
     }
@@ -286,6 +297,12 @@ impl Gateway {
     /// The limits of the bodies that the gateway reads for itself (card GW-2).
     pub fn with_own_bodies(mut self, config: own_bodies::OwnBodyConfig) -> Self {
         self.own_bodies = own_bodies::OwnBodies::new(config);
+        self
+    }
+
+    /// The limits of the lookups of one source (card GATEWAY-LOAD).
+    pub fn with_lookup_limits(mut self, config: lookup_limits::LookupLimitsConfig) -> Self {
+        self.lookup_limits = lookup_limits::LookupLimits::new(config);
         self
     }
 
@@ -468,6 +485,18 @@ fn no_site(gw: &Gateway) -> pages::Look<'_> {
     (Frame::Live, &gw.config.ui_origin)
 }
 
+/// Asks for a lookup of a host name (card GATEWAY-LOAD). `Err` is the answer.
+async fn enter_host<'a>(
+    gw: &'a Gateway,
+    raw_host: &str,
+) -> Result<lookup_limits::Lookup<'a>, Box<Response>> {
+    let name = host::normalize(raw_host).unwrap_or_default();
+    gw.lookup_limits
+        .enter(lookup_limits::Value::host(&name))
+        .await
+        .map_err(|retry_after| Box::new(pages::too_many_unknown(no_site(gw), retry_after)))
+}
+
 /// Resolves the host of a request (steps 1 and 2 of the crate docs). `Err` is the answer.
 pub(crate) async fn site_of(
     gw: &Gateway,
@@ -475,13 +504,25 @@ pub(crate) async fn site_of(
     method: &Method,
 ) -> Result<Site, Box<Response>> {
     if let Some(app_host) = host::parse(raw_host, &gw.config.apps_domain) {
-        let resolved = match gw.hosts.lookup(&app_host).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err(Box::new(no_app(gw, &app_host, method).await)),
-            Err(e) => {
-                tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
-                return Err(Box::new(pages::unavailable(no_site(gw))));
+        let resolved = match gw.hosts.get_cached(&app_host) {
+            Some(r) => r,
+            None => {
+                let lookup = enter_host(gw, raw_host).await?;
+                let found = gw.hosts.lookup(&app_host).await;
+                // For `None`, `no_app` asks for a former address and says whether the host is
+                // unknown.
+                lookup.answered(found.as_ref().ok().and_then(|r| r.map(|_| true)));
+                match found {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
+                        return Err(Box::new(pages::unavailable(no_site(gw))));
+                    }
+                }
             }
+        };
+        let Some(resolved) = resolved else {
+            return Err(Box::new(no_app(gw, raw_host, &app_host, method).await));
         };
         let info = match gw
             .core
@@ -535,42 +576,25 @@ pub(crate) async fn site_of(
     {
         return Err(Box::new(pages::not_found(no_site(gw))));
     }
-    let resolved_domain = match gw.domains.lookup(&normalized).await {
-        Ok(Some(d)) => d,
-        Ok(None) => {
-            // First HTTPS request after Caddy issued a certificate for a `pending_certificate`
-            // host: ask the core to move it to `active`, then re-read through the narrow lookup.
-            match gw.core.activate_domain(&normalized).await {
-                Ok(Some(_)) => {
-                    gw.domains.invalidate_host(&normalized);
-                    match gw.domains.lookup(&normalized).await {
-                        Ok(Some(d)) => d,
-                        Ok(None) => return Err(Box::new(pages::not_found(no_site(gw)))),
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "ruum::gateway",
-                                error = %e,
-                                "the custom domain lookup failed after activation"
-                            );
-                            return Err(Box::new(pages::unavailable(no_site(gw))));
-                        }
-                    }
-                }
-                Ok(None) => return Err(Box::new(pages::not_found(no_site(gw)))),
+    let resolved_domain = match gw.domains.get_cached(&normalized) {
+        Some(d) => d,
+        None => {
+            let lookup = enter_host(gw, &normalized).await?;
+            let found = gw.domains.lookup(&normalized).await;
+            // For `None`, `activate_or_not_found` says whether the domain is unknown.
+            lookup.answered(found.as_ref().ok().and_then(|d| d.map(|_| true)));
+            match found {
+                Ok(d) => d,
                 Err(e) => {
-                    tracing::warn!(
-                        target: "ruum::gateway",
-                        error = %e,
-                        "the custom domain activation failed"
-                    );
+                    tracing::warn!(target: "ruum::gateway", error = %e, "the custom domain lookup failed");
                     return Err(Box::new(pages::unavailable(no_site(gw))));
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the custom domain lookup failed");
-            return Err(Box::new(pages::unavailable(no_site(gw))));
-        }
+    };
+    let resolved_domain = match resolved_domain {
+        Some(d) => d,
+        None => activate_or_not_found(gw, &normalized).await?,
     };
     let live = match gw
         .core
@@ -608,10 +632,62 @@ pub(crate) async fn site_of(
     })
 }
 
+/// First HTTPS request after Caddy issued a certificate for a `pending_certificate` host: ask
+/// the core to move it to `active`, then re-read through the narrow lookup.
+async fn activate_or_not_found(
+    gw: &Gateway,
+    normalized: &str,
+) -> Result<domains::ResolvedDomain, Box<Response>> {
+    if gw.core.is_activate_miss_cached(normalized) {
+        return Err(Box::new(pages::not_found(no_site(gw))));
+    }
+    let lookup = enter_host(gw, normalized).await?;
+    let activated = gw.core.activate_domain(normalized).await;
+    lookup.answered(activated.as_ref().ok().map(Option::is_some));
+    match activated {
+        Ok(Some(_)) => {
+            gw.domains.invalidate_host(normalized);
+            match gw.domains.lookup(normalized).await {
+                Ok(Some(d)) => Ok(d),
+                Ok(None) => Err(Box::new(pages::not_found(no_site(gw)))),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "ruum::gateway",
+                        error = %e,
+                        "the custom domain lookup failed after activation"
+                    );
+                    Err(Box::new(pages::unavailable(no_site(gw))))
+                }
+            }
+        }
+        Ok(None) => Err(Box::new(pages::not_found(no_site(gw)))),
+        Err(e) => {
+            tracing::warn!(
+                target: "ruum::gateway",
+                error = %e,
+                "the custom domain activation failed"
+            );
+            Err(Box::new(pages::unavailable(no_site(gw))))
+        }
+    }
+}
+
 /// The answer for a host that serves no app: the "moved" page when the tenant shows one at
 /// this former address (card ADDR-1; no sandbox starts, nothing is forwarded), else `404`.
-async fn no_app(gw: &Gateway, app_host: &AppHost, method: &Method) -> Response {
-    match gw.hosts.moved(app_host).await {
+async fn no_app(gw: &Gateway, raw_host: &str, app_host: &AppHost, method: &Method) -> Response {
+    let moved = match gw.hosts.get_cached_moved(app_host) {
+        Some(m) => Ok(m),
+        None => {
+            let lookup = match enter_host(gw, raw_host).await {
+                Ok(lookup) => lookup,
+                Err(r) => return *r,
+            };
+            let moved = gw.hosts.moved(app_host).await;
+            lookup.answered(moved.as_ref().ok().map(Option::is_some));
+            moved
+        }
+    };
+    match moved {
         Ok(Some(to_slug)) => {
             let domain = gw.config.apps_domain.trim_matches('.').to_ascii_lowercase();
             let to = format!("https://{to_slug}.{}.{domain}/", app_host.tenant_slug);
@@ -627,6 +703,13 @@ async fn no_app(gw: &Gateway, app_host: &AppHost, method: &Method) -> Response {
 
 /// Every request of an app origin (see the crate docs).
 pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    let source = gw
+        .lookup_limits
+        .source(reports::peer_of(&req), req.headers());
+    lookup_limits::with_source(source, handle_request(gw, req)).await
+}
+
+async fn handle_request(gw: Arc<Gateway>, req: Request) -> Response {
     let arrived = tokio::time::Instant::now();
     // One host only: two `Host` headers, or an absolute-form target whose authority is not the
     // `Host`, get 400 (the gateway decides on the request it checked; RFC 9112 3.2).
@@ -761,6 +844,9 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         check::Outcome::Forbidden => return pages::forbidden(site.look()),
         check::Outcome::RateLimited { retry_after } => {
             return pages::rate_limited(site.look(), retry_after);
+        }
+        check::Outcome::TooManyUnknown { retry_after } => {
+            return pages::too_many_unknown(site.look(), retry_after);
         }
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
@@ -911,12 +997,21 @@ async fn forward_sandbox(
         Ok(o) => o,
         Err(r) => return *r,
     };
-    // A second try only when the first address took no connection and nothing was sent. Both
+    // A second try only when the address took no connection: nothing was sent, or only a `GET`,
+    // `HEAD` or `OPTIONS` without a body on a kept connection that closed with no byte of an answer
+    // (backlog T-101, `proxy::send`), which may be sent once more. Both
     // tries share one hold (kimi-run12-g1b 2: the second one may wait for the app to listen).
+    // Requests with a body check a cached address with one connect before consuming the body
+    // (backlog P-92).
     let deadline = tokio::time::Instant::now() + gw.sandboxes.config.hold;
+    let check_cached = out.body.is_some();
     let mut again = true;
     loop {
-        let url = match gw.sandboxes.route_until(&q, deadline).await {
+        let url = match gw
+            .sandboxes
+            .route_until_checked(&q, deadline, check_cached)
+            .await
+        {
             Route::Ready(u) => u,
             Route::Busy | Route::Starting => return pages::starting(site.look()),
             Route::NotRunning => {

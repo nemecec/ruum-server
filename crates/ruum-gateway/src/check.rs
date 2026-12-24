@@ -34,12 +34,14 @@
 
 use crate::Gateway;
 use crate::Site;
+use crate::lookup_limits::Value;
+use crate::partner::ResolvedPartnerKey;
 use crate::proxy::gateway_cookie;
 use crate::session::APP_COOKIE;
 use axum::http::HeaderMap;
 use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::identity::app_sign_in::wire::{
-    AgentAnswer, AppBindingAnswer, AppBindingQuery, PartnerKeyQuery, SessionInfo,
+    AgentAnswer, AppBindingAnswer, AppBindingQuery, PartnerKeyInfo, PartnerKeyQuery, SessionInfo,
 };
 use uuid::Uuid;
 
@@ -93,6 +95,10 @@ pub enum Outcome {
     Forbidden,
     /// Partner key exceeded its per-minute rate limit: `429` with `Retry-After`.
     RateLimited { retry_after: u64 },
+    /// The visitor's source sent too many values that are not valid ([`crate::lookup_limits`]), so
+    /// this one was not looked up: `429` with `Retry-After`, never the `401` of a bad key, which
+    /// would make a partner throw a good key away.
+    TooManyUnknown { retry_after: u64 },
     /// The core could not answer: fail closed.
     Unavailable,
     /// The request is ambiguous (more than one `Authorization` header): `400`.
@@ -209,9 +215,54 @@ pub async fn check(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
 }
 
 /// Rechecks credentials for an already-open WebSocket without counting against partner or app
-/// binding rate limits (an app binding recheck writes no telemetry row either).
+/// binding rate limits (an app binding recheck writes no telemetry row either). It runs in the task
+/// of the WebSocket, which has no source ([`crate::lookup_limits`]).
 pub(crate) async fn recheck(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
     check_inner(gw, site, headers, false).await
+}
+
+/// Whether a partner key opens `site`'s app: a key of another app or tenant, a revoked and an
+/// expired one do not.
+fn key_is_good(info: &PartnerKeyInfo, site: &Site) -> bool {
+    info.app_id == site.resolved.app_id
+        && !info.revoked
+        && info.expires_at > ruum_core::now().unix_timestamp()
+}
+
+/// What the core says about the key with `hash` for `site`: `None` for a key that is unknown or
+/// another tenant's (isolation: it is refused like an unknown key). `Err`: no answer (logged).
+async fn partner_key(
+    gw: &Gateway,
+    site: &Site,
+    hash: [u8; 32],
+) -> Result<Option<PartnerKeyInfo>, ()> {
+    let resolved = gw.partner_keys.lookup(hash).await.map_err(|e| {
+        tracing::warn!(target: "ruum::gateway", error = %e, "the partner key lookup failed");
+    })?;
+    let Some(query) = resolved.and_then(|r| partner_query(site, &r)) else {
+        return Ok(None);
+    };
+    gw.core.partner_key(&query).await.map_err(|e| {
+        tracing::warn!(target: "ruum::gateway", error = %e, "the partner key check failed");
+    })
+}
+
+/// The question to the core about a key; none for a key of another tenant.
+fn partner_query(site: &Site, key: &ResolvedPartnerKey) -> Option<PartnerKeyQuery> {
+    (key.tenant_id == site.resolved.tenant_id).then_some(PartnerKeyQuery {
+        tenant_id: site.resolved.tenant_id,
+        app_id: site.resolved.app_id,
+        key_id: key.key_id,
+    })
+}
+
+/// [`partner_key`] from the caches alone; `None` when a question is needed.
+fn cached_partner_key(gw: &Gateway, site: &Site, hash: [u8; 32]) -> Option<Option<PartnerKeyInfo>> {
+    let resolved = gw.partner_keys.get_cached(hash)?;
+    match resolved.and_then(|r| partner_query(site, &r)) {
+        Some(query) => gw.core.cached_partner_key(&query),
+        None => Some(None),
+    }
 }
 
 async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool) -> Outcome {
@@ -237,40 +288,27 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
         return Outcome::Unauthorized;
     }
     let hash = ruum_core::identity::secret::sha256(token);
-    let resolved = match gw.partner_keys.lookup(hash).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Outcome::Unauthorized,
-        Err(e) => {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the partner key lookup failed");
-            return Outcome::Unavailable;
+    let info = match cached_partner_key(gw, site, hash) {
+        Some(info) => info,
+        None => {
+            let value = Value::partner_key(site.resolved.app_id, &hash);
+            let lookup = match gw.lookup_limits.enter(value).await {
+                Ok(lookup) => lookup,
+                Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
+            };
+            let info = partner_key(gw, site, hash).await;
+            let good =
+                |i: &Option<PartnerKeyInfo>| i.as_ref().is_some_and(|i| key_is_good(i, site));
+            lookup.answered(info.as_ref().ok().map(good));
+            match info {
+                Ok(info) => info,
+                Err(()) => return Outcome::Unavailable,
+            }
         }
     };
-    // Isolation: a key of tenant A on tenant B's app host is refused like an unknown key.
-    if resolved.tenant_id != site.resolved.tenant_id {
+    let Some(info) = info.filter(|i| key_is_good(i, site)) else {
         return Outcome::Unauthorized;
-    }
-    let info = match gw
-        .core
-        .partner_key(&PartnerKeyQuery {
-            tenant_id: site.resolved.tenant_id,
-            app_id: site.resolved.app_id,
-            key_id: resolved.key_id,
-        })
-        .await
-    {
-        Ok(Some(info)) => info,
-        Ok(None) => return Outcome::Unauthorized,
-        Err(e) => {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the partner key check failed");
-            return Outcome::Unavailable;
-        }
     };
-    if info.app_id != site.resolved.app_id
-        || info.revoked
-        || info.expires_at <= ruum_core::now().unix_timestamp()
-    {
-        return Outcome::Unauthorized;
-    }
     if !info.api_open {
         return Outcome::Forbidden;
     }
@@ -309,7 +347,12 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
     if token.len() > ruum_core::apps::runtime_tokens::MAX_TOKEN_BYTES {
         return Outcome::Unauthorized;
     }
-    match gw
+    let value = Value::app_call(site.resolved.app_id, token);
+    let lookup = match gw.lookup_limits.enter(value).await {
+        Ok(lookup) => lookup,
+        Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
+    };
+    let answer = gw
         .core
         .app_binding(&AppBindingQuery {
             tenant_id: site.resolved.tenant_id,
@@ -317,8 +360,10 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
             token: token.to_string(),
             recheck: !count_rate,
         })
-        .await
-    {
+        .await;
+    let valid = |a: &AppBindingAnswer| !matches!(a, AppBindingAnswer::Unauthorized);
+    lookup.answered(answer.as_ref().ok().map(valid));
+    match answer {
         Ok(AppBindingAnswer::Allowed(info)) => {
             if info.expires_at <= ruum_core::now().unix_timestamp() {
                 return Outcome::Unauthorized;
@@ -377,7 +422,21 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
             }
             _ => {}
         }
-        match gw.core.agent(&site.binding, token).await {
+        let agent_answer = match gw.core.cached_agent(&site.binding, token) {
+            Some(answer) => Ok(answer),
+            None => {
+                let value = Value::bearer(&site.binding, token);
+                let lookup = match gw.lookup_limits.enter(value).await {
+                    Ok(lookup) => lookup,
+                    Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
+                };
+                let answer = gw.core.agent(&site.binding, token).await;
+                let valid = |a: &AgentAnswer| matches!(a, AgentAnswer::Agent { .. });
+                lookup.answered(answer.as_ref().ok().map(valid));
+                answer
+            }
+        };
+        match agent_answer {
             Err(e) => {
                 tracing::warn!(target: "ruum::gateway", error = %e, "the agent check failed");
                 return Outcome::Unavailable;
@@ -410,11 +469,23 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
         }
     };
     let session = match gateway_cookie(headers, APP_COOKIE) {
-        Some(secret) => match gw.core.session(&site.binding, &secret).await {
-            Ok(info) => info.map(|i| (i, secret)),
-            Err(e) => {
-                tracing::warn!(target: "ruum::gateway", error = %e, "the session check failed");
-                return Outcome::Unavailable;
+        Some(secret) => match gw.core.cached_session(&site.binding, &secret) {
+            Some(info) => info.map(|i| (i, secret)),
+            None => {
+                let value = Value::session(&site.binding, &secret);
+                let lookup = match gw.lookup_limits.enter(value).await {
+                    Ok(lookup) => lookup,
+                    Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
+                };
+                let info = gw.core.session(&site.binding, &secret).await;
+                lookup.answered(info.as_ref().ok().map(Option::is_some));
+                match info {
+                    Ok(info) => info.map(|i| (i, secret)),
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::gateway", error = %e, "the session check failed");
+                        return Outcome::Unavailable;
+                    }
+                }
             }
         },
         None => None,

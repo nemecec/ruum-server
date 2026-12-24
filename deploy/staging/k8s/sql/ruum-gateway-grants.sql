@@ -8,7 +8,8 @@
 -- (migration 0034, card B-3a: partner API keys), ruum_app_domain_lookup(text) (migration 0038,
 -- card W-5: active custom domains) and the nine ruum_gateway_report_* functions of the shared
 -- report state (migration 0045, card GW-SHARED: handoff codes, report sessions and limit
--- windows of all gateway replicas) and the three ruum_gateway_visit_* functions of the shared visit
+-- windows of all gateway replicas), ruum_gateway_report_admit_v2 (migration 0087, card
+-- GATEWAY-LOAD: the same limits, and which one is full) and the three ruum_gateway_visit_* functions of the shared visit
 -- map (migration 0046, card REPORT-5: the traces and raw-copy locators of visits) and
 -- ruum_gateway_trace_claim (migration 0073, card CONSENT-1: one page keeps a trace) and nothing else.
 -- CNPG makes the role (managed roles,
@@ -57,6 +58,9 @@ BEGIN
   END IF;
   IF to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_gateway_report_admit_v2(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_admit_v2(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer) TO ruum_gateway;
   END IF;
   IF to_regprocedure('public.ruum_gateway_report_sweep(integer)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_gateway_report_sweep(integer) TO ruum_gateway;
@@ -121,6 +125,7 @@ BEGIN
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_release(bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_end(bytea)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_admit_v2(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_report_sweep(integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_put(uuid[], bytea[], smallint[], bytea[], integer, integer, integer)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_gateway_visit_get(uuid, bytea)')::oid, 0)

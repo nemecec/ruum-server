@@ -7,8 +7,8 @@
 
 use ruum_core::TenantId;
 use ruum_gateway::host::{AppHost, HostLookup, PgHostLookup};
-use ruum_gateway::reports::store::conformance;
-use ruum_gateway::reports::{Kind, PgReportStore, ReportStore};
+use ruum_gateway::reports::store::{REPORT_POOL_SIZE, conformance};
+use ruum_gateway::reports::{AdmitOutcome, Kind, PgReportStore, ReportStore};
 use ruum_gateway::token::UserTokenSigner;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -228,6 +228,7 @@ async fn the_store_keeps_no_value_and_the_role_no_table(pool: PgPool) {
         "ruum_gateway_report_release(bytea)",
         "ruum_gateway_report_end(bytea)",
         "ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)",
+        "ruum_gateway_report_admit_v2(uuid, smallint[], bytea[], integer[], smallint[], integer, integer, integer)",
         "ruum_gateway_report_sweep(integer)",
     ] {
         let public: bool =
@@ -445,4 +446,256 @@ async fn a_held_lock_fails_reports_fast_and_leaves_the_lookups_alone(pool: PgPoo
             .await
             .unwrap()
     );
+}
+
+/// Backlog T-340: `ruum_gateway_report_put`, `ruum_gateway_report_admit` and
+/// `ruum_gateway_report_admit_v2` refuse transactions whose isolation level is not `read committed`
+/// (SQLSTATE `25001`), because under repeatable read or serializable their counts before writes
+/// see a snapshot older than the advisory lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn report_put_and_admit_refuse_non_read_committed(pool: PgPool) {
+    let t = uuid::Uuid::now_v7();
+    let k = vec![7u8; 32];
+    let sqlstate = |err: sqlx::Error| match err {
+        sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()),
+        other => panic!("expected database error, got {other:?}"),
+    };
+    for level in ["repeatable read", "serializable"] {
+        // ruum_gateway_report_put
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "set transaction isolation level {level}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query_scalar::<_, bool>(
+            "select ruum_gateway_report_put('code', $1, $2, $3, 1000, 100, 10)",
+        )
+        .bind(&k)
+        .bind(t)
+        .bind(vec![1u8; 8])
+        .fetch_one(&mut *tx)
+        .await;
+        assert_eq!(
+            sqlstate(r.unwrap_err()).as_deref(),
+            Some("25001"),
+            "put {level}"
+        );
+        tx.rollback().await.unwrap();
+
+        // ruum_gateway_report_admit
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "set transaction isolation level {level}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query_scalar::<_, bool>(
+            "select ruum_gateway_report_admit($1, array[1]::smallint[], array[$2]::bytea[], \
+             array[5]::int[], array[1]::smallint[], 1000, 100, 10)",
+        )
+        .bind(t)
+        .bind(&k)
+        .fetch_one(&mut *tx)
+        .await;
+        assert_eq!(
+            sqlstate(r.unwrap_err()).as_deref(),
+            Some("25001"),
+            "admit {level}"
+        );
+        tx.rollback().await.unwrap();
+
+        // ruum_gateway_report_admit_v2
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "set transaction isolation level {level}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let r = sqlx::query_as::<_, (bool, Option<i16>, Option<Vec<u8>>, Option<i32>)>(
+            "select admitted, full_kind, full_bucket, full_until_ms \
+             from ruum_gateway_report_admit_v2($1, array[1]::smallint[], array[$2]::bytea[], \
+             array[5]::int[], array[1]::smallint[], 1000, 100, 10)",
+        )
+        .bind(t)
+        .bind(&k)
+        .fetch_one(&mut *tx)
+        .await;
+        assert_eq!(
+            sqlstate(r.unwrap_err()).as_deref(),
+            Some("25001"),
+            "admit_v2 {level}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}
+
+/// Backlog T-344: `ruum_gateway_report_admit_v2` (and `_admit`) check live buckets for room
+/// BEFORE taking the global advisory lock `pg_advisory_xact_lock(7262401, 3)`. So while another
+/// session holds that lock, a request whose bucket is already full is refused immediately with
+/// the full bucket and its remaining window time, while a request with room still waits for the
+/// lock (positive control).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_bucket_refuses_without_waiting_for_the_global_lock(pool: PgPool) {
+    let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32]).unwrap();
+    let report_pool = PgReportStore::pool_options()
+        .connect_with(PgReportStore::connect_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    let store = PgReportStore::new(report_pool, &tokens);
+    let t = TenantId::new();
+    let window = Duration::from_secs(60);
+    let full_key = ruum_gateway::core_api::credential_key("t344-full");
+    let open_key = ruum_gateway::core_api::credential_key("t344-open");
+
+    // Fill `full_key` up to its limit of 2.
+    assert_eq!(
+        store
+            .admit_checked(t, &[], &[(7, full_key, 2)], window, 100, 100)
+            .await
+            .unwrap(),
+        AdmitOutcome::Admitted
+    );
+    assert_eq!(
+        store
+            .admit_checked(t, &[], &[(7, full_key, 2)], window, 100, 100)
+            .await
+            .unwrap(),
+        AdmitOutcome::Admitted
+    );
+
+    // Hold the global advisory lock on another session.
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(7262401, 3)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // Refused via the lock-free pre-check: fast, returns the full bucket and remaining window.
+    let started = Instant::now();
+    let outcome = store
+        .admit_checked(t, &[], &[(7, full_key, 2)], window, 100, 100)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "full bucket waited for the global lock: {:?}",
+        started.elapsed()
+    );
+    match outcome {
+        AdmitOutcome::Refused(Some(fb)) => {
+            assert_eq!(fb.kind, 7);
+            assert_eq!(fb.bucket, full_key);
+            assert!(fb.until > Duration::ZERO && fb.until <= window);
+        }
+        other => panic!("expected Refused(Some(full)), got {other:?}"),
+    }
+
+    // Legacy boolean wrapper also refuses lock-free.
+    let started = Instant::now();
+    let legacy: bool = sqlx::query_scalar(
+        "select ruum_gateway_report_admit($1, array[7]::smallint[], array[$2]::bytea[], \
+         array[2]::int[], array[1]::smallint[], 60000, 100, 100)",
+    )
+    .bind(t.0)
+    .bind(&full_key[..])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!legacy);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // Positive control: a bucket with room still needs the lock and times out while held.
+    let r = store
+        .admit_checked(t, &[], &[(7, open_key, 2)], window, 100, 100)
+        .await;
+    assert!(r.is_err(), "open bucket bypassed the global lock: {r:?}");
+
+    sqlx::query("select pg_advisory_unlock(7262401, 3)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .admit_checked(t, &[], &[(7, open_key, 2)], window, 100, 100)
+            .await
+            .unwrap(),
+        AdmitOutcome::Admitted
+    );
+}
+
+/// Backlog T-344: "full" ends with the window. The time that the store gives is never past the
+/// window's end (so a replica that keeps "full" for that time refuses nobody after it), and after
+/// the end the check before the lock lets the visitor in, also when the old row is still there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_bucket_has_room_again_when_its_window_ends(pool: PgPool) {
+    let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32]).unwrap();
+    let store = PgReportStore::new(pool.clone(), &tokens);
+    let t = TenantId::new();
+    // Not a whole number of seconds: a time rounded up to one would be past the end.
+    let window = Duration::from_millis(1400);
+    let bucket = [(
+        7,
+        ruum_gateway::core_api::credential_key("t344-window"),
+        1u32,
+    )];
+    let admit = async || {
+        store
+            .admit_checked(t, &[], &bucket, window, 100, 100)
+            .await
+            .unwrap()
+    };
+    assert_eq!(admit().await, AdmitOutcome::Admitted);
+    let started_by = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    let AdmitOutcome::Refused(Some(full)) = admit().await else {
+        panic!("the bucket is full");
+    };
+    assert!(full.until > Duration::ZERO);
+    assert!(
+        full.until <= window - (asked - started_by),
+        "{:?} is past the end of the window",
+        full.until
+    );
+    tokio::time::sleep_until((started_by + window + Duration::from_millis(20)).into()).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("select count(*) from gateway_report_windows")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(rows, 1, "the old row is still there");
+    assert_eq!(admit().await, AdmitOutcome::Admitted);
+}
+
+/// The store has all its connections before it needs them, with the pool that `main.rs` takes (the
+/// only way to one from the address of a database): while a flood keeps the gateway busy, a new one can take longer than the store waits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_report_store_opens_all_its_connections_at_the_start(pool: PgPool) {
+    use sqlx::ConnectOptions;
+    let url = pool.connect_options().to_url_lossy();
+    let report_pool = PgReportStore::pool(url.as_str()).await.unwrap();
+    assert_eq!(
+        report_pool.options().get_min_connections(),
+        REPORT_POOL_SIZE
+    );
+    // `pool` waits 2 s at most; on a busy machine the rest comes after that. Nothing here asks the
+    // pool for a connection.
+    for _ in 0..300 {
+        if report_pool.size() == REPORT_POOL_SIZE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(report_pool.size(), REPORT_POOL_SIZE);
 }

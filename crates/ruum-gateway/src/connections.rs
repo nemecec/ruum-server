@@ -30,7 +30,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -55,7 +55,150 @@ pub const KEEP_UNUSED: Duration = Duration::from_secs(30);
 
 /// An HTTP/1.1 client with bounded buffers: hyper's own, not `reqwest`, which cannot bound them. It
 /// follows no redirect and uses no proxy of the environment.
-pub type Client = legacy::Client<HttpsConnector<HttpConnector>, Body>;
+pub type Client = legacy::Client<HttpsConnector<Watched>, Body>;
+
+/// What happened on a connection to an app since its last request that has no side effects began
+/// (backlog T-101). hyper has one error for a connection that closed before the answer and for
+/// one that closed inside its head, so the connection itself says which it was.
+#[derive(Debug, Default)]
+pub struct Exchange {
+    /// Any byte came, ever.
+    ever: AtomicBool,
+    /// The connection had answered another request before this one.
+    kept: AtomicBool,
+    /// A byte came after the request began.
+    answered: AtomicBool,
+}
+
+impl Exchange {
+    /// Bytes go to the app. Only the start of a `GET`, `HEAD` or `OPTIONS` request begins a new
+    /// exchange; after any other bytes [`Self::unanswered`] can only stay `false`.
+    fn wrote(&self, bytes: &[u8]) {
+        if [&b"GET "[..], b"HEAD ", b"OPTIONS "]
+            .iter()
+            .any(|m| bytes.starts_with(m))
+        {
+            self.kept
+                .store(self.ever.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.answered.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn read(&self) {
+        self.ever.store(true, Ordering::SeqCst);
+        self.answered.store(true, Ordering::SeqCst);
+    }
+
+    /// The request went into a kept connection, and not one byte of an answer came.
+    pub fn unanswered(&self) -> bool {
+        self.kept.load(Ordering::SeqCst) && !self.answered.load(Ordering::SeqCst)
+    }
+
+    /// The exchange of the connection that a request got ([`legacy::connect::capture_connection`]).
+    pub fn of(captured: &legacy::connect::CaptureConnection) -> Option<Arc<Exchange>> {
+        let mut extras = axum::http::Extensions::new();
+        captured
+            .connection_metadata()
+            .as_ref()?
+            .get_extras(&mut extras);
+        extras.remove::<Arc<Exchange>>()
+    }
+}
+
+/// An [`HttpConnector`] whose connections have an [`Exchange`].
+#[derive(Clone)]
+pub struct Watched(HttpConnector);
+
+impl tower::Service<axum::http::Uri> for Watched {
+    type Response = TokioIo<WatchedStream>;
+    type Error = <HttpConnector as tower::Service<axum::http::Uri>>::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: axum::http::Uri) -> Self::Future {
+        let connecting = self.0.call(uri);
+        Box::pin(async move {
+            Ok(TokioIo::new(WatchedStream {
+                io: connecting.await?.into_inner(),
+                exchange: Arc::default(),
+            }))
+        })
+    }
+}
+
+/// A connection of [`Watched`].
+pub struct WatchedStream {
+    io: TcpStream,
+    exchange: Arc<Exchange>,
+}
+
+impl legacy::connect::Connection for WatchedStream {
+    fn connected(&self) -> legacy::connect::Connected {
+        self.io.connected().extra(self.exchange.clone())
+    }
+}
+
+impl AsyncRead for WatchedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.exchange.read();
+        }
+        r
+    }
+}
+
+impl AsyncWrite for WatchedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write(cx, buf);
+        // Only what went out: a write that waits is polled again with the same bytes.
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            this.exchange.wrote(buf);
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0)
+            && let Some(first) = bufs.iter().find(|b| !b.is_empty())
+        {
+            this.exchange.wrote(first);
+        }
+        r
+    }
+}
 
 /// Makes the connections of a [`Client`]; each socket has `buffer` bytes for each direction.
 fn connector(connect_timeout: Duration, buffer: usize) -> HttpConnector {
@@ -75,12 +218,32 @@ pub fn client(connect_timeout: Duration, tls: Option<rustls::ClientConfig>) -> C
         .with_tls_config(tls.unwrap_or_else(no_trust))
         .https_or_http()
         .enable_http1()
-        .wrap_connector(http);
+        .wrap_connector(Watched(http));
     legacy::Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(KEEP_UNUSED)
         .pool_max_idle_per_host(UNUSED_PER_ADDRESS)
+        .http1_max_buf_size(HTTP_BUFFER)
+        .build(connector)
+}
+
+/// A [`Client`] that never keeps or reuses idle connections (`pool_max_idle_per_host(0)`), with
+/// the same bounded socket and HTTP buffers as [`client`]. Used for the single fresh-connection
+/// retry of a safe, idempotent bodyless request after a kept connection closes before the app
+/// answers (backlog T-101).
+pub fn fresh_client(connect_timeout: Duration) -> Client {
+    let mut http = connector(connect_timeout, SOCKET_BUFFER);
+    http.enforce_http(true);
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(no_trust())
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(Watched(http));
+    legacy::Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(0)
         .http1_max_buf_size(HTTP_BUFFER)
         .build(connector)
 }
@@ -339,6 +502,26 @@ mod tests {
         ] {
             assert!((SMALL..=2 * SMALL).contains(&size), "{size}");
         }
+    }
+
+    #[test]
+    fn an_exchange_is_unanswered_only_on_a_kept_connection_without_a_byte() {
+        let e = Exchange::default();
+        e.wrote(b"GET / HTTP/1.1\r\n");
+        // A new connection: that the app closed it is the app's doing.
+        assert!(!e.unanswered());
+        e.read();
+        e.wrote(b"GET /2 HTTP/1.1\r\n");
+        assert!(e.unanswered());
+        // The rest of a long head changes nothing; a byte of an answer does, also in between.
+        e.wrote(b"x-more: 1\r\n\r\n");
+        assert!(e.unanswered());
+        e.read();
+        assert!(!e.unanswered());
+        e.wrote(b"x-more: 2\r\n\r\n");
+        assert!(!e.unanswered());
+        e.wrote(b"POST / HTTP/1.1\r\n");
+        assert!(!e.unanswered());
     }
 
     #[test]

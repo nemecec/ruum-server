@@ -174,6 +174,9 @@ pub struct Opts {
     /// Card LR-2: the time between two reports of open connections (the default when `None`).
     /// The world reports nothing by itself.
     pub activity_every: Option<Duration>,
+    /// Card GATEWAY-LOAD (backlogs G1A-3, T-189): per-source and per-app miss limits before DB or
+    /// core lookups (the defaults when `None`).
+    pub lookup_limits: Option<ruum_gateway::lookup_limits::LookupLimitsConfig>,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -695,6 +698,9 @@ impl World {
             .with_report_code_ttl(REPORT_CODE_TTL);
             if let Some(every) = opts.activity_every {
                 gateway_value = gateway_value.with_activity_every(every);
+            }
+            if let Some(lookup_limits) = opts.lookup_limits {
+                gateway_value = gateway_value.with_lookup_limits(lookup_limits);
             }
             if let Some(ttl) = opts.report_session_ttl {
                 gateway_value = gateway_value.with_report_session_ttl(ttl);

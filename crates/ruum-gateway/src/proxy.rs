@@ -90,7 +90,7 @@
 
 use crate::activity::{EventLines, Meter};
 use crate::check::Visitor;
-use crate::connections::{Client, Warning};
+use crate::connections::{Client, Exchange, Warning};
 use crate::reports::address;
 use crate::sandbox::Places;
 use crate::uploads::{self, Upload};
@@ -101,6 +101,7 @@ use axum::response::Response;
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, header};
+use hyper_util::client::legacy;
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -478,6 +479,20 @@ pub fn client(cfg: &ProxyConfig) -> Client {
     crate::connections::client(cfg.connect_timeout, None)
 }
 
+/// A non-pooling client for the single fresh-connection retry of a safe, idempotent request
+/// without a body after a kept connection closes before the app answers (backlog T-101).
+pub fn fresh_client(cfg: &ProxyConfig) -> Client {
+    crate::connections::fresh_client(cfg.connect_timeout)
+}
+
+/// Whether a request may be tried once more on a fresh connection when a kept upstream connection
+/// closes before any answer arrives (backlog T-101): only safe, idempotent methods (`GET`,
+/// `HEAD`, `OPTIONS`), without a body and not a WebSocket upgrade. Requests with side effects
+/// (`POST`, `PUT`, `PATCH`, `DELETE`, or any custom method) are never sent twice.
+pub fn may_retry_closed(method: &Method, has_body: bool, is_upgrade: bool) -> bool {
+    !has_body && !is_upgrade && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
 /// Whether a request is a WebSocket upgrade: `GET`, `Upgrade: websocket` and the token
 /// `upgrade` in `Connection` (names and values without case).
 pub fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
@@ -831,10 +846,15 @@ pub async fn send(
             (holding(b, slot.clone()), upload)
         }
     };
+    let retryable = may_retry_closed(&out.method, had_body, out.upgrade.is_some());
+    let retry_headers = retryable.then(|| headers.clone());
+    let retry_uri = retryable.then(|| uri.clone());
+    let first_byte_deadline = tokio::time::Instant::now() + cfg.first_byte;
     let mut request = Request::new(body);
     *request.method_mut() = out.method.clone();
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
+    let connection = legacy::connect::capture_connection(&mut request);
     // A failed or slow answer to a request with a body may be the visitor's doing (a slow or
     // broken upload): it never counts toward the automatic rollback (card W-3c).
     let failed = || {
@@ -861,6 +881,41 @@ pub async fn send(
         Some(Err(e)) if e.is_connect() => {
             tracing::warn!(target: "ruum::gateway", "the upstream took no connection");
             return Sent::NoConnection((!had_body).then_some(out));
+        }
+        Some(Err(e)) if retryable && Exchange::of(&connection).is_some_and(|x| x.unanswered()) => {
+            // Backlog T-101: a kept connection failed before one byte of an answer came. Try once
+            // more on a fresh (non-pooled) connection within the same first-byte deadline.
+            tracing::debug!(target: "ruum::gateway", error = %e, "kept upstream connection closed; retrying once on a fresh connection");
+            let mut retry_req = Request::new(Body::empty());
+            *retry_req.method_mut() = out.method.clone();
+            *retry_req.uri_mut() = retry_uri.expect("retry_uri present when retryable");
+            *retry_req.headers_mut() = retry_headers.expect("retry_headers present when retryable");
+            match tokio::time::timeout_at(
+                first_byte_deadline,
+                gw.upstream_http_fresh.request(retry_req),
+            )
+            .await
+            {
+                Err(_) => {
+                    failed();
+                    return Sent::Answer(pages::timeout(site.look()));
+                }
+                Ok(Err(e2)) if e2.is_connect() => {
+                    tracing::warn!(target: "ruum::gateway", "the upstream took no connection on retry");
+                    return Sent::NoConnection(Some(out));
+                }
+                Ok(Err(e2)) => {
+                    tracing::warn!(target: "ruum::gateway", error = %e2, "the upstream did not answer on retry");
+                    failed();
+                    return Sent::Answer(pages::page(
+                        StatusCode::BAD_GATEWAY,
+                        "The app did not answer.",
+                        site.frame(),
+                        &gw.config.ui_origin,
+                    ));
+                }
+                Ok(Ok(r)) => r,
+            }
         }
         Some(Err(e)) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the upstream did not answer");
@@ -1601,5 +1656,34 @@ mod tests {
         );
         assert_eq!(parts[1], id);
         assert_ne!(new_traceparent().1, id);
+    }
+
+    /// Backlog T-101: only safe, idempotent methods without a body (and never upgrades or methods
+    /// with side effects) may be tried once more on a fresh connection.
+    #[test]
+    fn only_safe_idempotent_bodyless_requests_may_retry_a_closed_connection() {
+        for safe in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(may_retry_closed(&safe, false, false), "{safe}");
+            assert!(!may_retry_closed(&safe, true, false), "{safe} with body");
+            assert!(!may_retry_closed(&safe, false, true), "{safe} upgrade");
+        }
+        let custom = Method::from_bytes(b"PURGE").unwrap();
+        for side_effect in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::CONNECT,
+            custom,
+        ] {
+            assert!(
+                !may_retry_closed(&side_effect, false, false),
+                "{side_effect}"
+            );
+            assert!(
+                !may_retry_closed(&side_effect, true, false),
+                "{side_effect}"
+            );
+        }
     }
 }

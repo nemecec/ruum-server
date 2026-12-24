@@ -3,6 +3,6 @@
 # refused request counts nowhere, so a flood cannot spend other buckets.
 DESCRIPTION="a refused report request still counts"
 FILE="crates/ruum-gateway/src/reports/store.rs"
-PERL='s/        if !all_room \{\n            return false;\n        \}/        let _ = all_room;/'
+PERL='s/        if !all_room \{\n            return AdmitOutcome::Refused\(full_bucket\);\n        \}/        let _ = (all_room, full_bucket);/'
 TESTS="-p ruum-gateway --lib reports::"
 PLACEHOLDER=0

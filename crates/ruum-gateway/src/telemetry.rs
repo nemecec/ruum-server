@@ -1143,6 +1143,9 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         check::Outcome::RateLimited { retry_after } => {
             return pages::rate_limited(site.look(), retry_after);
         }
+        check::Outcome::TooManyUnknown { retry_after } => {
+            return pages::too_many_unknown(site.look(), retry_after);
+        }
         check::Outcome::SignIn | check::Outcome::Unauthorized => {
             return pages::unauthorized(site.look());
         }

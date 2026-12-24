@@ -184,8 +184,10 @@ async fn run() -> Result<(), String> {
         .max_connections(8)
         .connect_lazy(&database_url)
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
-    // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1).
+    // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1). Its
+    // connections are open before the first visitor comes (card GATEWAY-LOAD).
     let report_pool = PgReportStore::pool(&database_url)
+        .await
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
     let internal = required("RUUM_GATEWAY_INTERNAL_URL")?;
     let sandboxes = HttpSandboxes::new(&internal).map_err(|e| e.to_string())?;

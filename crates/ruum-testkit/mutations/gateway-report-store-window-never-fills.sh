@@ -3,7 +3,7 @@
 # all gateway replicas together.
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="ruum_gateway_report_admit counts every request as the first of its window"
-FILE="migrations/0045_gateway_report_state.sql"
+FILE="migrations/0087_gateway_report_state_guards.sql"
 PERL='s/set count = w\.count \+ 1/set count = 1/'
 TESTS="-p ruum-gateway --test report_store_pg"
 PLACEHOLDER=0

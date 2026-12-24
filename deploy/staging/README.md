@@ -444,6 +444,10 @@ fake gh, docker and staging steps.
   checked (`--expect-deployed`). The Lease lasts 30 minutes and is renewed after the backup and
   after the migration step; a deploy that lost it stops before its next step. A crashed deploy
   leaves the lock until it expires (or the admin clears `spec.holderIdentity`).
+- **After migration 0087 (card GATEWAY-LOAD), run no platform step from a checkout older than that
+  card.** Its `k8s/sql/ruum-gateway-grants.sql` does not know `ruum_gateway_report_admit_v2` and stops
+  with "ruum_gateway may execute 1 other security definer functions". A rollback of the release needs nothing: the
+  older gateway uses the old function, which stays.
 - An older commit than the deployed one needs `--rollback`: the same path; its migration step
   has nothing to do. The controller finds the order itself (GitHub's compare API) and refuses an
   older commit without a rollback. **`--rollback` goes back one release only** (finding 2): the target must be
@@ -781,9 +785,11 @@ cluster does not become Ready. Restore such a generation with `DATA_CLUSTER=off`
 
 The CNPG cluster `pg` has `max_connections` 100 (`charts/platform/templates/cnpg.yaml`); Postgres
 keeps 3 of them for superusers (`superuser_reserved_connections`, the default), which CNPG's
-instance manager and the backup plugin use. The roles share the other 97. Every pool is lazy: it
-opens a connection only when a request needs one, and the side pools close idle connections after
-60 s. "Pods" counts a rollout too: the replicas plus `maxSurge` 1 of the Deployment.
+instance manager and the backup plugin use. The roles share the other 97. Every pool but one is
+lazy: it opens a connection only when a request needs one, and the side pools of the server close
+idle connections after 60 s. The gateway opens the report store's 4 connections at its start and
+keeps them (card GATEWAY-LOAD), so 8 are always in use, and 12 during a rollout. "Pods"
+counts a rollout too: the replicas plus `maxSurge` 1 of the Deployment.
 `tests/connection-budget.sh` reads every number of this table from the charts and the code and
 fails when one changes without this table (run it at every pool or replica change).
 
