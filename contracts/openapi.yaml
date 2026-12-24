@@ -10410,7 +10410,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: How many statements ran under this grant (from the query log; failed and refused calls and requests for an approval do not count).
+          description: How many statements ran under this grant (counted in the query log, so entries that the retention deleted are missing; failed and refused calls and requests for an approval do not count).
         created_at:
           $ref: '#/components/schemas/Timestamp'
     DatabaseAccessGrantPage:
