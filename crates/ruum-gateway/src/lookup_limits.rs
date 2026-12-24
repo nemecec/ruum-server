@@ -1,323 +1,344 @@
-//! Rate limits before uncached host, cookie, bearer or partner-key lookups reach the database or
-//! the core (backlogs G1A-3 and T-189).
+//! How many values that Ruum does not know one source may have looked up (card GATEWAY-LOAD,
+//! backlog G1A-3 and T-189): host names, custom domains, session cookies, sign-in codes, bearer
+//! tokens, partner keys and tokens of calling apps. Each of them costs the database or the core a
+//! question, so one client that sends a new value with each request must not take these from
+//! everybody else.
 //!
-//! Each uncached lookup is charged to the requesting client's source bucket (IPv4 address or IPv6
-//! `/64`, keyed BLAKE3 hash so no raw IP is kept). A cache hit costs nothing. So one source that
-//! floods random host names, random cookies, random bearer tokens or random well-formed partner
-//! keys is refused before the database or the core is asked, while another source (another space's
-//! visitor, or a legitimate visitor on the same app) keeps its own bucket and is unaffected.
+//! - **Only what is not valid counts.** The caches keep an answer for about 3 s, so an active
+//!   visitor is looked up about 20 times a minute, and an office has one address. A value whose
+//!   answer was "unknown" or "not valid" counts once per window, however often it comes; all its
+//!   lookups together have a bound [`REPEATS`] times as high.
+//! - **A source over its limit** is not looked up: `429` with `Retry-After`. A value that was
+//!   valid in this replica within [`KNOWN_TTL`] goes on: so the visitors that share the address
+//!   with a flood keep their apps. The lookup itself still decides on each request.
+//! - **A burst waits.** Until the first answers are there, nothing is counted. So a source has a
+//!   few lookups in progress at once, the others wait for a turn, and look at the count again when
+//!   they get it. Valid values never wait for long: a lookup takes milliseconds.
+//! - **A source** is an IPv4 address or an IPv6 `/64`, and also the IPv6 `/48` with
+//!   [`NETWORK_FACTOR`] times the allowance ([`crate::reports::address`] says why). It is kept as
+//!   a hash with a key of this process, never as an address.
+//! - The calls of apps leave the platform through one address. So their tokens count per called
+//!   app, and a calling app (as its token names it) that was valid there goes on.
 //!
-//! For partner API keys (T-189), a per-app unknown-key budget also caps distributed unknown-key
-//! floods against one app, answering the same `401` before the database or the core is asked.
+//! The source belongs to the request ([`with_source`], a task-local value). A task that the request
+//! starts has none and is not limited: only the recheck of an open WebSocket looks up anything
+//! there, once a second and with the values that the handshake proved.
 //!
-//! All default numbers below are provisional (chosen without production traffic; measure and tune
-//! after real use, in the backlog's words).
+//! All numbers are provisional: chosen without real traffic, for the owner to confirm.
 
+use crate::cache::LruTtlMap;
 use crate::connections::Warning;
-use crate::reports::address;
+use crate::reports::address::{self, Prefix};
+use crate::turns::{InFlight, Turn};
 use axum::http::HeaderMap;
+use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::{NodeId, TenantId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Length of one lookup-miss rate-limit window (provisional).
+/// Provisional: how long a source's values count.
 pub const LOOKUP_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Provisional: unknown host names and custom domains of one source per window.
+pub const UNKNOWN_HOSTS: u32 = 120;
+/// Provisional: session cookies and sign-in codes that are not valid, of one source per window.
+pub const UNKNOWN_SESSIONS: u32 = 120;
+/// Provisional: bearer tokens of one source per window that are no agent's. Higher than the
+/// others: an app's own tokens look the same, and those belong to ordinary visitors.
+pub const UNKNOWN_BEARERS: u32 = 600;
+/// Provisional: partner keys that are not valid, of one source per window.
+pub const UNKNOWN_PARTNER_KEYS: u32 = 60;
+/// Provisional: tokens of calling apps that are not valid, of one source for one called app per
+/// window.
+pub const UNKNOWN_APP_CALLS: u32 = 120;
+/// Provisional: all lookups of values that are not valid, as a multiple of the limits above.
+pub const REPEATS: u32 = 10;
+/// Provisional: the allowance of an IPv6 `/48`, as a multiple of a `/64`'s.
+pub const NETWORK_FACTOR: u32 = 8;
+/// Provisional: lookups of one source in progress at once that ask the database (its pool has 8
+/// connections, `main.rs`).
+pub const DATABASE_LOOKUPS_AT_ONCE: usize = 4;
+/// Provisional: lookups of one source in progress at once that ask the core.
+pub const CORE_LOOKUPS_AT_ONCE: usize = 16;
+/// Provisional: how long a lookup waits for its turn.
+pub const LOOKUP_WAIT: Duration = Duration::from_secs(5);
+/// Provisional: how long a value that was valid passes a limit of its source.
+pub const KNOWN_TTL: Duration = Duration::from_secs(3600);
+/// Provisional: the most sources with a count, and the most values that were valid. A full map
+/// lets the oldest go.
+pub const LOOKUP_LIMIT_MAX: usize = 50_000;
 
-/// Provisional (backlog G1A-3): uncached host and custom-domain lookups per source address per
-/// minute before the database or core is asked.
-pub const HOST_MISS_PER_SOURCE_PER_MINUTE: u32 = 120;
-
-/// Provisional (backlog G1A-3): uncached app session cookie, agent bearer, and failed app-binding
-/// bearer lookups per source address per minute before the core is asked.
-pub const CREDENTIAL_MISS_PER_SOURCE_PER_MINUTE: u32 = 120;
-
-/// Provisional (backlog T-189): uncached partner API key lookups per source address per minute
-/// before the database or core is asked (answered with `401`).
-pub const PARTNER_KEY_MISS_PER_SOURCE_PER_MINUTE: u32 = 60;
-
-/// Provisional (backlog T-189): unknown or invalid partner API key lookups per app per minute
-/// before the database or core is asked (answered with `401`).
-pub const PARTNER_KEY_UNKNOWN_PER_APP_PER_MINUTE: u32 = 300;
-
-/// Provisional (backlog G1A-3): most source or app buckets kept in each lookup-limit map.
-pub const LOOKUP_LIMIT_MAX_BUCKETS: usize = 50_000;
-
-/// Opaque keyed hash of a client source address (IPv4 `/32` or IPv6 `/64`). Never holds a raw IP.
+/// What is looked up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SourceKey([u8; 32]);
-
-impl SourceKey {
-    /// Fallback bucket when no peer address is present (e.g. direct unit calls without a listener).
-    pub const UNKNOWN: Self = Self([0u8; 32]);
+enum Kind {
+    Host,
+    Session,
+    Bearer,
+    PartnerKey,
+    AppCall,
 }
 
-tokio::task_local! {
-    static REQUEST_SOURCE: Option<SourceKey>;
-}
-
-/// Runs `f` with `source` as the current request's source bucket.
-pub(crate) async fn with_source<F: Future>(source: SourceKey, f: F) -> F::Output {
-    REQUEST_SOURCE.scope(Some(source), f).await
-}
-
-/// The current request's source bucket (`None` outside an HTTP request, such as WebSocket
-/// background rechecks).
-pub(crate) fn current_source() -> Option<SourceKey> {
-    REQUEST_SOURCE.try_with(|s| *s).ok().flatten()
-}
-
-/// Settings for [`LookupLimits`]. Defaults are the named provisional constants above.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The settings of [`LookupLimits`]; the defaults are the constants of this module.
+#[derive(Clone, Copy, Debug)]
 pub struct LookupLimitsConfig {
     pub window: Duration,
-    pub host_miss_per_source: u32,
-    pub credential_miss_per_source: u32,
-    pub partner_key_miss_per_source: u32,
-    pub partner_key_unknown_per_app: u32,
-    pub max_buckets: usize,
+    pub hosts: u32,
+    pub sessions: u32,
+    pub bearers: u32,
+    pub partner_keys: u32,
+    pub app_calls: u32,
+    pub database_at_once: usize,
+    pub core_at_once: usize,
+    pub wait: Duration,
+    pub known_ttl: Duration,
+    pub max: usize,
 }
 
 impl Default for LookupLimitsConfig {
     fn default() -> Self {
         Self {
             window: LOOKUP_LIMIT_WINDOW,
-            host_miss_per_source: HOST_MISS_PER_SOURCE_PER_MINUTE,
-            credential_miss_per_source: CREDENTIAL_MISS_PER_SOURCE_PER_MINUTE,
-            partner_key_miss_per_source: PARTNER_KEY_MISS_PER_SOURCE_PER_MINUTE,
-            partner_key_unknown_per_app: PARTNER_KEY_UNKNOWN_PER_APP_PER_MINUTE,
-            max_buckets: LOOKUP_LIMIT_MAX_BUCKETS,
+            hosts: UNKNOWN_HOSTS,
+            sessions: UNKNOWN_SESSIONS,
+            bearers: UNKNOWN_BEARERS,
+            partner_keys: UNKNOWN_PARTNER_KEYS,
+            app_calls: UNKNOWN_APP_CALLS,
+            database_at_once: DATABASE_LOOKUPS_AT_ONCE,
+            core_at_once: CORE_LOOKUPS_AT_ONCE,
+            wait: LOOKUP_WAIT,
+            known_ttl: KNOWN_TTL,
+            max: LOOKUP_LIMIT_MAX,
         }
     }
 }
 
-struct WindowEntry {
-    seq: u64,
+impl LookupLimitsConfig {
+    fn limit(&self, kind: Kind) -> u32 {
+        match kind {
+            Kind::Host => self.hosts,
+            Kind::Session => self.sessions,
+            Kind::Bearer => self.bearers,
+            Kind::PartnerKey => self.partner_keys,
+            Kind::AppCall => self.app_calls,
+        }
+    }
+
+    fn at_once(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Host | Kind::PartnerKey => self.database_at_once,
+            Kind::Session | Kind::Bearer | Kind::AppCall => self.core_at_once,
+        }
+    }
+}
+
+type Hash32 = [u8; 32];
+
+/// The source of a request: keyed hashes of its address and of its network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    host: Hash32,
+    network: Option<Hash32>,
+}
+
+impl Source {
+    /// All requests without a known peer together (only a router without connection info).
+    const UNKNOWN: Self = Self {
+        host: [0; 32],
+        network: None,
+    };
+}
+
+tokio::task_local! {
+    static REQUEST_SOURCE: Source;
+}
+
+/// Runs `f`, the whole work of a request, with its source.
+pub(crate) async fn with_source<F: Future>(source: Source, f: F) -> F::Output {
+    REQUEST_SOURCE.scope(source, f).await
+}
+
+/// A value to look up.
+pub(crate) struct Value {
+    kind: Kind,
+    /// The called app of [`Value::app_call`].
+    app: Option<NodeId>,
+    /// What counts.
+    counts: Hash32,
+    /// What passes a limit after it was valid.
+    known: Hash32,
+}
+
+impl Value {
+    fn new(kind: Kind, parts: &[&[u8]]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(&[kind as u8]);
+        for p in parts {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p);
+        }
+        let hash = *h.finalize().as_bytes();
+        Self {
+            kind,
+            app: None,
+            counts: hash,
+            known: hash,
+        }
+    }
+
+    /// An app's host name or a custom domain.
+    pub(crate) fn host(name: &str) -> Self {
+        Self::new(Kind::Host, &[name.as_bytes()])
+    }
+
+    /// The cookie of an app session.
+    pub(crate) fn session(binding: &AppBinding, secret: &str) -> Self {
+        Self::new(
+            Kind::Session,
+            &[binding.app_id.0.as_bytes(), secret.as_bytes()],
+        )
+    }
+
+    /// The code of a sign-in on an app origin.
+    pub(crate) fn code(code: &str) -> Self {
+        Self::new(Kind::Session, &[b"code", code.as_bytes()])
+    }
+
+    /// A bearer token: of an agent, or an app's own.
+    pub(crate) fn bearer(binding: &AppBinding, token: &str) -> Self {
+        Self::new(
+            Kind::Bearer,
+            &[binding.app_id.0.as_bytes(), token.as_bytes()],
+        )
+    }
+
+    /// The hash of a partner key, for `app`.
+    pub(crate) fn partner_key(app: NodeId, hash: &Hash32) -> Self {
+        Self::new(Kind::PartnerKey, &[app.0.as_bytes(), hash])
+    }
+
+    /// The token of an app that calls `app`. Such a token lives a minute, so what passes a limit
+    /// is the caller that it names. That name is not proven: it opens only the way to the core,
+    /// which checks the token.
+    pub(crate) fn app_call(app: NodeId, token: &str) -> Self {
+        let app_bytes = app.0.as_bytes();
+        let caller = claimed_caller(token);
+        let caller = caller.as_deref().unwrap_or(token);
+        Self {
+            app: Some(app),
+            known: Self::new(Kind::AppCall, &[app_bytes, b"caller", caller.as_bytes()]).counts,
+            ..Self::new(Kind::AppCall, &[app_bytes, token.as_bytes()])
+        }
+    }
+}
+
+/// The caller that the token of a calling app names (`sub`), not checked.
+fn claimed_caller(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1)?)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
+    Some(claims.get("sub")?.as_str()?.to_string())
+}
+
+/// Whose count: the kind, the source (or its network) and the called app of an app's call.
+type Bucket = (Kind, Hash32, Option<NodeId>);
+
+/// What a source sent in its window.
+struct Count {
     start: Instant,
-    count: u32,
+    /// The values that were not valid, each once (the first bytes of its hash).
+    values: HashSet<u64>,
+    /// The lookups that found such a value.
+    lookups: u32,
 }
 
-struct WindowState<K> {
-    max_buckets: usize,
-    window: Duration,
-    next_seq: u64,
-    entries: HashMap<K, WindowEntry>,
-    /// `(seq, key)` ordered by window start so expired entries sit at the front.
-    order: VecDeque<(u64, K)>,
+#[derive(Default)]
+struct Counts {
+    of: HashMap<Bucket, Count>,
+    /// The buckets by the start of their window.
+    order: VecDeque<(Instant, Bucket)>,
 }
 
-impl<K: Hash + Eq + Clone> WindowState<K> {
-    fn new(max_buckets: usize, window: Duration) -> Self {
-        Self {
-            max_buckets: max_buckets.max(1),
-            window: window.max(Duration::from_millis(1)),
-            next_seq: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
+impl Counts {
+    /// The seconds until `bucket` may look up again, when it is over `limit`.
+    fn over(&self, bucket: &Bucket, limit: u32, window: Duration, now: Instant) -> Option<u64> {
+        let c = self.of.get(bucket)?;
+        let left = window.checked_sub(now.duration_since(c.start))?;
+        let over = c.values.len() >= limit as usize || c.lookups >= limit.saturating_mul(REPEATS);
+        (over && !left.is_zero()).then(|| left.as_secs() + 1)
     }
 
-    fn compact_if_needed(&mut self) {
-        let limit = self.max_buckets.saturating_mul(2).saturating_add(64);
-        if self.order.len() > limit {
-            let entries = &self.entries;
-            self.order
-                .retain(|(seq, k)| entries.get(k).is_some_and(|e| e.seq == *seq));
-        }
-    }
-
-    fn push_key(&mut self, key: &K) -> u64 {
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let seq = self.next_seq;
-        self.order.push_back((seq, key.clone()));
-        seq
-    }
-
-    fn drop_expired_front(&mut self, now: Instant) {
-        while let Some((seq, front_key)) = self.order.front() {
-            match self.entries.get(front_key) {
-                Some(e) if e.seq == *seq && now.duration_since(e.start) < self.window => break,
-                Some(e) if e.seq == *seq => {
-                    let (_, k) = self.order.pop_front().expect("checked front");
-                    self.entries.remove(&k);
-                }
-                _ => {
-                    self.order.pop_front();
-                }
-            }
-        }
-    }
-
-    /// Makes room for a new `key` when the map is full: drops expired windows first, then drops
-    /// the oldest live window that is NOT over `limit` (scanning at most 64 entries so a flood
-    /// never causes O(N) work). Returns `Err(retry_after_secs)` if every inspected window is live
-    /// and over its limit (fail closed without resetting over-limit attackers).
-    fn ensure_room(&mut self, key: &K, limit: u32, now: Instant) -> Result<(), u64> {
-        if self.entries.contains_key(key) {
-            return Ok(());
-        }
-        self.drop_expired_front(now);
-        if self.entries.len() < self.max_buckets {
-            return Ok(());
-        }
-        let mut kept_over = Vec::new();
-        let mut freed = false;
-        for _ in 0..64 {
-            let Some((seq, k)) = self.order.pop_front() else {
+    fn count(&mut self, bucket: Bucket, value: u64, window: Duration, max: usize, now: Instant) {
+        // Ended windows go first; a full map then lets its oldest window go.
+        while let Some((start, oldest)) = self.order.front() {
+            let full = self.of.len() >= max.max(1) && !self.of.contains_key(&bucket);
+            if now.duration_since(*start) < window && !full {
                 break;
-            };
-            match self.entries.get(&k) {
-                Some(e) if e.seq == seq => {
-                    if now.duration_since(e.start) >= self.window || e.count < limit {
-                        self.entries.remove(&k);
-                        freed = true;
-                        break;
-                    }
-                    kept_over.push((seq, k));
-                }
-                _ => {}
             }
+            self.of.remove(oldest);
+            self.order.pop_front();
         }
-        for item in kept_over.into_iter().rev() {
-            self.order.push_front(item);
-        }
-        if freed || self.entries.len() < self.max_buckets {
-            Ok(())
-        } else {
-            let oldest = self
-                .order
-                .front()
-                .and_then(|(_, k)| self.entries.get(k))
-                .map(|e| e.start)
-                .unwrap_or(now);
-            let left = self.window.saturating_sub(now.duration_since(oldest));
-            Err(left.as_secs().max(1))
-        }
-    }
-
-    fn hit(&mut self, key: K, limit: u32, now: Instant) -> Option<u64> {
-        if limit == 0 {
-            return Some(self.window.as_secs().max(1));
-        }
-        if let Err(retry) = self.ensure_room(&key, limit, now) {
-            return Some(retry);
-        }
-        let roll_needed = self
-            .entries
-            .get(&key)
-            .is_some_and(|e| now.duration_since(e.start) >= self.window);
-        if roll_needed || !self.entries.contains_key(&key) {
-            let seq = self.push_key(&key);
-            self.entries.insert(
-                key,
-                WindowEntry {
-                    seq,
-                    start: now,
-                    count: 1,
-                },
-            );
-            self.compact_if_needed();
-            return None;
-        }
-        let e = self.entries.get_mut(&key).expect("present");
-        if e.count >= limit {
-            let left = self.window.saturating_sub(now.duration_since(e.start));
-            return Some(left.as_secs().max(1));
-        }
-        e.count += 1;
-        None
-    }
-
-    fn is_limited(&mut self, key: &K, limit: u32, now: Instant) -> Option<u64> {
-        if limit == 0 {
-            return Some(self.window.as_secs().max(1));
-        }
-        let e = self.entries.get(key)?;
-        if now.duration_since(e.start) >= self.window {
-            self.entries.remove(key);
-            return None;
-        }
-        if e.count >= limit {
-            let left = self.window.saturating_sub(now.duration_since(e.start));
-            Some(left.as_secs().max(1))
-        } else {
-            None
-        }
-    }
-
-    fn record(&mut self, key: K, limit: u32, now: Instant) {
-        if self.ensure_room(&key, limit, now).is_err() {
-            return;
-        }
-        let roll_needed = self
-            .entries
-            .get(&key)
-            .is_some_and(|e| now.duration_since(e.start) >= self.window);
-        if roll_needed || !self.entries.contains_key(&key) {
-            let seq = self.push_key(&key);
-            self.entries.insert(
-                key,
-                WindowEntry {
-                    seq,
-                    start: now,
-                    count: 1,
-                },
-            );
-            self.compact_if_needed();
-        } else if let Some(e) = self.entries.get_mut(&key) {
-            e.count = e.count.saturating_add(1);
-        }
+        let c = self.of.entry(bucket).or_insert_with(|| {
+            self.order.push_back((now, bucket));
+            Count {
+                start: now,
+                values: HashSet::new(),
+                lookups: 0,
+            }
+        });
+        c.values.insert(value);
+        c.lookups = c.lookups.saturating_add(1);
     }
 }
 
-struct WindowLimiter<K> {
-    state: Mutex<WindowState<K>>,
-}
-
-impl<K: Hash + Eq + Clone> WindowLimiter<K> {
-    fn new(max_buckets: usize, window: Duration) -> Self {
-        Self {
-            state: Mutex::new(WindowState::new(max_buckets, window)),
-        }
-    }
-
-    fn hit(&self, key: K, limit: u32, now: Instant) -> Option<u64> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hit(key, limit, now)
-    }
-
-    fn is_limited(&self, key: &K, limit: u32, now: Instant) -> Option<u64> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_limited(key, limit, now)
-    }
-
-    fn record(&self, key: K, limit: u32, now: Instant) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(key, limit, now);
-    }
-}
-
-/// Per-source and per-app miss rate limiters protecting the gateway's database and core API calls
-/// (backlogs G1A-3 and T-189).
+/// The limits of the lookups in this replica (see the module docs).
 pub struct LookupLimits {
     config: LookupLimitsConfig,
-    /// Random per-process key for hashing client addresses (no raw IPs kept).
-    hash_key: [u8; 32],
-    host_misses: WindowLimiter<SourceKey>,
-    credential_misses: WindowLimiter<SourceKey>,
-    app_binding_failures: WindowLimiter<SourceKey>,
-    partner_key_sources: WindowLimiter<SourceKey>,
-    partner_key_apps: WindowLimiter<(TenantId, NodeId)>,
+    /// Of this process, so nobody can find an address by trying all of them.
+    hash_key: Hash32,
+    counts: Mutex<Counts>,
+    known: LruTtlMap<Hash32, ()>,
+    in_progress: InFlight<Bucket>,
+}
+
+/// A lookup that may go on. It holds the source's turn, so drop it when the answer is there.
+pub(crate) struct Lookup<'a> {
+    limits: &'a LookupLimits,
+    value: Value,
+    /// Where a value that is not valid counts.
+    buckets: Vec<(Bucket, u32)>,
+    turns: Vec<Turn<'a, Bucket>>,
+}
+
+impl Lookup<'_> {
+    /// Says what the answer was. An error is no answer: then the lookup is only dropped.
+    pub(crate) fn answered(self, valid: bool) {
+        if valid {
+            self.limits.is_valid(&self.value);
+            return;
+        }
+        // A bad token that names a good caller does not take the caller's place from it.
+        if self.value.known == self.value.counts {
+            self.limits.known.remove(&self.value.known);
+        }
+        let mut first = [0; 8];
+        first.copy_from_slice(&self.value.counts[..8]);
+        let c = &self.limits.config;
+        let mut counts = self.limits.counts();
+        for (bucket, _) in &self.buckets {
+            counts.count(
+                *bucket,
+                u64::from_le_bytes(first),
+                c.window,
+                c.max,
+                Instant::now(),
+            );
+        }
+    }
 }
 
 impl Default for LookupLimits {
@@ -331,137 +352,100 @@ impl LookupLimits {
         let mut hash_key = [0u8; 32];
         rand::fill(&mut hash_key[..]);
         Self {
-            host_misses: WindowLimiter::new(config.max_buckets, config.window),
-            credential_misses: WindowLimiter::new(config.max_buckets, config.window),
-            app_binding_failures: WindowLimiter::new(config.max_buckets, config.window),
-            partner_key_sources: WindowLimiter::new(config.max_buckets, config.window),
-            partner_key_apps: WindowLimiter::new(config.max_buckets, config.window),
             config,
             hash_key,
+            counts: Mutex::default(),
+            known: LruTtlMap::new(config.max),
+            in_progress: InFlight::new(tokio::sync::Semaphore::MAX_PERMITS),
         }
     }
 
-    /// Computes the keyed source bucket of a request's client address (IPv4 `/32` or IPv6 `/64`).
-    pub fn source_key(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> SourceKey {
-        address::client(peer, headers)
-            .and_then(|(ip, _)| {
-                address::bucket_key(&self.hash_key, TenantId(Uuid::nil()), ip, address::Prefix::Host)
-            })
-            .map(SourceKey)
-            .unwrap_or(SourceKey::UNKNOWN)
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Counts one uncached host or custom-domain lookup for `source`. Returns `Some(retry_after)`
-    /// when `source` is over its budget, before the database or core is asked (backlog G1A-3).
-    pub fn admit_host_miss(&self, source: SourceKey) -> Option<u64> {
-        let limited = self
-            .host_misses
-            .hit(source, self.config.host_miss_per_source, Instant::now());
-        if limited.is_some() {
-            static WARNING: Warning = Warning::new();
-            if let Some(more) = WARNING.due() {
-                tracing::warn!(
-                    target: "ruum::gateway",
-                    more,
-                    "a source exceeded its uncached host-lookup budget"
-                );
-            }
+    /// The source of a request that came from `peer`.
+    pub fn source(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Source {
+        let Some((ip, _)) = address::client(peer, headers) else {
+            return Source::UNKNOWN;
+        };
+        // No tenant: the count is about the client, whatever it asks for.
+        let key = |p| address::bucket_key(&self.hash_key, TenantId(Uuid::nil()), ip, p);
+        Source {
+            host: key(Prefix::Host).unwrap_or_default(),
+            network: key(Prefix::Network),
         }
-        limited
     }
 
-    /// Counts one uncached session-cookie or agent-bearer lookup for `source`. Returns
-    /// `Some(retry_after)` when `source` is over its budget, before the core is asked (G1A-3).
-    pub fn admit_credential_miss(&self, source: SourceKey) -> Option<u64> {
-        let limited = self.credential_misses.hit(
-            source,
-            self.config.credential_miss_per_source,
-            Instant::now(),
-        );
-        if limited.is_some() {
-            static WARNING: Warning = Warning::new();
-            if let Some(more) = WARNING.due() {
-                tracing::warn!(
-                    target: "ruum::gateway",
-                    more,
-                    "a source exceeded its uncached credential-lookup budget"
-                );
-            }
+    /// `value` was valid: it passes a limit of its source from now on.
+    pub(crate) fn is_valid(&self, value: &Value) {
+        self.known.put(value.known, (), self.config.known_ttl);
+    }
+
+    /// Tests: forgets what was valid, as a gateway that just started.
+    pub fn forget_valid(&self) {
+        self.known.clear();
+    }
+
+    /// Asks for a lookup of `value` for the current request, before the database or the core is
+    /// asked. `Err`: the seconds to wait. Tell the [`Lookup`] the answer.
+    pub(crate) async fn enter(&self, value: Value) -> Result<Lookup<'_>, u64> {
+        let (kind, app) = (value.kind, value.app);
+        let known = self.known.get(&value.known).is_some();
+        let mut lookup = Lookup {
+            limits: self,
+            value,
+            buckets: Vec::new(),
+            turns: Vec::new(),
+        };
+        let Ok(source) = REQUEST_SOURCE.try_with(|s| *s) else {
+            return Ok(lookup);
+        };
+        // The first time that a known value is not valid (a sign-out, a revoked key) is free. The
+        // caller of an app's call is only a claim, so its bad tokens always count.
+        if !known || lookup.value.known != lookup.value.counts {
+            let network = source.network.map(|n| ((kind, n, app), NETWORK_FACTOR));
+            lookup.buckets = std::iter::once(((kind, source.host, app), 1))
+                .chain(network)
+                .collect();
         }
-        limited
-    }
-
-    /// Whether `source` has exceeded its budget of failed `app_binding` token checks (read-only so
-    /// valid uncached app-to-app calls are never limited).
-    pub fn app_binding_source_limited(&self, source: SourceKey) -> Option<u64> {
-        self.app_binding_failures.is_limited(
-            &source,
-            self.config.credential_miss_per_source,
-            Instant::now(),
-        )
-    }
-
-    /// Records one failed `app_binding` token check for `source`.
-    pub fn record_app_binding_failure(&self, source: SourceKey) {
-        self.app_binding_failures.record(
-            source,
-            self.config.credential_miss_per_source,
-            Instant::now(),
-        );
-    }
-
-    /// Checks both the per-source uncached partner-key budget and the per-app unknown-key budget
-    /// before the database or core is asked (backlog T-189). Returns `false` when refused (caller
-    /// answers `401`).
-    pub fn admit_partner_key_miss(
-        &self,
-        source: SourceKey,
-        tenant: TenantId,
-        app: NodeId,
-    ) -> bool {
-        let now = Instant::now();
-        if self
-            .partner_key_apps
-            .is_limited(&(tenant, app), self.config.partner_key_unknown_per_app, now)
-            .is_some()
-        {
-            static APP_WARNING: Warning = Warning::new();
-            if let Some(more) = APP_WARNING.due() {
-                tracing::warn!(
-                    target: "ruum::gateway",
-                    tenant = %tenant,
-                    app = %app,
-                    more,
-                    "an app exceeded its unknown partner-key lookup budget"
-                );
-            }
-            return false;
+        if known {
+            return Ok(lookup);
         }
-        if self
-            .partner_key_sources
-            .hit(source, self.config.partner_key_miss_per_source, now)
-            .is_some()
-        {
-            static SRC_WARNING: Warning = Warning::new();
-            if let Some(more) = SRC_WARNING.due() {
-                tracing::warn!(
-                    target: "ruum::gateway",
-                    more,
-                    "a source exceeded its uncached partner-key lookup budget"
-                );
-            }
-            return false;
+        self.refuse_over(kind, &lookup.buckets)?;
+        let deadline = tokio::time::Instant::now() + self.config.wait;
+        for (bucket, factor) in lookup.buckets.clone() {
+            let at_once = self.config.at_once(kind).saturating_mul(factor as usize);
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Some(turn) = self.in_progress.turn(bucket, at_once, left).await else {
+                static WARNING: Warning = Warning::new();
+                if let Some(more) = WARNING.due() {
+                    tracing::warn!(target: "ruum::gateway", ?kind, more, "a lookup of a source got no turn");
+                }
+                return Err(1);
+            };
+            lookup.turns.push(turn);
         }
-        true
+        // The answers of the lookups before this one are counted now.
+        self.refuse_over(kind, &lookup.buckets)?;
+        Ok(lookup)
     }
 
-    /// Records one unknown/invalid partner-key lookup against `(tenant, app)` (backlog T-189).
-    pub fn record_partner_key_unknown(&self, tenant: TenantId, app: NodeId) {
-        self.partner_key_apps.record(
-            (tenant, app),
-            self.config.partner_key_unknown_per_app,
-            Instant::now(),
-        );
+    fn refuse_over(&self, kind: Kind, buckets: &[(Bucket, u32)]) -> Result<(), u64> {
+        let (limit, window, now) = (self.config.limit(kind), self.config.window, Instant::now());
+        let counts = self.counts();
+        let over = buckets
+            .iter()
+            .find_map(|(b, factor)| counts.over(b, limit.saturating_mul(*factor), window, now));
+        drop(counts);
+        let Some(retry_after) = over else {
+            return Ok(());
+        };
+        static WARNING: Warning = Warning::new();
+        if let Some(more) = WARNING.due() {
+            tracing::warn!(target: "ruum::gateway", ?kind, more, "a source sent too many values that are not valid");
+        }
+        Err(retry_after)
     }
 }
 
@@ -469,94 +453,196 @@ impl LookupLimits {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
 
-    #[test]
-    fn per_source_host_and_credential_limits_isolate_sources() {
-        let limits = LookupLimits::new(LookupLimitsConfig {
-            host_miss_per_source: 2,
-            credential_miss_per_source: 2,
+    fn source(l: &LookupLimits, addr: &str) -> Source {
+        l.source(Some(ip(addr)), &HeaderMap::new())
+    }
+
+    /// One lookup of `host` from `addr`: whether it went on.
+    async fn ask(l: &LookupLimits, addr: &str, host: &str, valid: bool) -> bool {
+        with_source(source(l, addr), async {
+            match l.enter(Value::host(host)).await {
+                Ok(lookup) => {
+                    lookup.answered(valid);
+                    true
+                }
+                Err(retry) => {
+                    assert!(retry >= 1);
+                    false
+                }
+            }
+        })
+        .await
+    }
+
+    fn limits(hosts: u32) -> LookupLimits {
+        LookupLimits::new(LookupLimitsConfig {
+            hosts,
+            ..LookupLimitsConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn only_values_that_are_not_valid_count_and_each_source_alone() {
+        let l = limits(3);
+        for i in 0..100 {
+            assert!(ask(&l, "198.51.100.1", &format!("good{i}"), true).await);
+        }
+        for i in 0..3 {
+            assert!(ask(&l, "198.51.100.1", &format!("bad{i}"), false).await);
+        }
+        assert!(!ask(&l, "198.51.100.1", "bad3", false).await);
+        assert!(!ask(&l, "198.51.100.1", "new", true).await);
+        // What was valid before goes on, for everybody behind the address.
+        assert!(ask(&l, "198.51.100.1", "good7", true).await);
+        assert!(ask(&l, "203.0.113.2", "new", true).await);
+        // Outside a request nothing is limited.
+        assert!(l.enter(Value::host("bad9")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_value_that_comes_again_counts_once_but_not_without_end() {
+        let l = limits(3);
+        for _ in 0..3 * REPEATS - 1 {
+            assert!(ask(&l, "198.51.100.1", "old-tab", false).await);
+        }
+        assert!(ask(&l, "198.51.100.1", "new", false).await);
+        assert!(!ask(&l, "198.51.100.1", "old-tab", false).await);
+    }
+
+    #[tokio::test]
+    async fn a_value_that_ended_is_free_once_and_passes_no_limit_after_that() {
+        let l = limits(1);
+        assert!(ask(&l, "198.51.100.1", "a", true).await);
+        assert!(ask(&l, "198.51.100.1", "a", false).await);
+        assert!(ask(&l, "198.51.100.1", "a", false).await);
+        assert!(!ask(&l, "198.51.100.1", "a", false).await);
+    }
+
+    #[tokio::test]
+    async fn a_limit_ends_with_its_window() {
+        let l = LookupLimits::new(LookupLimitsConfig {
+            hosts: 1,
+            window: Duration::from_millis(300),
             ..LookupLimitsConfig::default()
         });
-        let a = limits.source_key(Some(ip("198.51.100.1")), &HeaderMap::new());
-        let b = limits.source_key(Some(ip("203.0.113.2")), &HeaderMap::new());
-        assert_ne!(a, b);
+        assert!(ask(&l, "198.51.100.1", "a", false).await);
+        assert!(!ask(&l, "198.51.100.1", "b", false).await);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(ask(&l, "198.51.100.1", "b", false).await);
+        assert_eq!(l.counts().of.len(), 1);
+        assert_eq!(l.counts().order.len(), 1);
+    }
 
-        assert_eq!(limits.admit_host_miss(a), None);
-        assert_eq!(limits.admit_host_miss(a), None);
-        assert!(limits.admit_host_miss(a).is_some());
-        // Source B has its own bucket.
-        assert_eq!(limits.admit_host_miss(b), None);
+    /// A client gets a whole `/48` of IPv6 easily: it counts as one source with a larger allowance.
+    #[tokio::test]
+    async fn an_ipv6_network_has_a_limit_too() {
+        let l = limits(2);
+        let mut passed = 0;
+        for i in 0..40 {
+            let addr = format!("2001:db8:7:{i:x}::1");
+            passed += usize::from(ask(&l, &addr, &format!("bad{i}"), false).await);
+        }
+        assert_eq!(passed, 2 * NETWORK_FACTOR as usize);
+        assert!(ask(&l, "2001:db8:8::1", "other", false).await);
+    }
 
-        assert_eq!(limits.admit_credential_miss(a), None);
-        assert_eq!(limits.admit_credential_miss(a), None);
-        assert!(limits.admit_credential_miss(a).is_some());
-        assert_eq!(limits.admit_credential_miss(b), None);
+    #[tokio::test]
+    async fn a_burst_stops_before_its_answers_are_counted() {
+        let l = Arc::new(limits(5));
+        let (now, most, all) = <(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+        let mut tasks = Vec::new();
+        for i in 0..200 {
+            let (l, now, most, all) = (l.clone(), now.clone(), most.clone(), all.clone());
+            tasks.push(tokio::spawn(async move {
+                with_source(source(&l, "198.51.100.1"), async {
+                    if let Ok(lookup) = l.enter(Value::host(&format!("bad{i}"))).await {
+                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        all.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        lookup.answered(false);
+                    }
+                })
+                .await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), DATABASE_LOOKUPS_AT_ONCE);
+        assert!(all.load(Ordering::SeqCst) < 5 + DATABASE_LOOKUPS_AT_ONCE);
+        assert_eq!(l.in_progress.keys(), 0);
+    }
+
+    /// The calls of all apps come from one address: a flood of bad tokens against one app stops
+    /// neither a caller that is known there nor the calls to another app.
+    #[tokio::test]
+    async fn bad_tokens_of_one_app_do_not_stop_the_calls_of_others() {
+        use base64::Engine as _;
+        let token = |sub: &str, n: u32| {
+            let claims = format!("{{\"sub\":\"{sub}\",\"n\":{n}}}");
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            format!("e30.{claims}.sig")
+        };
+        let l = LookupLimits::new(LookupLimitsConfig {
+            app_calls: 3,
+            ..LookupLimitsConfig::default()
+        });
+        let (called, other) = (NodeId::new(), NodeId::new());
+        let call = async |app: NodeId, token: String, valid: bool| {
+            with_source(source(&l, "198.51.100.1"), async {
+                let lookup = l.enter(Value::app_call(app, &token)).await;
+                lookup.map(|x| x.answered(valid)).is_ok()
+            })
+            .await
+        };
+        assert!(call(called, token("good", 0), true).await);
+        for n in 0..3 {
+            assert!(call(called, token("bad", n), false).await);
+        }
+        assert!(!call(called, token("bad", 9), false).await);
+        assert!(call(called, token("good", 1), true).await);
+        assert!(call(other, token("bad", 1), true).await);
+        // A bad token in the name of a good caller does not stop the caller.
+        assert!(call(called, token("good", 2), false).await);
+        assert!(call(called, token("good", 3), true).await);
+    }
+
+    #[tokio::test]
+    async fn a_full_map_lets_its_oldest_count_go() {
+        let l = LookupLimits::new(LookupLimitsConfig {
+            hosts: 1,
+            max: 2,
+            ..LookupLimitsConfig::default()
+        });
+        for n in 1..=3 {
+            assert!(ask(&l, &format!("198.51.100.{n}"), "bad", false).await);
+        }
+        assert!(ask(&l, "198.51.100.1", "bad", false).await);
+        assert!(!ask(&l, "198.51.100.3", "bad", false).await);
+        assert_eq!(l.counts().of.len(), 2);
+        assert_eq!(l.counts().order.len(), 2);
     }
 
     #[test]
-    fn partner_key_budgets_limit_source_and_app_independently() {
-        let limits = LookupLimits::new(LookupLimitsConfig {
-            partner_key_miss_per_source: 2,
-            partner_key_unknown_per_app: 3,
-            ..LookupLimitsConfig::default()
-        });
-        let (t1, t2) = (TenantId::new(), TenantId::new());
-        let (app1, app2) = (NodeId::new(), NodeId::new());
-        let s1 = limits.source_key(Some(ip("198.51.100.1")), &HeaderMap::new());
-        let s2 = limits.source_key(Some(ip("198.51.100.2")), &HeaderMap::new());
-        let s3 = limits.source_key(Some(ip("198.51.100.3")), &HeaderMap::new());
-
-        // Source 1 hits its per-source budget of 2.
-        assert!(limits.admit_partner_key_miss(s1, t1, app1));
-        limits.record_partner_key_unknown(t1, app1);
-        assert!(limits.admit_partner_key_miss(s1, t1, app1));
-        limits.record_partner_key_unknown(t1, app1);
-        assert!(!limits.admit_partner_key_miss(s1, t1, app1));
-
-        // Source 2 on the same app still passes until the app reaches 3 unknown keys.
-        assert!(limits.admit_partner_key_miss(s2, t1, app1));
-        limits.record_partner_key_unknown(t1, app1);
-        assert!(!limits.admit_partner_key_miss(s3, t1, app1));
-
-        // Another space's app is unaffected.
-        assert!(limits.admit_partner_key_miss(s3, t2, app2));
-    }
-
-    #[test]
-    fn forwarded_header_is_honored_only_behind_a_local_proxy() {
-        let limits = LookupLimits::default();
+    fn the_forwarded_address_counts_only_behind_a_local_proxy() {
+        let l = LookupLimits::default();
         let mut xff = HeaderMap::new();
         xff.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
-        // Behind a local proxy (Caddy / localhost), X-Forwarded-For distinguishes sources.
-        let proxied = limits.source_key(Some(ip("127.0.0.1")), &xff);
-        let direct = limits.source_key(Some(ip("198.51.100.9")), &HeaderMap::new());
-        assert_eq!(proxied, direct);
-        // From a public peer, forged X-Forwarded-For is ignored.
-        let forged = limits.source_key(Some(ip("203.0.113.5")), &xff);
-        let public = limits.source_key(Some(ip("203.0.113.5")), &HeaderMap::new());
-        assert_eq!(forged, public);
-        assert_ne!(forged, direct);
-    }
-
-    #[test]
-    fn full_window_limiter_keeps_over_limit_buckets_and_evicts_quiet_ones() {
-        let limiter = WindowLimiter::new(3, Duration::from_secs(60));
-        let t0 = Instant::now();
-        // Attacker reaches limit (2).
-        assert_eq!(limiter.hit(1u32, 2, t0), None);
-        assert_eq!(limiter.hit(1u32, 2, t0), None);
-        assert!(limiter.hit(1u32, 2, t0).is_some());
-        // Quiet visitors fill remaining slots (count 1 < limit 2).
-        assert_eq!(limiter.hit(2u32, 2, t0), None);
-        assert_eq!(limiter.hit(3u32, 2, t0), None);
-        // A new visitor evicts the oldest quiet bucket (2), NOT the over-limit attacker (1).
-        assert_eq!(limiter.hit(4u32, 2, t0), None);
-        assert!(limiter.hit(1u32, 2, t0).is_some());
-        // Window reset frees everything.
-        assert_eq!(limiter.hit(1u32, 2, t0 + Duration::from_secs(60)), None);
+        let direct = source(&l, "198.51.100.9");
+        assert_eq!(l.source(Some(ip("127.0.0.1")), &xff), direct);
+        // A public peer cannot choose its source.
+        assert_eq!(
+            l.source(Some(ip("203.0.113.5")), &xff),
+            source(&l, "203.0.113.5")
+        );
+        assert_ne!(source(&l, "203.0.113.5"), direct);
     }
 }

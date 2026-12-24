@@ -1,8 +1,8 @@
 //! End-to-end tests for card GATEWAY-LOAD:
-//! - G1A-3: per-source rate limits before DB/core on host-name, cookie and bearer floods
-//! - T-189: per-source and per-app budgets before DB/core on unknown partner keys (answering 401)
+//! - G1A-3, T-189: only host names, cookies, bearer tokens and partner keys that are not valid
+//!   count toward the limit of their source; a source over it gets `429`, and nobody else does
 //! - T-101: one fresh-connection retry for safe, idempotent bodyless requests after a kept
-//!   connection closes before answering; requests with side effects or bodies are never sent twice
+//!   connection closes before one byte of an answer; other requests are never sent twice
 //! - P-92: a request with a body probes a cached ready address before consuming its body and
 //!   wakes a sandbox stopped within `READY_TTL`
 
@@ -11,11 +11,9 @@ mod support;
 use support::*;
 
 use ruum_core::apps::apis::{CreateAppApiKey, generate_partner_key};
-use ruum_gateway::lookup_limits::{
-    CREDENTIAL_MISS_PER_SOURCE_PER_MINUTE, HOST_MISS_PER_SOURCE_PER_MINUTE, LookupLimitsConfig,
-    PARTNER_KEY_MISS_PER_SOURCE_PER_MINUTE, PARTNER_KEY_UNKNOWN_PER_APP_PER_MINUTE,
-};
-use ruum_testkit::gateway::{self, Access, Echo, Env, GatewayWorld, Req, Resp};
+use ruum_gateway::core_api::CHECK_TTL;
+use ruum_gateway::lookup_limits::LookupLimitsConfig;
+use ruum_testkit::gateway::{self, Access, App, Echo, Env, GatewayWorld, Req, Resp, Tenant, User};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const T: Duration = Duration::from_secs(20);
+/// The address of the flood, and one of nobody else.
+const FLOOD: &str = "198.51.100.10";
+const CLEAN: &str = "203.0.113.20";
 
 async fn send(w: &World, req: Req) -> Resp {
     gateway::http::send(w.gateway, &req, T)
@@ -30,336 +31,242 @@ async fn send(w: &World, req: Req) -> Resp {
         .expect("the gateway answers")
 }
 
+async fn send_from(w: &World, from: &str, req: Req) -> Resp {
+    send(w, req.header("X-Forwarded-For", from)).await
+}
+
+async fn world(limits: LookupLimitsConfig) -> World {
+    World::with(Opts {
+        lookup_limits: Some(limits),
+        ..Opts::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// A live app with one page, and its host.
+async fn app(w: &World, t: &Tenant, slugs: (&str, &str), access: Access) -> (App, String) {
+    let a = w.seed_app(t, slugs.1, access).await.unwrap();
+    let page = gateway::files(&[("index.html", b"hi")]);
+    let d = w.seed_deployment(&a, Env::Live, &page, None).await.unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    (a, format!("{}.{}.{APPS_DOMAIN}", slugs.1, slugs.0))
+}
+
+async fn public_app(w: &World, tenant: &str, slug: &str) -> (Tenant, App, String) {
+    let t = w.seed_tenant(tenant).await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let (a, host) = app(w, &t, (tenant, slug), Access::Public).await;
+    (t, a, host)
+}
+
+/// The cookie of a new app session of `user`, who signed in from `from`.
+async fn signed_in(w: &World, user: &User, host: &str, from: &str) -> String {
+    let (target, nonce) = code_for(w, user, host).await;
+    let callback = Req::get(host, &target).header("Cookie", &format!("__Host-ruum_auth={nonce}"));
+    let r = send_from(w, from, callback).await;
+    let session = cookie_value(&r, "__Host-ruum_app").expect("session cookie");
+    format!("__Host-ruum_app={session}")
+}
+
+/// The answer of a limit: `429`, when to try again, and a page that helps.
+fn assert_limited(r: &Resp) {
+    assert_eq!(r.status, 429, "{}", r.text());
+    let retry: u64 = r.header("retry-after").unwrap().parse().unwrap();
+    assert!((1..=61).contains(&retry), "{retry}");
+    assert!(r.text().contains("you stay signed in"), "{}", r.text());
+    assert!(r.text().contains("try again</a>"), "{}", r.text());
+}
+
+/// Sends `n` requests one after another; the first `free` get `status`, all others are limited.
+async fn flood(w: &World, n: usize, free: usize, status: u16, req: impl Fn(usize) -> Req) {
+    for i in 0..n {
+        let r = send_from(w, FLOOD, req(i)).await;
+        if i < free {
+            assert_eq!(r.status, status, "{i}: {}", r.text());
+        } else {
+            assert_limited(&r);
+        }
+    }
+}
+
+fn bogus_cookie(host: &str, i: usize) -> Req {
+    Req::get(host, "/").header("Cookie", &format!("__Host-ruum_app=bogus-{i}"))
+}
+
+fn with_key(host: &str, key: &str) -> Req {
+    Req::get(host, "/orders").header("Authorization", &format!("Bearer {key}"))
+}
+
 /// Backlog G1A-3: a flood of new unknown host names from one source stops before Postgres is
 /// asked, while another space's visitor from another source still reaches its app immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_new_host_names_from_one_source_does_not_affect_another_space() {
-    assert!(HOST_MISS_PER_SOURCE_PER_MINUTE > 0);
-    let w = World::with(Opts {
-        lookup_limits: Some(LookupLimitsConfig {
-            host_miss_per_source: 6,
-            ..LookupLimitsConfig::default()
-        }),
-        ..Opts::default()
+    let w = world(LookupLimitsConfig {
+        hosts: 6,
+        ..LookupLimitsConfig::default()
     })
-    .await
-    .unwrap();
-
-    // Another space with a serving public app (uncached until visited).
-    let beta = w.seed_tenant("beta").await.unwrap();
-    w.set_public_approval(&beta, true).await.unwrap();
-    let app_b = w.seed_app(&beta, "orchard", Access::Public).await.unwrap();
-    let dep_b = w
-        .seed_deployment(
-            &app_b,
-            Env::Live,
-            &gateway::files(&[("index.html", b"orchard-ok")]),
-            None,
-        )
-        .await
-        .unwrap();
-    w.set_live(&app_b, &dep_b).await.unwrap();
-    let host_b = format!("orchard.beta.{APPS_DOMAIN}");
-
+    .await;
+    let (_, _, host_b) = public_app(&w, "beta", "orchard").await;
     let before = w.hosts.lookups();
-    let mut limited = 0usize;
-    for i in 0..20 {
-        let h = format!("ghost{i}.acme.{APPS_DOMAIN}");
-        let r = send(&w, Req::get(&h, "/").header("X-Forwarded-For", "198.51.100.10")).await;
-        if r.status == 429 {
-            assert!(r.header("retry-after").is_some());
-            limited += 1;
-        } else {
-            assert_eq!(r.status, 404, "unexpected status for unknown host {h}");
-        }
-    }
-    assert!(limited > 0, "the host-name flood was never rate-limited");
-    let after_flood = w.hosts.lookups();
-    assert!(
-        after_flood - before <= 6,
-        "too many host lookups reached the store: {}",
-        after_flood - before
-    );
-
-    // Another space's visitor from another source reaches its app (even uncached) without error.
-    let victim = send(
-        &w,
-        Req::get(&host_b, "/").header("X-Forwarded-For", "203.0.113.20"),
-    )
-    .await;
-    assert_eq!(victim.status, 200, "{}", victim.text());
-    assert_eq!(victim.text(), "orchard-ok");
+    let ghost = |i| Req::get(&format!("ghost{i}.acme.{APPS_DOMAIN}"), "/");
+    flood(&w, 20, 6, 404, ghost).await;
+    assert_eq!(w.hosts.lookups() - before, 6, "lookups in Postgres");
+    // Another space's visitor from another source reaches its app (even uncached).
+    let r = send_from(&w, CLEAN, Req::get(&host_b, "/")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
 }
 
-/// Backlog G1A-3: a flood of random cookies or random bearer JWTs from one source is limited
-/// before the core is asked, while another space's visitor (signed in or anonymous) still works.
+/// Backlog G1A-3: a flood of random cookies or bearer tokens from one source is limited before the
+/// core is asked; other visitors, in another space and in the same app, still get their pages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flood_of_random_cookies_or_bearers_does_not_affect_another_space() {
-    assert!(CREDENTIAL_MISS_PER_SOURCE_PER_MINUTE > 0);
-    let w = World::with(Opts {
-        lookup_limits: Some(LookupLimitsConfig {
-            credential_miss_per_source: 5,
-            ..LookupLimitsConfig::default()
-        }),
-        ..Opts::default()
+async fn a_flood_of_random_cookies_or_bearers_does_not_affect_others() {
+    let w = world(LookupLimitsConfig {
+        sessions: 5,
+        bearers: 5,
+        ..LookupLimitsConfig::default()
     })
-    .await
-    .unwrap();
-
-    // Space A: target of the floods.
-    let acme = w.seed_tenant("acme").await.unwrap();
-    w.set_public_approval(&acme, true).await.unwrap();
-    let app_a = w.seed_app(&acme, "garden", Access::Public).await.unwrap();
-    let dep_a = w
-        .seed_deployment(
-            &app_a,
-            Env::Live,
-            &gateway::files(&[("index.html", b"garden-ok")]),
-            None,
-        )
-        .await
-        .unwrap();
-    w.set_live(&app_a, &dep_a).await.unwrap();
-    let host_a = format!("garden.acme.{APPS_DOMAIN}");
-
-    // Space B: innocent space with a signed-in visitor.
-    let beta = w.seed_tenant("beta").await.unwrap();
-    w.set_public_approval(&beta, true).await.unwrap();
-    let app_b = w.seed_app(&beta, "orchard", Access::Public).await.unwrap();
-    let dep_b = w
-        .seed_deployment(
-            &app_b,
-            Env::Live,
-            &gateway::files(&[("index.html", b"orchard-ok")]),
-            None,
-        )
-        .await
-        .unwrap();
-    w.set_live(&app_b, &dep_b).await.unwrap();
-    let host_b = format!("orchard.beta.{APPS_DOMAIN}");
+    .await;
+    let (_, _, host_a) = public_app(&w, "acme", "garden").await;
+    let (beta, _, host_b) = public_app(&w, "beta", "orchard").await;
     let mari = w.seed_user(&beta, "mari").await.unwrap();
-    let (target, nonce) = code_for(&w, &mari, &host_b).await;
-    let cb = w
-        .gateway_get(&host_b, &target, Some(&format!("__Host-ruum_auth={nonce}")))
-        .await
-        .unwrap();
-    let mari_cookie = format!(
-        "__Host-ruum_app={}",
-        cookie_value(&cb, "__Host-ruum_app").expect("session cookie")
-    );
-
-    // Flood 1: random session cookies from source 198.51.100.11.
-    let mut cookie_429 = 0usize;
-    for i in 0..15 {
-        let r = send(
-            &w,
-            Req::get(&host_a, "/")
-                .header("X-Forwarded-For", "198.51.100.11")
-                .header("Cookie", &format!("__Host-ruum_app=bogus-cookie-{i}")),
-        )
-        .await;
-        if r.status == 429 {
-            cookie_429 += 1;
-        }
-    }
-    assert_eq!(
-        cookie_429, 10,
-        "after 5 uncached cookies, the next 10 must be refused with 429"
-    );
-
-    // Flood 2: random JWT bearers from source 198.51.100.12.
-    let mut bearer_429 = 0usize;
-    for i in 0..15 {
-        let r = send(
-            &w,
-            Req::get(&host_a, "/")
-                .header("X-Forwarded-For", "198.51.100.12")
-                .header("Authorization", &format!("Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig{i}")),
-        )
-        .await;
-        if r.status == 429 {
-            bearer_429 += 1;
-        }
-    }
-    assert_eq!(
-        bearer_429, 10,
-        "after 5 uncached bearer JWTs, the next 10 must be refused with 429"
-    );
-
-    // Space B's signed-in visitor from another source succeeds without slowdown or refusal.
-    let victim = send(
-        &w,
-        Req::get(&host_b, "/")
-            .header("X-Forwarded-For", "203.0.113.21")
-            .header("Cookie", &mari_cookie),
-    )
-    .await;
-    assert_eq!(victim.status, 200, "{}", victim.text());
-    assert_eq!(victim.text(), "orchard-ok");
+    let mari = signed_in(&w, &mari, &host_b, CLEAN).await;
+    flood(&w, 15, 5, 200, |i| bogus_cookie(&host_a, i)).await;
+    let jwt = |i| format!("Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig{i}");
+    let bearer = |i| Req::get(&host_a, "/").header("Authorization", &jwt(i));
+    flood(&w, 15, 5, 200, bearer).await;
+    let r = send_from(&w, CLEAN, Req::get(&host_b, "/").header("Cookie", &mari)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = send_from(&w, CLEAN, Req::get(&host_a, "/")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // A visitor without a cookie behind the address of the flood needs no lookup of one.
+    let r = send_from(&w, FLOOD, Req::get(&host_a, "/")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
 }
 
-/// Backlog T-189: unknown well-formed partner keys are budgeted per source and per app before
-/// Postgres or the core is asked, answering the same `401`, while valid partners on the same app
-/// or another space's app continue unaffected.
+/// An office behind one address: 50 signed-in visitors over several lifetimes of the caches use up
+/// nothing, with a limit far below their number. Then somebody at the same address floods: they
+/// all go on, and a visitor who is new to this replica gets a page that says what to do, with a
+/// session that is still good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flood_of_random_partner_keys_stops_before_db_and_isolates_spaces() {
-    assert!(PARTNER_KEY_MISS_PER_SOURCE_PER_MINUTE > 0);
-    assert!(PARTNER_KEY_UNKNOWN_PER_APP_PER_MINUTE > 0);
-    let w = World::with(Opts {
-        lookup_limits: Some(LookupLimitsConfig {
-            partner_key_miss_per_source: 4,
-            partner_key_unknown_per_app: 8,
+async fn fifty_visitors_behind_one_address_are_never_refused() {
+    let window = Duration::from_secs(12);
+    let w = Arc::new(
+        world(LookupLimitsConfig {
+            window,
+            hosts: 3,
+            sessions: 3,
+            bearers: 3,
+            known_ttl: Duration::from_secs(600),
             ..LookupLimitsConfig::default()
-        }),
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
-
-    // Space A with external partner API.
-    let acme = w.seed_tenant("acme").await.unwrap();
-    let app_a = w.seed_app(&acme, "garden", Access::Platform).await.unwrap();
-    let dep_a = w
-        .seed_deployment(
-            &app_a,
-            Env::Live,
-            &gateway::files(&[("index.html", b"a")]),
-            None,
-        )
-        .await
-        .unwrap();
-    w.set_live(&app_a, &dep_a).await.unwrap();
-    let echo_a = Echo::start().await;
-    w.set_upstream(&dep_a, &echo_a.url).await.unwrap();
-    let host_a = format!("garden.acme.{APPS_DOMAIN}");
-    let (_, key_a) = w
-        .create_partner_key_with(
-            &app_a,
-            CreateAppApiKey {
-                name: "Partner A".into(),
-                api: "orders".into(),
-                scopes: vec!["orders.read".into()],
-                rate_limit_per_minute: 60,
-                expires_in_days: 30,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Space B with external partner API.
-    let beta = w.seed_tenant("beta").await.unwrap();
-    let app_b = w.seed_app(&beta, "orchard", Access::Platform).await.unwrap();
-    let dep_b = w
-        .seed_deployment(
-            &app_b,
-            Env::Live,
-            &gateway::files(&[("index.html", b"b")]),
-            None,
-        )
-        .await
-        .unwrap();
-    w.set_live(&app_b, &dep_b).await.unwrap();
-    let echo_b = Echo::start().await;
-    w.set_upstream(&dep_b, &echo_b.url).await.unwrap();
-    let host_b = format!("orchard.beta.{APPS_DOMAIN}");
-    let (_, key_b) = w
-        .create_partner_key_with(
-            &app_b,
-            CreateAppApiKey {
-                name: "Partner B".into(),
-                api: "orders".into(),
-                scopes: vec!["orders.read".into()],
-                rate_limit_per_minute: 60,
-                expires_in_days: 30,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Single source floods 20 distinct well-formed unknown keys against Space A.
-    let before = w.partner_keys.lookups();
-    for _ in 0..20 {
-        let bogus = generate_partner_key().secret;
-        let r = send(
-            &w,
-            Req::get(&host_a, "/orders")
-                .header("X-Forwarded-For", "198.51.100.13")
-                .header("Authorization", &format!("Bearer {bogus}")),
-        )
-        .await;
-        assert_eq!(r.status, 401, "unknown partner key flood must answer 401");
-    }
-    assert_eq!(
-        w.partner_keys.lookups() - before,
-        4,
-        "only the first 4 misses from one source may reach Postgres"
+        })
+        .await,
     );
+    let t = w.seed_tenant("acme").await.unwrap();
+    let (a, host) = app(&w, &t, ("acme", "garden"), Access::Platform).await;
+    let mut cookies = Vec::new();
+    for i in 0..50 {
+        let user = w.seed_user(&t, &format!("v{i}")).await.unwrap();
+        w.grant(&user, &a, &gateway::Relation::View).await.unwrap();
+        cookies.push(signed_in(&w, &user, &host, FLOOD).await);
+    }
+    let all = async |when: &str| {
+        let calls = cookies.iter().map(|c| {
+            let req = Req::get(&host, "/").header("Cookie", c);
+            send_from(&w, FLOOD, req)
+        });
+        for r in futures::future::join_all(calls).await {
+            assert_eq!(r.status, 200, "{when}: {}", r.text());
+        }
+    };
+    let past_the_caches = CHECK_TTL + Duration::from_millis(200);
+    for round in 0..3 {
+        all(&format!("round {round}")).await;
+        tokio::time::sleep(past_the_caches).await;
+    }
+    // Somebody new, whom this replica has not seen: the same database, another gateway's sign-in.
+    let new = w.seed_user(&t, "new").await.unwrap();
+    w.grant(&new, &a, &gateway::Relation::View).await.unwrap();
+    let new = signed_in(&w, &new, &host, CLEAN).await;
+    w.gw.lookup_limits.forget_valid();
+    all("before the flood").await;
+    // Bad cookies are sent to the sign-in; the fourth is over the limit.
+    flood(&w, 6, 3, 302, |i| bogus_cookie(&host, i)).await;
+    tokio::time::sleep(past_the_caches).await;
+    all("during the flood").await;
+    let page = || Req::get(&host, "/").header("Cookie", &new);
+    assert_limited(&send_from(&w, FLOOD, page()).await);
+    // The same session from elsewhere, and from here after the time.
+    tokio::time::sleep(window).await;
+    let r = send_from(&w, FLOOD, page()).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
 
-    // Legitimate partner from another source succeeds on both Space A and Space B.
-    let ok_a = send(
-        &w,
-        Req::get(&host_a, "/orders")
-            .header("X-Forwarded-For", "203.0.113.22")
-            .header("Authorization", &format!("Bearer {}", key_a.0)),
-    )
+/// Backlog T-189: unknown partner keys stop before Postgres and the core with `429`, never the
+/// `401` of a bad key. A flood from many sources against one app does not refuse the app's real
+/// partners: not from a clean source, and not one that already worked from the flood's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_random_partner_keys_does_not_refuse_real_partners() {
+    let w = world(LookupLimitsConfig {
+        partner_keys: 4,
+        ..LookupLimitsConfig::default()
+    })
     .await;
-    assert_eq!(ok_a.status, 200, "{}", ok_a.text());
-    let ok_b = send(
-        &w,
-        Req::get(&host_b, "/orders")
-            .header("X-Forwarded-For", "203.0.113.22")
-            .header("Authorization", &format!("Bearer {}", key_b.0)),
-    )
-    .await;
-    assert_eq!(ok_b.status, 200, "{}", ok_b.text());
+    let mut apps = Vec::new();
+    for slugs in [("acme", "garden"), ("beta", "orchard")] {
+        let t = w.seed_tenant(slugs.0).await.unwrap();
+        let a = w.seed_app(&t, slugs.1, Access::Platform).await.unwrap();
+        let page = gateway::files(&[("index.html", b"a")]);
+        let d = w.seed_deployment(&a, Env::Live, &page, None).await.unwrap();
+        w.set_live(&a, &d).await.unwrap();
+        let echo = Echo::start().await;
+        w.set_upstream(&d, &echo.url).await.unwrap();
+        let mut keys = Vec::new();
+        for name in ["one", "two"] {
+            let made = CreateAppApiKey {
+                name: name.into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                expires_in_days: 30,
+            };
+            keys.push(w.create_partner_key_with(&a, made).await.unwrap().1);
+        }
+        apps.push((format!("{}.{}.{APPS_DOMAIN}", slugs.1, slugs.0), keys, echo));
+    }
+    let (host_a, keys_a, _echo_a) = &apps[0];
+    let (host_b, keys_b, _echo_b) = &apps[1];
+    let good = async |from: &str, host: &str, key: &str| {
+        let r = send_from(&w, from, with_key(host, key)).await;
+        assert_eq!(r.status, 200, "{from} {host}: {}", r.text());
+    };
+    good(FLOOD, host_a, &keys_a[0].0).await;
 
-    // Distributed flood across several sources fills App A's unknown-key budget (8 total; 4 used).
-    for src in 0..3 {
-        for _ in 0..3 {
-            let bogus = generate_partner_key().secret;
-            let r = send(
-                &w,
-                Req::get(&host_a, "/orders")
-                    .header("X-Forwarded-For", &format!("198.51.100.{}", 30 + src))
-                    .header("Authorization", &format!("Bearer {bogus}")),
-            )
-            .await;
-            assert_eq!(r.status, 401);
+    let before = w.partner_keys.lookups();
+    let bogus = |_| with_key(host_a, &generate_partner_key().secret);
+    flood(&w, 20, 4, 401, bogus).await;
+    assert_eq!(w.partner_keys.lookups() - before, 4, "lookups in Postgres");
+    // Many other sources, each over its own limit.
+    for source in 0..30 {
+        let from = format!("192.0.2.{source}");
+        for i in 0..5 {
+            let r = send_from(&w, &from, bogus(i)).await;
+            assert_eq!(r.status, if i < 4 { 401 } else { 429 });
         }
     }
-    let after_distributed = w.partner_keys.lookups();
-    // A brand-new source sending an unknown key to App A now gets 401 with 0 DB lookups.
-    let bogus = generate_partner_key().secret;
-    let r = send(
-        &w,
-        Req::get(&host_a, "/orders")
-            .header("X-Forwarded-For", "198.51.100.99")
-            .header("Authorization", &format!("Bearer {bogus}")),
-    )
-    .await;
-    assert_eq!(r.status, 401);
-    assert_eq!(
-        w.partner_keys.lookups(),
-        after_distributed,
-        "per-app unknown-key budget must stop lookups before Postgres"
-    );
-
-    // Space B's app is completely untouched, even with an uncached key lookup.
     w.gw.partner_keys.invalidate_all();
-    let ok_b_again = send(
-        &w,
-        Req::get(&host_b, "/orders")
-            .header("X-Forwarded-For", "203.0.113.23")
-            .header("Authorization", &format!("Bearer {}", key_b.0)),
-    )
-    .await;
-    assert_eq!(ok_b_again.status, 200, "{}", ok_b_again.text());
+    // The second key was never used before.
+    good(CLEAN, host_a, &keys_a[1].0).await;
+    good(CLEAN, host_b, &keys_b[0].0).await;
+    good(FLOOD, host_a, &keys_a[0].0).await;
+    // A good key that nobody used before, from the flood's address: not told that it is bad.
+    assert_limited(&send_from(&w, FLOOD, with_key(host_b, &keys_b[1].0)).await);
 }
 
 /// Starts a raw HTTP/1.1 server that keeps a `/warm` connection alive, drops the very next
 /// request arriving on that kept connection without answering (simulating the T-101 keep-alive
 /// close race), and answers requests on fresh connections with `200 OK` (except `/always-drop`,
-/// which drops on fresh connections too).
+/// which drops on fresh connections too, and `/part`, whose answer ends inside its head).
 struct StaleKeepAliveServer {
     url: String,
     hits: Arc<Mutex<HashMap<String, usize>>>,
@@ -394,6 +301,9 @@ impl StaleKeepAliveServer {
                         // Wait for the next request on this kept-alive socket, record its path,
                         // and drop the socket without answering (stale keep-alive race).
                         if let Some((_, path2)) = read_request_head(&mut stream).await {
+                            if path2 == "/part" {
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nCont").await;
+                            }
                             *hits.lock().unwrap().entry(path2).or_default() += 1;
                         }
                         return;
@@ -512,6 +422,19 @@ async fn kept_connection_close_retries_only_safe_bodyless_requests_once() {
     assert_eq!(r.status, 502);
     assert_eq!(upstream.hits_of("/always-drop"), 2);
 
+    // An answer that began: the app worked on the request, so it is not sent again.
+    assert_eq!(send(&w, Req::get(&host, "/warm")).await.status, 200);
+    let r = send(&w, Req::get(&host, "/part")).await;
+    assert_eq!(r.status, 502);
+    assert_eq!(upstream.hits_of("/part"), 1);
+
+    // A new connection that the app closes is no race with a kept one: not sent again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = upstream.hits_of("/always-drop");
+    let r = send(&w, Req::get(&host, "/always-drop")).await;
+    assert_eq!(r.status, 502);
+    assert_eq!(upstream.hits_of("/always-drop"), before + 1);
+
     // Side-effecting methods (with or without a body) and GET with a body are NEVER sent twice.
     let never_retry = [
         Req::post(&host, "/post-empty"),
@@ -526,7 +449,10 @@ async fn kept_connection_close_retries_only_safe_bodyless_requests_once() {
         let label = req.label();
         assert_eq!(send(&w, Req::get(&host, "/warm")).await.status, 200);
         let r = send(&w, req).await;
-        assert_eq!(r.status, 502, "{label} must fail with 502 instead of retrying");
+        assert_eq!(
+            r.status, 502,
+            "{label} must fail with 502 instead of retrying"
+        );
         assert_eq!(
             upstream.hits_of(&path),
             1,
@@ -582,7 +508,13 @@ async fn a_request_with_a_body_wakes_a_sandbox_stopped_within_ready_ttl() {
     // Stop the instance WITHOUT waiting for READY_TTL to expire, then immediately POST a body.
     w.stop_instance(&d).await.unwrap();
     let r = send(&w, Req::post(&host, "/upload").body(vec![b'x'; 256])).await;
-    assert_eq!(r.status, 200, "POST with body got {} {}", r.status, r.text());
+    assert_eq!(
+        r.status,
+        200,
+        "POST with body got {} {}",
+        r.status,
+        r.text()
+    );
     assert_eq!(*bodies.lock().unwrap(), vec![256]);
     server.abort();
 }

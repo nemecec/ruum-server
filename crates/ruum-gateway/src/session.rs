@@ -32,6 +32,7 @@
 //! sealed reference to the page (`crate::reports::page_ref`).
 
 use crate::core_api::credential_key;
+use crate::lookup_limits::Value;
 use crate::proxy::gateway_cookie;
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
@@ -281,8 +282,14 @@ async fn callback(
         },
         (None, None) => return refuse(),
     };
+    // Before the state is read: a code that is not looked up stays good for the visitor's next try.
+    let lookup = match gw.lookup_limits.enter(Value::code(&code)).await {
+        Ok(lookup) => lookup,
+        Err(retry_after) => return pages::too_many_unknown(site.look(), retry_after),
+    };
     let Some(return_to) = checked_state(gw, site, &state, headers) else {
         spend_code(gw, site, &code).await;
+        lookup.answered(false);
         return refuse();
     };
     let redeemed = gw
@@ -295,12 +302,20 @@ async fn callback(
         .await;
     let session = match redeemed {
         Ok(Some(s)) if is_random_value(&s.session) => s,
-        Ok(_) => return refuse(),
+        Ok(_) => {
+            lookup.answered(false);
+            return refuse();
+        }
         Err(e) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the sign-in callback failed");
             return pages::unavailable(site.look());
         }
     };
+    // The first page after the sign-in is not refused by a limit that somebody else's requests
+    // from the same address reached in between.
+    drop(lookup);
+    gw.lookup_limits
+        .is_valid(&Value::session(&site.binding, &session.session));
     let mut r = redirect(&return_to);
     add_cookie(
         &mut r,
@@ -313,11 +328,19 @@ async fn callback(
 }
 
 async fn logout(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Response {
-    if let Some(secret) = gateway_cookie(headers, APP_COOKIE)
-        && let Err(e) = gw.core.end_session(site.resolved.tenant_id, &secret).await
-    {
-        tracing::warn!(target: "ruum::gateway", error = %e, "the logout failed");
-        return pages::unavailable(site.look());
+    if let Some(secret) = gateway_cookie(headers, APP_COOKIE) {
+        let value = Value::session(&site.binding, &secret);
+        let lookup = match gw.lookup_limits.enter(value).await {
+            Ok(lookup) => lookup,
+            Err(retry_after) => return pages::too_many_unknown(site.look(), retry_after),
+        };
+        if let Err(e) = gw.core.end_session(site.resolved.tenant_id, &secret).await {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the logout failed");
+            return pages::unavailable(site.look());
+        }
+        // The session is not valid now, whatever it was: that of a visitor who used the app is
+        // known, and its end does not count.
+        lookup.answered(false);
     }
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::NO_CONTENT;

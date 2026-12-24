@@ -177,10 +177,9 @@ begin
     v_window := make_interval(secs => p_window_ms::double precision / 1000);
     perform set_config('ruum.system', 'on', true);
     -- Lock-free pre-check (backlog T-344): refuse a bucket that is already full in its live
-    -- window without waiting for the global advisory lock. Expired windows (window_start <=
-    -- v_since) are ignored here and reset under the lock below.
-    v_now := clock_timestamp();
-    v_since := v_now - v_window;
+    -- window without waiting for the global advisory lock. A window that has ended by the time of
+    -- each read has room here, and goes under the lock below. The time left is rounded down, so
+    -- a gateway that keeps "full" for that time never refuses after the window's end.
     for i in 1 .. v_n loop
         if p_maxes[i] <= 0 then
             perform set_config('ruum.system', coalesce(v_before, ''), true);
@@ -190,15 +189,10 @@ begin
         select w.count, w.window_start into v_count, v_start
             from public.gateway_report_windows w
             where w.tenant_id = p_tenant and w.kind = p_kinds[i] and w.bucket = p_buckets[i]
-              and w.window_start > v_since;
+              and w.window_start > clock_timestamp() - v_window;
         if found and v_count >= p_maxes[i] then
-            v_left_ms := least(
-                p_window_ms::double precision,
-                greatest(
-                    1::double precision,
-                    ceil(extract(epoch from ((v_start + v_window) - v_now))::double precision * 1000)
-                )
-            )::integer;
+            v_left_ms := least(p_window_ms, greatest(0,
+                floor(extract(epoch from (v_start + v_window - clock_timestamp())) * 1000)))::integer;
             perform set_config('ruum.system', coalesce(v_before, ''), true);
             return query select false, p_kinds[i], p_buckets[i], v_left_ms;
             return;
@@ -218,13 +212,8 @@ begin
             where w.tenant_id = p_tenant and w.kind = p_kinds[i] and w.bucket = p_buckets[i];
         if found then
             if v_count >= p_maxes[i] then
-                v_left_ms := least(
-                    p_window_ms::double precision,
-                    greatest(
-                        1::double precision,
-                        ceil(extract(epoch from ((v_start + v_window) - v_now))::double precision * 1000)
-                    )
-                )::integer;
+                v_left_ms := least(p_window_ms, greatest(0,
+                    floor(extract(epoch from (v_start + v_window - clock_timestamp())) * 1000)))::integer;
                 perform set_config('ruum.system', coalesce(v_before, ''), true);
                 return query select false, p_kinds[i], p_buckets[i], v_left_ms;
                 return;

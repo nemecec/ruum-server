@@ -396,7 +396,13 @@ impl Counts {
     }
 
     /// Time left in `key`'s live window when it has already reached `max`.
-    fn full_until(&self, key: &WindowKey, max: u32, now: Instant, window: Duration) -> Option<Duration> {
+    fn full_until(
+        &self,
+        key: &WindowKey,
+        max: u32,
+        now: Instant,
+        window: Duration,
+    ) -> Option<Duration> {
         if max == 0 {
             return None;
         }
@@ -554,7 +560,10 @@ impl Windows {
         }
         let mut full_bucket = None;
         for (k, key, max) in scopes {
-            if let Some(until) = self.scopes.full_until(&(tenant, *k, *key), *max, now, window) {
+            if let Some(until) = self
+                .scopes
+                .full_until(&(tenant, *k, *key), *max, now, window)
+            {
                 full_bucket = Some(FullBucket {
                     kind: *k,
                     bucket: *key,
@@ -565,9 +574,9 @@ impl Windows {
         }
         if full_bucket.is_none() {
             for (k, key, max) in visitors {
-                if let Some(until) = self
-                    .visitors
-                    .full_until(&(tenant, *k, *key), *max, now, window)
+                if let Some(until) =
+                    self.visitors
+                        .full_until(&(tenant, *k, *key), *max, now, window)
                 {
                     full_bucket = Some(FullBucket {
                         kind: *k,

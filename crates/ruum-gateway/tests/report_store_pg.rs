@@ -477,7 +477,11 @@ async fn report_put_and_admit_refuse_non_read_committed(pool: PgPool) {
         .bind(vec![1u8; 8])
         .fetch_one(&mut *tx)
         .await;
-        assert_eq!(sqlstate(r.unwrap_err()).as_deref(), Some("25001"), "put {level}");
+        assert_eq!(
+            sqlstate(r.unwrap_err()).as_deref(),
+            Some("25001"),
+            "put {level}"
+        );
         tx.rollback().await.unwrap();
 
         // ruum_gateway_report_admit
@@ -623,4 +627,53 @@ async fn a_full_bucket_refuses_without_waiting_for_the_global_lock(pool: PgPool)
             .unwrap(),
         AdmitOutcome::Admitted
     );
+}
+
+/// Backlog T-344: "full" ends with the window. The time that the store gives is never past the
+/// window's end (so a replica that keeps "full" for that time refuses nobody after it), and after
+/// the end the check before the lock lets the visitor in, also when the old row is still there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_bucket_has_room_again_when_its_window_ends(pool: PgPool) {
+    let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32]).unwrap();
+    let store = PgReportStore::new(pool.clone(), &tokens);
+    let t = TenantId::new();
+    // Not a whole number of seconds: a time rounded up to one would be past the end.
+    let window = Duration::from_millis(1400);
+    let bucket = [(
+        7,
+        ruum_gateway::core_api::credential_key("t344-window"),
+        1u32,
+    )];
+    let admit = async || {
+        store
+            .admit_checked(t, &[], &bucket, window, 100, 100)
+            .await
+            .unwrap()
+    };
+    assert_eq!(admit().await, AdmitOutcome::Admitted);
+    let started_by = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    let AdmitOutcome::Refused(Some(full)) = admit().await else {
+        panic!("the bucket is full");
+    };
+    assert!(full.until > Duration::ZERO);
+    assert!(
+        full.until <= window - (asked - started_by),
+        "{:?} is past the end of the window",
+        full.until
+    );
+    tokio::time::sleep_until((started_by + window + Duration::from_millis(20)).into()).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("select count(*) from gateway_report_windows")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(rows, 1, "the old row is still there");
+    assert_eq!(admit().await, AdmitOutcome::Admitted);
 }

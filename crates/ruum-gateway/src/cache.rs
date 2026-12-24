@@ -19,7 +19,8 @@ struct Entry<V> {
     value: V,
 }
 
-struct Inner<K, V> {
+/// A bounded map whose entries live for a bounded time (not thread-safe, see [`LruTtlMap`]).
+pub(crate) struct Lru<K, V> {
     max: usize,
     next_seq: u64,
     entries: HashMap<K, Entry<V>>,
@@ -29,8 +30,8 @@ struct Inner<K, V> {
     order: VecDeque<(u64, K)>,
 }
 
-impl<K: Hash + Eq + Clone, V> Inner<K, V> {
-    fn new(max: usize) -> Self {
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    pub(crate) fn new(max: usize) -> Self {
         Self {
             max: max.max(1),
             next_seq: 0,
@@ -55,7 +56,7 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
         seq
     }
 
-    fn get(&mut self, key: &K, now: Instant) -> Option<&V> {
+    pub(crate) fn get(&mut self, key: &K, now: Instant) -> Option<&V> {
         let expired = self
             .entries
             .get(key)
@@ -116,7 +117,17 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
         }
     }
 
-    fn put(&mut self, key: K, value: V, ttl: Duration, now: Instant) {
+    /// The entry, also an expired one; it counts as no use.
+    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|e| &e.value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn put(&mut self, key: K, value: V, ttl: Duration, now: Instant) {
         self.make_room(&key, now);
         let seq = self.bump(&key);
         self.entries.insert(
@@ -135,7 +146,7 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
         self.entries.remove(key);
     }
 
-    fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
         self.entries.retain(|k, e| f(k, &e.value));
     }
 
@@ -147,13 +158,13 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
 
 /// Thread-safe bounded LRU+TTL cache.
 pub(crate) struct LruTtlMap<K, V> {
-    inner: Mutex<Inner<K, V>>,
+    inner: Mutex<Lru<K, V>>,
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     pub(crate) fn new(max: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner::new(max)),
+            inner: Mutex::new(Lru::new(max)),
         }
     }
 
@@ -195,19 +206,12 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     }
 
     pub(crate) fn clear(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

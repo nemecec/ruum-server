@@ -33,6 +33,12 @@ info:
        `ruumapps`, never the API audience); a live host refuses an agent token (`403`) in step 3
        (decision 0006, review S1). A partner key (`partnerKey`) reaches only the external API it
        was made for.
+       **A source that sends many values that Ruum does not know** (host names, cookies, sign-in
+       codes, bearer tokens, partner keys; counted per client address in each gateway replica, only
+       when they are not valid) gets `429` with `Retry-After` for further values, in place of the
+       answers of steps 1 and 2 and of `/.ruum/v1/auth/callback` and `/.ruum/v1/auth/logout`. So
+       `429` never says that a key or a sign-in is bad: try again after the time. Values that were
+       valid a short time ago are not refused. A callback with `429` does not spend its code.
     3. Clean the request before it is forwarded (review R2):
        - remove every incoming `Ruum-*` header (a client can never send its own `Ruum-User`);
        - remove the gateway's cookies (`__Host-ruum_app`; every `ruum` name) from `Cookie`;

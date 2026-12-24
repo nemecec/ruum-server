@@ -90,7 +90,7 @@
 
 use crate::activity::{EventLines, Meter};
 use crate::check::Visitor;
-use crate::connections::{Client, Warning};
+use crate::connections::{Client, Exchange, Warning};
 use crate::reports::address;
 use crate::sandbox::Places;
 use crate::uploads::{self, Upload};
@@ -101,6 +101,7 @@ use axum::response::Response;
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, header};
+use hyper_util::client::legacy;
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -489,34 +490,7 @@ pub fn fresh_client(cfg: &ProxyConfig) -> Client {
 /// `HEAD`, `OPTIONS`), without a body and not a WebSocket upgrade. Requests with side effects
 /// (`POST`, `PUT`, `PATCH`, `DELETE`, or any custom method) are never sent twice.
 pub fn may_retry_closed(method: &Method, has_body: bool, is_upgrade: bool) -> bool {
-    !has_body
-        && !is_upgrade
-        && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-}
-
-/// Whether `err` is an upstream connection closing before any answer arrived (kept-alive race,
-/// backlog T-101): hyper's `IncompleteMessage` / `Closed`, or a TCP reset / broken pipe / EOF.
-fn is_closed_before_response(err: &hyper_util::client::legacy::Error) -> bool {
-    use std::error::Error as _;
-    use std::io::ErrorKind;
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(h) = e.downcast_ref::<hyper::Error>()
-            && (h.is_incomplete_message() || h.is_closed())
-        {
-            return true;
-        }
-        if let Some(io) = e.downcast_ref::<std::io::Error>()
-            && matches!(
-                io.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
-            )
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
+    !has_body && !is_upgrade && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// Whether a request is a WebSocket upgrade: `GET`, `Upgrade: websocket` and the token
@@ -880,6 +854,7 @@ pub async fn send(
     *request.method_mut() = out.method.clone();
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
+    let connection = legacy::connect::capture_connection(&mut request);
     // A failed or slow answer to a request with a body may be the visitor's doing (a slow or
     // broken upload): it never counts toward the automatic rollback (card W-3c).
     let failed = || {
@@ -907,9 +882,9 @@ pub async fn send(
             tracing::warn!(target: "ruum::gateway", "the upstream took no connection");
             return Sent::NoConnection((!had_body).then_some(out));
         }
-        Some(Err(e)) if retryable && is_closed_before_response(&e) => {
-            // Backlog T-101: a kept connection closed before the app answered. Try once more on a
-            // fresh (non-pooled) connection within the same first-byte deadline.
+        Some(Err(e)) if retryable && Exchange::of(&connection).is_some_and(|x| x.unanswered()) => {
+            // Backlog T-101: a kept connection failed before one byte of an answer came. Try once
+            // more on a fresh (non-pooled) connection within the same first-byte deadline.
             tracing::debug!(target: "ruum::gateway", error = %e, "kept upstream connection closed; retrying once on a fresh connection");
             let mut retry_req = Request::new(Body::empty());
             *retry_req.method_mut() = out.method.clone();
@@ -1701,8 +1676,14 @@ mod tests {
             Method::CONNECT,
             custom,
         ] {
-            assert!(!may_retry_closed(&side_effect, false, false), "{side_effect}");
-            assert!(!may_retry_closed(&side_effect, true, false), "{side_effect}");
+            assert!(
+                !may_retry_closed(&side_effect, false, false),
+                "{side_effect}"
+            );
+            assert!(
+                !may_retry_closed(&side_effect, true, false),
+                "{side_effect}"
+            );
         }
     }
 }

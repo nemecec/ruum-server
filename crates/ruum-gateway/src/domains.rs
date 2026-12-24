@@ -153,11 +153,7 @@ impl CustomDomainCache {
         Self::with_ttl_and_max(inner, ttl, HOST_CACHE_MAX)
     }
 
-    pub fn with_ttl_and_max(
-        inner: Arc<dyn CustomDomainLookup>,
-        ttl: Duration,
-        max: usize,
-    ) -> Self {
+    pub fn with_ttl_and_max(inner: Arc<dyn CustomDomainLookup>, ttl: Duration, max: usize) -> Self {
         Self {
             inner,
             ttl: ttl.min(Duration::from_secs(5)),

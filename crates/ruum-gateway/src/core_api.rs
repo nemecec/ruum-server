@@ -7,7 +7,7 @@
 //! removed right or role, a sign-out of Ruum and a withdrawn public approval stop working within
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
-use crate::cache::LruTtlMap;
+use crate::cache::{Lru, LruTtlMap};
 use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
@@ -18,7 +18,6 @@ use ruum_core::identity::app_sign_in::wire::{
 };
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
-use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -343,66 +342,25 @@ struct PartnerAnswers {
 }
 
 struct PartnerState {
-    max: usize,
     /// Advances at every invalidation.
     epoch: u64,
-    next_seq: u64,
-    entries: HashMap<PartnerKey, PartnerAnswer>,
-    order: VecDeque<(u64, PartnerKey)>,
-}
-
-struct PartnerAnswer {
-    seq: u64,
-    asked: Instant,
-    ttl: Duration,
-    value: Option<PartnerKeyInfo>,
+    /// When the question was sent, and its answer.
+    answers: Lru<PartnerKey, (Instant, Option<PartnerKeyInfo>)>,
 }
 
 impl PartnerAnswers {
     fn new(max: usize) -> Self {
         Self {
             state: Mutex::new(PartnerState {
-                max: max.max(1),
                 epoch: 0,
-                next_seq: 0,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
+                answers: Lru::new(max),
             }),
         }
     }
 
     fn get(&self, k: &PartnerKey) -> Option<Option<PartnerKeyInfo>> {
         let mut s = self.state.lock().expect("cache lock");
-        let expired = s
-            .entries
-            .get(k)
-            .is_some_and(|a| a.asked.elapsed() >= a.ttl);
-        if expired {
-            s.entries.remove(k);
-            return None;
-        }
-        if !s.entries.contains_key(k) {
-            return None;
-        }
-        let already_newest = s
-            .entries
-            .get(k)
-            .is_some_and(|a| s.order.back().is_some_and(|(seq, _)| *seq == a.seq));
-        if !already_newest {
-            s.next_seq = s.next_seq.wrapping_add(1);
-            let seq = s.next_seq;
-            s.order.push_back((seq, *k));
-            if let Some(a) = s.entries.get_mut(k) {
-                a.seq = seq;
-            }
-            let limit = s.max.saturating_mul(2).saturating_add(64);
-            if s.order.len() > limit {
-                let entries = &s.entries;
-                s.order
-                    .retain(|(seq, key)| entries.get(key).is_some_and(|a| a.seq == *seq));
-            }
-        }
-        s.entries.get(k).map(|a| a.value.clone())
+        s.answers.get(k, Instant::now()).map(|(_, v)| v.clone())
     }
 
     /// The epoch to pass to [`Self::put`] with an answer to a question sent now.
@@ -422,61 +380,17 @@ impl PartnerAnswers {
         if s.epoch != epoch {
             return;
         }
-        if s.entries.get(&k).is_some_and(|a| a.asked > asked) {
+        if s.answers.peek(&k).is_some_and(|(at, _)| *at > asked) {
             return;
         }
-        // Drop a small batch of expired entries from the front first.
-        let mut checked = 0usize;
-        while checked < 16 {
-            let Some((seq, front_k)) = s.order.front().copied() else {
-                break;
-            };
-            match s.entries.get(&front_k) {
-                Some(a) if a.seq == seq && a.asked.elapsed() < a.ttl => break,
-                Some(a) if a.seq == seq => {
-                    s.order.pop_front();
-                    s.entries.remove(&front_k);
-                }
-                _ => {
-                    s.order.pop_front();
-                }
-            }
-            checked += 1;
-        }
-        if !s.entries.contains_key(&k) {
-            while s.entries.len() >= s.max {
-                let Some((seq, old_k)) = s.order.pop_front() else {
-                    break;
-                };
-                if s.entries.get(&old_k).is_some_and(|a| a.seq == seq) {
-                    s.entries.remove(&old_k);
-                }
-            }
-        }
-        s.next_seq = s.next_seq.wrapping_add(1);
-        let seq = s.next_seq;
-        s.order.push_back((seq, k));
-        s.entries.insert(
-            k,
-            PartnerAnswer {
-                seq,
-                asked,
-                ttl: ttl.min(Duration::from_secs(5)),
-                value: v,
-            },
-        );
-        let limit = s.max.saturating_mul(2).saturating_add(64);
-        if s.order.len() > limit {
-            let entries = &s.entries;
-            s.order
-                .retain(|(seq, key)| entries.get(key).is_some_and(|a| a.seq == *seq));
-        }
+        s.answers
+            .put(k, (asked, v), ttl.min(Duration::from_secs(5)), asked);
     }
 
     fn invalidate(&self, f: impl Fn(&PartnerKey) -> bool) {
         let mut s = self.state.lock().expect("cache lock");
         s.epoch = s.epoch.wrapping_add(1);
-        s.entries.retain(|k, _| !f(k));
+        s.answers.retain(|k, _| !f(k));
     }
 }
 
@@ -840,6 +754,6 @@ mod tests {
             a.put(cold, Some(info(false)), now, a.epoch(), CHECK_TTL);
             assert!(a.get(&hot).is_some());
         }
-        assert_eq!(a.state.lock().expect("cache lock").entries.len(), 4);
+        assert_eq!(a.state.lock().expect("cache lock").answers.len(), 4);
     }
 }

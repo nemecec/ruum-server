@@ -165,9 +165,8 @@ impl PartnerKeyCache {
 
     /// Forgets cached entries for `(tenant_id, key_id)` (on `app.api_key_revoked`).
     pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
-        self.entries.retain(|_, v| {
-            !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
-        });
+        self.entries
+            .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id));
     }
 
     pub fn invalidate_all(&self) {

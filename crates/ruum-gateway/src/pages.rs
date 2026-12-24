@@ -78,6 +78,26 @@ pub fn rate_limited(look: Look, retry_after_secs: u64) -> Response {
     r
 }
 
+/// The visitor's network sent too many host names, cookies or keys that Ruum does not know (card
+/// GATEWAY-LOAD, [`crate::lookup_limits`]), so this one is not looked up now: `429` with
+/// `Retry-After`. It may be a person with a good sign-in, so the page says what happened and has a
+/// link to the same address.
+pub fn too_many_unknown(look: Look, retry_after_secs: u64) -> Response {
+    let secs = retry_after_secs.max(1);
+    let mut r = page(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!(
+            "Your network sent too many requests that Ruum does not know. If you are signed in, \
+             you stay signed in. Wait {secs} seconds, then <a href=\"\">try again</a>."
+        ),
+        look.0,
+        look.1,
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    r
+}
+
 pub fn unavailable(look: Look) -> Response {
     page(
         StatusCode::SERVICE_UNAVAILABLE,
