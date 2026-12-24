@@ -3,5 +3,5 @@
 DESCRIPTION="the gateway does not ask the core who took the instance away"
 FILE="crates/ruum-gateway/src/lib.rs"
 PERL='s/if !gw\.sandboxes\.taken_away\(&q, &url, deadline\)\.await \{/{/'
-TESTS="-p ruum-gateway --test auto_rollback a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault -- --exact"
+TESTS="-p ruum-gateway --test auto_rollback a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_fault -- --exact"
 PLACEHOLDER=0

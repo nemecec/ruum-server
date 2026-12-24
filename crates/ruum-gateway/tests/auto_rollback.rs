@@ -717,28 +717,40 @@ async fn a_platform_fault_never_counts_towards_a_rollback() {
     assert_eq!(live_of(&sc).await, Some(sc.v2_id));
 }
 
-/// RELIABILITY-6: the instance goes away under an address that the gateway remembers, and a request
-/// with a body finds nobody there. It counts only when the core does not say that the platform took
-/// the instance away.
+/// An app on a new address that answers `200`; its URL and its task.
+async fn listening_app() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(async || StatusCode::OK);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, server)
+}
+
+/// RELIABILITY-6 with backlog P-92: the instance goes away under an address that the gateway remembers.
+/// A request with a body finds that out before anything of the body is sent, and the core says what is
+/// true now. It counts only when the app is at fault.
 #[tokio::test]
 async fn a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
-    let other = "http://127.0.0.1:9".to_string();
-    // (the core's answer after the instance went, with the platform's fault, counted)
-    for (after, fault, counted) in [
-        (Some(UpstreamAnswer::Crashed), true, 0),
-        (Some(UpstreamAnswer::Starting), false, 0),
-        (Some(UpstreamAnswer::Ready { url: other }), false, 0),
-        (Some(UpstreamAnswer::Crashed), false, 1),
-        // The same address: the instance is there and does not listen.
-        (None, false, 1),
+    let (moved, _other) = listening_app().await;
+    let (ok, gone, starting) = (
+        StatusCode::OK,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    // (the core's answer after the instance went, with the platform's fault, the visitor's answer,
+    // counted)
+    for (after, fault, answer, counted) in [
+        (Some(UpstreamAnswer::Crashed), true, gone, 0),
+        (Some(UpstreamAnswer::Starting), false, starting, 0),
+        (Some(UpstreamAnswer::Ready { url: moved }), false, ok, 0),
+        (Some(UpstreamAnswer::Crashed), false, gone, 1),
+        // The same address: the instance is there and does not listen (yet), as for a `GET`.
+        (None, false, starting, 0),
     ] {
         let sc = setup_scene(true).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new().fallback(async || StatusCode::OK);
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (url, server) = listening_app().await;
         let same = UpstreamAnswer::Ready { url };
         sc.sandboxes.set(same.clone());
         let send = async || {
@@ -760,43 +772,45 @@ async fn a_body_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
         sc.sandboxes
             .platform_fault
             .store(fault, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(send().await, StatusCode::BAD_GATEWAY, "{what}");
+        assert_eq!(send().await, answer, "{what}");
         sc.gw.flush_metrics().await.unwrap();
         assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{what}");
     }
 }
 
-/// RELIABILITY-6 (Kimi r6, 4): a request without a body is sent a second time. When that finds nobody
-/// either, the core says whose fault it is.
+/// RELIABILITY-6 (Kimi r6, 4): the core names another address, and that instance goes away too, right
+/// after the gateway's check. A request without a body had its second try then, and one with a body is
+/// not sent twice: the core says whose fault it is.
 #[tokio::test]
 async fn a_second_try_that_finds_no_instance_counts_only_when_the_app_is_at_fault() {
-    // The first address was remembered. The core names another one, which goes away too.
-    for (fault, counted) in [(true, 0), (false, 1)] {
-        let sc = setup_scene(true).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new().fallback(async || StatusCode::OK);
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        sc.sandboxes.set(UpstreamAnswer::Ready { url });
-        let who = Some("member-a");
-        let get = async || send_as(&sc.gw, &sc.host_name, Method::GET, "/", who, None).await;
-        assert_eq!(get().await, StatusCode::OK);
-        server.abort();
-        let _ = server.await;
-        // It takes the connection of the gateway's check and goes away.
-        let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", next.local_addr().unwrap());
-        let checked = tokio::spawn(async move { next.accept().await.is_ok() });
-        sc.sandboxes.set(UpstreamAnswer::Ready { url });
-        sc.sandboxes
-            .platform_fault
-            .store(fault, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(get().await, StatusCode::BAD_GATEWAY);
-        assert!(checked.await.unwrap(), "there was no second try");
-        sc.gw.flush_metrics().await.unwrap();
-        assert_eq!(totals(&sc, sc.v2_id).await.gateway_5xx, counted, "{fault}");
+    for (method, body) in [(Method::GET, None), (Method::POST, Some("a body"))] {
+        for (fault, counted) in [(true, 0), (false, 1)] {
+            let sc = setup_scene(true).await;
+            let (url, server) = listening_app().await;
+            sc.sandboxes.set(UpstreamAnswer::Ready { url });
+            let who = Some("member-a");
+            let send =
+                async || send_as(&sc.gw, &sc.host_name, method.clone(), "/", who, body).await;
+            assert_eq!(send().await, StatusCode::OK);
+            server.abort();
+            let _ = server.await;
+            // It takes the connection of the gateway's check and goes away.
+            let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", next.local_addr().unwrap());
+            let checked = tokio::spawn(async move { next.accept().await.is_ok() });
+            sc.sandboxes.set(UpstreamAnswer::Ready { url });
+            sc.sandboxes
+                .platform_fault
+                .store(fault, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(send().await, StatusCode::BAD_GATEWAY);
+            assert!(checked.await.unwrap(), "there was no second try");
+            sc.gw.flush_metrics().await.unwrap();
+            assert_eq!(
+                totals(&sc, sc.v2_id).await.gateway_5xx,
+                counted,
+                "{method} {fault}"
+            );
+        }
     }
 }
 
