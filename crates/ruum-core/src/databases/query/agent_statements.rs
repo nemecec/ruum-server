@@ -97,7 +97,7 @@ pub async fn classes_now(
 ///   view, `USING`, a generated column) or makes code: when any column of the database is `secret`
 ///   (a view or a function can bring its values);
 /// - a rename or a retype: when a table that it can mean has one;
-/// - rows in a migration: the same, or when it can mean a view (`db`; without it, any column).
+/// - rows in a migration: the same, or when it can mean a view, also a materialized one (`db`; without it, any column).
 ///   Not seen: a function that the database already had and that reads the column (as D2-8).
 pub async fn check_secret_reach(
     engine: EngineKind,
@@ -124,10 +124,9 @@ pub async fn check_secret_reach(
                     .catalog(db)
                     .await
                     .map_err(|e| super::engine_problem(e, false))?;
-                catalog
-                    .tables
-                    .iter()
-                    .any(|t| t.kind == RelationKind::View && words.contains(&t.name.to_lowercase()))
+                catalog.tables.iter().any(|t| {
+                    t.kind != RelationKind::Table && words.contains(&t.name.to_lowercase())
+                })
             }
         }
         (SecretReach::Rows, None) | (SecretReach::Everything, _) => true,
