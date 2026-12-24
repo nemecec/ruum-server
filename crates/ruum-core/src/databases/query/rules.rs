@@ -380,10 +380,7 @@ fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
 /// tables that it can mean (card A2W: an approval binds their form). A name is as the catalog has
 /// it: a doubled quote inside a quoted name is one quote, and Postgres cuts a name after 63 bytes.
 pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTreeSet<String> {
-    let stored = |name: &str| match engine {
-        EngineKind::Postgres => name[..name.floor_char_boundary(63)].to_lowercase(),
-        EngineKind::Sqlite => name.to_lowercase(),
-    };
+    let stored = |name: &str| stored_length(engine, name).to_lowercase();
     Tokenizer::new(&*dialect(engine), sql)
         .with_unescape(true)
         .tokenize()
@@ -701,13 +698,22 @@ fn modifying_statements(q: &Query) -> Vec<&Statement> {
     out
 }
 
-/// An identifier as the engine stores it: Postgres folds an unquoted name to lower case, and the
-/// parser made one quote of a doubled one already.
+/// A name as long as the engine stores it: Postgres cuts it after 63 bytes, at a whole character.
+fn stored_length(engine: EngineKind, name: &str) -> &str {
+    match engine {
+        EngineKind::Postgres => &name[..name.floor_char_boundary(63)],
+        EngineKind::Sqlite => name,
+    }
+}
+
+/// An identifier as the engine stores it: Postgres cuts a long name and folds an unquoted one to
+/// lower case. The parser made one quote of a doubled one already.
 fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
+    let name = stored_length(engine, &i.value);
     if engine == EngineKind::Postgres && i.quote_style.is_none() {
-        i.value.to_lowercase()
+        name.to_lowercase()
     } else {
-        i.value.clone()
+        name.to_string()
     }
 }
 
@@ -3221,6 +3227,11 @@ mod tests {
         assert_eq!(names(PG, r#"drop table "a.b""#), [r#""a.b""#]);
         assert_eq!(names(PG, r#"drop table "a""b""#), [r#""a""b""#]);
         assert_eq!(names(PG, r#"drop table "a""""b""#), [r#""a""""b""#]);
+        // The name that Postgres stores and acts on: 63 bytes.
+        let long = format!("delete from \"{}\"", "a".repeat(64));
+        assert_eq!(names(PG, &long), ["a".repeat(63)]);
+        let long = format!("drop table {}", "õ".repeat(40));
+        assert_eq!(names(PG, &long), ["õ".repeat(31)]);
         assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
         assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
         assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
