@@ -135,13 +135,83 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     }
   })
 
-  it.each(['egress', 'jobs_changed'] as const)('does not claim that nothing changes when the request does not name %s', async (key) => {
+  it.each(['egress', 'jobs_changed', 'apis_changed', 'secrets_added', 'secrets_removed'] as const)(
+    'does not claim that nothing changes when the request does not name %s',
+    async (key) => {
+      const approval = addMockAppApproval(appIds.app)
+      delete approval.changes[key]
+      renderApp(`${app}/approvals/${approval.id}`)
+      const d = await dialog('Publish request from Claude Code')
+      expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+      expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+    },
+  )
+
+  it('names offered APIs, new secrets and the quiet untrusted mark (card APPROVER, S-14)', async () => {
     const approval = addMockAppApproval(appIds.app)
-    delete approval.changes[key]
+    approval.changes.apis_changed = [
+      {
+        api: 'orders',
+        from: null,
+        to: { visibility: 'external', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], granted_by: 'approver' },
+      },
+    ]
+    approval.changes.secrets_added = ['STRIPE_KEY']
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
-    expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+    expect(
+      within(d).getByText("Names and settings come from this version's app.yaml. Ruum didn't check them."),
+    ).toBeInTheDocument()
+    expect(
+      within(d).getByText('Offers external API orders for partners, users (scopes: orders.read, orders.write); role approver can grant it'),
+    ).toBeInTheDocument()
+    expect(within(d).getByText('New secret: STRIPE_KEY')).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('marks hidden characters in agent, person and binding names and shows the note (WEB-7, S-106)', async () => {
+    const approval = addMockAppApproval(appIds.app, {
+      requested_by: {
+        actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude\u200BCode' },
+        on_behalf_of: ids.ada,
+        on_behalf_of_display_name: 'Ada\u200BLovelace',
+      },
+    })
+    approval.changes.bindings_added = [
+      {
+        name: 'db',
+        kind: 'node',
+        target_node_id: ids.teamRoot,
+        target_name: 'garden\u202Edb',
+        role: 'edit',
+        api: null,
+        scopes: [],
+        granted_by: approval.requested_by,
+      },
+    ]
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude⟨U+200B⟩Code')
+    expect(within(d).getByText(/Some of the agent's text has characters that you can't see/)).toBeInTheDocument()
+    expect(within(d).getByText(/Claude⟨U\+200B⟩Code \(agent of Ada⟨U\+200B⟩Lovelace\)/)).toBeInTheDocument()
+    expect(within(d).getByText('New access: garden⟨U+202E⟩db, can change data')).toBeInTheDocument()
+  })
+
+  it('says when more than 100 unconfirmed log fields stay Personal (P-194)', async () => {
+    const s = appState(appIds.app)
+    s.telemetryFields = Array.from({ length: 105 }, (_, i) => ({
+      field: `field_${String(i).padStart(3, '0')}`,
+      kind: 'log_field' as const,
+      class: 'personal' as const,
+      confirmed: false,
+      suggested_class: null,
+      suggestion_reason: null,
+      first_seen_at: null,
+    }))
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.unconfirmed_telemetry_fields = 105
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(await within(d).findByText('5 more fields stay Personal until you confirm them in Settings.')).toBeInTheDocument()
   })
 
   it('does not claim that nothing changes when the request does not say (an older server)', async () => {
@@ -275,6 +345,55 @@ describe('app Logs tab (P-132, card U-4c)', () => {
     renderApp(`${app}/logs`)
     expect(await screen.findByText('People who can edit Garden planner can view its logs.')).toBeInTheDocument()
     expect(seen.some((r) => r.path.includes('/logs'))).toBe(false)
+  })
+
+  it('pages past 100 telemetry fields in person lookup and disables lookup when no Personal field exists (P-194)', async () => {
+    const s = appState(appIds.app)
+    // 101 normal fields followed by one personal field on page 2.
+    s.telemetryFields = [
+      ...Array.from({ length: 101 }, (_, i) => ({
+        field: `normal_${String(i).padStart(3, '0')}`,
+        kind: 'log_field' as const,
+        class: 'normal' as const,
+        confirmed: true,
+        suggested_class: null,
+        suggestion_reason: null,
+        first_seen_at: null,
+      })),
+      {
+        field: 'customer_phone',
+        kind: 'log_field' as const,
+        class: 'personal' as const,
+        confirmed: true,
+        suggested_class: null,
+        suggestion_reason: null,
+        first_seen_at: null,
+      },
+    ]
+    const first = renderApp(`${app}/logs`)
+    await first.user.click(await screen.findByRole('button', { name: 'Look up a person' }))
+    const lookup = await dialog('Look up a person')
+    expect(await within(lookup).findByRole('option', { name: 'customer_phone' })).toBeInTheDocument()
+    first.unmount()
+
+    // No Personal field at all: says so and disables lookup instead of falling back to `email`.
+    s.telemetryFields = [
+      {
+        field: 'order_id',
+        kind: 'log_field',
+        class: 'normal',
+        confirmed: true,
+        suggested_class: null,
+        suggestion_reason: null,
+        first_seen_at: null,
+      },
+    ]
+    const second = renderApp(`${app}/logs`)
+    await second.user.click(await screen.findByRole('button', { name: 'Look up a person' }))
+    const emptyLookup = await dialog('Look up a person')
+    expect(await within(emptyLookup).findByText('No Personal log fields are known for this app yet.')).toBeInTheDocument()
+    expect(within(emptyLookup).getByRole('button', { name: 'Find records' })).toBeDisabled()
+    expect(within(emptyLookup).queryByRole('option', { name: 'email' })).not.toBeInTheDocument()
   })
 })
 

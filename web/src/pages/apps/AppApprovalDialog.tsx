@@ -23,21 +23,23 @@ import {
   ErrorNote,
   Field,
   Grow,
+  hasHidden,
   List,
   ListRow,
   Loaded,
   Note,
   Row,
+  shownName,
   Stack,
   Text,
   TextArea,
+  UntrustedNote,
   useToast,
   type BadgeTone,
 } from '../../ui'
 import { timeLeft, useNow } from '../../components/countdown'
 import type { DataClass } from '../databases/api'
 import { ClassChoice, ColumnChoice } from '../databases/ClassChoice'
-import { shownName } from '../databases/helpers'
 import {
   decideAppApproval,
   getAppApproval,
@@ -83,7 +85,11 @@ export function AppApprovalsInbox({
                 <Text as="span" weight="strong">
                   <Actor pair={a.requested_by} />
                 </Text>{' '}
-                <Text as="span">{a.changes.force ? t('apps.approvals.asksRollback', { app: app.node.name }) : t('apps.approvals.asksPublish', { app: app.node.name })}</Text>
+                <Text as="span">
+                  {a.changes.force
+                    ? t('apps.approvals.asksRollback', { app: shownName(app.node.name) })
+                    : t('apps.approvals.asksPublish', { app: shownName(app.node.name) })}
+                </Text>
                 <Text as="span" tone="muted" size="sm" block>
                   <span title={formatDate(a.created_at)}>{t('apps.approvals.askedWhen', { when: formatWhen(a.created_at) })}</span>
                   {' · '}
@@ -121,7 +127,8 @@ export function AppApprovalDialog({
   const [busy, setBusy] = useState(false)
   const a = decided ?? approval.data
   const missing = approval.error instanceof RuumApiError && (approval.error.status === 404 || approval.error.status === 403)
-  const agentLabel = a?.requested_by.actor.display_name ?? t('actor.anAgent')
+  const rawAgentLabel = a?.requested_by.actor.display_name
+  const agentLabel = rawAgentLabel ? shownName(rawAgentLabel) : t('actor.anAgent')
   const title = a ? t('apps.approvals.dialogTitle', { agent: agentLabel }) : t('apps.approvals.loadingTitle')
 
   return (
@@ -198,8 +205,11 @@ function ApprovalBody({
   const canManage = Boolean(app.my_permissions?.configure)
   const canPublish = Boolean(app.my_permissions?.publish)
   const canDecide = (isOwner || canManage) && canPublish
-  const agentName = a.requested_by.actor.display_name ?? t('actor.anAgent')
-  const ownerName = a.requested_by.on_behalf_of_display_name ?? t('actor.someone')
+  const rawAgentName = a.requested_by.actor.display_name
+  const agentName = rawAgentName ? shownName(rawAgentName) : t('actor.anAgent')
+  const rawOwnerName = a.requested_by.on_behalf_of_display_name
+  const ownerName = rawOwnerName ? shownName(rawOwnerName) : t('actor.someone')
+  const appName = shownName(app.node.name)
 
   // Load unconfirmed telemetry fields only when the approval names any and the person may confirm them.
   const needsTf = pending && canDecide && canManage && a.changes.unconfirmed_telemetry_fields > 0
@@ -208,6 +218,30 @@ function ApprovalBody({
     [app.node.id, needsTf],
   )
   const tfItems = unconfirmedTf.data?.items ?? []
+  const moreTf = Math.max(0, a.changes.unconfirmed_telemetry_fields - tfItems.length)
+  const hasMoreTf = Boolean(unconfirmedTf.data) && (moreTf > 0 || Boolean(unconfirmedTf.data?.next_cursor))
+
+  // Hidden characters in any untrusted name shown in this dialog (WEB-7, S-106).
+  const hidden = [
+    rawAgentName,
+    rawOwnerName,
+    app.node.name,
+    ...a.changes.bindings_added.flatMap((b) => [b.name, b.target_name, b.api, ...b.scopes]),
+    ...a.changes.bindings_removed,
+    ...a.changes.roles_added,
+    ...a.changes.roles_removed,
+    ...(a.changes.roles_changed ?? []).map((r) => r.role),
+    ...(a.changes.egress?.to.hosts ?? []),
+    ...(a.changes.jobs_changed ?? []).flatMap((j) => [j.job, j.to?.path, j.to?.schedule]),
+    ...(a.changes.apis_changed ?? []).flatMap((x) => [x.api, ...(x.to?.scopes ?? []), x.to?.granted_by]),
+    ...(a.changes.secrets_added ?? []),
+    ...(a.changes.secrets_removed ?? []),
+    ...a.changes.secrets_missing,
+    ...a.changes.migrations.flatMap((m) => [m.binding, m.name]),
+    ...(a.changes.force_across ?? []).map((m) => m.name),
+    ...a.changes.planned_columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
+    ...tfItems.flatMap((f) => [f.field, f.suggestion_reason]),
+  ].some((x) => hasHidden(x, true))
 
   // `null`: the request does not say, so the dialog says that instead of "nothing changes".
   const powers = approvalPowerChanges(a.changes)
@@ -282,6 +316,8 @@ function ApprovalBody({
         </Text>
       </Row>
 
+      {hidden && <Note tone="warning">{t('database.review.hiddenChars')}</Note>}
+
       {!pending && (
         <Note tone={a.status === 'approved' || a.status === 'used' ? 'success' : 'info'}>
           {a.decided_at
@@ -299,7 +335,7 @@ function ApprovalBody({
               <List aria-label={t('apps.approvals.forceList')}>
                 {a.changes.force_across.map((m, idx) => (
                   <ListRow key={`${m.deployment_id}-${m.database_id}-${m.name}-${idx}`}>
-                    <Code>{m.name}</Code>
+                    <Code>{shownName(m.name)}</Code>
                   </ListRow>
                 ))}
               </List>
@@ -310,12 +346,13 @@ function ApprovalBody({
 
       {a.changes.secrets_missing.length > 0 && (
         <Note tone="danger">
-          {t('apps.approvals.secretsMissing', { names: a.changes.secrets_missing.join(', ') })}
+          {t('apps.approvals.secretsMissing', { names: a.changes.secrets_missing.map(shownName).join(', ') })}
         </Note>
       )}
 
       <Stack gap={2}>
         <h3>{t('apps.changes.title')}</h3>
+        <UntrustedNote>{t('apps.changes.untrustedMark')}</UntrustedNote>
         {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown')}</Note>}
         {a.changes.source && (
           <Note tone="warning">
@@ -333,9 +370,13 @@ function ApprovalBody({
               <ListRow key={`add-${b.name}`}>
                 <Text as="span">
                   {b.kind === 'api'
-                    ? t('apps.changes.api.new', { api: b.api ?? '', target: b.target_name ?? b.name, scopes: b.scopes.join(', ') })
+                    ? t('apps.changes.api.new', {
+                        api: shownName(b.api ?? ''),
+                        target: shownName(b.target_name ?? b.name),
+                        scopes: b.scopes.map(shownName).join(', '),
+                      })
                     : t('apps.changes.access.new', {
-                        target: b.target_name ?? b.name,
+                        target: shownName(b.target_name ?? b.name),
                         access: t(b.role === 'edit' ? 'apps.changes.access.edit' : 'apps.changes.access.read'),
                       })}
                 </Text>
@@ -344,13 +385,13 @@ function ApprovalBody({
             {a.changes.bindings_removed.map((name) => (
               <ListRow key={`rem-${name}`}>
                 <Text as="span" tone="warning">
-                  {t('apps.changes.access.removed', { target: name })}
+                  {t('apps.changes.access.removed', { target: shownName(name) })}
                 </Text>
               </ListRow>
             ))}
             {a.changes.roles_added.map((role) => (
               <ListRow key={`radd-${role}`}>
-                <Text as="span">{t('apps.changes.role.new', { role })}</Text>
+                <Text as="span">{t('apps.changes.role.new', { role: shownName(role) })}</Text>
               </ListRow>
             ))}
             {(powers ?? []).map((c, i) => (
@@ -363,14 +404,14 @@ function ApprovalBody({
             {a.changes.roles_removed.map((role) => (
               <ListRow key={`rrem-${role}`}>
                 <Text as="span" tone="warning">
-                  {t('apps.changes.role.removed', { role })}
+                  {t('apps.changes.role.removed', { role: shownName(role) })}
                 </Text>
               </ListRow>
             ))}
             {a.changes.migrations.map((m, idx) => (
               <ListRow key={`mig-${m.binding}-${m.name}-${idx}`}>
                 <Text as="span" tone="warning">
-                  {t('apps.changes.tables', { binding: m.binding, names: m.name })}
+                  {t('apps.changes.tables', { binding: shownName(m.binding), names: shownName(m.name) })}
                 </Text>
               </ListRow>
             ))}
@@ -391,7 +432,7 @@ function ApprovalBody({
                 key={key}
                 c={c}
                 scope={c.database_id}
-                agent={shownName(agentName)}
+                agent={agentName}
                 value={colClasses[key] ?? c.suggested_class ?? 'personal'}
                 disabled={busy}
                 onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
@@ -413,7 +454,7 @@ function ApprovalBody({
                 legend={field}
                 name={`tf-${key}`}
                 subject={field}
-                agent={shownName(agentName)}
+                agent={agentName}
                 suggested={f.suggested_class}
                 reason={f.suggestion_reason}
                 value={tfClasses[key] ?? f.suggested_class ?? f.class ?? 'personal'}
@@ -422,11 +463,20 @@ function ApprovalBody({
               />
             )
           })}
+          {hasMoreTf && (
+            <Note>
+              {moreTf > 0 ? t('apps.approvals.telemetryMore', { n: moreTf }) : t('apps.approvals.telemetryMoreUnknown')}
+            </Note>
+          )}
         </Stack>
       )}
 
+      {pending && canDecide && !canManage && a.changes.unconfirmed_telemetry_fields > 0 && (
+        <Note>{t('apps.approvals.telemetryNeedsManage', { n: a.changes.unconfirmed_telemetry_fields })}</Note>
+      )}
+
       {pending && !canDecide && (
-        <Note>{t('apps.approvals.cannotDecide', { person: ownerName, app: app.node.name })}</Note>
+        <Note>{t('apps.approvals.cannotDecide', { person: ownerName, app: appName })}</Note>
       )}
 
       {pending && canDecide && (

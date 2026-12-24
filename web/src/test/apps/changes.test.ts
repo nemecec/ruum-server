@@ -159,6 +159,9 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
       source: null,
       egress: null,
       jobs_changed: [],
+      apis_changed: [],
+      secrets_added: [],
+      secrets_removed: [],
     } as unknown as AppApproval['changes']
   }
   const live = { runtime: 'static', roles: { member: { default: true }, admin: { grants_roles: true } } as Roles }
@@ -191,6 +194,9 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
         { job: 'gone', from: terms('/g', 60), to: null },
         { job: 'slow', from: terms('/s', 60), to: terms('/s', 900) },
       ],
+      apis_changed: [],
+      secrets_added: [],
+      secrets_removed: [],
     } as unknown as AppApproval['changes']
     const person = deploymentChanges(dep({ manifest: after, bindings: [] }), dep({ environment: 'live', manifest: before, bindings: [] }))!
     const lines = approvalPowerChanges(c)!
@@ -200,6 +206,58 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
     const reach = (egress: unknown) => approvalPowerChanges({ ...c, jobs_changed: [], egress } as unknown as AppApproval['changes'])
     expect(reach({ from: null, to: { any: true, hosts: [] } })).toEqual([{ sign: 'changed', warn: true, kind: 'egress.any' }])
     expect(reach({ from: { any: true, hosts: [] }, to: { any: false, hosts: [] } })).toEqual([{ sign: 'changed', kind: 'egress.none' }])
+  })
+
+  it('says the same about offered APIs and secrets (card APPROVER)', () => {
+    const before = {
+      runtime: 'static',
+      apis: {
+        orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.read'], audience: ['users'] },
+        gone: { visibility: 'internal', protocol: 'http', spec: 'g.yaml', scopes: ['g.read'] },
+      },
+      secrets: ['OLD_KEY', 'KEPT_KEY'],
+    }
+    const after = {
+      runtime: 'static',
+      apis: {
+        orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.write', 'orders.read'], audience: ['partners', 'users'], granted_by: 'approver' },
+        fresh: { visibility: 'internal', protocol: 'http', spec: 'f.yaml', scopes: ['f.read'] },
+      },
+      secrets: { KEPT_KEY: {}, NEW_KEY: { generate: 'random-32-bytes' } },
+    }
+    const c = {
+      roles_changed: [],
+      runtime: null,
+      source: null,
+      egress: null,
+      jobs_changed: [],
+      apis_changed: [
+        { api: 'fresh', from: null, to: { visibility: 'internal', audience: [], scopes: ['f.read'], granted_by: null } },
+        { api: 'gone', from: { visibility: 'internal', audience: [], scopes: ['g.read'], granted_by: null }, to: null },
+        {
+          api: 'orders',
+          from: { visibility: 'external', audience: ['users'], scopes: ['orders.read'], granted_by: null },
+          to: { visibility: 'external', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], granted_by: 'approver' },
+        },
+      ],
+      secrets_added: ['NEW_KEY'],
+      secrets_removed: ['OLD_KEY'],
+    } as unknown as AppApproval['changes']
+    const person = deploymentChanges(dep({ manifest: after, bindings: [] }), dep({ environment: 'live', manifest: before, bindings: [] }))!
+    const lines = approvalPowerChanges(c)!
+    expect(lines).toEqual(person)
+    expect(lines).toContainEqual({
+      sign: 'changed',
+      warn: true,
+      kind: 'offeredApi.changed',
+      api: 'orders',
+      visibility: 'external',
+      audience: ['partners', 'users'],
+      scopes: ['orders.read', 'orders.write'],
+      grantedBy: 'approver',
+    })
+    expect(lines).toContainEqual({ sign: 'added', kind: 'secret.new', name: 'NEW_KEY' })
+    expect(lines).toContainEqual({ sign: 'removed', kind: 'secret.removed', name: 'OLD_KEY' })
   })
 
   it('says that it does not know when the request has no such fields', () => {

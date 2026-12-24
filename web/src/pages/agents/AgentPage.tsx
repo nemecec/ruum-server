@@ -32,6 +32,7 @@ import {
   Note,
   PageBody,
   SecretBox,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -183,7 +184,7 @@ export function AgentPage() {
           <>
             <Toolbar>
               <h1>
-                <AgentName>{a.name}</AgentName>
+                <AgentName>{shownName(a.name)}</AgentName>
               </h1>
               {a.disabled_at ? (
                 <Button variant="primary" onClick={() => resume(a)}>
@@ -194,9 +195,11 @@ export function AgentPage() {
               )}
             </Toolbar>
             <Text tone="muted">
-              {names.person(a.owner_id)?.name ? t('agent.for', { name: a.name, person: names.person(a.owner_id)!.name }) : a.name}{' '}
+              {names.person(a.owner_id)?.name
+                ? t('agent.for', { name: shownName(a.name), person: shownName(names.person(a.owner_id)!.name) })
+                : shownName(a.name)}{' '}
               <Badge>{agentStatus(a)}</Badge>
-              {a.description ? ` ${a.description}` : ''}
+              {a.description ? ` ${shownName(a.description)}` : ''}
             </Text>
             {a.disabled_at && <Note>{t('agent.pausedNote')}</Note>}
             {justCreated && <Note>{t('agent.created')}</Note>}

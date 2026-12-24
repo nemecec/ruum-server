@@ -18,6 +18,7 @@ import {
   Loaded,
   LoadMore,
   PageBody,
+  shownName,
   Stack,
   Table,
   TBody,
@@ -80,12 +81,14 @@ export function AgentsPage() {
                   <Tr key={a.id}>
                     <Th scope="row">
                       <AgentName>
-                        <Link to={tenantPath(tenant.id, 'agents', a.id)}>{a.name}</Link>
+                        <Link to={tenantPath(tenant.id, 'agents', a.id)}>{shownName(a.name)}</Link>
                       </AgentName>
                     </Th>
                     <Td>{agentStatus(a)}</Td>
                     <Td hideNarrow>{roleLabels[a.scope.max_role]}</Td>
-                    {isAdmin && <Td hideNarrow>{names.person(a.owner_id)?.name ?? t('actor.someone')}</Td>}
+                    {isAdmin && (
+                      <Td hideNarrow>{names.person(a.owner_id)?.name ? shownName(names.person(a.owner_id)!.name) : t('actor.someone')}</Td>
+                    )}
                   </Tr>
                 ))}
               </TBody>

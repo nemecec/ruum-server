@@ -288,7 +288,7 @@ pub struct Requested {
 /// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
 /// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
 /// it by the old rules (Kimi r23). The agent asks again.
-const BOUND_VERSION: &[u8] = b"ruum approval 2\n";
+const BOUND_VERSION: &[u8] = b"ruum approval 3\n";
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
@@ -315,6 +315,12 @@ const CHANGE_KEYS: &[&str] = &[
     // lose a job or an address between the decision and the use. As above for an older request.
     "egress",
     "jobs_changed",
+    // What APIs the app offers and which secrets it asks for (card APPROVER): the live version can
+    // change an API's visibility, audience, scopes or granter, or drop a secret, between the
+    // decision and the use. As above for an older request.
+    "apis_changed",
+    "secrets_added",
+    "secrets_removed",
     "secrets_missing",
     "migrations",
     "planned_columns",
@@ -412,6 +418,68 @@ fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
         .filter(|n| was.get(*n) != now.get(*n))
         .map(|n| json!({ "job": n, "from": was.get(n), "to": now.get(n) }))
         .collect()
+}
+
+/// The offered APIs of `app.yaml` that the publish adds, changes or removes, by name, before and
+/// after (`null`: not there), with their visibility, audience (`external` only; `["users"]` when
+/// omitted), scopes and optional `granted_by` role (card APPROVER, WEB-1).
+fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let apis = |m: Option<&Value>| -> BTreeMap<String, Value> {
+        m.and_then(|m| m.get("apis"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, a)| {
+                let visibility = a
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let audience: std::collections::BTreeSet<&str> = if visibility == "external" {
+                    match a.get("audience").and_then(Value::as_array) {
+                        Some(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                        None => std::collections::BTreeSet::from(["users"]),
+                    }
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                let scopes: std::collections::BTreeSet<&str> = a
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let granted_by = a.get("granted_by").and_then(Value::as_str);
+                let terms = json!({
+                    "visibility": visibility,
+                    "audience": audience,
+                    "scopes": scopes,
+                    "granted_by": granted_by,
+                });
+                (name.clone(), terms)
+            })
+            .collect()
+    };
+    let (was, now) = (apis(live), apis(Some(new)));
+    let names: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| was.get(*n) != now.get(*n))
+        .map(|n| json!({ "api": n, "from": was.get(n), "to": now.get(n) }))
+        .collect()
+}
+
+/// The secret names declared in `m` (both the list form and the object form), sorted.
+fn secret_names(m: Option<&Value>) -> std::collections::BTreeSet<String> {
+    match m.and_then(|m| m.get("secrets")) {
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Object(map)) => map.keys().cloned().collect(),
+        _ => std::collections::BTreeSet::new(),
+    }
 }
 
 /// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
@@ -960,8 +1028,17 @@ impl AppService {
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
-        // `secrets_missing` waits for card W-4; `unconfirmed_telemetry_fields` stays 0 until the
-        // request can read the app's field list in one store call (backlog W3B-1).
+        // `secrets_missing` stays empty (live secrets are checked before the request is made).
+        let unconfirmed_telemetry_fields = match self.privacy_suggestions() {
+            Some(p) => p.count_unconfirmed(tenant, app.node_id).await?,
+            None => 0,
+        };
+        let (new_secrets, old_secrets) = (
+            secret_names(Some(&manifest)),
+            secret_names(live_manifest.as_ref()),
+        );
+        let secrets_added: Vec<&String> = new_secrets.difference(&old_secrets).collect();
+        let secrets_removed: Vec<&String> = old_secrets.difference(&new_secrets).collect();
         let crossed = if release_kind(dep)? == ReleaseKind::Rollback && force {
             self.rollback_crossed_runs(tenant, app.node_id, dep).await?
         } else {
@@ -980,10 +1057,13 @@ impl AppService {
             "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
             "egress": egress_changed(&manifest, live_manifest.as_ref()),
             "jobs_changed": jobs_changed(&manifest, live_manifest.as_ref()),
+            "apis_changed": apis_changed(&manifest, live_manifest.as_ref()),
+            "secrets_added": secrets_added,
+            "secrets_removed": secrets_removed,
             "secrets_missing": [],
             "migrations": migrations_json,
             "planned_columns": planned_columns_json,
-            "unconfirmed_telemetry_fields": 0,
+            "unconfirmed_telemetry_fields": unconfirmed_telemetry_fields,
             "unconfirmed_columns": unconfirmed_columns,
         });
         if !crossed.is_empty() {

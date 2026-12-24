@@ -4,7 +4,7 @@
 
 import { useId } from 'react'
 import { currentIntl, t, type MessageKey } from '../../i18n'
-import { List, ListRow, Note, Stack, Text, VisuallyHidden } from '../../ui'
+import { List, ListRow, Note, shownName, Stack, Text, VisuallyHidden } from '../../ui'
 import type { Deployment } from './api'
 import type { Change, ChangeSign } from './changes'
 
@@ -20,53 +20,72 @@ function list(items: string[]): string {
   return currentIntl().formatList(items, { type: 'unit' })
 }
 
-/** One change in words. */
+/** One change in words. Names from app.yaml or nodes are shown with hidden characters marked. */
 export function changeText(c: Change): string {
   switch (c.kind) {
     case 'access.new':
-      return t('apps.changes.access.new', { target: c.target, access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })
+      return t('apps.changes.access.new', { target: shownName(c.target), access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })
     case 'access.changed':
-      return t('apps.changes.access.changed', { target: c.target, access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })
+      return t('apps.changes.access.changed', { target: shownName(c.target), access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })
     case 'access.removed':
-      return t('apps.changes.access.removed', { target: c.target })
+      return t('apps.changes.access.removed', { target: shownName(c.target) })
     case 'api.new':
-      return t('apps.changes.api.new', { api: c.api, target: c.target, scopes: list(c.scopes) })
+      return t('apps.changes.api.new', { api: shownName(c.api), target: shownName(c.target), scopes: list(c.scopes.map(shownName)) })
     case 'api.changed':
-      return t('apps.changes.api.changed', { api: c.api, target: c.target, scopes: list(c.scopes) })
+      return t('apps.changes.api.changed', { api: shownName(c.api), target: shownName(c.target), scopes: list(c.scopes.map(shownName)) })
     case 'api.removed':
-      return t('apps.changes.api.removed', { api: c.api, target: c.target })
+      return t('apps.changes.api.removed', { api: shownName(c.api), target: shownName(c.target) })
+    case 'offeredApi.new':
+    case 'offeredApi.changed': {
+      const api = shownName(c.api)
+      const scopes = list(c.scopes.map(shownName))
+      const base =
+        c.visibility === 'external'
+          ? t(c.kind === 'offeredApi.new' ? 'apps.changes.offeredApi.external.new' : 'apps.changes.offeredApi.external.changed', {
+              api,
+              audience: c.audience.length ? list(c.audience.map((who) => t('apps.changes.offeredApi.audience', { who: shownName(who) }))) : t('apps.changes.offeredApi.noAudience'),
+              scopes,
+            })
+          : t(c.kind === 'offeredApi.new' ? 'apps.changes.offeredApi.internal.new' : 'apps.changes.offeredApi.internal.changed', {
+              api,
+              scopes,
+            })
+      return c.grantedBy ? t('apps.changes.offeredApi.granter', { text: base, role: shownName(c.grantedBy) }) : base
+    }
+    case 'offeredApi.removed':
+      return t('apps.changes.offeredApi.removed', { api: shownName(c.api) })
     case 'role.new':
-      return t('apps.changes.role.new', { role: c.role })
+      return t('apps.changes.role.new', { role: shownName(c.role) })
     case 'role.removed':
-      return t('apps.changes.role.removed', { role: c.role })
+      return t('apps.changes.role.removed', { role: shownName(c.role) })
     case 'role.grantsOn':
-      return t('apps.changes.role.grantsOn', { role: c.role })
+      return t('apps.changes.role.grantsOn', { role: shownName(c.role) })
     case 'role.grantsOff':
-      return t('apps.changes.role.grantsOff', { role: c.role })
+      return t('apps.changes.role.grantsOff', { role: shownName(c.role) })
     case 'role.defaultOn':
-      return t('apps.changes.role.defaultOn', { role: c.role })
+      return t('apps.changes.role.defaultOn', { role: shownName(c.role) })
     case 'role.defaultOff':
-      return t('apps.changes.role.defaultOff', { role: c.role })
+      return t('apps.changes.role.defaultOff', { role: shownName(c.role) })
     case 'tables':
-      return t('apps.changes.tables', { binding: c.binding, names: list(c.names) })
+      return t('apps.changes.tables', { binding: shownName(c.binding), names: list(c.names.map(shownName)) })
     case 'secret.new':
-      return t('apps.changes.secret.new', { name: c.name })
+      return t('apps.changes.secret.new', { name: shownName(c.name) })
     case 'secret.removed':
-      return t('apps.changes.secret.removed', { name: c.name })
+      return t('apps.changes.secret.removed', { name: shownName(c.name) })
     case 'runtime':
-      return t('apps.changes.runtime', { from: c.from, to: c.to })
+      return t('apps.changes.runtime', { from: shownName(c.from), to: shownName(c.to) })
     case 'egress.only':
-      return t('apps.changes.egress.only', { hosts: list(c.hosts) })
+      return t('apps.changes.egress.only', { hosts: list(c.hosts.map(shownName)) })
     case 'egress.any':
       return t('apps.changes.egress.any')
     case 'egress.none':
       return t('apps.changes.egress.none')
     case 'job.new':
-      return t('apps.changes.job.new', { job: c.job, path: c.path, schedule: c.schedule, seconds: c.seconds })
+      return t('apps.changes.job.new', { job: shownName(c.job), path: shownName(c.path), schedule: shownName(c.schedule), seconds: c.seconds })
     case 'job.changed':
-      return t('apps.changes.job.changed', { job: c.job, path: c.path, schedule: c.schedule, seconds: c.seconds })
+      return t('apps.changes.job.changed', { job: shownName(c.job), path: shownName(c.path), schedule: shownName(c.schedule), seconds: c.seconds })
     case 'job.removed':
-      return t('apps.changes.job.removed', { job: c.job })
+      return t('apps.changes.job.removed', { job: shownName(c.job) })
   }
 }
 

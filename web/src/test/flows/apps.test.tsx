@@ -413,6 +413,30 @@ describe('apps (card UI-APPS)', () => {
     expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
   })
 
+  it('shows offered APIs, hidden characters and the agent-preview mark in Publish (APPROVER, WEB-7, S-14)', async () => {
+    const s = appState(appIds.app)
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    preview.created_by = {
+      actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude\u200BCode' },
+      on_behalf_of: ids.ada,
+      on_behalf_of_display_name: 'Ada Lovelace',
+    }
+    preview.manifest = {
+      ...preview.manifest,
+      apis: {
+        orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.read'], audience: ['partners'] },
+      },
+      secrets: ['STRIPE_KEY'],
+    }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    expect(within(d).getByText(/Some of the agent's text has characters that you can't see/)).toBeInTheDocument()
+    expect(within(d).getByText("This preview was made by an agent. Ruum didn't check its code or app.yaml.")).toBeInTheDocument()
+    expect(within(d).getByText('Offers external API orders for partners (scopes: orders.read)')).toBeInTheDocument()
+    expect(within(d).getByText('New secret: STRIPE_KEY')).toBeInTheDocument()
+  })
+
   it('marks the role that gives roles, and asks before it goes to everyone', async () => {
     appState(appIds.app).roles[1].grants_roles = true
     const seen = recordRequests()

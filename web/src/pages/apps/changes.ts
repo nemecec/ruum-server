@@ -7,7 +7,7 @@
 // so the person who publishes sees each such change in words before the button works.
 
 import type { Schemas } from '../../api/client'
-import type { AppApproval, Deployment } from './api'
+import type { AppApiTerms, AppApproval, Deployment } from './api'
 
 /**
  * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
@@ -23,6 +23,17 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'access.removed'; target: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'api.new' | 'api.changed'; target: string; api: string; scopes: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'api.removed'; target: string; api: string }
+  | {
+      sign: ChangeSign
+      warn?: boolean
+      kind: 'offeredApi.new' | 'offeredApi.changed'
+      api: string
+      visibility: 'internal' | 'external'
+      audience: string[]
+      scopes: string[]
+      grantedBy: string | null
+    }
+  | { sign: ChangeSign; warn?: boolean; kind: 'offeredApi.removed'; api: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'role.new' | 'role.removed' | 'role.grantsOn' | 'role.grantsOff' | 'role.defaultOn' | 'role.defaultOff'; role: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'tables'; binding: string; names: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'secret.new' | 'secret.removed'; name: string }
@@ -89,15 +100,40 @@ function scopesOf(spec: Obj): string[] {
   return Array.isArray(spec.scopes) ? spec.scopes.filter((x): x is string => typeof x === 'string') : []
 }
 
+/** Canonical terms of an offered API (`apis.<name>` of app.yaml), matching core `apis_changed`. */
+function apiTerms(spec: Obj): AppApiTerms {
+  const visibility: 'internal' | 'external' = spec.visibility === 'external' ? 'external' : 'internal'
+  const audience =
+    visibility === 'external'
+      ? Array.isArray(spec.audience)
+        ? [...new Set(spec.audience.filter((x): x is AppApiTerms['audience'][number] => typeof x === 'string'))].sort()
+        : ['users' as const]
+      : []
+  const scopes = [...new Set(scopesOf(spec))].sort()
+  const granted_by = typeof spec.granted_by === 'string' ? spec.granted_by : null
+  return { visibility, audience, scopes, granted_by }
+}
+
 /**
- * The new powers of roles, the other runtime, the internet addresses and the scheduled jobs that an
- * agent's publish request names, as the lines that a person's own publish shows for them
- * ({@link deploymentChanges}): the dialog for the less trusted publisher never says less (WEB-1). They
- * come from the request, because the approval is bound to what it names. `null` when the request does
- * not say (a server from before these fields): then the dialog must not claim that nothing changes.
+ * The new powers of roles, the other runtime, the internet addresses, the scheduled jobs, the
+ * offered APIs and the secrets that an agent's publish request names, as the lines that a person's
+ * own publish shows for them ({@link deploymentChanges}): the dialog for the less trusted publisher
+ * never says less (WEB-1, APPROVER). They come from the request, because the approval is bound to
+ * what it names. `null` when the request does not say (a server from before these fields): then
+ * the dialog must not claim that nothing changes.
  */
 export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null {
-  if (!c.roles_changed || c.runtime === undefined || c.source === undefined || c.egress === undefined || !c.jobs_changed) return null
+  if (
+    !c.roles_changed ||
+    c.runtime === undefined ||
+    c.source === undefined ||
+    c.egress === undefined ||
+    !c.jobs_changed ||
+    !c.apis_changed ||
+    !c.secrets_added ||
+    !c.secrets_removed
+  )
+    return null
   const out: Change[] = []
   if (c.runtime) out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
   for (const r of c.roles_changed) {
@@ -106,6 +142,22 @@ export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null
     if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
     if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
   }
+  for (const { api, from, to } of c.apis_changed) {
+    if (to)
+      out.push({
+        sign: from ? 'changed' : 'added',
+        warn: true,
+        kind: from ? 'offeredApi.changed' : 'offeredApi.new',
+        api,
+        visibility: to.visibility,
+        audience: to.audience,
+        scopes: to.scopes,
+        grantedBy: to.granted_by,
+      })
+    else out.push({ sign: 'removed', warn: true, kind: 'offeredApi.removed', api })
+  }
+  for (const name of c.secrets_added) out.push({ sign: 'added', kind: 'secret.new', name })
+  for (const name of c.secrets_removed) out.push({ sign: 'removed', kind: 'secret.removed', name })
   // The request has no word for a first publish; the sign is not shown.
   if (c.egress) out.push(egressChange(reachOf(c.egress.to), c.egress.from ? reachOf(c.egress.from) : null, 'changed'))
   for (const { job, from, to } of c.jobs_changed) {
@@ -237,11 +289,32 @@ export function deploymentChanges(next: Deployment, live: Deployment | null, par
   }
   for (const [binding, names] of byBinding) out.push({ sign: 'changed', warn: true, kind: 'tables', binding, names })
 
+  // Offered APIs (`apis` of app.yaml): visibility, audience, scopes and optional `granted_by` role.
+  const oldApis = new Map(entries(before.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
+  const newApis = new Map(entries(now.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
+  for (const api of [...new Set([...oldApis.keys(), ...newApis.keys()])].sort()) {
+    const old = oldApis.get(api)
+    const cur = newApis.get(api)
+    if (old && cur && same(old, cur)) continue
+    if (cur)
+      out.push({
+        sign: old ? 'changed' : 'added',
+        warn: true,
+        kind: old ? 'offeredApi.changed' : 'offeredApi.new',
+        api,
+        visibility: cur.visibility,
+        audience: cur.audience,
+        scopes: cur.scopes,
+        grantedBy: cur.granted_by,
+      })
+    else out.push({ sign: 'removed', warn: true, kind: 'offeredApi.removed', api })
+  }
+
   // Secrets, by name (values are never read).
   const oldSecrets = new Set(secretNames(before.secrets))
   const newSecrets = new Set(secretNames(now.secrets))
-  for (const name of newSecrets) if (!oldSecrets.has(name)) out.push({ sign: 'added', kind: 'secret.new', name })
-  for (const name of oldSecrets) if (!newSecrets.has(name)) out.push({ sign: 'removed', kind: 'secret.removed', name })
+  for (const name of [...newSecrets].sort()) if (!oldSecrets.has(name)) out.push({ sign: 'added', kind: 'secret.new', name })
+  for (const name of [...oldSecrets].sort()) if (!newSecrets.has(name)) out.push({ sign: 'removed', kind: 'secret.removed', name })
 
   out.push(...(egressAndJobChanges(next, live) ?? []))
   return out
