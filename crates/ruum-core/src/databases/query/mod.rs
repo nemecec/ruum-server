@@ -1433,13 +1433,18 @@ async fn run(
         }
         trace.grant_id = now.grant_id;
         let taken = svc
-            .take_statement(ctx, &row, approval_id, &req.sql, &req.params, &schema)
+            .take_statement(
+                ctx,
+                &row,
+                approval_id,
+                &req.sql,
+                &req.params,
+                &schema,
+                &mut trace.spent,
+            )
             .await;
-        // After an error that is no refusal the approval may be used up: the log and the agent
-        // learn it like after a run that failed.
-        if !matches!(&taken, Err(e) if super::access::grants::not_committed(e)) {
+        if trace.spent {
             trace.approval_id = Some(approval_id);
-            trace.spent = true;
         }
         taken?;
     }

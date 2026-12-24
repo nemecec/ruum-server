@@ -3348,6 +3348,32 @@ async fn an_agents_truncate_and_the_tables_of_an_approval_on_postgres() {
         assert_eq!(n, json!(0), "{t}");
     }
 
+    // A foreign key that deletes more rows after the approval than before it.
+    for s in [
+        "create table twigs (id integer, bed integer constraint of_bed references beds (id))",
+        "insert into beds values (3)",
+        "insert into twigs values (1, 3)",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let del = write("delete from beds");
+    let a = pg.pending_approval(&agent, del.clone()).await;
+    approve(a.id).await;
+    for s in [
+        "alter table twigs drop constraint of_bed",
+        "alter table twigs add constraint of_bed foreign key (bed) references beds (id) \
+         on delete cascade",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let mut run = del;
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run).await.0, 409);
+    assert_eq!(
+        pg.count(&alice, "select count(*) from twigs").await,
+        json!(1)
+    );
+
     // The table is replaced by a view of the same name after the approval.
     let del = write("delete from notes");
     let a = pg.pending_approval(&agent, del.clone()).await;

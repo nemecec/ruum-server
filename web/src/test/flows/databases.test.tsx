@@ -637,6 +637,13 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     expect(await within(now).findByText(/Used 4 times/)).toBeInTheDocument()
   })
 
+  it('marks hidden characters in the database name of the sentence that says what a grant does (A2W)', async () => {
+    databaseState().databases[0].node.name = 'gar\u202Eden'
+    renderApp(`${access}?request=${dbIds.grantRequest}`)
+    const d = await dialog('Review the request from Claude Desktop')
+    expect(within(d).getByText(/^If you approve.*gar\u27E8U\+202E\u27E9den/)).toBeInTheDocument()
+  })
+
   it('marks hidden characters in the name of the database and of the person (A2W)', async () => {
     const s = databaseState()
     s.approvals[0].requested_by.on_behalf_of_display_name = 'Jonas\u202E'

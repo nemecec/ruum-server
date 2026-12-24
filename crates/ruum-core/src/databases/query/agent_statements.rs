@@ -29,8 +29,8 @@ use crate::databases::access::approvals::ApprovalReason;
 use crate::databases::{DatabaseRow, DatabaseService};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use ruum_dbengine::{
-    Catalog, CatalogTable, DatabaseEngine, DatabaseRef, EngineKind, PseudonymKey, RoleKind,
-    RoleRef, StatementMode, StatementRequest, Value,
+    Catalog, CatalogTable, DatabaseEngine, DatabaseRef, EngineKind, ForeignKey, PseudonymKey,
+    RoleKind, RoleRef, StatementMode, StatementRequest, Value,
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -115,39 +115,30 @@ pub fn approval_reasons(
 }
 
 /// The form of the tables and views that a statement can mean, as a hash (module docs): every
-/// relation of the database's own schema whose name is a word of the statement, its child tables,
-/// and the tables that refer to it.
+/// relation of the database's own schema whose name is a word of the statement, and from there at
+/// every depth the child tables and the tables that refer to one with a foreign key.
 pub fn schema_fingerprint(engine: EngineKind, sql: &str, catalog: &Catalog) -> [u8; 32] {
     let words = rules::statement_words(engine, sql);
     let own = own_schema(engine);
     let named = |t: &CatalogTable| t.schema == own && words.contains(&t.name.to_lowercase());
     let mut picked: Vec<bool> = catalog.tables.iter().map(named).collect();
-    let names: BTreeSet<(&str, &str)> = catalog
-        .tables
-        .iter()
-        .filter(|t| named(t))
-        .map(|t| (t.schema.as_str(), t.name.as_str()))
-        .collect();
-    for (t, p) in catalog.tables.iter().zip(&mut picked) {
-        *p = *p
-            || t.foreign_keys.iter().any(|f| {
-                names.contains(&(f.references_schema.as_str(), f.references_table.as_str()))
-            });
-    }
-    // The children of a picked table, at every depth.
-    let mut parents: BTreeSet<u32> = BTreeSet::new();
+    // Until nothing is added: the children of a picked table, and the tables that refer to one (a
+    // delete can go on from table to table through `ON DELETE CASCADE`).
     loop {
-        parents.extend(
-            catalog
-                .tables
-                .iter()
-                .zip(&picked)
-                .filter(|(_, p)| **p)
-                .filter_map(|(t, _)| t.oid),
-        );
+        let mut names: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut oids: BTreeSet<u32> = BTreeSet::new();
+        for (t, _) in catalog.tables.iter().zip(&picked).filter(|(_, p)| **p) {
+            names.insert((t.schema.clone(), t.name.clone()));
+            oids.extend(t.oid);
+        }
         let mut more = false;
         for (t, p) in catalog.tables.iter().zip(&mut picked) {
-            if !*p && t.parents.iter().any(|o| parents.contains(o)) {
+            let refers = |f: &ForeignKey| {
+                names.contains(&(f.references_schema.clone(), f.references_table.clone()))
+            };
+            if !*p
+                && (t.parents.iter().any(|o| oids.contains(o)) || t.foreign_keys.iter().any(refers))
+            {
                 *p = true;
                 more = true;
             }
@@ -305,7 +296,7 @@ pub fn after_spent_approval(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruum_dbengine::{CatalogColumn, ColumnIdentity, ForeignKey, RelationKind};
+    use ruum_dbengine::{CatalogColumn, ColumnIdentity, RelationKind};
 
     fn table(oid: u32, name: &str, columns: &[&str], parents: &[u32]) -> CatalogTable {
         CatalogTable {
@@ -375,6 +366,19 @@ mod tests {
             references_columns: vec!["id".into()],
             actions: "aa".into(),
         });
+        let mut leaf = table(5, "leaf", &["bed"], &[]);
+        leaf.foreign_keys.push(ForeignKey {
+            columns: vec!["bed".into()],
+            references_schema: "public".into(),
+            references_table: "beds".into(),
+            references_columns: vec!["id".into()],
+            actions: "aa".into(),
+        });
+        let mut with_leaf = |actions: &str| {
+            leaf.foreign_keys[0].actions = actions.into();
+            of(sql, &[plants.clone(), refers.clone(), leaf.clone()])
+        };
+        assert_ne!(with_leaf("aa"), with_leaf("ca"), "two tables away");
         let mut cascades = refers.clone();
         cascades.foreign_keys[0].actions = "ca".into();
         assert_ne!(

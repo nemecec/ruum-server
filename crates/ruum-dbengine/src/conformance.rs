@@ -477,8 +477,11 @@ pub async fn catalog(engine: &dyn DatabaseEngine) {
     assert_eq!(members.primary_key, ["team_id", "user_name"]);
     assert!(members.column("note").unwrap().nullable);
     // Each engine has its own text for the actions.
-    let actions = members.foreign_keys[0].actions.clone();
-    assert!(!actions.is_empty());
+    let actions = if s == "public" {
+        "aa".to_string()
+    } else {
+        "NO ACTION/NO ACTION".to_string()
+    };
     assert_eq!(
         members.foreign_keys,
         [ForeignKey {
@@ -486,7 +489,7 @@ pub async fn catalog(engine: &dyn DatabaseEngine) {
             references_schema: s.into(),
             references_table: "teams".into(),
             references_columns: vec!["id".into()],
-            actions: actions.clone(),
+            actions,
         }]
     );
     let view = catalog.table(s, "team_names").unwrap();

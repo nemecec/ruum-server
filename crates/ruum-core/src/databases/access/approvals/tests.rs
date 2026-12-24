@@ -14,6 +14,8 @@ use crate::nodes::OnConflict;
 use crate::privacy::PseudonymKey;
 use crate::providers::ProviderState;
 use crate::sharing::Grantee;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn code<T: std::fmt::Debug>(r: Result<T>) -> (u16, String) {
     match r {
@@ -1399,8 +1401,16 @@ async fn statements_and_migrations_wait_for_a_person() {
     // The take: other parameters, another statement, another agent: refused; then once.
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, &[json!("bob@example.test")], &FORM)
-                .await
+            db.take_statement(
+                &ac,
+                &row,
+                a.id,
+                sql,
+                &[json!("bob@example.test")],
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         409
@@ -1413,7 +1423,8 @@ async fn statements_and_migrations_wait_for_a_person() {
                 a.id,
                 "update plants set notes =  ?",
                 std::slice::from_ref(&secret),
-                &FORM
+                &FORM,
+                &mut false
             )
             .await
         )
@@ -1422,21 +1433,45 @@ async fn statements_and_migrations_wait_for_a_person() {
     );
     assert_eq!(
         code(
-            db.take_statement(&bc, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
-                .await
+            db.take_statement(
+                &bc,
+                &row,
+                a.id,
+                sql,
+                std::slice::from_ref(&secret),
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         404
     );
     let used = db
-        .take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
+        .take_statement(
+            &ac,
+            &row,
+            a.id,
+            sql,
+            std::slice::from_ref(&secret),
+            &FORM,
+            &mut false,
+        )
         .await
         .unwrap();
     assert_eq!(used.status, ApprovalStatus::Used);
     assert_eq!(
         code(
-            db.take_statement(&ac, &row, a.id, sql, std::slice::from_ref(&secret), &FORM)
-                .await
+            db.take_statement(
+                &ac,
+                &row,
+                a.id,
+                sql,
+                std::slice::from_ref(&secret),
+                &FORM,
+                &mut false
+            )
+            .await
         )
         .0,
         409
@@ -2238,4 +2273,186 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
         fetched.view("https://ruum.test", crate::now())["tables"],
         json!(["plants"])
     );
+}
+
+/// An approval store over `inner` that is slow to read, or that loses the answer of a take after
+/// the inner store wrote it (a lost connection), or whose reads fail.
+struct Odd {
+    inner: Arc<dyn ApprovalStore>,
+    delay: Duration,
+    loses_takes: bool,
+    reads_fail: bool,
+}
+
+#[async_trait]
+impl ApprovalStore for Odd {
+    async fn request(
+        &self,
+        ctx: &Context,
+        new: NewApproval,
+        at: OffsetDateTime,
+    ) -> Result<(DatabaseApproval, bool)> {
+        self.inner.request(ctx, new, at).await
+    }
+
+    async fn get(&self, t: TenantId, n: NodeId, id: Uuid) -> Result<Option<DatabaseApproval>> {
+        if self.reads_fail {
+            return Err(Error::Internal("no connection".into()));
+        }
+        tokio::time::sleep(self.delay).await;
+        self.inner.get(t, n, id).await
+    }
+
+    async fn list(
+        &self,
+        t: TenantId,
+        filter: ApprovalFilter,
+        page: PageRequest,
+        at: OffsetDateTime,
+    ) -> Result<Page<DatabaseApproval>> {
+        self.inner.list(t, filter, page, at).await
+    }
+
+    async fn decide(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        n: NodeId,
+        id: Uuid,
+        decision: Decision,
+        at: OffsetDateTime,
+    ) -> Result<Written<DatabaseApproval>> {
+        self.inner.decide(ctx, authz, n, id, decision, at).await
+    }
+
+    async fn take(
+        &self,
+        t: TenantId,
+        n: NodeId,
+        id: Uuid,
+        take: &Take,
+        at: OffsetDateTime,
+    ) -> Result<DatabaseApproval> {
+        let taken = self.inner.take(t, n, id, take, at).await?;
+        if self.loses_takes {
+            return Err(Error::Internal("the connection was lost".into()));
+        }
+        Ok(taken)
+    }
+}
+
+/// Card A2W: the use window ends at the take, not at the first check; and an answer of the store
+/// that got lost counts as a use, a failure before the take does not.
+#[tokio::test]
+async fn a_take_reads_the_clock_last_and_a_lost_answer_counts_as_used() {
+    use crate::databases::access::grants::CreateGrant;
+    use crate::databases::migrations::ApplyMigration;
+    use crate::databases::query::{ListQueries, QueryAnswer, QueryRequest, list_queries, query_at};
+
+    let w = world().await;
+    let alice = ctx(w.team.id, w.alice);
+    let node = database(&w, "clock").await;
+    let agent = agent_of(&w, w.alice, Role::Manage, None).await;
+    let ac = agent_ctx(&agent);
+    let db = &w.s.databases;
+    let grant = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: agent.id,
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&alice, &*w.s.agents, node, grant)
+        .await
+        .unwrap();
+    let service = |delay: u64, loses_takes: bool, reads_fail: bool| {
+        let mut deps = db.deps().clone();
+        deps.approvals = Arc::new(Odd {
+            inner: db.deps().approvals.clone(),
+            delay: Duration::from_millis(delay),
+            loses_takes,
+            reads_fail,
+        });
+        DatabaseService::new(deps)
+    };
+    // Decided so long ago that `left` of the use window is left.
+    let decide = async |id: Uuid, left: Duration| {
+        let at = crate::now() - time::Duration::minutes(USE_WITHIN_MINUTES) + left;
+        let store = &db.deps().approvals;
+        store
+            .decide(&alice, &*w.s.authz, node, id, approve(), at)
+            .await
+            .unwrap();
+    };
+    let status = async |id: Uuid| {
+        let a = db.deps().approvals.get(w.team.id, node, id).await.unwrap();
+        a.unwrap().status
+    };
+    let drop = |approval_id: Option<Uuid>| QueryRequest {
+        approval_id,
+        ..serde_json::from_value(json!({ "sql": "drop table plants", "mode": "write" })).unwrap()
+    };
+    let migrate = |approval_id: Option<Uuid>| -> ApplyMigration {
+        let mut m: ApplyMigration = serde_json::from_value(
+            json!({ "name": "0009_beds", "up": "create table beds (id integer)" }),
+        )
+        .unwrap();
+        m.approval_id = approval_id;
+        m
+    };
+    let setup = serde_json::from_value(
+        json!({ "sql": "create table plants (id integer)", "mode": "write" }),
+    )
+    .unwrap();
+    query_at(db, &alice, node, setup, "").await.unwrap();
+    let ask = async || match query_at(db, &ac, node, drop(None), "").await.unwrap() {
+        QueryAnswer::Approval(a) => a.id,
+        QueryAnswer::Ran(_) => panic!("it ran"),
+    };
+
+    // The window ends between the first check and the take.
+    let slow = service(1200, false, false);
+    let id = ask().await;
+    decide(id, Duration::from_millis(2000)).await;
+    let e = query_at(&slow, &ac, node, drop(Some(id)), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert!(e.message.contains("expired"), "{e:?}");
+    let Ok(crate::databases::migrations::Applied::Approval(m)) =
+        db.apply_migration(&ac, node, migrate(None), "").await
+    else {
+        panic!("the migration waits for a person")
+    };
+    decide(m.id, Duration::from_millis(2000)).await;
+    let e = slow
+        .apply_migration(&ac, node, migrate(Some(m.id)), "")
+        .await
+        .unwrap_err()
+        .to_api();
+    assert!(e.message.contains("expired"), "{e:?}");
+
+    // A failure before the take leaves the approval; a lost answer of the take does not.
+    let id = ask().await;
+    decide(id, Duration::from_secs(600)).await;
+    for (svc, used) in [
+        (service(0, false, true), false),
+        (service(0, true, false), true),
+    ] {
+        let e = query_at(&svc, &ac, node, drop(Some(id)), "")
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(e.message.contains("used up"), used, "{e:?}");
+        assert_eq!(status(id).await == ApprovalStatus::Used, used);
+        let log = list_queries(
+            db,
+            &alice,
+            node,
+            ListQueries::default(),
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.items[0].approval_id == Some(id), used);
+    }
 }

@@ -45,7 +45,7 @@ pub use memory::MemoryApprovalStore;
 pub use postgres::PgApprovalStore;
 
 use super::super::{DatabaseRow, DatabaseService, in_trash, refuse_share_link};
-use super::grants::{GrantKind, NewGrant};
+use super::grants::{GrantKind, NewGrant, not_committed};
 use crate::actor::{Actor, Context};
 use crate::agents::AgentStore;
 use crate::authz::{self, Authz, Role};
@@ -1518,6 +1518,10 @@ impl DatabaseService {
     /// grant, the right and the statement rules first, every time the statement is sent
     /// (decision 0004-12 a). On Postgres, a caller that writes in the same transaction uses
     /// [`PgApprovalStore::take_in`].
+    ///
+    /// Sets `spent` when the approval is used up, or may be: after an error of the store that is no
+    /// refusal, such as a lost connection, the use may be stored.
+    #[allow(clippy::too_many_arguments)]
     pub async fn take_statement(
         &self,
         ctx: &Context,
@@ -1526,6 +1530,7 @@ impl DatabaseService {
         sql: &str,
         params: &[Value],
         schema: &[u8; 32],
+        spent: &mut bool,
     ) -> Result<DatabaseApproval> {
         let agent = agent_of(ctx).ok_or_else(agents_only)?;
         let key = self.deps().queries.keys.tenant_key(ctx.tenant).await?;
@@ -1545,10 +1550,13 @@ impl DatabaseService {
         }
         self.require_approver(ctx.tenant, db.node_id, approval_id)
             .await?;
-        self.deps()
+        let taken = self
+            .deps()
             .approvals
             .take(ctx.tenant, db.node_id, approval_id, &take, crate::now())
-            .await
+            .await;
+        *spent = !matches!(&taken, Err(e) if not_committed(e));
+        taken
     }
 
     /// For D-2: a pending approval of the agent's migration `name` with `up` on real data.
