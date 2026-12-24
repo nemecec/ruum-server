@@ -8612,6 +8612,10 @@ pub(crate) mod tests {
         crate::audit::postgres::record_in(&mut tx, &actor, entry)
             .await
             .unwrap();
+        // The clock of that server was behind.
+        let behind = "update audit set at = at - interval '3 days' where tenant_id = $1";
+        let done = sqlx::query(behind).bind(a).execute(&mut *tx).await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
         tx.commit().await.unwrap();
         let migration = include_str!("../../../../../migrations/0078_app_release_order.sql");
         let mut tx = pool.begin().await.unwrap();

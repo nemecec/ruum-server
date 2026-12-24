@@ -66,11 +66,11 @@ end
 $$;
 
 -- A rebuild whose server stopped after the move and before its end has no `new_digest`. The audit entry,
--- written with the move, names the image (`moved_to`, the migration before this one).
+-- written with the move, names the image (`moved_to`, the migration before this one). Its time does not
+-- count: it comes from the clock of a server.
 update app_image_heals h set moved_to = a.data->>'new_digest'
 from audit a
 where h.new_digest is null and h.moved_to is null
-and a.tenant_id = h.tenant_id and a.at >= h.started_at - interval '1 day'
-and a.action = 'app.image_rebuilt' and a.data->>'rebuild_id' = h.id::text;
+and a.tenant_id = h.tenant_id and a.action = 'app.image_rebuilt' and a.data->>'rebuild_id' = h.id::text;
 
 select set_config('ruum.system', '', true);
