@@ -8,23 +8,18 @@ use crate::error::{ApiError, Error, ErrorCode, Result};
 /// Checks a free-text field `name` at JSON pointer `pointer`: at most `max_chars` Unicode
 /// scalar values and no NUL (`\0`) character.
 pub fn check_free_text(value: &str, name: &str, pointer: &str, max_chars: usize) -> Result<()> {
+    let refuse = |message: String| {
+        Err(Error::Api(
+            ApiError::new(ErrorCode::ValidationFailed, message)
+                .with_hint(pointer)
+                .with_details(serde_json::json!({ "pointer": pointer })),
+        ))
+    };
     if value.chars().count() > max_chars {
-        return Err(Error::Api(
-            ApiError::new(
-                ErrorCode::ValidationFailed,
-                format!("{name} has at most {max_chars} characters"),
-            )
-            .with_hint(pointer),
-        ));
+        return refuse(format!("{name} has at most {max_chars} characters"));
     }
     if value.contains('\0') {
-        return Err(Error::Api(
-            ApiError::new(
-                ErrorCode::ValidationFailed,
-                format!("{name} must not contain a NUL character"),
-            )
-            .with_hint(pointer),
-        ));
+        return refuse(format!("{name} must not contain a NUL character"));
     }
     Ok(())
 }
@@ -59,12 +54,14 @@ mod tests {
         let api = err.to_api();
         assert_eq!(api.code, ErrorCode::ValidationFailed);
         assert_eq!(api.hint.as_deref(), Some("/comment"));
+        assert_eq!(api.details.unwrap()["pointer"], "/comment");
         assert_eq!(api.message, "comment has at most 500 characters");
 
         let err = check_free_text("ok\0bad", "comment", "/comment", 500).unwrap_err();
         let api = err.to_api();
         assert_eq!(api.code, ErrorCode::ValidationFailed);
         assert_eq!(api.hint.as_deref(), Some("/comment"));
+        assert_eq!(api.details.unwrap()["pointer"], "/comment");
         assert_eq!(api.message, "comment must not contain a NUL character");
     }
 }

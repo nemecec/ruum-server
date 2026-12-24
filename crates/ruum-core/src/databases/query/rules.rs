@@ -701,13 +701,13 @@ fn modifying_statements(q: &Query) -> Vec<&Statement> {
     out
 }
 
-/// An identifier as the engine stores it: Postgres folds an unquoted name to lower case, and a
-/// doubled quote in a quoted name (the tokenizer keeps both) is one.
+/// An identifier as the engine stores it: Postgres folds an unquoted name to lower case, and the
+/// parser made one quote of a doubled one already.
 fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
     if engine == EngineKind::Postgres && i.quote_style.is_none() {
         i.value.to_lowercase()
     } else {
-        i.value.replace("\"\"", "\"")
+        i.value.clone()
     }
 }
 
@@ -3220,6 +3220,7 @@ mod tests {
         assert_eq!(names(PG, "drop table extensions.t"), ["extensions.t"]);
         assert_eq!(names(PG, r#"drop table "a.b""#), [r#""a.b""#]);
         assert_eq!(names(PG, r#"drop table "a""b""#), [r#""a""b""#]);
+        assert_eq!(names(PG, r#"drop table "a""""b""#), [r#""a""""b""#]);
         assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
         assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
         assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
