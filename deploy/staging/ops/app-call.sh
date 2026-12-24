@@ -14,7 +14,9 @@
 #   its usage cap, which no wait ends.)
 # - any other answer that the check cannot use: the first call to a sleeping app after a rollout can fail
 #   once. The check asks again, at most APP_RETRY_WAIT seconds, and a NOTE says so with the first answer.
-# Only a status and one of the fixed texts below are printed, never what an app answered.
+# Only a status and one of the fixed texts below are printed, never what an app answered. An answer counts only
+# when curl got all of it: a page that stops in the middle, or after its time, has a status and maybe the
+# text that a check looks for, but it is no answer (review of OPS-12).
 
 APP_BUSY_WAIT="${RUUM_APP_BUSY_WAIT:-1320}"
 APP_RETRY_WAIT="${RUUM_APP_RETRY_WAIT:-120}"
@@ -26,10 +28,32 @@ APP_CURL=() # more options for curl (smoke-apps.sh: -k with an untrusted test CA
 APP_CODE="" APP_BODY=""
 APP_BUSY_WHY="its space runs as many apps as it may at the same time (or, for a call from another app, is over its usage cap)"
 
-# app_call SECONDS URL: one GET. Puts the HTTP status (000: no answer) and the body into APP_CODE, APP_BODY.
+# app_say TEXT: prints one line, whatever is in the text: a value of an app may hold line breaks, and
+# release.sh takes a line of its own as the word of a check (review of OPS-12).
+app_say() {
+  local text="$*"
+  printf '%s\n' "${text//[[:cntrl:]]/ }"
+}
+
+# app_whole ARGUMENTS...: curl with these arguments, at most 3 times, until it gets a whole answer. Prints the
+# output of that call only; else prints nothing and gives curl's exit status. Only for calls that can be
+# sent again.
+app_whole() {
+  local out rc=0 try
+  for try in 1 2 3; do
+    [[ $try == 1 ]] || sleep "$APP_POLL"
+    rc=0
+    out="$(curl -s ${APP_CURL[@]+"${APP_CURL[@]}"} "$@" 2>/dev/null)" || rc=$?
+    [[ $rc != 0 ]] || { printf '%s' "$out"; return 0; }
+  done
+  return "$rc"
+}
+
+# app_call SECONDS URL: one GET. Puts the HTTP status (000: no whole answer) and the body into APP_CODE,
+# APP_BODY.
 app_call() {
   local out
-  out="$(curl -s ${APP_CURL[@]+"${APP_CURL[@]}"} --max-time "$1" -w '\n%{http_code}' "$2" 2>/dev/null || true)"
+  out="$(curl -s ${APP_CURL[@]+"${APP_CURL[@]}"} --max-time "$1" -w '\n%{http_code}' "$2" 2>/dev/null)" || out=$'\n000'
   APP_CODE="${out##*$'\n'}" APP_BODY="${out%$'\n'*}"
   [[ "$APP_CODE" =~ ^[0-9]{3}$ ]] || APP_CODE=000 APP_BODY=""
 }

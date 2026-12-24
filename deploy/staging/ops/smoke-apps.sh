@@ -37,8 +37,8 @@ PUBLIC="${RUUM_STAGING_PUBLIC:-staging.ruum.space}"
 APPS="${RUUM_STAGING_APPS:-apps.staging.ruumapps.net}"
 SECRETS="${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}"
 failed=0
-pass() { printf 'PASS %s\n' "$*"; }
-fail() { printf 'FAIL %s\n' "$*"; failed=1; }
+pass() { app_say "PASS $*"; }
+fail() { app_say "FAIL $*"; failed=1; }
 # shellcheck source=app-call.sh
 . "$(dirname "${BASH_SOURCE[0]}")/app-call.sh"
 busy=0
@@ -68,10 +68,10 @@ fi
 issuer="$(echo | openssl s_client -connect "$PUBLIC:443" -servername "$PUBLIC" 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null || true)"
 K=()
 case "$issuer" in *STAGING* | *"Fake LE"*) K=(-k) ;; esac
-c() { curl -sS --max-time 30 ${K[@]+"${K[@]}"} "$@"; }
-
-# shellcheck disable=SC2034 # app_call reads it
+# shellcheck disable=SC2034 # app_call and app_whole read it
 APP_CURL=(${K[@]+"${K[@]}"})
+# c ARGUMENTS...: one request; an output only of a whole answer (ops/app-call.sh).
+c() { app_whole --max-time 30 "$@"; }
 
 # 2. No certificate for an app host that no app has (ask endpoint, fails closed).
 if echo | openssl s_client -connect "$PUBLIC:443" -servername "$rnd" 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
@@ -143,7 +143,7 @@ app_checks() {
   local kind="$1" host="$2" cert head code loc hsts problem
   cert="$(echo | openssl s_client -connect "$PUBLIC:443" -servername "$host" 2>/dev/null | openssl x509 -noout -text 2>/dev/null || true)"
   if [[ "$cert" == *"DNS:$host"* ]]; then pass "$kind: $host has its own certificate"; else fail "$kind: no certificate for $host (is the app live? ask endpoint)"; return; fi
-  head="$(c -o /dev/null -D - "https://$host/" 2>/dev/null | tr -d '\r')"
+  if ! head="$(c -o /dev/null -D - "https://$host/" | tr -d '\r')"; then fail "$kind: $host gives no whole answer"; return; fi
   code="$(awk 'NR == 1 {print $2}' <<<"$head")"
   loc="$(awk -F': ' 'tolower($1) == "location" {print $2}' <<<"$head")"
   hsts="$(hsts_fields "$head")"
@@ -160,7 +160,7 @@ app_checks() {
     302)
       if [[ "$loc" == /.ruum/v1/auth/start* ]]; then
         pass "$kind: without a session the gateway starts its sign-in ($loc)"
-        loc="$(c -o /dev/null -w '%{redirect_url}' "https://$host$loc")"
+        loc="$(c -o /dev/null -w '%{redirect_url}' "https://$host$loc")" || loc="nowhere (no whole answer)"
         [[ "$loc" == "https://$PUBLIC/v1/auth/login"* ]] && pass "$kind: the sign-in goes to the platform (https://$PUBLIC/v1/auth/login)" ||
           fail "$kind: the gateway's sign-in goes to '${loc%%\?*}', not https://$PUBLIC/v1/auth/login"
       else
@@ -192,10 +192,10 @@ elif [[ -n "$node" && "$node" == *".$APPS" ]]; then
   app_awake node22 "$node" || awake=0
   [[ $awake == 0 ]] || app_checks node22 "$node"
   if [[ $awake == 1 && "$public" == 1 ]]; then
-    page="$(c -o - -w '\n%{http_code}' "https://$node/" 2>/dev/null || true)"
+    page="$(c -w '\n%{http_code}' "https://$node/")" || page=""
     code="${page##*$'\n'}"
     if [[ "$code" != 200 ]]; then
-      fail "node22: the public app $node answers ${code:-nothing}, not 200 (502: the gateway has no running instance; see the deployment's stages and the server log; 'a sandbox start failed code=\"image_not_found\"' there: the app's image is not in the cluster registry, deploy and publish the app again, README \"node22 apps on staging\" step 6)"
+      fail "node22: the public app $node answers ${code:-nothing whole}, not 200 (502: the gateway has no running instance; see the deployment's stages and the server log; 'a sandbox start failed code=\"image_not_found\"' there: the app's image is not in the cluster registry, deploy and publish the app again, README \"node22 apps on staging\" step 6)"
     elif [[ -n "$body" && "$page" != *"$body"* ]]; then
       fail "node22: the page of $node does not hold STG_SMOKE_NODE22_BODY"
     else

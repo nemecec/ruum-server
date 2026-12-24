@@ -89,12 +89,12 @@ CALLER="${RUUM_RTAPI_CALLER_HOST:-}"
 WAKE_WAIT="${RUUM_RTAPI_WAKE_WAIT:-240}"
 KEYS_WAIT="${RUUM_RTAPI_KEYS_WAIT:-180}"
 failed=0
-pass() { printf 'PASS %s\n' "$*"; }
-fail() { printf 'FAIL %s\n' "$*"; failed=1; }
-blocked() { printf 'BLOCKED %s\n' "$*"; }
+pass() { app_say "PASS $*"; }
+fail() { app_say "FAIL $*"; failed=1; }
+blocked() { app_say "BLOCKED $*"; }
 readerr=0
 # unread WHAT: a cluster read that kept failing (card OPS-8): not a result about the system.
-unread() { printf 'ERROR %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
+unread() { app_say "ERROR $* (a cluster read, not a check result)"; readerr=1; }
 # noplace WHAT: a test app got no place in its space in the whole wait (card OPS-12). Nothing is proven,
 # so this BLOCKED line, unlike the others, leaves no success line; release.sh stops and names it.
 noplace() { printf 'BLOCKED %s: %s, also after %s s (no place for a test app, not a check result)\n' "$1" "$APP_BUSY_WHY" "$APP_BUSY_WAIT"; busy=1; }
@@ -279,7 +279,7 @@ refusal_reasons() {
 # that has the form of the answer (MARK, a regular expression for a whole line), wherever it stands: the
 # output has kubectl's and the program's standard error too, before or after the answer (release run 46:
 # a warning of Node came after it, and the check said that it could not read the settings; card OPS-12).
-# Two different answers are none. Without an answer it prints the network error of the admin tunnel, or
+# Two different answers are none, in any order. Without an answer it prints the network error of the admin tunnel, or
 # else the last line. Run again while the output is a network error (card OPS-8). The exit status is the
 # command's.
 in_sandbox() {
@@ -288,7 +288,8 @@ in_sandbox() {
   out="$(knet kubectl -n $NS exec "$pod" -c app -- "$@")" || rc=$?
   out="${out//$'\r'/}"
   found="$(grep -E -- "^($mark)\$" <<<"$out" | sort -u)"
-  if [[ -n "$found" && "$found" != *$'\n'* ]]; then printf '%s\n' "$found"
+  if [[ "$found" == *$'\n'* ]]; then echo "two different answers"
+  elif [[ -n "$found" ]]; then printf '%s\n' "$found"
   elif net_error "$out"; then grep -Ei -- "$KUBE_NET_RE" <<<"$out" | tail -n 1
   else tail -n 1 <<<"$out"; fi
   return "$rc"
@@ -519,8 +520,10 @@ fi
 # 30 s while a cold called app wakes, card INT-COLD), the others at most 10 s each.
 # rtdeploy_answer: the judge of app_ask. A page of the caller counts, whatever its results are, but one
 # whose bound call says that the called app has no place or still starts says nothing about the binding.
+# caller_page: the body is the caller's page: exactly one JSON object with its field "bound".
+caller_page() { jq -se 'length == 1 and (.[0] | type == "object" and has("bound"))' >/dev/null 2>&1 <<<"$APP_BODY"; }
 rtdeploy_answer() {
-  if [[ "$APP_CODE" != 200 ]] || ! jq -e 'type == "object" and has("bound")' >/dev/null 2>&1 <<<"$APP_BODY"; then app_state "$APP_CODE" "$APP_BODY"; return; fi
+  if [[ "$APP_CODE" != 200 ]] || ! caller_page; then app_state "$APP_CODE" "$APP_BODY"; return; fi
   local inner
   inner="$(app_state "$(jq -r '.bound.status // empty' <<<"$APP_BODY")" "$(jq -r '.bound.body // "" | tostring' <<<"$APP_BODY")")"
   [[ "$inner" == other ]] && echo ok || echo "$inner"
@@ -531,14 +534,16 @@ body="$APP_BODY"
 if [[ $app_rc == 3 ]]; then
   noplace "the binding path: the caller at $CALLER or the app that it calls did not start"
   finish
-elif [[ $app_rc != 0 ]] && ! jq -e 'type == "object" and has("bound")' >/dev/null 2>&1 <<<"$body"; then
+elif [[ $app_rc != 0 ]] && ! caller_page; then
   fail "https://$CALLER/rtdeploy did not answer JSON in $APP_RETRY_WAIT s (HTTP $APP_CODE; is testapps/node22-caller deployed there?)"
   finish
 fi
 [[ "$(jq -r '.self.status // .self.error' <<<"$body")" == 200 ]] && pass "the caller reaches ruum.internal by its hosts line (GET /v1/self 200)" ||
   fail "the caller's GET http://ruum.internal/v1/self: $(jq -c .self <<<"$body")"
-jq -e '.bound.status == 200 and (.bound.body | fromjson? | .app == "ruum-rtdeploy-api" and .ruum_user == true)' >/dev/null 2>&1 <<<"$body" &&
-  pass "the caller reaches the bound API through the internal gateway ($(jq -r .binding_address <<<"$body"): 200, with a Ruum-User)" ||
+# The address is the app's own word: it is compared, and the PASS line has the text from here.
+BOUND=http://hello.hello.ruum.internal
+jq -e --arg want "$BOUND" '.binding_address == $want and .bound.status == 200 and (.bound.body | fromjson? | .app == "ruum-rtdeploy-api" and .ruum_user == true)' >/dev/null 2>&1 <<<"$body" &&
+  pass "the caller reaches the bound API through the internal gateway ($BOUND: 200, with a Ruum-User)" ||
   fail "the caller's call of the bound API: $(jq -c '{binding_address, bound: {status: .bound.status, error: .bound.error}}' <<<"$body")"
 [[ "$(jq -r '.unbound.error // empty' <<<"$body")" =~ ^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT)$ ]] &&
   pass "a name that no binding gives does not resolve in the sandbox ($(jq -r .unbound.error <<<"$body"))" ||

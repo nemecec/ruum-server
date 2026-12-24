@@ -54,15 +54,18 @@ case "$*" in
   *"-noout -text") grep -q CERT && echo 'DNS:app.apps.staging.ruumapps.net' ;;
 esac
 EOF
-# answers: one line per call, "<status> <text>"; the last one stays.
+# answers: one line per call, "<status>[/<exit status of curl>] <text>"; the last one stays. With an exit status
+# the transfer broke after this text.
 cat >"$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 line="$(head -n 1 "$S/answers")"; [[ "$(wc -l <"$S/answers")" -le 1 ]] || { sed 1d "$S/answers" >"$S/a"; mv "$S/a" "$S/answers"; }
 echo "$line" >>"$S/given"
+code="${line%% *}" rc=0; [[ "$code" != */* ]] || { rc="${code#*/}" code="${code%/*}"; }
 case "$*" in
-  *"-D -"*) printf 'HTTP/2 %s\r\nstrict-transport-security: max-age=31536000\r\n\r\n' "${line%% *}" ;;
-  *) printf '%s\n%s' "${line#* }" "${line%% *}" ;;
+  *"-D -"*) printf 'HTTP/2 %s\r\nstrict-transport-security: max-age=31536000\r\n\r\n' "$code" ;;
+  *) printf '%s\n%s' "${line#* }" "$code" ;;
 esac
+exit "$rc"
 EOF
 chmod +x "$TMP/bin/"*
 smoke() { # smoke ANSWER...
@@ -80,6 +83,20 @@ BUSY_WAIT=1 smoke "503 $(html "$over")"
   ok "smoke-apps: an app that never gets a place is BLOCKED with the reason, exit 2, no success line" || bad "smoke-apps no place: $RC $OUT"
 smoke "502 broken"
 [[ $RC == 1 && "$OUT" == *"FAIL node22: app.apps.staging.ruumapps.net answers 502"* && "$OUT" == *"smoke-apps: FAILED"* ]] && ok "smoke-apps: an app that stays broken fails" || bad "smoke-apps broken: $RC $OUT"
+# Review of OPS-12 (Kimi, finding 3): a status and the expected text of a transfer that broke are no answer.
+for rc in 18 28; do
+  smoke "200/$rc hello"
+  [[ $RC == 1 && "$OUT" == *"FAIL node22: app.apps.staging.ruumapps.net gives no whole answer"* && "$OUT" != *"answers 200"* && "$OUT" != *"all checks passed"* ]] &&
+    ok "smoke-apps: an app whose answers always break off fails (curl $rc)" || bad "smoke-apps always cut $rc: $RC $OUT"
+  # The calls: awake, the headers, then the page.
+  smoke "200 hello" "200 hello" "200/$rc hello"
+  [[ $RC == 1 && "$OUT" == *"FAIL node22: the public app app.apps.staging.ruumapps.net answers nothing whole"* && "$OUT" != *"from its sandbox"* ]] &&
+    ok "smoke-apps: a page that always breaks off after the expected text fails (curl $rc)" || bad "smoke-apps page cut $rc: $RC $OUT"
+  smoke "200/$rc hello" "200 hello" "200/$rc hello" "200 hello" "200/$rc hello" "200 hello"
+  [[ $RC == 0 && "$OUT" == *"was asked 2 times"*"first answer: HTTP 000"* && "$OUT" == *"smoke-apps: all checks passed"* ]] &&
+    ok "smoke-apps: a call that broke off once is made again (curl $rc)" || bad "smoke-apps cut once $rc: $RC $OUT"
+done
+[[ "$(app_say "PASS a"$'\n'"smoke-apps: all checks passed"$'\r\n'"x")" == "PASS a smoke-apps: all checks passed  x" ]] && ok "a message is one line, whatever is in it" || bad "app_say prints more than one line"
 
 # --- status.sh --checks ------------------------------------------------------------------------
 W="$TMP/stg"; mkdir -p "$W/ops"
