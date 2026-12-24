@@ -997,7 +997,9 @@ async fn forward_sandbox(
         Ok(o) => o,
         Err(r) => return *r,
     };
-    // A second try only when the first address took no connection and nothing was sent. Both
+    // A second try only when the address took no connection: nothing was sent, or only a `GET`,
+    // `HEAD` or `OPTIONS` without a body on a kept connection that closed with no byte of an answer
+    // (backlog T-101, `proxy::send`), which may be sent once more. Both
     // tries share one hold (kimi-run12-g1b 2: the second one may wait for the app to listen).
     // Requests with a body check a cached address with one connect before consuming the body
     // (backlog P-92).

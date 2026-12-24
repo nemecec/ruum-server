@@ -335,14 +335,22 @@ async fn logout(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Response {
             Ok(lookup) => lookup,
             Err(retry_after) => return pages::too_many_unknown(site.look(), retry_after),
         };
+        // Only a cookie that was not valid counts: many people behind one address may sign out. The
+        // session ends whatever this answer is.
+        let session = gw.core.session(&site.binding, &secret).await;
         if let Err(e) = gw.core.end_session(site.resolved.tenant_id, &secret).await {
             lookup.answered(None);
             tracing::warn!(target: "ruum::gateway", error = %e, "the logout failed");
             return pages::unavailable(site.look());
         }
-        // The session is not valid now, whatever it was: that of a visitor who used the app is
-        // known, and its end does not count.
-        lookup.answered(Some(false));
+        match session {
+            Ok(Some(_)) => lookup.ended(),
+            Ok(None) => lookup.answered(Some(false)),
+            Err(e) => {
+                lookup.answered(None);
+                tracing::warn!(target: "ruum::gateway", error = %e, "the session check of a logout failed");
+            }
+        }
     }
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::NO_CONTENT;

@@ -822,8 +822,13 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
         return pages::bad_request(site.look());
     };
     let mut reference = None;
+    let outcome = check::check(gw, site, &parts.headers).await;
+    // Not looked up now: the page of the app still has its traces, for another press after the time.
+    if let check::Outcome::TooManyUnknown { retry_after } = outcome {
+        return pages::too_many_unknown_press(site.look(), retry_after);
+    }
     // Whoever may not use the app proves no trace; the handoff says so to the visitor.
-    if let check::Outcome::Pass { visitor, .. } = check::check(gw, site, &parts.headers).await {
+    if let check::Outcome::Pass { visitor, .. } = outcome {
         let session = match &visitor {
             Visitor::User { session, .. } => Some(session.as_str()),
             Visitor::Anonymous { .. } => None,

@@ -72,7 +72,6 @@ use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::partner::PgPartnerKeyLookup;
 use ruum_gateway::proxy::ProxyConfig;
-use ruum_gateway::reports::store::REPORT_POOL_WAIT;
 use ruum_gateway::reports::{HttpReportCore, PgReportStore, ReportConfig};
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::static_files::HttpSiteFiles;
@@ -185,13 +184,11 @@ async fn run() -> Result<(), String> {
         .max_connections(8)
         .connect_lazy(&database_url)
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
-    // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1).
+    // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1). Its
+    // connections are open before the first visitor comes (card GATEWAY-LOAD).
     let report_pool = PgReportStore::pool(&database_url)
+        .await
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
-    // Its connections are open before the first visitor comes. Without a database the gateway
-    // starts all the same, and this goes on in the background.
-    let mut opening = tokio::spawn(PgReportStore::open_connections(report_pool.clone()));
-    let _ = tokio::time::timeout(REPORT_POOL_WAIT, &mut opening).await;
     let internal = required("RUUM_GATEWAY_INTERNAL_URL")?;
     let sandboxes = HttpSandboxes::new(&internal).map_err(|e| e.to_string())?;
     let sites = HttpSiteFiles::new(&internal).map_err(|e| e.to_string())?;

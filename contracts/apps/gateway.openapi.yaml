@@ -36,7 +36,8 @@ info:
        **A source that sends many values that Ruum does not know** (host names, cookies, sign-in
        codes, bearer tokens, partner keys; counted per client address in each gateway replica, only
        when they are not valid) gets `429` with `Retry-After` for further values, in place of the
-       answers of steps 1 and 2 and of `/.ruum/v1/auth/callback` and `/.ruum/v1/auth/logout`. So
+       answers of steps 1 and 2 and of `/.ruum/v1/auth/callback` and `/.ruum/v1/auth/logout`. The
+       same answer comes when too many lookups of one client are in progress at once. So
        `429` never says that a key or a sign-in is bad: try again after the time. Values that were
        valid a short time ago are not refused. A callback with `429` does not spend its code.
     3. Clean the request before it is forwarded (review R2):
@@ -253,6 +254,8 @@ paths:
           description: Sets `__Host-ruum_app` and redirects to `return_to`.
         '400':
           description: A bad or expired state, or not the browser that started. The code is spent.
+        '429':
+          description: The client sent too many values that are not valid (with `Retry-After`). The code is not spent.
   /.ruum/v1/auth/logout:
     post:
       tags: [auth]
@@ -261,6 +264,8 @@ paths:
       responses:
         '204':
           description: The app session is gone.
+        '429':
+          description: The client sent too many values that are not valid (with `Retry-After`). The session is not ended.
   /.ruum/v1/script.js:
     get:
       tags: [telemetry]
@@ -367,6 +372,8 @@ paths:
           description: The body did not end in time.
         '413':
           description: The body is larger than 8 KiB.
+        '429':
+          description: The client sent too many values that are not valid (with `Retry-After`). No trace is kept; press again after the time.
         '503':
           description: Too many of these requests are open (with `Retry-After`).
   /.ruum/v1/reports/handoff:

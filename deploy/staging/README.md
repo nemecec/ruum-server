@@ -441,6 +441,10 @@ fake gh, docker and staging steps.
   checked (`--expect-deployed`). The Lease lasts 30 minutes and is renewed after the backup and
   after the migration step; a deploy that lost it stops before its next step. A crashed deploy
   leaves the lock until it expires (or the admin clears `spec.holderIdentity`).
+- **After migration 0076 (card GATEWAY-LOAD), run no platform step from a checkout older than that
+  card.** Its `k8s/sql/ruum-gateway-grants.sql` does not know `ruum_gateway_report_admit_v2` and stops
+  with "ruum_gateway may execute 1 other security definer functions". A rollback of the release needs nothing: the
+  older gateway uses the old function, which stays.
 - An older commit than the deployed one needs `--rollback`: the same path; its migration step
   has nothing to do. The controller finds the order itself (GitHub's compare API) and refuses an
   older commit without a rollback. **`--rollback` goes back one release only** (finding 2): the target must be

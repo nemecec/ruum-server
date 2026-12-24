@@ -844,7 +844,7 @@ impl PgReportStore {
     /// The connections stay open. To open one, sqlx computes the key of the password in about 800
     /// steps and lets other tasks run after each. While a flood keeps the gateway busy, a new
     /// connection can so take longer than [`REPORT_POOL_WAIT`] (card GATEWAY-LOAD, measured on one
-    /// thread). A lazy pool does not open them by itself: see [`Self::open_connections`].
+    /// thread). A lazy pool does not open them by itself: [`Self::pool`] does.
     pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(REPORT_POOL_SIZE)
@@ -866,7 +866,7 @@ impl PgReportStore {
 
     /// Opens all connections of a pool with [`Self::pool_options`], and tries again until it has
     /// them. A try holds the connections for [`REPORT_POOL_WAIT`] at most.
-    pub async fn open_connections(pool: sqlx::PgPool) {
+    async fn open_connections(pool: sqlx::PgPool) {
         loop {
             let all = (0..REPORT_POOL_SIZE).map(|_| pool.acquire());
             let opened = futures::future::try_join_all(all);
@@ -880,10 +880,15 @@ impl PgReportStore {
         }
     }
 
-    /// The store's own pool of the database `url` (connected when first used).
-    pub fn pool(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+    /// The store's own pool of the database `url`, for the start of the gateway: it opens all its
+    /// connections before the first visitor comes. Without a database the gateway starts all the
+    /// same: this waits for [`REPORT_POOL_WAIT`] at most, and the rest goes on in the background.
+    pub async fn pool(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
         let base: sqlx::postgres::PgConnectOptions = url.parse()?;
-        Ok(Self::pool_options().connect_lazy_with(Self::connect_options(base)))
+        let pool = Self::pool_options().connect_lazy_with(Self::connect_options(base));
+        let mut opening = tokio::spawn(Self::open_connections(pool.clone()));
+        let _ = tokio::time::timeout(REPORT_POOL_WAIT, &mut opening).await;
+        Ok(pool)
     }
 
     /// A store over `pool` (the gateway's role; [`PgReportStore::pool`] in production) that

@@ -13,7 +13,10 @@
 //!   with a flood keep their apps. The lookup itself still decides on each request.
 //! - **A burst waits.** Until the first answers are there, nothing is counted. So a source has a
 //!   few lookups in progress at once (its IPv6 `/48` no more than one address), the others wait
-//!   for a turn, and look at the count again when they get it. Valid values never wait for long: a lookup takes milliseconds.
+//!   for a turn, and look at the count again when they get it. A value that was valid waits for the
+//!   same turns, so also a source with a good session has a bound while the core is slow. Nobody
+//!   waits for long otherwise: a lookup takes milliseconds, and those that wait for the same value
+//!   find its answer in the cache.
 //! - **A source** is an IPv4 address or an IPv6 `/64`, and also the IPv6 `/48` with
 //!   [`NETWORK_FACTOR`] times the allowance ([`crate::reports::address`] says why). It is kept as
 //!   a hash with a key of this process, never as an address.
@@ -21,6 +24,8 @@
 //!   called app. The calls of all apps leave the platform through one address, and the gateway
 //!   cannot tell who made a bad token: with a count, one app could lock out another. The core
 //!   checks the signature before it asks any store, and has a rate for each caller that is proven.
+//!   The checks of one source for all called apps together, and those of all sources, have a bound
+//!   too. One called app waits there with its few checks only, so the others get their turns.
 //! - **A lookup whose request ended early** counts as one more lookup: a client cannot ask and hang
 //!   up without end.
 //!
@@ -64,6 +69,11 @@ pub const NETWORK_FACTOR: u32 = 8;
 pub const DATABASE_LOOKUPS_AT_ONCE: usize = 4;
 /// Provisional: lookups of one source in progress at once that ask the core.
 pub const CORE_LOOKUPS_AT_ONCE: usize = 16;
+/// Provisional: checks of the tokens of calling apps in progress at once, of one source for all
+/// called apps ([`CORE_LOOKUPS_AT_ONCE`] is the bound for each called app).
+pub const APP_CALLS_OF_SOURCE_AT_ONCE: usize = 64;
+/// Provisional: the same of all sources, in this replica.
+pub const APP_CALLS_AT_ONCE: usize = 128;
 /// Provisional: how long a lookup waits for its turn.
 pub const LOOKUP_WAIT: Duration = Duration::from_secs(5);
 /// Provisional: how long a value that was valid passes a limit of its source.
@@ -92,6 +102,8 @@ pub struct LookupLimitsConfig {
     pub partner_keys: u32,
     pub database_at_once: usize,
     pub core_at_once: usize,
+    pub app_calls_of_source_at_once: usize,
+    pub app_calls_at_once: usize,
     pub wait: Duration,
     pub known_ttl: Duration,
     pub max: usize,
@@ -107,6 +119,8 @@ impl Default for LookupLimitsConfig {
             partner_keys: UNKNOWN_PARTNER_KEYS,
             database_at_once: DATABASE_LOOKUPS_AT_ONCE,
             core_at_once: CORE_LOOKUPS_AT_ONCE,
+            app_calls_of_source_at_once: APP_CALLS_OF_SOURCE_AT_ONCE,
+            app_calls_at_once: APP_CALLS_AT_ONCE,
             wait: LOOKUP_WAIT,
             known_ttl: KNOWN_TTL,
             max: LOOKUP_LIMIT_MAX,
@@ -226,9 +240,19 @@ impl Value {
     }
 }
 
-/// Whose count and turns: the kind, the source (or its network), and for an app's call the called
-/// app.
-type Bucket = (Kind, Hash32, Option<Hash32>);
+/// Which lookups of a kind share a count or turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+    /// All of the source.
+    Source,
+    /// Those of the source for one called app.
+    App(Hash32),
+    /// Those of all sources (the hash of the source is zero).
+    Everybody,
+}
+
+/// Whose count and turns: the kind, the source (or its network), and the scope.
+type Bucket = (Kind, Hash32, Scope);
 
 /// What a source sent in its window.
 struct Count {
@@ -323,6 +347,12 @@ impl Lookup<'_> {
         self.buckets.clear();
     }
 
+    /// The value was valid, and this request ended it (a sign-out). That counts nowhere.
+    pub(crate) fn ended(mut self) {
+        self.limits.known.remove(&self.value.hash);
+        self.buckets.clear();
+    }
+
     fn count(&self, value: Option<u64>) {
         let c = &self.limits.config;
         if c.limit(self.value.kind).is_none() {
@@ -380,7 +410,7 @@ impl LookupLimits {
         }
     }
 
-    /// `value` was valid: it passes a limit of its source from now on.
+    /// `value` was valid: it passes the count of its source from now on, never the turns.
     pub(crate) fn is_valid(&self, value: &Value) {
         if self.config.limit(value.kind).is_some() {
             self.known.put(value.hash, (), self.config.known_ttl);
@@ -405,22 +435,33 @@ impl LookupLimits {
         let Ok(source) = REQUEST_SOURCE.try_with(|s| *s) else {
             return Ok(lookup);
         };
-        // It goes on. The first time that it is not valid (a sign-out, a revoked key) is free.
-        if self.known.get(&lookup.value.hash).is_some() {
-            return Ok(lookup);
-        }
-        let scope = lookup.value.called;
-        let network = source.network.map(|n| ((kind, n, scope), NETWORK_FACTOR));
-        let buckets: Vec<_> = std::iter::once(((kind, source.host, scope), 1))
-            .chain(network)
-            .collect();
+        let of_source = |scope| {
+            let network = source.network.map(|n| (kind, n, scope));
+            std::iter::once((kind, source.host, scope)).chain(network)
+        };
+        // A value that was valid counts nowhere, so no count refuses it. The first time that it is
+        // not valid (a sign-out, a revoked key) is free.
+        let known = self.known.get(&lookup.value.hash).is_some();
+        let buckets: Vec<_> = if known {
+            Vec::new()
+        } else {
+            of_source(Scope::Source).zip([1, NETWORK_FACTOR]).collect()
+        };
         self.refuse_over(kind, &buckets)?;
         let at_once = self.config.at_once(kind);
+        let scope = lookup.value.called.map_or(Scope::Source, Scope::App);
+        let mut queues: Vec<_> = of_source(scope).map(|b| (b, at_once)).collect();
+        if lookup.value.called.is_some() {
+            // The called app's own turn comes first: so it waits for these with few checks only.
+            let c = &self.config;
+            queues.extend(of_source(Scope::Source).map(|b| (b, c.app_calls_of_source_at_once)));
+            queues.push(((kind, [0; 32], Scope::Everybody), c.app_calls_at_once));
+        }
         let deadline = tokio::time::Instant::now() + self.config.wait;
-        let mut turns = Vec::with_capacity(buckets.len());
-        for (bucket, _) in &buckets {
+        let mut turns = Vec::with_capacity(queues.len());
+        for (bucket, at_once) in &queues {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let Some(turn) = self.in_progress.turn(*bucket, at_once, left).await else {
+            let Some(turn) = self.in_progress.turn(*bucket, *at_once, left).await else {
                 static WARNING: Warning = Warning::new();
                 if let Some(more) = WARNING.due() {
                     tracing::warn!(target: "ruum::gateway", ?kind, more, "a lookup of a source got no turn");
@@ -614,6 +655,73 @@ mod tests {
         }
         assert_eq!(held.len(), CORE_LOOKUPS_AT_ONCE);
         assert!(call(other, "good".into()).await.is_some());
+    }
+
+    /// Bad tokens for many called apps: the checks of one source, and those of all sources, have a
+    /// bound, and the turn of an app that waits comes when others end.
+    #[tokio::test]
+    async fn the_calls_to_many_apps_have_a_bound_together() {
+        let l = LookupLimits::new(LookupLimitsConfig {
+            wait: Duration::from_millis(50),
+            ..LookupLimitsConfig::default()
+        });
+        let hold = async |from: &str, held: &mut Vec<_>| {
+            // More apps than fit, each with all the checks that it may have.
+            for _ in 0..APP_CALLS_OF_SOURCE_AT_ONCE / CORE_LOOKUPS_AT_ONCE + 1 {
+                let app = NodeId::new();
+                let calls = (0..CORE_LOOKUPS_AT_ONCE).map(|n| {
+                    let value = Value::app_call(app, &format!("bad{n}"));
+                    with_source(source(&l, from), l.enter(value))
+                });
+                let calls = futures::future::join_all(calls).await;
+                held.extend(calls.into_iter().filter_map(Result::ok));
+            }
+        };
+        let mut held = Vec::new();
+        hold("198.51.100.1", &mut held).await;
+        assert_eq!(held.len(), APP_CALLS_OF_SOURCE_AT_ONCE);
+        for n in 2..=4 {
+            hold(&format!("198.51.100.{n}"), &mut held).await;
+        }
+        assert_eq!(held.len(), APP_CALLS_AT_ONCE);
+        // The places are for app calls only.
+        assert!(ask(&l, "198.51.100.1", "good", true).await);
+        let good = Value::app_call(NodeId::new(), "good");
+        assert!(
+            with_source(source(&l, "203.0.113.2"), l.enter(good))
+                .await
+                .is_err()
+        );
+        held.truncate(APP_CALLS_AT_ONCE - 1);
+        let good = Value::app_call(NodeId::new(), "good");
+        let good = with_source(source(&l, "203.0.113.2"), l.enter(good)).await;
+        assert!(good.is_ok());
+        drop((good, held));
+        assert_eq!(l.in_progress.keys(), 0);
+    }
+
+    /// A value that was valid passes the count of its source, never the bound of the lookups at
+    /// once: the caches keep an answer only when it is there.
+    #[tokio::test]
+    async fn values_that_were_valid_have_few_lookups_at_once() {
+        let l = LookupLimits::new(LookupLimitsConfig {
+            hosts: 1,
+            wait: Duration::from_millis(50),
+            ..LookupLimitsConfig::default()
+        });
+        assert!(ask(&l, "198.51.100.1", "good", true).await);
+        assert!(ask(&l, "198.51.100.1", "bad", false).await);
+        assert!(!ask(&l, "198.51.100.1", "bad", false).await);
+        let mut held = Vec::new();
+        for _ in 0..3 * DATABASE_LOOKUPS_AT_ONCE {
+            let from = source(&l, "198.51.100.1");
+            held.extend(with_source(from, l.enter(Value::host("good"))).await.ok());
+        }
+        assert_eq!(held.len(), DATABASE_LOOKUPS_AT_ONCE);
+        // Those that ended early count nowhere either.
+        drop(held);
+        assert!(ask(&l, "198.51.100.1", "good", true).await);
+        assert_eq!(l.in_progress.keys(), 0);
     }
 
     /// A client that hangs up while its value is looked up gets no answer, and is counted all the

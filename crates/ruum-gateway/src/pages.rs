@@ -80,15 +80,30 @@ pub fn rate_limited(look: Look, retry_after_secs: u64) -> Response {
 
 /// The visitor's network sent too many host names, cookies or keys that Ruum does not know (card
 /// GATEWAY-LOAD, [`crate::lookup_limits`]), so this one is not looked up now: `429` with
-/// `Retry-After`. It may be a person with a good sign-in, so the page says what happened and has a
-/// link to the same address.
+/// `Retry-After`. Or its lookups got no turn, because too many are in progress. It may be a person
+/// with a good sign-in, so the page says what happened and has a link to the same address.
 pub fn too_many_unknown(look: Look, retry_after_secs: u64) -> Response {
     let secs = retry_after_secs.max(1);
+    let then = format!("Wait {secs} seconds, then <a href=\"\">try again</a>.");
+    too_many(look, secs, &then)
+}
+
+/// [`too_many_unknown`] for the press of "Report a problem": its window came from a form, so the
+/// same address has nothing to show. The page of the app is still open in the other window.
+pub fn too_many_unknown_press(look: Look, retry_after_secs: u64) -> Response {
+    let secs = retry_after_secs.max(1);
+    let then = format!(
+        "Close this window, wait {secs} seconds, then press \"Report a problem\" in the app again."
+    );
+    too_many(look, secs, &then)
+}
+
+fn too_many(look: Look, secs: u64, then: &str) -> Response {
     let mut r = page(
         StatusCode::TOO_MANY_REQUESTS,
         &format!(
-            "Your network sent too many requests that Ruum does not know. If you are signed in, \
-             you stay signed in. Wait {secs} seconds, then <a href=\"\">try again</a>."
+            "Your network sent too many requests at once, or too many that Ruum does not know. If \
+             you are signed in, you stay signed in. {then}"
         ),
         look.0,
         look.1,

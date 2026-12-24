@@ -678,18 +678,24 @@ async fn a_full_bucket_has_room_again_when_its_window_ends(pool: PgPool) {
     assert_eq!(admit().await, AdmitOutcome::Admitted);
 }
 
-/// The store has all its connections before it needs them, also with a lazy pool as the gateway
-/// has it: while a flood keeps the gateway busy, a new one can take longer than the store waits.
+/// The store has all its connections before it needs them, with the pool that `main.rs` takes (the
+/// only way to one from the address of a database): while a flood keeps the gateway busy, a new one can take longer than the store waits.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_report_store_opens_all_its_connections_at_the_start(pool: PgPool) {
-    let report_pool = PgReportStore::pool_options().connect_lazy_with(
-        PgReportStore::connect_options((*pool.connect_options()).clone()),
-    );
+    use sqlx::ConnectOptions;
+    let url = pool.connect_options().to_url_lossy();
+    let report_pool = PgReportStore::pool(url.as_str()).await.unwrap();
     assert_eq!(
         report_pool.options().get_min_connections(),
         REPORT_POOL_SIZE
     );
-    assert_eq!(report_pool.size(), 0);
-    PgReportStore::open_connections(report_pool.clone()).await;
+    // `pool` waits 2 s at most; on a busy machine the rest comes after that. Nothing here asks the
+    // pool for a connection.
+    for _ in 0..300 {
+        if report_pool.size() == REPORT_POOL_SIZE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(report_pool.size(), REPORT_POOL_SIZE);
 }

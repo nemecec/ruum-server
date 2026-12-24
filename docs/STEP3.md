@@ -288,12 +288,15 @@ everybody. Each gateway replica counts for each source (an IPv4 address, or an I
 - **What was valid in the last hour goes on**, also from the address of a flood. The check itself still runs
   each time, so a sign-out or a revoked key works as fast as before.
 - **A burst waits**: a source (also a whole `/48`) has few lookups in progress at once, so it reaches its
-  limit before the others are sent.
+  limit before the others are sent. That holds for values that were valid too: while the database or the
+  core is slow, one source has only these few questions open. Who gets no turn in 5 s gets the `429`.
 - There is no limit per app: with one, anybody could lock out an app's real partners.
 - The tokens of calling apps have no count, only few checks in progress at once for each called app. The
   calls of all apps leave the platform through one address, and the gateway cannot tell who made a bad
   token: with a count, one app could lock out another. The core checks the signature before it asks any
-  store, and has a rate for each caller that is proven.
+  store, and has a rate for each caller that is proven. The checks for all called apps together have a
+  bound for each source (64) and for each replica (128).
+- A sign-out of a good session counts nowhere.
 - A client that asks and hangs up is counted too. A failure of the database or the core is not.
 - The recheck of an open WebSocket has no limit: it asks once a second for what the handshake proved.
 

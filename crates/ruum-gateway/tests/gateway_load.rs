@@ -202,6 +202,78 @@ async fn fifty_visitors_behind_one_address_are_never_refused() {
     assert_eq!(r.status, 200, "{}", r.text());
 }
 
+/// Many people behind one address sign out at a replica that has not seen them: that uses up
+/// nothing. Bad cookies at the sign-out count, and a limited sign-out does not end the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_outs_of_good_sessions_do_not_count() {
+    let w = world(LookupLimitsConfig {
+        sessions: 3,
+        ..LookupLimitsConfig::default()
+    })
+    .await;
+    let t = w.seed_tenant("acme").await.unwrap();
+    let (a, host) = app(&w, &t, ("acme", "garden"), Access::Platform).await;
+    let mut cookies = Vec::new();
+    for i in 0..10 {
+        let user = w.seed_user(&t, &format!("v{i}")).await.unwrap();
+        w.grant(&user, &a, &gateway::Relation::View).await.unwrap();
+        cookies.push(signed_in(&w, &user, &host, CLEAN).await);
+    }
+    let logout = |cookie: &str| Req::post(&host, "/.ruum/v1/auth/logout").header("Cookie", cookie);
+    let page = |cookie: &str| Req::get(&host, "/").header("Cookie", cookie);
+    w.gw.lookup_limits.forget_valid();
+    let (last, rest) = cookies.split_last().unwrap();
+    let (new, rest) = rest.split_last().unwrap();
+    for (i, c) in rest.iter().enumerate() {
+        assert_eq!(send_from(&w, FLOOD, logout(c)).await.status, 204);
+        // It ended. (This question counts, so each has an address of its own.)
+        let from = format!("192.0.2.{i}");
+        assert_eq!(send_from(&w, &from, page(c)).await.status, 302);
+    }
+    // A visitor who is new to this replica is not refused.
+    let r = send_from(&w, FLOOD, page(new)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let bad = |i| logout(&format!("__Host-ruum_app=bogus-{i}"));
+    flood(&w, 5, 3, 204, bad).await;
+    assert_limited(&send_from(&w, FLOOD, logout(last)).await);
+    assert_eq!(send_from(&w, CLEAN, page(last)).await.status, 200);
+}
+
+/// The press of "Report a problem" from an address over its limit says so, and the press after the
+/// time goes on with the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limited_press_of_the_report_button_says_so() {
+    let window = Duration::from_secs(5);
+    let w = world(LookupLimitsConfig {
+        window,
+        sessions: 2,
+        ..LookupLimitsConfig::default()
+    })
+    .await;
+    let (t, _, host) = public_app(&w, "acme", "garden").await;
+    let user = w.seed_user(&t, "mari").await.unwrap();
+    let cookie = signed_in(&w, &user, &host, CLEAN).await;
+    w.gw.lookup_limits.forget_valid();
+    flood(&w, 3, 2, 200, |i| bogus_cookie(&host, i)).await;
+    let page = "p".repeat(43);
+    let press = Req::post(&host, "/.ruum/v1/reports/open")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Cookie", &cookie)
+        .body(format!("page={page}&traces="));
+    let r = send_from(&w, FLOOD, press).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    let retry: u64 = r.header("retry-after").unwrap().parse().unwrap();
+    assert!((1..=6).contains(&retry), "{retry}");
+    assert!(r.text().contains("in the app again"), "{}", r.text());
+    // The address of a form has nothing to show for a link.
+    assert!(!r.text().contains("try again</a>"), "{}", r.text());
+    tokio::time::sleep(window).await;
+    press_report(w.gateway, &host, &cookie, FLOOD, &page, "").await;
+}
+
 /// People of an app that makes its own bearer tokens: the core knows none of these, but each counts
 /// once, however often it is looked up. So 50 of them behind one address go on over several
 /// lifetimes of the cache with a limit just above their number.
