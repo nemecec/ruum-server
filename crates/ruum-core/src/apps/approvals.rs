@@ -1309,21 +1309,12 @@ impl AppService {
             .ok_or_else(approval_not_found)?;
         // The body.
         let approve = req.decision == DecisionKind::Approve;
-        if req
-            .comment
-            .as_ref()
-            .is_some_and(|c| c.chars().count() > COMMENT_MAX_CHARS)
-        {
-            return Err(invalid("comment has at most 500 characters", "/comment"));
-        }
-        // Postgres `text` cannot hold U+0000: refuse it here, the same for every store (review of
-        // W-3b, 2).
-        if req.comment.as_ref().is_some_and(|c| c.contains('\0')) {
-            return Err(invalid(
-                "comment must not contain a NUL character",
-                "/comment",
-            ));
-        }
+        crate::text::check_optional_free_text(
+            req.comment.as_deref(),
+            "comment",
+            "/comment",
+            COMMENT_MAX_CHARS,
+        )?;
         let telemetry = req.telemetry_fields.unwrap_or_default();
         let classes = req.classes.unwrap_or_default();
         if telemetry.len() > DECISION_ITEMS_MAX {

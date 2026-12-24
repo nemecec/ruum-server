@@ -3872,7 +3872,20 @@ paths:
         without `WHERE`, and schema changes outside a migration) from an agent never run at
         once: the answer is `202` with a pending `DatabaseApproval` that names the statement
         and the estimated number of rows; a person decides it (`decideDatabaseApproval`), and
-        the agent sends the same statement again with `approval_id`.
+        the agent sends the same statement again with `approval_id`. The approval works once,
+        within 15 minutes, for the same statement, parameters, agent and database, and only while
+        the tables that the statement names are as they were at the request and the person who
+        approved still has the right to decide (else `409`, and the approval is not used). Every
+        other check runs again. A run that fails uses the approval up: the error says so, and the
+        agent asks again without `approval_id`.
+
+        A `TRUNCATE` of an agent takes plain table names only: with an option (`CASCADE`,
+        `RESTART IDENTITY`) or on a table with triggers, partitions, child tables or a reference
+        from a table outside the list it is `422 statement_not_allowed` (use `DELETE FROM`). A
+        schema change of an agent that holds a literal (a text or a number, also the length of
+        a type; on SQLite also a name in double quotes) is `422 statement_not_allowed`, because the approval shows no literals: send it
+        with `applyDatabaseMigration`. A schema change of an agent with `CASCADE` (outside a
+        foreign key) is refused too, because the approval would not show what else it drops.
 
         **Table names.** Write the names of the database's own tables and views without a schema
         (`plants`, not `public.plants`; SQLite: not `main.plants`). The statement runs against
@@ -10479,6 +10492,18 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
+        restore_point_at:
+          description: >-
+            When the restore point `restore_point_id` was recorded (`write_live`). Absent when the
+            grant has no restore point.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        use_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: How many statements ran under this grant (counted in the query log, so entries that the retention deleted are missing; failed and refused calls and requests for an approval do not count).
         created_at:
           $ref: '#/components/schemas/Timestamp'
     DatabaseAccessGrantPage:
@@ -10583,6 +10608,17 @@ components:
           x-ruum-content-trust: untrusted
           type: [string, 'null']
           description: 'The statement, normalized (every literal replaced by `$L1`, `$L2`, ..., comments removed); for a migration, the `up` as sent to a person with `manage` on the database and normalized for everyone else (decision 0004-40); `null` for a grant request.'
+        tables:
+          type: array
+          description: >-
+            The tables, views or other objects that the statement names as its targets (`subject:
+            statement`), from the server's parser, in order of appearance without duplicates; with
+            the schema when the statement gives one. Untrusted names. Empty for other subjects, or
+            when the server found no name. Rows of other tables that a foreign key with `ON DELETE
+            CASCADE` deletes are not listed.
+          items:
+            x-ruum-content-trust: untrusted
+            type: string
         migration_name:
           x-ruum-content-trust: untrusted
           type: [string, 'null']

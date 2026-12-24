@@ -1431,6 +1431,7 @@ mod tests {
     #[test]
     fn a_view_masks_by_class_and_a_missing_column_is_personal() {
         let table = CatalogTable {
+            oid: None,
             schema: "public".into(),
             name: "users".into(),
             kind: RelationKind::Table,
@@ -1503,6 +1504,7 @@ mod tests {
             }),
         };
         let table = CatalogTable {
+            oid: None,
             schema: "public".into(),
             name: "t".into(),
             kind: RelationKind::Table,
@@ -1582,6 +1584,7 @@ mod tests {
             }),
         };
         let table = |name: &str, kind: RelationKind, columns: Vec<CatalogColumn>| CatalogTable {
+            oid: None,
             schema: "public".into(),
             name: name.into(),
             kind,
@@ -1684,6 +1687,7 @@ mod tests {
             }),
         };
         let table = |name: &str, kind: RelationKind, columns: Vec<CatalogColumn>| CatalogTable {
+            oid: None,
             schema: "public".into(),
             name: name.into(),
             kind,
@@ -1781,6 +1785,7 @@ mod tests {
 
     fn table(name: &str, kind: RelationKind, rel: u32, columns: &[&str]) -> CatalogTable {
         CatalogTable {
+            oid: None,
             schema: "public".into(),
             name: name.into(),
             kind,
