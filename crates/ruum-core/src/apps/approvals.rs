@@ -308,8 +308,7 @@ fn manifest_hash(manifest: &Value) -> [u8; 32] {
 /// and the use refuses it (Kimi, card APPROVER, 1).
 fn decided_hash(requested: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(BOUND_VERSION);
-    h.update(b"approved\n");
+    h.update(b"ruum approved\n");
     h.update(requested);
     *h.finalize().as_bytes()
 }

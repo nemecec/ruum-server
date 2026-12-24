@@ -373,7 +373,11 @@ fn row(actor: Actor, dep: Uuid, status: &str, decided: Option<OffsetDateTime>) -
         status: status.into(),
         changes: json!({ "roles_added": ["member"], "unconfirmed_telemetry_fields": 0 }),
         bound_archive_hash: [1; 32],
-        bound_manifest_hash: [2; 32],
+        bound_manifest_hash: if status == "approved" {
+            decided_hash(&[2; 32])
+        } else {
+            [2; 32]
+        },
         bound_bindings: json!([]),
         requested_by: actor,
         decided_by: decided.map(|_| Uuid::now_v7()),
