@@ -2065,6 +2065,56 @@ async fn an_approved_rename_stops_when_the_column_becomes_secret_while_it_waits(
     assert_eq!(now.status, ApprovalStatus::Approved);
 }
 
+/// Card A2W (review): an approval of a write to a view does not hold when the view was made again
+/// with another condition, although its trigger is the same.
+#[tokio::test]
+async fn an_approval_of_a_view_ends_when_the_view_is_made_again() {
+    use crate::databases::access::approvals::{DecideRequest, DecisionKind};
+    use crate::databases::access::grants::{CreateGrant, GrantKind};
+    let q = setup().await;
+    let alice = q.alice();
+    let trigger = "create trigger v_del instead of delete on v \
+                   begin delete from pots where id = old.id; end";
+    for sql in [
+        "create table pots (id integer primary key)",
+        "create view v as select id from pots where 0",
+        trigger,
+    ] {
+        q.run(&alice, write(sql)).await.unwrap();
+    }
+    let (db, agents) = (&q.w.s.databases, &*q.w.s.agents);
+    let bot = agent(&q.w, q.w.alice, Role::Edit).await;
+    let req = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: crate::ids::AgentId(bot.actor.actor.id.0),
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&alice, agents, q.db, req).await.unwrap();
+    let mut delete = write("delete from v");
+    let QueryAnswer::Approval(a) = q.run_answer(&bot, delete.clone()).await.unwrap() else {
+        panic!("it ran");
+    };
+    let req = DecideRequest {
+        decision: DecisionKind::Approve,
+        comment: None,
+        classes: None,
+    };
+    db.decide_approval(&alice, agents, q.db, a.id, req)
+        .await
+        .unwrap();
+    for sql in [
+        "drop view v",
+        "create view v as select id from pots where 1",
+        trigger,
+    ] {
+        q.run(&alice, write(sql)).await.unwrap();
+    }
+    delete.approval_id = Some(a.id);
+    let e = q.run_answer(&bot, delete).await.unwrap_err().to_api();
+    assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+}
+
 /// What an agent never gets a request for (card A2W): a `TRUNCATE` on SQLite, a schema change
 /// with a text that the dialog cannot show, and a NUL character (also for a person: Postgres
 /// takes none, not in the log either).

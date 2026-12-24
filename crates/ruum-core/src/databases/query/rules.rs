@@ -423,7 +423,8 @@ pub enum SecretReach {
     Nothing,
     /// It renames or retypes what it names, so the column loses its class.
     Names,
-    /// It reads or writes rows (a statement of a migration), also through a view.
+    /// It reads or writes rows (a statement of a migration) or takes the defaults of a table, also
+    /// through a view.
     Rows,
     /// It fills a table or a column with the result of an expression, or makes code that runs
     /// later: views and functions can bring a value from any table.
@@ -478,8 +479,8 @@ fn statement_reach(statement: &Statement) -> SecretReach {
     use SecretReach::*;
     match statement {
         Statement::CreateTable(c) if c.query.is_none() && c.clone.is_none() => {
-            // The default of a secret column is one of its values.
-            if takes_defaults(c) { Names } else { Nothing }
+            // The default of a secret column is one of its values; also through a view.
+            if takes_defaults(c) { Rows } else { Nothing }
         }
         Statement::CreateView(c) if !c.materialized => Nothing,
         Statement::CreateDomain(d) if d.default.as_ref().is_none_or(is_plain_default) => Nothing,
@@ -3489,9 +3490,9 @@ mod tests {
                 "alter table a add column b text generated always as (c) stored",
                 Everything,
             ),
-            ("create table a (like b including defaults)", Names),
-            ("create table a () inherits (b)", Names),
-            ("create table a partition of b default", Names),
+            ("create table a (like b including defaults)", Rows),
+            ("create table a () inherits (b)", Rows),
+            ("create table a partition of b default", Rows),
             ("create table a as select 1", Everything),
             ("select b into c from a", Everything),
             ("create materialized view a as select b from c", Everything),
@@ -3507,7 +3508,13 @@ mod tests {
             ),
         ] {
             assert_eq!(secret_reach(PG, sql), want, "{sql}");
-            let takes = ["like b", "inherits", "partition of", "no statement"];
+            let takes = [
+                "like b",
+                "inherits",
+                "partition of",
+                "no statement",
+                "do $$",
+            ];
             assert_eq!(
                 copies_defaults(PG, sql),
                 takes.iter().any(|t| sql.contains(t)),

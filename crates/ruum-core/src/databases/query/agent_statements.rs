@@ -164,10 +164,28 @@ pub async fn named_views(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    engine
+    let views = engine
         .view_definitions(db, &names, VIEW_LIMITS)
         .await
-        .map_err(|e| super::engine_problem(e, false))
+        .map_err(|e| super::engine_problem(e, false))?;
+    check_views_are_read(kind, &views)?;
+    Ok(views)
+}
+
+/// On SQLite only the text tells that a view was made again (the catalog of Postgres has a hash of
+/// each definition), so a statement on a view that is too large to read is refused.
+fn check_views_are_read(kind: EngineKind, views: &[ViewDefinition]) -> Result<()> {
+    if kind == EngineKind::Sqlite && views.iter().any(|v| v.sql.is_empty()) {
+        return Err(refusal_error(Refusal {
+            code: RefusalCode::StatementNotAllowed,
+            message:
+                "the views of this statement are too large to bind to an approval; nothing ran"
+                    .into(),
+            hint: Some("name the tables below the view, or ask a person with edit".into()),
+        })
+        .into());
+    }
+    Ok(())
 }
 
 /// The checks of an agent's schema change that the person could not judge from the dialog: the
@@ -246,7 +264,8 @@ pub fn approval_reasons(
 
 /// The form of the tables and views that a statement can mean, as a hash (module docs): every
 /// relation of the database's own schema whose name is a word of the statement or of the `views`
-/// that it names ([`named_views`]: a write to a view changes the table below it), and from there
+/// that it names ([`named_views`]: a write to a view changes the table below it), the text of these
+/// views, and from there
 /// at every depth the child tables and the tables that refer to one with a foreign key. Every
 /// relation when a view was too large to read.
 pub fn schema_fingerprint(
@@ -296,6 +315,8 @@ pub fn schema_fingerprint(
         .filter(|(_, p)| **p)
         .map(|(t, _)| format!("{t:?}"))
         .collect();
+    // What a view selects, so that a view made again with another condition is another form.
+    forms.extend(views.iter().map(|v| format!("{v:?}")));
     forms.sort();
     let mut h = blake3::Hasher::new();
     for f in &forms {
@@ -619,6 +640,11 @@ mod tests {
         assert_eq!(of("aa", text), of("aa", text));
         assert_ne!(of("aa", text), of("ca", text), "a foreign key below it");
         assert_ne!(of("aa", ""), of("ca", ""), "a view that was not read");
+        let other = "SELECT orders.id FROM orders WHERE 1";
+        assert_ne!(of("aa", text), of("aa", other), "a view made again");
+        let unread = [ViewDefinition::unread("v".into())];
+        assert!(check_views_are_read(EngineKind::Sqlite, &unread).is_err());
+        assert!(check_views_are_read(EngineKind::Postgres, &unread).is_ok());
         // SQLite takes a text as the name of a table.
         let lite = |actions: &str| {
             let text = "CREATE VIEW v AS SELECT id FROM 'Orders'";
