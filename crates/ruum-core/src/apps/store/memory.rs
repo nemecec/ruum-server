@@ -2508,21 +2508,31 @@ impl AppStore for MemoryAppStore {
     async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         let now = crate::now();
         let mut st = self.st();
-        let asked = asked_contents(&st, tenant);
+        let mut kept = asked_contents(&st, tenant);
+        let mut named = std::collections::HashSet::new();
+        let mut releases = Vec::new();
+        for (key, d) in &st.deployments {
+            if key.0 != tenant || d.environment != Environment::Live || d.version_id.is_none() {
+                continue;
+            }
+            let version = (d.app_node_id, content_of(&st, d));
+            if d.state == DeploymentState::Live {
+                kept.insert(version.clone());
+            }
+            if ids.contains(&key.1) {
+                named.insert(version.clone());
+            }
+            releases.push((*key, version));
+        }
         let mut marked = Vec::new();
-        for id in ids {
-            let key = (tenant, *id);
-            let content = st.deployments.get(&key).map(|d| content_of(&st, d));
-            if let Some(content) = content
+        for (key, version) in releases {
+            if named.contains(&version)
+                && !kept.contains(&version)
                 && let Some(d) = st.deployments.get_mut(&key)
-                && d.environment == Environment::Live
-                && d.version_id.is_some()
-                && d.state != DeploymentState::Live
                 && d.artifacts_reclaimed_at.is_none()
-                && !asked.contains(&(d.app_node_id, content))
             {
                 d.artifacts_reclaimed_at = Some(now);
-                marked.push(*id);
+                marked.push(key.1);
             }
         }
         Ok(marked)

@@ -3539,6 +3539,18 @@ impl AppStore for PgAppStore {
             return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // All releases of these versions stay or go together, also when a rebuild left them at
+        // different images.
+        let versions: Vec<Uuid> = sqlx::query_scalar(concat!(
+            release_contents!(),
+            " select id from releases where (app_node_id, content) in ( \
+              select app_node_id, content from releases where id = any($3))"
+        ))
+        .bind(tenant)
+        .bind(None::<Uuid>)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
         // A request for one of them holds its row (`request_app_approval`): wait for it, and look
         // for requests in the next statement, which sees what it wrote.
         sqlx::query(
@@ -3546,25 +3558,28 @@ impl AppStore for PgAppStore {
              order by id for update",
         )
         .bind(tenant)
-        .bind(ids)
+        .bind(&versions)
         .execute(&mut *tx)
         .await?;
+        // A version stays when one of its releases is live, is asked for, or came after the lock.
         let marked: Vec<Uuid> = sqlx::query_scalar(concat!(
             release_contents!(),
-            " update app_deployments d set artifacts_reclaimed_at = now() from releases r \
-                 where d.tenant_id = $1 and d.id = any($3) and r.id = d.id \
-                 and d.environment = 'live' and d.version_id is not null and d.state <> 'live' \
-                 and d.artifacts_reclaimed_at is null \
-                 and not exists (select 1 from app_approvals a \
-                  join releases q on q.id = a.deployment_id \
-                  where a.tenant_id = $1 and q.app_node_id = r.app_node_id \
-                  and q.content = r.content and a.status in ('pending', 'approved') \
-                  and greatest(a.expires_at, a.kept_until) > now()) \
-                 returning d.id"
+            ", kept as (select q.app_node_id, q.content from releases q \
+              join app_deployments l on l.tenant_id = $1 and l.id = q.id \
+              where l.state = 'live' or q.id <> all($3) or exists (select 1 from app_approvals a \
+               where a.tenant_id = $1 and a.deployment_id = q.id \
+               and a.status in ('pending', 'approved') \
+               and greatest(a.expires_at, a.kept_until) > now())) \
+             update app_deployments d set artifacts_reclaimed_at = now() from releases r \
+             where d.tenant_id = $1 and d.id = any($3) and r.id = d.id \
+             and d.artifacts_reclaimed_at is null \
+             and not exists (select 1 from kept k \
+              where k.app_node_id = r.app_node_id and k.content = r.content) \
+             returning d.id"
         ))
         .bind(tenant)
         .bind(None::<Uuid>)
-        .bind(ids)
+        .bind(&versions)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -4964,13 +4979,7 @@ impl AppStore for PgAppStore {
         .bind(new)
         .execute(&mut *tx)
         .await?;
-        // What connects the two images, also when this server stops before `end_image_heal`.
-        sqlx::query("update app_image_heals set moved_to = $3 where tenant_id = $1 and id = $2")
-            .bind(heal.tenant_id)
-            .bind(heal.id)
-            .bind(new)
-            .execute(&mut *tx)
-            .await?;
+        // The trigger `ruum_image_moved` writes `moved_to` of the rebuild in this transaction.
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
         let entry = super::image_rebuilt_entry(heal, new, &same);
         crate::audit::postgres::record_in(&mut tx, &ctx, entry).await?;

@@ -2209,11 +2209,12 @@ pub trait AppStore: Send + Sync {
 
     /// Marks old live releases of `tenant` as reclaimed (`artifacts_reclaimed_at = now()`)
     /// BEFORE their image or static site files are deleted (card IMAGE-LIFE, decision 0011-2).
-    /// Never marks a currently `live` deployment, rows of another tenant, or a release whose
+    /// Marks whole versions: every release with the content of one of `ids`, or none of them. Never
+    /// marks a version that is `live`, rows of another tenant, or a version whose
     /// content an open approval request names (also one made since the caller read the rows: a
     /// request and this mark take turns on the row, and [`AppStore::request_app_approval`]
-    /// refuses a marked release). Returns the newly marked rows; the caller deletes nothing of the
-    /// others. No permission check.
+    /// refuses a marked release). Returns the newly marked rows, also those that `ids` does not name;
+    /// the caller deletes nothing of the others. No permission check.
     async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>>;
 
     /// Records that a sweep's manifest delete failed for these deployments of `tenant`

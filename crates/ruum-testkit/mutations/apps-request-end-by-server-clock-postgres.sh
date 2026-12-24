@@ -3,6 +3,6 @@
 # "$(scripts/dev.sh env)").
 DESCRIPTION="the mark ignores kept_until in Postgres"
 FILE="crates/ruum-core/src/apps/store/postgres.rs"
-PERL='s/and greatest\(a\.expires_at, a\.kept_until\) > now\(\)\) \\/and a.expires_at > now()) \\/'
+PERL='s/and greatest\(a\.expires_at, a\.kept_until\) > now\(\)\)\) \\/and a.expires_at > now())) \\/'
 TESTS="-p ruum-core --lib apps::store::conformance::tests::postgres_store_conforms -- --exact"
 PLACEHOLDER=0

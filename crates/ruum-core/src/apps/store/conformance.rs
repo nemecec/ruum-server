@@ -4872,17 +4872,39 @@ pub(crate) async fn a_rebuilt_version_still_counts_once(h: &dyn Harness) {
     let d = s.get_deployment(t, n, late).await.unwrap().unwrap();
     assert_eq!(d.image_digest, Some(digest(903)));
     assert_eq!(old().await, 0, "two rebuilds of one image are one version");
-    // A request for one of them keeps all.
-    s.request_app_approval(&c, new_approval(n, late), 10, crate::now())
-        .await
-        .unwrap();
-    let marked = s
-        .mark_versions_reclaimed(t, &[releases[newest - 1].0])
-        .await;
-    assert_eq!(marked.unwrap(), Vec::<Uuid>::new());
+    let mut version: Vec<Uuid> = releases
+        .iter()
+        .filter(|(_, c)| *c == newest)
+        .map(|(id, _)| *id)
+        .chain([late])
+        .collect();
+    version.sort();
+    let mark = |id: Uuid| async move {
+        let mut marked = s.mark_versions_reclaimed(t, &[id]).await.unwrap();
+        marked.sort();
+        marked
+    };
+    // The version is live, by the late release: no release of it is given up.
+    assert_eq!(mark(version[0]).await, Vec::<Uuid>::new());
     // Another version is another content.
     publish(n, 904).await;
     assert_eq!(old().await, 1);
+    // A request for one release keeps all of its version.
+    let asked = new_approval(n, late);
+    let request = asked.id;
+    s.request_app_approval(&c, asked, 10, crate::now())
+        .await
+        .unwrap();
+    assert_eq!(mark(version[0]).await, Vec::<Uuid>::new());
+    s.decide_approval(&c, n, request, decision(false), crate::now())
+        .await
+        .unwrap();
+    // All releases of a version are given up together, whatever image each names: a request for
+    // another one is refused as well.
+    assert_eq!(mark(version[0]).await, version);
+    let gone = s.request_app_approval(&c, new_approval(n, late), 10, crate::now());
+    let e = gone.await.unwrap_err().to_api();
+    assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
 }
 
 /// Card IMAGE-LIFE (backlog T-303): platform-wide sweep leases ensure two replicas never
@@ -8566,17 +8588,40 @@ pub(crate) mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        let (token, new) = (heal.claim_token, digest(901));
-        let ended = s.end_image_heal(a, heal.id, token, HealState::Done, Some(&new), None);
-        assert!(ended.await.unwrap());
         let hour = std::time::Duration::from_secs(3600);
         let clock = ImageClock {
             grace: hour,
             drain: hour,
         };
-        let rows = s.image_deployments(a, Some(n), clock).await.unwrap();
-        assert_eq!(rows.len(), releases.len());
-        assert!(rows.iter().all(|r| r.keep && !r.old_release));
+        let one_version = async || {
+            let rows = s.image_deployments(a, Some(n), clock).await.unwrap();
+            assert_eq!(rows.len(), releases.len());
+            assert!(rows.iter().all(|r| r.keep && !r.old_release));
+        };
+        // Also when that server stops here.
+        one_version().await;
+        // Or stopped here before the trigger was there: the migration reads the audit entry.
+        let ran_before = "update app_image_heals set moved_to = null where tenant_id = $1";
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        let done = sqlx::query(ran_before).bind(a).execute(&mut *tx).await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
+        let actor = crate::apps::rollback::app_actor_context(a, n);
+        let entry = super::super::image_rebuilt_entry(&heal, &digest(901), &[live]);
+        crate::audit::postgres::record_in(&mut tx, &actor, entry)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let migration = include_str!("../../../../../migrations/0078_app_release_order.sql");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        one_version().await;
+        let (token, new) = (heal.claim_token, digest(901));
+        let ended = s.end_image_heal(a, heal.id, token, HealState::Done, Some(&new), None);
+        assert!(ended.await.unwrap());
+        one_version().await;
     }
 
     /// Card IMAGE-LIFE (Kimi round 1): the clocks of two servers differ. A release comes after the

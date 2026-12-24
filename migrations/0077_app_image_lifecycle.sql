@@ -2,8 +2,8 @@
 -- decision 0011-2; backlogs T-304, W2S-4 of 2026-11-13, T-303, T-311, T-301).
 --
 -- Expand only (design 12.7, decision 42): new nullable columns on `app_deployments`,
--- `app_approvals` and `app_image_heals`, and two new tables. The previous release does not read or write them; its inserts leave the new
--- columns null, and a rollback to the previous release ignores them.
+-- `app_approvals` and `app_image_heals`, two new tables and two triggers. The previous release does
+-- not read or write the columns; its inserts leave them null, and a rollback to it ignores them.
 --
 -- 1. `app_deployments.artifacts_reclaimed_at`:
 --    Set BEFORE the sweep deletes an old release's registry image or static site index/files.
@@ -45,14 +45,30 @@
 --    Null in the rows of the previous release: `expires_at` alone counts then.
 --
 -- 7. `app_image_heals.moved_to`:
---    The image that the releases got, written with the move. `new_digest` comes later, at the end of
---    the rebuild. It connects the two images: releases that name one or the other are one version. The
---    previous release writes only `new_digest`, which counts as well.
+--    The image that the releases got. It connects the two images: releases that name one or the other
+--    are one version. `new_digest` comes later, at the end of the rebuild, and never when the server
+--    stops before it. So the trigger `ruum_image_moved` writes this one with the move, also when a
+--    server of the previous release moves a release. The next migration fills it for older rebuilds.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
 alter table app_approvals add column kept_until timestamptz;
 alter table app_image_heals add column moved_to text check (moved_to ~ '^sha256:[0-9a-f]{64}$');
+
+create function ruum_image_moved() returns trigger
+language plpgsql as $$
+begin
+    update app_image_heals set moved_to = new.image_digest
+        where tenant_id = new.tenant_id and deployment_id = new.id
+        and state = 'running' and old_digest = old.image_digest;
+    return null;
+end
+$$;
+
+create trigger app_deployments_image_moved
+    after update of image_digest on app_deployments
+    for each row when (old.version_id is not null and old.image_digest <> new.image_digest)
+    execute function ruum_image_moved();
 
 create table app_sweep_leases (
     kind            text primary key check (kind in ('image_gc', 'static_gc')),

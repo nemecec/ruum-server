@@ -1825,7 +1825,8 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   Releases with the same content (the same image; for a static app the same archive) count once and stay
   or go together, so going back and forth pushes nothing out. When a lost image is rebuilt, every release that named it
   moves to the new one, and the two images count as the same content (`app_image_heals`), so the version still counts
-  once, also when a release commits at that moment or a server of the release before rebuilt it. A release also stays while an open request of an
+  once, also when a release commits at that moment or a server of the release before rebuilt it. The sweep gives up all
+  releases of a version together, or none. A release also stays while an open request of an
   agent names it (24 hours, or 15 minutes after a yes), counted with the database's clock (`app_approvals.kept_until`), so
   also when the server that wrote the request is behind, and its image while a sandbox still runs on it (a
   visitor, a scheduled job). A digest that anything kept names is never deleted. `KEPT_RELEASES` holds the 10.

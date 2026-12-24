@@ -3,6 +3,6 @@
 # "$(scripts/dev.sh env)").
 DESCRIPTION="mark_versions_reclaimed does not lock the rows first"
 FILE="crates/ruum-core/src/apps/store/postgres.rs"
-PERL='s/order by id for update",(\s*\)\s*\.bind\(tenant\)\s*\.bind\(ids\)\s*\.execute\(&mut \*tx\)\s*\.await\?;\s*let marked)/order by id",$1/'
+PERL='s/order by id for update",(\s*\)\s*\.bind\(tenant\)\s*\.bind\(&versions\)\s*\.execute\(&mut \*tx\)\s*\.await\?;\s*\/\/ A version stays)/order by id",$1/'
 TESTS="-p ruum-core --lib apps::store::conformance::tests::a_request_that_is_being_written_keeps_its_version -- --exact"
 PLACEHOLDER=0
