@@ -183,6 +183,8 @@ RUUM_GATEWAY_TELEMETRY_TOKEN_FILE optional
 RUUM_LOKI_URL optional
 RUUM_MIMIR_URL optional
 RUUM_TEMPO_URL optional
+# Deletes metrics and traces past the plan's days (default off: they are only counted; card TELE-KEEP).
+RUUM_METRICS_TRACES_RETENTION_DELETE optional
 # The real-store tests of the telemetry privacy suite (crates/ruum-core/src/telemetry/tests/o1b.rs).
 RUUM_TELEMETRY_REQUIRE_STORES test
 RUUM_OTLP_ENDPOINT test

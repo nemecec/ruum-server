@@ -318,6 +318,13 @@ type Workers = std::sync::Mutex<HashMap<TenantId, (u64, mpsc::Sender<Message>)>>
 /// Queue space of one batch, reserved before its errors are routed (see [`Monitor::reserve`]).
 pub(super) struct Reserved(Vec<mpsc::OwnedPermit<Message>>);
 
+/// Whether a batch may file under a group ([`Monitor::admit`]).
+enum Admit {
+    /// The lock is held, or the group is known and needs none.
+    Held,
+    TimedOut,
+}
+
 pub(super) struct Monitor {
     #[cfg(test)]
     pub(super) flushes: Arc<std::sync::atomic::AtomicUsize>,
@@ -505,9 +512,13 @@ impl Monitor {
         let mut created = 0;
         let mut parents = crate::issues::errors::Parents::new();
         let mut more: Option<Target> = None;
-        // Fingerprints of unmapped frames without a group, and their records.
+        // Fingerprints of unmapped frames or timed-out admission without a group, and their records.
         let mut unrouted: BTreeSet<String> = BTreeSet::new();
         let mut skipped = 0usize;
+        let mut admission_timed_out = false;
+        let mut admission_skipped = 0usize;
+        // The hour's overflow issue was looked for without success and cannot be made now.
+        let mut no_overflow = false;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -624,8 +635,11 @@ impl Monitor {
                     location: frames.first().map(|f| format!("{}:{}", f.file, f.line)),
                     browser: is_browser_log(r),
                 };
-                let target = if targets.len() >= MAX_ROUTED_PER_BATCH {
-                    if unmapped {
+                // Each fingerprint of the batch counts, also one that found no group: a batch
+                // looks for at most this many, whatever the admission lock does. Only the first
+                // new one is read twice (again under the lock).
+                let target = if targets.len() + unrouted.len() >= MAX_ROUTED_PER_BATCH {
+                    if unmapped || no_overflow {
                         None
                     } else if let Some(t) = &more {
                         Some(Target {
@@ -635,53 +649,76 @@ impl Monitor {
                             publish: None,
                         })
                     } else {
-                        self.admit(services, id, &mut guards).await?;
-                        let t = services
-                            .issues
-                            .more_errors(services, id, received, &mut parents)
-                            .await?;
-                        more = Some(Target {
-                            node: t.node,
-                            created: false,
-                            fingerprint: t.fingerprint.clone(),
-                            publish: None,
-                        });
-                        Some(t)
+                        // The hour's overflow issue is a known group once it exists, and then
+                        // needs no admission lock (backlog T-202).
+                        let overflow = crate::issues::errors::more_fp(received);
+                        if !parents.contains_key(&overflow)
+                            && let Some(row) = self.known_group(services, id, &overflow).await?
+                        {
+                            parents.insert(overflow.clone(), row);
+                        }
+                        let admitted = if parents.contains_key(&overflow) {
+                            Admit::Held
+                        } else {
+                            self.admit(services, id, &mut guards, &mut admission_timed_out)
+                                .await?
+                        };
+                        match admitted {
+                            Admit::TimedOut => {
+                                no_overflow = true;
+                                None
+                            }
+                            Admit::Held => {
+                                let t = services
+                                    .issues
+                                    .more_errors(services, id, received, &mut parents)
+                                    .await?;
+                                more = Some(Target {
+                                    node: t.node,
+                                    created: false,
+                                    fingerprint: t.fingerprint.clone(),
+                                    publish: None,
+                                });
+                                Some(t)
+                            }
+                        }
                     }
                 } else {
                     // A known group needs no admission lock (review of O-3a, finding 3): the
                     // lock is taken only for a fingerprint without a group, and route_error
                     // looks again under it.
                     let known = if guards.is_none() || unmapped {
-                        services
-                            .issues
-                            .store()
-                            .error_group(id.tenant, id.app, &fp)
-                            .await?
+                        self.known_group(services, id, &fp).await?
                     } else {
                         None
                     };
                     if unmapped && known.is_none() {
                         None
                     } else {
-                        if known.is_none() {
-                            self.admit(services, id, &mut guards).await?;
+                        let admitted = if known.is_some() {
+                            Admit::Held
+                        } else {
+                            self.admit(services, id, &mut guards, &mut admission_timed_out)
+                                .await?
+                        };
+                        match admitted {
+                            Admit::TimedOut => None,
+                            Admit::Held => Some(
+                                services
+                                    .issues
+                                    .route_error(
+                                        services,
+                                        id,
+                                        &group,
+                                        received,
+                                        dep.published,
+                                        created < MAX_NEW_GROUPS_PER_BATCH,
+                                        &mut parents,
+                                        known,
+                                    )
+                                    .await?,
+                            ),
                         }
-                        Some(
-                            services
-                                .issues
-                                .route_error(
-                                    services,
-                                    id,
-                                    &group,
-                                    received,
-                                    dep.published,
-                                    created < MAX_NEW_GROUPS_PER_BATCH,
-                                    &mut parents,
-                                    known,
-                                )
-                                .await?,
-                        )
                     }
                 };
                 match target {
@@ -696,7 +733,11 @@ impl Monitor {
             }
             if unrouted.contains(&fp) {
                 r.attributes.push(StoredAttribute::text(UNMAPPED, "true"));
-                skipped += 1;
+                if admission_timed_out && !unmapped {
+                    admission_skipped += 1;
+                } else {
+                    skipped += 1;
+                }
                 continue;
             }
             let target = &targets[&fp];
@@ -735,29 +776,64 @@ impl Monitor {
             tracing::info!(tenant = %id.tenant, app = %id.app, records = skipped,
                 "errors with unmapped frames were stored without an issue (source maps not read)");
         }
+        if admission_skipped > 0 {
+            tracing::warn!(tenant = %id.tenant, app = %id.app, records = admission_skipped,
+                "error group admission timed out; unrouted records were stored without an issue");
+        }
         Ok(rows)
     }
 
-    /// Takes the app's admission lock for the rest of the batch, once.
+    /// The group of a fingerprint, when the app has one.
+    async fn known_group(
+        &self,
+        services: &crate::Services,
+        id: &SourceIdentity,
+        fp: &str,
+    ) -> Result<Option<crate::issues::store::IssueRow>> {
+        services
+            .issues
+            .store()
+            .error_group(id.tenant, id.app, fp)
+            .await
+    }
+
+    /// Takes the app's admission lock for the rest of the batch, once. When it is not free in time
+    /// the ingest goes on (backlog T-202): the records without a group are stored with
+    /// [`UNMAPPED`] and open no issue. The app's log shows them with their level and text
+    /// (`searchAppLogs`, the Logs page), they count for the budgets and are charged like every
+    /// record, and the next batch with the same error files the issue.
     async fn admit(
         &self,
         services: &crate::Services,
         id: &SourceIdentity,
         guards: &mut Option<Box<dyn Send>>,
-    ) -> Result<()> {
-        if guards.is_none() {
-            #[cfg(test)]
-            self.admissions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *guards = Some(
-                services
-                    .issues
-                    .store()
-                    .lock_error_groups(id.tenant, id.app)
-                    .await?,
-            );
+        timed_out: &mut bool,
+    ) -> Result<Admit> {
+        if guards.is_some() {
+            return Ok(Admit::Held);
         }
-        Ok(())
+        if *timed_out {
+            return Ok(Admit::TimedOut);
+        }
+        #[cfg(test)]
+        self.admissions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match services
+            .issues
+            .store()
+            .lock_error_groups(id.tenant, id.app)
+            .await
+        {
+            Ok(guard) => {
+                *guards = Some(guard);
+                Ok(Admit::Held)
+            }
+            Err(crate::Error::Api(a)) if a.code == crate::ErrorCode::Unavailable => {
+                *timed_out = true;
+                Ok(Admit::TimedOut)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The queue of the tenant's counter worker; starts the worker when it has none.
@@ -1088,6 +1164,7 @@ impl crate::issues::events::IssueEvents for EventReader {
         page: crate::paging::PageRequest,
     ) -> Result<crate::paging::Page<Value>> {
         let now = crate::now() + time::Duration::minutes(1);
+        // Never past the days of a plan ([`retention`]).
         let since = now - query::DEFAULT_LOG_WINDOW;
         let invalid =
             || crate::Error::api(crate::ErrorCode::BadRequest, "invalid issue events cursor");

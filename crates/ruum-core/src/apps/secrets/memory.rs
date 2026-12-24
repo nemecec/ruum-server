@@ -355,6 +355,18 @@ impl SecretStore for MemorySecretStore {
         Ok(rows + st.floors.get(&(tenant, app)).map_or(0, |f| f.1))
     }
 
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        let revision = self.revision(tenant, app).await?;
+        let st = self.state();
+        let versions = st
+            .rows
+            .iter()
+            .filter(|((t, a, _), _)| *t == tenant && *a == app)
+            .map(|(_, r)| i64::from(r.max_version))
+            .sum();
+        Ok((revision, versions))
+    }
+
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         Ok(self.state().floors.get(&(tenant, app)).map_or(0, |f| f.0))
     }

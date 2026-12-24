@@ -745,3 +745,140 @@ fn a_loki_line_over_the_limit_loses_only_its_raw_copy() {
     // (written, with a raw copy, skipped, written without the raw copy)
     assert_eq!(lgtm::logs_request_counts(&identity(), &logs), (2, 1, 1, 1));
 }
+
+/// Backlog T-185: the sweep leaves a report alone only when every live key of its visit has the
+/// report's hold with the same end and generation.
+async fn hold_match_cases(pool: Option<PgPool>) {
+    use crate::issues::reports::{RawCopy, ReportRawCopy};
+    let (t, u) = match &pool {
+        Some(p) => pg_tenant(p).await,
+        None => (TenantId::new(), UserId::new()),
+    };
+    let f = Fixture::new(Arc::new(memory::MemoryTelemetryStore::new()), pool);
+    let src = f.app(t, u, 1).await;
+    let subject = f.subject(&src, u).await;
+    let visit = Uuid::now_v7();
+    let records = f.put(&src, &subject, visit).await;
+    let now = crate::now();
+    let report = |generation| ReportRawCopy {
+        tenant: t,
+        app: src.app,
+        subject: subject.clone(),
+        visit: raw_copy::ReportVisit {
+            visit,
+            report: Uuid::from_u128(7),
+            filed_at: now,
+        },
+        records: records.clone(),
+        generation,
+    };
+    let rc: &dyn RawCopy = f.copies.as_ref();
+    let until = Some(now + Duration::days(4));
+    let matches = async |generation, until| {
+        rc.hold_matches(&report(generation), until, crate::now())
+            .await
+            .unwrap()
+    };
+    assert!(!matches(1, until).await, "no hold yet");
+    rc.hold(&report(1), until).await.unwrap();
+    assert!(matches(1, until).await);
+    assert!(!matches(2, until).await, "a later status change");
+    assert!(
+        !matches(1, Some(now + Duration::days(2))).await,
+        "a smaller plan"
+    );
+    assert!(!matches(1, None).await, "a closed issue");
+    let mut other = report(1);
+    other.visit.report = Uuid::from_u128(8);
+    assert!(!rc.hold_matches(&other, until, now).await.unwrap());
+    rc.hold(&report(2), None).await.unwrap();
+    assert!(matches(2, None).await);
+    assert!(!matches(2, until).await);
+    rc.hold(&report(3), until).await.unwrap();
+    assert!(matches(3, until).await);
+    f.copies.shred_end_user(t, src.app, &subject).await.unwrap();
+    assert!(!matches(3, until).await, "the keys are gone");
+}
+
+#[tokio::test]
+async fn an_unchanged_hold_is_recognised() {
+    hold_match_cases(None).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_recognises_an_unchanged_hold(pool: PgPool) {
+    hold_match_cases(Some(pool)).await;
+}
+
+/// Card TELE-KEEP, point 5: the values of a report open as long as the plan allows its hold, also
+/// right after a downgrade and an upgrade, and never past the plan's days.
+#[tokio::test]
+async fn a_hold_that_the_plan_allows_always_opens() {
+    use crate::actor::{Actor, Context};
+    use crate::audit::NewAuditEntry;
+    use crate::issues::app_reports::VISIT_WINDOW;
+    use crate::telemetry::retention::{holds_for, readable_from};
+    use crate::tenants::Plan;
+
+    let s = crate::Services::in_memory();
+    let owner = s
+        .identity
+        .upsert_from_login(&crate::identity::VerifiedLogin {
+            issuer: "https://test.ruum.localhost".into(),
+            subject: Uuid::now_v7().to_string(),
+            email: Some(format!("{}@example.test", Uuid::now_v7().simple())),
+            email_verified: true,
+            name: Some("Owner".into()),
+            id_token: None,
+        })
+        .await
+        .unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(owner.id), "Holds".into())
+        .await
+        .unwrap();
+    let ctx = Context {
+        tenant: team.id,
+        actor: Actor::user(owner.id),
+        scope: None,
+        idempotency_key: None,
+    };
+    let mut f = Fixture::new(Arc::new(memory::MemoryTelemetryStore::new()), None);
+    let days = Arc::new(raw_copy::MemoryDayKeys::default());
+    f.copies = Arc::new(
+        RawCopies::new(days, f.copies.keys.clone(), f.store.clone())
+            .with_apps(f.apps.clone())
+            .with_tenants(s.tenants.clone()),
+    );
+    f.ingest.visit_keys = Some((f.copies.clone(), f.apps.clone()));
+    let src = f.app(team.id, owner.id, 1).await;
+    let subject = f.subject(&src, owner.id).await;
+    let now = crate::now();
+    let minute = Duration::minutes(1);
+    let put = async |age: Duration| {
+        let mut log = text_log("sample");
+        log.time = now - age;
+        let batch = Batch {
+            logs: vec![log],
+            ..Default::default()
+        };
+        let visit = Visit::new(src, &subject, Uuid::now_v7()).unwrap();
+        f.ingest.ingest_visit(&src, &visit, batch).await.unwrap().1
+    };
+    // The oldest record of a report whose hold is about to end, and one past the plan's days.
+    let last = async |plan| put(holds_for(plan) + VISIT_WINDOW - minute).await;
+    let (free, large) = (last(Plan::Free).await, last(Plan::Team).await);
+    let past = put(now - readable_from(Plan::Team, now) + minute).await;
+    for (plan, large_opens) in [(Plan::Team, true), (Plan::Free, false), (Plan::Team, true)] {
+        let hold = s.tenants.hold_limits(team.id).await.unwrap();
+        let entry = NewAuditEntry::new("platform.plan_changed");
+        s.tenants
+            .set_plan_audited(&ctx, hold, plan, None, entry)
+            .await
+            .unwrap();
+        assert!(f.can_read(&src, &subject, &free).await, "{plan:?}");
+        assert_eq!(f.can_read(&src, &subject, &large).await, large_opens);
+        assert!(!f.can_read(&src, &subject, &past).await, "{plan:?}");
+    }
+}

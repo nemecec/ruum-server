@@ -676,6 +676,11 @@ fn scrub_pattern_table() {
             ["h ke", "y-0123456789abcdef", "0123456789ABCDEF"].concat(),
             LongHex,
         ),
+        ("ip 192.168.100.200".into(), Ip),
+        ("client=203.0.113.42 failed".into(), Ip),
+        ("peer 2001:db8::1 connected".into(), Ip),
+        ("peer x2001:db8::1 connected".into(), Ip),
+        ("peer [::1]:443 connected".into(), Ip),
         (
             "b QmFzZTY0IGZpeHR1cmUgb25seSwgbm90IHJlYWwgOkQ1==".into(),
             LongBase64,
@@ -711,7 +716,10 @@ fn scrub_pattern_table() {
         "id 14155552671x",
         "ratio 14155552671.5",
         "v 2.1.415.555.2671",
-        "ip 192.168.100.200",
+        "Self::default",
+        "Vec::decode",
+        "Abc::face",
+        "std::fmt",
         "id 0198c2e4-6a2b-7c3d-8e4f-123456789abc",
         "short deadbeef",
         "AKIASHORT",
@@ -744,6 +752,17 @@ fn scrub_replaces_with_markers() {
     // Multi-byte text around a match keeps its characters.
     let (out, _) = scrub::scrub("päev ☕ bob@example.com ✓", &p);
     assert!(out.starts_with("päev ☕ <person ") && out.ends_with("> ✓"));
+    // Backlog T-180 / T-176: IP addresses in server logs are replaced, while code paths stay readable.
+    let (out, counts) = scrub::scrub(
+        "failed in Self::default and Vec::decode (Abc::face) from 203.0.113.42 and 2001:db8::9",
+        &p,
+    );
+    assert!(out.contains("Self::default"), "{out}");
+    assert!(out.contains("Vec::decode"), "{out}");
+    assert!(out.contains("Abc::face"), "{out}");
+    assert!(!out.contains("203.0.113.42"), "{out}");
+    assert!(!out.contains("2001:db8::9"), "{out}");
+    assert_eq!(counts.hidden, 2);
 }
 
 #[test]
@@ -1567,4 +1586,113 @@ async fn an_app_call_record_joins_no_person_to_a_pseudonym() {
     let found = |w: &str| log_has_words(&log, &[w.to_owned()]);
     assert!(found("orders") && found("200"));
     assert!(!found(&call.to_string()) && !found("Subject_of_the_person_"));
+}
+
+/// Backlog T-180 / T-176: an IP address in a server log is replaced by the core pipeline, while
+/// code paths like `Self::default` and `Vec::decode` stay readable.
+#[tokio::test]
+async fn server_logs_redact_ips_and_keep_code_paths() {
+    let f = Fixture::new();
+    let id = identity();
+    f.ingest
+        .ingest(
+            &id,
+            Batch {
+                logs: vec![text_log(
+                    "panic in Self::default -> Vec::decode (Abc::face) peer=203.0.113.42 v6=2001:db8::7 \
+                     remote:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:51234 closed",
+                )],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let stored = f
+        .store
+        .read(id.tenant, &TelemetryFilter::app(id.app))
+        .await
+        .unwrap();
+    let text = stored.logs[0].text.as_deref().unwrap();
+    assert!(!text.contains("203.0.113.42"), "{text}");
+    assert!(!text.contains("2001:db8::7"), "{text}");
+    assert!(!text.contains("7d0:8a2b"), "{text}");
+    assert!(text.contains("Self::default"), "{text}");
+    assert!(text.contains("Vec::decode"), "{text}");
+    assert!(text.contains("Abc::face"), "{text}");
+}
+
+/// Backlog T-176, T-180: the scrubber takes addresses out of a text and leaves code paths in it.
+#[test]
+fn addresses_go_and_code_paths_stay() {
+    let redact_ips = |text: &str| {
+        let mut out = text.to_owned();
+        for m in scrub::find(text).into_iter().rev() {
+            assert_eq!(m.pattern, scrub::Pattern::Ip, "{text}");
+            out.replace_range(m.start..m.end, "[redacted-ip]");
+        }
+        out
+    };
+    for (text, clean) in [
+        ("peer=xabcd::1y", "peer=x[redacted-ip]y"),
+        ("peer=xfdab::cy", "peer=x[redacted-ip]y"),
+        (
+            "x2001:db8::1 id7fe80::1:2",
+            "x[redacted-ip] id7[redacted-ip]",
+        ),
+        ("x2001::abcdy", "x[redacted-ip]y"),
+        ("a 2a01::beef b", "a [redacted-ip] b"),
+        (
+            "fdab::c dead::cafe fe80::1",
+            "[redacted-ip] [redacted-ip] [redacted-ip]",
+        ),
+        (
+            "[::1]:80 ::ffff:10.0.0.1",
+            "[[redacted-ip]]:80 [redacted-ip]",
+        ),
+        ("1203.0.113.7", "1[redacted-ip]"),
+        // A full address with one more group: a port, a word that ends in a to f, or both.
+        (
+            "client 2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:51234 closed",
+            "client [redacted-ip]:51234 closed",
+        ),
+        (
+            "remote:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234",
+            "remote:[redacted-ip]",
+        ),
+        (
+            "node:2001:7d0:8a2b:1500:a1b2:c3d4:e5f6:1234:443",
+            "node:[redacted-ip]:443",
+        ),
+        ("2001:db8::1:2:3:4:5:51234", "[redacted-ip]:51234"),
+        ("remote:::1", "remote:[redacted-ip]"),
+        ("2001:db8:::443", "[redacted-ip]:443"),
+        // A private address in mixed case and without a digit.
+        ("peer fdab::caFe up", "peer [redacted-ip] up"),
+        ("peer=xFdab::cafey", "peer=x[redacted-ip]y"),
+        ("route fdAb:: up", "route [redacted-ip] up"),
+    ] {
+        assert_eq!(redact_ips(text), clean, "{text}");
+    }
+    for path in [
+        "Self::default",
+        "Vec::decode",
+        "Vec::new",
+        "Abc::face",
+        "Dead::beef",
+        "std::f64::consts",
+        "f64::add",
+        "i32::default",
+        "u8::decode",
+        "Sha256::default",
+        "Sha256::face",
+        "Ed25519::decode",
+        "Rsa2048::decode",
+        "Buffed::default",
+        "Blake2b::add",
+        "face::add::bad",
+    ] {
+        for text in [path.to_owned(), format!("at {path}<u8>() (src/a.rs:10:5)")] {
+            assert_eq!(redact_ips(&text), text);
+        }
+    }
 }

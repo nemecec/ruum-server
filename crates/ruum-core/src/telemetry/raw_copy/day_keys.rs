@@ -32,6 +32,19 @@ pub(in crate::telemetry) trait DayKeys: Send + Sync {
         generation: i64,
         now: OffsetDateTime,
     ) -> Result<()>;
+    /// Whether every live day key of `(tenant, app, subject, visit)` already holds `visit.report`
+    /// at `generation` matching `until` (backlog T-185).
+    #[allow(clippy::too_many_arguments)]
+    async fn hold_matches(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subject: &str,
+        visit: ReportVisit,
+        until: Option<OffsetDateTime>,
+        generation: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool>;
     async fn shred(&self, tenant: TenantId, app: NodeId, subject: &str) -> Result<u64>;
     async fn apps(&self, tenant: TenantId, after: Option<NodeId>) -> Result<Vec<NodeId>>;
     async fn sweep(&self, tenant: TenantId, now: OffsetDateTime) -> Result<u64>;
@@ -156,6 +169,55 @@ impl DayKeys for MemoryDayKeys {
             row.holds.insert(v.report, (start, end, generation));
         }
         Ok(())
+    }
+    async fn hold_matches(
+        &self,
+        t: TenantId,
+        a: NodeId,
+        subject: &str,
+        v: ReportVisit,
+        until: Option<OffsetDateTime>,
+        generation: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let tenants = self.tenants.lock().expect("day keys");
+        let Some(tenant) = tenants.get(&t) else {
+            return Ok(until.is_none());
+        };
+        match until {
+            Some(end) => {
+                let mut total = 0usize;
+                for (_, row) in tenant.rows.iter().filter(|(s, r)| {
+                    s.app == a && s.visit == v.visit && s.subject == subject && r.live(now)
+                }) {
+                    total += 1;
+                    let ok = row.holds.get(&v.report).is_some_and(|(start, h_end, g)| {
+                        *g == generation && *h_end == end.min(*start + Duration::days(30))
+                    });
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Ok(total > 0)
+            }
+            None => {
+                for (_, row) in tenant.rows.iter().filter(|(s, r)| {
+                    s.app == a
+                        && s.visit == v.visit
+                        && r.live(now)
+                        && (s.subject == subject || r.holds.contains_key(&v.report))
+                }) {
+                    let ok = row
+                        .holds
+                        .get(&v.report)
+                        .is_some_and(|(_, h_end, g)| *g >= generation && *h_end <= now);
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
     }
     async fn shred(&self, t: TenantId, a: NodeId, subject: &str) -> Result<u64> {
         let mut tenants = self.tenants.lock().expect("day keys");
@@ -341,6 +403,80 @@ impl DayKeys for PgDayKeys {
         }
         tx.commit().await?;
         Ok(())
+    }
+    async fn hold_matches(
+        &self,
+        t: TenantId,
+        a: NodeId,
+        subject: &str,
+        v: ReportVisit,
+        until: Option<OffsetDateTime>,
+        generation: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.0, t).await?;
+        let ok = match until {
+            Some(end) => {
+                let (total, matched): (i64, i64) = sqlx::query_as(
+                    "select count(*)::bigint, \
+                     count(*) filter (where exists ( \
+                         select 1 from telemetry_raw_holds h \
+                         where h.tenant_id = k.tenant_id and h.app_node_id = k.app_node_id \
+                           and h.end_user = k.end_user and h.visit_id = k.visit_id \
+                           and h.key_day = k.key_day and h.report_id = $6 \
+                           and h.issue_gen = $7 \
+                           and h.hold_until = least($8, h.started_at + interval '720 hours') \
+                     ))::bigint \
+                     from telemetry_end_user_day_keys k \
+                     where k.tenant_id = $1 and k.app_node_id = $2 and k.end_user = $3 \
+                       and k.visit_id = $4 and greatest(k.expires_at, k.hold_until) > $5",
+                )
+                .bind(t)
+                .bind(a)
+                .bind(subject)
+                .bind(v.visit)
+                .bind(now)
+                .bind(v.report)
+                .bind(generation)
+                .bind(end)
+                .fetch_one(&mut *tx)
+                .await?;
+                total > 0 && total == matched
+            }
+            None => {
+                let (total, matched): (i64, i64) = sqlx::query_as(
+                    "select count(*)::bigint, \
+                     count(*) filter (where exists ( \
+                         select 1 from telemetry_raw_holds h \
+                         where h.tenant_id = k.tenant_id and h.app_node_id = k.app_node_id \
+                           and h.end_user = k.end_user and h.visit_id = k.visit_id \
+                           and h.key_day = k.key_day and h.report_id = $6 \
+                           and h.issue_gen >= $7 and h.hold_until <= $5 \
+                     ))::bigint \
+                     from telemetry_end_user_day_keys k \
+                     where k.tenant_id = $1 and k.app_node_id = $2 and k.visit_id = $4 \
+                       and greatest(k.expires_at, k.hold_until) > $5 \
+                       and (k.end_user = $3 or exists ( \
+                           select 1 from telemetry_raw_holds h \
+                           where h.tenant_id = k.tenant_id and h.app_node_id = k.app_node_id \
+                             and h.end_user = k.end_user and h.visit_id = k.visit_id \
+                             and h.key_day = k.key_day and h.report_id = $6 \
+                       ))",
+                )
+                .bind(t)
+                .bind(a)
+                .bind(subject)
+                .bind(v.visit)
+                .bind(now)
+                .bind(v.report)
+                .bind(generation)
+                .fetch_one(&mut *tx)
+                .await?;
+                total == matched
+            }
+        };
+        tx.commit().await?;
+        Ok(ok)
     }
     async fn shred(&self, t: TenantId, a: NodeId, subject: &str) -> Result<u64> {
         let mut tx = begin_tenant(&self.0, t).await?;
