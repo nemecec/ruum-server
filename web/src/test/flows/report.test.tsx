@@ -302,6 +302,23 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(await screen.findByRole('heading', { name: 'Too many reports', level: 1 })).toBeInTheDocument()
   })
 
+  it('keeps the report after a 503 and lets the visitor send it again', async () => {
+    db.signedIn = false
+    setStateCookie()
+    server.use(http.post('/.ruum-report/v1/reports', () =>
+      HttpResponse.json({ error: { code: 'unavailable', message: 'No admission slot.' } }, { status: 503 }), { once: true }))
+    const { user } = renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    const description = await screen.findByLabelText('What were you doing, and what went wrong?')
+    await user.type(description, 'The form froze.')
+    await screen.findByText('Ruum found 13 records of your visit. 2 of them may hold personal details.')
+    const send = screen.getByRole('button', { name: 'Send report' })
+    await user.click(send)
+    expect(await screen.findByText(/Reports are temporarily unavailable/)).toBeInTheDocument()
+    expect(description).toHaveValue('The form froze.')
+    await user.click(send)
+    expect(await screen.findByRole('heading', { name: 'Thanks, your report is in' })).toBeInTheDocument()
+  })
+
   it('sends no records the reporter has not seen when the preview fails (fails closed)', async () => {
     db.signedIn = false
     setStateCookie()

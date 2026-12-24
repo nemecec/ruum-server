@@ -36,6 +36,7 @@ export function Dialog(props: {
   size?: 'sm' | 'md' | 'full'
   /** The id of the text that describes the dialog (confirm dialogs). */
   describedBy?: string
+  closeDisabled?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -75,7 +76,7 @@ export function Dialog(props: {
     >
       <header className="ui-dialog-head">
         <h2 id={titleId}>{props.title}</h2>
-        <IconButton icon="close" label={t('ui.close')} onClick={props.onClose} />
+        <IconButton icon="close" disabled={props.closeDisabled} label={t('ui.close')} onClick={props.onClose} />
       </header>
       <div className="ui-dialog-body">{props.children}</div>
     </dialog>
@@ -98,12 +99,12 @@ export function ConfirmDialog(props: {
   const messageId = useId()
   return (
     // Escape closes the dialog only while nothing is in flight (design-system 4.12).
-    <Dialog title={props.title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
+    <Dialog title={props.title} open onClose={() => !busy && props.onClose()} describedBy={messageId} closeDisabled={busy}>
       <Stack gap={4}>
         <div id={messageId}>{props.message}</div>
         <ErrorNote error={error} />
         <Actions>
-          <Button onClick={props.onClose}>{t('ui.cancel')}</Button>
+          <Button disabled={busy} onClick={props.onClose}>{t('ui.cancel')}</Button>
           <Button
             variant={props.danger ? 'danger' : 'primary'}
             disabled={busy || props.confirmDisabled}

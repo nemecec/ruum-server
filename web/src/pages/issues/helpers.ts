@@ -279,7 +279,7 @@ export function parseTemplateDef(tpl: Template): IssueTemplateDef | null {
 
   const orderedKeys = [...layoutByKey.keys(), ...Object.keys(props).filter((k) => !layoutByKey.has(k))]
   const fields: TemplateFieldDef[] = orderedKeys.map((key) => {
-    const prop = asRecord(props[key])
+    const prop = Object.hasOwn(props, key) ? asRecord(props[key]) : null
     const lay = layoutByKey.get(key)
     const options = Array.isArray(prop?.enum) ? prop.enum.filter((x): x is string => typeof x === 'string') : undefined
     const widget: TemplateFieldDef['widget'] =
@@ -346,7 +346,7 @@ const KNOWN_FIELD_LABELS: Record<string, MessageKey> = {
 export function fieldLabel(key: string, def?: TemplateFieldDef): string {
   if (def?.labelKey) return t(def.labelKey)
   if (def?.label) return def.label
-  const known = KNOWN_FIELD_LABELS[key]
+  const known = Object.hasOwn(KNOWN_FIELD_LABELS, key) ? KNOWN_FIELD_LABELS[key] : undefined
   return known ? t(known) : key
 }
 

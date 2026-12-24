@@ -5,6 +5,7 @@ import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
 import { newId } from '../../mocks/handlers'
 import { listRoleGrants } from '../../pages/apps/api'
+import { MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT } from '../../pages/apps/useAppData'
 import { addFormerAddress, appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
 import { server } from '../../mocks/node'
@@ -297,7 +298,67 @@ describe('apps (card UI-APPS)', () => {
     expect(seen.some((r) => r.path.includes('/secrets'))).toBe(false)
   })
 
-  it('reads every live version for the numbers, and only one bounded page of previews', async () => {
+  it('finds an open preview behind 200 ended previews and excludes a past expiry', async () => {
+    const s = appState(appIds.app)
+    const open = s.deployments.find((d) => d.id === appIds.preview)!
+    const pastExpiry = { ...open, id: crypto.randomUUID(), label: 'Past expiry', expires_at: '2000-01-01T00:00:00Z' }
+    s.deployments.unshift(pastExpiry, ...Array.from({ length: 200 }, () => ({
+      ...open, id: crypto.randomUUID(), label: 'Ended', state: 'expired' as const,
+    })))
+    renderApp(app)
+    expect(await screen.findByRole('link', { name: 'Sortable plant list' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Past expiry' })).not.toBeInTheDocument()
+  })
+
+  it('looks for older previews only where previews are listed, and only so far', async () => {
+    const s = appState(appIds.app)
+    const open = s.deployments.find((d) => d.id === appIds.preview)!
+    s.deployments.unshift(...Array.from({ length: PREVIEW_LIMIT * (MAX_OLDER_PREVIEW_PAGES + 1) }, () => ({
+      ...open, id: crypto.randomUUID(), label: 'Ended', state: 'expired' as const,
+    })))
+    const reads: string[] = []
+    server.use(http.get('*/v1/apps/:app/deployments', ({ request }) => {
+      const query = new URL(request.url).searchParams
+      if (query.get('environment') === 'preview') reads.push(query.get('cursor') ?? 'first')
+      return undefined
+    }))
+    const settings = renderApp(`${app}/settings`)
+    await screen.findByRole('link', { name: 'Settings' })
+    await waitFor(() => expect(reads).toEqual(['first']))
+    settings.unmount()
+    reads.length = 0
+    renderApp(app)
+    expect(await screen.findByText('Ruum looked through the newest 1,200 previews. An older one may still be open.')).toBeInTheDocument()
+    expect(reads).toHaveLength(1 + MAX_OLDER_PREVIEW_PAGES)
+    expect(screen.queryByRole('link', { name: 'Sortable plant list' })).not.toBeInTheDocument()
+  })
+
+  it('requires a separate force confirmation only for the rollback hint', async () => {
+    let calls = 0
+    const bodies: unknown[] = []
+    server.use(http.post('*/v1/apps/:app/deployments/:id/publish', async ({ request }) => {
+      bodies.push(await request.clone().json())
+      calls++
+      if (calls > 2) return undefined
+      return HttpResponse.json({ error: {
+        code: 'conflict', message: 'A migration was mentioned.', hint: calls === 1 ? 'other' : 'force_rollback',
+        details: { force_required: calls === 2 },
+      } }, { status: 409 })
+    }))
+    const { user } = renderApp(`${app}/versions`)
+    await user.click(await screen.findByRole('button', { name: 'Go back to Version 1' }))
+    const d = await dialog('Go back to Version 1?')
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Go back' })).toBeEnabled())
+    await user.click(within(d).getByRole('button', { name: 'Go back' }))
+    await within(d).findByRole('alert')
+    expect(within(d).queryByRole('button', { name: 'Go back anyway' })).not.toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Go back' }))
+    await user.click(await within(d).findByRole('button', { name: 'Go back anyway' }))
+    expect(await screen.findByText('Version 1 is live again.')).toBeInTheDocument()
+    expect(bodies).toEqual([{ force: false }, { force: false }, { force: true }])
+  })
+
+  it('requests live versions separately from paginated preview history', async () => {
     const seen = recordRequests()
     renderApp(app)
     expect(await screen.findByText(/^Version 2/)).toBeInTheDocument()
@@ -687,6 +748,7 @@ describe('former app addresses (card ADDR-1)', () => {
     const { user } = renderApp(`${team}/apps`)
     const d = await newApp(user, 'Plant shop site', 'Plant shop')
     expect(await within(d).findByText('This address was used by Old plant shop. Old links and bookmarks will open the new app.')).toBeInTheDocument()
+    expect(within(d).getByText(/what the old app stored in visitors' browsers/)).toBeInTheDocument()
     // Nothing was made yet, and the plain submit waits for the choice.
     expect(seen.filter((r) => r.method === 'POST' && r.path === '/v1/apps')).toHaveLength(1)
     expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/deployments'))).toBe(false)

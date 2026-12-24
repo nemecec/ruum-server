@@ -4,6 +4,7 @@ import { t, type MessageKey } from '../../i18n'
 
 /** Readable names of the activity log's actions (ia.md: "Activity log"; never the dotted name). */
 const actions: Record<string, MessageKey> = {
+  'app.api_call': 'audit.action.appCall',
   'app.address_reused': 'audit.action.app_address_reused',
   'app.address_moved': 'audit.action.app_address_moved',
   'auth.login': 'audit.action.auth_login',

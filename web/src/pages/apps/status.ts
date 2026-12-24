@@ -48,6 +48,15 @@ export function isRunning(d: Deployment): boolean {
   return d.state === 'pending' || d.state === 'running'
 }
 
+/** Older servers omit the expiry. Their explicit deployment state still applies. */
+export function withPreviewExpiry(d: Deployment): Deployment {
+  if (d.environment === 'preview' && (d.state === 'ready' || isRunning(d)) &&
+      'expires_at' in d && typeof d.expires_at === 'string' && Date.parse(d.expires_at) <= Date.now()) {
+    return { ...d, state: 'expired', url: null }
+  }
+  return d
+}
+
 /** The badge of a deployment: a preview's state, or a version's when it is not plain. */
 export function deploymentBadge(d: Deployment): { tone: BadgeTone; text: string } | null {
   switch (d.state) {

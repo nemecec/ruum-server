@@ -6,10 +6,17 @@ import { useApi, type ApiState } from '../../api/useApi'
 import { formatTime } from '../../components/format'
 import { t } from '../../i18n'
 import { getApp, listDeployments, type App, type Deployment } from './api'
-import { isRunning, previewName } from './status'
+import { isRunning, previewName, withPreviewExpiry } from './status'
 
-/** The newest previews that the pages read (one page): previews end after 7 days. */
+/** The newest previews that every app page reads (one page), and the size of an older page. */
 export const PREVIEW_LIMIT = 200
+
+/**
+ * The most older pages that the list of open previews looks through (P-159). The server cannot
+ * list only the open previews yet, so an older one is found by reading the ended ones before it.
+ * With an `open` filter on `listAppDeployments` this constant and {@link useOlderOpenPreviews} go.
+ */
+export const MAX_OLDER_PREVIEW_PAGES = 5
 
 /** A stop for the loop over the pages of live versions, on bad data only (1000 versions a page). */
 const MAX_LIVE_PAGES = 1000
@@ -30,15 +37,34 @@ async function liveDeployments(appId: string): Promise<Deployment[]> {
   return out
 }
 
-/** The newest previews (one bounded page): an agent may make many, and ended ones stay in the list. */
-async function recentPreviews(appId: string): Promise<Deployment[]> {
-  return (await listDeployments(appId, { environment: 'preview', limit: PREVIEW_LIMIT })).items
+/** A preview that a person can still open, or that is being made. */
+export function isOpenPreview(d: Deployment): boolean {
+  return d.environment === 'preview' && (d.state === 'ready' || isRunning(d))
+}
+
+/**
+ * The open previews behind the newest page, for the list of open previews only: it reads at most
+ * {@link MAX_OLDER_PREVIEW_PAGES} pages, once, not at each poll. `more`: the history goes on.
+ */
+export function useOlderOpenPreviews(appId: string, from: string | null): ApiState<{ items: Deployment[]; more: boolean }> {
+  return useApi(async () => {
+    const items: Deployment[] = []
+    let cursor = from
+    for (let i = 0; cursor && i < MAX_OLDER_PREVIEW_PAGES; i++) {
+      const page = await listDeployments(appId, { environment: 'preview', cursor, limit: PREVIEW_LIMIT })
+      items.push(...page.items.map(withPreviewExpiry).filter(isOpenPreview))
+      cursor = page.next_cursor ?? null
+    }
+    return { items, more: cursor !== null }
+  }, [appId, from])
 }
 
 export type AppData = {
   app: App
   /** The newest previews and every live version, newest first. */
   deployments: Deployment[]
+  /** The cursor of the previews before those, or null: see {@link useOlderOpenPreviews}. */
+  olderPreviews: string | null
 }
 
 export type AppDataState = ApiState<AppData> & {
@@ -53,9 +79,9 @@ export type AppDataState = ApiState<AppData> & {
  */
 export function useAppData(appId: string, { poll = true }: { poll?: boolean } = {}): AppDataState {
   const state = useApi(async (): Promise<AppData> => {
-    const [app, live, previews] = await Promise.all([getApp(appId), liveDeployments(appId), recentPreviews(appId)])
-    const deployments = [...previews, ...live].sort((a, b) => b.created_at.localeCompare(a.created_at))
-    return { app, deployments }
+    const [app, live, previews] = await Promise.all([getApp(appId), liveDeployments(appId), listDeployments(appId, { environment: 'preview', limit: PREVIEW_LIMIT })])
+    const deployments = [...previews.items.map(withPreviewExpiry), ...live].sort((a, b) => b.created_at.localeCompare(a.created_at))
+    return { app, deployments, olderPreviews: previews.next_cursor ?? null }
   }, [appId])
   const busy = state.data && (state.data.app.status.state === 'updating' || state.data.deployments.some(isRunning))
   const { reload } = state

@@ -181,6 +181,7 @@ export function FolderPicker(props: {
   onPick: (folder: Node, info: AppFolderInfo | null) => Promise<unknown> | void
   /** The confirm button, with the name of the selected folder ("Move to “Photos”"). */
   pickLabel: (name: string) => string
+  rootPickLabel?: string
   forApp?: boolean
   /** The space, for the warning on its top folder (New app). */
   spaceName?: string
@@ -329,7 +330,7 @@ export function FolderPicker(props: {
                   onSelect={() => setSelectedId(undefined)}
                   badges={badges(info)}
                 >
-                  {t('picker.thisFolder', { name: label(folder) })}
+                  {(!folder.parent_id && props.rootPickLabel) || t('picker.thisFolder', { name: label(folder) })}
                 </PickerItem>
               )}
               {folders.map((f) => (
@@ -382,7 +383,7 @@ export function FolderPicker(props: {
                   }
                 }}
               >
-                {target ? props.pickLabel(label(target)) : t('picker.choose')}
+                {target ? ((!target.parent_id && props.rootPickLabel) || props.pickLabel(label(target))) : t('picker.choose')}
               </Button>
             </Actions>
             {creating && folder && (

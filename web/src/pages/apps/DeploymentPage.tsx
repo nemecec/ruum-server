@@ -47,6 +47,7 @@ import { folderChain } from './folderPaths'
 import { client, unwrap } from '../../api/client'
 import {
   deploymentBadge,
+  withPreviewExpiry,
   FIRST_STEPS,
   formatLogTime,
   groupLog,
@@ -81,7 +82,7 @@ export function DeploymentPage() {
       <ErrorNote error={live.error} />
       {live.state.error ? <ErrorNote error={live.state.error} onRetry={live.state.reload} /> : null}
       <DeploymentView
-        d={d}
+        d={withPreviewExpiry(d)}
         app={app.data.app}
         deployments={app.data.deployments}
         tenantId={tenant.id}

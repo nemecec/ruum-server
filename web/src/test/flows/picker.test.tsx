@@ -116,7 +116,7 @@ describe('new-app picker (card UX-3)', () => {
     // The folder changed between the pick and the preview: the server finds no app.yaml.
     server.use(
       http.post('*/v1/apps/:id/deployments', () =>
-        HttpResponse.json({ error: { code: 'validation_failed', message: 'the archive has no app.yaml at its root', hint: 'put app.yaml at the root of the archive or folder' } }, { status: 422 }),
+        HttpResponse.json({ error: { code: 'validation_failed', message: 'the archive has no app.yaml at its root', hint: 'manifest_missing' } }, { status: 422 }),
       ),
     )
     const { user, router } = renderApp(`${team}/apps`)

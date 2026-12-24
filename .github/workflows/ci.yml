@@ -317,6 +317,8 @@ jobs:
           }
       - run: npm run lint
       - run: npm run build
+      # Card WEBTEXT: the flow tests with every English server sentence replaced: the web app reads codes only.
+      - run: npm run test:reworded
       # Card O-5: the Node SDK (@ruum/app, @ruum/log, @ruum/eslint-plugin) and its tests.
       - name: Node SDK tests (sdk/node)
         working-directory: sdk/node

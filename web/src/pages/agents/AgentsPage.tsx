@@ -135,7 +135,7 @@ export function RegisterAgentDialog(props: { onClose: () => void; onCreated: (a:
           <TextInput value={description} onChange={(e) => setDescription(e.target.value)} />
         </Field>
         <ScopeFields tenantId={tenant.id} spaceName={tenant.name} scope={scope} onChange={setScope} idPrefix="register" />
-        <ErrorNote error={error} />
+        <ErrorNote error={error} context={{ limit: 'agents' }} />
         <Actions>
           <Button onClick={props.onClose}>{t('common.cancel')}</Button>
           <Button variant="primary" type="submit" disabled={busy || !name.trim() || scope.subtree === ''}>

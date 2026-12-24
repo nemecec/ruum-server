@@ -59,6 +59,10 @@ export function CreateIssueDialog(props: {
   const titleRef = useRef<HTMLInputElement>(null)
   const titleErrorId = useId()
 
+  function fieldValue(key: string) {
+    return Object.hasOwn(fields, key) ? fields[key] : ''
+  }
+
   function templateTitle(tpl: IssueTemplateDef): string {
     return tpl.nameKey ? t(tpl.nameKey) : (tpl.name ?? tpl.id)
   }
@@ -78,9 +82,9 @@ export function CreateIssueDialog(props: {
       titleRef.current?.focus()
       return
     }
-    const missing: Record<string, boolean> = {}
+    const missing: Record<string, boolean> = Object.create(null)
     for (const f of selected.fields) {
-      if (f.required && !(fields[f.key] ?? '').trim()) {
+      if (f.required && !fieldValue(f.key).trim()) {
         missing[f.key] = true
       }
     }
@@ -89,9 +93,9 @@ export function CreateIssueDialog(props: {
       return
     }
 
-    const cleanFields: Record<string, unknown> = {}
+    const cleanFields: Record<string, unknown> = Object.create(null)
     for (const f of selected.fields) {
-      const v = (fields[f.key] ?? '').trim()
+      const v = fieldValue(f.key).trim()
       if (v) cleanFields[f.key] = v
     }
 
@@ -163,8 +167,8 @@ export function CreateIssueDialog(props: {
 
         {selected.fields.map((f) => {
           const label = fieldLabel(f.key, f)
-          const val = fields[f.key] ?? ''
-          const hasErr = Boolean(fieldErrors[f.key])
+          const val = fieldValue(f.key)
+          const hasErr = Object.hasOwn(fieldErrors, f.key) && fieldErrors[f.key]
           return (
             <Field key={f.key} label={label} error={hasErr ? t('issues.create.fieldRequired', { field: label }) : undefined}>
               {f.widget === 'select' && f.options ? (

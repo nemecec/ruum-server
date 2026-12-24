@@ -14,6 +14,7 @@
     "ladle": "ladle serve",
     "ladle:build": "ladle build",
     "test": "vitest run",
+    "test:reworded": "VITE_REWORD_TEST_ERRORS=1 vitest run src/test/flows",
     "test:watch": "vitest",
     "preview": "vite preview",
     "e2e": "playwright test",

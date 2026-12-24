@@ -36,6 +36,9 @@ describe('new project from template (L-2, card U-4c)', () => {
     expect(screen.getByText('Nobody is the approver yet.')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Go to the project' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open app page' })).toBeInTheDocument()
+    await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Files' }))
+    const project = await screen.findByRole('link', { name: 'Plant tracker' })
+    expect(within(project.closest('tr')!).getByText('Project folder')).toBeInTheDocument()
   })
 
   it('shows what a template makes, refuses a bad address, and sends two people for a placeholder', async () => {

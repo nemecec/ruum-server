@@ -100,6 +100,7 @@ export function ScopeFields(props: {
         <Dialog title={t('scope.picker.title')} open onClose={() => setPicking(false)}>
           <FolderPicker
             tenantId={tenantId}
+            rootPickLabel={props.spaceName ? t('scope.picker.everywhere', { space: props.spaceName }) : t('scope.picker.everywhereHere')}
             startId={scope.subtree || undefined}
             pickLabel={(name) => t('picker.use', { name })}
             onPick={(folder) => {

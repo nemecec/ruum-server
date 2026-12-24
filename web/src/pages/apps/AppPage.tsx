@@ -27,6 +27,7 @@ import {
   ListEmpty,
   ListRow,
   Loaded,
+  Loading,
   Note,
   Row,
   Stack,
@@ -43,7 +44,7 @@ import { AppAccessTab } from './AppAccessTab'
 import { AppApiKeysTab } from './AppApiKeysTab'
 import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
 import { AppDomainsTab } from './AppDomainsTab'
-import { AppErrorNote, appErrorText } from './AppError'
+import { AppErrorNote } from './AppError'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
 import { shownName } from '../databases/helpers'
@@ -52,9 +53,9 @@ import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './App
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
-import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
+import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
-import { deploymentTitle, useAppData, type AppData } from './useAppData'
+import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
@@ -153,7 +154,7 @@ function AppView({ data, tab, approvalId, tenantId, reload }: { data: AppData; t
         ]}
       />
       {tab === 'versions' ? (
-        <VersionsTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} />
+        <VersionsTab app={app} deployments={deployments} olderPreviews={data.olderPreviews} tenantId={tenantId} onChanged={reload} />
       ) : tab === 'logs' ? (
         <AppLogsTab app={app} deployments={deployments} />
       ) : tab === 'issues' ? (
@@ -170,6 +171,7 @@ function AppView({ data, tab, approvalId, tenantId, reload }: { data: AppData; t
         <OverviewTab
           app={app}
           deployments={deployments}
+          olderPreviews={data.olderPreviews}
           openIssues={openIssues}
           pendingApprovals={pendingApprovals}
           tenantId={tenantId}
@@ -207,6 +209,8 @@ function deploymentPath(tenantId: string, d: Deployment): string {
 function OverviewTab(props: {
   app: App
   deployments: Deployment[]
+  /** Where the previews before those of `deployments` start, or null. */
+  olderPreviews: string | null
   openIssues: Issue[]
   pendingApprovals: AppApproval[]
   tenantId: string
@@ -217,7 +221,8 @@ function OverviewTab(props: {
   const { app, deployments, openIssues, pendingApprovals, tenantId } = props
   const numbers = versionNumbers(deployments)
   const live = app.live_deployment
-  const previews = deployments.filter((d) => d.environment === 'preview' && (d.state === 'ready' || isRunning(d)))
+  const older = useOlderOpenPreviews(app.node.id, props.olderPreviews)
+  const previews = withOlder(deployments.filter(isOpenPreview), deployments, older)
   // The folder the app is built from: the live version's, else the newest preview's (UX-4, C5).
   const from = live ?? deployments[0]
   const source = from?.source.kind === 'folder' ? from.source.node_id : undefined
@@ -227,7 +232,7 @@ function OverviewTab(props: {
       {!live && (
         <Note>
           {t('apps.notLive', { name: app.node.name })}
-          {props.onDeploy && previews.length === 0 && (
+          {props.onDeploy && previews.length === 0 && !searching(older) && (
             <>
               {' '}
               <Button variant="link" onClick={props.onDeploy}>
@@ -292,12 +297,7 @@ function OverviewTab(props: {
           </Stack>
         </section>
       )}
-      <section aria-labelledby="previews-title">
-        <Stack gap={2}>
-          <h2 id="previews-title">{t('apps.previews')}</h2>
-          <DeploymentList items={previews} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty={t('apps.previews.empty')} />
-        </Stack>
-      </section>
+      <PreviewsSection items={previews} older={older} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} />
     </Stack>
   )
 }
@@ -321,20 +321,20 @@ function AppIssuesTab({ app, tenantId, onChanged }: { app: App; tenantId: string
   )
 }
 
-function VersionsTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void }) {
+function VersionsTab(props: { app: App; deployments: Deployment[]; olderPreviews: string | null; tenantId: string; onChanged: () => void }) {
   const { app, deployments, tenantId } = props
   const numbers = versionNumbers(deployments)
-  const previews = deployments.filter((d) => d.environment === 'preview' && d.state !== 'expired' && d.state !== 'superseded')
+  const older = useOlderOpenPreviews(app.node.id, props.olderPreviews)
+  const previews = withOlder(
+    deployments.filter((d) => d.environment === 'preview' && d.state !== 'expired' && d.state !== 'superseded'),
+    deployments,
+    older,
+  )
   const ended = deployments.filter((d) => d.environment === 'preview' && (d.state === 'expired' || d.state === 'superseded'))
   const live = deployments.filter((d) => d.environment === 'live')
   return (
     <Stack gap={5}>
-      <section aria-labelledby="previews-title">
-        <Stack gap={2}>
-          <h2 id="previews-title">{t('apps.previews')}</h2>
-          <DeploymentList items={previews} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty={t('apps.previews.empty')} />
-        </Stack>
-      </section>
+      <PreviewsSection items={previews} older={older} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} />
       <section aria-labelledby="versions-title">
         <Stack gap={2}>
           <h2 id="versions-title">{t('apps.versions')}</h2>
@@ -350,6 +350,57 @@ function VersionsTab(props: { app: App; deployments: Deployment[]; tenantId: str
         </section>
       )}
     </Stack>
+  )
+}
+
+type OlderPreviews = ReturnType<typeof useOlderOpenPreviews>
+
+/** The first look for older open previews still runs. */
+const searching = (older: OlderPreviews) => older.loading && older.data === undefined
+
+/** The previews of the newest page, then the open ones found behind it. */
+function withOlder(recent: Deployment[], deployments: Deployment[], older: OlderPreviews): Deployment[] {
+  const known = new Set(deployments.map((d) => d.id))
+  return [...recent, ...(older.data?.items ?? []).filter((d) => !known.has(d.id))]
+}
+
+/** The list of previews, with what the bounded look for older ones found or left out (P-159). */
+function PreviewsSection(props: {
+  items: Deployment[]
+  older: OlderPreviews
+  numbers: Map<string, number>
+  app: App
+  tenantId: string
+  onChanged: () => void
+}) {
+  const { items, older } = props
+  return (
+    <section aria-labelledby="previews-title">
+      <Stack gap={2}>
+        <h2 id="previews-title">{t('apps.previews')}</h2>
+        {items.length === 0 && searching(older) ? (
+          <Loading />
+        ) : (
+          <DeploymentList
+            items={items}
+            numbers={props.numbers}
+            app={props.app}
+            tenantId={props.tenantId}
+            onChanged={() => {
+              props.onChanged()
+              older.reload()
+            }}
+            empty={t('apps.previews.empty')}
+          />
+        )}
+        {older.error ? <ErrorNote error={older.error} onRetry={older.reload} /> : null}
+        {older.data?.more && (
+          <Text tone="muted" size="sm">
+            {t('apps.previews.notAll', { n: PREVIEW_LIMIT * (1 + MAX_OLDER_PREVIEW_PAGES) })}
+          </Text>
+        )}
+      </Stack>
+    </section>
   )
 }
 
@@ -588,13 +639,11 @@ export function PublishDialog(props: {
         return
       }
       // A rollback across a table change needs `force` (publishAppDeployment).
-      if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
+      if (back && !force && e instanceof RuumApiError && e.status === 409 && e.code === 'conflict' && e.hint === 'force_rollback') {
         setForce(true)
-        setError(new Error(t('apps.back.migration')))
         return
       }
-      const text = e instanceof RuumApiError && e.hint ? appErrorText(e, tenant.name) : null
-      setError(text ? new Error(text) : e)
+      setError(e)
       return
     }
     props.onClose()
@@ -652,7 +701,10 @@ export function PublishDialog(props: {
             })}
           </Stack>
         )}
-        <Text id={messageId}>{message}</Text>
+        {/* A status: the question changes in place when going back needs a second yes. */}
+        <Text id={messageId} role={back ? 'status' : undefined}>
+          {message}
+        </Text>
         {(opensPublic || isPublicAfter) && (
           <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
@@ -673,7 +725,7 @@ export function PublishDialog(props: {
         )}
         {(asksPublic || alreadyPublic) && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
         {needsWriter && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
-        <ErrorNote error={error} />
+        <AppErrorNote error={error} space={tenant.name} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>
             {t('common.cancel')}

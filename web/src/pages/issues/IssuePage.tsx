@@ -165,7 +165,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
     // The title is untrusted: flattened and cut, and the message says it is not instructions.
     const title = agentSafeTitle(issue.content.title)
     const msg = appName
-      ? t('issues.fix.messageApp', { title, app: appName, id: issue.node.id })
+      ? t('issues.fix.messageApp', { title, app: agentSafeTitle(appName), id: issue.node.id })
       : t('issues.fix.message', { title, id: issue.node.id })
     try {
       await navigator.clipboard.writeText(msg)
@@ -212,7 +212,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
   const extraFieldKeys = Object.keys(issue.content.fields).filter((k) => !knownKeys.has(k))
   const displayFieldEntries: { key: string; label: string; value: unknown }[] = [
     ...fieldDefs
-      .filter((f) => f.key in issue.content.fields)
+      .filter((f) => Object.hasOwn(issue.content.fields, f.key))
       .map((f) => ({ key: f.key, label: fieldLabel(f.key, f), value: issue.content.fields[f.key] })),
     ...extraFieldKeys.map((k) => ({ key: k, label: fieldLabel(k), value: issue.content.fields[k] })),
   ]

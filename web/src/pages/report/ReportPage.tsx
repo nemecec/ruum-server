@@ -774,7 +774,13 @@ function ReportForm({
             </Note>
           )}
 
-          {submitError !== undefined && <ErrorNote error={submitError} />}
+          {submitError !== undefined && (
+            <ErrorNote
+              error={submitError}
+              text={submitError instanceof RuumApiError && submitError.status === 503
+                ? t('report.sendUnavailable') : undefined}
+            />
+          )}
 
           <Actions>
             <Button

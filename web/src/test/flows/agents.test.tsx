@@ -31,8 +31,14 @@ describe('agents', () => {
     expect(within(d).getByRole('button', { name: 'Create agent' })).toBeDisabled()
     await user.click(within(d).getByRole('button', { name: 'Choose folder' }))
     const picker = await dialog('Choose a folder for the agent')
-    await user.click(await within(picker).findByRole('radio', { name: 'Documents' }))
-    await user.click(await within(picker).findByRole('button', { name: 'Use “Documents”' }))
+    expect(await within(picker).findByRole('radio', { name: 'Everywhere in Ada Lovelace' })).toBeChecked()
+    await user.click(within(picker).getByRole('button', { name: 'Everywhere in Ada Lovelace' }))
+    expect(within(d).getByRole('radio', { name: 'Everywhere you have access in Ada Lovelace' })).toBeChecked()
+    await user.click(within(d).getByRole('radio', { name: 'Only in a folder' }))
+    await user.click(within(d).getByRole('button', { name: 'Choose folder' }))
+    const folderPicker = await dialog('Choose a folder for the agent')
+    await user.click(await within(folderPicker).findByRole('radio', { name: 'Documents' }))
+    await user.click(await within(folderPicker).findByRole('button', { name: 'Use “Documents”' }))
     expect(await within(d).findByText('Folder Documents')).toBeInTheDocument()
 
     await user.click(within(d).getByRole('button', { name: 'Create agent' }))
@@ -50,7 +56,7 @@ describe('agents', () => {
     await user.click(await screen.findByRole('button', { name: 'Create an agent with a key' }))
     const d = await dialog('Create an agent with a key')
     await user.type(within(d).getByRole('textbox', { name: 'Name' }), 'One too many{Enter}')
-    expect(await within(d).findByRole('alert')).toHaveTextContent("You've reached a limit of your plan. An admin can change the plan.")
+    expect(await within(d).findByRole('alert')).toHaveTextContent("You've reached the agent limit of your plan. Remove an agent you don't use, or an admin can change the plan.")
   })
 
   it('creates a key and shows the secret once, then revokes a key', async () => {
