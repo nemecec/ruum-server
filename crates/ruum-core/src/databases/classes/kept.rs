@@ -426,6 +426,13 @@ impl DatabaseService {
         Ok(Some(masked_by_manifest(&rows, &then)))
     }
 
+    /// The branches of `source`.
+    async fn branches_of(&self, tenant: TenantId, source: NodeId) -> Result<Vec<DatabaseRow>> {
+        let mut rows = self.deps.store.list_tenant(tenant).await?;
+        rows.retain(|r| r.branch_of == Some(source));
+        Ok(rows)
+    }
+
     /// Ends the app roles (and with them the sessions) on the masked branches of `source` that are
     /// outdated: an app reads the tables of its branch itself, so the lens does not stop it (card
     /// MAIL-1, DATABASES-4). Every change that can make a class stricter calls this or
@@ -433,10 +440,7 @@ impl DatabaseService {
     /// the apps ends the role then.
     pub(in crate::databases) async fn end_outdated_roles(&self, tenant: TenantId, source: NodeId) {
         let ended = async {
-            for row in self.deps.store.list_tenant(tenant).await? {
-                if row.branch_of != Some(source) {
-                    continue;
-                }
+            for row in self.branches_of(tenant, source).await? {
                 match self.outdated_columns(tenant, &row).await {
                     Ok(Some(c)) if !c.is_empty() => self.end_app_roles(tenant, row.node_id).await,
                     Ok(_) => {}
@@ -496,10 +500,7 @@ impl DatabaseService {
     /// again. Returns how many branches changed.
     pub async fn raise_branches(&self, tenant: TenantId, source: NodeId) -> Result<usize> {
         let mut raised = 0;
-        for row in self.deps.store.list_tenant(tenant).await? {
-            if row.branch_of != Some(source) {
-                continue;
-            }
+        for row in self.branches_of(tenant, source).await? {
             match self.raise_branch(tenant, &row).await {
                 Ok(changed) => raised += usize::from(changed),
                 // A branch in the trash takes no manifest; nobody reads it there.
