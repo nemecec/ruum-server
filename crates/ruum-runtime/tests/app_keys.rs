@@ -476,45 +476,6 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
         .await
         .expect("the listener");
 
-    // The supervisor waits until its pod's node answers nothing (card SBX-3). No policy agent runs
-    // here, so the "node" of this pod is an address of the network that nobody has: a container
-    // that keeps the network namespace, as a pod's first one does, points the default route there.
-    let (subnet, _) = gateway.rsplit_once('.').expect("an IPv4 gateway");
-    let node = format!("{subnet}.250");
-    let netns = format!("ruum-appenv-net-{run}");
-    let script = format!(
-        "arp -s {node} 02:00:00:00:00:fa && ip route replace default via {node} \
-         && echo routed && exec sleep 900"
-    );
-    docker(&[
-        "run",
-        "-d",
-        "--name",
-        &netns,
-        "--label",
-        LABEL,
-        "--network",
-        &net,
-        "--cap-add",
-        "NET_ADMIN",
-        "--user",
-        "0",
-        "--entrypoint",
-        "sh",
-        &sdk,
-        "-c",
-        &script,
-    ])
-    .expect("the pod's network");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !docker(&["logs", &netns])
-        .unwrap_or_default()
-        .contains("routed")
-    {
-        assert!(Instant::now() < deadline, "the pod's network has no route");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
     let (fake, url) = kube_fake::Fake::start(NS).await;
     let dir = std::env::temp_dir().join(format!("ruum-appenv-{run}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -528,7 +489,7 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
     cfg.record_key = Some(RecordKey::new(rand::random()));
     cfg.supervisor_image = format!("registry.test:5000/sup@sha256:{}", "5".repeat(64));
     cfg.network_encrypted = true;
-    cfg.supervisor_address = gateway;
+    cfg.supervisor_address = gateway.clone();
     cfg.supervisor_port = listener.local_addr().unwrap().port();
     let d = Arc::new(KubeDriver::new(cfg, Arc::new(NoEgress), new_usage()).unwrap());
 
@@ -611,6 +572,46 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
         std::fs::write(identity_dir.join("token"), bearer).unwrap();
 
         let app = &pod["spec"]["containers"][0];
+        // The supervisor waits until its pod's node answers nothing (card SBX-3). No policy agent runs
+        // here, so the "node" of this pod is an address of the network that nobody has: a container
+        // that keeps the network namespace, as a pod's first one does, points the default route there.
+        // Each pod has its own: gVisor takes the address out of the namespace it joins.
+        let (subnet, _) = gateway.rsplit_once('.').expect("an IPv4 gateway");
+        let node = format!("{subnet}.250");
+        let netns = format!("ruum-appenv-net-{}-{run}", environment.as_str());
+        let script = format!(
+            "arp -s {node} 02:00:00:00:00:fa && ip route replace default via {node} \
+         && echo routed && exec sleep 900"
+        );
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &netns,
+            "--label",
+            LABEL,
+            "--network",
+            &net,
+            "--cap-add",
+            "NET_ADMIN",
+            "--user",
+            "0",
+            "--entrypoint",
+            "sh",
+            &sdk,
+            "-c",
+            &script,
+        ])
+        .expect("the pod's network");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !docker(&["logs", &netns])
+            .unwrap_or_default()
+            .contains("routed")
+        {
+            assert!(Instant::now() < deadline, "the pod's network has no route");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
         let name = format!("ruum-appenv-{}-{run}", environment.as_str());
         let pod_net = format!("container:{netns}");
         let mut args: Vec<String> = ["run", "-d", "--name", &name, "--label", LABEL]
@@ -659,7 +660,12 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
         ])
         .is_err()
         {
-            assert!(Instant::now() < deadline, "not healthy: {}", logs());
+            assert!(
+                Instant::now() < deadline,
+                "{} is not healthy: {}",
+                environment.as_str(),
+                logs()
+            );
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert!(
@@ -674,10 +680,9 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
             "{}",
             logs()
         );
-        docker(&["rm", "-f", "-v", &name]).expect("remove");
+        docker(&["rm", "-f", "-v", &name, &netns]).expect("remove");
         d.stop(id.tenant, s.id).await.expect("stop");
     }
-    let _ = docker(&["rm", "-f", "-v", &netns]);
     let _ = docker(&["network", "rm", &net]);
     let _ = std::fs::remove_dir_all(&dir);
 }
