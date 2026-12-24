@@ -3472,6 +3472,39 @@ mod monitoring {
         assert_eq!(groups(&w, id.app).await.len(), 3);
     }
 
+    /// Kimi's re-check of TELE-KEEP: a request that is cancelled while its errors are routed (the gRPC
+    /// timeout) is charged, because it may have made issues already.
+    #[tokio::test]
+    async fn a_batch_cancelled_while_it_is_routed_is_charged() {
+        use crate::usage::{Charged, MemoryUsageSink, Meter};
+        use std::time::Duration;
+
+        let mut w = world().await;
+        let usage = Arc::new(MemoryUsageSink::default());
+        let keys = (*w.s.tenant_keys).clone();
+        w.s.telemetry = Arc::new(t::query::TelemetryService::memory(
+            keys,
+            usage.clone(),
+            None,
+        ));
+        let id = source(&w).await;
+        // The routing waits for the admission lock, which another app holds.
+        let store = w.s.issues.store();
+        store.configure_test_admission_pool(1, Duration::from_secs(60));
+        let lock = store.lock_error_groups(TenantId::new(), NodeId::new());
+        let _held = lock.await.unwrap();
+        let batch = Batch {
+            logs: vec![exception("cancelled")],
+            ..Default::default()
+        };
+        let sent = w.s.telemetry.ingest(&w.s, &id, batch);
+        let cut = tokio::time::timeout(Duration::from_millis(500), sent).await;
+        assert!(cut.is_err(), "the batch must still wait");
+        assert_eq!(w.s.telemetry.monitoring_admissions(), 1);
+        assert!(usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes) > 0);
+        assert_eq!(usage.events(), 1);
+    }
+
     /// Backlog T-202: a batch refused during monitoring preparation is not charged to
     /// `Meter::TelemetryBytes`.
     #[tokio::test]
