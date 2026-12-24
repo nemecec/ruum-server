@@ -629,8 +629,8 @@ describe('hidden characters, link durations and missing permissions (review U-2a
   })
 
   it('writes table names as in SQL, each part in quotes once (A2W)', () => {
-    expect(tableNames(['plants', 'extensions.t', 'a, b', 'My schema.t', '"a.b"', 'x."a""b"', 'Täht_1$'])).toBe(
-      'plants, extensions.t, "a, b", "My schema".t, "a.b", x."a""b", Täht_1$',
+    expect(tableNames(['plants', 'extensions.t', 'a, b', 'My schema.t', '"a.b"', 'x."a""b"', 'täht_1', 'Mixed', '1a', '$1'])).toBe(
+      'plants, extensions.t, "a, b", "My schema".t, "a.b", x."a""b", täht_1, "Mixed", "1a", "$1"',
     )
   })
 

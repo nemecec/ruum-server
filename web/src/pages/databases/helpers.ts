@@ -139,11 +139,11 @@ export function mainReason(a: Approval): string {
 
 /**
  * Table names as a list, written as in SQL, so `a, b` is one table. The server gives `schema.name`
- * and puts a part with a dot or a quote in it in quotes; here every other part that is not only
- * letters, digits, `_` and `$` gets them too.
+ * and puts a part with a dot or a quote in it in quotes; here every other part gets them too, but
+ * for small letters, digits and `_` that do not start with a digit.
  */
 export function tableNames(names: string[]): string {
-  const part = (p: string) => (p.startsWith('"') || /^[\p{L}\p{N}_$]+$/u.test(p) ? p : `"${p}"`)
+  const part = (p: string) => (p.startsWith('"') || /^(?!\p{N})(?!.*[A-Z])[\p{L}\p{N}_]+$/u.test(p) ? p : `"${p}"`)
   return names.map((n) => shownName((n.match(/"(?:[^"]|"")*"|[^."]+/g) ?? [n]).map(part).join('.'))).join(', ')
 }
 
