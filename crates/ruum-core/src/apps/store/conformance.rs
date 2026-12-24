@@ -1805,6 +1805,15 @@ pub(crate) async fn approvals_follow_their_rules(h: &dyn Harness) {
         .unwrap();
     assert!(!made);
     assert_eq!(again.id, r1.id);
+    // The counts say nothing about the publish: another count is the same request.
+    let mut counted = new_approval(n, p.id);
+    counted.changes["unconfirmed_telemetry_fields"] = serde_json::json!(3);
+    let (again, made) = s
+        .request_app_approval(&agent, counted, 3, now)
+        .await
+        .unwrap();
+    assert!(!made);
+    assert_eq!((again.id, &again.changes), (r1.id, &r1.changes));
     // Other changes make a new row, up to the limit.
     let mut other = new_approval(n, p.id);
     other.changes = serde_json::json!({ "roles_added": [] });
@@ -1873,6 +1882,8 @@ pub(crate) async fn approvals_follow_their_rules(h: &dyn Harness) {
     assert_eq!(w.value.comment.as_deref(), Some("fine"));
     assert_eq!(w.value.classes, decision(true).classes);
     assert_eq!((r1.trash_seq, w.value.trash_seq), (0, 7));
+    // The hash of the request is not the hash of the approval (card APPROVER); both are stored.
+    assert_ne!(w.value.bound_manifest_hash, r1.bound_manifest_hash);
     let decided_at = w.value.decided_at.unwrap();
     assert_eq!(w.value.expires_at, decided_at + time::Duration::minutes(15));
     assert_eq!(w.change.actor, c.actor);

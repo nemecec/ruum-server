@@ -314,10 +314,24 @@ pub struct FieldView {
     /// The effective class (the deny-list wins over the row).
     pub class: FieldClass,
     pub confirmed: bool,
+    /// The classes that [`TelemetryService::confirm_fields`] takes for this field.
+    pub confirmable_classes: &'static [FieldClass],
     pub suggested_class: Option<FieldClass>,
     pub suggestion_reason: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub first_seen_at: Option<OffsetDateTime>,
+}
+
+/// The classes that a person can confirm for a field: a metric label can only be `normal`, a name on
+/// the platform deny-list only `secret`; so a label on the deny-list takes none (it is always
+/// dropped).
+fn confirmable(field: &str, kind: FieldKind) -> &'static [FieldClass] {
+    match (kind == FieldKind::MetricLabel, denylist::is_denied(field)) {
+        (true, true) => &[],
+        (true, false) => &[FieldClass::Normal],
+        (false, true) => &[FieldClass::Secret],
+        (false, false) => &[FieldClass::Normal, FieldClass::Personal, FieldClass::Secret],
+    }
 }
 
 impl From<&FieldRow> for FieldView {
@@ -327,6 +341,7 @@ impl From<&FieldRow> for FieldView {
             kind: r.kind,
             class: r.effective_class(),
             confirmed: r.confirmed(),
+            confirmable_classes: confirmable(&r.field, r.kind),
             suggested_class: r.suggested_class,
             suggestion_reason: r.suggestion_reason.clone(),
             first_seen_at: r.first_seen_at,
@@ -1591,17 +1606,13 @@ impl TelemetryService {
                     &format!("/fields/{i}/class"),
                 )
             })?;
-            if kind == FieldKind::MetricLabel && class != FieldClass::Normal {
-                return Err(invalid(
-                    "a metric label can only be normal",
-                    &format!("/fields/{i}/class"),
-                ));
-            }
-            if denylist::is_denied(&it.field) && class != FieldClass::Secret {
-                return Err(invalid(
-                    "this name is on the platform deny-list and is always secret",
-                    &format!("/fields/{i}/class"),
-                ));
+            if !confirmable(&it.field, kind).contains(&class) {
+                let why = if kind == FieldKind::MetricLabel && class != FieldClass::Normal {
+                    "a metric label can only be normal"
+                } else {
+                    "this name is on the platform deny-list and is always secret"
+                };
+                return Err(invalid(why, &format!("/fields/{i}/class")));
             }
             if !seen.insert((it.field.clone(), kind)) {
                 return Err(invalid("a field is named twice", &format!("/fields/{i}")));
@@ -2078,6 +2089,18 @@ pub fn install_postgres(services: &mut crate::Services, pool: sqlx::PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the page offers (`TelemetryField.confirmable_classes`) and what a confirmation takes.
+    #[test]
+    fn a_label_is_normal_or_nothing_and_a_denied_name_is_secret() {
+        use FieldClass::{Normal, Personal, Secret};
+        for kind in [FieldKind::LogField, FieldKind::SpanAttribute] {
+            assert_eq!(confirmable("order_id", kind), [Normal, Personal, Secret]);
+            assert_eq!(confirmable("password", kind), [Secret]);
+        }
+        assert_eq!(confirmable("region", FieldKind::MetricLabel), [Normal]);
+        assert!(confirmable("password", FieldKind::MetricLabel).is_empty());
+    }
 
     #[test]
     fn the_step_fits_500_points() {

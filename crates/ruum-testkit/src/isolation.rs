@@ -1269,7 +1269,10 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
                         b.app, a.app_approval
                     ))
                     .tenant(b.id)
-                    .json(json!({ "decision": "approve" })),
+                    .json(json!({
+                        "decision": "approve",
+                        "review_rules": ruum_core::apps::approvals::REVIEW_RULES,
+                    })),
                     NotFound,
                 )
                 .unchanged(o, std_req("getAppApproval", a)),

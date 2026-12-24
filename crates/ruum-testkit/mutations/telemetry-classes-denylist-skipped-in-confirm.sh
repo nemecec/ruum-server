@@ -2,6 +2,6 @@
 # Security rule: a person cannot confirm a deny-listed name below secret (422 with the pointer).
 DESCRIPTION="confirm skips the deny-list"
 FILE="crates/ruum-core/src/telemetry/query.rs"
-PERL='s/if denylist::is_denied\(&it\.field\) && class != FieldClass::Secret \{/if false \&\& denylist::is_denied(\&it.field) \&\& class != FieldClass::Secret {/'
+PERL='s/\(kind == FieldKind::MetricLabel, denylist::is_denied\(field\)\)/(kind == FieldKind::MetricLabel, false \&\& denylist::is_denied(field))/'
 TESTS="-p ruum-testkit --test apps_telemetry"
 PLACEHOLDER=0

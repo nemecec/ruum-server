@@ -40,7 +40,8 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
         ? t('apps.error.secretMissingNamed', { name: e.details.secret })
         : t('apps.error.secretMissing')
     case 'approval_stale':
-      return t('apps.error.stale')
+      // This page is older than the server: it did not show all that the request names.
+      return t(e.details?.reason === 'review_rules' ? 'apps.error.reviewRules' : 'apps.error.stale')
   }
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')

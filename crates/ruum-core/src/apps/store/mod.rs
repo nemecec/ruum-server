@@ -627,6 +627,7 @@ pub struct ApprovalRow {
     pub status: String,
     pub changes: Value,
     pub bound_archive_hash: [u8; 32],
+    /// The hash of the request; a decision to approve changes it ([`crate::apps::approvals`]).
     pub bound_manifest_hash: [u8; 32],
     pub bound_bindings: Value,
     pub requested_by: Actor,

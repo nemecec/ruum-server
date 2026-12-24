@@ -23,6 +23,7 @@ import {
   Fact,
   Facts,
   Field,
+  hasHidden,
   List,
   ListEmpty,
   ListRow,
@@ -30,11 +31,13 @@ import {
   Loading,
   Note,
   Row,
+  shownName,
   Stack,
   Tabs,
   Text,
   TextInput,
   Toolbar,
+  UntrustedNote,
   useToast,
 } from '../../ui'
 import { t, tr } from '../../i18n'
@@ -47,12 +50,11 @@ import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote } from './AppError'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
-import { shownName } from '../databases/helpers'
 import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
-import { deploymentChanges } from './changes'
+import { changeTexts, deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
@@ -511,7 +513,8 @@ export function PublishDialog(props: {
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
   // The new live deployment is a new version of the app node: the next number.
   const next = Math.max(0, ...numbers.values()) + 1
-  const name = deploymentTitle(d, numbers)
+  const name = shownName(deploymentTitle(d, numbers))
+  const appName = shownName(app.node.name)
   // A preview binds masked branches: the summary compares them by their database (read first; the
   // button stays off until then).
   const branchIds = [...new Set(d.bindings.filter((b) => b.kind === 'database_branch').map((b) => b.target_node_id))]
@@ -521,6 +524,13 @@ export function PublishDialog(props: {
     [tenant.id, branchKey],
   )
   const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
+  const hidden = [
+    app.node.name,
+    d.label,
+    d.created_by.actor.display_name,
+    ...changeTexts(changes ?? []),
+    ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
+  ].some((x) => hasHidden(x, true))
   // Check whether any entered secrets declared by this deployment still have no value (P-132).
   const declaredSecretNames = (() => {
     const raw = (d.manifest as { secrets?: unknown } | null)?.secrets
@@ -609,12 +619,12 @@ export function PublishDialog(props: {
       ? t('apps.back.migration')
       : t('apps.back.text', { name, live: liveNumber ?? 0 })
     : liveNumber
-      ? t('apps.publish.text', { n: next, app: app.node.name, live: liveNumber })
+      ? t('apps.publish.text', { n: next, app: appName, live: liveNumber })
       : opensPublic
-        ? t('apps.publish.firstPublic', { n: next, app: app.node.name })
+        ? t('apps.publish.firstPublic', { n: next, app: appName })
         : isPublicAfter
-          ? t('apps.publish.firstOpen', { n: next, app: app.node.name })
-          : t('apps.publish.first', { n: next, app: app.node.name })
+          ? t('apps.publish.firstOpen', { n: next, app: appName })
+          : t('apps.publish.first', { n: next, app: appName })
 
   async function confirm() {
     setBusy(true)
@@ -649,7 +659,7 @@ export function PublishDialog(props: {
     props.onClose()
     props.onDone(res)
     toast(
-      back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }),
+      back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: appName, n: next }),
       back && live
         ? {
             undo: async () => {
@@ -666,15 +676,17 @@ export function PublishDialog(props: {
     // Escape and the close button do nothing while the request runs (design-system 4.12).
     <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
       <Stack gap={4}>
+        {hidden && <Note tone="warning">{t('apps.changes.hiddenChars')}</Note>}
+        {byAgent && <UntrustedNote>{t('apps.publish.agentPreviewMark')}</UntrustedNote>}
         <ChangeSummary d={d} changes={changes} />
         {missingSecrets.length > 0 && (
-          <Note tone="warning">{t('apps.approvals.secretsMissing', { names: missingSecrets.join(', ') })}</Note>
+          <Note tone="warning">{t('apps.approvals.secretsMissing', { names: missingSecrets.map(shownName).join(', ') })}</Note>
         )}
         {folderChanged && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {
-              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} />,
-              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} />,
+              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} explainHidden />,
+              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} explainHidden />,
             })}
           </Note>
         )}
@@ -712,7 +724,7 @@ export function PublishDialog(props: {
         {staysShared && (
           <Note tone="warning">
             <Stack gap={2}>
-              <Text>{t('apps.publish.publicNotYet', { app: app.node.name })}</Text>
+              <Text>{t('apps.publish.publicNotYet', { app: appName })}</Text>
               {notApproved ? (
                 <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
               ) : notAdmin ? (
@@ -774,7 +786,7 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
       >
         <Text>{t('apps.preview.make.text')}</Text>
         {/* Which folder it packs (card APP-2): after "Use another folder", the newest preview's. */}
-        {fromFolder && <Text>{tr('apps.preview.make.from', { folder: <SourceFolder tenantId={tenant.id} folderId={fromFolder} /> })}</Text>}
+        {fromFolder && <Text>{tr('apps.preview.make.from', { folder: <SourceFolder tenantId={tenant.id} folderId={fromFolder} explainHidden /> })}</Text>}
         <Field label={t('apps.preview.label')} hint={t('apps.preview.labelHint')}>
           <TextInput maxLength={200} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('apps.preview.labelPlaceholder')} />
         </Field>

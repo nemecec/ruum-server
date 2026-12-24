@@ -10,7 +10,7 @@
 //! canonical JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
 //! changes against the live deployment ([`AppService::requested`]). A second publish call of
 //! the same agent (and the same user it acts for) for the same deployment, while its request is
-//! pending and all of that still matches, returns that request; no second row is made. An app
+//! pending and all of that still matches (`changes` by [`CHANGE_KEYS`]), returns that request; no second row is made. An app
 //! has at most [`MAX_PENDING_PER_APP`] pending requests; past that the publish is `409
 //! conflict` (provisional W3B-D4).
 //!
@@ -35,6 +35,12 @@
 //! the row. A deny takes neither (`422`). The decision writes `app.approval_decided` (IDs, the
 //! decision and the count of confirmed telemetry fields) in the same transaction as the row.
 //!
+//! An approval names the version of the review rules that the page of the person knows
+//! (`review_rules`, [`REVIEW_RULES`]). A page that stayed open while Ruum was updated names an older
+//! one, or none: it did not show all that the request names, so it is `409 conflict`, hint
+//! `approval_stale`, before anything is written, and the request stays pending (independent Kimi
+//! review of card APPROVER). A deny needs no version.
+//!
 //! # The use (`publishAppDeployment` with `approval_id`)
 //!
 //! Only an agent's publish uses an approval; a person's publish ignores `approval_id` and runs
@@ -46,7 +52,8 @@
 //!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]),
 //!    and the app did not go to the trash since the decision ([`ApprovalRow::trash_seq`]);
 //! 3. what the request computes now is what the approval is bound to: the archive hash, the
-//!    manifest hash, the binding targets and `changes` ([`check_bound`]);
+//!    manifest hash as the decision left it ([`decided_hash`]), the binding targets and `changes`
+//!    ([`check_bound`]);
 //! 4. the store takes the approval (`used`, with `used_at`) in one statement that checks 2
 //!    again, so of two publishes with one approval exactly one gets it;
 //! 5. the release runs as the person's publish does ([`AppService::go_live`]), with the agent as
@@ -164,6 +171,7 @@ pub(crate) fn decided(
     let at = micros(at);
     if d.approve {
         a.status = "approved".into();
+        a.bound_manifest_hash = decided_hash(&a.bound_manifest_hash);
         a.expires_at = at + time::Duration::minutes(USE_WITHIN_MINUTES);
         a.telemetry_fields = d.telemetry_fields.clone();
         a.classes = d.classes.clone();
@@ -238,6 +246,20 @@ fn stale(message: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::Conflict, message).with_hint("approval_stale"))
 }
 
+/// `409` for an approval from a page that does not know the review rules of this server: the person
+/// did not see all that the request names. `details.reason` tells the page to ask for a reload.
+fn old_review_page() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this page does not show all that the request names, because Ruum was updated; reload \
+             the page and review the request again",
+        )
+        .with_hint("approval_stale")
+        .with_details(json!({ "reason": "review_rules" })),
+    )
+}
+
 /// The answer for an approval that is missing, or of another app, deployment, tenant or agent:
 /// one message, so an agent learns nothing of requests it did not make.
 fn unusable() -> Error {
@@ -288,7 +310,12 @@ pub struct Requested {
 /// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
 /// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
 /// it by the old rules (Kimi r23). The agent asks again.
-const BOUND_VERSION: &[u8] = b"ruum approval 2\n";
+const BOUND_VERSION: &[u8] = b"ruum approval 3\n";
+
+/// The number of [`BOUND_VERSION`], as a page names it with an approval (`review_rules`): the version
+/// that its code was written for, never a number that it read from the server. The web page has it as
+/// `REVIEW_RULES` in `web/src/pages/apps/changes.ts`; a test compares the three.
+pub const REVIEW_RULES: u32 = 3;
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
@@ -296,6 +323,18 @@ fn manifest_hash(manifest: &Value) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(BOUND_VERSION);
     h.update(&super::deployments::canonical(manifest));
+    *h.finalize().as_bytes()
+}
+
+/// What a decision to approve makes of the hash of the request (`bound_manifest_hash`), and what a
+/// use expects: so an approval works only when the server that made the request, the one that took
+/// the decision and the one that publishes know the same [`BOUND_VERSION`]. During a rollout an older
+/// server can decide a new request without showing all that it names; it leaves the hash as it was,
+/// and the use refuses it (Kimi, card APPROVER, 1).
+fn decided_hash(requested: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ruum approved\n");
+    h.update(requested);
     *h.finalize().as_bytes()
 }
 
@@ -315,6 +354,12 @@ const CHANGE_KEYS: &[&str] = &[
     // lose a job or an address between the decision and the use. As above for an older request.
     "egress",
     "jobs_changed",
+    // The APIs that the app offers and the secrets that it asks for (card APPROVER): the live
+    // version can close or narrow an API, or drop a secret, between the decision and the use. As
+    // above for an older request.
+    "apis_changed",
+    "secrets_added",
+    "secrets_removed",
     "secrets_missing",
     "migrations",
     "planned_columns",
@@ -324,7 +369,9 @@ const CHANGE_KEYS: &[&str] = &[
     "force_across",
 ];
 
-fn same_changes(a: &Value, b: &Value) -> bool {
+/// Both `changes` name the same publish (also for a repeated request, in both stores: a log field
+/// that comes in between two calls makes no second request).
+pub(crate) fn same_changes(a: &Value, b: &Value) -> bool {
     CHANGE_KEYS.iter().all(|k| a.get(k) == b.get(k))
 }
 
@@ -414,6 +461,52 @@ fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
+/// The offered APIs of `app.yaml` that the publish adds, changes or removes, by name, before and
+/// after (`null`: not there), with every term that the platform enforces (card APPROVER), read by
+/// the parser that the gateways use ([`super::apis::manifest_apis`]). The audience counts only for
+/// an `external` API.
+fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    use std::collections::BTreeSet;
+    let apis = |m: Option<&Value>| -> BTreeMap<String, Value> {
+        m.map(super::apis::manifest_apis)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| {
+                let audience: BTreeSet<&String> = a
+                    .audience
+                    .iter()
+                    .filter(|_| a.visibility == "external")
+                    .collect();
+                let terms = json!({
+                    "visibility": a.visibility,
+                    "protocol": a.protocol,
+                    "audience": audience,
+                    "scopes": a.scopes.iter().collect::<BTreeSet<_>>(),
+                    "preview_scopes": a.preview_scopes.iter().collect::<BTreeSet<_>>(),
+                    "granted_by": a.granted_by,
+                });
+                (a.name, terms)
+            })
+            .collect()
+    };
+    let (was, now) = (apis(live), apis(Some(new)));
+    let names: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| was.get(*n) != now.get(*n))
+        .map(|n| json!({ "api": n, "from": was.get(n), "to": now.get(n) }))
+        .collect()
+}
+
+/// The secret names that a manifest declares (the list form and the object form), sorted.
+fn secret_names(m: Option<&Value>) -> std::collections::BTreeSet<String> {
+    m.map(super::secrets::declared)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.name)
+        .collect()
+}
+
 /// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
 fn changed_pair(from: Option<&Value>, to: Option<&Value>) -> Value {
     match (from, to) {
@@ -469,23 +562,26 @@ pub fn check_use(
 pub fn check_bound(a: &ApprovalRow, archive_hash: &[u8; 32], now: &Requested) -> Result<()> {
     if a.bound_archive_hash != *archive_hash {
         return Err(stale(
-            "the deployment's archive is not the one the person approved",
+            "the deployment's archive is not the one the person approved; publish without \
+             approval_id to ask again",
         ));
     }
-    if a.bound_manifest_hash != now.manifest_hash {
+    if a.bound_manifest_hash != decided_hash(&now.manifest_hash) {
         return Err(stale(
-            "the deployment's app.yaml is not the one the person approved",
+            "the deployment's app.yaml is not the one the person approved, or Ruum was updated \
+             since the request; publish without approval_id to ask again",
         ));
     }
     if a.bound_bindings != now.bound_bindings {
         return Err(stale(
-            "the bindings resolve to other targets than the person approved",
+            "the bindings resolve to other targets than the person approved; publish without \
+             approval_id to ask again",
         ));
     }
     if !same_changes(&a.changes, &now.changes) {
         return Err(stale(
             "the publish would change other things than the person approved (the live \
-             deployment changed since the request)",
+             deployment changed since the request); publish without approval_id to ask again",
         ));
     }
     Ok(())
@@ -560,6 +656,9 @@ pub struct DecideAppApproval {
     pub telemetry_fields: Option<Vec<TelemetryFieldItem>>,
     #[serde(default)]
     pub classes: Option<Vec<ClassItem>>,
+    /// The review rules that the page knows ([`REVIEW_RULES`]); an approval needs them.
+    #[serde(default)]
+    pub review_rules: Option<u32>,
 }
 
 /// A migration that an approved publish runs (card W-3a-m).
@@ -850,7 +949,8 @@ impl AppService {
         let (new_side, old_side) = binding_sides(planned, &live_rows);
         if bound_of(&new_side, &old_side) != *approved.bound_bindings {
             return Err(stale(
-                "the bindings resolve to other targets than the person approved",
+                "the bindings resolve to other targets than the person approved; publish without \
+                 approval_id to ask again",
             ));
         }
         Ok(())
@@ -960,8 +1060,17 @@ impl AppService {
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
-        // `secrets_missing` waits for card W-4; `unconfirmed_telemetry_fields` stays 0 until the
-        // request can read the app's field list in one store call (backlog W3B-1).
+        // `secrets_missing` stays empty: the publish checks the live secrets before it asks.
+        let unconfirmed_telemetry_fields = match self.privacy_suggestions() {
+            Some(p) => p.count_unconfirmed(tenant, app.node_id).await?,
+            None => 0,
+        };
+        let (new_secrets, old_secrets) = (
+            secret_names(Some(&manifest)),
+            secret_names(live_manifest.as_ref()),
+        );
+        let secrets_added: Vec<&String> = new_secrets.difference(&old_secrets).collect();
+        let secrets_removed: Vec<&String> = old_secrets.difference(&new_secrets).collect();
         let crossed = if release_kind(dep)? == ReleaseKind::Rollback && force {
             self.rollback_crossed_runs(tenant, app.node_id, dep).await?
         } else {
@@ -980,10 +1089,13 @@ impl AppService {
             "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
             "egress": egress_changed(&manifest, live_manifest.as_ref()),
             "jobs_changed": jobs_changed(&manifest, live_manifest.as_ref()),
+            "apis_changed": apis_changed(&manifest, live_manifest.as_ref()),
+            "secrets_added": secrets_added,
+            "secrets_removed": secrets_removed,
             "secrets_missing": [],
             "migrations": migrations_json,
             "planned_columns": planned_columns_json,
-            "unconfirmed_telemetry_fields": 0,
+            "unconfirmed_telemetry_fields": unconfirmed_telemetry_fields,
             "unconfirmed_columns": unconfirmed_columns,
         });
         if !crossed.is_empty() {
@@ -1172,7 +1284,7 @@ impl AppService {
     /// `decideAppApproval` (users only). See the module docs. The order: `403 user_required`,
     /// `404` (the app and the request), `422` (the body), `403` (the decider and `edit`), `422`
     /// (the classes against the request's planned columns), `403` (the databases), `409` (a
-    /// trashed app, a request that is not pending).
+    /// trashed app, a request that is not pending, an approval from an old page).
     pub async fn decide_approval(
         &self,
         s: &crate::Services,
@@ -1295,6 +1407,9 @@ impl AppService {
         let now = crate::now();
         if status_at(&a, now) != "pending" {
             return Err(not_pending());
+        }
+        if approve && req.review_rules != Some(REVIEW_RULES) {
+            return Err(old_review_page());
         }
         // The telemetry fields, as confirmAppTelemetryFields (manage, the same rules). A
         // refusal leaves the request pending.

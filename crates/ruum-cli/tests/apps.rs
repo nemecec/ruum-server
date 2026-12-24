@@ -317,6 +317,7 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
                     comment: Some("Looks good".into()),
                     telemetry_fields: None,
                     classes: None,
+                    review_rules: Some(ruum_core::apps::approvals::REVIEW_RULES),
                 },
                 "https://ruum.localhost",
             )

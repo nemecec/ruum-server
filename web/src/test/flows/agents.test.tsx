@@ -90,6 +90,15 @@ describe('agents', () => {
     expect(await screen.findByText('Claude Desktop is back at work.')).toBeInTheDocument()
   })
 
+  it('marks hidden characters in the name of an agent, also in its dialogs (S-106)', async () => {
+    db.agents.find((a) => a.id === ids.agentClaude)!.name = 'Claude\u202E Desktop'
+    const { user } = renderApp(`${personal}/agents/${ids.agentClaude}`)
+    expect(await screen.findByRole('heading', { level: 1, name: /Claude⟨U\+202E⟩ Desktop/ })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    await user.click(within(await dialog('Pause Claude⟨U+202E⟩ Desktop?')).getByRole('button', { name: 'Pause' }))
+    expect(await screen.findByText('Paused Claude⟨U+202E⟩ Desktop.')).toBeInTheDocument()
+  })
+
   it('undoes selected changes of an agent after a dry run', async () => {
     const seen = recordRequests()
     const { user } = renderApp(`${personal}/agents/${ids.agentClaude}`)

@@ -22,6 +22,8 @@ export function ClassChoice(props: {
   agent: string
   suggested: DataClass | null
   reason?: string | null
+  /** The classes to choose from (default: all). */
+  classes?: readonly DataClass[]
   value: DataClass
   disabled: boolean
   onChange: (v: DataClass) => void
@@ -35,7 +37,7 @@ export function ClassChoice(props: {
         </Text>
       )}
       <Row gap={4}>
-        {DATA_CLASSES.map((k) => (
+        {(props.classes ?? DATA_CLASSES).map((k) => (
           <Radio
             key={k}
             name={props.name}

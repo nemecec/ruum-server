@@ -32,6 +32,7 @@ import {
   Note,
   PageBody,
   SecretBox,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -166,7 +167,7 @@ export function AgentPage() {
     setError(undefined)
     try {
       await unwrap(client.POST('/v1/agents/{agent_id}/enable', { params: { path: { agent_id: a.id } } }))
-      toast(t('agent.resumed', { name: a.name }))
+      toast(t('agent.resumed', { name: shownName(a.name) }))
       agent.reload()
     } catch (e) {
       setError(e)
@@ -183,7 +184,7 @@ export function AgentPage() {
           <>
             <Toolbar>
               <h1>
-                <AgentName>{a.name}</AgentName>
+                <AgentName>{shownName(a.name)}</AgentName>
               </h1>
               {a.disabled_at ? (
                 <Button variant="primary" onClick={() => resume(a)}>
@@ -194,9 +195,11 @@ export function AgentPage() {
               )}
             </Toolbar>
             <Text tone="muted">
-              {names.person(a.owner_id)?.name ? t('agent.for', { name: a.name, person: names.person(a.owner_id)!.name }) : a.name}{' '}
+              {names.person(a.owner_id)?.name
+                ? t('agent.for', { name: shownName(a.name), person: shownName(names.person(a.owner_id)!.name) })
+                : shownName(a.name)}{' '}
               <Badge>{agentStatus(a)}</Badge>
-              {a.description ? ` ${a.description}` : ''}
+              {a.description ? ` ${shownName(a.description)}` : ''}
             </Text>
             {a.disabled_at && <Note>{t('agent.pausedNote')}</Note>}
             {justCreated && <Note>{t('agent.created')}</Note>}
@@ -208,13 +211,13 @@ export function AgentPage() {
             <ActivitySection agent={a} />
             {pausing && (
               <ConfirmDialog
-                title={t('agent.pause.title', { name: a.name })}
+                title={t('agent.pause.title', { name: shownName(a.name) })}
                 message={t('agent.pause.message')}
                 confirmLabel={t('agent.pause')}
                 onClose={() => setPausing(false)}
                 onConfirm={async () => {
                   await unwrap(client.POST('/v1/agents/{agent_id}/disable', { params: { path: { agent_id: a.id } } }))
-                  toast(t('agent.paused', { name: a.name }))
+                  toast(t('agent.paused', { name: shownName(a.name) }))
                   agent.reload()
                 }}
               />
@@ -351,7 +354,7 @@ function KeysSection({ agent }: { agent: Schemas['Agent'] }) {
         }}
       </Loaded>
       {creating && (
-        <Dialog title={t('agent.key.new.title', { name: agent.name })} open onClose={() => setCreating(false)}>
+        <Dialog title={t('agent.key.new.title', { name: shownName(agent.name) })} open onClose={() => setCreating(false)}>
           {secret ? (
             <Stack>
               <SecretBox label={t('agent.key')} secret={secret} note={t('agent.key.note')} />
@@ -496,7 +499,7 @@ function ActivitySection({ agent }: { agent: Schemas['Agent'] }) {
       <Loaded state={activity}>
         {({ items }) =>
           items.length === 0 ? (
-            <EmptyState title={t('activity.none.title', { name: agent.name })} text={t('activity.none.text')} />
+            <EmptyState title={t('activity.none.title', { name: shownName(agent.name) })} text={t('activity.none.text')} />
           ) : (
             <Stack gap={4}>
               <Text tone="muted" size="sm">
@@ -549,7 +552,7 @@ function ActivitySection({ agent }: { agent: Schemas['Agent'] }) {
       <LoadMore state={activity} />
       {report && (
         <ConfirmDialog
-          title={n ? t('undo.confirm.title', { n, name: agent.name }) : t('undo.nothing')}
+          title={n ? t('undo.confirm.title', { n, name: shownName(agent.name) }) : t('undo.nothing')}
           confirmLabel={n ? t('undo.confirm', { n }) : t('ui.close')}
           danger={n > 0}
           onClose={() => setReport(null)}

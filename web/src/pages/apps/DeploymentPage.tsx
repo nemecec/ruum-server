@@ -23,12 +23,14 @@ import {
   ErrorNote,
   Fact,
   Facts,
+  hasHidden,
   List,
   ListEmpty,
   ListRow,
   Loaded,
   Note,
   Row,
+  shownName,
   Skeleton,
   Stack,
   Step,
@@ -439,14 +441,23 @@ function useHasAgent(): boolean {
  * ("/Garden site"), with a link to it in Files. While it loads, or when the person cannot see
  * it, the fact says only that it is a folder.
  */
-export function SourceFolder({ tenantId, folderId, files }: { tenantId: string; folderId: string; files?: number }) {
+export function SourceFolder(props: {
+  tenantId: string
+  folderId: string
+  files?: number
+  /** Also says what the markers of hidden characters are (the publish dialogs). */
+  explainHidden?: boolean
+}) {
+  const { tenantId, folderId, files } = props
   const chain = useApi(() => folderChain(folderId), [folderId])
   const count = files ? t('apps.fact.files', { n: files }) : null
   if (!chain.data) return <>{files ? t('apps.fact.code.folderFiles', { n: files }) : t('apps.fact.code.folder')}</>
-  const path = '/' + chain.data.filter((n) => n.parent_id).map((n) => n.name).join('/')
+  const folders = chain.data.filter((n) => n.parent_id).map((n) => n.name)
+  const path = '/' + folders.map(shownName).join('/')
   return (
     <>
       <Link to={tenantPath(tenantId, 'files', folderId)}>{path}</Link>
+      {props.explainHidden && folders.some((name) => hasHidden(name, true)) && <> ({t('apps.changes.hiddenChars')})</>}
       {count && (
         <>
           {', '}
