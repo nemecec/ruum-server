@@ -2010,8 +2010,8 @@ fn is_grammar(ts: &[T], i: usize) -> bool {
 }
 
 /// Whether the place of the name at `i` shows that it is no column: two names in a row (`timestamp
-/// with time zone '...'`, `is json object`), a name after a literal (`interval '1' year`), the
-/// name of an argument (`days => 1`). Only for a bare name outside a subquery: there a clause can
+/// with time zone '...'`, `is json object`), a name after a value (`interval '1' year`), a reserved
+/// word (`between asymmetric -1 and 3`), the name of an argument (`days => 1`). Only for a bare name outside a subquery: there a clause can
 /// follow a column (`t.id limit 1`).
 fn is_phrase(ts: &[T], i: usize) -> bool {
     let word = |t: &T| t.kw().is_some_and(|k| CONDITION_WORDS.contains(&k));
@@ -2025,15 +2025,28 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
     let before = |n: usize| i.checked_sub(n).map(|p| &ts[p]);
     let after = |n: usize, k: &str| before(n).is_some_and(|t| t.is_kw(k));
     let is = |k: &str| ts[i].is_kw(k);
-    other_name(before(1))
+    // A name after a value is an operator or a part of a call (`('a') glob x`, `null value 1`).
+    let value = |t: &T| {
+        matches!(t, T::Lit | T::RParen)
+            || t.kw().is_some_and(|k| {
+                ["END", "FALSE", "NULL", "TRUE", "UNKNOWN", "USER"].contains(&k)
+                    || k.starts_with("CURRENT_")
+                    || k.starts_with("LOCALTIME")
+                    || k.ends_with("_USER")
+            })
+    };
+    // Words that are often the name of a column.
+    let common = ["EXCLUDE", "FIRST", "GROUPS", "KEY", "LAST", "LOCKED"];
+    let reserved = |k: &str| RESERVED.contains(&k) && !common.contains(&k);
+    ts[i].kw().is_some_and(reserved)
+        || other_name(before(1))
         || other_name(ts.get(i + 1))
-        || matches!(before(1), Some(T::Lit))
+        || before(1).is_some_and(value)
         || ts.get(i + 1) == Some(&T::Arg)
         || after(1, "INTERVAL")
         || after(1, "IS")
         || (after(1, "NOT") && after(2, "IS"))
         || (after(1, "TO") && !after(2, "SIMILAR"))
-        || (after(2, "TRIM") && (is("BOTH") || is("LEADING") || is("TRAILING")))
         || ["NFC", "NFD", "NFKC", "NFKD"].iter().any(|k| is(k))
 }
 
@@ -2698,6 +2711,10 @@ mod tests {
             "days",
             "odd",
             "both",
+            "asymmetric",
+            "glob",
+            "value",
+            "key",
         ] {
             odd.add("odd", c, DataClass::Normal);
         }
@@ -2726,6 +2743,11 @@ mod tests {
             "make_interval(days => 1) is not null",
             "trim(both from ' a ') = 'a'",
             "1 in odd",
+            "2 between asymmetric (1) and (3)",
+            "2 between asymmetric -1 and 3",
+            "('a') glob cast('a' as text)",
+            "null glob cast('a' as text) is null",
+            "json_object(('a') value -1) is not null",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
@@ -2745,6 +2767,9 @@ mod tests {
             "year is distinct from 1",
             "\"C\" similar to 'a'",
             "days at time zone 'utc' is null",
+            "key = 'a'",
+            "lower(value) = 'a'",
+            "not days is null",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
