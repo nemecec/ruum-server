@@ -204,12 +204,32 @@ pub fn quota_exceeded(needed: u64) -> Error {
     )
 }
 
+/// `409 conflict`: the static site files of a version are gone, so a rollback cannot restore it
+/// (card IMAGE-LIFE, backlog W2S-4).
+pub(crate) fn version_files_gone(deployment: Uuid) -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the static files of this version are no longer available, so you cannot roll back to it",
+        )
+        .with_hint("choose a newer version or deploy a new preview")
+        .with_details(serde_json::json!({
+            "reason": "version_files_gone",
+            "deployment_id": deployment,
+        })),
+    )
+}
+
 /// What the garbage collection does with the index of one deployment
 /// ([`StaticSites::collect`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexFate {
     /// The deployment may still be served or deployed again: its files stay.
     Keep,
+    /// An old published release beyond the retention window while `RUUM_APP_VERSION_RECLAIM`
+    /// is off (card IMAGE-LIFE, backlog W2S-4): keep the index and its files, but count what
+    /// would be deleted if reclamation were enabled.
+    KeepWouldDelete,
     /// The deployment ended for good (or its app was purged): the index goes now.
     Delete,
     /// No row names the deployment: a release whose row is not written yet, or what is left of
@@ -229,6 +249,14 @@ pub struct SiteGcReport {
     /// Tenants whose file sweep waited for a deployment that may still write its site (see
     /// [`StaticSites::collect`]).
     pub file_sweeps_skipped: u64,
+    /// Old published release indexes beyond the retention window that would be deleted if
+    /// `RUUM_APP_VERSION_RECLAIM` were enabled (card IMAGE-LIFE, backlog W2S-4).
+    pub would_reclaim_releases: u64,
+    /// File objects referenced only by those old releases (and older than the grace cutoff)
+    /// that would be deleted if `RUUM_APP_VERSION_RECLAIM` were enabled.
+    pub would_delete_release_files: u64,
+    /// Bytes of those old release indexes and exclusive files that would be freed.
+    pub would_free_release_bytes: u64,
 }
 
 impl std::ops::AddAssign for SiteGcReport {
@@ -239,6 +267,9 @@ impl std::ops::AddAssign for SiteGcReport {
         self.indexes_kept += o.indexes_kept;
         self.files_kept += o.files_kept;
         self.file_sweeps_skipped += o.file_sweeps_skipped;
+        self.would_reclaim_releases += o.would_reclaim_releases;
+        self.would_delete_release_files += o.would_delete_release_files;
+        self.would_free_release_bytes += o.would_free_release_bytes;
     }
 }
 
@@ -523,6 +554,9 @@ pub struct LegacyReport {
     pub files_copied: u64,
     /// Objects deleted from the blob bucket.
     pub deleted: u64,
+    /// Legacy objects in the blob bucket that have matching copies in the static bucket and
+    /// would be deleted if `RUUM_STATIC_DELETE_LEGACY` were enabled (backlog I6-3D-3).
+    pub would_delete: u64,
     /// Indexes left in the blob bucket: unreadable, or a file they name is missing.
     pub skipped: u64,
 }
@@ -532,6 +566,7 @@ impl std::ops::AddAssign for LegacyReport {
         self.indexes += o.indexes;
         self.files_copied += o.files_copied;
         self.deleted += o.deleted;
+        self.would_delete += o.would_delete;
         self.skipped += o.skipped;
     }
 }
@@ -795,6 +830,8 @@ impl StaticSites {
         let cutoff_ms = cutoff.unix_timestamp_nanos() / 1_000_000;
         let mut report = SiteGcReport::default();
         let mut marked = std::collections::HashSet::new();
+        let mut strictly_kept = std::collections::HashSet::new();
+        let mut would_delete_files = std::collections::HashSet::new();
         // The indexes: mark or delete. Only their names and sizes are held.
         let mut indexes = Vec::new();
         let mut list = self.store.list(Some(&sites_prefix(tenant)));
@@ -815,8 +852,9 @@ impl StaticSites {
             .iter()
             .any(|d| !indexes.iter().any(|(id, _)| id == d));
         for (id, meta) in indexes {
-            let delete = match fate(id) {
-                IndexFate::Keep => false,
+            let row_fate = fate(id);
+            let delete = match row_fate {
+                IndexFate::Keep | IndexFate::KeepWouldDelete => false,
                 IndexFate::Delete => true,
                 IndexFate::DeleteIfOld => older(&meta, cutoff_ms),
             };
@@ -826,10 +864,22 @@ impl StaticSites {
                 report.bytes_freed = report.bytes_freed.saturating_add(meta.size);
                 continue;
             }
+            let would_reclaim = row_fate == IndexFate::KeepWouldDelete;
+            if would_reclaim {
+                report.would_reclaim_releases += 1;
+                report.would_free_release_bytes =
+                    report.would_free_release_bytes.saturating_add(meta.size);
+            }
             // Deleted since the listing (the sweeper): nothing to mark.
             if let Some(index) = self.read_index(tenant, id).await? {
                 for e in index.files.values() {
-                    marked.insert(e.content_hash()?);
+                    let h = e.content_hash()?;
+                    marked.insert(h);
+                    if would_reclaim {
+                        would_delete_files.insert(h);
+                    } else {
+                        strictly_kept.insert(h);
+                    }
                 }
             }
             report.indexes_kept += 1;
@@ -852,6 +902,14 @@ impl StaticSites {
             };
             if marked.contains(&hash) || !older(&meta, cutoff_ms) {
                 report.files_kept += 1;
+                if older(&meta, cutoff_ms)
+                    && would_delete_files.contains(&hash)
+                    && !strictly_kept.contains(&hash)
+                {
+                    report.would_delete_release_files += 1;
+                    report.would_free_release_bytes =
+                        report.would_free_release_bytes.saturating_add(meta.size);
+                }
                 continue;
             }
             match self.store.delete(&meta.location).await {
@@ -862,6 +920,43 @@ impl StaticSites {
             report.bytes_freed = report.bytes_freed.saturating_add(meta.size);
         }
         Ok(report)
+    }
+
+    /// Checks that the site index and every file object of `deployment` exist in object
+    /// storage (static or legacy bucket); otherwise refuses with [`version_files_gone`] before
+    /// a rollback changes anything (card IMAGE-LIFE, backlog W2S-4).
+    pub async fn check_site_present(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
+        let (index, legacy) = match self.read_index(tenant, deployment).await? {
+            Some(i) => (i, None),
+            None => {
+                let found = match &self.legacy {
+                    Some(legacy) => read_index_in(legacy, tenant, deployment)
+                        .await?
+                        .map(|i| (i, legacy.clone())),
+                    None => None,
+                };
+                let (i, legacy) = found.ok_or_else(|| version_files_gone(deployment))?;
+                (i, Some(legacy))
+            }
+        };
+        let hashes = index
+            .files
+            .values()
+            .map(IndexEntry::content_hash)
+            .collect::<Result<std::collections::HashSet<Hash>>>()?;
+        let store = legacy.unwrap_or_else(|| self.store.clone());
+        let heads: Vec<_> = hashes
+            .iter()
+            .map(|hash| object_size(store.clone(), file_key(tenant, hash)))
+            .collect();
+        let found: Vec<Option<u64>> = futures::stream::iter(heads)
+            .buffer_unordered(OBJECT_CONCURRENCY)
+            .try_collect()
+            .await?;
+        if found.iter().any(Option::is_none) {
+            return Err(version_files_gone(deployment));
+        }
+        Ok(())
     }
 
     /// Writes the index of `to` with the files of the index of `from` (a publish or a rollback
@@ -892,9 +987,7 @@ impl StaticSites {
                         .map(|i| (i, legacy.clone())),
                     None => None,
                 };
-                let (i, legacy) = found.ok_or_else(|| {
-                    Error::Internal(format!("deployment {from} has no site index"))
-                })?;
+                let (i, legacy) = found.ok_or_else(|| version_files_gone(from))?;
                 (i, Some(legacy))
             }
         };
@@ -924,9 +1017,7 @@ impl StaticSites {
                     .await?
                     .is_none()
                 {
-                    return Err(Error::Internal(format!(
-                        "a file of the site of deployment {from} is missing"
-                    )));
+                    return Err(version_files_gone(from));
                 }
             }
         }
@@ -940,9 +1031,7 @@ impl StaticSites {
             .try_collect()
             .await?;
         if found.iter().any(Option::is_none) {
-            return Err(Error::Internal(format!(
-                "a file of the site of deployment {from} is missing"
-            )));
+            return Err(version_files_gone(from));
         }
         self.store
             .put(&index_key(tenant, to), PutPayload::from_bytes(body))
@@ -1244,6 +1333,13 @@ impl StaticSites {
             }
         }
         if !delete {
+            report.would_delete = report.would_delete.saturating_add(moved.len() as u64);
+            for meta in files {
+                if object_size(self.store.clone(), meta.location.clone()).await? == Some(meta.size)
+                {
+                    report.would_delete += 1;
+                }
+            }
             return Ok(report);
         }
         for key in moved {

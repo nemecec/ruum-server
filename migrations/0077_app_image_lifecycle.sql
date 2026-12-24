@@ -1,0 +1,61 @@
+-- App version lifecycle, sweep leases and durable purge tombstones (card IMAGE-LIFE;
+-- decision 0011-2; backlogs T-304, W2S-4 of 2026-11-13, T-303, T-311, T-301).
+--
+-- Expand only (design 12.7, decision 42): two new nullable columns on `app_deployments` and
+-- two new tables. The previous release does not read or write them; its inserts leave the new
+-- columns null, and a rollback to the previous release ignores them.
+--
+-- 1. `app_deployments.artifacts_reclaimed_at`:
+--    Set BEFORE the sweep deletes an old release's registry image or static site index/files.
+--    A rollback to a deployment with this column set refuses immediately before changing
+--    anything (`409 conflict`, reason `version_reclaimed`), and `image_heal` never rebuilds it.
+--    Because the column is committed before any delete, a crash in the middle of a sweep never
+--    leaves a version that looks usable while its image or files are gone.
+--
+-- 2. `app_deployments.image_delete_failed_at`:
+--    Set when a sweep's manifest delete for this deployment's image failed (backlog T-311).
+--    Later sweeps try never-failed candidates first, so a new deletable image is tried in one
+--    run instead of waiting behind permanently refused digests.
+--
+-- 3. `app_sweep_leases`:
+--    Platform-wide lease so two server replicas never run the periodic image sweep or static
+--    site garbage collection twice (backlog T-303). One row per sweep kind (`image_gc`,
+--    `static_gc`), with `claimed_until` (crash takeover) and `next_run_at` (cooldown between
+--    completed runs). Platform-wide (no `tenant_id`, as `authz_schema_version`); system-only
+--    row-level security.
+--
+-- 4. `app_image_purge_tombstones`:
+--    Durable evidence that an app was purged (backlog T-301, the erasure half). Written in
+--    `remove_app` when an app is purged, so the periodic image sweep can distinguish a late
+--    push to a purged app's repository from a wrong or restored database. Tenant-scoped with
+--    forced row-level security.
+
+alter table app_deployments add column artifacts_reclaimed_at timestamptz;
+alter table app_deployments add column image_delete_failed_at timestamptz;
+
+create table app_sweep_leases (
+    kind            text primary key check (kind in ('image_gc', 'static_gc')),
+    holder          uuid not null,
+    claimed_until   timestamptz not null,
+    next_run_at     timestamptz not null,
+    updated_at      timestamptz not null default now()
+);
+
+alter table app_sweep_leases enable row level security;
+alter table app_sweep_leases force row level security;
+create policy system_only on app_sweep_leases
+    using (ruum_is_system())
+    with check (ruum_is_system());
+
+create table app_image_purge_tombstones (
+    tenant_id       uuid not null references tenants (id) on delete cascade,
+    app_node_id     uuid not null,
+    purged_at       timestamptz not null default now(),
+    primary key (tenant_id, app_node_id)
+);
+
+alter table app_image_purge_tombstones enable row level security;
+alter table app_image_purge_tombstones force row level security;
+create policy tenant_isolation on app_image_purge_tombstones
+    using (tenant_id = ruum_current_tenant() or ruum_is_system())
+    with check (tenant_id = ruum_current_tenant() or ruum_is_system());

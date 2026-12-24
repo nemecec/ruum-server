@@ -26,6 +26,12 @@ struct Inner {
     images_swept: std::collections::HashSet<(TenantId, Uuid)>,
     /// When a sweep first saw a deployment not kept (`app_deployments.image_unkept_at`).
     images_unkept: HashMap<(TenantId, Uuid), OffsetDateTime>,
+    /// When a sweep failed to delete a deployment's image (`app_deployments.image_delete_failed_at`).
+    images_delete_failed: HashMap<(TenantId, Uuid), OffsetDateTime>,
+    /// Platform-wide sweep leases (`app_sweep_leases`, card IMAGE-LIFE).
+    sweep_leases: HashMap<SweepKind, MemSweepLease>,
+    /// Durable purge tombstones (`app_image_purge_tombstones`, backlog T-301).
+    purge_tombstones: HashMap<(TenantId, NodeId), OffsetDateTime>,
     /// The cursors of the purges of static sites (`app_purge_progress`).
     purge_cursors: HashMap<(TenantId, NodeId), Uuid>,
     /// The binding rows (card B-1), in ID order per tenant.
@@ -242,6 +248,50 @@ impl Inner {
             .map(|a| a.slug.clone())
             .filter(|s| s != app_slug)
     }
+}
+
+/// One platform-wide sweep lease (`app_sweep_leases`).
+#[derive(Clone, Copy)]
+struct MemSweepLease {
+    holder: Uuid,
+    claimed_until: std::time::Instant,
+    next_run_at: std::time::Instant,
+}
+
+/// The non-live published releases (`environment == Live && version_id.is_some() && state != Live`)
+/// of each app in `tenant` (or only `app` when `Some`) that fall within the last
+/// [`KEPT_RELEASES`] versions ordered by `(created_at DESC, id DESC)`, excluding rows already
+/// marked reclaimed.
+fn retained_previous_releases(
+    st: &Inner,
+    tenant: TenantId,
+    app: Option<NodeId>,
+) -> std::collections::HashSet<Uuid> {
+    let mut by_app: HashMap<NodeId, Vec<(OffsetDateTime, Uuid, bool)>> = HashMap::new();
+    for d in st.deployments.values() {
+        if d.tenant_id == tenant
+            && app.is_none_or(|a| d.app_node_id == a)
+            && d.environment == Environment::Live
+            && d.version_id.is_some()
+            && d.state != DeploymentState::Live
+        {
+            by_app.entry(d.app_node_id).or_default().push((
+                d.created_at,
+                d.id,
+                d.artifacts_reclaimed_at.is_some(),
+            ));
+        }
+    }
+    let mut kept = std::collections::HashSet::new();
+    for list in by_app.values_mut() {
+        list.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for (_, id, reclaimed) in list.iter().take(KEPT_RELEASES) {
+            if !reclaimed {
+                kept.insert(*id);
+            }
+        }
+    }
+    kept
 }
 
 /// One sandbox slot (the columns of `sandbox_slots`).
@@ -524,6 +574,7 @@ fn insert_row(
         published_at: release.then_some(now),
         expires_at: d.expires_at,
         image_digest: d.image_digest.clone(),
+        artifacts_reclaimed_at: None,
     })
 }
 
@@ -1081,7 +1132,10 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, _), r| !(*t == tenant && r.app_node_id == node));
         st.image_heals
             .retain(|(t, _), (h, _)| !(*t == tenant && h.app_node_id == node));
-        st.apps.remove(&(tenant, node));
+        let existed = st.apps.remove(&(tenant, node)).is_some();
+        if existed {
+            st.purge_tombstones.insert((tenant, node), crate::now());
+        }
         if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
             hook(tenant, node, None);
         }
@@ -2260,28 +2314,43 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {
-        let rows: Vec<StaticDeployment> = self
-            .st()
-            .deployments
-            .values()
-            .filter(|d| d.tenant_id == tenant)
-            .map(|d| StaticDeployment {
-                id: d.id,
-                app_node_id: d.app_node_id,
-                reachable: d.environment == Environment::Live
-                    || matches!(
-                        d.state,
-                        DeploymentState::Pending
-                            | DeploymentState::Running
-                            | DeploymentState::Ready
-                    ),
-                in_flight_since: matches!(
-                    d.state,
-                    DeploymentState::Pending | DeploymentState::Running
-                )
-                .then_some(d.created_at),
-            })
-            .collect();
+        let rows: Vec<StaticDeployment> = {
+            let st = self.st();
+            let retained = retained_previous_releases(&st, tenant, None);
+            st.deployments
+                .values()
+                .filter(|d| d.tenant_id == tenant)
+                .map(|d| {
+                    let reachable = d.state == DeploymentState::Live
+                        || matches!(
+                            d.state,
+                            DeploymentState::Pending | DeploymentState::Running
+                        )
+                        || (d.environment == Environment::Preview
+                            && d.state == DeploymentState::Ready)
+                        || retained.contains(&d.id);
+                    let release = d.environment == Environment::Live && d.version_id.is_some();
+                    let is_node22 = d.image_digest.is_some()
+                        || d.manifest
+                            .as_ref()
+                            .and_then(|m| m.get("runtime"))
+                            .and_then(|v| v.as_str())
+                            == Some("node22");
+                    StaticDeployment {
+                        id: d.id,
+                        app_node_id: d.app_node_id,
+                        reachable,
+                        old_release: release && !reachable && !is_node22,
+                        reclaimed: d.artifacts_reclaimed_at.is_some(),
+                        in_flight_since: matches!(
+                            d.state,
+                            DeploymentState::Pending | DeploymentState::Running
+                        )
+                        .then_some(d.created_at),
+                    }
+                })
+                .collect()
+        };
         self.read_rows(rows.len()).await;
         Ok(rows)
     }
@@ -2289,15 +2358,17 @@ impl AppStore for MemoryAppStore {
     async fn image_deployments(
         &self,
         tenant: TenantId,
+        app: Option<NodeId>,
         clock: ImageClock,
     ) -> Result<Vec<ImageDeployment>> {
         let now = std::time::Instant::now();
         let wall = crate::now();
         let rows: Vec<ImageDeployment> = {
             let st = self.st();
+            let retained = retained_previous_releases(&st, tenant, app);
             st.deployments
                 .values()
-                .filter(|d| d.tenant_id == tenant)
+                .filter(|d| d.tenant_id == tenant && app.is_none_or(|a| d.app_node_id == a))
                 .filter(|d| {
                     d.image_digest.is_some()
                         || d.manifest
@@ -2309,19 +2380,23 @@ impl AppStore for MemoryAppStore {
                         .sandbox_slots
                         .iter()
                         .any(|((t, id, _), slot)| *t == tenant && *id == d.id && slot.running(now));
-                    let keep = (d.environment == Environment::Live
-                        && (d.version_id.is_some()
-                            || matches!(
-                                d.state,
-                                DeploymentState::Pending | DeploymentState::Running
-                            )))
+                    let healing_now = st.image_heals.values().any(|(h, until)| {
+                        h.tenant_id == tenant
+                            && h.deployment_id == d.id
+                            && h.state == HealState::Running
+                            && *until > wall
+                    });
+                    let release = d.environment == Environment::Live && d.version_id.is_some();
+                    let keep = d.state == DeploymentState::Live
                         || matches!(
                             d.state,
-                            DeploymentState::Pending
-                                | DeploymentState::Running
-                                | DeploymentState::Ready
+                            DeploymentState::Pending | DeploymentState::Running
                         )
-                        || running_slot;
+                        || (d.environment == Environment::Preview
+                            && d.state == DeploymentState::Ready)
+                        || retained.contains(&d.id)
+                        || running_slot
+                        || healing_now;
                     let unkept = st.images_unkept.get(&(tenant, d.id)).copied();
                     ImageDeployment {
                         id: d.id,
@@ -2335,8 +2410,11 @@ impl AppStore for MemoryAppStore {
                             d.state,
                             DeploymentState::Pending | DeploymentState::Running
                         ) && d.created_at > wall - clock.drain,
-                        release: d.environment == Environment::Live && d.version_id.is_some(),
+                        release,
                         live: d.state == DeploymentState::Live,
+                        old_release: release && !keep,
+                        reclaimed: d.artifacts_reclaimed_at.is_some(),
+                        delete_failed: st.images_delete_failed.contains_key(&(tenant, d.id)),
                         created_at: d.created_at,
                     }
                 })
@@ -2370,6 +2448,111 @@ impl AppStore for MemoryAppStore {
                 st.images_unkept.remove(&(tenant, *id));
             }
         }
+        Ok(())
+    }
+
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<u64> {
+        let now = crate::now();
+        let mut st = self.st();
+        let mut count = 0u64;
+        for id in ids {
+            if let Some(d) = st.deployments.get_mut(&(tenant, *id))
+                && d.environment == Environment::Live
+                && d.version_id.is_some()
+                && d.state != DeploymentState::Live
+                && d.artifacts_reclaimed_at.is_none()
+            {
+                d.artifacts_reclaimed_at = Some(now);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {
+        let now = crate::now();
+        let mut st = self.st();
+        for id in ids {
+            if st.deployments.contains_key(&(tenant, *id)) {
+                st.images_delete_failed.insert((tenant, *id), now);
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if let Some(cur) = st.sweep_leases.get(&kind)
+            && (cur.claimed_until > now || cur.next_run_at > now)
+        {
+            return Ok(false);
+        }
+        st.sweep_leases.insert(
+            kind,
+            MemSweepLease {
+                holder,
+                claimed_until: now + lease,
+                next_run_at: now + lease,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn renew_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        let Some(cur) = st.sweep_leases.get_mut(&kind) else {
+            return Ok(false);
+        };
+        if cur.holder != holder || cur.claimed_until <= now {
+            return Ok(false);
+        }
+        let until = now + lease;
+        cur.claimed_until = until;
+        if cur.next_run_at < until {
+            cur.next_run_at = until;
+        }
+        Ok(true)
+    }
+
+    async fn finish_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        cooldown: std::time::Duration,
+    ) -> Result<()> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if let Some(cur) = st.sweep_leases.get_mut(&kind)
+            && cur.holder == holder
+        {
+            cur.claimed_until = now;
+            cur.next_run_at = now + cooldown;
+        }
+        Ok(())
+    }
+
+    async fn purge_tombstone(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<OffsetDateTime>> {
+        Ok(self.st().purge_tombstones.get(&(tenant, app)).copied())
+    }
+
+    async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.st().purge_tombstones.remove(&(tenant, app));
         Ok(())
     }
 
@@ -3092,6 +3275,7 @@ impl AppStore for MemoryAppStore {
         let names = st.deployments.get(&(tenant, deployment)).is_some_and(|d| {
             d.app_node_id == app
                 && d.version_id.is_some()
+                && d.artifacts_reclaimed_at.is_none()
                 && d.image_digest.as_deref() == Some(old_digest)
         });
         if !names {
