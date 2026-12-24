@@ -170,6 +170,29 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
     })
 }
 
+/// The start of a query that names the releases that stay ([`KEPT_RELEASES`]) `retained`: `$1` the
+/// tenant, `$2` an app or null, `$3` [`kept_contents`]. A content is an image, or the archive of a
+/// static release; its place is the place of its newest release (the live one has the first).
+const RETAINED_RELEASES: &str = "with releases as ( \
+      select app_node_id, id, created_at, \
+       coalesce(image_digest, encode(archive_hash, 'hex')) as content \
+      from app_deployments where tenant_id = $1 and environment = 'live' \
+      and version_id is not null and ($2::uuid is null or app_node_id = $2)), \
+     newest as (select distinct on (app_node_id, content) app_node_id, content, created_at, id \
+      from releases order by app_node_id, content, created_at desc, id desc), \
+     places as (select app_node_id, content, row_number() over ( \
+       partition by app_node_id order by created_at desc, id desc) as place from newest), \
+     retained as (select r.id from releases r join places p \
+       on p.app_node_id = r.app_node_id and p.content = r.content where p.place <= $3 \
+      union select r.id from releases r join app_approvals a \
+       on a.tenant_id = $1 and a.deployment_id = r.id \
+       where a.status in ('pending', 'approved') and a.expires_at > now())";
+
+/// The live content and the [`KEPT_RELEASES`] before it.
+fn kept_contents() -> i64 {
+    KEPT_RELEASES as i64 + 1
+}
+
 const DEPLOYMENT_COLUMNS: &str = "tenant_id, id, app_node_id, environment::text as environment, \
     state::text as state, short_id, version_id, label, draft, source_kind, source_node_id, \
     source_version_id, source_files, archive_hash, archive_size, archive_chunks, manifest, stages, \
@@ -1618,11 +1641,13 @@ impl AppStore for PgAppStore {
     async fn remove_app(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         for stmt in [
-            // Durable purge tombstone (backlog T-301): recorded while the app row still exists
-            // so a second idempotent delivery neither overwrites `purged_at` nor inserts for a
-            // missing app.
-            "insert into app_image_purge_tombstones (tenant_id, app_node_id, purged_at) \
-             select tenant_id, node_id, now() from apps where tenant_id = $1 and node_id = $2 \
+            // The proof that this app was purged (backlog T-301), only for an app that may have
+            // images: before its rows go, and not again when the purge is delivered twice.
+            "insert into app_image_purge_tombstones (tenant_id, app_node_id) \
+             select a.tenant_id, a.node_id from apps a where a.tenant_id = $1 and a.node_id = $2 \
+             and exists (select 1 from app_deployments d where d.tenant_id = $1 \
+              and d.app_node_id = $2 \
+              and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) \
              on conflict (tenant_id, app_node_id) do update set purged_at = now()",
             "update apps set live_deployment_id = null where tenant_id = $1 and node_id = $2",
             // An approval names its deployment (no cascade): it goes first, or a pending
@@ -3289,52 +3314,41 @@ impl AppStore for PgAppStore {
 
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(
-            "with ranked as ( \
-               select id, app_node_id, environment, state, version_id, created_at, \
-                      artifacts_reclaimed_at, image_digest, manifest, \
-                      case when environment = 'live' and version_id is not null and state <> 'live' \
-                           then row_number() over ( \
-                               partition by app_node_id, \
-                                   (environment = 'live' and version_id is not null and state <> 'live') \
-                               order by created_at desc, id desc \
-                           ) \
-                      end as prev_rank \
-               from app_deployments \
-               where tenant_id = $1 \
-             ) \
-             select id, app_node_id, reachable, \
-                    (environment = 'live' and version_id is not null and not reachable \
-                     and image_digest is null \
-                     and coalesce(manifest->>'runtime', '') <> 'node22') as old_release, \
-                    (artifacts_reclaimed_at is not null) as reclaimed, \
-                    case when state in ('pending', 'running') then created_at end as in_flight_since \
-             from ( \
-               select id, app_node_id, environment, state, version_id, created_at, \
-                      artifacts_reclaimed_at, image_digest, manifest, \
-                      (state = 'live' \
-                       or state in ('pending', 'running') \
-                       or (environment = 'preview' and state = 'ready') \
-                       or (prev_rank is not null and prev_rank <= $2 and artifacts_reclaimed_at is null) \
-                      ) as reachable \
-               from ranked \
-             ) r",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RETAINED_RELEASES} \
+             select id, app_node_id, environment::text as environment, state::text as state, \
+              created_at, version_id is not null as published, \
+              (image_digest is not null or coalesce(manifest->>'runtime', '') = 'node22') as server, \
+              id in (select id from retained) as retained, \
+              artifacts_reclaimed_at is not null as reclaimed \
+             from app_deployments where tenant_id = $1"
+        )))
         .bind(tenant)
-        .bind(KEPT_RELEASES as i64)
+        .bind(None::<Uuid>)
+        .bind(kept_contents())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         rows.iter()
             .map(|r| {
-                Ok(StaticDeployment {
-                    id: r.try_get("id")?,
-                    app_node_id: r.try_get("app_node_id")?,
-                    reachable: r.try_get("reachable")?,
-                    old_release: r.try_get("old_release")?,
-                    reclaimed: r.try_get("reclaimed")?,
-                    in_flight_since: r.try_get("in_flight_since")?,
-                })
+                let (env, state): (String, String) =
+                    (r.try_get("environment")?, r.try_get("state")?);
+                Ok(StaticDeployment::of(
+                    (
+                        r.try_get("id")?,
+                        r.try_get("app_node_id")?,
+                        Environment::parse(&env)
+                            .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
+                        DeploymentState::parse(&state).ok_or_else(|| {
+                            Error::Internal(format!("unknown deployment state {state}"))
+                        })?,
+                        r.try_get("created_at")?,
+                    ),
+                    r.try_get("published")?,
+                    r.try_get("server")?,
+                    r.try_get("retained")?,
+                    r.try_get("reclaimed")?,
+                ))
             })
             .collect()
     }
@@ -3345,63 +3359,46 @@ impl AppStore for PgAppStore {
         app: Option<NodeId>,
         clock: ImageClock,
     ) -> Result<Vec<ImageDeployment>> {
-        // Card REG-CAP and card IMAGE-LIFE. Ranks all non-live releases of each app before
-        // filtering to server deployments so static and node22 sweeps agree on the last
-        // `KEPT_RELEASES` versions. When `app` is `Some`, scans only that app's rows (T-303).
-        let grace = interval_secs(clock.grace);
-        let drain = interval_secs(clock.drain);
+        // Card REG-CAP. One read of the tenant's rows (`app_deployments` by its primary key's
+        // tenant prefix; only `app`'s, when it is set) with the slot of each row (primary key of
+        // `sandbox_slots`). The database clock decides whether a slot still runs (as for the
+        // workspace limit), whether the grace time passed and whether a build may still be in
+        // flight. Which releases stay: `RETAINED_RELEASES`.
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(
-            "with ranked as ( \
-               select d.tenant_id, d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
-                      d.image_unkept_at, d.image_delete_failed_at, d.artifacts_reclaimed_at, \
-                      d.state, d.created_at, d.environment, d.version_id, d.manifest, \
-                      case when d.environment = 'live' and d.version_id is not null and d.state <> 'live' \
-                           then row_number() over ( \
-                               partition by d.app_node_id, \
-                                   (d.environment = 'live' and d.version_id is not null and d.state <> 'live') \
-                               order by d.created_at desc, d.id desc \
-                           ) \
-                      end as prev_rank \
-               from app_deployments d \
-               where d.tenant_id = $1 \
-                 and ($4::uuid is null or d.app_node_id = $4) \
-             ) \
-             select id, app_node_id, image_digest, keep, \
-                    image_swept_at is not null as swept, \
-                    image_unkept_at is not null as unkept, \
-                    coalesce(image_unkept_at < now() - make_interval(secs => $2), false) as ripe, \
-                    (state in ('pending', 'running') \
-                     and created_at > now() - make_interval(secs => $3)) as in_flight, \
-                    (environment = 'live' and version_id is not null) as release, \
-                    state = 'live' as live, \
-                    (environment = 'live' and version_id is not null and not keep) as old_release, \
-                    artifacts_reclaimed_at is not null as reclaimed, \
-                    image_delete_failed_at is not null as delete_failed, \
-                    created_at \
-             from ( \
-               select d.*, \
-                      (d.state = 'live' \
-                       or d.state in ('pending', 'running') \
-                       or (d.environment = 'preview' and d.state = 'ready') \
-                       or (d.prev_rank is not null and d.prev_rank <= $5 and d.artifacts_reclaimed_at is null) \
-                       or exists (select 1 from sandbox_slots s where s.tenant_id = d.tenant_id \
-                           and s.deployment_id = d.id and (s.active_until > now() \
-                           or (s.pending_id is not null and s.lease_until > now()))) \
-                       or exists (select 1 from app_image_heals h where h.tenant_id = d.tenant_id \
-                           and h.deployment_id = d.id and h.state = 'running' \
-                           and h.claimed_until > now()) \
-                      ) as keep \
-               from ranked d \
-               where (d.image_digest is not null or d.manifest->>'runtime' = 'node22') \
-             ) r \
-             where keep or image_swept_at is null",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RETAINED_RELEASES} \
+             select id, app_node_id, image_digest, keep, image_swept_at is not null as swept, \
+              image_unkept_at is not null as unkept, \
+              coalesce(image_unkept_at < now() - make_interval(secs => $4), false) as ripe, \
+              (starts and created_at > now() - make_interval(secs => $5)) as in_flight, \
+              release, state = 'live' as live, old_release, reclaimed, \
+              image_delete_failed_at is not null as delete_failed, created_at \
+             from (select o.*, not old_release \
+               and (release or starts or state = 'ready' or slot) as keep \
+              from (select r.*, (release and not starts and state <> 'live' \
+                and (reclaimed or id not in (select id from retained)) \
+                and not slot and not healing) as old_release \
+               from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
+                d.image_unkept_at, d.image_delete_failed_at, d.state, d.created_at, \
+                (d.environment = 'live' and d.version_id is not null) as release, \
+                d.state in ('pending', 'running') as starts, \
+                d.artifacts_reclaimed_at is not null as reclaimed, \
+                exists (select 1 from sandbox_slots s where s.tenant_id = d.tenant_id \
+                  and s.deployment_id = d.id and (s.active_until > now() \
+                  or (s.pending_id is not null and s.lease_until > now()))) as slot, \
+                exists (select 1 from app_image_heals h where h.tenant_id = d.tenant_id \
+                  and h.deployment_id = d.id and h.state = 'running' \
+                  and h.claimed_until > now()) as healing \
+                from app_deployments d where d.tenant_id = $1 \
+                and ($2::uuid is null or d.app_node_id = $2) \
+                and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) r) o) k \
+             where keep or image_swept_at is null"
+        )))
         .bind(tenant)
-        .bind(grace)
-        .bind(drain)
-        .bind(app.map(|a| a.0))
-        .bind(KEPT_RELEASES as i64)
+        .bind(app)
+        .bind(kept_contents())
+        .bind(interval_secs(clock.grace))
+        .bind(interval_secs(clock.drain))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3594,6 +3591,27 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         Ok(at)
+    }
+
+    async fn old_purge_tombstones(
+        &self,
+        age: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId)>> {
+        let mut tx = begin_system(&self.pool).await?;
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select tenant_id, app_node_id from app_image_purge_tombstones \
+             where purged_at < now() - make_interval(secs => $1) order by purged_at limit $2",
+        )
+        .bind(interval_secs(age))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, a)| (TenantId(t), NodeId(a)))
+            .collect())
     }
 
     async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()> {

@@ -26,9 +26,10 @@
 --
 -- 4. `app_image_purge_tombstones`:
 --    Durable evidence that an app was purged (backlog T-301, the erasure half). Written in
---    `remove_app` when an app is purged, so the periodic image sweep can distinguish a late
---    push to a purged app's repository from a wrong or restored database. Tenant-scoped with
---    forced row-level security.
+--    `remove_app` when an app that may have images is purged, so the periodic image sweep can
+--    distinguish a late push to a purged app's repository from a wrong or restored database.
+--    The sweep deletes it once no build of the app can push any more and the repository is
+--    empty. Tenant-scoped with forced row-level security.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;

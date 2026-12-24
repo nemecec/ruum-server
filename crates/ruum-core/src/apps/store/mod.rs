@@ -799,8 +799,14 @@ pub struct NewReleaseRun {
     pub trash_seq: i64,
 }
 
-/// How many previous (non-live) published versions of an app stay available to roll back to
-/// besides the live version (decision 0011-2, card IMAGE-LIFE, backlogs T-304 and W2S-4).
+/// How many different versions before the live one stay available to go back to (decision 0011-2,
+/// card IMAGE-LIFE, backlogs T-304 and W2S-4).
+///
+/// The rule: the live version and the last 10 different versions before it stay, in the order in
+/// which they last went live. Going back to a version makes it the newest one again (a rollback is
+/// a release of its own), and releases with the same content (the same image, or for a static app
+/// the same archive) count once and stay or go together. A release that an open approval request
+/// names stays too.
 pub const KEPT_RELEASES: usize = 10;
 
 /// Which periodic sweep holds a row in `app_sweep_leases` (card IMAGE-LIFE, backlog T-303).
@@ -825,22 +831,47 @@ impl SweepKind {
 pub struct StaticDeployment {
     pub id: Uuid,
     pub app_node_id: NodeId,
-    /// The site of the deployment must stay: the live deployment (`state == Live`), a starting
-    /// deployment (`pending`, `running`), the last [`KEPT_RELEASES`] non-live published
-    /// releases that have not been reclaimed, or an open preview (`ready`). Older releases
-    /// (`old_release`) and ended previews (`failed`, `expired`, `superseded`) are not
-    /// reachable.
+    /// The site of the deployment may still be served or deployed again: a live deployment that
+    /// the platform keeps ([`KEPT_RELEASES`]), or a preview that has not ended (`pending`,
+    /// `running`, `ready`). A failed, expired or superseded preview never comes back.
     pub reachable: bool,
-    /// True when this is a published live release outside the retention window (not live, not
-    /// starting, older than the last [`KEPT_RELEASES`] previous releases, or already marked
-    /// reclaimed; card IMAGE-LIFE, backlog W2S-4).
+    /// A static release behind the kept ones ([`KEPT_RELEASES`]). It is not `reachable`, but only
+    /// `RUUM_APP_VERSION_RECLAIM` lets the collection free it. A release of a server runtime is
+    /// never one: the image sweep decides about it.
     pub old_release: bool,
-    /// True when `artifacts_reclaimed_at` is already set on this row (committed before any
-    /// static object is deleted).
+    /// The platform gave the release up (`artifacts_reclaimed_at`).
     pub reclaimed: bool,
     /// When the deployment was created, while it is `pending` or `running` (its stages may
     /// still write its site); `None` in every other state.
     pub in_flight_since: Option<OffsetDateTime>,
+}
+
+impl StaticDeployment {
+    /// The one rule of both stores. `retained`: the release is among the kept ones
+    /// ([`KEPT_RELEASES`]); `server`: its runtime has an image.
+    pub(crate) fn of(
+        d: (Uuid, NodeId, Environment, DeploymentState, OffsetDateTime),
+        published: bool,
+        server: bool,
+        retained: bool,
+        reclaimed: bool,
+    ) -> Self {
+        let (id, app_node_id, environment, state, created_at) = d;
+        let starts = matches!(state, DeploymentState::Pending | DeploymentState::Running);
+        let live = environment == Environment::Live;
+        let past = live && published && !starts && state != DeploymentState::Live;
+        let old_release = past && !server && (reclaimed || !retained);
+        Self {
+            id,
+            app_node_id,
+            reachable: (live || starts || state == DeploymentState::Ready)
+                && !old_release
+                && !(past && reclaimed),
+            old_release,
+            reclaimed,
+            in_flight_since: starts.then_some(created_at),
+        }
+    }
 }
 
 /// A deployment as the sweep of app images sees it ([`AppStore::image_deployments`], card
@@ -852,12 +883,11 @@ pub struct ImageDeployment {
     /// The digest of its image (`sha256:...`), once its stage `image` stored it (a release
     /// copies the digest of the preview it publishes).
     pub image_digest: Option<String>,
-    /// Its image may still run or run again: the currently live deployment, a starting
-    /// deployment (`pending`, `running`), the last [`KEPT_RELEASES`] non-live published
-    /// releases that have not been reclaimed, an open preview (`ready`), a deployment whose
-    /// sandbox slot still counts as running (its time or its start lease runs), or a
-    /// deployment whose lost image is actively being rebuilt. Older releases and ended
-    /// previews are not kept.
+    /// Its image may still run or run again: a live deployment that the platform keeps
+    /// ([`KEPT_RELEASES`]; also one whose lost image is being rebuilt), a preview that has not
+    /// ended (`pending`, `running`, `ready`), or a deployment whose sandbox slot still counts as
+    /// running (its time or its start lease runs). A failed, expired, superseded or rolled back
+    /// preview never comes back.
     pub keep: bool,
     /// The sweep deleted its image (or found it gone) already
     /// ([`AppStore::mark_images_swept`]).
@@ -875,15 +905,12 @@ pub struct ImageDeployment {
     pub release: bool,
     /// Its state is `live`: the release the app serves now.
     pub live: bool,
-    /// True when this is a published live release outside the retention window (not live, not
-    /// starting, no running sandbox or heal, older than the last [`KEPT_RELEASES`] previous
-    /// releases, or already marked reclaimed; card IMAGE-LIFE, backlog T-304).
+    /// A release behind the kept ones ([`KEPT_RELEASES`]). It is not `keep`, but only
+    /// `RUUM_APP_VERSION_RECLAIM` lets the sweep delete its image.
     pub old_release: bool,
-    /// True when `artifacts_reclaimed_at` is already set on this row (committed before any
-    /// image delete).
+    /// The platform gave the release up (`artifacts_reclaimed_at`).
     pub reclaimed: bool,
-    /// True when a previous sweep failed to delete this deployment's image (backlog T-311):
-    /// never-failed candidates are tried first.
+    /// An earlier sweep could not delete its image (backlog T-311): others go first.
     pub delete_failed: bool,
     pub created_at: OffsetDateTime,
 }
@@ -2217,7 +2244,7 @@ pub trait AppStore: Send + Sync {
         cooldown: std::time::Duration,
     ) -> Result<()>;
 
-    /// When `app` of `tenant` was purged (`app_image_purge_tombstones`, backlog T-301), or
+    /// When `app` of `tenant`, which had a server runtime once, was purged (`app_image_purge_tombstones`, backlog T-301), or
     /// `None` when no purge tombstone exists.
     async fn purge_tombstone(
         &self,
@@ -2225,8 +2252,16 @@ pub trait AppStore: Send + Sync {
         app: NodeId,
     ) -> Result<Option<OffsetDateTime>>;
 
-    /// Deletes the purge tombstone of `app` of `tenant` once its repository is confirmed empty
-    /// after `BUILD_DRAIN`.
+    /// At most `limit` purge tombstones of every tenant that are older than `age`, the oldest
+    /// first (the platform's own clean-up; the store's clock).
+    async fn old_purge_tombstones(
+        &self,
+        age: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId)>>;
+
+    /// Deletes the purge tombstone of `app` of `tenant`: no build can push any more, and its
+    /// repository holds no image.
     async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()>;
 
     /// The IDs of the deployments of `app` (only that app's), in ID order, after `after`

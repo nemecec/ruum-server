@@ -10,6 +10,7 @@ use super::image_heal::HealAnswer;
 use super::static_site::StaticSites;
 use super::store::{DeploymentState, HealTrigger, KEPT_RELEASES};
 use super::{AppConfig, AppDeployment, AppParts, AppService, CreateApp};
+use crate::Services;
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::authz::Role;
@@ -23,7 +24,6 @@ use crate::runtime::{
     WorkloadIdentity,
 };
 use crate::tenants::{MemberRole, Tenant};
-use crate::Services;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::HashSet;
@@ -307,10 +307,15 @@ impl World {
             .await
     }
 
+    /// Publishes a preview, and ends it as its last day does: an open preview keeps its image and
+    /// files for itself.
     async fn publish_live(&self, app: NodeId, preview_id: Uuid) -> AppDeployment {
         let Published::Live(dep) = self.publish(&self.m(), app, preview_id).await.unwrap() else {
             panic!("expected live release");
         };
+        let store = self.s.apps.store();
+        let ended = store.set_deployment_state(self.team.id, preview_id, DeploymentState::Expired);
+        assert!(ended.await.unwrap());
         *dep
     }
 
@@ -379,13 +384,12 @@ async fn has_image(
     app: NodeId,
     digest: &OciDigest,
 ) -> bool {
-    registry
-        .contains(ImageRepo { tenant, app }, digest)
+    ImageRegistry::contains(registry, ImageRepo { tenant, app }, digest)
         .await
         .unwrap()
 }
 
-/// Rule 3: every new deletion switch defaults to `false` in `AppConfig`, `AppConfig::from_lookup`
+/// every new deletion switch defaults to `false` in `AppConfig`, `AppConfig::from_lookup`
 /// and `AppService`.
 #[tokio::test]
 async fn default_config_disables_all_new_deletions() {
@@ -415,7 +419,7 @@ async fn default_config_disables_all_new_deletions() {
     assert!(!w.s.apps.delete_legacy_static());
 }
 
-/// Done when (1) & (2), Rule 1, Rule 2, backlog T-304: a space that publishes 50 times under a
+/// backlog T-304: a space that publishes 50 times under a
 /// bounded image quota still can once old-version reclamation is enabled; the live version and
 /// the last 10 versions keep their images and can always be rolled back to; older versions are
 /// marked reclaimed, refuse rollback clearly before anything changes, and are never rebuilt by
@@ -460,15 +464,17 @@ async fn fifty_publishes_succeed_under_quota_and_kept_versions_roll_back() {
     // The live version (index 49) and the last 10 previous versions (indices 39..49) still have
     // their images and are not reclaimed.
     for dep in &releases[releases.len() - KEPT_RELEASES - 1..] {
-        let row = w
-            .s
-            .apps
-            .store()
-            .get_deployment(t, app, dep.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(row.artifacts_reclaimed_at.is_none(), "kept release reclaimed");
+        let row =
+            w.s.apps
+                .store()
+                .get_deployment(t, app, dep.id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            row.artifacts_reclaimed_at.is_none(),
+            "kept release reclaimed"
+        );
         let d = w.digest(app, dep.id).await;
         assert!(has_image(&registry, t, app, &d).await, "kept image deleted");
     }
@@ -477,14 +483,13 @@ async fn fifty_publishes_succeed_under_quota_and_kept_versions_roll_back() {
     // back via publish_deployment, restore_version, or an agent refuses immediately with 409
     // version_reclaimed before changing anything.
     let oldest = &releases[0];
-    let oldest_row = w
-        .s
-        .apps
-        .store()
-        .get_deployment(t, app, oldest.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let oldest_row =
+        w.s.apps
+            .store()
+            .get_deployment(t, app, oldest.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(oldest_row.artifacts_reclaimed_at.is_some());
     let old_digest = w.digest(app, oldest.id).await;
     assert!(!has_image(&registry, t, app, &old_digest).await);
@@ -521,17 +526,16 @@ async fn fifty_publishes_succeed_under_quota_and_kept_versions_roll_back() {
 
     // Rolling back to the oldest kept version (10th previous) succeeds.
     let tenth_previous = &releases[releases.len() - KEPT_RELEASES - 1];
-    let restored = w
-        .s
-        .apps
-        .restore_version(&w.m(), app, tenth_previous.version_id.unwrap())
-        .await
-        .unwrap();
+    let restored =
+        w.s.apps
+            .restore_version(&w.m(), app, tenth_previous.version_id.unwrap())
+            .await
+            .unwrap();
     assert_eq!(restored.value.restored_from, tenth_previous.version_id);
     assert_ne!(w.live(app).await, live_before);
 }
 
-/// Rule 1: when an old (>10th) release shares an image digest with the live version or an open
+/// when an old (>10th) release shares an image digest with the live version or an open
 /// preview, sweeping never deletes that shared digest from the registry.
 #[tokio::test]
 async fn shared_image_digest_is_never_deleted_while_kept_version_needs_it() {
@@ -587,7 +591,7 @@ async fn shared_image_digest_is_never_deleted_while_kept_version_needs_it() {
     );
 }
 
-/// Rule 3: with `RUUM_APP_VERSION_RECLAIM` off (the default), ended previews are still deleted
+/// with `RUUM_APP_VERSION_RECLAIM` off (the default), ended previews are still deleted
 /// as before, while old (>10th) releases stay usable and the sweep only counts what it would
 /// reclaim and delete (excluding shared digests).
 #[tokio::test]
@@ -597,7 +601,7 @@ async fn old_version_reclamation_is_count_only_when_disabled() {
     let t = w.team.id;
     let app = w.app("DryRun").await;
 
-    // v1 shares digest with live v13; v2 has its own digest.
+    // v1 is the content that is live again as v13, so it counts as the newest; v2 is old.
     let p1 = w.server_preview(app, "same-as-live").await;
     let l1 = w.publish_live(app, p1.id).await;
     let p2 = w.server_preview(app, "old-unique").await;
@@ -627,7 +631,7 @@ async fn old_version_reclamation_is_count_only_when_disabled() {
     let r = w.sweep_twice().await;
     assert_eq!(r.deleted, 1, "ended preview should still be deleted: {r:?}");
     assert!(!has_image(&registry, t, app, &d_ended).await);
-    assert_eq!(r.would_reclaim_releases, 2, "v1 and v2: {r:?}");
+    assert_eq!(r.would_reclaim_releases, 1, "v2: {r:?}");
     assert_eq!(
         r.would_delete_release_images, 1,
         "only v2's unshared digest: {r:?}"
@@ -636,14 +640,13 @@ async fn old_version_reclamation_is_count_only_when_disabled() {
 
     // Nothing was reclaimed on v1 or v2, and v2's image stays usable for rollback.
     for id in [l1.id, l2.id] {
-        let row = w
-            .s
-            .apps
-            .store()
-            .get_deployment(t, app, id)
-            .await
-            .unwrap()
-            .unwrap();
+        let row =
+            w.s.apps
+                .store()
+                .get_deployment(t, app, id)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(row.artifacts_reclaimed_at.is_none());
     }
     assert!(has_image(&registry, t, app, &d2).await);
@@ -652,7 +655,7 @@ async fn old_version_reclamation_is_count_only_when_disabled() {
     };
 }
 
-/// Rule 1, Rule 2, Rule 3, backlog W2S-4 (2026-11-13): static site GC keeps live + last 10
+/// backlog W2S-4 (2026-11-13): static site GC keeps live + last 10
 /// versions, counts old releases when reclamation is off, reclaims old releases and frees quota
 /// when enabled (keeping files shared with kept versions), and refuses rollback clearly before
 /// anything changes when a version was reclaimed or its files are gone.
@@ -692,15 +695,17 @@ async fn static_release_retention_reclaims_old_versions_and_keeps_shared_files()
     );
 
     // Switch off (default): expired preview goes, old releases (v1..v3) stay and are counted.
-    let dry = w
-        .s
-        .apps
-        .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let dry =
+        w.s.apps
+            .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
+            .await
+            .unwrap();
     assert!(dry.indexes_deleted >= 1, "expired preview index: {dry:?}");
     assert_eq!(dry.would_reclaim_releases, 3, "v1..v3: {dry:?}");
-    assert_eq!(dry.would_delete_release_files, 3, "exclusive htmls: {dry:?}");
+    assert_eq!(
+        dry.would_delete_release_files, 3,
+        "exclusive htmls: {dry:?}"
+    );
     assert!(dry.would_free_release_bytes > 0, "{dry:?}");
     assert!(
         w.s.apps
@@ -714,14 +719,16 @@ async fn static_release_retention_reclaims_old_versions_and_keeps_shared_files()
     // Turn switch on: v1..v3 are marked reclaimed and collected; live + last 10 + shared.css stay.
     w.s.apps.set_reclaim_old_versions(true);
     let bytes_before = w.s.apps.sites().stored_bytes(t).await.unwrap();
-    let gc = w
-        .s
-        .apps
-        .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let gc =
+        w.s.apps
+            .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
+            .await
+            .unwrap();
     assert_eq!(gc.indexes_deleted, 3, "{gc:?}");
-    assert_eq!(gc.files_deleted, 3, "exclusive files only, not shared.css: {gc:?}");
+    assert_eq!(
+        gc.files_deleted, 3,
+        "exclusive files only, not shared.css: {gc:?}"
+    );
     let bytes_after = w.s.apps.sites().stored_bytes(t).await.unwrap();
     assert!(bytes_after < bytes_before);
 
@@ -783,14 +790,14 @@ impl ImageRegistry for CountingCatalog {
         self.inner.image(repo, digest).await
     }
     async fn contains(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
-        self.inner.contains(repo, digest).await
+        ImageRegistry::contains(&*self.inner, repo, digest).await
     }
     async fn delete(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
         self.inner.delete(repo, digest).await
     }
 }
 
-/// Rule 4, Done when (3), backlog T-303: two servers sharing one store never do the periodic
+/// backlog T-303: two servers sharing one store never do the periodic
 /// image sweep or static GC twice; and `image_bytes` derives tenant repositories from app rows
 /// without paging the global `_catalog`.
 #[tokio::test]
@@ -817,12 +824,11 @@ async fn two_servers_never_run_image_or_static_sweep_twice() {
 
     let lease = Duration::from_secs(60);
     let cooldown = Duration::from_secs(60);
-    let first = w
-        .s
-        .apps
-        .sweep_images_all_scheduled(lease, cooldown)
-        .await
-        .unwrap();
+    let first =
+        w.s.apps
+            .sweep_images_all_scheduled(lease, cooldown)
+            .await
+            .unwrap();
     assert!(first.is_some());
     assert_eq!(counting.catalog_calls.load(Ordering::SeqCst), 1);
 
@@ -838,12 +844,11 @@ async fn two_servers_never_run_image_or_static_sweep_twice() {
     );
 
     // Static GC lease: only the first server runs within the cooldown window.
-    let s1 = w
-        .s
-        .apps
-        .collect_static_all_scheduled(time::Duration::ZERO, lease, cooldown)
-        .await
-        .unwrap();
+    let s1 =
+        w.s.apps
+            .collect_static_all_scheduled(time::Duration::ZERO, lease, cooldown)
+            .await
+            .unwrap();
     assert!(s1.is_some());
     let s2 = replica
         .collect_static_all_scheduled(time::Duration::ZERO, lease, cooldown)
@@ -880,7 +885,7 @@ impl ImageRegistry for CrashOnDelete {
         self.inner.image(repo, digest).await
     }
     async fn contains(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
-        self.inner.contains(repo, digest).await
+        ImageRegistry::contains(&*self.inner, repo, digest).await
     }
     async fn delete(&self, repo: ImageRepo, _digest: &OciDigest) -> Result<bool, RuntimeError> {
         let row = self
@@ -899,7 +904,7 @@ impl ImageRegistry for CrashOnDelete {
     }
 }
 
-/// Rule 5: `artifacts_reclaimed_at` is committed BEFORE any registry manifest delete; a crash
+/// `artifacts_reclaimed_at` is committed BEFORE any registry manifest delete; a crash
 /// mid-sweep never leaves a version that looks usable, and a later sweep finishes deleting its
 /// image even if `RUUM_APP_VERSION_RECLAIM` was turned off afterwards.
 #[tokio::test]
@@ -951,7 +956,7 @@ async fn crash_mid_sweep_leaves_no_version_that_looks_usable() {
     assert!(!has_image(&registry, t, app, &old_digest).await);
 }
 
-/// Rule 3 & backlog T-301 (erasure half): durable purge tombstones are recorded when apps are
+/// backlog T-301 (erasure half): durable purge tombstones are recorded when apps are
 /// purged; while `RUUM_APP_TOMBSTONE_ERASE` is off, tombstoned repos still obey the ghost brake
 /// and count `would_erase_tombstoned`; when enabled, tombstoned repos are erased immediately
 /// even above `GHOST_BRAKE`, while non-tombstoned ghosts above the brake stay held.
@@ -966,6 +971,7 @@ async fn tombstone_erasure_is_off_by_default_and_bypasses_brake_when_enabled() {
     let mut tomb_repos = Vec::new();
     for i in 0..=GHOST_BRAKE {
         let a = w.app(&format!("Purged{i}")).await;
+        w.server_preview(a, &format!("purged-{i}")).await;
         w.s.apps.store().remove_app(t, a).await.unwrap();
         let d = push_into(&registry, t, a, format!("tomb-{i}").as_bytes());
         tomb_repos.push((a, d));
@@ -1000,6 +1006,131 @@ async fn tombstone_erasure_is_off_by_default_and_bypasses_brake_when_enabled() {
     for (a, d) in &untomb_repos {
         assert!(has_image(&registry, t, *a, d).await);
     }
+    // The tombstones stay while a build of the app could still push, and go after that; one whose
+    // repository has an image again stays.
+    let left = || async {
+        let mut left = 0;
+        for (a, _) in &tomb_repos {
+            let there = w.s.apps.store().purge_tombstone(t, *a).await.unwrap();
+            left += usize::from(there.is_some());
+        }
+        left
+    };
+    assert_eq!(left().await, tomb_repos.len());
+    w.s.apps.set_tombstone_erase(false);
+    push_into(&registry, t, tomb_repos[0].0, b"late");
+    let drained = ImageRoom {
+        drain: Duration::ZERO,
+        ..roomy()
+    };
+    w.s.apps.set_image_registry(registry.clone(), drained);
+    w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!(left().await, 1);
+}
+
+/// A sweep gives a version up while a rollback to it waits for the app's live switch, or while a
+/// person still thinks about an agent's request: nothing goes live, and the answer says why.
+#[tokio::test]
+async fn a_version_given_up_meanwhile_does_not_go_live() {
+    let (w, _registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Meanwhile").await;
+    let mut releases = Vec::new();
+    for i in 1..=3 {
+        let p = w.server_preview(app, &format!("m{i}")).await;
+        releases.push(w.publish_live(app, p.id).await);
+    }
+    let live = w.live(app).await;
+    let store = w.s.apps.store();
+
+    let switch = w.s.apps.lock_live_switch(t, app).await.unwrap();
+    let (apps, member, version) = (w.s.apps.clone(), w.m(), releases[0].version_id.unwrap());
+    let waits =
+        tokio::spawn(async move { apps.restore_version(&member, app, version).await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waits.is_finished(), "it waits for the switch");
+    let marked = store.mark_versions_reclaimed(t, &[releases[0].id]).await;
+    assert_eq!(marked.unwrap(), 1);
+    drop(switch);
+    let (code, reason) = api_reason(waits.await.unwrap().unwrap_err());
+    assert_eq!(code, ErrorCode::Conflict);
+    assert_eq!(reason.as_deref(), Some("version_reclaimed"));
+    assert_eq!(w.live(app).await, live);
+
+    let agent = w.agent(Role::Manage).await;
+    let Published::ApprovalRequired(v) = w.publish(&agent, app, releases[1].id).await.unwrap()
+    else {
+        panic!("an agent's rollback waits for a person");
+    };
+    let id: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
+    store
+        .mark_versions_reclaimed(t, &[releases[1].id])
+        .await
+        .unwrap();
+    // The answer comes with the decision or with the agent's next try; nothing goes live.
+    let yes = serde_json::from_value(serde_json::json!({ "decision": "approve" })).unwrap();
+    let decided =
+        w.s.apps
+            .decide_approval(&w.s, &w.m(), app, id, yes, "https://ruum.test")
+            .await;
+    assert_eq!(w.live(app).await, live);
+    if decided.is_ok() {
+        let req = serde_json::from_value(serde_json::json!({ "approval_id": id })).unwrap();
+        let tried =
+            w.s.apps
+                .publish_deployment(&agent, app, releases[1].id, req, "https://ruum.test")
+                .await;
+        let Err(e) = tried else {
+            panic!("a version that was given up went live");
+        };
+        assert_eq!(api_reason(e).1.as_deref(), Some("version_reclaimed"));
+        assert_eq!(w.live(app).await, live);
+    }
+}
+
+/// A sweep that takes longer than its lease keeps it; one that lost it, or cannot renew it, stops
+/// before another server begins (backlog T-303).
+#[tokio::test]
+async fn a_long_sweep_keeps_its_lease_and_a_late_holder_stops() {
+    use super::store::SweepKind::ImageGc;
+    let w = world().await;
+    let other = AppService::new(w.s.apps.deps().clone());
+    let (lease, none) = (Duration::from_millis(300), Duration::ZERO);
+    let long = w.s.apps.under_sweep_lease(ImageGc, lease, none, async {
+        tokio::time::sleep(lease * 4).await;
+        Ok(1)
+    });
+    let second = async {
+        // Later than the first lease without a renewal.
+        tokio::time::sleep(lease * 2).await;
+        other
+            .under_sweep_lease(ImageGc, lease, none, async { Ok(2) })
+            .await
+            .unwrap()
+    };
+    let (long, second) = tokio::join!(long, second);
+    assert_eq!((long.unwrap(), second), (Some(1), None));
+
+    // This server sleeps past its lease, and another one takes it: the late sweep stops, and it
+    // does not end the other one's lease.
+    let finished = AtomicUsize::new(0);
+    let store = w.s.apps.store();
+    let thief = Uuid::now_v7();
+    let late = w.s.apps.under_sweep_lease(ImageGc, lease, none, async {
+        std::thread::sleep(lease * 2);
+        assert!(store.claim_sweep_lease(ImageGc, thief, lease * 100).await?);
+        tokio::time::sleep(lease * 4).await;
+        finished.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert_eq!(late.await.unwrap(), None);
+    assert_eq!(finished.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .renew_sweep_lease(ImageGc, thief, lease)
+            .await
+            .unwrap()
+    );
 }
 
 /// Registry wrapper that refuses to delete any digest in `refuse`.
@@ -1027,7 +1158,7 @@ impl ImageRegistry for RefuseSet {
         self.inner.image(repo, digest).await
     }
     async fn contains(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
-        self.inner.contains(repo, digest).await
+        ImageRegistry::contains(&*self.inner, repo, digest).await
     }
     async fn delete(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
         if self.refuse.lock().unwrap().contains(digest) {
@@ -1086,14 +1217,17 @@ async fn refused_digests_do_not_delay_new_deletable_image() {
     // Mark `good` unkept, then wait past grace=0 and run a single sweep: `good` must be tried
     // before the previously refused digests and deleted immediately.
     let r = w.sweep_twice().await;
-    assert_eq!(r.deleted, 1, "new deletable image must go in one sweep: {r:?}");
+    assert_eq!(
+        r.deleted, 1,
+        "new deletable image must go in one sweep: {r:?}"
+    );
     assert!(!has_image(&registry, t, app, &good_digest).await);
     for d in &refused {
         assert!(has_image(&registry, t, app, d).await);
     }
 }
 
-/// Rule 3 & backlog I6-3D-3: legacy static site deletion from the blob bucket is off by default
+/// backlog I6-3D-3: legacy static site deletion from the blob bucket is off by default
 /// (copies and counts `would_delete`), and deletes from the blob bucket once enabled.
 #[tokio::test]
 async fn legacy_static_deletion_is_off_by_default_and_counts_would_delete() {
@@ -1112,7 +1246,10 @@ async fn legacy_static_deletion_is_off_by_default_and_counts_would_delete() {
     let t = w.team.id;
     let dep = Uuid::now_v7();
     let files = vec![
-        ("index.html".to_string(), Bytes::from_static(b"<h1>Old</h1>")),
+        (
+            "index.html".to_string(),
+            Bytes::from_static(b"<h1>Old</h1>"),
+        ),
         ("app.css".to_string(), Bytes::from_static(b"body{}")),
     ];
     legacy_writer
@@ -1123,12 +1260,11 @@ async fn legacy_static_deletion_is_off_by_default_and_counts_would_delete() {
     // Default (delete_legacy_static == false): copies to static bucket, deletes nothing from
     // blob bucket, and reports would_delete == 3 (1 index + 2 files).
     assert!(!w.s.apps.delete_legacy_static());
-    let dry = w
-        .s
-        .apps
-        .migrate_legacy_sites(w.s.apps.delete_legacy_static())
-        .await
-        .unwrap();
+    let dry =
+        w.s.apps
+            .migrate_legacy_sites(w.s.apps.delete_legacy_static())
+            .await
+            .unwrap();
     assert_eq!(dry.indexes, 1, "{dry:?}");
     assert_eq!(dry.files_copied, 2, "{dry:?}");
     assert_eq!(dry.deleted, 0, "{dry:?}");
@@ -1137,12 +1273,11 @@ async fn legacy_static_deletion_is_off_by_default_and_counts_would_delete() {
 
     // Turn switch on: legacy copies are deleted from the blob bucket while static bucket stays.
     w.s.apps.set_delete_legacy_static(true);
-    let gone = w
-        .s
-        .apps
-        .migrate_legacy_sites(w.s.apps.delete_legacy_static())
-        .await
-        .unwrap();
+    let gone =
+        w.s.apps
+            .migrate_legacy_sites(w.s.apps.delete_legacy_static())
+            .await
+            .unwrap();
     assert_eq!(gone.deleted, 3, "{gone:?}");
     assert_eq!(gone.would_delete, 0, "{gone:?}");
     assert!(legacy_writer.read_index(t, dep).await.unwrap().is_none());

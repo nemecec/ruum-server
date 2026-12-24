@@ -1,4 +1,4 @@
-# Old version reclamation defaults to enabled instead of off/count-only (card IMAGE-LIFE, Rule 3).
+# Old version reclamation defaults to enabled instead of off/count-only (card IMAGE-LIFE).
 DESCRIPTION="reclaim_old_versions defaults to true instead of false"
 FILE="crates/ruum-core/src/apps/mod.rs"
 PERL='s/reclaim_old_versions: false,/reclaim_old_versions: true,/'

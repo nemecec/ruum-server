@@ -1,4 +1,4 @@
-# Tombstone-backed erasure defaults to enabled instead of off/count-only (card IMAGE-LIFE, Rule 3,
+# Tombstone-backed erasure defaults to enabled instead of off/count-only (card IMAGE-LIFE,
 # backlog T-301).
 DESCRIPTION="tombstone_erase defaults to true instead of false"
 FILE="crates/ruum-core/src/apps/mod.rs"

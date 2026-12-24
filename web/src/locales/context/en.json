@@ -744,6 +744,11 @@
       "tone": "calm",
       "maxLength": 50
     },
+    "apps.back.gone": {
+      "description": "App page, Versions tab, at an old version where the button 'Go back' would be. Ruum keeps the live version and the last 10; the files of this one are deleted.",
+      "tone": "calm",
+      "maxLength": 40
+    },
     "apps.back.migration": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Go back dialog when a table change ran since that version.",
       "tone": "calm",

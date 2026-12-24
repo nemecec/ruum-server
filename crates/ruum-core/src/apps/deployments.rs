@@ -1113,7 +1113,7 @@ impl AppService {
                 ));
             }
         };
-        // Card IMAGE-LIFE (Rule 2, decision 0011-2): refuse a rollback to a reclaimed version
+        // Card IMAGE-LIFE (decision 0011-2): refuse a rollback to a reclaimed version
         // immediately, before requesting an agent approval or changing anything.
         if dep.artifacts_reclaimed_at.is_some() {
             return Err(super::image_gc::version_reclaimed(dep.id));
@@ -1472,7 +1472,7 @@ impl AppService {
         let _working = self.background.begin();
         // A trash after the person's decision ends the release too.
         let seen = approval.map_or(seen, |a| seen.min(a.trash_seq));
-        // Card IMAGE-LIFE (Rule 2, decision 0011-2): refuse a reclaimed version immediately,
+        // Card IMAGE-LIFE (decision 0011-2): refuse a reclaimed version immediately,
         // before anything changes (secrets, migrations, live switch, or rebuild).
         if dep.artifacts_reclaimed_at.is_some() {
             return Err(super::image_gc::version_reclaimed(dep.id));
@@ -1509,14 +1509,17 @@ impl AppService {
         // release whose image is there, or that cannot be rebuilt, goes on (the early check
         // below and the check under the live switch refuse a missing image).
         self.refuse_a_lost_image(dep).await?;
-        // Card IMAGE-LIFE (Rule 2, backlog T-303): check that the image or static files exist
+        // Card IMAGE-LIFE (backlog T-303): check that the image or static files exist
         // BEFORE preparing secrets or running live migrations, so a missing version refuses
         // clearly without changing anything.
         if let Some(digest) = image_digest.as_deref() {
             self.check_image_present(ctx.tenant, app.node_id, digest)
                 .await?;
         } else if kind == ReleaseKind::Rollback {
-            self.deps.sites.check_site_present(ctx.tenant, dep.id).await?;
+            self.deps
+                .sites
+                .check_site_present(ctx.tenant, dep.id)
+                .await?;
         }
         let planned_migrations = if kind == ReleaseKind::Publish {
             self.deployment_migrations(ctx.tenant, dep, &manifest)
@@ -1576,6 +1579,17 @@ impl AppService {
             return Err(store::live_changed());
         }
         self.refuse_trashed(ctx.tenant, app.node_id, seen).await?;
+        // A sweep gave the version up while this one waited (card IMAGE-LIFE).
+        if kind == ReleaseKind::Rollback {
+            let now = self
+                .deps
+                .store
+                .get_deployment(ctx.tenant, app.node_id, dep.id)
+                .await?;
+            if now.is_none_or(|d| d.artifacts_reclaimed_at.is_some()) {
+                return Err(super::image_gc::version_reclaimed(dep.id));
+            }
+        }
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
             return Err(store::auto_rollback_disabled());
@@ -2220,9 +2234,7 @@ impl AppService {
             // (decision 0008-4) are copied; deletion stays off by default behind
             // `RUUM_STATIC_DELETE_LEGACY` (card IMAGE-LIFE, backlog I6-3D-3).
             if self.deps.sites.has_legacy()
-                && let Err(e) = self
-                    .migrate_legacy_sites(self.delete_legacy_static())
-                    .await
+                && let Err(e) = self.migrate_legacy_sites(self.delete_legacy_static()).await
             {
                 tracing::warn!(error = %e, "the move of static sites out of the blob bucket failed");
             }

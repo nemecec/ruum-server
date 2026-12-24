@@ -554,9 +554,10 @@ pub struct LegacyReport {
     pub files_copied: u64,
     /// Objects deleted from the blob bucket.
     pub deleted: u64,
-    /// Legacy objects in the blob bucket that have matching copies in the static bucket and
-    /// would be deleted if `RUUM_STATIC_DELETE_LEGACY` were enabled (backlog I6-3D-3).
+    pub bytes_deleted: u64,
+    /// Objects that `delete` would have deleted (`RUUM_STATIC_DELETE_LEGACY`, backlog I6-3D-3).
     pub would_delete: u64,
+    pub would_free_bytes: u64,
     /// Indexes left in the blob bucket: unreadable, or a file they name is missing.
     pub skipped: u64,
 }
@@ -566,7 +567,9 @@ impl std::ops::AddAssign for LegacyReport {
         self.indexes += o.indexes;
         self.files_copied += o.files_copied;
         self.deleted += o.deleted;
+        self.bytes_deleted += o.bytes_deleted;
         self.would_delete += o.would_delete;
+        self.would_free_bytes += o.would_free_bytes;
         self.skipped += o.skipped;
     }
 }
@@ -1254,6 +1257,8 @@ impl StaticSites {
         }
         drop(list);
         let mut moved = Vec::new();
+        // The files of an index that stays because one of its files is missing: they stay with it.
+        let mut stay = std::collections::HashSet::new();
         for (id, meta) in indexes {
             if meta.size > MAX_INDEX_BYTES {
                 report.skipped += 1;
@@ -1300,6 +1305,7 @@ impl StaticSites {
                 tracing::warn!(%tenant, deployment = %id,
                     "a file of a site index in the blob bucket is missing; the index stays there");
                 report.skipped += 1;
+                stay.extend(contents.into_keys());
                 continue;
             }
             let key = index_key(tenant, id);
@@ -1310,7 +1316,7 @@ impl StaticSites {
                 self.store.put(&key, PutPayload::from_bytes(body)).await?;
             }
             report.indexes += 1;
-            moved.push(meta.location);
+            moved.push(meta);
         }
         // File objects that no index named.
         let mut files = Vec::new();
@@ -1327,33 +1333,28 @@ impl StaticSites {
             }
         }
         drop(list);
-        for meta in &files {
-            if self.copy_legacy(&legacy, &meta.location, meta.size).await? == Some(true) {
-                report.files_copied += 1;
+        for meta in files {
+            // `None`: the static bucket has no copy, so the object stays.
+            let Some(copied) = self.copy_legacy(&legacy, &meta.location, meta.size).await? else {
+                continue;
+            };
+            report.files_copied += u64::from(copied);
+            if !meta.location.filename().is_some_and(|n| stay.contains(n)) {
+                moved.push(meta);
             }
         }
         if !delete {
-            report.would_delete = report.would_delete.saturating_add(moved.len() as u64);
-            for meta in files {
-                if object_size(self.store.clone(), meta.location.clone()).await? == Some(meta.size)
-                {
-                    report.would_delete += 1;
-                }
-            }
+            report.would_delete = moved.len() as u64;
+            report.would_free_bytes = moved.iter().map(|m| m.size).sum();
             return Ok(report);
         }
-        for key in moved {
-            match legacy.delete(&key).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        for meta in files {
-            if object_size(self.store.clone(), meta.location.clone()).await? != Some(meta.size) {
-                continue;
-            }
+        // The indexes first (they are the first in the list).
+        for meta in moved {
             match legacy.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                    report.deleted += 1;
+                    report.bytes_deleted += meta.size;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1800,6 +1801,40 @@ mod tests {
         // Without a blob bucket there is nothing to copy from.
         let alone = StaticSites::in_memory();
         assert!(alone.copy_site_within(t, old, other, None).await.is_err());
+    }
+
+    /// Card IMAGE-LIFE (backlog I6-3D-3): without the switch the move counts what it would delete;
+    /// with it, exactly that goes. An index that lost a file stays, with the files it still has.
+    #[tokio::test]
+    async fn the_move_counts_what_it_would_delete_and_keeps_an_incomplete_site_whole() {
+        let blobs = StaticSites::in_memory();
+        let t = TenantId(Uuid::now_v7());
+        let (whole, half) = (Uuid::now_v7(), Uuid::now_v7());
+        let one = vec![("a.txt".to_string(), Bytes::from_static(b"moved"))];
+        blobs.write_site(t, whole, &one, None).await.unwrap();
+        let two = vec![
+            ("lost.txt".to_string(), Bytes::from_static(b"lost")),
+            ("there.txt".to_string(), Bytes::from_static(b"there")),
+        ];
+        blobs.write_site(t, half, &two, None).await.unwrap();
+        let bucket = blobs.object_store();
+        bucket
+            .delete(&file_key(t, &Hash::of(b"lost")))
+            .await
+            .unwrap();
+        let bytes = bucket.head(&index_key(t, whole)).await.unwrap().size + 5;
+        let sites = StaticSites::in_memory().with_legacy(bucket.clone());
+        let r = sites.migrate_legacy(t, false).await.unwrap();
+        assert_eq!((r.would_delete, r.would_free_bytes), (2, bytes), "{r:?}");
+        assert_eq!((r.deleted, r.bytes_deleted, r.skipped), (0, 0, 1), "{r:?}");
+        assert!(blobs.read_index(t, whole).await.unwrap().is_some());
+        let r = sites.migrate_legacy(t, true).await.unwrap();
+        assert_eq!((r.deleted, r.bytes_deleted), (2, bytes), "{r:?}");
+        assert_eq!((r.would_delete, r.would_free_bytes), (0, 0), "{r:?}");
+        assert!(blobs.read_index(t, whole).await.unwrap().is_none());
+        assert!(blobs.read_index(t, half).await.unwrap().is_some());
+        let there = file_key(t, &Hash::of(b"there"));
+        assert!(bucket.head(&there).await.is_ok(), "the half site keeps it");
     }
 
     #[tokio::test]

@@ -4435,6 +4435,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     image_heals_begin_once_within_their_bound(h).await;
     only_live_deployments_have_jobs(h).await;
     version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h).await;
+    the_last_versions_are_the_last_ones_that_were_live(h).await;
     sweep_leases_prevent_duplicate_runs_and_allow_takeover(h).await;
     purge_tombstones_stay_in_their_tenant_and_clear(h).await;
 }
@@ -4444,9 +4445,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
 /// [`KEPT_RELEASES`] previous versions, mark older ones as `old_release`, filter by app when
 /// requested, keep `mark_versions_reclaimed` / `mark_images_delete_failed` tenant-scoped and
 /// refuse to mark the live deployment or heal a reclaimed release.
-pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaimed(
-    h: &dyn Harness,
-) {
+pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h: &dyn Harness) {
     let s = h.store();
     let (a, ua) = h.tenant().await;
     let (b, ub) = h.tenant().await;
@@ -4480,6 +4479,7 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
 
         let mut st = deployment(static_app, Environment::Live, DeploymentState::Live);
         st.manifest = Some(serde_json::json!({ "runtime": "static" }));
+        st.archive.content_hash = [i as u8; 32];
         let r = s.insert_deployment(&ca, st).await.unwrap();
         static_ids.push(r.id);
         // Ensure distinct ordering timestamps/UUIDv7s across releases.
@@ -4490,7 +4490,10 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
         drain: std::time::Duration::from_secs(3600),
     };
     // App filter on image_deployments (T-303): returns only the requested app's rows.
-    let img_rows = s.image_deployments(a, Some(server_app), clock).await.unwrap();
+    let img_rows = s
+        .image_deployments(a, Some(server_app), clock)
+        .await
+        .unwrap();
     assert_eq!(img_rows.len(), total_releases);
     assert!(img_rows.iter().all(|r| r.app_node_id == server_app));
     assert!(
@@ -4523,22 +4526,30 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
     for (idx, id) in static_ids.iter().enumerate() {
         let r = &st_by_id[id];
         if idx < old_count {
-            assert!(!r.reachable && r.old_release && !r.reclaimed, "idx {idx}: {r:?}");
+            assert!(
+                !r.reachable && r.old_release && !r.reclaimed,
+                "idx {idx}: {r:?}"
+            );
         } else {
-            assert!(r.reachable && !r.old_release && !r.reclaimed, "idx {idx}: {r:?}");
+            assert!(
+                r.reachable && !r.old_release && !r.reclaimed,
+                "idx {idx}: {r:?}"
+            );
         }
     }
     for id in &server_ids {
         assert!(
-            !st_by_id[id].old_release,
-            "static_deployments must not mark node22 releases as old_release"
+            st_by_id[id].reachable && !st_by_id[id].old_release,
+            "the static collection leaves the releases of a server runtime alone"
         );
     }
     let oldest_server = server_ids[0];
     let live_server = *server_ids.last().unwrap();
     // Another tenant cannot mark tenant a's versions reclaimed or delete_failed.
     assert_eq!(
-        s.mark_versions_reclaimed(b, &[oldest_server]).await.unwrap(),
+        s.mark_versions_reclaimed(b, &[oldest_server])
+            .await
+            .unwrap(),
         0
     );
     s.mark_images_delete_failed(b, &[oldest_server])
@@ -4560,11 +4571,15 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
     // Marking the oldest release reclaimed sets artifacts_reclaimed_at, is idempotent, and
     // prevents begin_image_heal from starting a rebuild.
     assert_eq!(
-        s.mark_versions_reclaimed(a, &[oldest_server]).await.unwrap(),
+        s.mark_versions_reclaimed(a, &[oldest_server])
+            .await
+            .unwrap(),
         1
     );
     assert_eq!(
-        s.mark_versions_reclaimed(a, &[oldest_server]).await.unwrap(),
+        s.mark_versions_reclaimed(a, &[oldest_server])
+            .await
+            .unwrap(),
         0
     );
     let row = s
@@ -4603,7 +4618,117 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
     assert!(!after[&server_ids[1]].delete_failed);
 }
 
-/// Card IMAGE-LIFE (Rule 4, backlog T-303): platform-wide sweep leases ensure two replicas never
+/// Card IMAGE-LIFE: which versions are the last 10 ([`KEPT_RELEASES`]), when people go back and
+/// publish again, when releases have the same content, when a request waits for a person, and while
+/// a run still uses a version. Both sweeps answer the same.
+pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let c = ctx(t, u);
+    let (server, still) = (h.app_node(t, u).await, h.app_node(t, u).await);
+    for (n, slug) in [(server, "last-server"), (still, "last-static")] {
+        s.insert_app(&c, app(n, &unique(slug)))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let publish = |content: u8| async move {
+        let mut d = deployment(server, Environment::Live, DeploymentState::Live);
+        d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+        d.image_digest = Some(format!("sha256:{content:064x}"));
+        let image = s.insert_deployment(&ctx(t, u), d).await.unwrap().id;
+        let mut d = deployment(still, Environment::Live, DeploymentState::Live);
+        d.archive.content_hash = [content; 32];
+        let site = s.insert_deployment(&ctx(t, u), d).await.unwrap().id;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        (image, site)
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    let clock = ImageClock {
+        grace: hour,
+        drain: hour,
+    };
+    // The places in `all` of the old releases.
+    let old = |all: Vec<(Uuid, Uuid)>| async move {
+        let images: Vec<Uuid> = s
+            .image_deployments(t, Some(server), clock)
+            .await
+            .unwrap()
+            .into_iter()
+            .inspect(|d| assert_eq!(d.keep, !d.old_release))
+            .filter(|d| d.old_release)
+            .map(|d| d.id)
+            .collect();
+        let sites: Vec<Uuid> = s
+            .static_deployments(t)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.app_node_id == still)
+            .inspect(|d| assert_eq!(d.reachable, !d.old_release))
+            .filter(|d| d.old_release)
+            .map(|d| d.id)
+            .collect();
+        let at = |ids: &[Uuid], f: fn(&(Uuid, Uuid)) -> Uuid| -> Vec<usize> {
+            (0..all.len())
+                .filter(|i| ids.contains(&f(&all[*i])))
+                .collect()
+        };
+        (at(&images, |r| r.0), at(&sites, |r| r.1))
+    };
+    let mut all = Vec::new();
+    for content in 1..=12 {
+        all.push(publish(content).await);
+    }
+    // 12 is live, 2 to 11 are the last 10.
+    assert_eq!(old(all.clone()).await, (vec![0], vec![0]));
+    // The person goes back to 2, which was live long ago, and publishes 13: 2 went live after 12,
+    // so it stays with its first release, and 3 is now the oldest.
+    all.push(publish(2).await);
+    assert_eq!(old(all.clone()).await, (vec![0], vec![0]));
+    all.push(publish(13).await);
+    assert_eq!(old(all.clone()).await, (vec![0, 2], vec![0, 2]));
+    // Going back and forth between two versions pushes nothing out.
+    for content in [12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13] {
+        all.push(publish(content).await);
+    }
+    assert_eq!(old(all.clone()).await, (vec![0, 2], vec![0, 2]));
+    // An open request of an agent to go back keeps its version; one that ran out does not.
+    let at = crate::now();
+    for (node, d) in [(server, all[0].0), (still, all[0].1)] {
+        s.request_app_approval(&c, new_approval(node, d), 10, at)
+            .await
+            .unwrap();
+    }
+    for (node, d) in [(server, all[2].0), (still, all[2].1)] {
+        let mut a = new_approval(node, d);
+        a.expires_at = at + time::Duration::milliseconds(1);
+        s.request_app_approval(&c, a, 10, at).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(old(all.clone()).await, (vec![2], vec![2]));
+    // A run that still uses the version (a scheduled job, or a visitor) keeps its image, also when
+    // the platform gave the version up already.
+    let claim = SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: hour,
+        replaces: None,
+        abandoned: None,
+    };
+    s.claim_sandbox_slot(t, all[2].0, Environment::Live, claim)
+        .await
+        .unwrap();
+    assert_eq!(old(all.clone()).await.0, Vec::<usize>::new());
+    assert_eq!(s.mark_versions_reclaimed(t, &[all[2].0]).await.unwrap(), 1);
+    assert_eq!(old(all.clone()).await.0, Vec::<usize>::new());
+    // A version that was given up stays so, also when its content is live again.
+    s.mark_versions_reclaimed(t, &[all[2].1]).await.unwrap();
+    all.push(publish(3).await);
+    assert_eq!(old(all.clone()).await.1, vec![2, 3]);
+}
+
+/// Card IMAGE-LIFE (backlog T-303): platform-wide sweep leases ensure two replicas never
 /// run the same periodic sweep twice, keep `ImageGc` and `StaticGc` independent, enforce
 /// cooldown after completion, and allow takeover once a lease expires.
 pub(crate) async fn sweep_leases_prevent_duplicate_runs_and_allow_takeover(h: &dyn Harness) {
@@ -4611,13 +4736,33 @@ pub(crate) async fn sweep_leases_prevent_duplicate_runs_and_allow_takeover(h: &d
     let h1 = Uuid::now_v7();
     let h2 = Uuid::now_v7();
     let lease = std::time::Duration::from_secs(60);
-    assert!(s.claim_sweep_lease(SweepKind::ImageGc, h1, lease).await.unwrap());
+    assert!(
+        s.claim_sweep_lease(SweepKind::ImageGc, h1, lease)
+            .await
+            .unwrap()
+    );
     // Second replica cannot claim while held; wrong holder cannot renew.
-    assert!(!s.claim_sweep_lease(SweepKind::ImageGc, h2, lease).await.unwrap());
-    assert!(!s.renew_sweep_lease(SweepKind::ImageGc, h2, lease).await.unwrap());
-    assert!(s.renew_sweep_lease(SweepKind::ImageGc, h1, lease).await.unwrap());
+    assert!(
+        !s.claim_sweep_lease(SweepKind::ImageGc, h2, lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.renew_sweep_lease(SweepKind::ImageGc, h2, lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.renew_sweep_lease(SweepKind::ImageGc, h1, lease)
+            .await
+            .unwrap()
+    );
     // StaticGc uses its own independent row.
-    assert!(s.claim_sweep_lease(SweepKind::StaticGc, h2, lease).await.unwrap());
+    assert!(
+        s.claim_sweep_lease(SweepKind::StaticGc, h2, lease)
+            .await
+            .unwrap()
+    );
     s.finish_sweep_lease(SweepKind::StaticGc, h2, std::time::Duration::ZERO)
         .await
         .unwrap();
@@ -4625,7 +4770,11 @@ pub(crate) async fn sweep_leases_prevent_duplicate_runs_and_allow_takeover(h: &d
     s.finish_sweep_lease(SweepKind::ImageGc, h1, std::time::Duration::from_secs(60))
         .await
         .unwrap();
-    assert!(!s.claim_sweep_lease(SweepKind::ImageGc, h2, lease).await.unwrap());
+    assert!(
+        !s.claim_sweep_lease(SweepKind::ImageGc, h2, lease)
+            .await
+            .unwrap()
+    );
     // Reset to zero cooldown so a short lease can be tested for expiry takeover.
     s.finish_sweep_lease(SweepKind::ImageGc, h1, std::time::Duration::ZERO)
         .await
@@ -4638,8 +4787,16 @@ pub(crate) async fn sweep_leases_prevent_duplicate_runs_and_allow_takeover(h: &d
     );
     tokio::time::sleep(std::time::Duration::from_millis(35)).await;
     // Expired lease: holder 1 cannot renew, holder 2 takes over.
-    assert!(!s.renew_sweep_lease(SweepKind::ImageGc, h1, lease).await.unwrap());
-    assert!(s.claim_sweep_lease(SweepKind::ImageGc, h2, lease).await.unwrap());
+    assert!(
+        !s.renew_sweep_lease(SweepKind::ImageGc, h1, lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.claim_sweep_lease(SweepKind::ImageGc, h2, lease)
+            .await
+            .unwrap()
+    );
     s.finish_sweep_lease(SweepKind::ImageGc, h2, std::time::Duration::ZERO)
         .await
         .unwrap();
@@ -4657,6 +4814,23 @@ pub(crate) async fn purge_tombstones_stay_in_their_tenant_and_clear(h: &dyn Harn
         .await
         .unwrap()
         .unwrap();
+    let mut server = deployment(n, Environment::Preview, DeploymentState::Running);
+    server.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+    s.insert_deployment(&ca, server).await.unwrap();
+    // An app that never had an image leaves none.
+    let still = h.app_node(a, ua).await;
+    s.insert_app(&ca, app(still, &unique("tomb-static")))
+        .await
+        .unwrap()
+        .unwrap();
+    s.insert_deployment(
+        &ca,
+        deployment(still, Environment::Live, DeploymentState::Live),
+    )
+    .await
+    .unwrap();
+    s.remove_app(a, still).await.unwrap();
+    assert!(s.purge_tombstone(a, still).await.unwrap().is_none());
     assert!(s.purge_tombstone(a, n).await.unwrap().is_none());
     s.remove_app(a, n).await.unwrap();
     let purged_at = s
@@ -4668,6 +4842,12 @@ pub(crate) async fn purge_tombstones_stay_in_their_tenant_and_clear(h: &dyn Harn
     assert!(s.purge_tombstone(b, n).await.unwrap().is_none());
     s.clear_purge_tombstone(b, n).await.unwrap();
     assert_eq!(s.purge_tombstone(a, n).await.unwrap(), Some(purged_at));
+    // The clean-up sees only old ones.
+    let old = |age| async move { s.old_purge_tombstones(age, 10_000).await.unwrap() };
+    let hour = std::time::Duration::from_secs(3600);
+    assert!(!old(hour).await.contains(&(a, n)));
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(old(std::time::Duration::ZERO).await.contains(&(a, n)));
     // Clearing in tenant a removes it; removing an already-gone app does not re-insert it.
     s.clear_purge_tombstone(a, n).await.unwrap();
     assert!(s.purge_tombstone(a, n).await.unwrap().is_none());
@@ -8058,6 +8238,45 @@ pub(crate) mod tests {
         assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
     }
 
+    /// Card IMAGE-LIFE: the lease of a sweep belongs to the platform. A connection in the context of
+    /// a tenant can neither see, take nor end it.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_tenant_cannot_touch_the_sweep_leases(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let (a, _) = h.tenant().await;
+        let begin = || crate::journal::postgres::begin_tenant(&pool, a);
+        let insert = "insert into app_sweep_leases (kind, holder, claimed_until, next_run_at) \
+                      values ('image_gc', gen_random_uuid(), now(), now())";
+        let mut tx = begin().await.unwrap();
+        let e = sqlx::query(insert).execute(&mut *tx).await.unwrap_err();
+        assert_eq!(e.as_database_error().unwrap().code().unwrap(), "42501");
+        drop(tx);
+        let (holder, lease) = (Uuid::now_v7(), std::time::Duration::from_secs(60));
+        let s = h.store();
+        assert!(
+            s.claim_sweep_lease(SweepKind::ImageGc, holder, lease)
+                .await
+                .unwrap()
+        );
+        for change in [
+            "update app_sweep_leases set claimed_until = now()",
+            "delete from app_sweep_leases",
+        ] {
+            let mut tx = begin().await.unwrap();
+            let done = sqlx::query(change).execute(&mut *tx).await.unwrap();
+            assert_eq!(done.rows_affected(), 0);
+            tx.commit().await.unwrap();
+        }
+        assert!(
+            s.renew_sweep_lease(SweepKind::ImageGc, holder, lease)
+                .await
+                .unwrap()
+        );
+    }
+
     /// Card PUBLISH-2 (Kimi r12, 1): the app goes to the trash while a release runs, and a server of the
     /// release before runs the hook, which leaves the record. The release writes nothing more.
     /// A trash of another app or from before the record changes nothing.
@@ -8249,5 +8468,6 @@ pub(crate) mod tests {
         release_runs_are_records_of_their_app(&h).await;
         version_retention_keeps_live_and_last_ten_and_marks_reclaimed(&h).await;
         purge_tombstones_stay_in_their_tenant_and_clear(&h).await;
+        the_last_versions_are_the_last_ones_that_were_live(&h).await;
     }
 }

@@ -62,6 +62,7 @@ pub mod runtime_api;
 pub mod runtime_tokens;
 pub mod sandboxes;
 pub mod secrets;
+mod sweep_lease;
 pub mod workload_tokens;
 
 #[cfg(test)]
@@ -223,6 +224,12 @@ pub struct AppDeployment {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub published_at: Option<OffsetDateTime>,
+    /// Nobody can go back to this version any more (card IMAGE-LIFE).
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reclaimed_at: Option<OffsetDateTime>,
 }
 
 /// `App`.
@@ -2108,5 +2115,6 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         created_by: r.created_by,
         created_at: r.created_at,
         published_at: r.published_at,
+        reclaimed_at: r.artifacts_reclaimed_at,
     }
 }

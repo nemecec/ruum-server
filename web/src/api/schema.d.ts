@@ -1744,7 +1744,8 @@ export interface paths {
          *     deployment of that version in `error.details.deployment_id`): its rollback goes through
          *     `publishAppDeployment`, where it waits for a person. A rollback of a `node22` app
          *     can fail as there: `409 conflict` with `error.details.reason` `image_rebuilding` (with
-         *     `Retry-After`), `image_gone` or `registry_unavailable` (see `publishAppDeployment`).
+         *     `Retry-After`), `image_gone` or `registry_unavailable` (see `publishAppDeployment`). A
+         *     version that the platform gave up to make room is `version_reclaimed`.
          */
         post: operations["restoreVersion"];
         delete?: never;
@@ -3749,6 +3750,12 @@ export interface paths {
          *     version, and the answer meanwhile is `409 conflict` with `error.details.reason`
          *     `image_rebuilding` and `Retry-After`. Nothing changes; send the same call again then. Such
          *     an answer does not use up an agent's approval, whose 15 minutes still run.
+         *
+         *     The live version and the last 10 different versions before it stay available (card
+         *     IMAGE-LIFE). A rollback to an older one that the platform gave up to make room
+         *     (`AppDeployment.reclaimed_at`) is `409 conflict` with `error.details.reason`
+         *     `version_reclaimed`; when the files of a static version are missing, `version_files_gone`.
+         *     Nothing changes.
          */
         post: operations["publishAppDeployment"];
         delete?: never;
@@ -7118,6 +7125,8 @@ export interface components {
             created_by: components["schemas"]["ActorPair"];
             created_at: components["schemas"]["Timestamp"];
             published_at: components["schemas"]["Timestamp"] | null;
+            /** @description Only on an older live version whose image or files the platform deleted to make room. The live version and the last 10 different versions before it stay. Going back to this one is refused (`409 conflict`, `error.details.reason` `version_reclaimed`). Absent otherwise. */
+            reclaimed_at?: components["schemas"]["Timestamp"];
         };
         AppDeploymentPage: {
             items: components["schemas"]["AppDeployment"][];

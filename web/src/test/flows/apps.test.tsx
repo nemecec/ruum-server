@@ -297,6 +297,14 @@ describe('apps (card UI-APPS)', () => {
     expect(seen.some((r) => r.path.includes('/secrets'))).toBe(false)
   })
 
+  it('says at a version whose files are gone that nobody can go back to it (card IMAGE-LIFE)', async () => {
+    const old = appState(appIds.app).deployments.find((d) => d.id === appIds.live1)!
+    old.reclaimed_at = '2026-12-01T10:00:00Z'
+    renderApp(`${app}/versions`)
+    expect(await screen.findByText('Too old to go back to')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Go back/ })).not.toBeInTheDocument()
+  })
+
   it('reads every live version for the numbers, and only one bounded page of previews', async () => {
     const seen = recordRequests()
     renderApp(app)

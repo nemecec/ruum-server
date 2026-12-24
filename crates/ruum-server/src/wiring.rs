@@ -473,9 +473,7 @@ pub fn install_apps(
         );
     }
     if services.apps.reclaim_old_versions() {
-        tracing::info!(
-            "old app version reclamation is enabled (RUUM_APP_VERSION_RECLAIM)"
-        );
+        tracing::info!("old app version reclamation is enabled (RUUM_APP_VERSION_RECLAIM)");
     }
     if services.apps.tombstone_erase() {
         tracing::info!(
