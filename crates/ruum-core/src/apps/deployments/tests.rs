@@ -613,6 +613,35 @@ async fn refusals_come_before_the_answer_and_leave_nothing() {
     assert_eq!(e1.to_api(), source::source_not_found().to_api());
 }
 
+/// Card FILES-SAFE, FILES-4 (backlog S-47): a deployment marks every chunk of its archive, so a garbage
+/// collection at the same time leaves the chunks that it reuses.
+#[tokio::test]
+async fn a_deployment_marks_the_chunks_of_its_archive() {
+    let mut w = world().await;
+    let store = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+    let mut parts = crate::apps::AppParts::memory(None);
+    parts.store = store.clone();
+    crate::apps::install(&mut w.s, parts).unwrap();
+    let app = w.app("Marks").await;
+    let site = w
+        .folder("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let d = w.preview(app, site, None).await;
+    let row = crate::apps::store::AppStore::get_deployment(&*store, w.team.id, app, d.id)
+        .await
+        .unwrap();
+    let archive = crate::blobs::Manifest::decode(
+        crate::blobs::ManifestFormat::ChunksV1,
+        &row.unwrap().archive.chunks,
+    )
+    .unwrap();
+    assert!(!archive.chunks.is_empty());
+    let marked = store.marked_chunks();
+    for c in &archive.chunks {
+        assert!(marked.contains(&c.hash), "{marked:?}");
+    }
+}
+
 #[tokio::test]
 async fn drafts_supersede_and_the_sweeper_ends_expired_previews() {
     let w = world().await;

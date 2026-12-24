@@ -1597,8 +1597,10 @@ export interface paths {
          * Replace file content in one request
          * @description For small files (at most 32 MiB): the body is the whole new content, and the server chunks
          *     it. Needs `edit`. Use `If-Match` with the version ID (`"<version_id>"`) to avoid lost
-         *     updates. Larger files use `POST /v1/uploads`. Writes `version.created`.
-         *     `coalesce=false` always makes a new version (see the parameter).
+         *     updates: such a save always makes a new version, so the next save with the same
+         *     `If-Match` fails with `412`. A save without `If-Match` may still replace the content of
+         *     the head version under the same version ID (see `coalesce`).
+         *     Larger files use `POST /v1/uploads`. Writes `version.created`.
          *
          *     A typed node (step 2: a database) fails with `409 conflict`, also for an `edit` share
          *     link: the manifest of a typed node changes only through the type's own operations
@@ -1802,6 +1804,10 @@ export interface paths {
          * @description Needs `view`. Runs the best matching diff plugin (or `plugin`) and returns the one change
          *     model of design section 5.4. The fallback chain ends with the binary plugin, so a diff
          *     always has a result. Results are cached by `(plugin, hash of from, hash of to)`.
+         *     Each plugin has a limit of size: over it, the next plugin of the chain runs. The text, JSON
+         *     and XML plugins also have a limit of time: after it, the result has what was found. An image
+         *     with too many pixels gets no pixel diff. All set `truncated`. With `plugin`, versions
+         *     over its size fail with `422`. A tenant's diffs run one after the other on each server.
          */
         get: operations["diffVersions"];
         put?: never;
@@ -5276,7 +5282,7 @@ export interface components {
          *     scope: inside `subtree` only, roles up to `max_role`, until `expires_at`.
          */
         AgentScope: {
-            /** @description The folder the agent may touch. `null` means everything the user can reach in the tenant. */
+            /** @description The folder the agent may touch. `null` means everything the user can reach in the tenant. A folder that is not in the tenant gives `404`. When the folder is purged, the agent keeps this ID and reaches no item until it gets another scope; the changes feed still has the past entries of the folder that its user may see. */
             subtree: components["schemas"]["Uuid"] | null;
             /**
              * @description The highest role the agent may use. The `share` permission follows it: with `manage`
@@ -5697,7 +5703,7 @@ export interface components {
              */
             target: "new_version";
             node_id: components["schemas"]["Uuid"];
-            /** @description Fail with `version_mismatch` at completion if the head is no longer this version. */
+            /** @description Fail with `version_mismatch` at completion if the head is no longer this version. Such an upload always makes a new version, whatever `coalesce` says. */
             base_version?: components["schemas"]["Uuid"] | null;
             /**
              * @description Whether the new version may join the head version (C-8, decision 0003-6). With the default `true`, an upload by the same actor within the coalescing window of the version policy (10 minutes) replaces the content of the head version. With `false` the upload always makes a new version, so the content before it stays in the history; the web UI sends it for "Upload new version".
@@ -10185,7 +10191,7 @@ export interface operations {
     putContent: {
         parameters: {
             query?: {
-                /** @description Whether the save may join the head version (C-8, decision 0003-6). With the default `true`, a save by the same actor within the coalescing window of the version policy (10 minutes) replaces the content of the head version, as for automatic saves. With `false` the save always makes a new version, so the content before it stays in the history; send it for an explicit "upload a new version". */
+                /** @description Whether the save may join the head version (C-8, decision 0003-6). With the default `true`, a save by the same actor within the coalescing window of the version policy (10 minutes) replaces the content of the head version, as for automatic saves. With `false`, or with `If-Match`, the save always makes a new version, so the content before it stays in the history; send `false` for an explicit "upload a new version". */
                 coalesce?: boolean;
             };
             header?: {

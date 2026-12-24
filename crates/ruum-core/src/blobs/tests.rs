@@ -381,7 +381,8 @@ async fn saves_by_the_same_actor_coalesce() {
                 .await
         }
     };
-    let r = put(ctx.clone(), b"two", Some(v1.id)).await.unwrap();
+    // Without a precondition: a save with one never joins the head (card FILES-SAFE, FILES-5).
+    let r = put(ctx.clone(), b"two", None).await.unwrap();
     assert_eq!(r.value.1.id, v1.id, "same actor inside the window: merged");
     let e = w.journal.entries(w.tenant).pop().unwrap();
     assert_eq!(e.data["coalesced"], true);
@@ -727,6 +728,224 @@ async fn diffs_use_the_best_plugin() {
     assert_eq!(
         code(diffs.diff(&stranger, node.id, v1.id, v2.id, None).await),
         ErrorCode::NotFound
+    );
+}
+
+/// Card FILES-SAFE, FILES-4: a restore and a copy use the chunks of an older version again. They
+/// mark them, so the version can go meanwhile and a garbage collection still leaves the chunks.
+#[tokio::test]
+async fn a_restore_and_a_copy_mark_the_chunks() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "r.txt"), b"first")
+        .await
+        .unwrap()
+        .value;
+    let b = w.user_with(Role::Edit, w.docs).await;
+    w.store
+        .put_content(&b, node.id, Bytes::from_static(b"second"), None, None)
+        .await
+        .unwrap();
+    let other = upload(&*w.store, &a, new_file(&w, "to.txt"), b"other")
+        .await
+        .unwrap()
+        .value
+        .0;
+    w.store.age_chunks(time::Duration::hours(100));
+    let fresh = |data: &[u8]| {
+        w.store.marked_at(w.tenant, Hash::of(data)) > crate::now() - time::Duration::hours(1)
+    };
+    assert!(!fresh(b"first") && !fresh(b"second"));
+    w.store.copy_head(&a, node.id, other).await.unwrap();
+    assert!(fresh(b"second") && !fresh(b"first"));
+    crate::versions::VersionStore::restore(&*w.store, &a, node.id, v1.id)
+        .await
+        .unwrap();
+    assert!(fresh(b"first"));
+}
+
+/// Card FILES-SAFE (Kimi's independent review): the store compares the expected head under the lock that
+/// makes the version. Two writes that both saw the same head before cannot both follow it.
+#[tokio::test]
+async fn a_commit_compares_the_expected_head() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "if.txt"), b"first")
+        .await
+        .unwrap()
+        .value;
+    let commit = |data: &'static [u8], refused: fn() -> Error| {
+        let expected = super::memory::Expected {
+            version: v1.id,
+            refused,
+        };
+        let manifest = manifest_of(data, SMALL_CHUNKING);
+        w.store.commit(
+            &a,
+            node.clone(),
+            manifest,
+            None,
+            None,
+            false,
+            Some(expected),
+        )
+    };
+    let v2 = commit(b"second", logic::precondition_failed)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let late = commit(b"third", logic::precondition_failed).await;
+    assert_eq!(code(late), ErrorCode::PreconditionFailed);
+    let late = commit(b"third", logic::version_mismatch).await;
+    assert_eq!(code(late), ErrorCode::VersionMismatch);
+    let ids: Vec<_> = w.store.versions_of(node.id).iter().map(|v| v.id).collect();
+    assert_eq!(ids, [v1.id, v2.id]);
+}
+
+/// Card FILES-SAFE: the answer of another plugin of the chain is never the answer of the plugin that
+/// a caller names.
+#[tokio::test]
+async fn a_cached_fallback_is_not_the_answer_of_a_named_plugin() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let b = w.user_with(Role::Edit, w.docs).await;
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "x.json"), b"no json")
+        .await
+        .unwrap()
+        .value;
+    let v2 = w
+        .store
+        .put_content(&b, node.id, Bytes::from_static(b"also none"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let diffs = PluginDiffService::new(w.nodes.clone(), w.store.clone(), w.store.clone());
+    let r = diffs.diff(&a, node.id, v1.id, v2.id, None).await.unwrap();
+    assert_eq!(r.plugin, "text@1.0.0");
+    let named = diffs.diff(&a, node.id, v1.id, v2.id, Some("json".into()));
+    assert_eq!(code(named.await), ErrorCode::ValidationFailed);
+}
+
+/// A diff plugin for every content that waits in `diff` until the test lets it go.
+struct HeldPlugin {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::versions::DiffPlugin for HeldPlugin {
+    fn id(&self) -> &str {
+        "held@1.0.0"
+    }
+    fn matches(&self, _: &crate::versions::diff::ContentInfo<'_>) -> Option<u32> {
+        Some(100)
+    }
+    fn diff(&self, _: &[u8], _: &[u8]) -> Result<crate::versions::DiffResult> {
+        self.started.send(()).unwrap();
+        self.go
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        Ok(crate::versions::plugins::equal_result("held@1.0.0"))
+    }
+}
+
+/// Card FILES-SAFE, FILES-2: a diff runs on the blocking pool. This runtime has one thread, so a
+/// plugin that ran on it would stop the test (and the health check of a server) until it ends.
+#[tokio::test]
+async fn a_diff_that_works_long_does_not_hold_the_runtime() {
+    use std::time::Duration;
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let b = w.user_with(Role::Edit, w.docs).await;
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "h.txt"), b"one")
+        .await
+        .unwrap()
+        .value;
+    let v2 = w
+        .store
+        .put_content(&b, node.id, Bytes::from_static(b"two"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let (started, mut runs) = tokio::sync::mpsc::unbounded_channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let diffs = Arc::new(PluginDiffService::with_registry(
+        w.nodes.clone(),
+        w.store.clone(),
+        w.store.clone(),
+        crate::versions::diff::DiffRegistry::new(vec![Box::new(HeldPlugin {
+            started,
+            go: std::sync::Mutex::new(held),
+        })]),
+    ));
+    let ask = || {
+        let (diffs, a) = (diffs.clone(), a.clone());
+        tokio::spawn(async move { diffs.diff(&a, node.id, v1.id, v2.id, None).await })
+    };
+    let first = ask();
+    tokio::time::timeout(Duration::from_secs(10), runs.recv())
+        .await
+        .expect("the plugin runs")
+        .unwrap();
+    // The runtime still works. A second diff of the tenant waits for its slot, also when the
+    // first request is gone: its plugin still runs.
+    first.abort();
+    let second = ask();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), runs.recv())
+            .await
+            .is_err(),
+        "one diff of a tenant at a time"
+    );
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), second)
+        .await
+        .expect("the second diff ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.plugin, "held@1.0.0");
+    // Two equal versions need no plugin.
+    let same = diffs.diff(&a, node.id, v1.id, v1.id, None).await.unwrap();
+    assert!(same.changes.is_empty());
+    assert!(!same.truncated);
+}
+
+/// Card FILES-SAFE, FILES-2: content over the limit of a plugin gets the next plugin of the chain
+/// and says so; a plugin that the caller names answers `422`.
+#[tokio::test]
+async fn a_plugin_reads_no_more_than_its_limit() {
+    let w = World::new().await;
+    let a = w.owner_ctx();
+    let b = w.user_with(Role::Edit, w.docs).await;
+    let big = vec![b'x'; crate::versions::plugins::MAX_STRUCTURED_BYTES as usize + 1];
+    let (node, v1) = upload(&*w.store, &a, new_file(&w, "big.txt"), &big)
+        .await
+        .unwrap()
+        .value;
+    let v2 = w
+        .store
+        .put_content(&b, node.id, Bytes::from_static(b"small"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let diffs = PluginDiffService::new(w.nodes.clone(), w.store.clone(), w.store.clone());
+    let r = diffs.diff(&a, node.id, v1.id, v2.id, None).await.unwrap();
+    assert_eq!(r.plugin, "binary@1.0.0");
+    assert!(r.truncated);
+    assert_eq!(r.changes.len(), 1);
+    assert_eq!(
+        code(
+            diffs
+                .diff(&a, node.id, v1.id, v2.id, Some("text".into()))
+                .await
+        ),
+        ErrorCode::ValidationFailed
     );
 }
 

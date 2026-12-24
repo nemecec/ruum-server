@@ -19,7 +19,7 @@
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::authz::{self, Authz, ObjectRef, Permission, RelationshipUpdate, tuples};
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::journal::memory::MemoryJournal;
 use crate::journal::{EventType, NewEntry};
 use crate::providers::store::{MemoryTypedNodeStore, NewDelivery, NewTypedNode};
@@ -34,6 +34,15 @@ struct Row {
     node: Node,
     trash_root: Option<NodeId>,
     purge_after: Option<OffsetDateTime>,
+}
+
+impl Row {
+    /// Whether this is a root of the trash whose trash period is over ([`super::trash_sweep`]).
+    fn trash_is_over(&self, now: OffsetDateTime, oldest: OffsetDateTime) -> bool {
+        self.trash_root == Some(self.node.id)
+            && self.purge_after.is_some_and(|t| t <= now)
+            && self.node.trashed_at.is_some_and(|t| t < oldest)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +122,18 @@ impl State {
     fn has_member_link(&self, tenant: TenantId, folder: NodeId, target: NodeId) -> bool {
         self.live_children(tenant, folder)
             .any(|r| rules::member_target(&r.node) == Some(target))
+    }
+
+    /// Whether the sweep of the expired trash may purge this root ([`super::trash_sweep`]): its trash
+    /// period is over, and so is the period of everything inside it that went to the trash before it,
+    /// on its own.
+    fn purge_is_due(&self, root: &Row, now: OffsetDateTime, oldest: OffsetDateTime) -> bool {
+        root.trash_is_over(now, oldest)
+            && self
+                .subtree(root.node.tenant_id, root.node.id, false)
+                .iter()
+                .filter_map(|n| self.rows.get(n))
+                .all(|r| r.trash_root != Some(r.node.id) || r.trash_is_over(now, oldest))
     }
 
     /// Whether `goal` can be reached from `from` along the edges that the graph follows for
@@ -353,6 +374,22 @@ impl MemoryNodeStore {
 
     fn st(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("nodes lock")
+    }
+
+    /// Sets the times of a root of the trash and of what went with it (for tests of the purge).
+    #[cfg(test)]
+    pub(super) fn set_trash_times(
+        &self,
+        root: NodeId,
+        trashed_at: OffsetDateTime,
+        purge_after: OffsetDateTime,
+    ) {
+        for r in self.st().rows.values_mut() {
+            if r.trash_root == Some(root) {
+                r.node.trashed_at = Some(trashed_at);
+                r.purge_after = Some(purge_after);
+            }
+        }
     }
 
     fn hooks(&self) -> Option<&dyn TypedHooks> {
@@ -604,9 +641,21 @@ impl MemoryNodeStore {
         Ok(row)
     }
 
-    /// Purges a trashed root and everything below it. The caller holds the write lock, so the
-    /// list of nodes stays true until they go.
-    async fn purge_root(&self, ctx: &Context, id: NodeId, expired: bool) -> Result<ChangeInfo> {
+    /// Purges a trashed root and everything below it. With `expired`, only a root whose trash
+    /// period is over ([`super::trash_sweep`]). The caller holds the write lock, so the list of nodes
+    /// stays true until they go.
+    pub(super) async fn purge_root(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        expired: bool,
+    ) -> Result<ChangeInfo> {
+        let now = crate::now();
+        let oldest = if expired {
+            Some(self.windows(ctx.tenant).await?.oldest(true, now))
+        } else {
+            None
+        };
         let (ids, name, links, typed_nodes) = {
             let st = self.st();
             let row = st.row(ctx.tenant, id)?;
@@ -616,6 +665,9 @@ impl MemoryNodeStore {
                     "the node is not a trashed root",
                     "read the trash again",
                 ));
+            }
+            if oldest.is_some_and(|oldest| !st.purge_is_due(row, now, oldest)) {
+                return Err(rules::trash_period_not_over());
             }
             let ids = st.subtree(ctx.tenant, id, false);
             let links: Vec<(NodeId, NodeId)> = ids
@@ -1902,6 +1954,53 @@ impl NodeStore for MemoryNodeStore {
             }
         }
         Ok((count, last))
+    }
+
+    async fn purge_expired(
+        &self,
+        tenant: TenantId,
+        limit: usize,
+        dry_run: bool,
+    ) -> Result<super::trash_sweep::ExpiredTrash> {
+        let ctx = super::trash_sweep::context(tenant);
+        let now = crate::now();
+        let oldest = self.windows(tenant).await?.oldest(true, now);
+        let (roots, mut report) = {
+            let st = self.st();
+            let mut due: Vec<(Option<OffsetDateTime>, NodeId)> = st
+                .rows
+                .values()
+                .filter(|r| r.node.tenant_id == tenant && st.purge_is_due(r, now, oldest))
+                .map(|r| (r.purge_after, r.node.id))
+                .collect();
+            due.sort();
+            let roots: Vec<NodeId> = due.into_iter().map(|(_, id)| id).collect();
+            let set: HashSet<NodeId> = roots.iter().copied().collect();
+            let mut report = super::trash_sweep::ExpiredTrash {
+                due: roots.len() as u64,
+                ..Default::default()
+            };
+            for r in st.rows.values() {
+                if r.trash_root.is_some_and(|t| set.contains(&t)) {
+                    report.nodes += 1;
+                    report.bytes += r.node.size_bytes;
+                }
+            }
+            (roots, report)
+        };
+        if dry_run {
+            return Ok(report);
+        }
+        for root in roots.into_iter().take(limit) {
+            let _w = self.writes.lock().await;
+            match self.purge_root(&ctx, root, true).await {
+                Ok(_) => report.purged += 1,
+                Err(Error::Api(e))
+                    if matches!(e.code, ErrorCode::NotFound | ErrorCode::Conflict) => {}
+                Err(_) => report.failed += 1,
+            }
+        }
+        Ok(report)
     }
 
     async fn path_of(&self, ctx: &Context, id: NodeId) -> Result<String> {

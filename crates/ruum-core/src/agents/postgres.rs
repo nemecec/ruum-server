@@ -11,7 +11,7 @@ use super::oauth::*;
 use super::*;
 use crate::actor::{Actor, PrincipalKind, require_user_actor};
 use crate::identity::postgres::{
-    PgArea, actor_cols, audit, db_code, enqueue, offset, page, unique_to_conflict,
+    PgArea, actor_cols, audit, enqueue, offset, page, unique_to_conflict,
 };
 use crate::identity::{AccessClaims, TokenType, secret, unauthenticated};
 use crate::tenants::rules::caller_user;
@@ -134,16 +134,6 @@ async fn caller_role(conn: &mut PgConnection, ctx: &Context) -> Result<Option<Me
     )
 }
 
-/// Maps the foreign key violation of a scope subtree outside the tenant to `not_found`.
-fn subtree_error(e: sqlx::Error) -> Error {
-    let e: Error = e.into();
-    if db_code(&e).as_deref() == Some("23503") {
-        Error::not_found("scope subtree")
-    } else {
-        e
-    }
-}
-
 /// Whether `owner` is a guest of `tenant`; `not_found` when `owner` is not in it. For a
 /// new agent and for a re-enable. Call it under the limit lock
 /// ([`crate::tenants::hold::lock_for_count`]), which `removeMember` takes too.
@@ -211,7 +201,8 @@ async fn check_agent_room(
 }
 
 /// Inserts an agent of `owner` in `ctx.tenant`, with the limit check, the tuples and the audit
-/// entry, in the caller's transaction. Returns the agent and the outbox row.
+/// entry, in the caller's transaction. The caller has checked the scope root
+/// ([`PgArea::check_scope_root`]). Returns the agent and the outbox row.
 pub(crate) async fn insert_agent(
     conn: &mut PgConnection,
     ctx: &Context,
@@ -266,8 +257,7 @@ pub(crate) async fn insert_agent(
     .bind(obo)
     .fetch_one(&mut *conn)
     .await
-    .map_err(subtree_error)
-    .map_err(|e| unique_to_conflict(e, "another agent of this user has this name"))?;
+    .map_err(|e| unique_to_conflict(e.into(), "another agent of this user has this name"))?;
     let agent = agent_from(&r)?;
     let outbox = enqueue(
         conn,
@@ -332,6 +322,9 @@ impl AgentStore for PgAgentStore {
     async fn register(&self, ctx: &Context, req: NewAgent) -> Result<Agent> {
         let owner = require_user_actor(ctx)?;
         let req = check_new_agent(&req)?;
+        if let Some(root) = req.scope.subtree {
+            self.area.check_scope_root(ctx, root).await?;
+        }
         let mut tx = self.area.ctx(ctx).await?;
         let (agent, outbox) = insert_agent(&mut tx, ctx, owner, req).await?;
         tx.commit().await?;
@@ -397,6 +390,19 @@ impl AgentStore for PgAgentStore {
         if let Some(s) = &change.scope {
             check_scope(s)?;
         }
+        if let Some(root) = change.scope.as_ref().and_then(|s| s.subtree) {
+            // Only the owner of the agent learns anything about the node.
+            let mut tx = self.area.ctx(ctx).await?;
+            let agent = agent_in(&mut tx, ctx.tenant, id).await?;
+            let role = caller_role(&mut tx, ctx).await?;
+            tx.commit().await?;
+            check_access(relation(ctx, &agent, role), false)?;
+            // A root that stays the same gives nothing new: an owner whose folder was purged can
+            // still narrow the role or the time.
+            if agent.scope.subtree != Some(root) {
+                self.area.check_scope_root(ctx, root).await?;
+            }
+        }
         let mut tx = self.area.ctx(ctx).await?;
         let mut agent = agent_in(&mut tx, ctx.tenant, id).await?;
         let role = caller_role(&mut tx, ctx).await?;
@@ -434,8 +440,7 @@ impl AgentStore for PgAgentStore {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(subtree_error)
-        .map_err(|e| unique_to_conflict(e, "another agent of this user has this name"))?;
+        .map_err(|e| unique_to_conflict(e.into(), "another agent of this user has this name"))?;
         let agent = agent_from(&r)?;
         audit(
             &mut tx,
@@ -1040,6 +1045,11 @@ impl OAuthServer for PgOAuthServer {
         // The client must still exist.
         self.get_client(&req.client_id).await?;
         let ctx = consent_context(who, tenant);
+        if let Some(root) = consent.new_agent.as_ref().and_then(|a| a.scope.subtree)
+            && consent.agent_id.is_none()
+        {
+            self.area.check_scope_root(&ctx, root).await?;
+        }
         let mut tx = self.area.tenant(tenant, Some(user)).await?;
         let member: bool = sqlx::query_scalar(
             "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",

@@ -242,6 +242,14 @@ pub struct World {
 
 impl World {
     pub async fn new() -> Self {
+        Self::with_blob_store(|blobs| blobs).await
+    }
+
+    /// A world whose content store uses `wrap(blobs)` (for example a store that stops inside a
+    /// call), over the same in-memory `blobs` of the world.
+    pub async fn with_blob_store(
+        wrap: impl FnOnce(Arc<MemoryBlobStore>) -> Arc<dyn BlobStore>,
+    ) -> Self {
         let tenant = TenantId::new();
         let owner = UserId::new();
         let root = NodeId::new();
@@ -276,7 +284,7 @@ impl World {
                 nodes: nodes.clone(),
                 authz: authz.clone(),
                 journal: journal.clone(),
-                blobs: blobs.clone() as Arc<dyn BlobStore>,
+                blobs: wrap(blobs.clone()),
                 tenants: None,
                 heads: Some(nodes.clone()),
             },

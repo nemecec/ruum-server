@@ -377,6 +377,13 @@ async fn main() -> anyhow::Result<()> {
     // and sessions.
     if let Some(pool) = &sweep_pool {
         tokio::spawn(ruum_core::identity::sweep::run(pool.clone(), SWEEP_EVERY));
+        // The purge of expired trash (card FILES-SAFE): off unless RUUM_TRASH_PURGE says else.
+        tokio::spawn(ruum_core::nodes::trash_sweep::run(
+            pool.clone(),
+            services.nodes.clone(),
+            config.trash_purge,
+            ruum_core::nodes::trash_sweep::SWEEP_EVERY,
+        ));
         // The mail outbox worker: share and invitation emails (decision 0003-3).
         let settings = ruum_core::identity::setup::IdentitySettings::from_env(&config.public_url)?;
         let mailer = ruum_core::identity::setup::mailer(&settings)?;

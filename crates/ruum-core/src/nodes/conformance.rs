@@ -132,6 +132,16 @@ trait Backend: Send + Sync {
     fn hooks(&self) -> &SuiteHooks;
     /// Sets the store's trash scan page (card LIM-1).
     fn set_trash_scan_page(&self, n: usize);
+    /// Sets the times of a root of the trash of tenant A, and of what went with it.
+    async fn set_trash_times(
+        &self,
+        w: &World,
+        root: NodeId,
+        trashed_at: OffsetDateTime,
+        purge_after: OffsetDateTime,
+    );
+    /// The purge of one root as the sweep of the expired trash calls it.
+    async fn purge_expired_root(&self, w: &World, root: NodeId) -> Result<ChangeInfo>;
 }
 
 fn code<T: std::fmt::Debug>(r: Result<T>) -> &'static str {
@@ -200,6 +210,7 @@ async fn run(w: &World, b: &dyn Backend) {
     trash_and_restore(w, b).await;
     trash_by_type(w, b).await;
     trash_by_type_pages(w, b).await;
+    expired_trash(w, b).await;
     links(w, b).await;
     member_link_loops(w, b).await;
     isolation(w, b).await;
@@ -1097,6 +1108,92 @@ async fn trash_and_restore(w: &World, b: &dyn Backend) {
     assert!(n >= 1);
     assert!(last.is_some());
     assert_eq!(code(s.get(&o, bin.id).await), "404");
+}
+
+/// The purge of expired trash (card FILES-SAFE, AUTHZ-5): only roots whose period is over, by the
+/// time written at the trash and by the plan (team: 60 days for admins); the dry run deletes
+/// nothing; the times are checked again at the purge of each root.
+async fn expired_trash(w: &World, b: &dyn Backend) {
+    use super::trash_sweep::{ExpiredTrash, TrashPurge, sweep};
+    let m = w.user(w.member);
+    let s = b.nodes();
+    let days = time::Duration::days;
+    let now = crate::now();
+    let old = mk(b, &m, folder(w.root, "Expired")).await;
+    let inner = mk(b, &m, file(old.id, "inner.txt")).await;
+    let young = mk(b, &m, folder(w.root, "Not expired")).await;
+    // Trashed under a plan with a shorter period than the plan has now.
+    let longer = mk(b, &m, folder(w.root, "Longer plan")).await;
+    for n in [&old, &young, &longer] {
+        s.trash(&m, n.id, None).await.unwrap();
+    }
+    let nothing = ExpiredTrash::default();
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), nothing);
+    b.set_trash_times(w, old.id, now - days(61), now - days(1))
+        .await;
+    b.set_trash_times(w, young.id, now - days(59), now + days(1))
+        .await;
+    b.set_trash_times(w, longer.id, now - days(31), now - days(1))
+        .await;
+
+    let due = ExpiredTrash {
+        due: 1,
+        nodes: 2,
+        ..nothing
+    };
+    assert_eq!(s.purge_expired(w.a, 100, true).await.unwrap(), due);
+    assert_eq!(sweep(s, &[w.a, w.b], TrashPurge::Count).await, due);
+    assert_eq!(sweep(s, &[w.a, w.b], TrashPurge::Off).await, nothing);
+    assert_eq!(s.purge_expired(w.b, 100, false).await.unwrap(), nothing);
+    assert_eq!(s.purge_expired(w.a, 0, false).await.unwrap(), due);
+    assert!(s.get(&m, old.id).await.is_ok(), "nothing was deleted yet");
+
+    // The purge of a root looks at the times again, whatever list it came from.
+    for n in [&young, &longer] {
+        assert_eq!(code(b.purge_expired_root(w, n.id).await), "409");
+    }
+    let before = b.events(w).await.len();
+    let done = sweep(s, &[w.a, w.b], TrashPurge::On).await;
+    assert_eq!(done, ExpiredTrash { purged: 1, ..due });
+    assert_eq!(&b.events(w).await[before..], ["node.purged"]);
+    assert_eq!(code(s.get(&m, old.id).await), "404");
+    assert_eq!(code(s.get(&m, inner.id).await), "404");
+    for n in [&young, &longer] {
+        assert!(s.get(&m, n.id).await.unwrap().trashed_at.is_some());
+    }
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), nothing);
+
+    // An item that went to the trash on its own, deep inside a folder that followed it, under a plan
+    // with a longer period: the folder waits for it. A purge by a person does not.
+    let outer = mk(b, &m, folder(w.root, "Outer")).await;
+    let middle = mk(b, &m, folder(outer.id, "Middle")).await;
+    let own = mk(b, &m, file(middle.id, "own.txt")).await;
+    s.trash(&m, own.id, None).await.unwrap();
+    s.trash(&m, outer.id, None).await.unwrap();
+    b.set_trash_times(w, own.id, now - days(62), now + days(29))
+        .await;
+    b.set_trash_times(w, outer.id, now - days(61), now - days(1))
+        .await;
+    assert_eq!(s.purge_expired(w.a, 100, true).await.unwrap(), nothing);
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), nothing);
+    assert_eq!(code(b.purge_expired_root(w, outer.id).await), "409");
+    assert!(s.get(&m, own.id).await.unwrap().trashed_at.is_some());
+    // Both periods are over: one round takes both. The folder is the older one here, so the item is
+    // gone with it.
+    b.set_trash_times(w, own.id, now - days(62), now - days(1))
+        .await;
+    b.set_trash_times(w, outer.id, now - days(61), now - days(2))
+        .await;
+    let both = ExpiredTrash {
+        due: 2,
+        nodes: 3,
+        purged: 1,
+        ..nothing
+    };
+    assert_eq!(s.purge_expired(w.a, 100, false).await.unwrap(), both);
+    for n in [&outer, &middle, &own] {
+        assert_eq!(code(s.get(&m, n.id).await), "404");
+    }
 }
 
 /// The trash by type (`listTrash` with `type`, card UI-3): typed nodes trashed on their own and
@@ -2022,6 +2119,19 @@ impl Backend for Mem {
     fn set_trash_scan_page(&self, n: usize) {
         self.nodes.set_trash_scan_page(n);
     }
+    async fn set_trash_times(
+        &self,
+        _: &World,
+        root: NodeId,
+        trashed_at: OffsetDateTime,
+        purge_after: OffsetDateTime,
+    ) {
+        self.nodes.set_trash_times(root, trashed_at, purge_after);
+    }
+    async fn purge_expired_root(&self, w: &World, root: NodeId) -> Result<ChangeInfo> {
+        let ctx = super::trash_sweep::context(w.a);
+        self.nodes.purge_root(&ctx, root, true).await
+    }
 }
 
 fn tenant(id: TenantId, root: NodeId) -> Tenant {
@@ -2116,6 +2226,33 @@ impl Backend for Pg {
     }
     fn set_trash_scan_page(&self, n: usize) {
         self.nodes.set_trash_scan_page(n);
+    }
+    async fn set_trash_times(
+        &self,
+        w: &World,
+        root: NodeId,
+        trashed_at: OffsetDateTime,
+        purge_after: OffsetDateTime,
+    ) {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, w.a)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update nodes set trashed_at = $3, purge_after = $4 \
+             where tenant_id = $1 and trash_root = $2",
+        )
+        .bind(w.a.0)
+        .bind(root.0)
+        .bind(trashed_at)
+        .bind(purge_after)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    async fn purge_expired_root(&self, w: &World, root: NodeId) -> Result<ChangeInfo> {
+        let ctx = super::trash_sweep::context(w.a);
+        self.nodes.purge_root(&ctx, root, true).await
     }
 }
 
@@ -2216,6 +2353,106 @@ async fn postgres_stores_conform(pool: PgPool) {
     run(&w, &b).await;
     // Every outbox row was applied after its commit.
     assert_eq!(crate::authz::outbox::pending_count(&pool).await.unwrap(), 0);
+}
+
+/// Card FILES-SAFE, AUTHZ-6: an agent whose scope is inside a trashed folder does not stop its
+/// purge, also when the agent is disabled because its owner left. Afterwards the agent reaches
+/// nothing: not the folder, and never the whole tenant.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_scope_does_not_stop_a_purge(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let s = postgres::PgNodeStore::new(pool.clone(), w.authz.clone());
+    let m = w.user(w.member);
+    let client = s.create(&m, folder(w.root, "Client")).await.unwrap().value;
+    let drafts = s.create(&m, folder(client.id, "Drafts")).await.unwrap();
+    let drafts = drafts.value;
+    let mut agents = Vec::new();
+    for (name, scope, left) in [("left", client.id, true), ("live", drafts.id, false)] {
+        let id = uuid::Uuid::now_v7();
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into agents (id, tenant_id, owner_id, name, scope_subtree, scope_max_role, \
+             disabled_at, disabled_reason, created_kind, created_by) \
+             values ($1, $2, $3, $4, $5, 'manage', case when $6 then now() end, \
+             case when $6 then 'owner_left'::agent_disabled_reason end, 'user', $3)",
+        )
+        .bind(id)
+        .bind(w.a.0)
+        .bind(w.member.0)
+        .bind(name)
+        .bind(scope.0)
+        .bind(left)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        agents.push((id, scope));
+    }
+    s.trash(&m, client.id, None).await.unwrap();
+    s.purge(&w.user(w.owner), client.id).await.unwrap();
+    assert_eq!(code(s.get(&m, client.id).await), "404");
+    for (id, scope) in agents {
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+            .await
+            .unwrap();
+        let kept: Option<uuid::Uuid> =
+            sqlx::query_scalar("select scope_subtree from agents where tenant_id = $1 and id = $2")
+                .bind(w.a.0)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(kept, Some(scope.0), "null would be the whole tenant");
+        let audited: i64 = sqlx::query_scalar(
+            "select count(*) from audit where tenant_id = $1 and target_id = $2 \
+             and action = 'agent.updated' and data->>'scope_root_purged' = $3",
+        )
+        .bind(w.a.0)
+        .bind(id.to_string())
+        .bind(scope.0.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+        tx.commit().await.unwrap();
+        let agent = Context {
+            actor: Actor {
+                actor: crate::actor::PrincipalRef {
+                    kind: crate::actor::PrincipalKind::Agent,
+                    id: crate::ids::PrincipalId(id),
+                },
+                on_behalf_of: Some(w.member),
+            },
+            scope: Some(crate::authz::Scope {
+                subtree: kept.map(NodeId),
+                max_role: Role::Manage,
+                expires_at: None,
+            }),
+            ..m.clone()
+        };
+        assert_eq!(code(s.get(&agent, w.root).await), "404");
+        assert_eq!(code(s.get(&agent, scope).await), "404");
+        assert_eq!(code(s.create(&agent, folder(w.root, "x")).await), "404");
+        // The owner can still give the agent less; the scope root stays the purged folder.
+        let change = crate::agents::AgentUpdate {
+            scope: Some(crate::agents::AgentScope {
+                subtree: Some(scope),
+                max_role: Role::View,
+                expires_at: None,
+                budget: crate::agents::Budget::default(),
+            }),
+            ..Default::default()
+        };
+        let agents = crate::identity::tests::postgres(pool.clone()).agents;
+        let id = crate::ids::AgentId(id);
+        let agent = agents.update(&m, id, change).await.unwrap();
+        assert_eq!(agent.scope.subtree, Some(scope));
+        assert_eq!(agent.scope.max_role, Role::View);
+    }
 }
 
 #[test]

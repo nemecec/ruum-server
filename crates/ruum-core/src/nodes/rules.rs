@@ -621,6 +621,15 @@ pub fn trashed_data(
     })
 }
 
+/// The `409` of a purge of expired trash for a root whose trash period is not over
+/// ([`super::trash_sweep`]).
+pub fn trash_period_not_over() -> Error {
+    conflict(
+        "the trash period of the node is not over",
+        "the node stays in the trash until then",
+    )
+}
+
 pub fn restored_data(parent: NodeId, old_parent: NodeId, name: &str) -> Value {
     json!({ "parent_id": parent, "old_parent_id": old_parent, "name": name })
 }

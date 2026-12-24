@@ -109,6 +109,8 @@ struct State {
     /// The versions of each node, oldest first. The last one is the head.
     by_node: HashMap<NodeId, Vec<VersionId>>,
     chunks: HashMap<(TenantId, Hash), ChunkMeta>,
+    /// The chunks that the garbage collection deletes now: the row lock of the Postgres store.
+    sweeping: HashSet<(TenantId, Hash)>,
 }
 
 impl State {
@@ -129,12 +131,18 @@ impl State {
             .sum()
     }
 
-    fn touch(&mut self, tenant: TenantId, hashes: &[Hash], now: OffsetDateTime) {
+    /// Marks the chunks that have a record. `false`, and nothing is marked, while the garbage
+    /// collection deletes one of them.
+    fn touch(&mut self, tenant: TenantId, hashes: &[Hash], now: OffsetDateTime) -> bool {
+        if hashes.iter().any(|h| self.sweeping.contains(&(tenant, *h))) {
+            return false;
+        }
         for h in hashes {
             if let Some(m) = self.chunks.get_mut(&(tenant, *h)) {
                 m.last_marked_at = now;
             }
         }
+        true
     }
 }
 
@@ -150,6 +158,12 @@ pub type MemoryTransfers = MemoryContentStore;
 
 /// One `(node, version)` content write and its journal entry.
 type ContentWritten = Written<(Node, Version)>;
+
+/// The head that a write must find ([`MemoryContentStore::commit`]), and its error when it does not.
+pub(super) struct Expected {
+    pub version: VersionId,
+    pub refused: fn() -> Error,
+}
 
 impl MemoryContentStore {
     pub fn new(deps: ContentDeps, signer: ContentSigner) -> Self {
@@ -258,7 +272,32 @@ impl MemoryContentStore {
 
     /// The version `id` of the node, or the head.
     fn stored(&self, tenant: TenantId, node: NodeId, id: Option<VersionId>) -> Result<Stored> {
-        let st = self.lock();
+        Self::stored_in(&self.lock(), tenant, node, id)
+    }
+
+    /// [`Self::stored`] for a write that uses the content again (a copy, a restore): marks its
+    /// chunks under the same lock, so the version can go afterwards and the garbage collection
+    /// still leaves them ([`super::gc`], "Reuse").
+    async fn held(&self, tenant: TenantId, node: NodeId, id: Option<VersionId>) -> Result<Stored> {
+        loop {
+            {
+                let mut st = self.lock();
+                let s = Self::stored_in(&st, tenant, node, id)?;
+                let hashes = logic::distinct(&s.manifest.chunks);
+                if st.touch(tenant, &hashes, crate::now()) {
+                    return Ok(s);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn stored_in(
+        st: &State,
+        tenant: TenantId,
+        node: NodeId,
+        id: Option<VersionId>,
+    ) -> Result<Stored> {
         let s = match id {
             Some(id) => st.versions.get(&id),
             None => st.head(node),
@@ -276,8 +315,10 @@ impl MemoryContentStore {
     }
 
     /// Makes a new head version (or merges the save into the head, when `coalesce` and the
-    /// version policy allow it) and writes the entry.
-    async fn commit(
+    /// version policy allow it) and writes the entry. With `expected`, only while that version is the
+    /// head: compared under the lock that also makes the version.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn commit(
         &self,
         ctx: &Context,
         node: Node,
@@ -285,6 +326,7 @@ impl MemoryContentStore {
         content_type: Option<String>,
         restored_from: Option<VersionId>,
         coalesce: bool,
+        expected: Option<Expected>,
     ) -> Result<ContentWritten> {
         let policy = self.policy(ctx.tenant).await;
         let now = crate::now();
@@ -292,6 +334,11 @@ impl MemoryContentStore {
             let mut st = self.lock();
             let ids = st.by_node.get(&node.id).cloned().unwrap_or_default();
             let head = ids.last().and_then(|id| st.versions.get(id)).cloned();
+            if let Some(e) = expected
+                && head.as_ref().map(|h| h.version.id) != Some(e.version)
+            {
+                return Err((e.refused)());
+            }
             let merge = coalesce
                 && restored_from.is_none()
                 && head.as_ref().is_some_and(|h| {
@@ -435,11 +482,19 @@ impl MemoryContentStore {
         from: NodeId,
         to: Node,
     ) -> Result<Option<Version>> {
-        let Ok(s) = self.stored(ctx.tenant, from, None) else {
+        let Ok(s) = self.held(ctx.tenant, from, None).await else {
             return Ok(None);
         };
         let w = self
-            .commit(ctx, to, s.manifest, s.version.content_type, None, true)
+            .commit(
+                ctx,
+                to,
+                s.manifest,
+                s.version.content_type,
+                None,
+                true,
+                None,
+            )
             .await?;
         Ok(Some(w.value.1))
     }
@@ -508,14 +563,37 @@ impl MemoryContentStore {
                 .count();
             (sweep, n_live)
         };
-        self.sweep(tenant, sweep, live).await
+        self.sweep(tenant, sweep, live, cutoff).await
     }
 
-    async fn sweep(&self, tenant: TenantId, hashes: Vec<Hash>, live: usize) -> Result<GcReport> {
+    async fn sweep(
+        &self,
+        tenant: TenantId,
+        hashes: Vec<Hash>,
+        live: usize,
+        cutoff: OffsetDateTime,
+    ) -> Result<GcReport> {
         let mut deleted = 0;
         for h in hashes {
-            self.deps.blobs.delete_chunk(tenant, h).await?;
-            self.lock().chunks.remove(&(tenant, h));
+            let key = (tenant, h);
+            {
+                // The candidates were read a while ago: a write may use the chunk again since
+                // (card FILES-SAFE, FILES-4; `super::gc`, "Reuse").
+                let mut st = self.lock();
+                let still_old = st
+                    .chunks
+                    .get(&key)
+                    .is_some_and(|m| m.created_at < cutoff && m.last_marked_at < cutoff);
+                if !still_old {
+                    continue;
+                }
+                st.sweeping.insert(key);
+            }
+            let gone = self.deps.blobs.delete_chunk(tenant, h).await;
+            let mut st = self.lock();
+            st.sweeping.remove(&key);
+            gone?;
+            st.chunks.remove(&key);
             deleted += 1;
         }
         Ok(GcReport { live, deleted })
@@ -551,6 +629,30 @@ impl MemoryContentStore {
     fn set_status(&self, id: UploadId, status: UploadStatus) {
         if let Some(u) = self.lock().uploads.get_mut(&id) {
             u.status = status;
+        }
+    }
+
+    /// Marks the records that exist of these chunks, and waits where the sweep deletes one of them
+    /// ([`super::gc`], "Reuse").
+    async fn mark_chunks(&self, tenant: TenantId, chunks: &[ChunkRef]) {
+        let hashes = logic::distinct(chunks);
+        while !self.lock().touch(tenant, &hashes, crate::now()) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// When the record of a chunk was marked last (for tests of the garbage collection).
+    #[cfg(test)]
+    pub(crate) fn marked_at(&self, tenant: TenantId, hash: Hash) -> OffsetDateTime {
+        self.lock().chunks[&(tenant, hash)].last_marked_at
+    }
+
+    /// Makes every chunk record older by `by` (for tests of the garbage collection).
+    #[cfg(test)]
+    pub(crate) fn age_chunks(&self, by: Duration) {
+        for m in self.lock().chunks.values_mut() {
+            m.created_at -= by;
+            m.last_marked_at -= by;
         }
     }
 
@@ -599,10 +701,10 @@ impl crate::nodes::ContentCopy for MemoryContentStore {
 
 #[async_trait]
 impl Transfers for MemoryContentStore {
-    async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
+    async fn create_upload(&self, ctx: &Context, mut req: NewUpload) -> Result<Upload> {
         check_link_may_write(ctx)?;
         let params = logic::check_new_upload(&req)?;
-        let old_size = match &req.target {
+        let old_size = match &mut req.target {
             UploadTarget::NewVersion { node_id, .. } => {
                 self.file(ctx, *node_id, Role::Edit).await?;
                 self.lock()
@@ -616,7 +718,8 @@ impl Transfers for MemoryContentStore {
                 if p.kind != NodeKind::Folder || p.trashed_at.is_some() {
                     return Err(logic::not_a_folder_for(p.kind));
                 }
-                logic::check_file_name(name)?;
+                // The name as it is stored: in NFC (card FILES-SAFE, FILES-11).
+                *name = crate::nodes::validate_name(name)?;
                 0
             }
         };
@@ -638,11 +741,8 @@ impl Transfers for MemoryContentStore {
             expires_at: now + Duration::hours(UPLOAD_HOURS),
             created_by: ctx.actor,
         };
-        {
-            let mut st = self.lock();
-            st.touch(ctx.tenant, &logic::distinct(&upload.chunks), now);
-            st.uploads.insert(upload.id, upload.clone());
-        }
+        self.mark_chunks(ctx.tenant, &upload.chunks).await;
+        self.lock().uploads.insert(upload.id, upload.clone());
         self.with_missing(upload).await
     }
 
@@ -665,7 +765,12 @@ impl Transfers for MemoryContentStore {
         Ok(())
     }
 
-    async fn complete_upload(&self, ctx: &Context, id: UploadId) -> Result<ContentWritten> {
+    async fn complete_upload_since(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+    ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let u = self.own_upload(ctx, id)?;
         if u.status != UploadStatus::Open {
@@ -699,12 +804,20 @@ impl Transfers for MemoryContentStore {
                 coalesce,
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
-                let head = self.lock().head(*node_id).map(|h| h.version.id);
-                if base_version.is_some() && *base_version != head {
-                    return Err(logic::version_mismatch());
-                }
-                self.commit(ctx, node, manifest, u.content_type.clone(), None, *coalesce)
-                    .await?
+                let unchanged = seen.is_none_or(|r| r == node.revision);
+                self.commit(
+                    ctx,
+                    node,
+                    manifest,
+                    u.content_type.clone(),
+                    None,
+                    logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    base_version.map(|version| Expected {
+                        version,
+                        refused: logic::version_mismatch,
+                    }),
+                )
+                .await?
             }
             UploadTarget::NewFile {
                 parent_id,
@@ -725,8 +838,16 @@ impl Transfers for MemoryContentStore {
                 ))
                 .await?
                 .value;
-                self.commit(ctx, node, manifest, u.content_type.clone(), None, true)
-                    .await?
+                self.commit(
+                    ctx,
+                    node,
+                    manifest,
+                    u.content_type.clone(),
+                    None,
+                    true,
+                    None,
+                )
+                .await?
             }
         };
         self.set_status(id, UploadStatus::Completed);
@@ -803,19 +924,26 @@ impl Transfers for MemoryContentStore {
         let used = self.lock().used_bytes(ctx.tenant);
         logic::check_limits(&limits, used, old_size, data.len() as u64)?;
         let content_type = content_type.or(old_type).or(n.node_type.clone());
-        let (manifest, stored) = logic::store_data(
-            &*self.deps.blobs,
-            ctx.tenant,
-            &data,
-            content_type.as_deref(),
-        )
-        .await?;
-        self.record_chunks(ctx.tenant, &stored);
+        let manifest = logic::cut_data(&data, content_type.as_deref());
+        self.mark_chunks(ctx.tenant, &manifest.chunks).await;
+        logic::store_missing(&*self.deps.blobs, ctx.tenant, &data, &manifest).await?;
+        self.record_chunks(ctx.tenant, &manifest.chunks);
         let _limits = self
             .recheck_storage(ctx.tenant, Some(node), data.len() as u64)
             .await?;
-        self.commit(ctx, n, manifest, content_type, None, coalesce)
-            .await
+        self.commit(
+            ctx,
+            n,
+            manifest,
+            content_type,
+            None,
+            logic::may_join_head(coalesce, if_version),
+            if_version.map(|version| Expected {
+                version,
+                refused: logic::precondition_failed,
+            }),
+        )
+        .await
     }
 
     async fn content_grant(
@@ -926,7 +1054,7 @@ impl VersionStore for MemoryContentStore {
     ) -> Result<Written<Version>> {
         check_link_may_write(ctx)?;
         let n = self.file(ctx, node, Role::Edit).await?;
-        let s = self.stored(ctx.tenant, node, Some(version))?;
+        let s = self.held(ctx.tenant, node, Some(version)).await?;
         let w = self
             .commit(
                 ctx,
@@ -935,6 +1063,7 @@ impl VersionStore for MemoryContentStore {
                 s.version.content_type,
                 Some(version),
                 true,
+                None,
             )
             .await?;
         Ok(Written {

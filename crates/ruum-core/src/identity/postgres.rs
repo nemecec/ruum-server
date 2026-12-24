@@ -92,6 +92,31 @@ impl PgArea {
         self.tenant(ctx.tenant, ctx.actor.effective_user()).await
     }
 
+    /// Checks the root of an agent scope: a node of the tenant. A node of another tenant and an
+    /// unknown ID give the same `404`. No foreign key does it since migration 0078 (card
+    /// FILES-SAFE, AUTHZ-6). Call it before the write transaction: it takes a connection of its own.
+    /// A folder that is purged later leaves an agent that reaches nothing.
+    pub(crate) async fn check_scope_root(
+        &self,
+        ctx: &Context,
+        node: crate::ids::NodeId,
+    ) -> Result<()> {
+        let mut tx = self.ctx(ctx).await?;
+        let exists: bool = sqlx::query_scalar(
+            "select exists (select 1 from nodes where tenant_id = $1 and id = $2)",
+        )
+        .bind(ctx.tenant)
+        .bind(node)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if exists {
+            Ok(())
+        } else {
+            Err(Error::not_found("scope subtree"))
+        }
+    }
+
     /// Applies an outbox row after the commit, when the store has a relationship engine.
     ///
     /// It runs `authz::outbox::apply_after_commit`: a new transaction that sets `ruum.tenant_id`

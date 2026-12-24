@@ -1744,9 +1744,56 @@ async fn agent_names_are_unique_per_owner(a: Area) {
     assert!(cut.name.ends_with(" (2)"));
 }
 
+/// Card FILES-SAFE, AUTHZ-6: the root of an agent scope is a node of the tenant. No foreign key says
+/// so any more. A node of another tenant gives the same answer as an unknown ID, at each place that
+/// sets a scope.
+async fn a_scope_root_must_be_a_node_of_the_tenant(a: Area) {
+    let t = team(&a).await;
+    let foreign = team(&a).await.tenant.root_node_id;
+    let (tid, root) = (t.tenant.id, t.tenant.root_node_id);
+    let mc = ctx(tid, t.member.id);
+    let agent = a
+        .agents
+        .register(&mc, new_agent("ok", Some(root)))
+        .await
+        .unwrap();
+    let client = register_client(&a).await;
+    let sealed = a
+        .oauth
+        .start_authorization(request(&client, &a))
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    for node in [foreign, NodeId::new()] {
+        let new = new_agent("escape", Some(node));
+        let registered = a.agents.register(&mc, new.clone()).await.map(|_| ());
+        let change = AgentUpdate {
+            scope: Some(scope(Some(node), Role::View)),
+            ..AgentUpdate::default()
+        };
+        let updated = a.agents.update(&mc, agent.id, change).await.map(|_| ());
+        let consent = Consent {
+            request: sealed.clone(),
+            approve: true,
+            tenant_id: Some(tid),
+            agent_id: None,
+            new_agent: Some(new),
+        };
+        let consented = a.oauth.consent(&Actor::user(t.member.id), consent).await;
+        for answer in [registered, updated, consented.map(|_| ())] {
+            let e = answer.unwrap_err().to_api();
+            assert_eq!(e.code, ErrorCode::NotFound);
+            answers.push(e.message);
+        }
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+}
+
 crate::conformance!(
     agent_names_are_unique_per_owner,
     agents_belong_to_their_owner,
+    a_scope_root_must_be_a_node_of_the_tenant,
     a_scope_subtree_stays_in_the_tenant,
     the_agent_limit_holds,
     reenabling_counts_against_the_agent_limit,

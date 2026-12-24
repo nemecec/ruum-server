@@ -356,6 +356,60 @@ mod tests {
         assert!(check(&pool, &broken).await.is_err());
     }
 
+    /// Card FILES-SAFE: migration 0078 needs exclusive locks on `nodes` and `agents`. Behind a long
+    /// transaction it lets the others work between its short tries, and it goes through in the end.
+    #[sqlx::test(migrations = false)]
+    async fn a_migration_behind_a_long_transaction_does_not_stop_the_others(pool: PgPool) {
+        let before = tempdir::Dir::new();
+        for entry in std::fs::read_dir(migrations_dir()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_str().unwrap() < "0078" {
+                std::fs::copy(entry.path(), before.path().join(entry.file_name())).unwrap();
+            }
+        }
+        let old = load(before.path()).await.unwrap();
+        run(&pool, &old, LOCK_WAIT).await.unwrap();
+        let mut long = pool.begin().await.unwrap();
+        sqlx::query("lock table nodes in row exclusive mode")
+            .execute(&mut *long)
+            .await
+            .unwrap();
+        let all = load(&migrations_dir()).await.unwrap();
+        let others = async {
+            // The step waits for the lock now.
+            let waits = "select exists (select 1 from pg_locks l where l.relation = 'nodes'::regclass \
+                     and l.mode = 'AccessExclusiveLock' and not l.granted)";
+            let start = Instant::now();
+            while !sqlx::query_scalar::<_, bool>(waits)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                assert!(start.elapsed() < Duration::from_secs(60), "no try");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // A read stands behind that try, and goes on when the try ends.
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                sqlx::query("select count(*) from nodes").execute(&pool),
+            )
+            .await
+            .expect("the others go on while the long transaction lives")
+            .unwrap();
+            long.commit().await.unwrap();
+        };
+        let (applied, ()) = tokio::join!(run(&pool, &all, LOCK_WAIT), others);
+        assert!(applied.unwrap() >= 1);
+        let left: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_constraint \
+             where conname = 'agents_tenant_id_scope_subtree_fkey')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!left);
+    }
+
     /// Card CORE-3: the limits of the serving pool do not cut a migration that takes longer.
     #[sqlx::test(migrations = false)]
     async fn a_migration_outlives_the_limits_of_the_pool(

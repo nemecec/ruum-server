@@ -227,6 +227,9 @@ pub(crate) struct Writer {
     expected: Option<u64>,
     /// The largest body to accept; a longer one fails with `413` while it is written.
     max: u64,
+    /// Whether the save may join the head version of an existing file (coalescing). Not for MOVE
+    /// and COPY over a file: the content that they replace stays in the history.
+    may_join: bool,
     /// Where the body is spooled (`None`: the system temporary folder).
     spool_dir: Option<PathBuf>,
     spool: Option<tokio::fs::File>,
@@ -291,6 +294,7 @@ impl Writer {
             target,
             expected: opts.expected,
             max: opts.max,
+            may_join: true,
             spool_dir: opts.spool_dir,
             spool: None,
             written: 0,
@@ -377,7 +381,7 @@ impl Writer {
             Target::Existing(n) => UploadTarget::NewVersion {
                 node_id: n.id,
                 base_version: None,
-                coalesce: true,
+                coalesce: self.may_join,
             },
             Target::New { parent, name } => UploadTarget::NewFile {
                 parent_id: parent.id,
@@ -413,7 +417,14 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            t.complete_upload(&self.ctx, upload.id)
+            // `dav-server` checks `If-Match` before the body is read. A save that came meanwhile
+            // must stay in the history, so this one does not join it (card FILES-SAFE, FILES-5).
+            // The revision changes with every save, also a joined one.
+            let seen = match &self.target {
+                Target::Existing(n) => Some(n.revision),
+                Target::New { .. } => None,
+            };
+            t.complete_upload_since(&self.ctx, upload.id, seen)
                 .await
                 .map_err(|e| fs_error(&e))
         }
@@ -557,8 +568,9 @@ fn cut(mut file: std::fs::File, p: &ChunkingParams) -> FsResult<(Vec<Cut>, Optio
 }
 
 /// Writes the head content of the file `from` as a new head version of the file `to`, through
-/// the upload flow. Chunks the tenant already has are not stored again, so for the usual case
-/// (the same chunking) no chunk is written. Returns `to` after the write.
+/// the upload flow. Always a version of its own, so the old content of `to` stays in its history.
+/// Chunks the tenant already has are not stored again, so for the usual case (the same chunking) no
+/// chunk is written. Returns `to` after the write.
 ///
 /// The core traits have no call that reads the chunk list of a version, so the content is read
 /// and cut again here; with one, this could send the chunk list without reading the bytes.
@@ -570,6 +582,7 @@ pub(crate) async fn copy_content(
     opts: WriteOpts,
 ) -> FsResult<Node> {
     let mut w = Writer::existing(s.clone(), ctx.clone(), to, opts);
+    w.may_join = false;
     if from.head_version.is_some() {
         let mut content = s
             .transfers

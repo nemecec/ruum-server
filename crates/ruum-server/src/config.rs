@@ -94,6 +94,10 @@ pub struct Config {
     pub platform_admins: ruum_core::admin::PlatformAdmins,
     /// The telemetry role (card O-1b): `RUUM_TELEMETRY` and the `RUUM_TELEMETRY_*` settings.
     pub telemetry: crate::telemetry::TelemetrySettings,
+    /// `RUUM_TRASH_PURGE` (card FILES-SAFE): `off` (default), `count` or `on`: the purge of trash
+    /// whose period is over (`ruum_core::nodes::trash_sweep`). `on` deletes data of users for
+    /// good: a person decides it.
+    pub trash_purge: ruum_core::nodes::trash_sweep::TrashPurge,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -167,6 +171,9 @@ impl Config {
             )
             .map_err(anyhow::Error::msg)?,
             telemetry: telemetry_settings()?,
+            trash_purge: ruum_core::nodes::trash_sweep::TrashPurge::parse(
+                var("RUUM_TRASH_PURGE").as_deref(),
+            )?,
         })
     }
 }

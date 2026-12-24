@@ -1491,6 +1491,13 @@ impl AppStore for PgAppStore {
         self.insert_new(ctx, d, true).await
     }
 
+    async fn mark_chunks(&self, tenant: TenantId, chunks: &[crate::blobs::Hash]) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        crate::blobs::postgres::mark_chunks(&mut tx, tenant, chunks).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn get_deployment(
         &self,
         tenant: TenantId,
