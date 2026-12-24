@@ -3796,6 +3796,23 @@ Choices of run 46 (APP-ENV, SBX-3, IDEMP-1, FILES-SAFE, ERASE-1, DB-RENEW with L
 Milestones after run 46: unchanged from run 45. M1 and M2 are done. **M3**: an app with sign-in needs no setting of its own any more; the benchmark is open
 (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are not built.
 
+Choices of run 47 (PUBLISH-2, MAIL-1, GATEWAY-LOAD, WEBTEXT; provisional, `docs/digests/2026-12-31-run47.md`):
+
+- **Migrations 0084** (PUBLISH-2: one table and nullable columns), **0085** (MAIL-1: a wider check of the kinds of mail), **0086** (MAIL-1: nullable columns of the
+  restore points) and **0087** (GATEWAY-LOAD: new versions of two report functions and one new function) and **0088**
+  (PUBLISH-2: an index, built `CONCURRENTLY`). The release before (run 46) works with all of them.
+- **PUBLISH-2**: a publish and a preview outlive their request and their server, and the approver sees more of what an agent changed (P-271).
+- **MAIL-1**: see `docs/decisions/0004-step2-spec.md`, point 5 (a restore keeps the stricter class), and P-272.
+- **GATEWAY-LOAD**: see "Lookups of values that Ruum does not know" (P-273).
+- **WEBTEXT**: the web app reads the codes and details of an answer, never its English sentence; `npm run test:reworded` holds it to that. Five screen choices wait for the person
+  (P-136, P-166, P-174, P-197, P-216).
+- **The integration** (P-274): a server that stops ends the keyed writes without a client first and then its publishes and previews; a migration that confirms classes does not
+  sync the columns again, because it holds the lock that the sync would wait for; the key of a publish waits for its answer up to 2 hours after the client left, 10 minutes for every
+  other write; an app gets a request twice at most, also when the second try goes to another address.
+
+Milestones after run 47: unchanged from run 46. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
+not built.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
