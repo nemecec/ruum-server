@@ -333,6 +333,53 @@ async fn a_hook_delivery_does_not_stop_the_journal(pool: PgPool) {
     assert_eq!(pass(&pool, Mode::On, now).await.unwrap(), Counts::default());
 }
 
+/// The state of a finished delivery reads the same after its payload was cleared (card REVIEW-46): it
+/// comes from the columns of the row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cleared_delivery_still_reads(pool: PgPool) {
+    use crate::providers::postgres::{PgTypedNodeStore, enqueue};
+    use crate::providers::store::{NewDelivery, TypedNodeStore};
+    use crate::providers::{DeliveryId, HookDelivery, HookKind};
+    let now = crate::now();
+    let t = space(&pool, now, &[]).await;
+    let new = NewDelivery {
+        delivery_id: DeliveryId::new(),
+        provider: "ruum.database".into(),
+        hook: HookDelivery {
+            hook: HookKind::Copied,
+            tenant_id: t,
+            node_id: Some(NodeId(t.0)),
+            seq: Some(7),
+            target_node_id: Some(NodeId::new()),
+            data: None,
+            by: Actor::user(UserId(t.0)).into(),
+            at: now,
+        },
+    };
+    let mut tx = begin_tenant(&pool, t).await.unwrap();
+    assert!(enqueue(&mut tx, &new).await.unwrap());
+    tx.commit().await.unwrap();
+    exec(
+        &pool,
+        "update provider_deliveries set attempts = 1, delivered_at = $2, \
+         created_at = $2 - interval '100 days' where tenant_id = $1",
+        t.0,
+        now,
+    )
+    .await;
+    let store = PgTypedNodeStore::new(pool.clone());
+    let state = async || store.delivery(t, new.delivery_id).await.unwrap().unwrap();
+    let before = state().await;
+    assert_eq!(before.hook, HookKind::Copied);
+    assert_eq!(before.node_id, new.hook.node_id);
+    assert_eq!(before.target_node_id, new.hook.target_node_id);
+    assert_eq!(before.seq, Some(7));
+    assert_eq!(pass(&pool, Mode::On, now).await.unwrap().deliveries, 1);
+    let empty = "select count(*) from provider_deliveries where tenant_id = $1 and payload = '{}'";
+    assert_eq!(number(&pool, empty, t.0).await, 1);
+    assert_eq!(state().await, before);
+}
+
 /// The nodes below a purged folder go in bounded steps, over as many passes as it takes.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_purged_folder_goes_in_steps(pool: PgPool) {

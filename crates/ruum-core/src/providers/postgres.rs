@@ -212,34 +212,24 @@ fn row_from(r: &PgRow) -> Result<TypedNodeRow> {
     })
 }
 
-/// The columns that [`delivery_from`] reads.
-macro_rules! delivery_columns {
-    () => {
-        "tenant_id, delivery_id, provider, payload, attempts, next_attempt_at, delivered_at, \
-         last_error"
-    };
-}
-
-fn delivery_from(r: &PgRow) -> Result<(DeliveryState, Value)> {
-    let payload: Value = r.try_get("payload")?;
-    let hook: HookDelivery = serde_json::from_value(payload.clone())
-        .map_err(|e| Error::Internal(format!("provider_deliveries payload: {e}")))?;
-    Ok((
-        DeliveryState {
-            tenant_id: r.try_get("tenant_id")?,
-            delivery_id: DeliveryId(r.try_get("delivery_id")?),
-            provider: r.try_get("provider")?,
-            hook: hook.hook,
-            node_id: hook.node_id,
-            target_node_id: hook.target_node_id,
-            seq: hook.seq,
-            attempts: r.try_get("attempts")?,
-            next_attempt_at: r.try_get("next_attempt_at")?,
-            delivered_at: r.try_get("delivered_at")?,
-            last_error: r.try_get("last_error")?,
-        },
-        payload,
-    ))
+/// The state of a delivery from the columns of its row, never from its payload: the retention clears
+/// the payload of a finished delivery (`crate::retention`), and the row stays.
+fn delivery_from(r: &PgRow) -> Result<DeliveryState> {
+    let hook: String = r.try_get("hook")?;
+    Ok(DeliveryState {
+        tenant_id: r.try_get("tenant_id")?,
+        delivery_id: DeliveryId(r.try_get("delivery_id")?),
+        provider: r.try_get("provider")?,
+        hook: serde_json::from_value(Value::String(hook))
+            .map_err(|e| Error::Internal(format!("provider_deliveries hook: {e}")))?,
+        node_id: r.try_get("node_id")?,
+        target_node_id: r.try_get("target_node_id")?,
+        seq: r.try_get("seq")?,
+        attempts: r.try_get("attempts")?,
+        next_attempt_at: r.try_get("next_attempt_at")?,
+        delivered_at: r.try_get("delivered_at")?,
+        last_error: r.try_get("last_error")?,
+    })
 }
 
 #[async_trait]
@@ -352,17 +342,17 @@ impl TypedNodeStore for PgTypedNodeStore {
         delivery: DeliveryId,
     ) -> Result<Option<DeliveryState>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let row = sqlx::query(concat!(
-            "select ",
-            delivery_columns!(),
-            " from provider_deliveries where tenant_id = $1 and delivery_id = $2"
-        ))
+        let row = sqlx::query(
+            "select tenant_id, delivery_id, provider, hook::text as hook, node_id, \
+             target_node_id, seq, attempts, next_attempt_at, delivered_at, last_error \
+             from provider_deliveries where tenant_id = $1 and delivery_id = $2",
+        )
         .bind(tenant)
         .bind(delivery.0)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(row.as_ref().map(delivery_from).transpose()?.map(|(s, _)| s))
+        row.as_ref().map(delivery_from).transpose()
     }
 
     async fn deliver_next(
@@ -377,10 +367,9 @@ impl TypedNodeStore for PgTypedNodeStore {
         // tenant hook of the same tenant with a smaller delivery_id (UUIDv7: the write order).
         // A row that waits for its retry still blocks its queue. Rows that another worker
         // holds are skipped, and so are the later rows of their queues.
-        let row = sqlx::query(concat!(
-            "select ",
-            delivery_columns!(),
-            ", hook::text as hook_column from provider_deliveries d \
+        let row = sqlx::query(
+            "select tenant_id, delivery_id, provider, payload, attempts, \
+              hook::text as hook_column from provider_deliveries d \
               where d.delivered_at is null and d.next_attempt_at <= now() \
                 and not exists (select 1 from provider_deliveries e \
                     where e.tenant_id = d.tenant_id and e.delivered_at is null \
@@ -389,8 +378,8 @@ impl TypedNodeStore for PgTypedNodeStore {
                         or (d.node_id is null and e.node_id is null \
                             and e.delivery_id < d.delivery_id))) \
               order by d.next_attempt_at, d.created_at, d.delivery_id \
-              limit 1 for update of d skip locked"
-        ))
+              limit 1 for update of d skip locked",
+        )
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
