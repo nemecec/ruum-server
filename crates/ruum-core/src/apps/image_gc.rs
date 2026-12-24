@@ -77,6 +77,7 @@
 
 use super::AppService;
 use super::store::{ImageClock, ImageDeployment};
+use super::sweep_lease::must_stop;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
@@ -768,6 +769,9 @@ impl AppService {
         // pushed before card REG-CAP).
         let plan = deletion_plan_with(&listed, &rows, reclaim);
         for (app, (repo_found, candidates, ripe_rows)) in plan {
+            if must_stop() {
+                return Ok(report);
+            }
             let repo = ImageRepo { tenant, app };
             let app_alive = store.get_app(tenant, app).await?.is_some();
             // A missing app row: its repository goes only when the caller allows it (review of
@@ -859,10 +863,11 @@ impl AppService {
                     .filter(|r| !protects_row(r, reclaim) && r.old_release && !r.reclaimed)
                     .map(|r| r.id)
                     .collect();
-                store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
+                let given_up = store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
                 let still: HashSet<Uuid> = fresh
                     .iter()
                     .filter(|r| !protects_row(r, reclaim) && !r.swept)
+                    .filter(|r| !reclaim_ids.contains(&r.id) || given_up.contains(&r.id))
                     .map(|r| r.id)
                     .collect();
                 let marked: Vec<Uuid> = ripe_rows
@@ -876,6 +881,9 @@ impl AppService {
 
             let mut busy = false;
             for chunk in ordered.chunks(SWEEP_DELETE_BATCH) {
+                if must_stop() {
+                    break;
+                }
                 let left = DELETE_BUDGET.saturating_sub(app_start.elapsed());
                 if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
                     for d in chunk {
@@ -901,7 +909,7 @@ impl AppService {
                     .await?;
                 let protected =
                     protected_digests_with(&fresh, repo_found.as_deref().unwrap_or(&[]), reclaim);
-                let batch_gone: Vec<OciDigest> = chunk
+                let mut batch_gone: Vec<OciDigest> = chunk
                     .iter()
                     .filter(|d| !protected.contains(*d))
                     .cloned()
@@ -920,7 +928,23 @@ impl AppService {
                     })
                     .map(|r| r.id)
                     .collect();
-                store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
+                let given_up = store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
+                // An agent asked for one of them since the read above: it stays, with its image.
+                let asked: HashSet<Uuid> = reclaim_ids
+                    .into_iter()
+                    .filter(|id| !given_up.contains(id))
+                    .collect();
+                let digest_of = |r: &ImageDeployment| {
+                    r.image_digest
+                        .as_deref()
+                        .and_then(|d| OciDigest::parse(d).ok())
+                };
+                let asked_images: HashSet<OciDigest> = fresh
+                    .iter()
+                    .filter(|r| asked.contains(&r.id))
+                    .filter_map(digest_of)
+                    .collect();
+                batch_gone.retain(|d| !asked_images.contains(d));
 
                 let done =
                     delete_images_ordered(reg.as_ref(), repo, &batch_gone, left, &mut in_a_row)
@@ -959,6 +983,7 @@ impl AppService {
                             && !r.swept
                             && !already_marked.contains(&r.id)
                             && ripe_rows.contains(&r.id)
+                            && !asked.contains(&r.id)
                     })
                     .filter(|r| {
                         r.image_digest
@@ -993,6 +1018,9 @@ impl AppService {
                 tracing::info!(%tenant, %app, images = app_deleted, app_alive = true,
                     "deleted app images that no deployment needs");
             }
+        }
+        if must_stop() {
+            return Ok(report);
         }
         report.rebuilding += self.heal_lost_releases(tenant, &listed, &rows).await;
         Ok(report)
@@ -1167,6 +1195,9 @@ impl AppService {
             ripe.extend(tombstoned.iter().copied());
         }
         for (tenant, repos) in live {
+            if must_stop() {
+                break;
+            }
             match self
                 .sweep_tenant(
                     &images,
@@ -1236,6 +1267,9 @@ impl AppService {
             .old_purge_tombstones(images.room.drain, TOMBSTONES_PER_SWEEP)
             .await?
         {
+            if must_stop() {
+                break;
+            }
             let left = images.registry.tagged(ImageRepo { tenant, app }).await;
             if left.map_err(registry_error)?.is_empty() {
                 store.clear_purge_tombstone(tenant, app).await?;
@@ -1484,7 +1518,7 @@ async fn delete_images_ordered(
             continue;
         }
         let left = budget.saturating_sub(start.elapsed());
-        if *in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
+        if *in_a_row >= DELETE_FAILURES_MAX || left.is_zero() || must_stop() {
             done.failed.insert(digest.clone());
             skipped += 1;
             continue;

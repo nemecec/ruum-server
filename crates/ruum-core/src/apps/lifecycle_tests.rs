@@ -1028,8 +1028,9 @@ async fn tombstone_erasure_is_off_by_default_and_bypasses_brake_when_enabled() {
     assert_eq!(left().await, 1);
 }
 
-/// A sweep gives a version up while a rollback to it waits for the app's live switch, or while a
-/// person still thinks about an agent's request: nothing goes live, and the answer says why.
+/// A sweep gives a version up while a rollback to it waits for the app's live switch: nothing goes
+/// live, and the answer says why. While a person thinks about an agent's request, no sweep gives the
+/// version up.
 #[tokio::test]
 async fn a_version_given_up_meanwhile_does_not_go_live() {
     let (w, _registry) = image_world(roomy()).await;
@@ -1050,42 +1051,63 @@ async fn a_version_given_up_meanwhile_does_not_go_live() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waits.is_finished(), "it waits for the switch");
     let marked = store.mark_versions_reclaimed(t, &[releases[0].id]).await;
-    assert_eq!(marked.unwrap(), 1);
+    assert_eq!(marked.unwrap(), vec![releases[0].id]);
     drop(switch);
     let (code, reason) = api_reason(waits.await.unwrap().unwrap_err());
     assert_eq!(code, ErrorCode::Conflict);
     assert_eq!(reason.as_deref(), Some("version_reclaimed"));
     assert_eq!(w.live(app).await, live);
 
+    // A static site: its collection marks under the site lock, for which a rollback waits last.
+    let still = w.app("Meanwhile site").await;
+    let mut sites = Vec::new();
+    for i in 1..=2 {
+        let page = format!("<h1>{i}</h1>");
+        let p = w
+            .static_preview(still, &[("index.html", page.as_bytes())])
+            .await;
+        sites.push(w.publish_live(still, p.id).await);
+    }
+    let live_site = w.live(still).await;
+    let wait = Duration::from_secs(5);
+    let lock = w.s.apps.lock_sites(t, true, wait).await.unwrap();
+    let (apps, member, version) = (w.s.apps.clone(), w.m(), sites[0].version_id.unwrap());
+    let waits = tokio::spawn(async move {
+        apps.restore_version(&member, still, version)
+            .await
+            .map(drop)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waits.is_finished(), "it waits for the site lock");
+    let marked = store.mark_versions_reclaimed(t, &[sites[0].id]).await;
+    assert_eq!(marked.unwrap(), vec![sites[0].id]);
+    drop(lock);
+    let (_, reason) = api_reason(waits.await.unwrap().unwrap_err());
+    assert_eq!(reason.as_deref(), Some("version_reclaimed"));
+    assert_eq!(w.live(still).await, live_site);
+
     let agent = w.agent(Role::Manage).await;
     let Published::ApprovalRequired(v) = w.publish(&agent, app, releases[1].id).await.unwrap()
     else {
         panic!("an agent's rollback waits for a person");
     };
+    // While the request is open no sweep gives the version up, so a yes takes it live.
+    let marked = store.mark_versions_reclaimed(t, &[releases[1].id]).await;
+    assert_eq!(marked.unwrap(), Vec::<Uuid>::new());
     let id: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
-    store
-        .mark_versions_reclaimed(t, &[releases[1].id])
+    let yes = serde_json::from_value(serde_json::json!({ "decision": "approve" })).unwrap();
+    w.s.apps
+        .decide_approval(&w.s, &w.m(), app, id, yes, URL)
         .await
         .unwrap();
-    // The answer comes with the decision or with the agent's next try; nothing goes live.
-    let yes = serde_json::from_value(serde_json::json!({ "decision": "approve" })).unwrap();
-    let decided =
+    let req = serde_json::from_value(serde_json::json!({ "approval_id": id })).unwrap();
+    let done =
         w.s.apps
-            .decide_approval(&w.s, &w.m(), app, id, yes, "https://ruum.test")
-            .await;
-    assert_eq!(w.live(app).await, live);
-    if decided.is_ok() {
-        let req = serde_json::from_value(serde_json::json!({ "approval_id": id })).unwrap();
-        let tried =
-            w.s.apps
-                .publish_deployment(&agent, app, releases[1].id, req, "https://ruum.test")
-                .await;
-        let Err(e) = tried else {
-            panic!("a version that was given up went live");
-        };
-        assert_eq!(api_reason(e).1.as_deref(), Some("version_reclaimed"));
-        assert_eq!(w.live(app).await, live);
-    }
+            .publish_deployment(&agent, app, releases[1].id, req, URL)
+            .await
+            .unwrap();
+    assert!(matches!(done, Published::Live(_)));
+    assert_ne!(w.live(app).await, live);
 }
 
 /// A sweep that takes longer than its lease keeps it; one that lost it, or cannot renew it, stops
@@ -1111,26 +1133,44 @@ async fn a_long_sweep_keeps_its_lease_and_a_late_holder_stops() {
     let (long, second) = tokio::join!(long, second);
     assert_eq!((long.unwrap(), second), (Some(1), None));
 
-    // This server sleeps past its lease, and another one takes it: the late sweep stops, and it
-    // does not end the other one's lease.
-    let finished = AtomicUsize::new(0);
+    // This server sleeps past its lease, and another one takes it: the delete that runs ends, no
+    // other one begins, and the other one's lease stays.
+    let (ended, went_on) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let store = w.s.apps.store();
     let thief = Uuid::now_v7();
     let late = w.s.apps.under_sweep_lease(ImageGc, lease, none, async {
         std::thread::sleep(lease * 2);
         assert!(store.claim_sweep_lease(ImageGc, thief, lease * 100).await?);
-        tokio::time::sleep(lease * 4).await;
-        finished.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(lease).await;
+        ended.fetch_add(1, Ordering::SeqCst);
+        if !super::sweep_lease::must_stop() {
+            went_on.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     });
     assert_eq!(late.await.unwrap(), None);
-    assert_eq!(finished.load(Ordering::SeqCst), 0);
+    assert_eq!(ended.load(Ordering::SeqCst), 1, "the delete was dropped");
+    assert_eq!(went_on.load(Ordering::SeqCst), 0);
+    assert!(!super::sweep_lease::must_stop(), "only inside a sweep");
     assert!(
         store
             .renew_sweep_lease(ImageGc, thief, lease)
             .await
             .unwrap()
     );
+    store
+        .finish_sweep_lease(ImageGc, thief, none)
+        .await
+        .unwrap();
+
+    // The answer to the claim comes when the lease is over already: nothing begins.
+    let begun = AtomicUsize::new(0);
+    let too_late = w.s.apps.under_sweep_lease(ImageGc, none, none, async {
+        begun.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert_eq!(too_late.await.unwrap(), None);
+    assert_eq!(begun.load(Ordering::SeqCst), 0);
 }
 
 /// Registry wrapper that refuses to delete any digest in `refuse`.
@@ -1282,4 +1322,49 @@ async fn legacy_static_deletion_is_off_by_default_and_counts_would_delete() {
     assert_eq!(gone.would_delete, 0, "{gone:?}");
     assert!(legacy_writer.read_index(t, dep).await.unwrap().is_none());
     assert!(w.s.apps.sites().read_index(t, dep).await.unwrap().is_some());
+}
+
+/// A sweep that lost its lease deletes nothing more: no image and no static object.
+#[tokio::test]
+async fn a_sweep_without_its_lease_deletes_nothing() {
+    use super::store::SweepKind::{ImageGc, StaticGc};
+    let (w, _registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let (server, still) = (w.app("Late").await, w.app("Late site").await);
+    let p = w.server_preview(server, "gone").await;
+    let q = w
+        .static_preview(still, &[("index.html", b"<h1>gone</h1>")])
+        .await;
+    let store = w.s.apps.store();
+    for id in [p.id, q.id] {
+        let ended = store.set_deployment_state(t, id, DeploymentState::Expired);
+        assert!(ended.await.unwrap());
+    }
+    w.s.apps.sweep_images(t).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let lease = Duration::from_millis(100);
+    let apps = &w.s.apps;
+    for kind in [ImageGc, StaticGc] {
+        let lost = apps.under_sweep_lease(kind, lease, Duration::ZERO, async {
+            std::thread::sleep(lease * 2);
+            let thief = Uuid::now_v7();
+            assert!(store.claim_sweep_lease(kind, thief, lease * 100).await?);
+            tokio::time::sleep(lease).await;
+            let images = apps.sweep_images(t).await?;
+            assert_eq!(images.deleted, 0, "{images:?}");
+            let sites = apps
+                .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
+                .await?;
+            assert_eq!((sites.indexes_deleted, sites.files_deleted), (0, 0));
+            Ok(())
+        });
+        assert_eq!(lost.await.unwrap(), None);
+    }
+    // The next sweep does it.
+    assert_eq!(apps.sweep_images(t).await.unwrap().deleted, 1);
+    let sites = apps
+        .collect_static(t, time::Duration::ZERO, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!((sites.indexes_deleted, sites.files_deleted), (1, 1));
 }

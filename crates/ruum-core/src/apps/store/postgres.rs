@@ -184,9 +184,18 @@ const RETAINED_RELEASES: &str = "with releases as ( \
        partition by app_node_id order by created_at desc, id desc) as place from newest), \
      retained as (select r.id from releases r join places p \
        on p.app_node_id = r.app_node_id and p.content = r.content where p.place <= $3 \
-      union select r.id from releases r join app_approvals a \
-       on a.tenant_id = $1 and a.deployment_id = r.id \
-       where a.status in ('pending', 'approved') and a.expires_at > now())";
+      union select r.id from releases r where (r.app_node_id, r.content) in ( \
+       select q.app_node_id, q.content from releases q join app_approvals a \
+       on a.tenant_id = $1 and a.deployment_id = q.id \
+       where a.status in ('pending', 'approved') and a.expires_at > now()))";
+
+/// When a new deployment was created (`$24`, the clock of this server). A release always comes after
+/// the releases of its app that are there, also when the clock of the server that made them was
+/// ahead: the order of the versions, and so which are the last ones ([`KEPT_RELEASES`]), is the order
+/// in which they went live. Two releases of one app never insert at the same time (the app's row).
+const WENT_LIVE: &str = "case when $7::uuid is null then $24::timestamptz else greatest($24::timestamptz, \
+     (select max(l.created_at) + interval '1 microsecond' from app_deployments l \
+      where l.tenant_id = $1 and l.app_node_id = $3 and l.environment = 'live')) end";
 
 /// The live content and the [`KEPT_RELEASES`] before it.
 fn kept_contents() -> i64 {
@@ -436,7 +445,8 @@ async fn insert_row(
          published_from, created_kind, created_by, created_obo, created_at, published_at, \
          expires_at, image_digest, run_lease_until) values ($1, $2, $3, $4::text::app_environment, \
          $5::text::app_deployment_state, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, \
+         $17, $18, $19, $20, $21, $22, $23, {WENT_LIVE}, \
+         case when $25::timestamptz is null then null else {WENT_LIVE} end, $26, $27, \
          clock_timestamp() + make_interval(secs => $28::float8)) returning {DEPLOYMENT_COLUMNS}"
     )))
     .bind(ctx.tenant)
@@ -2785,6 +2795,19 @@ impl AppStore for PgAppStore {
         if pending >= max_pending as i64 {
             return Err(crate::apps::approvals::too_many_pending());
         }
+        // A sweep does not give the version up while this request is written, and sees it then
+        // (`mark_versions_reclaimed`).
+        let gone: Option<bool> = sqlx::query_scalar(
+            "select artifacts_reclaimed_at is not null from app_deployments \
+             where tenant_id = $1 and id = $2 for share",
+        )
+        .bind(tenant)
+        .bind(a.deployment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if gone == Some(true) {
+            return Err(crate::apps::image_gc::version_reclaimed(a.deployment_id));
+        }
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_approvals (tenant_id, id, app_node_id, deployment_id, changes, \
              bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
@@ -3462,22 +3485,41 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
-    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<u64> {
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let done = sqlx::query(
-            "update app_deployments set artifacts_reclaimed_at = now() \
-             where tenant_id = $1 and id = any($2) and environment = 'live' \
-             and version_id is not null and state <> 'live' and artifacts_reclaimed_at is null",
+        // A request for one of them holds its row (`request_app_approval`): wait for it, and look
+        // for requests in the next statement, which sees what it wrote.
+        sqlx::query(
+            "select id from app_deployments where tenant_id = $1 and id = any($2) \
+             order by id for update",
         )
         .bind(tenant)
         .bind(ids)
         .execute(&mut *tx)
         .await?;
+        let marked: Vec<Uuid> = sqlx::query_scalar(
+            "update app_deployments d set artifacts_reclaimed_at = now() \
+             where d.tenant_id = $1 and d.id = any($2) and d.environment = 'live' \
+             and d.version_id is not null and d.state <> 'live' \
+             and d.artifacts_reclaimed_at is null \
+             and not exists (select 1 from app_approvals a join app_deployments q \
+              on q.tenant_id = $1 and q.id = a.deployment_id \
+              and q.environment = 'live' and q.version_id is not null \
+              where a.tenant_id = $1 and a.app_node_id = d.app_node_id \
+              and a.status in ('pending', 'approved') and a.expires_at > now() \
+              and coalesce(q.image_digest, encode(q.archive_hash, 'hex')) \
+               = coalesce(d.image_digest, encode(d.archive_hash, 'hex'))) \
+             returning d.id",
+        )
+        .bind(tenant)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(done.rows_affected())
+        Ok(marked)
     }
 
     async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {

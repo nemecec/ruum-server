@@ -4550,7 +4550,7 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
         s.mark_versions_reclaimed(b, &[oldest_server])
             .await
             .unwrap(),
-        0
+        Vec::<Uuid>::new()
     );
     s.mark_images_delete_failed(b, &[oldest_server])
         .await
@@ -4558,7 +4558,7 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
     // Tenant a cannot mark its currently live deployment reclaimed.
     assert_eq!(
         s.mark_versions_reclaimed(a, &[live_server]).await.unwrap(),
-        0
+        Vec::<Uuid>::new()
     );
     assert!(
         s.get_deployment(a, server_app, live_server)
@@ -4574,13 +4574,13 @@ pub(crate) async fn version_retention_keeps_live_and_last_ten_and_marks_reclaime
         s.mark_versions_reclaimed(a, &[oldest_server])
             .await
             .unwrap(),
-        1
+        vec![oldest_server]
     );
     assert_eq!(
         s.mark_versions_reclaimed(a, &[oldest_server])
             .await
             .unwrap(),
-        0
+        Vec::<Uuid>::new()
     );
     let row = s
         .get_deployment(a, server_app, oldest_server)
@@ -4720,12 +4720,27 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
         .await
         .unwrap();
     assert_eq!(old(all.clone()).await.0, Vec::<usize>::new());
-    assert_eq!(s.mark_versions_reclaimed(t, &[all[2].0]).await.unwrap(), 1);
+    let marked = s.mark_versions_reclaimed(t, &[all[2].0]).await.unwrap();
+    assert_eq!(marked, vec![all[2].0]);
     assert_eq!(old(all.clone()).await.0, Vec::<usize>::new());
+    // An open request keeps every release of the content it names, and the mark itself looks again:
+    // a request may come after the sweep read the rows.
+    let twin = publish(1).await;
+    for content in [12, 13] {
+        publish(content).await;
+    }
+    for id in [all[0].0, twin.0, all[0].1, twin.1] {
+        let marked = s.mark_versions_reclaimed(t, &[id]).await.unwrap();
+        assert_eq!(marked, Vec::<Uuid>::new());
+    }
+    // Nobody can ask for a version that was given up.
+    let gone = s.request_app_approval(&c, new_approval(server, all[2].0), 10, crate::now());
+    let e = gone.await.unwrap_err().to_api();
+    assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
     // A version that was given up stays so, also when its content is live again.
     s.mark_versions_reclaimed(t, &[all[2].1]).await.unwrap();
     all.push(publish(3).await);
-    assert_eq!(old(all.clone()).await.1, vec![2, 3]);
+    assert_eq!(old(all.clone()).await.1, vec![2, 3, 4]);
 }
 
 /// Card IMAGE-LIFE (backlog T-303): platform-wide sweep leases ensure two replicas never
@@ -8236,6 +8251,138 @@ pub(crate) mod tests {
         drop(held);
         assert!(s.take_release_run(a, d1).await.unwrap().is_some());
         assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
+    }
+
+    /// Card IMAGE-LIFE (Kimi round 1): a request for an old version that is written while a sweep
+    /// marks it wins: the mark waits for it and leaves the version alone.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_request_that_is_being_written_keeps_its_version(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let n = h.app_node(a, ua).await;
+        s.insert_app(&c, app(n, &unique("fence")))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut releases = Vec::new();
+        for i in 1..=2 {
+            let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+            d.archive.content_hash = [i; 32];
+            releases.push(s.insert_deployment(&c, d).await.unwrap().id);
+        }
+        let old = releases[0];
+        let mut asked = new_approval(n, old);
+        let now = crate::now();
+        asked.expires_at = now + time::Duration::milliseconds(1);
+        let (row, _) = s.request_app_approval(&c, asked, 10, now).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // The request as `request_app_approval` writes it, before its commit: the row of the version,
+        // then the approval.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        sqlx::query("select 1 from app_deployments where tenant_id = $1 and id = $2 for share")
+            .bind(a)
+            .bind(old)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update app_approvals set expires_at = now() + interval '1 hour' \
+             where tenant_id = $1 and id = $2",
+        )
+        .bind(a)
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let store = PgAppStore::new(pool.clone());
+        let mark = tokio::spawn(async move { store.mark_versions_reclaimed(a, &[old]).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!mark.is_finished(), "the mark waits for the request");
+        tx.commit().await.unwrap();
+        assert_eq!(mark.await.unwrap().unwrap(), Vec::<Uuid>::new());
+
+        // The other way round: the request waits for the mark, and is refused.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        sqlx::query("update app_approvals set expires_at = now() where tenant_id = $1")
+            .bind(a)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update app_deployments set artifacts_reclaimed_at = now() \
+             where tenant_id = $1 and id = $2",
+        )
+        .bind(a)
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let store = PgAppStore::new(pool.clone());
+        let ask = tokio::spawn(async move {
+            let asked = new_approval(n, old);
+            store
+                .request_app_approval(&ctx(a, ua), asked, 10, crate::now())
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!ask.is_finished(), "the request waits for the mark");
+        tx.commit().await.unwrap();
+        let e = ask.await.unwrap().unwrap_err().to_api();
+        assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
+    }
+
+    /// Card IMAGE-LIFE (Kimi round 1): the clocks of two servers differ. A release comes after the
+    /// one it replaces also when the server that made that one was ahead.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn releases_keep_their_order_when_the_clocks_of_servers_differ(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let n = h.app_node(a, ua).await;
+        s.insert_app(&c, app(n, &unique("clocks")))
+            .await
+            .unwrap()
+            .unwrap();
+        let release = || deployment(n, Environment::Live, DeploymentState::Live);
+        let ahead = s.insert_deployment(&c, release()).await.unwrap();
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
+            .unwrap();
+        let done = sqlx::query(
+            "update app_deployments set created_at = now() + interval '1 hour' where id = $1",
+        )
+        .bind(ahead.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        let ahead = s.get_deployment(a, n, ahead.id).await.unwrap().unwrap();
+        let next = s.insert_deployment(&c, release()).await.unwrap();
+        assert!(next.created_at > ahead.created_at);
+        assert_eq!(next.published_at, Some(next.created_at));
+        // A preview has the time of its server.
+        let preview = deployment(n, Environment::Preview, DeploymentState::Ready);
+        let preview = s.insert_deployment(&c, preview).await.unwrap();
+        assert!(preview.created_at < ahead.created_at);
+        assert_eq!(preview.published_at, None);
     }
 
     /// Card IMAGE-LIFE: the lease of a sweep belongs to the platform. A connection in the context of

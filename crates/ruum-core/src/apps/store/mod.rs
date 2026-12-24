@@ -2003,7 +2003,8 @@ pub trait AppStore: Send + Sync {
     /// expired at `at` and has the same bound hashes, bindings and `changes` is returned with
     /// `false` and nothing is written; else, when the app has fewer than `max_pending` pending
     /// requests at `at`, a new one is inserted (`true`); else `409 conflict`. Requests of one
-    /// app are serialized, so two at once make one row.
+    /// app are serialized, so two at once make one row. A release that a sweep gave up is refused
+    /// (`409`, reason `version_reclaimed`).
     async fn request_app_approval(
         &self,
         ctx: &Context,
@@ -2207,9 +2208,12 @@ pub trait AppStore: Send + Sync {
 
     /// Marks old live releases of `tenant` as reclaimed (`artifacts_reclaimed_at = now()`)
     /// BEFORE their image or static site files are deleted (card IMAGE-LIFE, decision 0011-2).
-    /// Never marks a currently `live` deployment or rows of another tenant. Returns how many
-    /// rows were newly marked. No permission check.
-    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<u64>;
+    /// Never marks a currently `live` deployment, rows of another tenant, or a release whose
+    /// content an open approval request names (also one made since the caller read the rows: a
+    /// request and this mark take turns on the row, and [`AppStore::request_app_approval`]
+    /// refuses a marked release). Returns the newly marked rows; the caller deletes nothing of the
+    /// others. No permission check.
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>>;
 
     /// Records that a sweep's manifest delete failed for these deployments of `tenant`
     /// (`image_delete_failed_at = now()`, backlog T-311), so later sweeps try never-failed

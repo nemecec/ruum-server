@@ -855,6 +855,9 @@ impl StaticSites {
             .iter()
             .any(|d| !indexes.iter().any(|(id, _)| id == d));
         for (id, meta) in indexes {
+            if super::sweep_lease::must_stop() {
+                return Ok(report);
+            }
             let row_fate = fate(id);
             let delete = match row_fate {
                 IndexFate::Keep | IndexFate::KeepWouldDelete => false,
@@ -914,6 +917,9 @@ impl StaticSites {
                         report.would_free_release_bytes.saturating_add(meta.size);
                 }
                 continue;
+            }
+            if super::sweep_lease::must_stop() {
+                return Ok(report);
             }
             match self.store.delete(&meta.location).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}

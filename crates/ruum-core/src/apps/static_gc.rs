@@ -235,6 +235,8 @@ impl AppService {
         let now = crate::now();
         let deployments = self.deps.store.static_deployments(tenant).await?;
         let reclaim = self.reclaim_old_versions();
+        // Releases that an agent asked for since the read above: they stay.
+        let mut asked = HashSet::new();
         if reclaim {
             // Written before anything is deleted, so a collection that stops half way leaves no
             // version that looks usable (card IMAGE-LIFE).
@@ -243,10 +245,13 @@ impl AppService {
                 .filter(|d| d.old_release && !d.reclaimed)
                 .map(|d| d.id)
                 .collect();
-            self.deps
+            let given_up = self
+                .deps
                 .store
                 .mark_versions_reclaimed(tenant, &to_reclaim)
                 .await?;
+            asked.extend(to_reclaim);
+            asked.retain(|id| !given_up.contains(id));
         }
         let in_flight: HashSet<uuid::Uuid> = deployments
             .iter()
@@ -255,7 +260,16 @@ impl AppService {
             .collect();
         let rows: HashMap<uuid::Uuid, (bool, bool, bool)> = deployments
             .into_iter()
-            .map(|d| (d.id, (d.reachable, d.old_release, d.reclaimed)))
+            .map(|d| {
+                (
+                    d.id,
+                    (
+                        d.reachable || asked.contains(&d.id),
+                        d.old_release,
+                        d.reclaimed,
+                    ),
+                )
+            })
             .collect();
         let fate = move |id: uuid::Uuid| match rows.get(&id) {
             Some(&(true, _, _)) => IndexFate::Keep,
@@ -280,6 +294,9 @@ impl AppService {
     pub async fn collect_static_all(&self, grace: time::Duration) -> Result<SiteGcReport> {
         let mut total = SiteGcReport::default();
         for tenant in self.deps.sites.tenants().await? {
+            if super::sweep_lease::must_stop() {
+                break;
+            }
             match self.collect_static(tenant, grace, GC_LOCK_WAIT).await {
                 Ok(r) => total += r,
                 Err(e) => {

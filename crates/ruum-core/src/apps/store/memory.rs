@@ -258,6 +258,29 @@ struct MemSweepLease {
     next_run_at: std::time::Instant,
 }
 
+/// What makes two releases of an app the same version for the platform: the image, or for a static
+/// app the archive.
+fn content_of(d: &DeploymentRow) -> String {
+    match &d.image_digest {
+        Some(i) => i.clone(),
+        None => crate::blobs::Hash(d.archive.content_hash).to_hex(),
+    }
+}
+
+/// The app and the content of every release that an open approval request names (a preview keeps its
+/// own image and files).
+fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(NodeId, String)> {
+    let now = crate::now();
+    st.approvals
+        .values()
+        .filter(|a| a.tenant_id == tenant && a.expires_at > now)
+        .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
+        .filter_map(|a| st.deployments.get(&(tenant, a.deployment_id)))
+        .filter(|d| d.environment == Environment::Live && d.version_id.is_some())
+        .map(|d| (d.app_node_id, content_of(d)))
+        .collect()
+}
+
 /// The releases of `tenant` (of `app`, when it is set) that stay ([`KEPT_RELEASES`]): those whose
 /// content is among the newest ones (the live content is the newest of all), and those that an
 /// open approval request names.
@@ -266,10 +289,6 @@ fn retained_releases(
     tenant: TenantId,
     app: Option<NodeId>,
 ) -> std::collections::HashSet<Uuid> {
-    let content = |d: &DeploymentRow| match &d.image_digest {
-        Some(i) => i.clone(),
-        None => crate::blobs::Hash(d.archive.content_hash).to_hex(),
-    };
     let mut by_app: HashMap<NodeId, Vec<&DeploymentRow>> = HashMap::new();
     for d in st.deployments.values() {
         if d.tenant_id == tenant
@@ -280,24 +299,17 @@ fn retained_releases(
             by_app.entry(d.app_node_id).or_default().push(d);
         }
     }
-    let now = crate::now();
-    let asked: std::collections::HashSet<Uuid> = st
-        .approvals
-        .values()
-        .filter(|a| a.tenant_id == tenant && a.expires_at > now)
-        .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
-        .map(|a| a.deployment_id)
-        .collect();
+    let asked = asked_contents(st, tenant);
     let mut kept = std::collections::HashSet::new();
     for list in by_app.values_mut() {
         list.sort_by_key(|d| std::cmp::Reverse((d.created_at, d.id)));
         let mut newest: Vec<String> = Vec::new();
         for d in list.iter() {
-            let c = content(d);
+            let c = content_of(d);
             if !newest.contains(&c) && newest.len() <= KEPT_RELEASES {
                 newest.push(c.clone());
             }
-            if newest.contains(&c) || asked.contains(&d.id) {
+            if newest.contains(&c) || asked.contains(&(d.app_node_id, c)) {
                 kept.insert(d.id);
             }
         }
@@ -1963,6 +1975,13 @@ impl AppStore for MemoryAppStore {
                 return Err(super::super::approvals::too_many_pending());
             }
         }
+        if st
+            .deployments
+            .get(&(tenant, a.deployment_id))
+            .is_some_and(|d| d.artifacts_reclaimed_at.is_some())
+        {
+            return Err(super::super::image_gc::version_reclaimed(a.deployment_id));
+        }
         Ok((insert_approval_in(&mut st, ctx, a)?, true))
     }
 
@@ -2455,22 +2474,24 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
-    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<u64> {
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         let now = crate::now();
         let mut st = self.st();
-        let mut count = 0u64;
+        let asked = asked_contents(&st, tenant);
+        let mut marked = Vec::new();
         for id in ids {
             if let Some(d) = st.deployments.get_mut(&(tenant, *id))
                 && d.environment == Environment::Live
                 && d.version_id.is_some()
                 && d.state != DeploymentState::Live
                 && d.artifacts_reclaimed_at.is_none()
+                && !asked.contains(&(d.app_node_id, content_of(d)))
             {
                 d.artifacts_reclaimed_at = Some(now);
-                count += 1;
+                marked.push(*id);
             }
         }
-        Ok(count)
+        Ok(marked)
     }
 
     async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {

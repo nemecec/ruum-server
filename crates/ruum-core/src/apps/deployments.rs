@@ -1453,6 +1453,20 @@ impl AppService {
         .await
     }
 
+    /// Reads an old release again: `409 conflict`, reason `version_reclaimed`, when a sweep gave it
+    /// up since `dep` was read (card IMAGE-LIFE).
+    async fn refuse_given_up(&self, dep: &DeploymentRow) -> Result<()> {
+        let now = self
+            .deps
+            .store
+            .get_deployment(dep.tenant_id, dep.app_node_id, dep.id)
+            .await?;
+        if now.is_none_or(|d| d.artifacts_reclaimed_at.is_some()) {
+            return Err(super::image_gc::version_reclaimed(dep.id));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn release_as(
         &self,
@@ -1581,14 +1595,7 @@ impl AppService {
         self.refuse_trashed(ctx.tenant, app.node_id, seen).await?;
         // A sweep gave the version up while this one waited (card IMAGE-LIFE).
         if kind == ReleaseKind::Rollback {
-            let now = self
-                .deps
-                .store
-                .get_deployment(ctx.tenant, app.node_id, dep.id)
-                .await?;
-            if now.is_none_or(|d| d.artifacts_reclaimed_at.is_some()) {
-                return Err(super::image_gc::version_reclaimed(dep.id));
-            }
+            self.refuse_given_up(dep).await?;
         }
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
@@ -1625,6 +1632,10 @@ impl AppService {
             let _sites = self
                 .lock_sites(ctx.tenant, false, super::static_gc::SITE_LOCK_WAIT)
                 .await?;
+            // The collection of static sites marks under this lock, not under the live switch.
+            if kind == ReleaseKind::Rollback {
+                self.refuse_given_up(dep).await?;
+            }
             let free = self.static_free_bytes(ctx.tenant).await?;
             Some(
                 self.deps
