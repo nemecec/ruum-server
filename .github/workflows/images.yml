@@ -7,7 +7,8 @@
 #   ruum-deploy-controller (backlog O-34), ruum-gateway and ruum-egress (card I-6: the app
 #   runtime; ops/deploy-chart.sh resolves them from the tag <full sha>) and ruum-supervisor (the
 #   sandbox supervisor, backlog I620-1: the init container of every Kubernetes sandbox; resolved
-#   the same way for runtime.supervisorImage) with the tags <full sha> and main, scans the pushed
+#   the same way for runtime.supervisorImage) and ruum-postgres-data (Postgres of the data cluster, card
+#   DATA-STG; versions.env names its digest by hand) with the tags <full sha> and main, scans the pushed
 #   digest, and only then adds the provenance attestation that deploy.sh, the deploy controller
 #   and ops/deploy-chart.sh verify before a deploy (and k8s/apply.sh before it installs the
 #   controller).
@@ -116,6 +117,8 @@ jobs:
           - { image: ruum-egress, file: deploy/images/ruum-egress/Dockerfile }
           # The sandbox supervisor (backlog I620-1): a static binary in a scratch image.
           - { image: ruum-supervisor, file: crates/ruum-runtime/supervisor/Dockerfile }
+          # Postgres of the data cluster (card DATA-STG): the CloudNativePG image with PostGIS.
+          - { image: ruum-postgres-data, file: deploy/images/ruum-postgres-data.Dockerfile }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,6 +173,8 @@ jobs:
           - { image: ruum-egress, file: deploy/images/ruum-egress/Dockerfile }
           # The sandbox supervisor (backlog I620-1): a static binary in a scratch image.
           - { image: ruum-supervisor, file: crates/ruum-runtime/supervisor/Dockerfile }
+          # Postgres of the data cluster (card DATA-STG): the CloudNativePG image with PostGIS.
+          - { image: ruum-postgres-data, file: deploy/images/ruum-postgres-data.Dockerfile }
     env:
       SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
       IMAGE: ghcr.io/nemecec/${{ matrix.image }}

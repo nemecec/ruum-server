@@ -1183,6 +1183,90 @@ async fn another_database_cannot_block_the_drop() {
         .expect("restore B");
 }
 
+/// Backlog D5-13 (S-88): B's owner names the step 2 roles of A in a grant and a policy, also in a
+/// restore point of B. `drop_database` of A still leaves none of its roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_database_cannot_keep_the_platform_roles() {
+    let Some(engine) = engine().await else { return };
+    let a = seeded(&engine).await;
+    let b = seeded(&engine).await;
+    let state = engine.resolve(a.db()).await.unwrap();
+    let names: Vec<String> = state
+        .meta
+        .roles
+        .iter()
+        .map(|r| r.role_name.clone())
+        .collect();
+    assert_eq!(names.len(), 7);
+    let list = names
+        .iter()
+        .map(|n| lens::ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    b.migrate(&format!(
+        "GRANT SELECT ON notes TO {list}; \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY theirs ON notes FOR SELECT TO {list} USING (true);"
+    ))
+    .await
+    .expect("B names A's platform roles");
+    engine.create_restore_point(b.db()).await.unwrap();
+    engine.drop_database(a.db()).await.expect("drop A");
+    for name in &names {
+        assert_eq!(role_count(&engine, name).await, "0", "{name}");
+    }
+}
+
+/// Backlog D5-13 (review-d5-2 N1): a live database that a drain closed is never opened to strip a
+/// role out of it. The drop waits, then says "not ready", and the database stays closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strip_never_opens_a_live_database_that_is_closed() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let b = seeded(&engine).await;
+    let a = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    b.migrate(&format!(
+        "GRANT SELECT ON notes TO {}",
+        lens::ident(&a.role_name)
+    ))
+    .await
+    .expect("B names A's app role");
+    let name = b.db().engine_name.clone();
+    // Whoever opens and closes it again is seen: the catalog row of B gets a new version.
+    let mut admin = engine.admin().await.unwrap();
+    let xmin = format!("SELECT xmin::text FROM pg_database WHERE datname = '{name}'");
+    ok(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+            lens::ident(&name)
+        ),
+    )
+    .await;
+    let before = psql(&mut admin, &xmin).await.unwrap();
+    assert!(matches!(
+        engine.drop_app_role(&a.role_ref().unwrap()).await,
+        Err(EngineError::NotReady)
+    ));
+    assert_eq!(
+        psql(&mut admin, &xmin).await.unwrap(),
+        before,
+        "the row of the database changed: somebody opened it"
+    );
+    ok(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+            lens::ident(&name)
+        ),
+    )
+    .await;
+    engine
+        .drop_app_role(&a.role_ref().unwrap())
+        .await
+        .expect("the retry after the drain");
+}
+
 /// The connection limit of a role (empty when it is gone).
 async fn conn_limit(engine: &PostgresEngine, name: &str) -> String {
     let mut admin = engine.admin().await.unwrap();
@@ -1418,7 +1502,9 @@ async fn a_mark_on_a_live_database_takes_nothing() {
     crate::postgres::app_roles::mark_for_drop(
         &engine,
         &name,
+        f.db().tenant_id,
         std::slice::from_ref(&role.role_name),
+        &[],
     )
     .await
     .expect("mark");
@@ -1438,6 +1524,55 @@ async fn a_mark_on_a_live_database_takes_nothing() {
     .expect("the role works");
     assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
     close(s).await;
+}
+
+/// Card DATA-STG: a drop that fails leaves the app roles in their tenant's share and known to the
+/// pooler, so after a restore from the trash they work again on staging too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_drop_keeps_the_tenant_of_the_app_roles() {
+    let limit = |c: &mut PostgresConfig| c.app_tenant_share = Some(c.app_connection_limit);
+    let Some(engine) = engine_with(limit).await else {
+        return;
+    };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    // Postgres refuses to drop a template database.
+    let template = |on: bool| {
+        format!(
+            "ALTER DATABASE {} IS_TEMPLATE {on}",
+            lens::ident(&f.db().engine_name)
+        )
+    };
+    let mut admin = engine.admin().await.unwrap();
+    ok(&mut admin, &template(true)).await;
+    drop(admin);
+    let failed = engine.drop_database(f.db()).await;
+    let mut admin = engine.admin().await.unwrap();
+    ok(&mut admin, &template(false)).await;
+    failed.expect_err("a template database is not dropped");
+    engine.resume_app_access(f.db()).await.unwrap();
+    // The pooler's own condition (ruum_pooler.login() of the set-up script).
+    let setup = include_str!("../../../../../deploy/dev/postgres-data/initdb/10-ruum-data.sh");
+    let (_, rest) = setup
+        .split_once("AND shobj_description(a.oid, 'pg_authid') ~ ")
+        .expect("the condition of ruum_pooler.login()");
+    let pattern = rest.lines().next().unwrap();
+    let known = format!(
+        "SELECT (rolcanlogin AND shobj_description(oid, 'pg_authid') ~ {pattern})::text \
+           FROM pg_roles WHERE rolname = '{}'",
+        role.role_name
+    );
+    assert_eq!(psql(&mut admin, &known).await.unwrap(), "true");
+    drop(admin);
+    // Its connections still count: the share is one role.
+    assert!(matches!(
+        engine
+            .create_app_role(f.db(), RoleKind::AppRead, Uuid::now_v7())
+            .await,
+        Err(EngineError::PermissionDenied(m)) if m == "app_connection_budget"
+    ));
+    engine.drop_database(f.db()).await.expect("the next drop");
+    assert_eq!(role_count(&engine, &role.role_name).await, "0");
 }
 
 /// A database in the trash (review D-5, 3 and 4): every app role is suspended and its
@@ -2037,7 +2172,9 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     let both = [role.role_name.clone(), second.clone()];
     // Twice: a retry that fails too.
     for _ in 0..2 {
-        mark_for_drop(&engine, &name, &both).await.expect("mark");
+        mark_for_drop(&engine, &name, f.db().tenant_id, &both, &[])
+            .await
+            .expect("mark");
     }
     engine.suspend_app_access(f.db()).await.unwrap();
     engine.resume_app_access(f.db()).await.unwrap();
@@ -2061,7 +2198,7 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     let mut admin = engine.admin().await.unwrap();
     let marks = format!(
         "SELECT count(*) FROM pg_roles WHERE rolname IN ('{}', '{second}')
-            AND shobj_description(oid, 'pg_authid') LIKE 'ruum: dropped with {name}; ruum: app of %'",
+            AND shobj_description(oid, 'pg_authid') LIKE 'ruum: app of % for %, dropped with {name}'",
         role.role_name
     );
     assert_eq!(psql(&mut admin, &marks).await.unwrap(), "2");

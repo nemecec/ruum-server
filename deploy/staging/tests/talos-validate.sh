@@ -32,6 +32,9 @@ variable "registry_pull_password" {
   default   = "$PULL_TEST"
   sensitive = true
 }
+# The data cluster's volume (card DATA-STG), as with DATA_CLUSTER=on.
+variable "data_volume_gb" { default = 20 }
+variable "data_node" { default = "$DATA_NODE" }
 locals {
   path_module      = "$STG/tofu/cluster"
   nodes            = { for i in range($NODE_COUNT) : "stg-\${i + 1}" => { private_ip = "10.20.1.\${11 + i}" } }
@@ -90,6 +93,14 @@ for n in $(jq -r 'keys[]' mc.json); do
   doc UserVolumeConfig local-path | grep -qE '^ +match: system_disk$' &&
     echo "ok   $n: user volume local-path on the system disk" ||
     { echo "FAIL $n: user volume local-path on the system disk"; failed=1; }
+  # The disk of the data cluster (card DATA-STG): on its node only, and never the system disk.
+  vol="$(doc UserVolumeConfig ruum-data)"
+  if [[ "$n" == "$DATA_NODE" ]]; then
+    grep -qE '^ +match: .*!system_disk && disk\.model == "+Volume' <<<"$(tr -d "'\\\\" <<<"$vol")" &&
+      echo "ok   $n: user volume ruum-data on the attached Hetzner volume" ||
+      { echo "FAIL $n: user volume ruum-data on the attached Hetzner volume"; failed=1; }
+  elif [[ -z "$vol" ]]; then echo "ok   $n: no volume of the data cluster"
+  else echo "FAIL $n: a volume of the data cluster on another node"; failed=1; fi
   doc VolumeConfig EPHEMERAL | grep -qE '^ +maxSize: [0-9]+GiB$' &&
     echo "ok   $n: EPHEMERAL has a maximum size (room for the user volume)" ||
     { echo "FAIL $n: EPHEMERAL has a maximum size (room for the user volume)"; failed=1; }

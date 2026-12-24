@@ -642,6 +642,26 @@ pub fn kube_driver(
             },
         );
     }
+    // The database pooler (card DATA-STG): the way of an app to its bound databases.
+    if let Some((host, port)) = &k.pooler {
+        cfg.routes.insert(
+            Route::Pooler,
+            SharedService {
+                address: host.clone(),
+                alias: ruum_core::runtime::POOLER_ALIAS.to_owned(),
+                port: *port,
+            },
+        );
+    }
+    if let Some(file) = &k.pooler_ca_file {
+        let ca = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        anyhow::ensure!(
+            ca.contains("-----BEGIN CERTIFICATE-----") && !ca.contains("PRIVATE KEY"),
+            "RUUM_KUBE_POOLER_CA_FILE is not a certificate in PEM form alone"
+        );
+        cfg.pooler_ca = Some(ca);
+    }
     let egress = egress_registry(k)?;
     if k.registry.is_none() {
         tracing::warn!(

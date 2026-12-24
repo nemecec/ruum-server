@@ -4,6 +4,9 @@
 #
 #   KUBECONFIG=... ops/check-backup.sh [--wal-only]
 #
+# CHECK_BACKUP_CLUSTER (default data/pg): another cluster as namespace/name; the data cluster of
+# customers is ruum-data/data (card DATA-STG).
+#
 # The backup bucket has a COMPLIANCE object lock. S3 object lock needs a Content-MD5 or checksum
 # header on every PUT, and new boto3 checksum defaults have broken S3 services other than AWS
 # before. So this check proves, before anything depends on the backups:
@@ -18,10 +21,13 @@ die() { printf 'check-backup: %s\n' "$*" >&2; exit 1; }
 wal_only=0
 [[ "${1:-}" == --wal-only ]] && wal_only=1
 
-k() { kubectl -n data "$@"; }
-k wait --for=condition=Ready cluster/pg --timeout=10m >/dev/null || die "the CNPG cluster pg is not Ready"
-primary="$(k get cluster pg -o jsonpath='{.status.currentPrimary}')"
-[[ -n "$primary" ]] || die "no primary in the status of cluster pg"
+CLUSTER="${CHECK_BACKUP_CLUSTER:-data/pg}"
+[[ "$CLUSTER" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || die "CHECK_BACKUP_CLUSTER must be namespace/name"
+NS="${CLUSTER%%/*}" CLUSTER="${CLUSTER#*/}"
+k() { kubectl -n "$NS" "$@"; }
+k wait --for=condition=Ready "cluster/$CLUSTER" --timeout=10m >/dev/null || die "the CNPG cluster $CLUSTER is not Ready"
+primary="$(k get cluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"
+[[ -n "$primary" ]] || die "no primary in the status of cluster $CLUSTER"
 psql_q() { k exec "$primary" -c postgres -- psql -U postgres -d postgres -tAX -c "$1"; }
 
 failed_before="$(psql_q 'select failed_count from pg_stat_archiver')"
@@ -29,8 +35,11 @@ wal="$(psql_q 'select pg_walfile_name(pg_switch_wal())')"
 [[ "$wal" =~ ^[0-9A-F]{24}$ ]] || die "unexpected WAL file name from pg_switch_wal: $wal"
 log "forced a WAL switch on $primary: waiting for $wal to be archived"
 archived=""
+# last_archived_wal is the newest file, and at the end of a base backup that is the small file
+# "<an older WAL>.<offset>.backup", which sorts before ours: so our file's own mark counts too.
+archived_sql="select case when exists (select 1 from pg_ls_archive_statusdir() where name = '$wal.done') then '$wal' else coalesce(last_archived_wal, '') end, failed_count, coalesce(last_failed_wal, '') from pg_stat_archiver"
 for _ in $(seq 1 60); do
-  IFS='|' read -r archived failed last_failed < <(psql_q 'select coalesce(last_archived_wal, $$$$), failed_count, coalesce(last_failed_wal, $$$$) from pg_stat_archiver')
+  IFS='|' read -r archived failed last_failed < <(psql_q "$archived_sql")
   if [[ -n "$archived" && ! "$archived" < "${wal:0:24}" ]]; then break; fi
   if [[ "$failed" -gt "$failed_before" ]]; then
     die "WAL archiving failed (last failed WAL $last_failed); check the barman-cloud plugin log, the backup writer key and the object lock (Content-MD5)"
@@ -40,9 +49,9 @@ done
 [[ -n "$archived" && ! "$archived" < "${wal:0:24}" ]] || die "$wal was not archived in 5 minutes (last archived: ${archived:-none})"
 log "WAL push works: last archived $archived"
 
-cond="$(k get cluster pg -o jsonpath='{.status.conditions[?(@.type=="ContinuousArchiving")].status}')"
-[[ "$cond" == True ]] || die "cluster pg reports ContinuousArchiving=${cond:-unknown}"
-log "cluster pg: ContinuousArchiving=True"
+cond="$(k get cluster "$CLUSTER" -o jsonpath='{.status.conditions[?(@.type=="ContinuousArchiving")].status}')"
+[[ "$cond" == True ]] || die "cluster $CLUSTER reports ContinuousArchiving=${cond:-unknown}"
+log "cluster $CLUSTER: ContinuousArchiving=True"
 
 [[ $wal_only == 0 ]] || exit 0
 name="bringup-check-$(date -u +%Y%m%d%H%M%S)"
@@ -51,9 +60,9 @@ apiVersion: postgresql.cnpg.io/v1
 kind: Backup
 metadata:
   name: $name
-  namespace: data
+  namespace: $NS
 spec:
-  cluster: { name: pg }
+  cluster: { name: $CLUSTER }
   method: plugin
   pluginConfiguration:
     name: barman-cloud.cloudnative-pg.io

@@ -37,6 +37,10 @@ add STG_PG_RUUM_PASSWORD "$(rand_alnum 40)"
 add STG_PG_RUUM_APP_PASSWORD "$(rand_alnum 40)"
 add STG_PG_ZITADEL_PASSWORD "$(rand_alnum 40)"
 add STG_PG_SPICEDB_PASSWORD "$(rand_alnum 40)"
+# The data cluster (card DATA-STG): the engine's role ruum_dbhost, and the pooler's role ruum_pooler (it may
+# only ask for the login data of app roles).
+add STG_PG_DATA_DBHOST_PASSWORD "$(rand_alnum 40)"
+add STG_PG_DATA_POOLER_PASSWORD "$(rand_alnum 40)"
 add STG_SPICEDB_PRESHARED_KEY "$(rand_alnum 48)"
 # The Ed25519 seed of Ruum's token key: 32 bytes, base64url.
 add STG_RUUM_TOKEN_SIGNING_KEY "$(rand_b64url 32)"

@@ -2354,8 +2354,13 @@ async fn make_restore_point(
     }
 }
 
-/// Marks the copy `name` as a snapshot (`ident.state`, an empty registry), so no reference ever
-/// resolves to it, and closes it to connections.
+/// The comment on the database of a restore point (backlog D5-13). It is in the shared catalog, so
+/// the engine knows a closed database as a restore point before it opens it. The cluster set-up
+/// (`10-ruum-data.sh`) writes the same text on restore points made before the mark.
+pub(crate) const RESTORE_POINT: &str = "ruum: restore point";
+
+/// Marks the copy `name` as a snapshot (`ident.state`, an empty registry, the comment
+/// [`RESTORE_POINT`]), so no reference ever resolves to it, and closes it to connections.
 async fn mark_snapshot(engine: &PostgresEngine, name: &str) -> Result<(), EngineError> {
     set_allow_connections(engine, name, true).await?;
     let marked = async {
@@ -2368,7 +2373,14 @@ async fn mark_snapshot(engine: &PostgresEngine, name: &str) -> Result<(), Engine
         )
         .await;
         let _ = conn.close().await;
-        r
+        r?;
+        let mut admin = engine.admin().await?;
+        let mark = format!(
+            "comment on database {} is {}",
+            ident(name),
+            lens::literal(RESTORE_POINT)
+        );
+        run(&mut admin, "mark the database of a restore point", mark).await
     }
     .await;
     let closed = set_allow_connections(engine, name, false).await;
@@ -2882,7 +2894,9 @@ async fn drop_live(engine: &PostgresEngine, state: &DbState) -> Result<(), Engin
     // read of the roles stops the drop (a role left out would have no mark).
     let apps = app_roles::names(engine, &state.name).await?;
     app_roles::refuse_logins(engine, &apps).await?;
-    app_roles::mark_for_drop(engine, &state.name, &apps).await?;
+    // The step 2 roles too (backlog D5-13): another database's owner can name them in a grant.
+    let tenant = state.meta.tenant_id;
+    app_roles::mark_for_drop(engine, &state.name, tenant, &apps, &state.meta.roles).await?;
     let guard = drain(engine, state).await?;
     state.dropped.store(true, Ordering::SeqCst);
     engine.forget(&state.name);
@@ -2906,15 +2920,14 @@ async fn drop_live(engine: &PostgresEngine, state: &DbState) -> Result<(), Engin
     for (_, _, snapshot) in points {
         drop_snapshot(engine, &snapshot).await;
     }
-    // Every marked app role of the database, also one that another process's try marked: out
-    // of the app budget first (a role that another database holds back counts for nothing
-    // until a retry drops it), then dropped.
-    let apps_dropped = app_roles::drop_marked(engine, &state.name).await;
-    setup::drop_roles(engine, &state.meta.roles).await?;
-    apps_dropped
+    // Every marked role of the database (of the apps and of step 2), also one that another
+    // process's try marked: out of the app budget first (a role that another database holds back
+    // counts for nothing until a retry drops it), out of every other database that names it,
+    // then dropped.
+    app_roles::drop_marked(engine, &state.name).await
 }
 
-/// `drop_database` of a database that is gone: the app roles that an earlier try marked and
+/// `drop_database` of a database that is gone: the roles that an earlier try marked and
 /// could not drop are dropped now ([`app_roles::drop_marked`]), and only then `NotFound`. So a
 /// retried purge never takes the missing database for a finished drop (Kimi run 15 on D-5).
 async fn drop_gone(engine: &PostgresEngine, db: &DatabaseRef) -> Result<(), EngineError> {

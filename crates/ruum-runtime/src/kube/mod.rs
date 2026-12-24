@@ -287,6 +287,9 @@ pub struct KubeConfig {
     /// the cluster registry has no anonymous access). `None`: no credential.
     pub registry_credential: Option<(String, ruum_core::runtime::SecretValue)>,
     pub routes: BTreeMap<Route, SharedService>,
+    /// The public CA certificate (PEM) of the database pooler (card DATA-STG): a sandbox with the
+    /// pooler route gets it as the file `ruum_core::runtime::DB_CA_FILE`.
+    pub pooler_ca: Option<String>,
     /// The pod's termination grace (at most 30 s).
     pub stop_timeout: Duration,
     pub log_lines: usize,
@@ -436,6 +439,7 @@ impl KubeConfig {
             registry_url: None,
             registry_credential: None,
             routes: BTreeMap::new(),
+            pooler_ca: None,
             stop_timeout: Duration::from_secs(10),
             log_lines: 10_000,
             max_line_bytes: 16 * 1024,
@@ -1605,6 +1609,14 @@ impl Inner {
             .flat_map(|k| k.visitor_env(id))
             .map(|(name, value)| (name.to_owned(), value))
             .collect()
+    }
+
+    /// The CA of the database pooler for the launch answer of a sandbox with that route.
+    fn db_ca(&self, routes: &[Route]) -> Option<String> {
+        routes
+            .contains(&Route::Pooler)
+            .then(|| self.cfg.pooler_ca.clone())
+            .flatten()
     }
 
     fn status_of(&self, rec: &Record, health: Health) -> InstanceStatus {
@@ -3938,6 +3950,7 @@ impl Inner {
                         token_key: Some(key),
                         app_jwks: self.app_jwks(),
                         visitor_env: self.visitor_env(&rec.identity),
+                        db_ca: self.db_ca(&rec.routes),
                     };
                     return serde_json::to_vec(&answer).map_err(|_| LaunchRefusal::NotReady);
                 }
@@ -4477,6 +4490,7 @@ impl RuntimeDriver for KubeDriver {
             token_key: Some("0".repeat(TOKEN_KEY_LEN)),
             app_jwks: inner.app_jwks(),
             visitor_env: inner.visitor_env(&spec.identity),
+            db_ca: inner.db_ca(&spec.routes),
         }
         .check()
         .map_err(|why| RuntimeError::invalid("spec", why))?;
@@ -5384,6 +5398,7 @@ mod tests {
             token_key: None,
             app_jwks: None,
             visitor_env: Vec::new(),
+            db_ca: None,
         }
     }
 

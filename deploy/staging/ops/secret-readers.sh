@@ -20,7 +20,7 @@ RUUM_READ_SECRETS=ruum.space/read-secrets
 # namespace/deployment, in the order of the restarts: SpiceDB right before ruum-server, so a new
 # preshared key leaves the two with different keys for as short as possible.
 RUUM_SECRET_READERS=(ruum-registry/ruum-registry auth/zitadel authz/spicedb ruum/ruum-server ruum/ruum-gateway
-  ruum/ruum-runtime-api ruum/ruum-egress)
+  ruum/ruum-runtime-api ruum/ruum-egress ruum-data/data-pooler)
 
 # ruum_secret_version <namespace> <secret>: "<uid>/<resource version>", "absent", or "helm" for a
 # Secret that Helm manages. Metadata only: the values are not read. Returns 1 on a read error.

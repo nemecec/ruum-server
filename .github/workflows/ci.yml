@@ -130,6 +130,10 @@ jobs:
           RUUM_DBHOST_URL: postgres://ruum_dbhost:ci-dbhost@127.0.0.1:5435/postgres
           DBHOST_CHECK_CONTAINER: postgres-data
         run: scripts/dbhost_check.sh
+      # Card DATA-STG: the staging image of the data cluster, the set-up script on it, the pooler with
+      # staging's own pgbouncer.ini, and the test app, in containers of their own.
+      - name: The staging image of the data cluster and its pooler (scripts/pooler_check.sh)
+        run: scripts/pooler_check.sh
       # Unit and conformance tests. `#[sqlx::test]` tests use DATABASE_URL (one database per test).
       # RUUM_DBHOST_URL: the Postgres engine (ruum-dbengine) and its conformance suite.
       - name: Unit and conformance tests

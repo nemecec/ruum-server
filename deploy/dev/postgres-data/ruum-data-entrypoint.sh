@@ -38,4 +38,11 @@ HBA
 chmod 0644 "$hba"
 echo "ruum-data: per-database roles and ruum_dbhost may log in from $platform (SCRAM)" >&2
 
+# The private memory of each Postgres process, in KiB (backlog T-401): a session over it gets "out of
+# memory" and the server goes on. staging has the same limit
+# (deploy/images/ruum-postgres-data/postgres says how it works). The processes inherit it.
+limit="${RUUM_PG_PROCESS_DATA_KB:-131072}"
+[[ $limit =~ ^[1-9][0-9]{4,7}$ ]] || { echo "ruum-data: RUUM_PG_PROCESS_DATA_KB is not a number of KiB" >&2; exit 1; }
+ulimit -d "$limit"
+
 exec docker-entrypoint.sh "$@"

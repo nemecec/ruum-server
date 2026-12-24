@@ -28,7 +28,7 @@ staging_rrsets() { jq -r '.[] | join(" ")' "$HERE/rrsets.json"; }
 # ("rrset zone name type" for DNS).
 labelled() {
   local kind zone name type
-  for kind in servers primary_ips load_balancers networks firewalls placement_groups; do
+  for kind in servers primary_ips load_balancers networks firewalls placement_groups volumes; do
     hapi "$kind?label_selector=env%3Dstaging&per_page=50" | jq -r --arg k "$kind" '.[$k][] | "\($k) \(.name)"'
   done
   hapi "images?type=snapshot&label_selector=env%3Dstaging" | jq -r '.images[] | "snapshot \(.description)"'
@@ -57,6 +57,7 @@ sweep_filter() {
       primary_ips) [[ "$rest" =~ ^stg-[1-4]-v[46]$ ]] ;;
       load_balancers | networks) [[ "$rest" == ruum-staging ]] ;;
       firewalls | placement_groups) [[ "$rest" == ruum-staging-nodes ]] ;;
+      volumes) [[ "$rest" == ruum-staging-data ]] ;;
       rrset) grep -qxF -- "$rest" <<<"$allowed" ;;
       *) false ;;
     esac && { printf '%s %s\n' "$kind" "$rest"; continue; }
@@ -176,6 +177,8 @@ case "$step" in
     while read -r kind name; do
       case "$kind" in
         primary_ips) HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud primary-ip delete "$name" ;;
+        # Its server is gone, so it is detached.
+        volumes) HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud volume delete "$name" ;;
         networks) HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud network delete "$name" ;;
         firewalls) HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud firewall delete "$name" ;;
         placement_groups) HCLOUD_TOKEN="$HCLOUD_TOKEN" hcloud placement-group delete "$name" ;;

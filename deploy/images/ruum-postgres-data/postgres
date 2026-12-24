@@ -1,0 +1,21 @@
+#!/bin/bash
+# The start of every postgres process of the data cluster (card DATA-STG, backlog T-401). The image
+# keeps the real binary in /usr/lib/postgresql/17/ruum/ and puts this script in its place.
+#
+# Postgres has no memory limit per session: a tenant's session may raise work_mem, or build one huge
+# value. The kernel gives one: RLIMIT_DATA counts the private writable memory of a process (not
+# shared_buffers, not the program). The postmaster and every process it forks inherit it, and no
+# session can raise it (a hard limit, and the server is no root). A session over it gets the error
+# 53200 "out of memory" and its transaction ends; the server and the other sessions go on.
+#
+# RUUM_PG_PROCESS_DATA_KB: the limit in KiB (README "The data cluster", measured there).
+set -euo pipefail
+limit="${RUUM_PG_PROCESS_DATA_KB:-131072}"
+if ! [[ "$limit" =~ ^[1-9][0-9]{4,7}$ ]]; then
+  echo "postgres: RUUM_PG_PROCESS_DATA_KB must be 10000 to 99999999 (KiB)" >&2
+  exit 1
+fi
+ulimit -d "$limit"
+# argv[0] names this path, so Postgres finds its folders from it; the process is still called
+# "postgres" (CloudNativePG looks for that name).
+exec -a /usr/lib/postgresql/17/bin/postgres /usr/lib/postgresql/17/ruum/postgres "$@"

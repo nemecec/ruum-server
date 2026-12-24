@@ -2450,6 +2450,7 @@ impl RuntimeDriver for DockerDriver {
                     token_key: None,
                     app_jwks: None,
                     visitor_env: Vec::new(),
+                    db_ca: None,
                 };
                 launch
                     .check()

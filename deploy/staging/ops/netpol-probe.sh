@@ -412,6 +412,10 @@ else
   fi
 fi
 
+# 5b. The data cluster of customers and its pooler (card DATA-STG).
+# shellcheck source=netpol-data.sh
+. "$(dirname "${BASH_SOURCE[0]}")/netpol-data.sh"
+
 # 6. What sandboxes and build pods never reach: the nodes' own addresses, another sandbox, and from
 # a build pod the platform's Services (card SBX-2, finding S-8).
 # shellcheck source=netpol-isolation.sh

@@ -3881,6 +3881,34 @@ async fn the_launch_bounds_files_and_the_probe_gets_no_loader_settings() {
     );
 }
 
+/// Card DATA-STG: a sandbox with the pooler route gets the pooler's address by name and its CA in the
+/// launch answer; a sandbox without a database gets neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_app_with_a_database_gets_the_pooler_and_its_ca() {
+    const CA: &str = "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n";
+    let mut w = world(false).await;
+    w.cfg.pooler_ca = Some(CA.into());
+    let d = w.driver(Arc::new(MemoryUsage::new()));
+    for routes in [
+        vec![Route::EgressProxy],
+        vec![Route::EgressProxy, Route::Pooler],
+    ] {
+        let bound = routes.contains(&Route::Pooler);
+        let mut spec = w.service(identity(), None);
+        spec.routes = routes;
+        w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+        let s = d.start(spec).await.unwrap();
+        let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+        wait_pod_ip(&w, &pod_n).await;
+        let (tok, ip) = w.pod_token(&pod_n);
+        let answer = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+        let v: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(v["db_ca"].as_str(), bound.then_some(CA));
+        let hosts = w.fake.pod(NS, &pod_n).unwrap()["spec"]["hostAliases"].to_string();
+        assert_eq!(hosts.contains("ruum-pooler"), bound, "{hosts}");
+    }
+}
+
 /// Kimi round 2 of SBX-2: an instance that a server of the release before made keeps `LD_*` and
 /// `PATH` plain in its record. Its next run is as a new instance's: the pod does not have them (so
 /// not its readiness probe), the launch data does. The run after that changes nothing more.

@@ -61,6 +61,15 @@ releases:
         # One /32 per node (apply.sh, registry-node-sources.jq): a JSON list.
         registry:
           nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}
+        # The data cluster (card DATA-STG): versions.env has the switch.
+        dataCluster:
+          enabled: {{ eq (requiredEnv "DATA_CLUSTER") "on" }}
+          image: {{ env "DATA_POSTGRES_IMAGE" | default "" | quote }}
+          node: {{ requiredEnv "DATA_NODE" }}
+          size: {{ requiredEnv "DATA_VOLUME_GB" }}Gi
+          restoreFrom: {{ env "PG_RESTORE_FROM" | default "" | quote }}
+          pooler:
+            image: {{ requiredEnv "POOLER_IMAGE" }}
 
   - name: zitadel
     namespace: auth

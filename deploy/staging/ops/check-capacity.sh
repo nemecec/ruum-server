@@ -1,35 +1,33 @@
 #!/usr/bin/env bash
-# Sizing rule (review 2 U-2): the sum of the memory requests of all pods must fit on N-1 nodes,
-# or a node upgrade (or a lost node) leaves pods Pending and the drain hangs. Exit 1 when it
-# does not fit: add stg-4 (NODE_COUNT=4, about EUR 7.43) before the next upgrade. On the Mac:
+# Sizing rule (review 2 U-2): when a node is away, what must run elsewhere has to fit on the others, or a
+# node upgrade (or a lost node) leaves pods Pending and the drain hangs. For each node in turn: the
+# memory requests of all pods, without those of the pods that stay with the node (its DaemonSet and
+# static pods, and the pods whose data is on its disk: they wait for it), against the allocatable memory
+# of the other nodes. Exit 1 when one does not fit. On the Mac:
 #   deploy/staging/tool.sh bash deploy/staging/ops/check-capacity.sh
+# Before card DATA-STG the pods that stay counted too, so the check refused what fits.
 set -euo pipefail
-# Decimal points, whatever the locale of the caller.
-export LC_ALL=C
 WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
 export KUBECONFIG="${KUBECONFIG:-$WORK/kubeconfig}"
-to_mi() { # Kubernetes quantity -> MiB
-  awk -v q="$1" 'BEGIN {
-    n = q + 0; u = q; sub(/^[0-9.]+/, "", u)
-    if (u == "Ki") n /= 1024; else if (u == "Mi") n = n; else if (u == "Gi") n *= 1024;
-    else if (u == "k") n /= 1048.576; else if (u == "M") n /= 1.048576; else if (u == "G") n *= 953.674;
-    else if (u == "") n /= 1048576;
-    printf "%d", n }'
-}
-alloc=()
-while read -r q; do [[ -n "$q" ]] && alloc+=("$(to_mi "$q")"); done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.status.allocatable.memory}{"\n"}{end}')
-n=${#alloc[@]}
-[[ $n -ge 2 ]] || { echo "check-capacity: fewer than 2 nodes" >&2; exit 1; }
-mapfile -t sorted < <(printf '%s\n' "${alloc[@]}" | sort -n)
-# N-1: leave out the largest node.
-fit=0
-for ((i = 0; i < n - 1; i++)); do fit=$((fit + sorted[i])); done
-req=0
-while read -r q; do [[ -n "$q" ]] && req=$((req + $(to_mi "$q"))); done < <(
-  kubectl get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed \
-    -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.resources.requests.memory}{"\n"}{end}{end}')
-echo "memory requests: ${req} MiB; allocatable on N-1 of $n nodes: ${fit} MiB"
-if ((req > fit)); then
-  echo "check-capacity: requests do not fit on N-1 nodes; add stg-4 before the next upgrade" >&2
-  exit 1
-fi
+nodes="$(kubectl get nodes -o json)"
+pods="$(kubectl get pods -A -o json)"
+# Files, not arguments: the list of the pods is longer than an argument may be.
+out="$(jq -rn --slurpfile nn <(printf '%s' "$nodes") --slurpfile pp <(printf '%s' "$pods") '
+  def mi: if . == null then 0 else
+      (capture("^(?<n>[0-9.]+)(?<u>[A-Za-z]*)$") // error("odd quantity \(.)")) as $q | ($q.n | tonumber)
+      * ({"": 1, "Ki": 1024, "Mi": 1048576, "Gi": 1073741824, "k": 1000, "M": 1000000, "G": 1000000000}[$q.u] // error("odd unit \($q.u)")) / 1048576 end;
+  $nn[0] as $nodes | $pp[0] as $pods
+  | [$nodes.items[] | {name: .metadata.name, alloc: (.status.allocatable.memory | mi)}] as $n
+  | [$pods.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed") | {
+      node: .spec.nodeName,
+      req: (([.spec.containers[].resources.requests.memory | mi] | add // 0) + (.spec.overhead.memory | mi)),
+      stays: (any(.metadata.ownerReferences[]?; .kind == "DaemonSet" or .kind == "Node") or any(.spec.volumes[]?; .persistentVolumeClaim != null)) }] as $p
+  | if ($n | length) < 2 then error("fewer than 2 nodes") else . end
+  | ($p | map(.req) | add // 0) as $all
+  | [$n[] | .name as $gone | {gone: $gone, need: ($all - ([$p[] | select(.node == $gone and .stays) | .req] | add // 0)), fit: ([$n[] | select(.name != $gone) | .alloc] | add)}] as $r
+  | "memory requests of all pods: \($all | ceil) MiB",
+    ($r[] | "without \(.gone): \(.need | ceil) MiB to place, \(.fit | floor) MiB on the other nodes" + (if .need > .fit then "  DOES NOT FIT" else "" end)),
+    (if any($r[]; .need > .fit) then "check-capacity: requests do not fit when a node is away; add stg-4 before the next upgrade" else empty end)
+')"
+printf '%s\n' "$out"
+[[ "$out" != *"DOES NOT FIT"* ]]

@@ -5,8 +5,8 @@
 use crate::http::{self, HttpError};
 use crate::policies;
 use crate::protocol::{
-    APP_JWKS_ENV, APP_JWKS_NAME, DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED,
-    Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer, app_jwks_ok,
+    APP_JWKS_ENV, APP_JWKS_NAME, DB_CA_NAME, DEFAULT_FILE_SIZE_LIMIT, EXIT_LAUNCH_FAILED,
+    EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer, app_jwks_ok,
 };
 use crate::redact::{LineRedactor, MAX_KEPT_TOKENS, MAX_SECRET_VALUE_BYTES};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -488,6 +488,13 @@ pub fn supervise(
                 say(&format!("cannot write the token file: {}", e.kind()));
                 return EXIT_LAUNCH_FAILED;
             }
+            // The CA of the database pooler, before the app starts (card DATA-STG).
+            if let Some(ca) = &launch.db_ca
+                && let Err(e) = write_token_file(&opts.token_file.with_file_name(DB_CA_NAME), ca)
+            {
+                say(&format!("cannot write the database CA file: {}", e.kind()));
+                return EXIT_LAUNCH_FAILED;
+            }
             None
         }
         Source::Stdin => {
@@ -825,6 +832,7 @@ mod tests {
             token_key: None,
             app_jwks: None,
             visitor_env: Vec::new(),
+            db_ca: None,
         }
     }
 
@@ -1005,9 +1013,14 @@ mod tests {
         let mut got = got;
         got.env
             .push(("SUP_TEST_TOKEN_FILE".into(), tf.display().to_string()));
+        got.db_ca = Some("the CA of the pooler".into());
         let (o, e) = (Buf::default(), Buf::default());
         let code = supervise(&opts, got, Box::new(o.clone()), Box::new(e.clone()));
         assert_eq!(code, 0, "{}", e.text());
+        assert_eq!(
+            std::fs::read_to_string(tf.with_file_name(DB_CA_NAME)).unwrap(),
+            "the CA of the pooler"
+        );
         assert_eq!(std::fs::read_to_string(&tf).unwrap(), "the-workload-token");
         let out = o.text();
         assert!(

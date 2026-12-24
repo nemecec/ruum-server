@@ -1,0 +1,13 @@
+# The disk of the data cluster (card DATA-STG, README "The data cluster"): only on the node DATA_NODE and
+# only with DATA_CLUSTER=on (tofu/cluster talos.tf). The Hetzner volume that hcloud_volume.data attaches to
+# that node is the only disk with the model "Volume"; Talos mounts it at /var/mnt/ruum-data. While the
+# volume is not attached, nothing is mounted there and Postgres does not start: customer data never
+# lands on the system disk.
+apiVersion: v1alpha1
+kind: UserVolumeConfig
+name: ruum-data
+provisioning:
+  diskSelector:
+    match: '!system_disk && disk.model == "Volume"'
+  minSize: 9GiB
+  grow: true

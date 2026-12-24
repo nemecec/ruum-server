@@ -40,6 +40,26 @@ variable "node_count" {
   }
 }
 
+variable "data_volume_gb" {
+  description = "Size of the volume of the data cluster in GB (DATA_VOLUME_GB of versions.env), 0 without one (DATA_CLUSTER off)."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.data_volume_gb == 0 || (var.data_volume_gb >= 10 && var.data_volume_gb <= 50)
+    error_message = "data_volume_gb is 0, or 10 (Hetzner's smallest volume) to 50 (the budget)."
+  }
+}
+
+variable "data_node" {
+  description = "The node that has the volume of the data cluster (DATA_NODE of versions.env)."
+  type        = string
+  default     = "stg-3"
+  validation {
+    condition     = can(regex("^stg-[1-4]$", var.data_node))
+    error_message = "data_node is one of the nodes stg-1 to stg-4."
+  }
+}
+
 variable "lb_type" {
   description = "Load balancer type."
   type        = string

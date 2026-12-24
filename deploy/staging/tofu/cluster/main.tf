@@ -132,6 +132,18 @@ resource "hcloud_server" "node" {
   depends_on = [hcloud_network_subnet.nodes]
 }
 
+# --- The disk of the data cluster (card DATA-STG): customer data, apart from the system disk that the
+# platform's Postgres is on. Made with DATA_CLUSTER=on. No plan deletes it but the destroy plan
+# (check-plan.sh), so the switch off again keeps it.
+resource "hcloud_volume" "data" {
+  count             = var.data_volume_gb > 0 ? 1 : 0
+  name              = "ruum-staging-data"
+  size              = var.data_volume_gb
+  server_id         = hcloud_server.node[var.data_node].id
+  labels            = local.labels
+  delete_protection = false
+}
+
 # --- Load balancer (made by OpenTofu, never by a cloud controller in the cluster) ---
 resource "hcloud_load_balancer" "edge" {
   name               = "ruum-staging"

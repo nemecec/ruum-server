@@ -348,10 +348,10 @@ echo "== sweep (code review F-6)"
 printf '%s\n' "servers stg-1" "servers stg-5" "servers ruum-buildbox" "servers web" "primary_ips stg-2-v4" "primary_ips other-v4" \
   "load_balancers ruum-staging" "load_balancers ruum-prod" "networks ruum-staging" "firewalls ruum-staging-nodes" "firewalls ruum-buildbox" \
   "placement_groups ruum-staging-nodes" "rrset ruum.space staging A" "rrset ruumapps.net *.content.staging AAAA" "rrset ruum.space @ A" \
-  "rrset ruum.space notify.staging MX" "rrset ruum.space www A" "rrset ruumapps.net staging A" "snapshot talos" >"$TMP/sweep-in.txt"
+  "volumes ruum-staging-data" "volumes other" "rrset ruum.space notify.staging MX" "rrset ruum.space www A" "rrset ruumapps.net staging A" "snapshot talos" >"$TMP/sweep-in.txt"
 HERE="$STG" bash "$STG/ops/destroy-steps.sh" sweep-filter <"$TMP/sweep-in.txt" >"$TMP/sweep-out.txt" 2>/dev/null
 want="$(printf '%s\n' "servers stg-1" "primary_ips stg-2-v4" "load_balancers ruum-staging" "networks ruum-staging" "firewalls ruum-staging-nodes" \
-  "placement_groups ruum-staging-nodes" "rrset ruum.space staging A" "rrset ruumapps.net *.content.staging AAAA")"
+  "placement_groups ruum-staging-nodes" "rrset ruum.space staging A" "rrset ruumapps.net *.content.staging AAAA" "volumes ruum-staging-data")"
 if [[ "$(cat "$TMP/sweep-out.txt")" == "$want" ]]; then ok "sweep keeps only the staging names (rrsets.json), never the build server, the apex or notify"; else bad "sweep filter"; diff <(echo "$want") "$TMP/sweep-out.txt"; fi
 jq -e --slurpfile r "$STG/rrsets.json" 'length == ($r[0] | length)' "$STG/rrsets.json" >/dev/null &&
   ! grep -q 'STAGING_RRSETS=' "$STG/ops/destroy-steps.sh" && ok "one rrset list for check-plan and sweep (rrsets.json)" || bad "rrset lists"
@@ -2653,6 +2653,8 @@ if [[ $have_docker == 1 ]]; then
     expect 1 "ruum_app cannot change a migration record" pq -d ruum -c "set role ruum_app" -c "update _sqlx_migrations set success = false"
     expect 1 "ruum_app cannot delete migration records" pq -d ruum -c "set role ruum_app" -c "delete from _sqlx_migrations"
     expect 1 "ruum_app cannot create a table" pq -d ruum -c "set role ruum_app" -c "create table x (id int)"
+    expect 1 "ruum_app cannot create a temporary table (backlog O-39)" pq -d ruum -c "set role ruum_app" -c "create temporary table x (id int)"
+    expect 0 "the owner still can (a migration)" pq -d ruum -c "set role ruum" -c "create temporary table x (id int)"
     expect 1 "ruum_app cannot alter a table" pq -d ruum -c "set role ruum_app" -c "alter table nodes add column y int"
     expect 1 "ruum_app cannot drop a table" pq -d ruum -c "set role ruum_app" -c "drop table nodes"
     expect 1 "ruum_app cannot truncate a table" pq -d ruum -c "set role ruum_app" -c "truncate nodes"
@@ -3325,6 +3327,30 @@ echo "== report replicas check (backlog T-326)"
 bash "$HERE/report-replicas.sh" || bad "report-replicas: tests/report-replicas.sh failed (above)"
 echo "== report edge check (backlog T-348)"
 bash "$HERE/report-edge.sh" || bad "report-edge: tests/report-edge.sh failed (above)"
+echo "== the data cluster (card DATA-STG)"
+dcr=""
+if [[ -s "$TMP/platform.yaml" ]] && declare -p PNS >/dev/null 2>&1; then
+  dcr="$TMP/data-cluster"; mkdir -p "$dcr"; cp "$TMP/platform.yaml" "$dcr/off.yaml"
+  DCS=(--set dataCluster.enabled=true --set dataCluster.node=stg-3 --set "dataCluster.pooler.image=$(. "$STG/versions.env"; echo "$POOLER_IMAGE")")
+  DCI="ghcr.io/nemecec/ruum-postgres-data@sha256:$(printf '%064d' 9)"
+  dcp() { helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" "$@"; }
+  expect 0 "render the data cluster" dcp "${DCS[@]}" --set "dataCluster.image=$DCI"; cp "$TMP/out" "$dcr/on.yaml"
+  expect 1 "charts/platform refuses the data cluster without its image" dcp "${DCS[@]}"
+  expect 1 "charts/platform refuses its image by tag" dcp "${DCS[@]}" --set dataCluster.image=ghcr.io/nemecec/ruum-postgres-data:main
+  expect 1 "charts/platform refuses two instances on one volume" dcp "${DCS[@]}" --set "dataCluster.image=$DCI" --set dataCluster.instances=2
+fi
+bash "$HERE/data-cluster.sh" $dcr || bad "data-cluster: tests/data-cluster.sh failed (above)"
+VOL='{"address":"hcloud_volume.data[0]","mode":"managed","type":"hcloud_volume","change":{"actions":["create"],"before":null,"after":{"name":"ruum-staging-data","size":20,"labels":{"env":"staging","managed-by":"tofu"}},"after_unknown":{"server_id":true}}}'
+expect 0 "accepts the volume of the data cluster" bash "$cp" "$(mutate vol ".resource_changes += [$VOL]")"
+expect 3 "refuses a volume with another name" bash "$cp" "$(mutate volname ".resource_changes += [$VOL | .change.after.name = \"other\"]")"
+expect 3 "refuses a volume of 100 GB" bash "$cp" "$(mutate volbig ".resource_changes += [$VOL | .change.after.size = 100]")"
+expect 3 "refuses a volume on a server outside the plan" bash "$cp" "$(mutate volsrv ".resource_changes += [$VOL | .change.after.server_id = 4242 | .change.after_unknown = {}]")"
+expect 3 "refuses deleting the volume of the data cluster (the switch off again)" bash "$cp" "$(mutate voldel ".resource_changes += [$VOL | .change.before = .change.after | .change.after = null | .change.actions = [\"delete\"]]")"
+expect 3 "refuses replacing it, also with --allow-replace" bash "$cp" "$(mutate volrep ".resource_changes += [$VOL | .change.before = .change.after | .change.actions = [\"delete\", \"create\"]]")" --allow-replace
+jq '.pricing.volume = {price_per_gb_month: {net: "0.0572", gross: "0.0709280"}}' "$FIX/pricing.json" >"$TMP/pricing-vol.json"
+bash "$STG/price.sh" "$TMP/pricing-vol.json" "$(mutate volprice '.planned_values.root_module.resources += [{"type":"hcloud_volume","values":{"name":"ruum-staging-data","size":20,"location":"fsn1"}}]')" >"$TMP/out" 2>&1
+grep -qE 'volume ruum-staging-data \(20 GB\) +1 +1\.42 +1\.42' "$TMP/out" && ok "price.sh prices the volume (EUR 1.42)" || { bad "price.sh does not price the volume"; cat "$TMP/out"; }
+
 echo "== connection budget of the platform cluster (backlog T-327)"
 bash "$HERE/connection-budget.sh" || bad "connection-budget: tests/connection-budget.sh failed (above)"
 if [[ $have_docker == 1 ]]; then

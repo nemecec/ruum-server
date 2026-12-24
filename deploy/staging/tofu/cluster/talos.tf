@@ -45,7 +45,10 @@ data "talos_machine_configuration" "node" {
   examples           = false
   # Talos v1.14 config: one document per setting (talos/patches/cluster.yaml explains why the
   # v1alpha1 document stays almost empty). tests/run.sh validates the same patches offline.
-  config_patches = [
+  config_patches = concat(var.data_volume_gb > 0 && each.key == var.data_node ? [
+    # The volume of the data cluster (card DATA-STG).
+    file("${path.module}/../../talos/patches/data-volume.yaml"),
+    ] : [], [
     file("${path.module}/../../talos/patches/cluster.yaml"),
     file("${path.module}/../../talos/patches/schedule-on-control-planes.yaml"),
     file("${path.module}/../../talos/patches/local-path-volume.yaml"),
@@ -85,7 +88,7 @@ data "talos_machine_configuration" "node" {
         certExtraSANs = concat(values(local.public_v4), [local.nodes["stg-1"].private_ip])
       }),
     ]),
-  ]
+  ])
 }
 
 data "talos_client_configuration" "this" {
@@ -102,6 +105,8 @@ resource "talos_machine_configuration_apply" "node" {
   node                        = hcloud_server.node[each.key].ipv4_address
   endpoint                    = local.talos_endpoint[each.key]
   apply_mode                  = "auto"
+  # The volume is attached before the config that looks for it.
+  depends_on = [hcloud_volume.data]
 
   lifecycle {
     # Only this node's tunnel port, or its own public address kept from the state.

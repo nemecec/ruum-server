@@ -119,13 +119,20 @@ const BUDGET_LOCK: i64 = 0x5275_756d_4435; // "RuumD5"
 /// back after the strip (2BP01: another database's owner granted the role a right again).
 pub(crate) const DROP_ATTEMPTS: usize = 5;
 
-/// The comment on an app role whose database `drop_database` drops: this text and the name of
-/// the database. It is in the shared catalog, so it outlives the database and its meta data.
+/// The comment on a role whose database `drop_database` drops: this text and the name of the
+/// database. It is in the shared catalog, so it outlives the database and its meta data. On an app
+/// role the [`tenant_tag`] stays in front ([`APP_DROPPED_WITH`]).
 const DROPPED_WITH: &str = "ruum: dropped with ";
 
-/// Between the mark of a dropped database and the comment that the role had before
-/// ([`marked`]). A database name (`d_` + hex) never holds it.
-const KEPT: &str = "; ";
+/// At the end of the comment on an app role that a `drop_database` marked, before the name of the
+/// database ([`marked`]). What the comment said before stays in front (the [`tenant_tag`], the
+/// holder of the password), because the database can live on (a drop that failed, then
+/// a restore from the trash): the pooler's login and the tenant's share both go by the tag.
+const APP_DROPPED_WITH: &str = ", dropped with ";
+
+/// After the name of the database in the comment on one of its step 2 roles (backlog D5-13), so
+/// the app roles go first.
+const PLATFORM_ROLE: &str = " (platform)";
 
 /// The text before the database name in the key of [`lifecycle_lock`].
 const LIFECYCLE_KEY: &str = "ruum lifecycle ";
@@ -271,20 +278,25 @@ fn role_comment(tag: &str, second: bool, hold: Option<(&str, i64)>) -> String {
     }
 }
 
-/// The mark of a dropped database in a role's comment (empty: none) and the rest of the comment.
-fn mark_of(comment: &str) -> (&str, &str) {
-    if !comment.starts_with(DROPPED_WITH) {
-        return ("", comment);
+/// What a role's comment says without the mark of a dropped database, and the database that the mark
+/// names. An engine of before card DATA-STG wrote the mark ([`DROPPED_WITH`]) in the place of all else.
+fn mark_of(comment: &str) -> (&str, Option<&str>) {
+    if let Some(database) = comment.strip_prefix(DROPPED_WITH) {
+        return ("", Some(database));
     }
-    comment.split_once(KEPT).unwrap_or((comment, ""))
+    match comment.split_once(APP_DROPPED_WITH) {
+        Some((rest, database)) => (rest, Some(database)),
+        None => (comment, None),
+    }
 }
 
-/// The comment `rest` behind the mark `mark` ([`mark_of`]). Both stay: after a drop that failed the
-/// database lives on, and its roles still need their tenant, holder and order.
-fn marked(mark: &str, rest: &str) -> String {
-    match mark {
-        "" => rest.to_string(),
-        mark => format!("{mark}{KEPT}{rest}"),
+/// The comment `rest` with the mark of `database` behind it ([`mark_of`]). Both stay: after a drop
+/// that failed the database lives on, and its roles still need their tenant, holder and order.
+/// `ruum_pooler.login()` (deploy/dev/postgres-data/initdb/10-ruum-data.sh) reads every form.
+fn marked(rest: &str, database: Option<&str>) -> String {
+    match database {
+        None => rest.to_string(),
+        Some(database) => format!("{rest}{APP_DROPPED_WITH}{database}"),
     }
 }
 
@@ -296,7 +308,7 @@ fn holder_tag(holder: Uuid) -> String {
 
 /// The holder and the time of issue in a role's comment.
 fn hold_of(comment: &str) -> Option<(String, i64)> {
-    let (_, hold) = comment.split_once(HOLDER)?;
+    let (_, hold) = mark_of(comment).0.split_once(HOLDER)?;
     let (holder, issued) = hold.split_once(' ')?;
     Some((holder.to_string(), issued.parse().ok()?))
 }
@@ -314,16 +326,14 @@ fn is_second(row: &AppRow, rows: &[AppRow]) -> bool {
     })
 }
 
-/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`]),
-/// without the second roles.
+/// The sum of the connection limits of the app roles of one tenant (by its [`tenant_tag`], also
+/// with the mark of a drop behind it), without the second roles.
 async fn tenant_used(conn: &mut PgConnection, tag: &str) -> Result<i64, EngineError> {
     let row = sqlx::query(
         "select coalesce(sum(rolconnlimit), 0)::int8 from pg_catalog.pg_roles
           where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
-            and pg_catalog.split_part(
-                  pg_catalog.regexp_replace(
-                    pg_catalog.shobj_description(oid, 'pg_authid'),
-                    '^ruum: dropped with [^;]*; ', ''), $2, 1) = $1",
+            and pg_catalog.split_part(pg_catalog.split_part(
+                  pg_catalog.shobj_description(oid, 'pg_authid'), ',', 1), $2, 1) = $1",
     )
     .persistent(false)
     .bind(tag)
@@ -354,7 +364,7 @@ async fn budget(
         "select coalesce((select sum(rolconnlimit) from pg_catalog.pg_roles
                            where rolname ~ '^r_[0-9a-f]{16}$' and rolconnlimit > 0
                              and coalesce(pg_catalog.shobj_description(oid, 'pg_authid'), '')
-                                 !~ '^(ruum: dropped with [^;]*; )?ruum: app of [0-9a-f]{16} second'), 0)::int8,
+                                 !~ '^ruum: app of [0-9a-f]{16} second'), 0)::int8,
                 (select setting::int8 from pg_catalog.pg_settings where name = 'max_connections')",
     )
     .persistent(false)
@@ -1165,7 +1175,7 @@ async fn role_for(
 /// in one transaction; after a crash in between, the next start finds the role free and goes on.
 async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), EngineError> {
     let name = ident(&role.name);
-    let (mark, rest) = mark_of(&role.comment);
+    let (rest, mark) = mark_of(&role.comment);
     let base = rest.split(HOLDER).next().unwrap_or_default();
     let mut admin = engine.admin().await?;
     run(
@@ -1176,7 +1186,7 @@ async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), Eng
              alter role {name} nologin password null valid until '-infinity';\n\
              comment on role {name} is {};\n\
              commit",
-            literal(&marked(mark, &format!("{base}{HOLDER}{NOBODY} 0")))
+            literal(&marked(&format!("{base}{HOLDER}{NOBODY} 0"), mark))
         ),
     )
     .await?;
@@ -1379,7 +1389,7 @@ async fn credentials_locked(
     );
     sql.push_str(&format!(
         "comment on role {name} is {};\n",
-        literal(&marked(mark_of(&before).0, &comment))
+        literal(&marked(&comment, mark_of(&before).1))
     ));
     sql.push_str(&format!(
         "alter role {name} {login}password {pw} valid until {until};\ncommit;",
@@ -1923,27 +1933,41 @@ async fn before_drop_hook(engine: &PostgresEngine) -> Result<(), EngineError> {
     r
 }
 
-/// Marks the app roles `names` of `database`, which `drop_database` is about to drop: a comment
+/// Marks the roles `names` of `database`, which `drop_database` is about to drop: a comment
 /// on each role names the database ([`DROPPED_WITH`]). The comment is in the shared catalog, so
 /// a retried `drop_database` still finds the roles after the database and its `ruum_meta.roles`
 /// are gone ([`drop_marked`]). Only `ruum_dbhost` (with `ADMIN` on the role) can set it. A
 /// mark stays when the drop fails: it does nothing while the database exists, and taking it off
-/// could erase the mark of another process's try that dropped the database. What the comment said
-/// before stays behind the mark ([`marked`]).
+/// could erase the mark of another process's try that dropped the database. `platform` holds the
+/// step 2 roles of the database: another database's owner can name them in a grant too (backlog
+/// D5-13), so they go the same way. What the comment of an app role said before stays in front of the
+/// mark ([`marked`]): at least the tag of `tenant`.
 pub(crate) async fn mark_for_drop(
     engine: &PostgresEngine,
     database: &str,
+    tenant: Uuid,
     names: &[String],
+    platform: &[EngineRole],
 ) -> Result<(), EngineError> {
-    let mark = format!("{DROPPED_WITH}{database}");
     let mut sql = String::new();
+    let mut mark = |name: &str, text: &str| {
+        let (name, text) = (ident(name), literal(text));
+        sql.push_str(&format!("comment on role {name} is {text};\n"));
+    };
+    let tag = tenant_tag(tenant);
     for role in role_states(engine, names).await? {
-        let (_, rest) = mark_of(&role.comment);
-        sql.push_str(&format!(
-            "comment on role {} is {};\n",
-            ident(&role.name),
-            literal(&marked(&mark, rest))
-        ));
+        let rest = match mark_of(&role.comment).0 {
+            "" => tag.as_str(),
+            rest => rest,
+        };
+        mark(&role.name, &marked(rest, Some(database)));
+    }
+    let step_2: Vec<String> = platform.iter().map(|r| r.role_name.clone()).collect();
+    for role in role_states(engine, &step_2).await? {
+        mark(
+            &role.name,
+            &format!("{DROPPED_WITH}{database}{PLATFORM_ROLE}"),
+        );
     }
     if sql.is_empty() {
         return Ok(());
@@ -1980,7 +2004,7 @@ async fn release_connections(engine: &PostgresEngine, names: &[String]) -> Resul
     first.map_or(Ok(()), Err)
 }
 
-/// Drops the app roles that an earlier `drop_database` of `database` marked and could not drop
+/// Drops the roles that a `drop_database` of `database` marked
 /// ([`mark_for_drop`]), once `database` is gone: no login (a resume of another replica may have
 /// let it in again), out of the budget, then [`drop_orphans`]. While the database exists a
 /// mark does nothing.
@@ -1990,17 +2014,19 @@ pub(crate) async fn drop_marked(
 ) -> Result<(), EngineError> {
     let mut admin = engine.admin().await?;
     let names: Vec<String> = sqlx::query(
-        "select r.rolname::text from pg_catalog.pg_roles r
+        "select r.rolname::text
+           from pg_catalog.pg_roles r,
+                lateral (select pg_catalog.shobj_description(r.oid, 'pg_authid') as text) c
           where r.rolname ~ '^r_[0-9a-f]{16}$'
-            and pg_catalog.split_part(
-                  pg_catalog.shobj_description(r.oid, 'pg_authid'), $3, 1) = $1
+            and (c.text in ($1, $1 || $3) or pg_catalog.split_part(c.text, $4, 2) = $2)
             and not exists (select 1 from pg_catalog.pg_database where datname = $2)
-          order by 1",
+          order by c.text = $1 || $3, 1",
     )
     .persistent(false)
     .bind(format!("{DROPPED_WITH}{database}"))
     .bind(database)
-    .bind(KEPT)
+    .bind(PLATFORM_ROLE)
+    .bind(APP_DROPPED_WITH)
     .fetch_all(&mut *admin)
     .await
     .map_err(|e| internal("read the marked app roles of a dropped database", e))?
@@ -2049,9 +2075,10 @@ pub(crate) async fn refuse_logins(
 /// default privileges; the role owns nothing there (it cannot connect), and the call fails
 /// closed if it does. A database the engine does not manage (not a neutral name or
 /// not owned by `ruum_dbhost`) is an error. A closed database is waited for 2 seconds (a
-/// drain is short); one that stays closed is opened for the strip and closed again if it is a
-/// restore point of another database (`ruum_meta.ident` says `snapshot`), else the call fails
-/// with `NotReady` (try again).
+/// drain is short); one that stays closed is opened for the strip and closed again only when its
+/// mark says that it is a restore point ([`super::copy::RESTORE_POINT`], checked again inside).
+/// Any other one is a live database that its own drain closed: it is never touched (backlog D5-13,
+/// review-d5-2 N1), and the call fails with `NotReady` (try again).
 async fn strip_elsewhere(
     engine: &PostgresEngine,
     database: &str,
@@ -2061,17 +2088,25 @@ async fn strip_elsewhere(
         let mut admin = engine.admin().await?;
         let row = sqlx::query(
             "select d.datallowconn, d.datdba = (select oid from pg_catalog.pg_roles
-                                                  where rolname = current_user)
+                                                  where rolname = current_user),
+                    coalesce(pg_catalog.shobj_description(d.oid, 'pg_database') = $2, false)
                from pg_catalog.pg_database d where d.datname = $1",
         )
         .persistent(false)
         .bind(database)
+        .bind(super::copy::RESTORE_POINT)
         .fetch_optional(&mut *admin)
         .await
         .map_err(|e| internal("read a database that names the app role", e))?;
-        Ok::<_, EngineError>(row.map(|r| (r.get::<bool, _>(0), r.get::<bool, _>(1))))
+        Ok::<_, EngineError>(row.map(|r| {
+            (
+                r.get::<bool, _>(0),
+                r.get::<bool, _>(1),
+                r.get::<bool, _>(2),
+            )
+        }))
     };
-    let Some((mut open, ours)) = read().await? else {
+    let Some((mut open, ours, mut restore_point)) = read().await? else {
         return Ok(());
     };
     if !ours || !super::is_db_name(database) {
@@ -2085,11 +2120,14 @@ async fn strip_elsewhere(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         match read().await? {
-            Some((o, _)) => open = o,
+            Some((o, _, p)) => (open, restore_point) = (o, p),
             None => return Ok(()),
         }
     }
     let opened = !open;
+    if opened && !restore_point {
+        return Err(EngineError::NotReady);
+    }
     if opened {
         set_allow_connections(engine, database, true).await?;
     }
@@ -2322,14 +2360,15 @@ mod tests {
         }
         assert_eq!(hold_of(&tag), None);
         // The mark of a dropped database and the rest do not take each other's place.
-        let mark = format!("{DROPPED_WITH}d_0011");
-        assert_eq!(hold_of(&mark), None);
-        assert_eq!(mark_of(&mark), (mark.as_str(), ""));
+        let old = format!("{DROPPED_WITH}d_0011");
+        assert_eq!(hold_of(&old), None);
+        assert_eq!(mark_of(&old), ("", Some("d_0011")));
         let c = role_comment(&tag, true, Some((&holder, 42)));
-        assert_eq!(mark_of(&c), ("", c.as_str()));
-        assert_eq!(marked("", &c), c);
-        let both = marked(&mark, &c);
-        assert_eq!(mark_of(&both), (mark.as_str(), c.as_str()));
+        assert_eq!(mark_of(&c), (c.as_str(), None));
+        assert_eq!(marked(&c, None), c);
+        let both = marked(&c, Some("d_0011"));
+        assert!(both.starts_with(&tag), "{both}");
+        assert_eq!(mark_of(&both), (c.as_str(), Some("d_0011")));
         assert_eq!(hold_of(&both), Some((holder, 42)));
         let first = neutral_name("r_");
         let second = second_name(&first);

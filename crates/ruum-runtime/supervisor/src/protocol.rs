@@ -67,6 +67,11 @@ pub const APP_JWKS_NAME: &str = "app-jwks.json";
 pub const APP_JWKS_ENV: &str = concat!("RUUM_", "APP_JWKS_FILE");
 /// The largest key set the supervisor writes: what the SDK reads.
 pub const MAX_APP_JWKS_BYTES: usize = 64 * 1024;
+/// The file of the public CA certificate of the database pooler, next to the token file (card
+/// DATA-STG).
+pub const DB_CA_NAME: &str = "db-ca.crt";
+/// The largest CA file the supervisor writes.
+pub const MAX_DB_CA_BYTES: usize = 16 * 1024;
 /// The most arguments of the app's command, and their bytes in all.
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -122,6 +127,11 @@ pub struct Launch {
     /// release; a supervisor of an earlier release leaves them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitor_env: Vec<(String, String)>,
+    /// The CA certificate (PEM, public) that the app checks the database pooler with (Kubernetes;
+    /// card DATA-STG): the supervisor writes it next to the token file ([`DB_CA_NAME`]), where the
+    /// URL of a database binding names it. Only for a sandbox with the pooler route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_ca: Option<String>,
 }
 
 impl fmt::Debug for Launch {
@@ -273,6 +283,13 @@ impl Launch {
         if self.app_jwks.as_ref().is_some_and(|k| !app_jwks_ok(k)) {
             return Err("the app key set is empty or too large".to_owned());
         }
+        if self
+            .db_ca
+            .as_ref()
+            .is_some_and(|c| c.is_empty() || c.len() > MAX_DB_CA_BYTES)
+        {
+            return Err("the CA of the database pooler is empty or too large".to_owned());
+        }
         if self.pids_limit.is_some_and(|p| p < 8) {
             return Err("a PID limit below 8 cannot run the supervisor".to_owned());
         }
@@ -320,6 +337,7 @@ mod tests {
             token_key: Some("ab".repeat(32)),
             app_jwks: None,
             visitor_env: vec![("VISITOR_ENV".into(), "live".into())],
+            db_ca: None,
         }
     }
 
@@ -390,6 +408,15 @@ mod tests {
             l.app_jwks = Some(bad);
             assert!(l.check().is_err(), "a key set of a bad size");
         }
+        for (ca, ok) in [
+            (String::new(), false),
+            ("x".repeat(MAX_DB_CA_BYTES), true),
+            ("x".repeat(MAX_DB_CA_BYTES + 1), false),
+        ] {
+            let mut l = launch();
+            l.db_ca = Some(ca);
+            assert_eq!(l.check().is_ok(), ok);
+        }
         for bad in [
             "",
             "AB".repeat(32).as_str(),
@@ -421,6 +448,7 @@ mod tests {
             token_key: None,
             app_jwks: Some("x".repeat(MAX_APP_JWKS_BYTES)),
             visitor_env: Vec::new(),
+            db_ca: None,
         };
         assert_eq!(l.check(), Ok(()));
     }

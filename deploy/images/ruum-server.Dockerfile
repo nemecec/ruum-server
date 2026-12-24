@@ -25,6 +25,9 @@ ENV RUUM_GALLERY_DIR=/app/gallery
 # chart is always the one of the deploy controller, so on a rollback ops/deploy-chart.sh reads this
 # label: an image without it refuses the settings of that port and would not start.
 LABEL space.ruum.egress-control="tls"
+# This server knows the data cluster behind the pooler (card DATA-STG): k8s/apply-data.sh turns the databases
+# on only when the live release and the one a rollback goes to have this label.
+LABEL space.ruum.data-cluster="pooler"
 USER 65532:65532
 EXPOSE 8491 8492 8493
 ENTRYPOINT ["/app/ruum-server"]
