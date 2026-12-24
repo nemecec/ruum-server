@@ -14,6 +14,9 @@
 //! never on a worker thread; and at most [`MAX_DIFFS`] run at once in the process, at most
 //! [`MAX_TENANT_DIFFS`] of one tenant ([`DiffSlots`]). A slot is taken before the contents are
 //! read into memory.
+//!
+//! A comparison reads the content that it selected, and keeps its results per workspace. When a
+//! selected version is saved meanwhile, it selects again, at most [`MAX_ATTEMPTS`] times in all.
 
 use crate::actor::Context;
 use crate::blobs::{Hash, Transfers};
@@ -131,7 +134,8 @@ pub struct DiffPluginInfo {
     pub priority: u32,
 }
 
-/// Computes diffs between versions. Results are cached by `(plugin, hash a, hash b)`.
+/// Computes diffs between versions. Results are cached by `(plugin, hash a, hash b)`
+/// per tenant.
 #[async_trait]
 pub trait DiffService: Send + Sync {
     /// The names of the plugins that match the node, best first.
@@ -277,8 +281,13 @@ const CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// A result over this size is not cached.
 const CACHE_RESULT_BYTES: usize = 1024 * 1024;
 
-/// The plugin, whether the caller named it (then no other plugin may answer), and the contents.
-type CacheKey = (String, bool, Hash, Hash);
+/// The most tries of one comparison when its versions are saved meanwhile. After the last one the
+/// answer is `409 conflict`.
+pub const MAX_ATTEMPTS: usize = 3;
+
+/// The plugin, whether the caller named it (then no other plugin may answer), the contents, and
+/// the tenant.
+type CacheKey = (String, bool, (Hash, Hash), TenantId);
 
 /// The cached results. When it is full it starts again.
 #[derive(Default)]
@@ -403,29 +412,57 @@ impl PluginDiffService {
         cache.results.get(key).cloned()
     }
 
-    async fn read(&self, ctx: &Context, node: NodeId, v: &Version, limit: u64) -> Result<Vec<u8>> {
-        let range = (v.size_bytes as u64 > limit && limit > 0).then(|| crate::blobs::ByteRange {
+    /// The first `limit` bytes of the version `v`, as it was selected. `None` when it was saved
+    /// meanwhile: the caller selects again.
+    async fn read(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        v: &Version,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let size = v.size_bytes.max(0) as u64;
+        let expected = size.min(limit);
+        let range = (size > limit).then(|| crate::blobs::ByteRange {
             start: 0,
             end: limit - 1,
         });
-        if v.size_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let mut content = self
+        let opened = self
             .transfers
             .open_content(ctx, node, Some(v.id), range)
-            .await?;
-        let mut out = Vec::with_capacity(v.size_bytes.min(limit as i64).max(0) as usize);
-        while let Some(part) = content.body.next().await {
-            out.extend_from_slice(&part?);
+            .await;
+        let mut content = match opened {
+            Ok(c) => c,
+            // `v` has bytes, and the content has none now.
+            Err(Error::Api(e)) if e.code == ErrorCode::RangeNotSatisfiable => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // The hash and the size come from the same row as the chunks of the body.
+        if content.content_hash != v.content_hash || content.total_size != size {
+            return Ok(None);
         }
-        Ok(out)
+        let wrong_length =
+            || Error::Internal(format!("version {} has not the bytes of its size", v.id.0));
+        let mut out = Vec::with_capacity(expected as usize);
+        while let Some(part) = content.body.next().await {
+            let part = part?;
+            if (out.len() + part.len()) as u64 > expected {
+                return Err(wrong_length());
+            }
+            out.extend_from_slice(&part);
+        }
+        if out.len() as u64 != expected {
+            return Err(wrong_length());
+        }
+        Ok(Some(out))
     }
-}
 
-#[async_trait]
-impl DiffService for PluginDiffService {
-    async fn plugins(&self, ctx: &Context, node: NodeId) -> Result<Vec<DiffPluginInfo>> {
+    /// One try of [`DiffService::plugins`]. `None` when the version was saved meanwhile.
+    async fn try_plugins(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+    ) -> Result<Option<Vec<DiffPluginInfo>>> {
         // The version list checks `view` first (not_found for another tenant or no access);
         // only then is the node read.
         let head_version = self
@@ -445,7 +482,9 @@ impl DiffService for PluginDiffService {
         let n = self.nodes.get(ctx, node).await?;
         let (content_type, head) = match head_version {
             Some(v) => {
-                let head = self.read(ctx, node, &v, HEAD_BYTES).await?;
+                let Some(head) = self.read(ctx, node, &v, HEAD_BYTES).await? else {
+                    return Ok(None);
+                };
                 (v.content_type.or(n.node_type.clone()), head)
             }
             None => (n.node_type.clone(), vec![]),
@@ -455,7 +494,7 @@ impl DiffService for PluginDiffService {
             content_type: content_type.as_deref(),
             head: &head,
         };
-        Ok(self
+        let plugins = self
             .registry
             .candidates(&info)
             .into_iter()
@@ -467,29 +506,20 @@ impl DiffService for PluginDiffService {
                     priority,
                 }
             })
-            .collect())
+            .collect();
+        Ok(Some(plugins))
     }
 
-    async fn diff(
+    /// One try of [`DiffService::diff`]. `None` when a version was saved meanwhile. `slot` stays
+    /// with the caller until a plugin runs, so the next try does not wait again.
+    async fn try_diff(
         &self,
         ctx: &Context,
         node: NodeId,
-        from: VersionId,
-        to: VersionId,
-        plugin: Option<String>,
-    ) -> Result<DiffResult> {
-        let forced = match plugin.as_deref() {
-            Some(name) => Some(self.registry.by_name(name).ok_or_else(|| {
-                Error::Api(
-                    ApiError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("no diff plugin `{name}`"),
-                    )
-                    .with_hint("see GET /v1/nodes/{node_id}/diff/plugins"),
-                )
-            })?),
-            None => None,
-        };
+        (from, to): (VersionId, VersionId),
+        forced: Option<&dyn DiffPlugin>,
+        slot: &mut Option<DiffSlot>,
+    ) -> Result<Option<DiffResult>> {
         let a = self.versions.get(ctx, node, from).await?;
         let b = self.versions.get(ctx, node, to).await?;
         let n = self.nodes.get(ctx, node).await?;
@@ -500,7 +530,9 @@ impl DiffService for PluginDiffService {
         {
             return Err(too_large_for(p));
         }
-        let head = self.read(ctx, node, &b, HEAD_BYTES).await?;
+        let Some(head) = self.read(ctx, node, &b, HEAD_BYTES).await? else {
+            return Ok(None);
+        };
         let content_type = b.content_type.clone().or(n.node_type.clone());
         // The first plugin that takes content of this size, and whether a better one was left out.
         let (chosen, left_out) = match forced {
@@ -524,17 +556,25 @@ impl DiffService for PluginDiffService {
         } else if equal {
             super::plugins::equal_result(&chosen)
         } else {
-            let key = (chosen, forced.is_some(), a.content_hash, b.content_hash);
+            let hashes = (a.content_hash, b.content_hash);
+            let key = (chosen, forced.is_some(), hashes, ctx.tenant);
             match self.cached(&key) {
                 Some(r) => r,
                 None => {
-                    let slot = self.slots.take(ctx.tenant).await?;
+                    if slot.is_none() {
+                        *slot = Some(self.slots.take(ctx.tenant).await?);
+                    }
                     // The same diff may have ended while this one waited.
                     match self.cached(&key) {
                         Some(r) => r,
                         None => {
-                            let old = self.read(ctx, node, &a, MAX_DIFF_BYTES).await?;
-                            let new = self.read(ctx, node, &b, MAX_DIFF_BYTES).await?;
+                            let Some(old) = self.read(ctx, node, &a, MAX_DIFF_BYTES).await? else {
+                                return Ok(None);
+                            };
+                            let Some(new) = self.read(ctx, node, &b, MAX_DIFF_BYTES).await? else {
+                                return Ok(None);
+                            };
+                            let slot = slot.take();
                             let registry = self.registry.clone();
                             let forced = forced.map(|p| p.id().to_string());
                             let name = n.name.clone();
@@ -561,7 +601,63 @@ impl DiffService for PluginDiffService {
         r.truncated |= left_out && !equal;
         r.from = Some(from);
         r.to = Some(to);
-        Ok(r)
+        Ok(Some(r))
+    }
+}
+
+/// The `409` after the last try.
+fn changed_meanwhile() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the file changed while its versions were read",
+        )
+        .with_hint("try again in a few seconds"),
+    )
+}
+
+#[async_trait]
+impl DiffService for PluginDiffService {
+    async fn plugins(&self, ctx: &Context, node: NodeId) -> Result<Vec<DiffPluginInfo>> {
+        for _ in 0..MAX_ATTEMPTS {
+            if let Some(found) = self.try_plugins(ctx, node).await? {
+                return Ok(found);
+            }
+        }
+        Err(changed_meanwhile())
+    }
+
+    async fn diff(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        from: VersionId,
+        to: VersionId,
+        plugin: Option<String>,
+    ) -> Result<DiffResult> {
+        let forced = match plugin.as_deref() {
+            Some(name) => Some(self.registry.by_name(name).ok_or_else(|| {
+                Error::Api(
+                    ApiError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("no diff plugin `{name}`"),
+                    )
+                    .with_hint("see GET /v1/nodes/{node_id}/diff/plugins"),
+                )
+            })?),
+            None => None,
+        };
+        let mut slot = None;
+        for _ in 0..MAX_ATTEMPTS {
+            let versions = (from, to);
+            if let Some(r) = self
+                .try_diff(ctx, node, versions, forced, &mut slot)
+                .await?
+            {
+                return Ok(r);
+            }
+        }
+        Err(changed_meanwhile())
     }
 }
 
@@ -577,7 +673,7 @@ mod tests {
 
     fn key(n: usize) -> CacheKey {
         let h = Hash::of(&n.to_be_bytes());
-        ("text@1.0.0".into(), false, h, h)
+        ("text@1.0.0".into(), false, (h, h), TenantId::new())
     }
 
     /// Card FILES-SAFE, FILES-2: the cache is bounded in bytes, not only in results.
