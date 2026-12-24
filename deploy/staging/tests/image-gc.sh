@@ -151,7 +151,7 @@ reset; run READY=; is 1 "FAIL the cluster registry does not run" "a cluster regi
 reset; touch "$S/read-fail"; run; is 2 "of the cluster registry: error reading" "a registry volume that cannot be read is no result"
 gone() { reset; echo '{"manifests":[]}' >"$S/${APP//\//_}_index.json"; }
 gone; run; is 0 "PASS 1 app images are only on the nodes, and nothing can start them" "an app image that nothing can start any more may go"
-grep -qF "in ('$(d 4)')" "$S/sql" && grep -qF 'default_transaction_read_only=on' "$S/sql" && grep -qF 'image_swept_at is null or' "$S/sql" && grep -qF 'from sandbox_slots s' "$S/sql" && grep -qF 's.lease_until > now()' "$S/sql" && ok "the database is asked for this image, read only, with every rule of the sweep" || bad "the query: $(cat "$S/sql")"
+grep -qF "in ('$(d 4)')" "$S/sql" && grep -qF 'default_transaction_read_only=on' "$S/sql" && grep -qF -- "->> 'artifacts_reclaimed_at') is null and (image_swept_at is null or" "$S/sql" && grep -qF 'from sandbox_slots s' "$S/sql" && grep -qF 's.lease_until > now()' "$S/sql" && ok "the database is asked for this image, read only, with every rule of the sweep" || bad "the query: $(cat "$S/sql")"
 gone; run ROWS="read\nkept $(d 4) ready until 2026-12-24 16:14\n"; is 1 "FAIL the app image $(d 4) is not in the cluster registry, and the platform keeps it (ready until 2026-12-24 16:14 UTC)" "an app image that only the nodes have and the platform keeps fails"
 gone; run DB_FAIL=1; is 2 "NOT READ which images the platform still keeps" "a database that cannot be asked is no result"
 gone; run ROWS=; is 2 "NOT READ which images the platform still keeps" "an empty answer of the database is no result"
