@@ -14,7 +14,8 @@
 //! The bound of this check: the server reads the catalog right before it takes the approval, so a
 //! schema change that commits in the moment between that read and the locks of the statement is
 //! not seen. It also does not see what the catalog of the engine does not hold: a changed
-//! function, trigger, sequence, index or constraint. Tenant code never runs in an agent's row
+//! function, trigger, sequence, index or constraint; on SQLite (no OIDs) a table that was dropped
+//! and made again with the same form. Tenant code never runs in an agent's row
 //! write on a live database (decision 0004-38, checked by the engine in the transaction). The
 //! search path is fixed per role by the engine, so a statement cannot change it. `TRUNCATE` is
 //! checked by the engine under the locks of the tables
@@ -62,7 +63,20 @@ pub fn truncate_refusal() -> Refusal {
 /// text in it (a default, a function body, a view that filters on a value) goes through
 /// `applyDatabaseMigration`, where a person with `manage` reads it as sent. The rule for catalog
 /// text is the one of an agent's migration.
+///
+/// `CASCADE` is refused: it takes objects along that the statement does not name, so the person
+/// would not see what the statement touches.
 pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_text: bool) -> Result<()> {
+    if rules::drops_with_cascade(engine, sql) {
+        return Err(refusal_error(Refusal {
+            code: RefusalCode::StatementNotAllowed,
+            message: "an agent's schema change takes no CASCADE: the approval cannot show what \
+                      else it would drop; nothing ran"
+                .into(),
+            hint: Some("drop the dependent objects first, each with its own statement".into()),
+        })
+        .into());
+    }
     if hides_text {
         return Err(refusal_error(Refusal {
             code: RefusalCode::StatementNotAllowed,
@@ -99,23 +113,12 @@ pub fn approval_reasons(
 
 /// The form of the tables and views that a statement can mean, as a hash (module docs): every
 /// relation of the database's own schema whose name is a word of the statement, its child tables,
-/// and the tables that refer to it. With `CASCADE` in the statement, every relation.
+/// and the tables that refer to it.
 pub fn schema_fingerprint(engine: EngineKind, sql: &str, catalog: &Catalog) -> [u8; 32] {
     let words = rules::statement_words(engine, sql);
-    let everything = words.contains("cascade");
     let own = own_schema(engine);
-    let oid = |t: &CatalogTable| {
-        t.columns
-            .first()
-            .and_then(|c| c.identity)
-            .map(|i| i.rel_oid)
-    };
     let named = |t: &CatalogTable| t.schema == own && words.contains(&t.name.to_lowercase());
-    let mut picked: Vec<bool> = catalog
-        .tables
-        .iter()
-        .map(|t| everything || named(t))
-        .collect();
+    let mut picked: Vec<bool> = catalog.tables.iter().map(named).collect();
     let names: BTreeSet<(&str, &str)> = catalog
         .tables
         .iter()
@@ -137,7 +140,7 @@ pub fn schema_fingerprint(engine: EngineKind, sql: &str, catalog: &Catalog) -> [
                 .iter()
                 .zip(&picked)
                 .filter(|(_, p)| **p)
-                .filter_map(|(t, _)| oid(t)),
+                .filter_map(|(t, _)| t.oid),
         );
         let mut more = false;
         for (t, p) in catalog.tables.iter().zip(&mut picked) {
@@ -267,6 +270,7 @@ mod tests {
 
     fn table(oid: u32, name: &str, columns: &[&str], parents: &[u32]) -> CatalogTable {
         CatalogTable {
+            oid: Some(oid),
             schema: "public".into(),
             name: name.into(),
             kind: RelationKind::Table,
@@ -357,12 +361,8 @@ mod tests {
         ] {
             assert_ne!(base, of(sql, &tables), "{what}");
         }
-        // CASCADE reaches tables that the statement does not name.
-        let sql = "drop table plants cascade";
-        assert_ne!(
-            of(sql, &[plants.clone(), beds]),
-            of(sql, &[plants, table(2, "beds", &["id", "x"], &[])])
-        );
+        let no_column = |oid| [table(oid, "plants", &[], &[])];
+        assert_ne!(of(sql, &no_column(1)), of(sql, &no_column(9)), "no column");
     }
 
     /// The limit of the count holds for all tables together, not for each.

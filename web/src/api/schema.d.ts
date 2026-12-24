@@ -2573,7 +2573,8 @@ export interface paths {
          *     from a table outside the list it is `422 statement_not_allowed` (use `DELETE FROM`). A
          *     schema change of an agent that holds a text literal (or, on SQLite, a name in double
          *     quotes) is `422 statement_not_allowed`, because the approval shows no literals: send it
-         *     with `applyDatabaseMigration`.
+         *     with `applyDatabaseMigration`. A schema change of an agent with `CASCADE` (outside a
+         *     foreign key) is refused too, because the approval would not show what else it drops.
          *
          *     **Table names.** Write the names of the database's own tables and views without a schema
          *     (`plants`, not `public.plants`; SQLite: not `main.plants`). The statement runs against
@@ -6701,7 +6702,7 @@ export interface components {
             status: components["schemas"]["ApprovalStatus"];
             /** @description The statement, normalized (every literal replaced by `$L1`, `$L2`, ..., comments removed); for a migration, the `up` as sent to a person with `manage` on the database and normalized for everyone else (decision 0004-40); `null` for a grant request. */
             statement: string | null;
-            /** @description The tables, views or other objects that the statement names as its targets (`subject: statement`), from the server's parser, in order of appearance without duplicates; with the schema when the statement gives one. Untrusted names. Empty for other subjects, or when the server found no name. A `CASCADE` can reach more than these. */
+            /** @description The tables, views or other objects that the statement names as its targets (`subject: statement`), from the server's parser, in order of appearance without duplicates; with the schema when the statement gives one. Untrusted names. Empty for other subjects, or when the server found no name. Rows of other tables that a foreign key with `ON DELETE CASCADE` deletes are not listed. */
             tables?: string[];
             /** @description The name of the migration (`subject: migration`), else `null`. */
             migration_name: string | null;

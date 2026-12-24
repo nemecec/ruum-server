@@ -81,6 +81,7 @@ pub(crate) async fn read(conn: &mut PgConnection) -> Result<Catalog, EngineError
         tables.insert(
             oid,
             CatalogTable {
+                oid: Some(oid as u32),
                 schema: r.get("schema"),
                 name: r.get("name"),
                 kind,

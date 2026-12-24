@@ -144,6 +144,16 @@ pub enum Outcome {
 /// The decision before a case runs: planned while any operation is planned, then blocked when
 /// [`PENDING`] lists it, else `None` (the case runs).
 pub fn gate(case: &str, ops: &[&str], is_planned: impl Fn(&str) -> bool) -> Option<Outcome> {
+    gate_with(PENDING, case, ops, is_planned)
+}
+
+/// [`gate`] with a list of blocked cases (the test of the gate has its own).
+pub fn gate_with(
+    pending: &[(&str, &'static str)],
+    case: &str,
+    ops: &[&str],
+    is_planned: impl Fn(&str) -> bool,
+) -> Option<Outcome> {
     let planned: Vec<String> = ops
         .iter()
         .filter(|op| is_planned(op))
@@ -152,7 +162,10 @@ pub fn gate(case: &str, ops: &[&str], is_planned: impl Fn(&str) -> bool) -> Opti
     if !planned.is_empty() {
         return Some(Outcome::Planned(planned));
     }
-    pending_reason(case).map(Outcome::Blocked)
+    pending
+        .iter()
+        .find(|(c, _)| *c == case)
+        .map(|(_, r)| Outcome::Blocked(r))
 }
 
 /// The reason of a case in [`PENDING`].

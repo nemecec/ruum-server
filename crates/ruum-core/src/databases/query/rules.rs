@@ -392,6 +392,23 @@ pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTree
         .collect()
 }
 
+/// Whether the statement holds the word `CASCADE` outside `ON DELETE CASCADE` and `ON UPDATE
+/// CASCADE` (card A2W). A new column with this name counts too: that refuses too much, never too
+/// little.
+pub fn drops_with_cascade(engine: EngineKind, sql: &str) -> bool {
+    let tokens = Tokenizer::new(&*dialect(engine), sql)
+        .with_unescape(false)
+        .tokenize()
+        .unwrap_or_default();
+    let tokens = significant(&tokens);
+    let word = |i: Option<usize>| keyword(i.and_then(|i| tokens.get(i)));
+    (0..tokens.len()).any(|i| {
+        word(Some(i)).as_deref() == Some("CASCADE")
+            && !(matches!(word(i.checked_sub(1)).as_deref(), Some("DELETE" | "UPDATE"))
+                && word(i.checked_sub(2)).as_deref() == Some("ON"))
+    })
+}
+
 /// The tokens that are not whitespace or comments.
 fn significant(tokens: &[Token]) -> Vec<&Token> {
     tokens
@@ -3217,6 +3234,24 @@ mod tests {
     }
 
     /// Only a `TRUNCATE` of plain names is one that the engine may run for an agent.
+    #[test]
+    fn cascade_is_found_outside_foreign_key_actions() {
+        for (sql, found) in [
+            ("drop table a cascade", true),
+            ("drop table a /* x */ CaScAdE", true),
+            ("alter table a drop column b cascade", true),
+            ("drop table delete cascade", true),
+            ("drop table a", false),
+            (r#"drop table "cascade""#, false),
+            (
+                "create table a (b int references c on delete cascade on update cascade)",
+                false,
+            ),
+        ] {
+            assert_eq!(drops_with_cascade(PG, sql), found, "{sql}");
+        }
+    }
+
     #[test]
     fn a_plain_truncate_has_names_only() {
         for sql in ["truncate a", "truncate table a, \"B\"", "truncate only a"] {

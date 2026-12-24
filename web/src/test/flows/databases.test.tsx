@@ -620,20 +620,29 @@ describe('hidden characters, link durations and missing permissions (review U-2a
 
   it('names the touched tables on a statement request and marks hidden characters in table names (U2A-2)', async () => {
     const s = databaseState()
-    ;(s.approvals[0] as { tables?: string[] }).tables = ['plants\u200B']
+    s.approvals[0].tables = ['plants\u200B', 'a, b', 'beds']
     renderApp(`${access}?request=${dbIds.statement}`)
     const d = await dialog('Review the change from Claude Desktop')
-    expect(within(d).getByText(/wants to delete every row of plants\u27E8U\+200B\u27E9 in garden\./)).toBeInTheDocument()
+    expect(within(d).getByText(/wants to delete every row of "plants\u27E8U\+200B\u27E9", "a, b", beds in garden\./)).toBeInTheDocument()
     expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
   })
 
   it('shows the grant restore point time and use count when the server sends them (U2A-4)', async () => {
     const s = databaseState()
-    const g = s.grants[0] as { restore_point_at?: string | null; use_count?: number }
+    const g = s.grants[0]
     g.restore_point_at = '2026-11-12T10:15:00Z'
     g.use_count = 4
     renderApp(access)
     const now = await screen.findByRole('region', { name: 'Access now' })
     expect(await within(now).findByText(/Used 4 times/)).toBeInTheDocument()
+  })
+
+  it('marks hidden characters in the name of the database and of the person (A2W)', async () => {
+    const s = databaseState()
+    s.approvals[0].requested_by.on_behalf_of_display_name = 'Jonas\u202E'
+    renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect((await within(d).findAllByText(/Jonas\u27E8U\+202E\u27E9/)).length).toBeGreaterThan(0)
+    expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
   })
 })

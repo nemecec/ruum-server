@@ -1534,11 +1534,21 @@ impl DatabaseService {
             subject: ApprovalSubject::Statement,
             statement_hash: statement_hash(&key, db.node_id, sql, params, schema),
         };
+        let at = crate::now();
+        if let Some(a) = self
+            .deps()
+            .approvals
+            .get(ctx.tenant, db.node_id, approval_id)
+            .await?
+        {
+            // First, so another agent learns nothing about the approval or its approver.
+            check_take(&a, &take, at)?;
+        }
         self.require_approver(ctx.tenant, db.node_id, approval_id)
             .await?;
         self.deps()
             .approvals
-            .take(ctx.tenant, db.node_id, approval_id, &take, crate::now())
+            .take(ctx.tenant, db.node_id, approval_id, &take, at)
             .await
     }
 

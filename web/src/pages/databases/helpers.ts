@@ -122,7 +122,8 @@ export function agentName(a: Approval): string {
 
 /** The person the agent of a request acts for. */
 export function agentPerson(a: Approval): string | null {
-  return a.requested_by.on_behalf_of_display_name ?? null
+  const name = a.requested_by.on_behalf_of_display_name
+  return name ? shownName(name) : null
 }
 
 /** The reasons that need `manage` (`ApprovalReason::changes_schema` of the server); `truncate` is a data write. */
@@ -136,14 +137,20 @@ export function mainReason(a: Approval): string {
   return order.find((r) => a.reasons.includes(r as Approval['reasons'][number])) ?? 'other'
 }
 
+/** Table names as a list. A name with other characters than letters, digits, `_`, `$` and `.` is quoted, so `a, b` is one table. */
+export function tableNames(names: string[]): string {
+  return names.map((n) => (/^[\p{L}\p{N}_$.]+$/u.test(n) ? n : `"${shownName(n).replaceAll('"', '""')}"`)).join(', ')
+}
+
 /** "delete every row of plants in garden" or "delete every row of a table in garden" (copy.md 3.8, U2A-2). */
-export function requestWhat(a: Approval, dbName: string): string {
+export function requestWhat(a: Approval, databaseName: string): string {
   const reason = mainReason(a)
-  const tables = (a.tables ?? []).map((name) => shownName(name)).filter(Boolean)
+  const dbName = shownName(databaseName)
+  const tables = a.tables ?? []
   if (a.subject === 'statement' && tables.length > 0) {
     return t('database.request.whatTables', {
       reason,
-      tables: tables.join(', '),
+      tables: tableNames(tables),
       db: dbName,
     })
   }

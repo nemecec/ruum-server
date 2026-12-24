@@ -527,6 +527,7 @@ fn table(conn: &Connection, name: &str, kind: &str) -> Result<CatalogTable, Engi
         Vec::new()
     };
     Ok(CatalogTable {
+        oid: None,
         schema: "main".to_string(),
         name: name.to_string(),
         kind: if kind == "view" {

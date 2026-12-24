@@ -1421,6 +1421,23 @@ async fn run(
             trace.approval_id = Some(approval.id);
             return Ok(RunOutcome::Approval(Box::new(approval)));
         };
+        // The rights again: the wait for a ready database can take a while.
+        let role = if schema_change && !is_draft(t.row.as_ref()) {
+            Role::Manage
+        } else {
+            Role::Edit
+        };
+        authz::require(&*d.authz, &*d.nodes, ctx, id, role).await?;
+        let now = agent_access(svc, ctx, id, t.row.as_ref(), mode, public_url).await?;
+        if now.kind != kind {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "the agent's access changed while the statement waited; nothing ran",
+            )
+            .with_hint("send the request again")
+            .into());
+        }
+        trace.grant_id = now.grant_id;
         svc.take_statement(ctx, &row, approval_id, &req.sql, &req.params, &schema)
             .await?;
         trace.approval_id = Some(approval_id);

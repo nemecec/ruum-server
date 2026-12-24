@@ -1817,6 +1817,39 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
     .await
     .unwrap();
 
+    // The grant ended while the statement waited for the database.
+    use crate::providers::store::TypedNodeStore;
+    let typed = &q.w.handles.typed;
+    let was = typed.get(q.w.team.id, q.db).await.unwrap().unwrap();
+    let report = async |state: ProviderState, more: i64| {
+        let status = crate::providers::ProviderStatus {
+            node_id: q.db,
+            state,
+            generation: was.generation + more,
+            observed_version_id: was.observed_version,
+            reason: None,
+            message: None,
+            detail: None,
+            export: None,
+            at: crate::now(),
+        };
+        typed.report(q.w.team.id, &status).await.unwrap();
+    };
+    let id = ask(del).await;
+    approve(&bob, id).await;
+    report(ProviderState::Updating, 10).await;
+    let (e, ()) = tokio::join!(error(with(del, id)), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let page = PageRequest::default();
+        for g in db.list_grants(&bob, q.db, true, page).await.unwrap().items {
+            db.revoke_grant(&bob, q.db, g.id).await.unwrap();
+        }
+        report(ProviderState::Ready, 11).await;
+    });
+    assert_eq!(e.code, ErrorCode::WriteGrantRequired, "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    give().await;
+
     // Nothing ran until here.
     let rows = q.run(&alice, sql("select count(*) from plants")).await;
     assert_eq!(rows.unwrap().rows, vec![vec![json!(2)]]);
@@ -1862,6 +1895,7 @@ async fn statements_that_no_person_is_asked_about() {
         "truncate table plants",
         "alter table plants add column note text default 'Mari Tamm'",
         "drop table \"plants\"",
+        "drop table plants cascade",
     ] {
         let e = q.run_answer(&bot, write(text)).await.unwrap_err().to_api();
         assert_eq!(e.code, ErrorCode::StatementNotAllowed, "{text}: {e:?}");

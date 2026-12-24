@@ -2367,6 +2367,16 @@ async fn an_approved_migration_needs_the_right_of_its_approver() {
         .to_api();
     assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
     assert!(e.message.contains("the person who approved"), "{e:?}");
+    // The right ends while the run waits for the database, after the first check.
+    let grant = bob_manages().await;
+    let was = db.mark_updating(w.team.id, node, "test").await.unwrap();
+    let (e, ()) = tokio::join!(db.apply_migration(&ac, node, run.clone(), ""), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.s.sharing.remove_grant(&alice, node, grant).await.unwrap();
+        db.unmark(w.team.id, node, Some(was)).await;
+    });
+    let e = e.unwrap_err().to_api();
+    assert!(e.message.contains("the person who approved"), "{e:?}");
     // The approval was not used: with the right back, the migration runs.
     bob_manages().await;
     ran(db.apply_migration(&ac, node, run, "").await.unwrap());

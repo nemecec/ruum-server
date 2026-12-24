@@ -386,6 +386,7 @@ mod tests {
         };
         let catalog = Catalog {
             tables: vec![CatalogTable {
+                oid: None,
                 schema: "public".into(),
                 name: "t".into(),
                 kind: RelationKind::Table,

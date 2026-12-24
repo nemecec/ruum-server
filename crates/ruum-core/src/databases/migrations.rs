@@ -1862,6 +1862,8 @@ impl DatabaseService {
         let key = d.queries.keys.engine_key(tenant, db.key_node_id).await?;
         let sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
         if let Some((id, take, at)) = &take {
+            // Again: the wait and the restore point take a while (card A2W).
+            self.require_approver(tenant, node, *id).await?;
             d.approvals.take(tenant, node, *id, take, *at).await?;
         }
         let request = MigrationRequest {

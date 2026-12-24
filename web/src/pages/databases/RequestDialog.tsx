@@ -124,6 +124,8 @@ function RequestBody(props: {
     [a.statement, a.grant_request?.reason].some((x) => hasHidden(x)) ||
     [
       a.requested_by.actor.display_name,
+      a.requested_by.on_behalf_of_display_name,
+      db.node.name,
       a.migration_name,
       ...(a.tables ?? []),
       ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),

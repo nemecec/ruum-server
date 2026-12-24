@@ -204,6 +204,9 @@ pub enum RelationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogTable {
+    /// The OID of the relation: a table that was dropped and made again has another one, also
+    /// when it has no column (`ColumnIdentity::rel_oid` is the same number). `None` on SQLite.
+    pub oid: Option<u32>,
     /// `public`, ... on Postgres; `main` on SQLite.
     pub schema: String,
     pub name: String,
@@ -655,6 +658,7 @@ mod tests {
 
     fn table(name: &str, rel: u32, parents: &[u32], columns: &[&str]) -> CatalogTable {
         CatalogTable {
+            oid: Some(rel),
             schema: "public".into(),
             name: name.into(),
             kind: RelationKind::Table,
