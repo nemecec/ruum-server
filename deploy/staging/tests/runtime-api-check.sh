@@ -320,7 +320,7 @@ reset; touch "$F/noise"; echo 'connection refused' >"$F/keys-sandbox"; run
 
 # Card OPS-12, items 3 and 4: no place in the space, and a first call that fails.
 CALLER_HOST=rtdeploy-caller.team.apps.ruum.test
-bound503() { jq -c --arg m "$1" '.bound = {status: 503, body: ({error: {code: "unavailable", message: $m}} | tojson)}' <<<"$GOOD_BODY"; }
+bound503() { jq -c --arg m "$1" '.bound = {status: 503, body: ({error: {code: "unavailable", message: $m, hint: null}} | tojson)}' <<<"$GOOD_BODY"; }
 page() { printf '%s\n%s\n' "$1" "$2"; } # status, body: an answer of the fake curl
 FULL_PAGE='<!doctype html><meta charset="utf-8"><title>503</title><p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>'
 reset; page 200 "$(bound503 'the called app is busy; try again')" | tee "$F/caller.1" >"$F/caller.2"; run "$CALLER_HOST"

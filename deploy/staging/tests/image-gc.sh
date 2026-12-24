@@ -28,7 +28,7 @@ case "$*" in
     [[ ! -f "$S/ls-fail" ]] || { echo "error: connection reset by peer" >&2; exit 1; }
     echo 'NODE   MODE   UID   GID   SIZE(B)   LASTMOD   LABEL   NAME'; echo '10.0.0.1   drwx------   1   1   4096   Dec 17 03:36:51   l   .'
     while read -r n size; do echo "10.0.0.1   -rw-------   1   1   $size   Dec 17 03:36:51   l   $n"; done <"$S/blobs" ;;
-  "-n 10.0.0.1 read /var/mnt/local-path/reg/"*/blobs/sha256/*) cat "$S/cluster-manifest" ;;
+  "-n 10.0.0.1 read /var/mnt/local-path/reg/"*/blobs/sha256/*) sed "s/^{/{\"is\":\"sha256:${4##*/}\",/" "$S/cluster-manifest" ;;
   *) echo "fake talosctl: $*" >&2; exit 9 ;;
 esac
 EOF
@@ -59,12 +59,12 @@ if [[ "$a" == *"-K -"* ]]; then
     if [[ "$u" == */blobs/* ]]; then
       [[ "$a" == *"-r 0-0"* ]] || code=999
       [[ $code != 200 ]] || code=206
-      echo "$code $u"; continue
+      echo "$code/${CUT:-0/1} $u"; continue
     fi
     if [[ $code != 200 ]]; then echo '{"errors":[]}' >"$o"
-    elif [[ "$n" == "$(printf 'sha256:%064d' 2)" ]]; then cat "$S/list-manifest" >"$o"
-    else cat "$S/manifest" >"$o"; fi
-    echo "$code"
+    elif [[ "$n" == "$(printf 'sha256:%064d' 2)" ]]; then sed "s/^{/{\"is\":\"$n\",/" "$S/list-manifest" >"$o"
+    else sed "s/^{/{\"is\":\"$n\",/" "$S/manifest" >"$o"; fi
+    echo "$code/${MCUT:-0}"
   done
 elif [[ "$a" == *"https://auth.test/token"* ]]; then
   while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && echo '{"token":"tok"}' >"$2"; shift; done
@@ -72,6 +72,12 @@ elif [[ "$a" == *"https://auth.test/token"* ]]; then
 else printf 'HTTP/2 401 \r\nwww-authenticate: Bearer realm="https://auth.test/token",service="reg"\r\n\r\n'; fi
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+# sha256sum: the fakes write the digest that was asked for into each manifest.
+cat >"$TMP/bin/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "-c --status" ]] || exit 9
+read -r want file; grep -qF "\"is\":\"sha256:$want\"" "$file"
+EOF
 chmod +x "$TMP/bin/"*
 export S="$TMP/state"
 row() { printf '10.0.0.1   %s   %s   1.0 MB   %s   2026-11-11T00:00:00Z\n' "$1" "$2" "${3:-io.cri-containerd.image=managed}"; }
@@ -106,7 +112,11 @@ reset; d 22 >"$S/lost"; run; is 1 "FAIL ghcr.io/x/y@$(d 22) can no longer be pul
 [[ "$OUT" != *"$(d 21)"* && "$OUT" != *"$REG/ruum-base/node22@$(d 5) cannot"* ]] && ok "the manifest for another processor does not count" || bad "another processor: $OUT"
 reset; d 21 >"$S/lost"; run; is 0 "every image can be pulled again" "a list that lost only another processor's manifest passes"
 reset; echo '{"manifests":[]}' >"$S/list-manifest"; run; is 2 "NOT READ ghcr.io/x/y@$(d 2): its manifest has another form" "a list without the nodes' processor is no result"
-reset; echo 'no json' >"$S/manifest"; run; is 2 "its manifest has another form" "a manifest of another form is no result"
+reset; echo '{"x":1}' >"$S/manifest"; run; is 2 "its manifest has another form" "a manifest of another form is no result"
+reset; echo 'a login page' >"$S/manifest"; run; is 2 "the answer is not the whole manifest" "an answer that is not the manifest of that digest is no result"
+reset; run MCUT=18; is 2 "the answer is not the whole manifest" "a manifest whose transfer broke is no result"
+reset; run CUT=18/0; is 2 "its part $(d 31): HTTP 206" "a layer whose transfer broke is no result, whatever its status"
+reset; run CUT=0/0; is 2 "its part $(d 31): HTTP 206" "a layer without a byte is no result"
 reset; run ARCH2=arm64; is 2 "NOT READ the processor of the nodes" "nodes with two kinds of processor are no result"
 reset; run NET_FAIL=1; is 2 "INCOMPLETE" "a registry that cannot be reached is no result"
 reset; run TOKEN_CODE=403; is 1 "cannot be pulled without a login (HTTP 403)" "a private image fails"
@@ -118,6 +128,7 @@ reset; rm "$S/ruum-base_node22_index.json"; run; is 1 "ruum-base/node22@$(d 5) i
 reset; run; is 0 "for the pull test of the hand steps: $REG/$APP@$(d 4)" "names an app image for the pull test"
 reset; echo "$(d 30) 7" | sed 's/^sha256://' >"$S/blobs"; run; is 1 "$REG/$APP@$(d 4) cannot be pulled: the cluster registry lost its part $(d 31)" "an image of the cluster registry whose layer is gone fails"
 reset; sed -i.b 's/ 9$/ 8/' "$S/blobs"; run; is 1 "the cluster registry lost its part $(d 31)" "a layer of another size (cut off) fails"
+reset; echo 'damaged' >"$S/cluster-manifest"; run; is 1 "holds a damaged manifest" "a damaged manifest in the cluster registry fails"
 reset; touch "$S/ls-fail"; run; is 2 "its parts in the cluster registry" "a registry whose layers cannot be listed is no result"
 reset; run READY=; is 1 "FAIL the cluster registry does not run" "a cluster registry that is down fails"
 reset; touch "$S/read-fail"; run; is 2 "of the cluster registry: error reading" "a registry volume that cannot be read is no result"

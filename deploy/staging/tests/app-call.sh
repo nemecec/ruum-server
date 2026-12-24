@@ -31,9 +31,10 @@ json() { jq -nc --arg m "$1" '{error: {code: "unavailable", message: $m, hint: n
 [[ -n "$(inner Starting)" && "$(app_state 503 "$(json "$(inner Starting)")")" == starting ]] && ok "the runtime API's answer for a starting app is 'starting'" || bad "the runtime API's Starting: '$(inner Starting)'"
 [[ "$(app_state 200 "$(html "$over")") $(app_state 502 "$(html "$over")") $(app_state 503 'something else') $(app_state 503 "$(html 'This app is busy. Try again in a moment.')") $(app_state 503 "")" == "other other other other other" ]] &&
   ok "the text with another status, and another 503, are not a missing place" || bad "another status or text counts as a missing place"
-[[ "$(app_state 503 "$over") $(app_state 503 "my app: $(html "$over")") $(app_state 503 "$(inner OverLimit)") $(app_state 503 "$(json "it says: $(inner OverLimit)")") $(app_state 503 "$(jq -nc --arg m "$(inner OverLimit)" '{error: $m}')")" == "other other other other other" ]] &&
+[[ "$(app_state 503 "$over") $(app_state 503 "my app: $(html "$over")") $(app_state 503 "$(inner OverLimit)") $(app_state 503 "$(json "it says: $(inner OverLimit)")") $(app_state 503 "$(jq -nc --arg m "$(inner OverLimit)" '{error: $m}')") $(app_state 503 "$(json "$(inner OverLimit)" | jq -c '.error.trace = 1')") $(app_state 503 "$(json "$(inner OverLimit)" | jq -c '.error.hint = "x"')")" == "other other other other other other other" ]] &&
   ok "an app's own 503 that holds one of the texts is a fault, not a missing place" || bad "a part of a body counts as a missing place"
-grep -rqF -e "$over" -e "$(inner OverLimit)" "$STG/testapps" && bad "a test app holds the text of a full space" || ok "no test app holds the text of a full space"
+grep -rqF -e "$over" -e "$(inner OverLimit)" "$STG/testapps"; rc=$?
+[[ $rc == 1 ]] && ok "no test app holds the text of a full space" || bad "a test app holds the text of a full space, or the search failed (grep $rc)"
 
 for v in RUUM_APP_BUSY_WAIT=x RUUM_APP_RETRY_WAIT=-1; do
   env "$v" bash -c '. "$1"' _ "$STG/ops/app-call.sh" 2>/dev/null; [[ $? == 64 ]] && ok "a bad setting stops the check ($v)" || bad "a bad setting passes ($v)"

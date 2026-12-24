@@ -114,19 +114,21 @@ ask() {
       sed "s/^/$d /" "$TMP/parts" >>"$TMP/chain"
     done < <(awk '$2 == "child"' "$TMP/chain")
   fi
-  # The first byte of each config and layer: a redirect alone proves nothing.
+  # The first byte of each config and layer, received without an error: neither a redirect nor a status
+  # alone proves anything.
   awk '$2 == "blob" { print $3 }' "$TMP/chain" | sort -u >"$TMP/blobs"
   while read -r d; do printf 'url = "https://%s/v2/%s/blobs/%s"\noutput = "/dev/null"\n' "$api" "$path" "$d"; done <"$TMP/blobs" >"$TMP/urls"
   : >"$TMP/codes"
   [[ ! -s "$TMP/urls" ]] || { bearer; cat "$TMP/urls"; } |
-    curl -sSL --max-time 300 --retry 2 -K - -r 0-0 --parallel --parallel-max 8 -w '%{http_code} %{url}\n' >"$TMP/codes" 2>"$TMP/err"
+    curl -sSL --max-time 300 --retry 2 -K - -r 0-0 --parallel --parallel-max 8 -w '%{http_code}/%{exitcode}/%{size_download} %{url}\n' >"$TMP/codes" 2>"$TMP/err"
   for d in "${digests[@]}"; do
     [[ -f "$TMP/lost/${d#sha256:}" ]] && continue
     code="$(awk -v d="$d" '
       FNR == NR { n = $2; sub(/.*\//, "", n); code[n] = $1; next }
       $1 != d { next }
       $2 == "child" { child = $3 }
-      $2 == "blob" { blobs++; c = code[$3]; if (c ~ /^(401|403|404|410)$/) gone = c " " $3; else if (c != 200 && c != 206) odd = (c == "" ? "000" : c) " " $3 }
+      $2 == "blob" { blobs++; split(code[$3], c, "/"); if (c[1] ~ /^(401|403|404|410)$/) gone = c[1] " " $3
+        else if ((c[1] != 200 && c[1] != 206) || c[2] != "0" || !(c[3] > 0)) odd = (c[1] == "" ? "000" : c[1]) " " $3 }
       END { if (gone) print "gone " gone; else if (odd) print "odd " odd; else if (!blobs) print "none"; else print "good" }' "$TMP/codes" "$TMP/chain")"
     c="$(awk -v d="$d" '$1 == d && $2 == "child" { print $3; exit }' "$TMP/chain")"
     if [[ "$code" == good ]]; then good=$((good + 1))
@@ -143,17 +145,22 @@ manifests() {
   local d code n=0
   for d in "$@"; do printf 'url = "https://%s/v2/%s/manifests/%s"\noutput = "%s"\n' "$api" "$path" "$d" "$TMP/m/${d#sha256:}"; done >"$TMP/urls"
   { bearer; cat "$TMP/urls"; } |
-    curl -sSL --max-time 300 --retry 2 -K - -H "Accept: $ACCEPT" -w '%{http_code}\n' >"$TMP/codes" 2>"$TMP/err"
+    curl -sSL --max-time 300 --retry 2 -K - -H "Accept: $ACCEPT" -w '%{http_code}/%{exitcode}\n' >"$TMP/codes" 2>"$TMP/err"
   for d in "$@"; do
     n=$((n + 1)); code="$(sed -n "${n}p" "$TMP/codes")"
-    [[ "$code" != 200 || ! -s "$TMP/m/${d#sha256:}" ]] || continue
+    # The answer is the manifest only when it has its digest.
+    [[ "$code" != 200/0 ]] || ! is_digest "$d" "$TMP/m/${d#sha256:}" || continue
+    code="${code%/*}"
     rm -f "$TMP/m/${d#sha256:}"; : >"$TMP/lost/${d#sha256:}"
     case "$code" in
       401 | 403 | 404 | 410) bad "$repo@$d can no longer be pulled (HTTP $code)" ;;
+      200) notread "$repo@$d: the answer is not the whole manifest" ;;
       *) notread "$repo@$d: HTTP ${code:-000}" ;;
     esac
   done
 }
+# is_digest DIGEST FILE: the file is what the digest names.
+is_digest() { printf '%s  %s\n' "${1#sha256:}" "$2" | sha256sum -c --status 2>/dev/null; }
 bearer() { [[ -z "$token" ]] || printf 'header = "Authorization: Bearer %s"\n' "$token"; }
 # parts FILE: of a manifest "blob <digest> <size>" for its config and each layer; of a list
 # "child <digest>" for the nodes' processor. Fails on another form.
@@ -176,6 +183,16 @@ where="$(kread --nonempty kubectl get pv -o json |
 node_ip="$(awk -v n="${where%% *}" '$1 == n { print $2 }' <<<"$nodes")"; volume="${where#* }"
 [[ -n "$node_ip" && "$volume" == /var/mnt/* ]] || { notread "the volume of the cluster registry is at another place"; finish; }
 there=0 gone=() try_ref=""
+# blob PATH: the file into $TMP/manifest, byte for byte (kread ends its output with a new line, and the
+# digest is of the bytes).
+blob() {
+  local try
+  for try in 1 2 3; do
+    ! talosctl -n "$node_ip" read "$1" >"$TMP/manifest" </dev/null 2>"$TMP/err" || [[ ! -s "$TMP/manifest" ]] || return 0
+    [[ $try == 3 ]] || sleep "$KUBE_READ_PAUSE"
+  done
+  return 1
+}
 while read -r repo; do
   mapfile -t digests < <(awk -v r="$CLUSTER_REGISTRY/$repo@" 'index($0, r) == 1 { print substr($0, length(r) + 1) }' "$TMP/own")
   held="" state=""
@@ -188,12 +205,13 @@ while read -r repo; do
     sleep "$KUBE_READ_PAUSE"
   done
   [[ -n "$state" ]] || { notread "the repository $repo of the cluster registry: $(tail -n 1 "$TMP/err")"; continue; }
-  files=""
+  files="" ; echo "its files could not be listed" >"$TMP/err"
   [[ -z "$held" ]] || files="$(kread --nonempty talosctl -n "$node_ip" ls -l "$volume/$repo/blobs/sha256" </dev/null | awk 'NR > 1 { print $NF, $5 }')"
   for d in "${digests[@]}"; do
     if [[ " $held " == *" $d "* ]]; then
-      if [[ -z "$files" ]] || ! kread --nonempty talosctl -n "$node_ip" read "$volume/$repo/blobs/sha256/${d#sha256:}" >"$TMP/manifest" </dev/null; then
-        notread "$repo@$d: its parts in the cluster registry: $(kread_err)"
+      if [[ -z "$files" ]] || ! blob "$volume/$repo/blobs/sha256/${d#sha256:}"; then
+        notread "$repo@$d: its parts in the cluster registry: $(tail -n 1 "$TMP/err")"
+      elif ! is_digest "$d" "$TMP/manifest"; then bad "$CLUSTER_REGISTRY/$repo@$d cannot be pulled: the cluster registry holds a damaged manifest"
       elif ! parts "$TMP/manifest" >"$TMP/parts" 2>/dev/null || grep -q '^child ' "$TMP/parts"; then notread "$repo@$d: its manifest has another form"
       elif lost="$(awk 'FNR == NR { size[$1] = $2; next } { n = $2; sub(/^sha256:/, "", n); if (!(n in size) || size[n] != $3) { print $2; exit } }' <(echo "$files") "$TMP/parts")" && [[ -n "$lost" ]]; then
         bad "$CLUSTER_REGISTRY/$repo@$d cannot be pulled: the cluster registry lost its part $lost"
