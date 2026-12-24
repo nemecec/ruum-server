@@ -1119,7 +1119,7 @@ impl IssueService {
     /// [`Self::sync_report_hold`] for `issue` right after its status write committed, from
     /// fresh reads. A failure is logged; the report sweep syncs every recent report anyway.
     pub(crate) async fn sync_hold(&self, s: &Services, tenant: TenantId, issue: NodeId) {
-        let result = async {
+        let result: Result<()> = async {
             let Some((app, status, report)) = self.store().report_with_issue(tenant, issue).await?
             else {
                 return Ok(());

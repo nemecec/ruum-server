@@ -1456,32 +1456,48 @@ impl TelemetryStore for LgtmStore {
         Ok(())
     }
 
-    async fn count_expired(
+    /// Two requests, whatever the amount: Mimir counts the points, and Tempo names the traces
+    /// (at most [`TEMPO_TRACES`]). Only the [`DEFAULT_LOOKBACK`] before `before` is counted: the
+    /// stores refuse or cut longer ranges.
+    async fn count_old_metrics_and_traces(
         &self,
         tenant: TenantId,
         before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
-        let filter = TelemetryFilter {
-            from: Some(before - DEFAULT_LOOKBACK),
-            to: Some(before),
-            limit: Some(MAX_READ),
-            ..Default::default()
+    ) -> Result<OldRecords> {
+        let from = before - DEFAULT_LOOKBACK;
+        let range_ms = DEFAULT_LOOKBACK.whole_milliseconds() as i64;
+        let at = (before.unix_timestamp_nanos() - 1_000_000) as f64 / 1e9;
+        let selector = Self::promql(&TelemetryFilter::default(), range_ms);
+        let body = self
+            .get(
+                &format!(
+                    "{}/prometheus/api/v1/query",
+                    Self::base(&self.cfg.mimir_url)
+                ),
+                tenant,
+                &[
+                    ("query", format!("sum(count_over_time({selector}))")),
+                    ("time", format!("{at:.3}")),
+                ],
+            )
+            .await?;
+        let ans: PromCount =
+            serde_json::from_slice(&body).map_err(|_| store_error("a Mimir count"))?;
+        // No series: no result.
+        let metrics = match ans.data.result.first() {
+            Some(r) => r
+                .value
+                .1
+                .parse::<f64>()
+                .map_err(|_| store_error("a Mimir count"))? as u64,
+            None => 0,
         };
-        let found = self.read(tenant, &filter).await?;
-        Ok(RetentionCounts {
-            logs: found.logs.len() as u64,
-            metrics: found.metrics.len() as u64,
-            spans: found.spans.len() as u64,
+        let traces = self.trace_ids(tenant, "{ }", from, before).await?.len() as u64;
+        Ok(OldRecords {
+            metrics,
+            traces,
+            counted_from: Some(from),
         })
-    }
-
-    async fn expire_telemetry(
-        &self,
-        tenant: TenantId,
-        before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
-        self.expire_logs(tenant, before).await?;
-        Ok(RetentionCounts::default())
     }
 
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
@@ -1559,6 +1575,23 @@ impl<'de> Deserialize<'de> for LokiEntry {
         let line = v.get(1).and_then(|x| x.as_str()).unwrap_or_default();
         Ok(LokiEntry(ts.to_owned(), line.to_owned()))
     }
+}
+
+/// The answer of a query with one number (an instant vector).
+#[derive(Deserialize)]
+struct PromCount {
+    data: PromCountData,
+}
+
+#[derive(Deserialize)]
+struct PromCountData {
+    #[serde(default)]
+    result: Vec<PromCountValue>,
+}
+
+#[derive(Deserialize)]
+struct PromCountValue {
+    value: (f64, String),
 }
 
 #[derive(Deserialize)]

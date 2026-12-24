@@ -161,6 +161,17 @@ impl CompiledRedactor {
         self.ac.any(text.as_bytes())
     }
 
+    /// The memory of the automaton, with 16 bytes of the allocator for each list of edges.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let edge = std::mem::size_of::<(u8, u32)>();
+        let node = std::mem::size_of::<Vec<(u8, u32)>>() + 4 * 4 + 1;
+        self.ac
+            .edges
+            .iter()
+            .map(|e| node + 16 + e.capacity() * edge)
+            .sum()
+    }
+
     pub(crate) fn redact(&self, text: &str) -> String {
         let matches = self.ac.find_all(text.as_bytes());
         let out = replace(text, &matches, self.marker);

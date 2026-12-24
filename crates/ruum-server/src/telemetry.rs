@@ -109,16 +109,11 @@ pub struct TelemetrySettings {
     /// `RUUM_TELEMETRY_SHIPPER_STATE`: the shipper's position file. Without it the positions
     /// live in memory (a restart reads the driver's buffer again).
     pub shipper_state: Option<PathBuf>,
-    /// `RUUM_TELEMETRY_RETENTION_DELETE` (`on` or `off`, default `off`): when off, the daily
-    /// telemetry retention sweep runs as a dry run that only counts records past the plan's days.
-    /// Real deletion starts only when the owner turns this on (card TELE-KEEP).
-    pub retention_delete: bool,
-    /// `RUUM_MIMIR_OVERRIDES_FILE`: optional path for per-tenant Mimir block retention overrides
-    /// YAML written when `retention_delete` is on (T-512).
-    pub mimir_overrides_file: Option<PathBuf>,
-    /// `RUUM_TEMPO_OVERRIDES_FILE`: optional path for per-tenant Tempo block retention overrides
-    /// YAML written when `retention_delete` is on (T-512).
-    pub tempo_overrides_file: Option<PathBuf>,
+    /// `RUUM_METRICS_TRACES_RETENTION_DELETE` (`on` or `off`, default `off`): the daily sweep
+    /// deletes metrics and traces past the plan's days where the store can do that for one tenant
+    /// (Mimir and Tempo cannot yet, T-512). Off: it only counts them. Logs always go
+    /// (`ruum_core::telemetry::retention`).
+    pub metrics_traces_retention_delete: bool,
 }
 
 impl Default for TelemetrySettings {
@@ -133,9 +128,7 @@ impl Default for TelemetrySettings {
             mimir_url: "http://127.0.0.1:9009".into(),
             tempo_url: "http://127.0.0.1:3200".into(),
             shipper_state: None,
-            retention_delete: false,
-            mimir_overrides_file: None,
-            tempo_overrides_file: None,
+            metrics_traces_retention_delete: false,
         }
     }
 }

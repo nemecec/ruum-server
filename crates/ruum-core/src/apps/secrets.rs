@@ -104,6 +104,7 @@ use crate::ids::{NodeId, TenantId};
 use crate::paging::PageRequest;
 use crate::privacy::keys::TenantKeys;
 use crate::runtime::{EnvVar, SecretValue};
+use crate::telemetry::secrets::SecretMatcher;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
@@ -686,38 +687,48 @@ fn generate(generator: &str) -> Result<String> {
 pub struct AppSecrets {
     store: Arc<dyn SecretStore>,
     keys: Arc<TenantKeys>,
-    /// The opened values and compiled matcher of recent apps for browser telemetry redaction
-    /// (card G-2, backlog T-177, T-178), keyed by `(tenant, app)` with their `secrets_revision`
-    /// and load time.
+    /// The opened values of recent apps for the telemetry redaction (card G-2), and the browser
+    /// matcher built from them (backlog T-178).
     redaction: std::sync::Mutex<RedactionCache>,
-    /// Per-(tenant, app) single-flight load locks so one slow app's cache miss never delays or
-    /// refuses another tenant's batches (backlog T-177).
+    /// One cache miss of a tenant opens values at a time, so a slow load holds up only its own
+    /// tenant (backlog T-177).
     redaction_loads: std::sync::Mutex<RedactionLoads>,
+    /// The misses that open values at once in this process ([`REDACTION_LOADS`]).
+    redaction_open: tokio::sync::Semaphore,
 }
 
-/// How long [`AppService::secret_values_for_redaction`] keeps an app's opened values at the same
-/// `secrets_revision`. A secret write changes `secrets_revision` and drops the entry at once
-/// (backlog T-177), so a new value is hidden immediately.
+/// How long opened values are kept: a timer drops them after it, also when no batch comes. The
+/// cache is keyed on the app's secret revision, so a new value is hidden from the next batch on,
+/// whichever server took it, and a write or a purge of the app on this server drops the entry at
+/// once.
 pub const REDACTION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The most apps whose opened values are kept at once; a full cache starts again empty.
 pub const REDACTION_CACHE_APPS: usize = 1024;
 
-/// The most bytes of opened values kept for all apps together (Kimi re-check of the G-2 review
-/// fixes): an app may hold several MiB of values, so the app count alone does not bound the
+/// The most bytes of opened values kept at once over all apps (Kimi re-check of the G-2 review
+/// fixes, finding 2): together with [`REDACTION_CACHE_TTL`] it bounds how much plain text stays in
 /// memory. A set larger than this is used once and not kept.
 pub const REDACTION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most memory of the kept matchers over all apps. Past it they are dropped and built again;
+/// the opened values stay. Provisional.
+pub const REDACTION_MATCHER_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most sets of values that cache misses open at once, each of another tenant, so a burst of
+/// misses never holds many opened sets (Kimi re-check 2 of the G-2 review fixes, finding 3).
+/// Provisional.
+pub const REDACTION_LOADS: usize = 8;
 
 struct CachedRedaction {
     revision: i64,
     opened_at: std::time::Instant,
     values: Arc<Vec<SecretValue>>,
-    matcher: Arc<crate::telemetry::secrets::SecretMatcher>,
+    matcher: Option<Arc<SecretMatcher>>,
 }
 
 type RedactionCache = std::collections::HashMap<(TenantId, NodeId), CachedRedaction>;
-type RedactionLoads =
-    std::collections::HashMap<(TenantId, NodeId), std::sync::Weak<tokio::sync::Mutex<()>>>;
+type RedactionLoads = std::collections::HashMap<TenantId, std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 impl AppSecrets {
     pub fn new(store: Arc<dyn SecretStore>, keys: Arc<TenantKeys>) -> Self {
@@ -726,6 +737,7 @@ impl AppSecrets {
             keys,
             redaction: std::sync::Mutex::default(),
             redaction_loads: std::sync::Mutex::default(),
+            redaction_open: tokio::sync::Semaphore::new(REDACTION_LOADS),
         }
     }
 
@@ -733,29 +745,31 @@ impl AppSecrets {
         &self.store
     }
 
-    /// Drops the cached redaction values and matcher for `(tenant, app)` immediately after a
-    /// secret write (backlog T-177).
-    pub(crate) fn evict_redaction(&self, tenant: TenantId, app: NodeId) {
-        self.redaction
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(tenant, app));
+    fn redaction(&self) -> std::sync::MutexGuard<'_, RedactionCache> {
+        self.redaction.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns the per-(tenant, app) single-flight load lock (backlog T-177).
-    fn load_lock(&self, key: (TenantId, NodeId)) -> Arc<tokio::sync::Mutex<()>> {
+    /// Drops the opened values of an app whose secrets changed or that is gone.
+    fn evict_redaction(&self, tenant: TenantId, app: NodeId) {
+        self.redaction().remove(&(tenant, app));
+    }
+
+    fn drop_expired_redactions(&self) {
+        self.redaction()
+            .retain(|_, e| e.opened_at.elapsed() < REDACTION_CACHE_TTL);
+    }
+
+    fn load_lock(&self, tenant: TenantId) -> Arc<tokio::sync::Mutex<()>> {
         let mut loads = self
             .redaction_loads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if loads.len() >= REDACTION_CACHE_APPS {
-            loads.retain(|_, w| w.strong_count() > 0);
+        if let Some(lock) = loads.get(&tenant).and_then(std::sync::Weak::upgrade) {
+            return lock;
         }
-        if let Some(existing) = loads.get(&key).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
+        loads.retain(|_, w| w.strong_count() > 0);
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        loads.insert(key, Arc::downgrade(&lock));
+        loads.insert(tenant, Arc::downgrade(&lock));
         lock
     }
 
@@ -766,12 +780,14 @@ impl AppSecrets {
 }
 
 /// Removes the rows and values of a purged app (before its `apps` row goes).
-pub(crate) struct SecretPurge(pub Arc<dyn SecretStore>);
+pub(crate) struct SecretPurge(pub Arc<AppSecrets>);
 
 #[async_trait]
 impl super::provider::PurgeHook for SecretPurge {
     async fn app_purged(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        self.0.delete_app(tenant, app).await
+        self.0.store.delete_app(tenant, app).await?;
+        self.0.evict_redaction(tenant, app);
+        Ok(())
     }
 }
 
@@ -913,7 +929,7 @@ impl AppService {
         let secrets = Arc::new(secrets);
         self.deps
             .provider
-            .add_purge_hook(Arc::new(SecretPurge(secrets.store.clone())));
+            .add_purge_hook(Arc::new(SecretPurge(secrets.clone())));
         *self.secrets.write().unwrap_or_else(|e| e.into_inner()) = Some(secrets);
     }
 
@@ -934,95 +950,67 @@ impl AppService {
     /// a secret that an app's API put in an error). Empty when app secrets are off. The values
     /// stay in memory and are never logged.
     ///
-    /// Keyed on `secrets_revision` with a per-app single-flight lock (backlog T-177), so a new
-    /// secret value is hidden at once and one slow app never delays or refuses other tenants'
-    /// batches. Also caches the compiled [`crate::telemetry::secrets::SecretMatcher`] per app and
-    /// revision (backlog T-178).
+    /// The opened values of an app are kept for [`REDACTION_CACHE_TTL`], so a stream of browser
+    /// batches does not read and open every value again for each batch (independent review of
+    /// G-2, finding 6). The set is bounded by the app's own limits ([`MAX_SECRET_NAMES`],
+    /// [`MAX_VALUE_CHARS`]). A batch costs one small query (the revision) when the values are
+    /// kept, and two and the values when they are not.
     pub async fn secret_values_for_redaction(
         &self,
         tenant: TenantId,
         app: NodeId,
     ) -> Result<Arc<Vec<SecretValue>>> {
-        Ok(self.secret_redaction_for_browser(tenant, app).await?.0)
-    }
-
-    /// Cached opened secret values and compiled browser matcher for `(tenant, app)` at the app's
-    /// current `secrets_revision` (backlog T-177, T-178).
-    pub async fn secret_redaction_for_browser(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-    ) -> Result<(
-        Arc<Vec<SecretValue>>,
-        Arc<crate::telemetry::secrets::SecretMatcher>,
-    )> {
         let Some(secrets) = self.secrets() else {
-            return Ok((Arc::default(), Arc::default()));
+            return Ok(Arc::default());
         };
         let key = (tenant, app);
-        let rev = secrets.store.revision(tenant, app).await?;
-        // Expired entries go at every call, hit or miss: the cache holds no value longer than
-        // its time while browser batches arrive. A mismatching revision always misses (T-177).
-        let cached = |rev: i64| {
-            let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|_, e| e.opened_at.elapsed() < REDACTION_CACHE_TTL);
-            cache
+        let cached = |revision: i64| {
+            secrets.drop_expired_redactions();
+            secrets
+                .redaction()
                 .get(&key)
-                .filter(|e| e.revision == rev)
-                .map(|e| (e.values.clone(), e.matcher.clone()))
+                .filter(|e| e.revision == revision)
+                .map(|e| e.values.clone())
         };
-        if let Some(hit) = cached(rev) {
-            return Ok(hit);
+        if let Some(values) = cached(secrets.store.revision(tenant, app).await?) {
+            return Ok(values);
         }
-        // Per-(tenant, app) single flight: concurrent misses of the same app wait together,
-        // while other tenants and other apps never block on this load (backlog T-177).
-        let lock = secrets.load_lock(key);
+        let lock = secrets.load_lock(tenant);
         let _load = lock.lock().await;
-        let mut rev = secrets.store.revision(tenant, app).await?;
-        if let Some(hit) = cached(rev) {
-            return Ok(hit);
+        let _open = secrets
+            .redaction_open
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+        // The revision is read before the values: a write in between makes the kept values newer
+        // than their revision, and the next batch then reads them again.
+        let revision = secrets.store.revision(tenant, app).await?;
+        // Another miss of the same app may have filled it while this one waited.
+        if let Some(values) = cached(revision) {
+            return Ok(values);
         }
-        let mut attempt = 0;
-        let (opened_at, opened, matcher, stable) = loop {
-            let opened_at = std::time::Instant::now();
-            let values = secrets.store.values(tenant, app).await?;
-            let now = crate::now();
-            let opened: Vec<SecretValue> = if values.is_empty() {
-                Vec::new()
-            } else {
-                let sealer = secrets.sealer(tenant, app).await?;
-                values
-                    .iter()
-                    .filter(|v| v.expires_at.is_none_or(|t| t > now))
-                    .map(|v| sealer.open(v))
-                    .collect::<Result<_>>()?
-            };
-            let matcher = Arc::new(crate::telemetry::secrets::SecretMatcher::for_browser(
-                opened.iter().map(|s| s.expose()),
-            ));
-            let opened = Arc::new(opened);
-            let rev_after = secrets.store.revision(tenant, app).await?;
-            if rev_after == rev {
-                break (opened_at, opened, matcher, true);
-            }
-            attempt += 1;
-            if attempt >= 2 {
-                break (opened_at, opened, matcher, false);
-            }
-            rev = rev_after;
+        let opened_at = std::time::Instant::now();
+        let values = secrets.store.values(tenant, app).await?;
+        let now = crate::now();
+        let opened: Vec<SecretValue> = if values.is_empty() {
+            Vec::new()
+        } else {
+            let sealer = secrets.sealer(tenant, app).await?;
+            values
+                .iter()
+                .filter(|v| v.expires_at.is_none_or(|t| t > now))
+                .map(|v| sealer.open(v))
+                .collect::<Result<_>>()?
         };
-        if !stable {
-            return Ok((opened, matcher));
-        }
+        let opened = Arc::new(opened);
         let size = |v: &[SecretValue]| v.iter().map(|s| s.expose().len()).sum::<usize>();
         let new_bytes = size(&opened);
+        secrets.drop_expired_redactions();
+        let mut cache = secrets.redaction();
+        cache.remove(&key);
         if new_bytes > REDACTION_CACHE_BYTES {
-            let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-            cache.remove(&key);
-            return Ok((opened, matcher));
+            return Ok(opened);
         }
-        let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|k, e| *k != key && e.opened_at.elapsed() < REDACTION_CACHE_TTL);
         let held: usize = cache.values().map(|e| size(&e.values)).sum();
         if cache.len() >= REDACTION_CACHE_APPS || held + new_bytes > REDACTION_CACHE_BYTES {
             cache.clear();
@@ -1030,13 +1018,64 @@ impl AppService {
         cache.insert(
             key,
             CachedRedaction {
-                revision: rev,
+                revision,
                 opened_at,
                 values: opened.clone(),
-                matcher: matcher.clone(),
+                matcher: None,
             },
         );
-        Ok((opened, matcher))
+        drop(cache);
+        let secrets = Arc::downgrade(&secrets);
+        tokio::spawn(async move {
+            tokio::time::sleep(REDACTION_CACHE_TTL).await;
+            if let Some(secrets) = secrets.upgrade() {
+                secrets.drop_expired_redactions();
+            }
+        });
+        Ok(opened)
+    }
+
+    /// The browser matcher of `values`, the answer of [`Self::secret_values_for_redaction`]: built
+    /// once for each kept set (backlog T-178), and kept and dropped with it.
+    pub fn browser_secret_matcher(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        values: &Arc<Vec<SecretValue>>,
+    ) -> Arc<SecretMatcher> {
+        let key = (tenant, app);
+        let secrets = self.secrets();
+        if let Some(matcher) = secrets.as_ref().and_then(|s| {
+            s.redaction()
+                .get(&key)
+                .filter(|e| Arc::ptr_eq(&e.values, values))
+                .and_then(|e| e.matcher.clone())
+        }) {
+            return matcher;
+        }
+        let matcher = Arc::new(SecretMatcher::for_browser(
+            values.iter().map(|s| s.expose()),
+        ));
+        let Some(secrets) = secrets else {
+            return matcher;
+        };
+        let new_bytes = matcher.heap_bytes();
+        let mut cache = secrets.redaction();
+        let held: usize = cache
+            .values()
+            .filter_map(|e| e.matcher.as_ref())
+            .map(|m| m.heap_bytes())
+            .sum();
+        if held + new_bytes > REDACTION_MATCHER_BYTES {
+            cache.values_mut().for_each(|e| e.matcher = None);
+        }
+        if new_bytes <= REDACTION_MATCHER_BYTES
+            && let Some(e) = cache.get_mut(&key)
+            && Arc::ptr_eq(&e.values, values)
+        {
+            e.matcher = Some(matcher.clone());
+        }
+        matcher
     }
 
     /// The declarations of the live manifest only, by name.

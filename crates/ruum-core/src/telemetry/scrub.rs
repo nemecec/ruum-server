@@ -1290,6 +1290,44 @@ fn runs(b: &[u8], out: &mut Vec<Match>) {
     }
 }
 
+/// What the app gateway puts in the place of an IP address ([`redact_ips`]).
+pub const IP_MARKER: &str = "[redacted-ip]";
+/// What the app gateway puts after a cookie header's name ([`redact_cookie_headers`]).
+pub const COOKIE_MARKER: &str = " [redacted-cookie]";
+
+/// Replaces the value of every `Cookie:` or `Set-Cookie:` header (and `cookie=` assignment) in
+/// `raw` with `[redacted-cookie]`, to the end of its line: whatever the cookie names are
+/// (independent review of G-2, finding 3). Linear in the input.
+pub fn redact_cookie_headers(raw: &str) -> String {
+    // ASCII lower case keeps every byte position.
+    let lower = raw.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0;
+    let mut search = 0;
+    while let Some(off) = lower[search..].find("cookie") {
+        let at = search + off;
+        let mut k = at + "cookie".len();
+        if k < b.len() && b[k] == b's' {
+            k += 1;
+        }
+        while k < b.len() && matches!(b[k], b'"' | b'\'' | b' ' | b'\t') {
+            k += 1;
+        }
+        if k < b.len() && matches!(b[k], b':' | b'=') {
+            let end = lower[k..].find(['\n', '\r']).map_or(b.len(), |e| k + e);
+            out.push_str(&raw[pos..=k]);
+            out.push_str(COOKIE_MARKER);
+            pos = end;
+            search = end;
+        } else {
+            search = at + "cookie".len();
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
 /// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is a real IPv6 address
 /// rather than a Rust/C++ code path such as `Self::default`, `Vec::decode`, `Abc::face`,
 /// `std::fmt` or `Vec::new` (backlog T-176, T-180).
@@ -1326,8 +1364,17 @@ pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> 
         }
     } else if !has_digit && groups.len() <= 2 && cand.matches(':').count() == 2 {
         // Untouched `X::Y` with hex letters only and no digits (`Abc::face`, `Dead::beef`):
-        // accept only uniform-case 4-hex-digit pairs (e.g. `fdab::cafe`), never identifier paths.
-        let all_four = groups.len() == 2 && groups.iter().all(|g| g.len() == 4);
+        // accept only one case, and either two groups of four (`dead::cafe`) or a first group of
+        // a private or link-local address (`fdab::c`), never other identifier paths.
+        let private = |g: &str| {
+            let g = g.to_ascii_lowercase();
+            g.len() == 4
+                && ["fc", "fd", "fe8", "fe9", "fea", "feb"]
+                    .iter()
+                    .any(|p| g.starts_with(p))
+        };
+        let all_four = groups.len() == 2 && groups.iter().all(|g| g.len() == 4)
+            || !cand.starts_with(':') && groups.first().is_some_and(|g| private(g));
         let uniform_case = cand.bytes().all(|b| !b.is_ascii_uppercase())
             || cand.bytes().all(|b| !b.is_ascii_lowercase());
         if !(all_four && uniform_case) {
@@ -1418,7 +1465,7 @@ pub fn redact_ips(raw: &str) -> String {
         let mut at = 0;
         for (s, e) in ranges {
             out.push_str(&text[at..s]);
-            out.push_str("[redacted-ip]");
+            out.push_str(IP_MARKER);
             at = e;
         }
         out.push_str(&text[at..]);

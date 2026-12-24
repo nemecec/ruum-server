@@ -124,12 +124,13 @@ impl IssueStore for MemoryIssueStore {
 
     async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
         #[cfg(test)]
-        if let Some((pool, wait)) = self
+        let small_pool = self
             .admission_pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+            .clone();
+        #[cfg(test)]
+        if let Some((pool, wait)) = small_pool {
             let busy = || {
                 Error::api(
                     crate::ErrorCode::Unavailable,
@@ -138,10 +139,7 @@ impl IssueStore for MemoryIssueStore {
             };
             return tokio::time::timeout(wait, async {
                 let local = self.admission.enter(tenant, app).await;
-                let conn = pool
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| busy())?;
+                let conn = pool.acquire_owned().await.map_err(|_| busy())?;
                 Ok::<Box<dyn Send>, Error>(Box::new((conn, local)))
             })
             .await

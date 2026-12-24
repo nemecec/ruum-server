@@ -987,8 +987,10 @@ pub struct TelemetryService {
     /// Authenticates the app gateway as the `browser` source (card G-2). Defaults to refusing
     /// every request (fail closed) until configured.
     browser_auth: std::sync::RwLock<Arc<source::BrowserSourceAuthenticator>>,
-    /// The browser batches in work in this process ([`Self::browser_slot`]).
+    /// The browser batches in work in this process ([`Self::browser_slot`]), and those of each
+    /// tenant.
     browser_slots: Arc<tokio::sync::Semaphore>,
+    browser_tenants: Arc<std::sync::Mutex<HashMap<TenantId, usize>>>,
     /// The estimated secret bytes (KiB) of the browser batches in work
     /// ([`Self::browser_secret_budget`]).
     browser_secret_kib: Arc<tokio::sync::Semaphore>,
@@ -1011,6 +1013,29 @@ const BROWSER_SECRET_EXPANSION: usize = 128;
 /// The most browser batches the core works on at once in one process (independent review of
 /// G-2, finding 6). Not measured: a guess to revisit with the per-app limits (review note 5).
 pub const MAX_BROWSER_INGESTS_IN_FLIGHT: usize = 32;
+
+/// The most of them for one tenant (backlog T-177): batches that wait for one app's slow secret
+/// load must leave slots for the other tenants. Provisional.
+pub const MAX_BROWSER_INGESTS_PER_TENANT: usize = 8;
+
+/// One browser batch in work; its slot is free again when this drops.
+pub struct BrowserSlot {
+    tenants: Arc<std::sync::Mutex<HashMap<TenantId, usize>>>,
+    tenant: TenantId,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for BrowserSlot {
+    fn drop(&mut self) {
+        let mut tenants = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = tenants.get_mut(&self.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                tenants.remove(&self.tenant);
+            }
+        }
+    }
+}
 
 impl TelemetryService {
     pub fn new(
@@ -1040,6 +1065,7 @@ impl TelemetryService {
                 source::BrowserSourceAuthenticator::refuse_all(),
             )),
             browser_slots: Arc::new(tokio::sync::Semaphore::new(MAX_BROWSER_INGESTS_IN_FLIGHT)),
+            browser_tenants: Arc::default(),
             browser_secret_kib: Arc::new(tokio::sync::Semaphore::new(
                 MAX_BROWSER_SECRET_KIB_IN_FLIGHT as usize,
             )),
@@ -1462,12 +1488,25 @@ impl TelemetryService {
             .await
     }
 
-    /// A slot for one browser batch in this process, or `None` when
-    /// [`MAX_BROWSER_INGESTS_IN_FLIGHT`] batches are already in work (the internal route then
-    /// answers `503`). Each batch reads and opens the app's secrets and builds a matcher, so
+    /// A slot for one browser batch of `tenant` in this process, or `None` when
+    /// [`MAX_BROWSER_INGESTS_IN_FLIGHT`] batches, or [`MAX_BROWSER_INGESTS_PER_TENANT`] of the
+    /// tenant, are already in work (the internal route then answers `503`). Each batch reads and opens the app's secrets and builds a matcher, so
     /// the work of all apps together stays bounded (independent review of G-2, finding 6).
-    pub fn browser_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.browser_slots.clone().try_acquire_owned().ok()
+    pub fn browser_slot(&self, tenant: TenantId) -> Option<BrowserSlot> {
+        let mut tenants = self
+            .browser_tenants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tenants.get(&tenant).copied().unwrap_or(0) >= MAX_BROWSER_INGESTS_PER_TENANT {
+            return None;
+        }
+        let slot = self.browser_slots.clone().try_acquire_owned().ok()?;
+        *tenants.entry(tenant).or_default() += 1;
+        Some(BrowserSlot {
+            tenants: self.browser_tenants.clone(),
+            tenant,
+            _slot: slot,
+        })
     }
 
     /// The memory budget of one browser batch whose app holds `secrets`, or `None` when the
@@ -1758,11 +1797,8 @@ impl TelemetryService {
             self.deployment_of(s, ctx, app, d).await?;
         }
         let now = crate::now();
-        let plan = s.tenants.find(ctx.tenant).await?.plan;
-        let floor = retention::readable_from(plan, now);
-        let until = q
-            .until
-            .unwrap_or_else(|| now + time::Duration::minutes(1));
+        let floor = self.floor(s, ctx, now).await?;
+        let until = q.until.unwrap_or_else(|| now + time::Duration::minutes(1));
         let since = q.since.unwrap_or(until - DEFAULT_LOG_WINDOW);
         if until <= since {
             return Err(invalid("until must be after since", "until"));
@@ -1863,17 +1899,26 @@ impl TelemetryService {
 
     // ------------------------------------------------------------------------ metrics
 
-    async fn metric_points(
+    /// The oldest time that a read shows to the caller's tenant ([`retention::readable_from`]).
+    async fn floor(
         &self,
         s: &crate::Services,
         ctx: &Context,
+        now: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        let plan = s.tenants.find(ctx.tenant).await?.plan;
+        Ok(retention::readable_from(plan, now))
+    }
+
+    async fn metric_points(
+        &self,
+        ctx: &Context,
         app: NodeId,
         deployment: Option<Uuid>,
+        floor: OffsetDateTime,
         from: OffsetDateTime,
         to: OffsetDateTime,
     ) -> Result<Vec<StoredMetric>> {
-        let plan = s.tenants.find(ctx.tenant).await?.plan;
-        let floor = retention::readable_from(plan, crate::now());
         if to <= floor {
             return Ok(Vec::new());
         }
@@ -1929,8 +1974,9 @@ impl TelemetryService {
             return Err(invalid("the window is at most 7 days", "since"));
         }
         let step = fit_step((until - since).whole_seconds(), step);
+        let floor = self.floor(s, ctx, crate::now()).await?;
         let points = self
-            .metric_points(s, ctx, app, deployment, since, until)
+            .metric_points(ctx, app, deployment, floor, since, until)
             .await?;
         Ok(MetricsView {
             since,
@@ -1980,11 +2026,12 @@ impl TelemetryService {
             _ => dep.created_at,
         };
         let window = time::Duration::minutes(w);
+        let floor = self.floor(s, ctx, crate::now()).await?;
         let before = self
-            .metric_points(s, ctx, app, None, t0 - window, t0)
+            .metric_points(ctx, app, None, floor, t0 - window, t0)
             .await?;
         let after = self
-            .metric_points(s, ctx, app, None, t0, t0 + window)
+            .metric_points(ctx, app, None, floor, t0, t0 + window)
             .await?;
         Ok(ComparisonView {
             deployment_id: dep.id,
@@ -2015,8 +2062,7 @@ impl TelemetryService {
                 "trace_id",
             ));
         }
-        let plan = s.tenants.find(ctx.tenant).await?.plan;
-        let floor = retention::readable_from(plan, crate::now());
+        let floor = self.floor(s, ctx, crate::now()).await?;
         // Two reads: this app's spans first, under their own limit, then the other apps'. A
         // called app that writes many spans into the trace can then crowd out only the other
         // apps' spans, never this app's (review O-2, Kimi 4).
@@ -2043,7 +2089,9 @@ impl TelemetryService {
             .into_iter()
             .filter(|sp| sp.source.app == app)
             .chain(rest.spans.into_iter().filter(|sp| sp.source.app != app))
-            .filter(|sp| sp.source.tenant == ctx.tenant && sp.trace_id == trace_id && sp.start >= floor)
+            .filter(|sp| {
+                sp.source.tenant == ctx.tenant && sp.trace_id == trace_id && sp.start >= floor
+            })
             .collect();
         if !spans.iter().any(|sp| sp.source.app == app) {
             return Err(Error::not_found("trace"));
@@ -2109,13 +2157,17 @@ pub fn install_with_pool(
         (*services.tenant_keys).clone(),
         services.apps.usage().clone(),
     );
-    t.configure_visits(services.apps.store().clone(), services.tenants.clone(), pool);
+    t.configure_visits(
+        services.apps.store().clone(),
+        services.tenants.clone(),
+        pool,
+    );
     services.tenants.set_raw_copy_cleanup(t.raw_copies.clone());
     t.set_browser_auth(browser_auth);
     services.apps.set_privacy_suggestions(t.suggestions());
-    services.issues.set_events(Arc::new(
-        errors::EventReader::new(t.store.clone()).with_tenants(services.tenants.clone()),
-    ));
+    services
+        .issues
+        .set_events(Arc::new(errors::EventReader::new(t.store.clone())));
     services.telemetry = Arc::new(t);
 }
 
@@ -2316,8 +2368,26 @@ mod tests {
         assert!(cpu.points.is_empty(), "a series without a source is empty");
     }
 
+    /// Backlog T-177: batches of one tenant that wait (for a slow secret load) leave slots for the
+    /// others, and a finished batch gives its slot back.
+    #[tokio::test]
+    async fn one_tenant_never_takes_every_browser_slot() {
+        let s = crate::Services::in_memory();
+        let (busy, other) = (TenantId::new(), TenantId::new());
+        let mut held: Vec<_> = std::iter::from_fn(|| s.telemetry.browser_slot(busy))
+            .take(MAX_BROWSER_INGESTS_IN_FLIGHT)
+            .collect();
+        assert_eq!(held.len(), MAX_BROWSER_INGESTS_PER_TENANT);
+        let one = s.telemetry.browser_slot(other);
+        assert!(one.is_some());
+        held.pop();
+        assert!(s.telemetry.browser_slot(busy).is_some());
+        drop((held, one));
+        assert!(s.telemetry.browser_tenants.lock().unwrap().is_empty());
+    }
+
     /// Backlog T-323 / T-512: records older than the tenant's plan days cannot be read
-    /// across logs, metrics and traces, even when still stored (dry-run deletion).
+    /// across logs, metrics and traces, even when still stored.
     #[tokio::test]
     async fn records_older_than_plan_days_cannot_be_read_in_memory() {
         use crate::actor::Actor;
@@ -2401,7 +2471,7 @@ mod tests {
                             value: 5.0,
                             labels: Vec::new(),
                         }],
-                        spans: vec![SpanRecord {
+                        spans: vec![Span {
                             trace_id: tid.into(),
                             span_id: "00f067aa0ba902b7".into(),
                             parent_span_id: None,
@@ -2441,18 +2511,43 @@ mod tests {
 
         // Team plan (30 days): 2d and 10d readable; 35d hidden across logs, metrics and traces.
         assert_eq!(
-            s.telemetry.search_logs(&s, &ctx, app, log_in(2)).await.unwrap().items.len(),
+            s.telemetry
+                .search_logs(&s, &ctx, app, log_in(2))
+                .await
+                .unwrap()
+                .items
+                .len(),
             1
         );
         assert_eq!(
-            s.telemetry.search_logs(&s, &ctx, app, log_in(10)).await.unwrap().items.len(),
+            s.telemetry
+                .search_logs(&s, &ctx, app, log_in(10))
+                .await
+                .unwrap()
+                .items
+                .len(),
             1
         );
         assert!(
-            s.telemetry.search_logs(&s, &ctx, app, log_in(35)).await.unwrap().items.is_empty()
+            s.telemetry
+                .search_logs(&s, &ctx, app, log_in(35))
+                .await
+                .unwrap()
+                .items
+                .is_empty()
         );
-        assert!(has_req(&s.telemetry.metrics(&s, &ctx, app, metric_in(10)).await.unwrap()));
-        assert!(!has_req(&s.telemetry.metrics(&s, &ctx, app, metric_in(35)).await.unwrap()));
+        assert!(has_req(
+            &s.telemetry
+                .metrics(&s, &ctx, app, metric_in(10))
+                .await
+                .unwrap()
+        ));
+        assert!(!has_req(
+            &s.telemetry
+                .metrics(&s, &ctx, app, metric_in(35))
+                .await
+                .unwrap()
+        ));
         assert!(s.telemetry.trace(&s, &ctx, app, mid_tid).await.is_ok());
         assert!(s.telemetry.trace(&s, &ctx, app, old_tid).await.is_err());
 
@@ -2469,14 +2564,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            s.telemetry.search_logs(&s, &ctx, app, log_in(2)).await.unwrap().items.len(),
+            s.telemetry
+                .search_logs(&s, &ctx, app, log_in(2))
+                .await
+                .unwrap()
+                .items
+                .len(),
             1
         );
         assert!(
-            s.telemetry.search_logs(&s, &ctx, app, log_in(10)).await.unwrap().items.is_empty()
+            s.telemetry
+                .search_logs(&s, &ctx, app, log_in(10))
+                .await
+                .unwrap()
+                .items
+                .is_empty()
         );
-        assert!(has_req(&s.telemetry.metrics(&s, &ctx, app, metric_in(2)).await.unwrap()));
-        assert!(!has_req(&s.telemetry.metrics(&s, &ctx, app, metric_in(10)).await.unwrap()));
+        assert!(has_req(
+            &s.telemetry
+                .metrics(&s, &ctx, app, metric_in(2))
+                .await
+                .unwrap()
+        ));
+        assert!(!has_req(
+            &s.telemetry
+                .metrics(&s, &ctx, app, metric_in(10))
+                .await
+                .unwrap()
+        ));
         assert!(s.telemetry.trace(&s, &ctx, app, fresh_tid).await.is_ok());
         assert!(s.telemetry.trace(&s, &ctx, app, mid_tid).await.is_err());
     }

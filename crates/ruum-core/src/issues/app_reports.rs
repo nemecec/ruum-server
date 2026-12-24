@@ -244,13 +244,11 @@ pub async fn visit_records(
 ) -> Result<Vec<VisitRecord>> {
     let store = s.telemetry.store();
     let now = crate::now();
-    let plan = s.tenants.find(v.tenant_id).await?.plan;
-    let floor = crate::telemetry::retention::readable_from(plan, now);
     let base = TelemetryFilter {
         signal: Some(Signal::Logs),
         app: Some(v.app_id),
         environment: Some(environment(v.environment)),
-        from: Some((now - VISIT_WINDOW).max(floor)),
+        from: Some(now - VISIT_WINDOW),
         to: Some(now + Duration::minutes(5)),
         limit: Some(MAX_RECORDS),
         newest: true,
@@ -273,9 +271,8 @@ pub async fn visit_records(
                 .logs
                 .into_iter()
                 .filter(|l| {
-                    l.time >= floor
-                        && attr(&l.attributes, ATTR_USER).and_then(StoredValue::as_text)
-                            == Some(reporter.subject.as_str())
+                    attr(&l.attributes, ATTR_USER).and_then(StoredValue::as_text)
+                        == Some(reporter.subject.as_str())
                 }),
         );
     }
@@ -302,9 +299,8 @@ pub async fn visit_records(
                 .logs
                 .into_iter()
                 .filter(|l| {
-                    l.time >= floor
-                        && attr(&l.attributes, ATTR_SOURCE).and_then(StoredValue::as_text)
-                            != Some("browser")
+                    attr(&l.attributes, ATTR_SOURCE).and_then(StoredValue::as_text)
+                        != Some("browser")
                 }),
         );
     }

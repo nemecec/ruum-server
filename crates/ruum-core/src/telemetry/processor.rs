@@ -33,19 +33,30 @@ use std::time::{Duration, Instant};
 /// values and the workload token) of the running instances of an identity.
 pub type SecretLookup = Arc<dyn Fn(&SourceIdentity) -> Vec<SecretValue> + Send + Sync>;
 
-/// The most apps whose compiled backend [`secrets::SecretMatcher`] are cached at once
-/// (backlog T-178).
-const MATCHER_CACHE_APPS: usize = 1024;
+/// How long a built matcher is kept ([`WorkloadSecretSource`]): a timer drops it after it, also
+/// when the app is gone and no batch comes. Provisional.
+pub const MATCHER_TTL: Duration = Duration::from_secs(60);
+/// The most apps with a kept matcher, and the most memory of them all; past one of the two they
+/// are dropped and built again. Provisional.
+pub const MATCHER_APPS: usize = 1024;
+pub const MATCHER_BYTES: usize = 64 * 1024 * 1024;
 
-type MatcherCache = HashMap<(TenantId, NodeId), ([u8; 32], Arc<secrets::SecretMatcher>)>;
+struct KeptMatcher {
+    /// Of the values, so that no list of values is kept next to the matcher.
+    digest: [u8; 32],
+    built_at: Instant,
+    matcher: Arc<secrets::SecretMatcher>,
+}
+
+type MatcherCache = Arc<std::sync::Mutex<HashMap<(TenantId, NodeId), KeptMatcher>>>;
 
 /// [`SecretSource`] over the values that the driver holds for the running workloads. The values
-/// stay in memory; the type has no `Debug` and logs nothing. Caches the compiled Aho-Corasick
-/// [`secrets::SecretMatcher`] per `(tenant, app)` keyed by a BLAKE3 digest of the sorted secret
-/// values (backlog T-178).
+/// stay in memory; the type has no `Debug` and logs nothing. The matcher of an app is built once
+/// for each set of values (backlog T-178): a batch reads the current values, so a new value is
+/// hidden at once, and the kept matcher goes with the values, or after [`MATCHER_TTL`].
 pub struct WorkloadSecretSource {
     lookup: SecretLookup,
-    cache: std::sync::Mutex<MatcherCache>,
+    cache: MatcherCache,
     #[cfg(test)]
     builds: std::sync::atomic::AtomicUsize,
 }
@@ -54,7 +65,7 @@ impl WorkloadSecretSource {
     pub fn new(lookup: SecretLookup) -> Self {
         WorkloadSecretSource {
             lookup,
-            cache: std::sync::Mutex::default(),
+            cache: MatcherCache::default(),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -93,15 +104,17 @@ impl SecretSource for WorkloadSecretSource {
 
     async fn matcher(&self, identity: &SourceIdentity) -> Result<Arc<secrets::SecretMatcher>> {
         let values = (self.lookup)(identity);
-        let digest = secrets_digest(&values);
         let key = (identity.tenant, identity.app);
+        if values.is_empty() {
+            kept(&self.cache).remove(&key);
+            return Ok(Arc::default());
+        }
+        let digest = secrets_digest(&values);
+        if let Some(k) = kept(&self.cache).get(&key)
+            && k.digest == digest
+            && k.built_at.elapsed() < MATCHER_TTL
         {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_digest, matcher)) = cache.get(&key)
-                && *cached_digest == digest
-            {
-                return Ok(matcher.clone());
-            }
+            return Ok(k.matcher.clone());
         }
         #[cfg(test)]
         self.builds
@@ -109,13 +122,41 @@ impl SecretSource for WorkloadSecretSource {
         let matcher = Arc::new(secrets::SecretMatcher::new(
             values.iter().map(|s| s.expose()),
         ));
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.contains_key(&key) && cache.len() >= MATCHER_CACHE_APPS {
-            cache.clear();
+        let new_bytes = matcher.heap_bytes();
+        {
+            let mut cache = kept(&self.cache);
+            cache.retain(|k, e| *k != key && e.built_at.elapsed() < MATCHER_TTL);
+            let held: usize = cache.values().map(|e| e.matcher.heap_bytes()).sum();
+            if cache.len() >= MATCHER_APPS || held + new_bytes > MATCHER_BYTES {
+                cache.clear();
+            }
+            if new_bytes > MATCHER_BYTES {
+                return Ok(matcher);
+            }
+            cache.insert(
+                key,
+                KeptMatcher {
+                    digest,
+                    built_at: Instant::now(),
+                    matcher: matcher.clone(),
+                },
+            );
         }
-        cache.insert(key, (digest, matcher.clone()));
+        let cache = Arc::downgrade(&self.cache);
+        tokio::spawn(async move {
+            tokio::time::sleep(MATCHER_TTL).await;
+            if let Some(cache) = cache.upgrade() {
+                kept(&cache).retain(|_, e| e.built_at.elapsed() < MATCHER_TTL);
+            }
+        });
         Ok(matcher)
     }
+}
+
+fn kept(
+    cache: &std::sync::Mutex<HashMap<(TenantId, NodeId), KeptMatcher>>,
+) -> std::sync::MutexGuard<'_, HashMap<(TenantId, NodeId), KeptMatcher>> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---------------------------------------------------------------------------- budget

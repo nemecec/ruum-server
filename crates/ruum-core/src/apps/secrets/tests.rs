@@ -1078,7 +1078,7 @@ async fn a_purge_deletes_the_secrets() {
     )
     .await
     .unwrap();
-    let hook = SecretPurge(w.s.apps.secrets().unwrap().store.clone());
+    let hook = SecretPurge(w.s.apps.secrets().unwrap());
     use crate::apps::provider::PurgeHook;
     hook.app_purged(w.team.id, app).await.unwrap();
     let s = w.s.apps.secrets().unwrap();
@@ -2344,95 +2344,94 @@ async fn a_start_never_goes_without_a_generated_value() {
     assert_eq!(code(&e), (409, Some("secret_changed".into())));
 }
 
-/// Backlog T-177 / T-178: a new secret value is hidden at once (both via in-process eviction and
-/// via `secrets_revision` key across replicas), while unchanged revisions reuse the same compiled
-/// `SecretMatcher`.
+/// The opened values of an app and their browser matcher, as the gateway route takes them.
+async fn redaction(w: &World, app: NodeId) -> (Arc<Vec<SecretValue>>, Arc<SecretMatcher>) {
+    let apps = &w.s.apps;
+    let values = apps
+        .secret_values_for_redaction(w.team.id, app)
+        .await
+        .unwrap();
+    let matcher = apps.browser_secret_matcher(w.team.id, app, &values);
+    (values, matcher)
+}
+
+/// Backlog T-177 and T-178: a new value is hidden from the next batch on, whichever server took
+/// it; without a change the values and the matcher are kept; both go with the secret and with the
+/// app.
 #[tokio::test]
 async fn a_new_secret_is_hidden_at_once_inside_the_cache_window() {
     let w = world().await;
     let app = w.app("FreshSecret").await;
-    // Warm the cache at revision 0.
-    let (v0, m0) = w
-        .s
-        .apps
-        .secret_redaction_for_browser(w.team.id, app)
-        .await
-        .unwrap();
-    assert!(v0.is_empty());
-    let (_, m0_again) = w
-        .s
-        .apps
-        .secret_redaction_for_browser(w.team.id, app)
-        .await
-        .unwrap();
-    assert!(
-        Arc::ptr_eq(&m0, &m0_again),
-        "unchanged revision must reuse the compiled SecretMatcher (T-178)"
-    );
-
-    // Set a new secret: it must be hidden immediately inside REDACTION_CACHE_TTL.
-    let first = "fresh-secret-value-alpha-1234";
-    w.s.apps
-        .set_app_secret(
-            &w.o(),
-            app,
-            "API_KEY",
-            SetSecretInput {
-                value: Some(SecretValue::new(first)),
-                preview: None,
-            },
-        )
-        .await
-        .unwrap();
-    let (v1, m1) = w
-        .s
-        .apps
-        .secret_redaction_for_browser(w.team.id, app)
-        .await
-        .unwrap();
-    assert!(v1.iter().any(|s| s.expose() == first));
-    assert!(
-        m1.contains(first),
-        "new secret must be hidden at once after setAppSecret"
-    );
-
-    // Simulate a write on another replica (direct store write that bumps secrets_revision without
-    // calling in-process eviction): the revision-keyed cache must still miss at once.
-    let second = "other-replica-secret-beta-5678";
     let secrets = w.s.apps.secrets().unwrap();
+    let kept = || secrets.redaction().contains_key(&(w.team.id, app));
+    let (v0, m0) = redaction(&w, app).await;
+    assert!(v0.is_empty());
+    let (_, again) = redaction(&w, app).await;
+    assert!(Arc::ptr_eq(&m0, &again), "the matcher is built once");
+
+    let first = "fresh-secret-value-alpha-1234";
+    let set = SetSecretInput {
+        value: Some(SecretValue::new(first)),
+        preview: None,
+    };
+    w.s.apps
+        .set_app_secret(&w.o(), app, "API_KEY", set)
+        .await
+        .unwrap();
+    assert!(!kept(), "a write drops the kept values");
+    assert!(redaction(&w, app).await.1.contains(first));
+
+    // A write on another server: only the revision tells.
+    let second = "other-replica-secret-beta-5678";
     let sealer = secrets.sealer(w.team.id, app).await.unwrap();
-    let sealed = sealer.seal("SECOND_KEY", Environment::Live, 1, second).unwrap();
+    let sealed = sealer
+        .seal("SECOND_KEY", Environment::Live, 1, second)
+        .unwrap();
+    let change = Change::Value {
+        environment: Environment::Live,
+        sealed,
+        version: 1,
+        previous_until: None,
+        rotated: false,
+        next_rotation_at: None,
+    };
     secrets
         .store()
         .write(
             &w.o(),
             app,
-            Write::new(
-                Declared::entered("SECOND_KEY"),
-                Change::Value {
-                    environment: Environment::Live,
-                    sealed,
-                    version: 1,
-                    previous_until: None,
-                    rotated: false,
-                    next_rotation_at: None,
-                },
-                None,
-            ),
+            Write::new(Declared::entered("SECOND_KEY"), change, None),
         )
         .await
         .unwrap();
-    let (v2, m2) = w
-        .s
-        .apps
-        .secret_redaction_for_browser(w.team.id, app)
+    assert!(kept());
+    let (_, m2) = redaction(&w, app).await;
+    assert!(m2.contains(first) && m2.contains(second));
+
+    w.s.apps
+        .delete_app_secret(&w.o(), app, "API_KEY")
         .await
         .unwrap();
-    assert!(v2.iter().any(|s| s.expose() == second));
-    assert!(
-        m2.contains(second),
-        "secret written on another replica must be hidden at once via secrets_revision"
-    );
+    assert!(!kept(), "a deleted secret is not kept");
+    redaction(&w, app).await;
+    assert!(kept());
+    let purge = SecretPurge(secrets.clone());
+    crate::apps::provider::PurgeHook::app_purged(&purge, w.team.id, app)
+        .await
+        .unwrap();
+    assert!(!kept(), "a purged app's values are not kept");
+}
+
+/// The opened values end after their time without another batch.
+#[tokio::test]
+async fn opened_values_end_after_their_time_without_another_batch() {
+    let w = world().await;
+    let app = w.app("Quiet").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    redaction(&w, app).await;
+    assert_eq!(secrets.redaction().len(), 1);
+    tokio::time::sleep(REDACTION_CACHE_TTL + Duration::from_millis(500)).await;
+    assert!(secrets.redaction().is_empty());
 }
 
 /// A `SecretStore` wrapper that blocks `values()` for one slow app until released (T-177).
@@ -2499,7 +2498,7 @@ async fn one_slow_app_secret_load_does_not_block_other_tenants() {
     let apps = w.s.apps.clone();
     let slow_tenant = w.team.id;
     let slow_task = tokio::spawn(async move {
-        apps.secret_redaction_for_browser(slow_tenant, slow_app)
+        apps.secret_values_for_redaction(slow_tenant, slow_app)
             .await
             .unwrap()
     });
@@ -2509,12 +2508,12 @@ async fn one_slow_app_secret_load_does_not_block_other_tenants() {
     let fast = tokio::time::timeout(
         Duration::from_millis(500),
         w.s.apps
-            .secret_redaction_for_browser(other_tenant, other_app),
+            .secret_values_for_redaction(other_tenant, other_app),
     )
     .await
     .expect("another tenant's secret load must not wait on a slow app")
     .unwrap();
-    assert!(fast.0.is_empty());
+    assert!(fast.is_empty());
 
     release.notify_one();
     slow_task.await.unwrap();

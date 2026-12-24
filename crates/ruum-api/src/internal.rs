@@ -897,7 +897,7 @@ pub mod gateway {
         }
         // A slot of this process: the work of all browser batches together stays bounded
         // (independent review of G-2, finding 6). The gateway answers the visitor `503`.
-        let Some(_slot) = s.services.telemetry.browser_slot() else {
+        let Some(_slot) = s.services.telemetry.browser_slot(req.tenant_id) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         // 3. Check the deployment in the core's own store (fail closed on unknown/non-serving).
@@ -1005,13 +1005,13 @@ pub mod gateway {
                 trace_id: ev.trace_id,
             });
         }
-        // The app's secret values and compiled matcher (cached per revision, backlog T-177, T-178):
-        // an app's API may echo a secret into an error that the browser records; the pipeline
-        // redacts them (Kimi review of G-2, finding 1).
-        let (secrets, matcher) = match s
+        // The app's secret values: an app's API may echo one into an error that the browser
+        // records; the pipeline redacts them (Kimi review of G-2, finding 1). The matcher is
+        // built only once the batch has its share of the memory.
+        let secrets = match s
             .services
             .apps
-            .secret_redaction_for_browser(req.tenant_id, req.app_id)
+            .secret_values_for_redaction(req.tenant_id, req.app_id)
             .await
         {
             Ok(v) => v,
@@ -1020,6 +1020,10 @@ pub mod gateway {
         let Some(_budget) = s.services.telemetry.browser_secret_budget(&secrets) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        let matcher = s
+            .services
+            .apps
+            .browser_secret_matcher(req.tenant_id, req.app_id, &secrets);
         match s
             .services
             .telemetry

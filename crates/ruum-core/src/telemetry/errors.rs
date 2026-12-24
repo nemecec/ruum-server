@@ -318,8 +318,9 @@ type Workers = std::sync::Mutex<HashMap<TenantId, (u64, mpsc::Sender<Message>)>>
 /// Queue space of one batch, reserved before its errors are routed (see [`Monitor::reserve`]).
 pub(super) struct Reserved(Vec<mpsc::OwnedPermit<Message>>);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Whether a batch may file under a group ([`Monitor::admit`]).
 enum Admit {
+    /// The lock is held, or the group is known and needs none.
     Held,
     TimedOut,
 }
@@ -643,22 +644,19 @@ impl Monitor {
                             publish: None,
                         })
                     } else {
-                        // Overflow parent: skip the admission lock when it already exists (T-202).
-                        let overflow_fp = crate::issues::errors::more_fp(received);
-                        let has_overflow = if parents.contains_key(&overflow_fp) {
-                            true
-                        } else if let Some(row) = services
-                            .issues
-                            .store()
-                            .error_group(id.tenant, id.app, &overflow_fp)
-                            .await?
+                        // The hour's overflow issue is a known group once it exists, and then
+                        // needs no admission lock (backlog T-202).
+                        let overflow = crate::issues::errors::more_fp(received);
+                        if !parents.contains_key(&overflow)
+                            && let Some(row) = services
+                                .issues
+                                .store()
+                                .error_group(id.tenant, id.app, &overflow)
+                                .await?
                         {
-                            parents.insert(overflow_fp, row);
-                            true
-                        } else {
-                            false
-                        };
-                        let admitted = if has_overflow {
+                            parents.insert(overflow.clone(), row);
+                        }
+                        let admitted = if parents.contains_key(&overflow) {
                             Admit::Held
                         } else {
                             self.admit(services, id, &mut guards, &mut admission_timed_out)
@@ -699,24 +697,6 @@ impl Monitor {
                     } else {
                         let admitted = if known.is_some() {
                             Admit::Held
-                        } else if created >= MAX_NEW_GROUPS_PER_BATCH {
-                            // Past the per-batch cap: routes to the overflow parent, so skip the
-                            // admission lock when that parent already exists (backlog T-202).
-                            let overflow_fp = crate::issues::errors::more_fp(received);
-                            if parents.contains_key(&overflow_fp) {
-                                Admit::Held
-                            } else if let Some(row) = services
-                                .issues
-                                .store()
-                                .error_group(id.tenant, id.app, &overflow_fp)
-                                .await?
-                            {
-                                parents.insert(overflow_fp, row);
-                                Admit::Held
-                            } else {
-                                self.admit(services, id, &mut guards, &mut admission_timed_out)
-                                    .await?
-                            }
                         } else {
                             self.admit(services, id, &mut guards, &mut admission_timed_out)
                                 .await?
@@ -803,9 +783,11 @@ impl Monitor {
         Ok(rows)
     }
 
-    /// Takes the app's admission lock for the rest of the batch, once. On an admission timeout
-    /// (`503 unavailable`), returns [`Admit::TimedOut`] instead of failing the ingest so the
-    /// batch's unrouted records are stored like `ruum.issue.unmapped` (backlog T-202).
+    /// Takes the app's admission lock for the rest of the batch, once. When it is not free in time
+    /// the ingest goes on (backlog T-202): the records without a group are stored with
+    /// [`UNMAPPED`] and open no issue. The app's log shows them with their level and text
+    /// (`searchAppLogs`, the Logs page), they count for the budgets and are charged like every
+    /// record, and the next batch with the same error files the issue.
     async fn admit(
         &self,
         services: &crate::Services,
@@ -1141,21 +1123,11 @@ async fn count_worker(
 /// projected field by field, so private record locators and envelopes cannot enter it.
 pub struct EventReader {
     store: Arc<dyn TelemetryStore>,
-    tenants: Option<Arc<dyn crate::tenants::TenantStore>>,
 }
 
 impl EventReader {
     pub fn new(store: Arc<dyn TelemetryStore>) -> Self {
-        Self {
-            store,
-            tenants: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_tenants(mut self, tenants: Arc<dyn crate::tenants::TenantStore>) -> Self {
-        self.tenants = Some(tenants);
-        self
+        Self { store }
     }
 }
 
@@ -1177,13 +1149,9 @@ impl crate::issues::events::IssueEvents for EventReader {
         fp: &str,
         page: crate::paging::PageRequest,
     ) -> Result<crate::paging::Page<Value>> {
-        let clock = crate::now();
-        let now = clock + time::Duration::minutes(1);
-        let mut since = now - query::DEFAULT_LOG_WINDOW;
-        if let Some(tenants) = &self.tenants {
-            let plan = tenants.find(tenant).await?.plan;
-            since = since.max(retention::readable_from(plan, clock));
-        }
+        let now = crate::now() + time::Duration::minutes(1);
+        // Never past the days of a plan ([`retention`]).
+        let since = now - query::DEFAULT_LOG_WINDOW;
         let invalid =
             || crate::Error::api(crate::ErrorCode::BadRequest, "invalid issue events cursor");
         let (to, skip) = match page.cursor.as_ref() {
@@ -1225,7 +1193,6 @@ impl crate::issues::events::IssueEvents for EventReader {
             if r.source.tenant != tenant
                 || r.source.app != app
                 || r.source.environment != Environment::Live
-                || r.time < since
                 || text(r, key) != Some(fp)
                 || text(r, EVENT)
                     .and_then(|v| Uuid::parse_str(v).ok())

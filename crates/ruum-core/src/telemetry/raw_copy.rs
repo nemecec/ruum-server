@@ -260,10 +260,7 @@ impl RawCopies {
     }
 
     /// Tenant lookup for plan-based retention checks on raw-copy reads (backlog T-323, T-512).
-    pub(super) fn with_tenants(
-        mut self,
-        tenants: Arc<dyn crate::tenants::TenantStore>,
-    ) -> Self {
+    pub(super) fn with_tenants(mut self, tenants: Arc<dyn crate::tenants::TenantStore>) -> Self {
         self.tenants = Some(tenants);
         self
     }

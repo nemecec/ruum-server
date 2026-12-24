@@ -1627,9 +1627,8 @@ async fn workload_secret_source_caches_compiled_matcher_until_secrets_change() {
         "backend-secret-one-1234",
     )]));
     let view = current.clone();
-    let source = processor::WorkloadSecretSource::new(Arc::new(move |_| {
-        view.lock().unwrap().clone()
-    }));
+    let source =
+        processor::WorkloadSecretSource::new(Arc::new(move |_| view.lock().unwrap().clone()));
     let id = identity();
     let m1 = source.matcher(&id).await.unwrap();
     let m2 = source.matcher(&id).await.unwrap();

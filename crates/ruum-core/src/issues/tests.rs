@@ -3325,32 +3325,59 @@ mod monitoring {
             .await
             .expect("admission timeout must not fail the ingest with 503");
 
-        let stored = w
-            .s
-            .telemetry
-            .store()
-            .read(id.tenant, &t::TelemetryFilter::app(id.app))
-            .await
-            .unwrap();
+        let stored =
+            w.s.telemetry
+                .store()
+                .read(id.tenant, &t::TelemetryFilter::app(id.app))
+                .await
+                .unwrap();
         assert_eq!(stored.logs.len(), 3, "all logs must be stored");
         let unmapped_count = stored
             .logs
             .iter()
             .filter(|l| {
-                l.attributes.iter().any(|a| {
-                    a.key == "ruum.issue.unmapped" && a.value.as_text() == Some("true")
-                })
+                l.attributes
+                    .iter()
+                    .any(|a| a.key == "ruum.issue.unmapped" && a.value.as_text() == Some("true"))
             })
             .count();
         assert_eq!(
             unmapped_count, 1,
             "the unrouted record must carry ruum.issue.unmapped = true"
         );
+        // The app's author still sees the error in the app's log, as an error with its text.
+        let ctx = w.m();
+        let page =
+            w.s.telemetry
+                .search_logs(
+                    &w.s,
+                    &ctx,
+                    id.app,
+                    t::query::LogQuery {
+                        level: Some(Severity::Error),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        assert_eq!(page.items.len(), 3);
         // The known group still received its second occurrence without taking the lock.
         let rows = groups(&w, id.app).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 2);
+        // The next batch with the error files its issue: nothing is hidden for good.
         drop(held);
+        let mut again = exception("new-failure");
+        again.attributes = vec![
+            Attribute::new("exception.type", "NewError"),
+            Attribute::new("exception.stacktrace", "at boom (src/new_bug.ts:99:1)"),
+        ];
+        let batch = Batch {
+            logs: vec![again],
+            ..Default::default()
+        };
+        w.s.telemetry.ingest(&w.s, &id, batch).await.unwrap();
+        assert_eq!(groups(&w, id.app).await.len(), 2);
     }
 
     /// Backlog T-202: a batch refused during monitoring preparation is not charged to
@@ -3369,19 +3396,21 @@ mod monitoring {
         ));
         let id = source(&w).await;
         w.s.issues.store().set_test_fail_error_groups(true);
-        let res = w
-            .s
-            .telemetry
-            .ingest(
-                &w.s,
-                &id,
-                Batch {
-                    logs: vec![exception("refused")],
-                    ..Default::default()
-                },
-            )
-            .await;
-        assert!(res.is_err(), "monitoring store failure must refuse the batch");
+        let res =
+            w.s.telemetry
+                .ingest(
+                    &w.s,
+                    &id,
+                    Batch {
+                        logs: vec![exception("refused")],
+                        ..Default::default()
+                    },
+                )
+                .await;
+        assert!(
+            res.is_err(),
+            "monitoring store failure must refuse the batch"
+        );
         assert_eq!(
             usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes),
             0,
@@ -4852,14 +4881,13 @@ async fn report_sweep_skips_unchanged_holds_and_serializes_replicas() {
         .await
         .unwrap();
     raw.fail_holds(false);
-    let replica_lock = w
-        .s
-        .issues
-        .store()
-        .try_lock_report_sweep()
-        .await
-        .unwrap()
-        .expect("first replica acquires the lock");
+    let replica_lock =
+        w.s.issues
+            .store()
+            .try_lock_report_sweep()
+            .await
+            .unwrap()
+            .expect("first replica acquires the lock");
     let skipped = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
     assert_eq!(skipped, ReportSweep::default());
     assert!(raw.hold_until(w.team.id, issue.node.id).is_some());

@@ -2,6 +2,7 @@
 //! Ruum tenant), the class source and the secret source. For unit tests and the privacy suite.
 
 use super::*;
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 /// The records of one storage tenant.
@@ -54,6 +55,23 @@ fn fields_match(f: &TelemetryFilter, sets: &[&[StoredAttribute]]) -> bool {
                 .any(|a| a.key == eq.key && a.value.match_text().as_deref() == Some(&eq.value))
         })
     })
+}
+
+fn old_records(
+    metrics: &[StoredMetric],
+    spans: &[StoredSpan],
+    before: OffsetDateTime,
+) -> OldRecords {
+    let traces: HashSet<&str> = spans
+        .iter()
+        .filter(|s| s.start < before)
+        .map(|s| s.trace_id.as_str())
+        .collect();
+    OldRecords {
+        metrics: metrics.iter().filter(|m| m.time < before).count() as u64,
+        traces: traces.len() as u64,
+        counted_from: None,
+    }
 }
 
 #[async_trait]
@@ -145,42 +163,31 @@ impl TelemetryStore for MemoryTelemetryStore {
         Ok(())
     }
 
-    async fn count_expired(
+    async fn count_old_metrics_and_traces(
         &self,
         tenant: TenantId,
         before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
+    ) -> Result<OldRecords> {
         let tenants = self.tenants.lock().expect("telemetry store lock");
-        let Some(st) = tenants.get(&tenant) else {
-            return Ok(RetentionCounts::default());
-        };
-        Ok(RetentionCounts {
-            logs: st.logs.iter().filter(|r| r.time < before).count() as u64,
-            metrics: st.metrics.iter().filter(|r| r.time < before).count() as u64,
-            spans: st.spans.iter().filter(|r| r.start < before).count() as u64,
-        })
+        Ok(tenants
+            .get(&tenant)
+            .map(|st| old_records(&st.metrics, &st.spans, before))
+            .unwrap_or_default())
     }
 
-    async fn expire_telemetry(
+    async fn expire_metrics_and_traces(
         &self,
         tenant: TenantId,
         before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
+    ) -> Result<Option<OldRecords>> {
         let mut tenants = self.tenants.lock().expect("telemetry store lock");
         let Some(st) = tenants.get_mut(&tenant) else {
-            return Ok(RetentionCounts::default());
+            return Ok(Some(OldRecords::default()));
         };
-        let logs_before = st.logs.len();
-        let metrics_before = st.metrics.len();
-        let spans_before = st.spans.len();
-        st.logs.retain(|r| r.time >= before);
+        let found = old_records(&st.metrics, &st.spans, before);
         st.metrics.retain(|r| r.time >= before);
         st.spans.retain(|r| r.start >= before);
-        Ok(RetentionCounts {
-            logs: (logs_before - st.logs.len()) as u64,
-            metrics: (metrics_before - st.metrics.len()) as u64,
-            spans: (spans_before - st.spans.len()) as u64,
-        })
+        Ok(Some(found))
     }
 
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {

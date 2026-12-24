@@ -2267,6 +2267,62 @@ async fn loki_shows_no_expired_record() {
     assert_eq!(left(b.tenant).await, 2, "another tenant lost a record");
 }
 
+/// Backlog T-512: Mimir and Tempo count the old records of one tenant, and only those.
+#[tokio::test]
+#[ignore = "needs the telemetry stores: scripts/dev.sh up --apps (build server: RUUM_TELEMETRY_REQUIRE_STORES=1)"]
+async fn mimir_and_tempo_count_old_records() {
+    let Some(store) = real_store() else { return };
+    let f = RealFixture::new(store.clone());
+    let now = crate::now();
+    let id = identity(Environment::Live);
+    for (minutes, n) in [(4, 1), (3, 2), (0, 3)] {
+        let time = now - time::Duration::minutes(minutes);
+        let batch = Batch {
+            metrics: vec![MetricPoint {
+                time,
+                name: "http.server.requests".into(),
+                kind: MetricKind::Counter,
+                value: 1.0,
+                labels: Vec::new(),
+            }],
+            spans: vec![Span {
+                trace_id: format!("{:032x}", Uuid::now_v7().as_u128()),
+                span_id: format!("{n:016x}"),
+                parent_span_id: None,
+                name: "GET /".into(),
+                kind: SpanKind::Server,
+                start: time,
+                end: time + time::Duration::milliseconds(5),
+                status: StatusCode::Ok,
+                status_message: None,
+                attributes: Vec::new(),
+                events: Vec::new(),
+                links: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        f.ingest.ingest(&id, batch).await.unwrap();
+    }
+    let before = now - time::Duration::minutes(1);
+    let mut found = OldRecords::default();
+    for _ in 0..120 {
+        found = store
+            .count_old_metrics_and_traces(id.tenant, before)
+            .await
+            .unwrap();
+        if (found.metrics, found.traces) == (2, 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!((found.metrics, found.traces), (2, 2));
+    let none = store
+        .count_old_metrics_and_traces(TenantId::new(), before)
+        .await
+        .unwrap();
+    assert_eq!((none.metrics, none.traces), (0, 0));
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "requires PostgreSQL and the LGTM dev stack"]
 async fn postgres_raw_copy_on_real_stores(pool: sqlx::PgPool) {
@@ -2421,8 +2477,7 @@ async fn the_shipper_path_keeps_secrets_out_of_the_real_stores() {
 }
 
 /// Backlog T-323 / T-512: records older than the plan's days cannot be read from Loki, Mimir or
-/// Tempo even if the store still returns them, and dry-run retention (default) sends no delete
-/// request to Loki.
+/// Tempo even if the store still returns them. The sweep counts metrics and traces with two reads.
 #[tokio::test]
 async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
     use crate::actor::{Actor, Context};
@@ -2431,7 +2486,7 @@ async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
     use crate::identity::VerifiedLogin;
     use crate::nodes::OnConflict;
     use crate::telemetry::query::{LogQuery, METRIC_REQUESTS, MetricsQuery};
-    use crate::telemetry::retention::LogRetention;
+    use crate::telemetry::retention::{LogRetention, keeps_from};
     use crate::tenants::Plan;
 
     let mut s = crate::Services::in_memory();
@@ -2519,7 +2574,7 @@ async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
                         value: 3.0,
                         labels: Vec::new(),
                     }],
-                    spans: vec![SpanRecord {
+                    spans: vec![Span {
                         trace_id: tid.into(),
                         span_id: "00f067aa0ba902b7".into(),
                         parent_span_id: None,
@@ -2597,6 +2652,9 @@ async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
         seen.lock().unwrap().push(path.to_owned());
         if path.starts_with("/loki/api/v1/query_range") {
             (200, FakeBody::Full(loki_body.clone()))
+        } else if path.contains("count_over_time") {
+            let count = br#"{"data":{"result":[{"metric":{},"value":[1.5,"7"]}]}}"#;
+            (200, FakeBody::Full(count.to_vec()))
         } else if path.starts_with("/prometheus/api/v1/query") {
             (200, FakeBody::Full(mimir_body.clone()))
         } else if path.starts_with("/api/search") {
@@ -2707,21 +2765,27 @@ async fn records_older_than_plan_days_cannot_be_read_in_lgtm_stores() {
         "old Tempo trace must be hidden"
     );
 
-    // Dry-run retention (the default) counts without sending any DELETE request to Loki.
+    // The sweep deletes logs, and only counts metrics and traces: Mimir and Tempo cannot delete
+    // for one tenant, also when the setting asks for it.
     paths.lock().unwrap().clear();
-    let retention = LogRetention::new(store.clone());
-    let outcome = retention
-        .sweep_with_report(team.id, Plan::Free, now)
+    let retention = LogRetention::new(store.clone()).with_metrics_and_traces_delete(true);
+    let swept = retention
+        .sweep_metrics_and_traces(team.id, Plan::Free, now)
         .await
+        .unwrap()
         .unwrap();
-    assert!(outcome.ran && !outcome.deleted);
+    assert!(!swept.deleted);
+    assert_eq!((swept.found.metrics, swept.found.traces), (7, 2));
+    let from = keeps_from(Plan::Free, now) - crate::telemetry::lgtm::DEFAULT_LOOKBACK;
+    assert_eq!(swept.found.counted_from, Some(from));
+    assert_eq!(paths.lock().unwrap().len(), 2, "two reads and nothing else");
+    assert!(retention.sweep(team.id, Plan::Free, now).await.unwrap());
     assert!(
-        !paths
+        paths
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.starts_with("/loki/api/v1/delete")),
-        "dry run must not send Loki delete requests"
+            .any(|p| p.starts_with("/loki/api/v1/delete"))
     );
 }
 
@@ -2736,9 +2800,13 @@ async fn store_limit_skips_are_not_metered_and_mixed_writes_split_per_signal() {
     let fail_metrics = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = paths.clone();
     let fm = fail_metrics.clone();
+    let fail_logs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fl = fail_logs.clone();
     let (url, _) = fake_store(move |path| {
         seen.lock().unwrap().push(path.to_owned());
-        if path == "/v1/metrics" && fm.load(std::sync::atomic::Ordering::SeqCst) {
+        if path == "/v1/metrics" && fm.load(std::sync::atomic::Ordering::SeqCst)
+            || path == "/v1/logs" && fl.load(std::sync::atomic::Ordering::SeqCst)
+        {
             (500, FakeBody::Full(Vec::new()))
         } else {
             (200, FakeBody::Full(Vec::new()))
@@ -2775,7 +2843,10 @@ async fn store_limit_skips_are_not_metered_and_mixed_writes_split_per_signal() {
                     name: "http.server.requests".into(),
                     kind: MetricKind::Counter,
                     value: 1.0,
-                    labels: vec![Attribute::new("big", "a".repeat(lgtm::MAX_LABEL_VALUE + 64))],
+                    labels: vec![Attribute::new(
+                        "big",
+                        "a".repeat(lgtm::MAX_LABEL_VALUE + 64),
+                    )],
                 }],
                 ..Default::default()
             },
@@ -2798,34 +2869,51 @@ async fn store_limit_skips_are_not_metered_and_mixed_writes_split_per_signal() {
     // 2. A mixed batch where logs succeed and metrics fail returns partial success (no duplicate
     // log retry) and drops only the failed signal from the stored counts.
     fail_metrics.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mixed = || Batch {
+        logs: vec![LogRecord {
+            time: crate::now(),
+            severity: Severity::Info,
+            body: LogBody::Text("kept".into()),
+            attributes: Vec::new(),
+        }],
+        metrics: vec![MetricPoint {
+            time: crate::now(),
+            name: "http.server.requests".into(),
+            kind: MetricKind::Counter,
+            value: 1.0,
+            labels: Vec::new(),
+        }],
+        ..Default::default()
+    };
     let report = ingest
-        .ingest(
-            &id,
-            Batch {
-                logs: vec![LogRecord {
-                    time: crate::now(),
-                    severity: Severity::Info,
-                    body: LogBody::Text("kept".into()),
-                    attributes: Vec::new(),
-                }],
-                metrics: vec![MetricPoint {
-                    time: crate::now(),
-                    name: "http.server.requests".into(),
-                    kind: MetricKind::Counter,
-                    value: 1.0,
-                    labels: Vec::new(),
-                }],
-                ..Default::default()
-            },
-        )
+        .ingest(&id, mixed())
         .await
         .expect("partial write must not fail and trigger duplicate logs");
     assert_eq!(report.stored_logs, 1);
     assert_eq!(report.stored_metrics, 0);
     let posted = paths.lock().unwrap().clone();
-    assert_eq!(posted.iter().filter(|p| p.as_str() == "/v1/logs").count(), 1);
+    let posted_before = posted.clone();
     assert_eq!(
-        posted.iter().filter(|p| p.as_str() == "/v1/metrics").count(),
+        posted.iter().filter(|p| p.as_str() == "/v1/logs").count(),
+        1
+    );
+    // The bytes were charged before the store refused the metrics (`meter_and_write`).
+    let charged = usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes);
+    assert_eq!(charged, i64::try_from(report.bytes).unwrap());
+
+    // 3. When the first signal fails, the batch is refused and nothing is stored: the sender may
+    // send it again.
+    paths.lock().unwrap().clear();
+    fail_logs.store(true, std::sync::atomic::Ordering::SeqCst);
+    fail_metrics.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(ingest.ingest(&id, mixed()).await.is_err());
+    assert_eq!(*paths.lock().unwrap(), ["/v1/logs"]);
+    let posted = posted_before;
+    assert_eq!(
+        posted
+            .iter()
+            .filter(|p| p.as_str() == "/v1/metrics")
+            .count(),
         1
     );
 }

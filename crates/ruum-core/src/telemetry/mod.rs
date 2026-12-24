@@ -1009,18 +1009,16 @@ pub struct WriteSkipped {
     pub raw_copies_stripped: u64,
 }
 
-/// Counts of telemetry records older than a retention cutoff, per signal (backlog T-323, T-512).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct RetentionCounts {
-    pub logs: u64,
+/// The metrics and traces of a tenant that are past its plan's days (backlog T-512).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OldRecords {
+    /// Metric points.
     pub metrics: u64,
-    pub spans: u64,
-}
-
-impl RetentionCounts {
-    pub fn total(self) -> u64 {
-        self.logs + self.metrics + self.spans
-    }
+    /// Traces with a span of that age. A store may stop at its search limit.
+    pub traces: u64,
+    /// The start of the time that was counted; older records are not in the numbers. `None`: all
+    /// were counted.
+    pub counted_from: Option<OffsetDateTime>,
 }
 
 /// The telemetry store: one storage tenant per Ruum tenant.
@@ -1063,26 +1061,24 @@ pub trait TelemetryStore: Send + Sync {
     /// to delete them from its files; the day between two sweeps covers both.
     async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()>;
 
-    /// Counts records of `tenant` older than `before` without deleting any (dry run; backlog
-    /// T-323, T-512).
-    async fn count_expired(
+    /// Counts the metrics and traces of `tenant` older than `before` (backlog T-512). Changes
+    /// nothing.
+    async fn count_old_metrics_and_traces(
         &self,
         _tenant: TenantId,
         _before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
-        Ok(RetentionCounts::default())
+    ) -> Result<OldRecords> {
+        Ok(OldRecords::default())
     }
 
-    /// Deletes records of `tenant` older than `before` across all signals the store deletes
-    /// directly (logs, metrics, spans in memory; logs in Loki; Mimir and Tempo use per-tenant
-    /// override files). Returns the counts deleted when the store knows them.
-    async fn expire_telemetry(
+    /// Deletes the metrics and traces of `tenant` older than `before`. `None`: this store cannot
+    /// delete them for one tenant, and nothing changed (Mimir and Tempo, T-512).
+    async fn expire_metrics_and_traces(
         &self,
-        tenant: TenantId,
-        before: OffsetDateTime,
-    ) -> Result<RetentionCounts> {
-        self.expire_logs(tenant, before).await?;
-        Ok(RetentionCounts::default())
+        _tenant: TenantId,
+        _before: OffsetDateTime,
+    ) -> Result<Option<OldRecords>> {
+        Ok(None)
     }
 }
 
@@ -1291,12 +1287,18 @@ impl PipelineIngest {
         Ok((report, records))
     }
 
-    /// Meters and writes `out` to `self.store`. For single-signal batches (the OTLP endpoints
-    /// and single-signal browser batches), writes in one call. For multi-signal batches (e.g.
-    /// browser errors + Web Vitals), splits the write per signal so a failure in a later store
-    /// (such as Mimir) does not cause the sender to retry and duplicate already-stored logs
-    /// (backlog P-98). Reserves and prepares monitoring before metering so a refused batch is
-    /// never charged (backlog T-202), while metering still runs before storage.
+    /// Routes the errors of `out` to their issues, charges the batch and stores it.
+    ///
+    /// - **Routing before charging** (backlog T-202): a batch that is refused because its errors
+    ///   cannot be routed is not charged.
+    /// - **Charging before storing**: when metering fails, nothing is stored (no stored telemetry
+    ///   without usage). A store failure after it charges bytes that were not stored, for the whole
+    ///   batch or for one signal; that is the safe side for budgets and hard caps (design 21.5).
+    ///   The attributes that the routing adds are not charged.
+    /// - **One signal at a time** (backlog P-98): a failure of the first signal refuses the batch,
+    ///   and nothing is stored. After that, a signal that the store refuses is left out of the
+    ///   report's counts and the batch succeeds: a sender that sent it again would store the
+    ///   other signals twice.
     #[allow(clippy::too_many_arguments)]
     async fn meter_and_write(
         &self,
@@ -1308,150 +1310,89 @@ impl PipelineIngest {
         pseudonymizer: &HmacPseudonymizer,
         visitor: errors::Visitor<'_>,
     ) -> Result<()> {
-        let signal_count = usize::from(!out.logs.is_empty())
-            + usize::from(!out.metrics.is_empty())
-            + usize::from(!out.spans.is_empty());
-        if signal_count <= 1 {
-            let bytes = out.byte_size();
-            if let Some(s) = &self.services {
+        let bytes = out.byte_size();
+        let mut routed = match &self.services {
+            Some(s) => {
                 let monitor = &s.telemetry.monitor;
+                // Queue space first, so a busy queue leaves no issue write behind.
                 let reserved = monitor.reserve(s, identity, &out.logs).await?;
                 let counts = monitor
                     .prepare(s, identity, &mut out.logs, matcher, pseudonymizer, visitor)
                     .await?;
-                report.bytes = bytes as u64;
-                self.record_usage(identity, bytes).await?;
-                monitor
-                    .write(self.store.as_ref(), target, out, counts, reserved)
-                    .await?;
-            } else {
-                report.bytes = bytes as u64;
-                self.record_usage(identity, bytes).await?;
-                self.store.write(target, out).await?;
+                Some((monitor, counts, reserved))
             }
-            return Ok(());
-        }
-
-        // Mixed-signal batch: prepare logs (if any) before metering anything, then write each
-        // non-empty signal independently. If at least one signal succeeds and another fails,
-        // subtract the failed signal from the report rather than failing the whole batch and
-        // causing the sender to duplicate already-stored signals (backlog P-98).
-        let logs = std::mem::take(&mut out.logs);
-        let metrics = std::mem::take(&mut out.metrics);
-        let spans = std::mem::take(&mut out.spans);
-        let mut succeeded = 0usize;
-        let mut first_err: Option<crate::Error> = None;
-
-        if !logs.is_empty() {
-            let mut logs_batch = ClassifiedBatch {
-                logs,
-                metrics: Vec::new(),
-                spans: Vec::new(),
-            };
-            let bytes = logs_batch.byte_size();
-            let log_count = logs_batch.logs.len() as u64;
-            let write_res = if let Some(s) = &self.services {
-                let monitor = &s.telemetry.monitor;
-                let reserved = monitor.reserve(s, identity, &logs_batch.logs).await?;
-                let counts = monitor
-                    .prepare(
-                        s,
-                        identity,
-                        &mut logs_batch.logs,
-                        matcher,
-                        pseudonymizer,
-                        visitor,
-                    )
-                    .await?;
-                self.record_usage(identity, bytes).await?;
-                monitor
-                    .write(self.store.as_ref(), target, logs_batch, counts, reserved)
-                    .await
-            } else {
-                self.record_usage(identity, bytes).await?;
-                self.store.write(target, logs_batch).await
-            };
-            match write_res {
-                Ok(()) => {
-                    report.bytes += bytes as u64;
-                    succeeded += 1;
-                }
-                Err(e) => {
-                    report.stored_logs = report.stored_logs.saturating_sub(log_count);
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if !metrics.is_empty() {
-            let metrics_batch = ClassifiedBatch {
-                logs: Vec::new(),
-                metrics,
-                spans: Vec::new(),
-            };
-            let bytes = metrics_batch.byte_size();
-            let metric_count = metrics_batch.metrics.len() as u64;
-            self.record_usage(identity, bytes).await?;
-            match self.store.write(target, metrics_batch).await {
-                Ok(()) => {
-                    report.bytes += bytes as u64;
-                    succeeded += 1;
-                }
-                Err(e) => {
-                    report.stored_metrics = report.stored_metrics.saturating_sub(metric_count);
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if !spans.is_empty() {
-            let spans_batch = ClassifiedBatch {
-                logs: Vec::new(),
-                metrics: Vec::new(),
-                spans,
-            };
-            let bytes = spans_batch.byte_size();
-            let span_count = spans_batch.spans.len() as u64;
-            self.record_usage(identity, bytes).await?;
-            match self.store.write(target, spans_batch).await {
-                Ok(()) => {
-                    report.bytes += bytes as u64;
-                    succeeded += 1;
-                }
-                Err(e) => {
-                    report.stored_spans = report.stored_spans.saturating_sub(span_count);
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            if succeeded == 0 {
-                return Err(err);
-            }
-            tracing::warn!(
-                tenant = %identity.tenant,
-                app = %identity.app,
-                succeeded_signals = succeeded,
-                error = %err,
-                "telemetry store: partial multi-signal write; failed signal was dropped to avoid duplicating stored signals"
-            );
-        }
-        Ok(())
-    }
-
-    async fn record_usage(&self, identity: &SourceIdentity, bytes: usize) -> Result<()> {
+            None => None,
+        };
         self.usage
             .record(UsageEvent {
                 tenant: identity.tenant,
                 app: identity.app,
                 deployment: None,
+                // Charged to the app, never a visitor (decision 0006-18, card G-2).
                 charged: Charged::App,
                 meter: Meter::TelemetryBytes,
                 quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
                 at: crate::now(),
             })
-            .await
+            .await?;
+        report.bytes = bytes as u64;
+
+        let ClassifiedBatch {
+            logs,
+            metrics,
+            spans,
+        } = out;
+        let mut stored_one = false;
+        if !logs.is_empty() {
+            let part = ClassifiedBatch {
+                logs,
+                ..Default::default()
+            };
+            match routed.take() {
+                Some((monitor, counts, reserved)) => {
+                    monitor
+                        .write(self.store.as_ref(), target, part, counts, reserved)
+                        .await?;
+                }
+                None => self.store.write(target, part).await?,
+            }
+            stored_one = true;
+        }
+        for (part, stored) in [
+            (
+                ClassifiedBatch {
+                    metrics,
+                    ..Default::default()
+                },
+                &mut report.stored_metrics,
+            ),
+            (
+                ClassifiedBatch {
+                    spans,
+                    ..Default::default()
+                },
+                &mut report.stored_spans,
+            ),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            match self.store.write(target, part).await {
+                Ok(()) => stored_one = true,
+                Err(e) if !stored_one => return Err(e),
+                Err(e) => {
+                    tracing::warn!(tenant = %identity.tenant, app = %identity.app, error = %e,
+                        records = *stored,
+                        "a signal of a stored batch could not be stored; its records are lost");
+                    *stored = 0;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
+/// Takes the records that the store would refuse for their size out of the report's counts.
 fn apply_store_skipped(report: &mut IngestReport, skipped: WriteSkipped) {
     if skipped.logs > 0 {
         report.stored_logs = report.stored_logs.saturating_sub(skipped.logs);

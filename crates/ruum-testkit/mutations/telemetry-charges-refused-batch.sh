@@ -1,7 +1,7 @@
-# Metering runs before monitoring reserve/prepare, so a refused batch is charged
-# (card TELE-KEEP, backlog T-202). Security/billing rule: a refused batch is not charged.
-DESCRIPTION="refused telemetry batch is charged before routing"
+# A batch is charged before its errors are routed (card TELE-KEEP, T-202).
+# Rule: a batch that is refused there is not charged.
+DESCRIPTION="a refused telemetry batch is charged"
 FILE="crates/ruum-core/src/telemetry/mod.rs"
-PERL='s/                let reserved = monitor\.reserve\(s, identity, &out\.logs\)\.await\?;\n                let counts = monitor\n                    \.prepare\(s, identity, &mut out\.logs, matcher, pseudonymizer, visitor\)\n                    \.await\?;\n                report\.bytes = bytes as u64;\n                self\.record_usage\(identity, bytes\)\.await\?;/                report.bytes = bytes as u64;\n                self.record_usage(identity, bytes).await?;\n                let reserved = monitor.reserve(s, identity, \&out.logs).await?;\n                let counts = monitor\n                    .prepare(s, identity, \&mut out.logs, matcher, pseudonymizer, visitor)\n                    .await?;/'
-TESTS="-p ruum-core --lib issues::tests::monitoring::a_refused_batch_is_not_charged -- --exact"
+PERL='s/        let mut routed = match &self\.services \{/        self.usage.record(UsageEvent { tenant: identity.tenant, app: identity.app, deployment: None, charged: Charged::App, meter: Meter::TelemetryBytes, quantity: 1, at: crate::now() }).await?;\n        let mut routed = match \&self.services {/'
+TESTS="-p ruum-core --lib issues::tests::monitoring::a_refused_batch_is_not_charged"
 PLACEHOLDER=0

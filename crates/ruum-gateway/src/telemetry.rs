@@ -692,39 +692,6 @@ fn has_query_or_fragment(token: &str) -> bool {
     token.find(['?', '#']).is_some_and(|i| i + 1 < token.len())
 }
 
-/// Replaces the value of every `Cookie:` or `Set-Cookie:` header (and `cookie=` assignment) in
-/// `raw` with `[redacted-cookie]`, to the end of its line: whatever the cookie names are
-/// (independent review of G-2, finding 3). Linear in the input.
-fn redact_cookie_headers(raw: &str) -> String {
-    // ASCII lower case keeps every byte position.
-    let lower = raw.to_ascii_lowercase();
-    let b = lower.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut pos = 0;
-    let mut search = 0;
-    while let Some(off) = lower[search..].find("cookie") {
-        let at = search + off;
-        let mut k = at + "cookie".len();
-        if k < b.len() && b[k] == b's' {
-            k += 1;
-        }
-        while k < b.len() && matches!(b[k], b'"' | b'\'' | b' ' | b'\t') {
-            k += 1;
-        }
-        if k < b.len() && matches!(b[k], b':' | b'=') {
-            let end = lower[k..].find(['\n', '\r']).map_or(b.len(), |e| k + e);
-            out.push_str(&raw[pos..=k]);
-            out.push_str(" [redacted-cookie]");
-            pos = end;
-            search = end;
-        } else {
-            search = at + "cookie".len();
-        }
-    }
-    out.push_str(&raw[pos..]);
-    out
-}
-
 fn is_token_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')
 }
@@ -733,7 +700,7 @@ fn is_token_sep(c: char) -> bool {
 /// from free text (messages, templates, stacks, and string fields). A result longer than
 /// `max_chars` is dropped as a whole ([`DROPPED_TOO_LONG`]). Linear in the input length.
 pub fn strip_text(raw: &str, max_chars: usize) -> String {
-    let raw = &redact_cookie_headers(raw);
+    let raw = &ruum_core::telemetry::scrub::redact_cookie_headers(raw);
     let mut out = String::with_capacity(raw.len());
     let mut start: Option<usize> = None;
     let push_token = |tok: &str, out: &mut String| {

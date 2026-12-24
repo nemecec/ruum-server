@@ -92,7 +92,15 @@ impl RawCopy for RawCopies {
         now: OffsetDateTime,
     ) -> Result<bool> {
         self.days
-            .hold_matches(r.tenant, r.app, &r.subject, r.visit, until, r.generation, now)
+            .hold_matches(
+                r.tenant,
+                r.app,
+                &r.subject,
+                r.visit,
+                until,
+                r.generation,
+                now,
+            )
             .await
     }
 
