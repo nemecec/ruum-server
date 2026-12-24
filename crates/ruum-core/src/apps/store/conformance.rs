@@ -8409,24 +8409,25 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        // The third and the fourth release come from a server whose clock is two hours behind.
+        // Microseconds. The third release comes from a server whose clock is two hours behind, and the
+        // fourth is so close to the second that the third needs its place.
+        let written = [0, 1_000_000, -7_200_000_000, 1_000_001, 5_000_000];
+        let start = time::macros::datetime!(2026-12-01 10:00 UTC);
+        let at = |us: i64| start + time::Duration::microseconds(us);
         let mut releases = Vec::new();
-        for behind in [0, 0, 120, 120, 0] {
+        for us in written {
             let d = deployment(n, Environment::Live, DeploymentState::Live);
             let id = s.insert_deployment(&c, d).await.unwrap().id;
             releases.push(id);
             let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
                 .await
                 .unwrap();
-            sqlx::query(
-                "update app_deployments set created_at = created_at - make_interval(mins => $2) \
-                 where id = $1",
-            )
-            .bind(id)
-            .bind(behind)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+            sqlx::query("update app_deployments set created_at = $2 where id = $1")
+                .bind(id)
+                .bind(at(us))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             let entry = crate::journal::NewEntry {
                 node_id: Some(n),
                 revision: None,
@@ -8446,8 +8447,7 @@ pub(crate) mod tests {
             }
             out
         };
-        let before = times().await;
-        assert!(before[2] < before[0]);
+        assert_eq!(times().await, written.map(at));
         let migration = include_str!("../../../../../migrations/0077_app_image_lifecycle.sql");
         let (_, rest) = migration
             .split_once("-- order of the old releases: begin")
@@ -8466,11 +8466,8 @@ pub(crate) mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(done.rows_affected(), 2);
-        let after = times().await;
-        assert!(after.is_sorted_by(|x, y| x < y), "{after:?}");
-        for i in [0, 1, 4] {
-            assert_eq!(after[i], before[i]);
-        }
+        let ordered = [0, 1_000_000, 1_000_001, 1_000_002, 5_000_000];
+        assert_eq!(times().await, ordered.map(at));
     }
 
     /// Card IMAGE-LIFE: the lease of a sweep belongs to the platform. A connection in the context of

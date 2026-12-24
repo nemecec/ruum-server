@@ -37,7 +37,7 @@
 --    the database, so that it holds for a server of the previous release too, whose rows are there
 --    when the deletion is turned on later. The releases of one app take turns (the app's row).
 --    The releases that are there already get the same order from the journal, which has one number
---    after the other: only a release whose time is not after the ones before it changes.
+--    after the other: only a release whose time is not after the one before it changes.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
@@ -107,17 +107,21 @@ with releases as (
     ) j on j.seq is not null
     where d.environment = 'live' and d.version_id is not null
 ), placed as (
-    select *, row_number() over app as place, max(created_at) over (
-        partition by tenant_id, app_node_id order by seq
-        rows between unbounded preceding and 1 preceding) as newest
+    select *, row_number() over (partition by tenant_id, app_node_id order by seq)
+        * interval '1 microsecond' as place
     from releases
-    window app as (partition by tenant_id, app_node_id order by seq)
+), ordered as (
+    -- Each release at its own time, or 1 microsecond after the (new) time of the one before it:
+    -- t(i) = max(created_at(i), t(i-1) + 1), which is the running maximum of created_at(k) - k, plus i.
+    select *, place + max(created_at - place) over (
+        partition by tenant_id, app_node_id order by seq
+        rows between unbounded preceding and current row) as went_live
+    from placed
 )
 update app_deployments d
-set created_at = p.newest + p.place * interval '1 microsecond',
-    published_at = p.newest + p.place * interval '1 microsecond'
-from placed p
-where d.tenant_id = p.tenant_id and d.id = p.id and p.created_at <= p.newest;
+set created_at = o.went_live, published_at = o.went_live
+from ordered o
+where d.tenant_id = o.tenant_id and d.id = o.id and o.went_live <> o.created_at;
 -- order of the old releases: end
 
 select set_config('ruum.system', '', true);
