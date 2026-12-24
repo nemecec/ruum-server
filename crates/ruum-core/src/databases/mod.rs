@@ -1727,6 +1727,8 @@ pub struct DatabaseDeps {
     pub nodes: Arc<dyn NodeStore>,
     pub authz: Arc<dyn Authz>,
     pub tenants: Arc<dyn TenantStore>,
+    /// For the live scope of an agent whose approved request runs (card A2W).
+    pub agents: Arc<dyn crate::agents::AgentStore>,
     pub store: Arc<dyn DatabaseStore>,
     pub typed: Arc<dyn TypedNodeStore>,
     pub provider: Arc<provider::DatabaseProvider>,
@@ -2287,6 +2289,7 @@ pub fn build(
     nodes: Arc<dyn NodeStore>,
     authz: Arc<dyn Authz>,
     tenants: Arc<dyn TenantStore>,
+    agents: Arc<dyn crate::agents::AgentStore>,
     parts: &DatabaseParts,
 ) -> Result<(
     Arc<crate::providers::ProviderRegistry>,
@@ -2326,6 +2329,7 @@ pub fn build(
         nodes,
         authz,
         tenants,
+        agents,
         store: parts.store.clone(),
         typed: parts.typed.clone(),
         provider,
@@ -2346,13 +2350,14 @@ pub fn build(
 }
 
 /// Builds the database provider, the provider registry and the service over the current
-/// stores of `services` (nodes, authz, tenants), and puts them into `services` with `parts`.
-/// Call it after the node and tenant stores are chosen.
+/// stores of `services` (nodes, authz, tenants, agents), and puts them into `services` with
+/// `parts`. Call it after these stores are chosen.
 pub fn install(services: &mut crate::Services, parts: DatabaseParts) -> Result<()> {
     let (registry, service) = build(
         services.nodes.clone(),
         services.authz.clone(),
         services.tenants.clone(),
+        services.agents.clone(),
         &parts,
     )?;
     services.database_engines = parts.engines;

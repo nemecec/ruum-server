@@ -22,9 +22,12 @@
 //! ([`DatabaseEngine::truncate_tables`]).
 
 use super::rules::{self, Refusal, RefusalCode};
-use super::{own_schema, refusal_error};
+use super::{AgentAccess, own_schema, refusal_error};
+use crate::actor::Context;
+use crate::authz::{self, Role};
 use crate::databases::access::approvals::ApprovalReason;
-use crate::error::{Error, Result};
+use crate::databases::{DatabaseRow, DatabaseService};
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use ruum_dbengine::{
     Catalog, CatalogTable, DatabaseEngine, DatabaseRef, EngineKind, PseudonymKey, RoleKind,
     RoleRef, StatementMode, StatementRequest, Value,
@@ -167,6 +170,42 @@ pub fn schema_fingerprint(engine: EngineKind, sql: &str, catalog: &Catalog) -> [
         h.update(f.as_bytes());
     }
     *h.finalize().as_bytes()
+}
+
+/// The access of an agent right before its approval is taken: the checks of the start of the call
+/// took place before a wait for the database (and, for a migration, before its restore point).
+/// The agent is read again, because `ctx.scope` is the scope at the start: it is still active,
+/// acts for the same user and has the same scope; then the role `needed` and the grants. An
+/// error leaves the approval unused.
+pub async fn access_now(
+    svc: &DatabaseService,
+    ctx: &Context,
+    row: &DatabaseRow,
+    needed: Role,
+    public_url: &str,
+) -> Result<AgentAccess> {
+    let d = svc.deps();
+    let id = crate::ids::AgentId(ctx.actor.actor.id.0);
+    let same = d.agents.peek(ctx.tenant, id).await?.is_some_and(|a| {
+        Some(a.owner_id) == ctx.actor.on_behalf_of && Some(a.scope.as_scope()) == ctx.scope
+    });
+    if !same {
+        return Err(access_changed());
+    }
+    authz::require(&*d.authz, &*d.nodes, ctx, row.node_id, needed).await?;
+    let write = StatementMode::Write;
+    super::agent_access(svc, ctx, row.node_id, Some(row), write, public_url).await
+}
+
+/// `409`: the agent's access is not what it was at the start of the call.
+pub fn access_changed() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the agent's access changed while the request waited; nothing ran",
+        )
+        .with_hint("send the request again"),
+    )
 }
 
 /// How many rows the statement would touch, for the dialog: `count(*)` of its tables through the

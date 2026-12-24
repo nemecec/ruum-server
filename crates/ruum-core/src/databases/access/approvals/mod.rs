@@ -45,7 +45,7 @@ pub use memory::MemoryApprovalStore;
 pub use postgres::PgApprovalStore;
 
 use super::super::{DatabaseRow, DatabaseService, in_trash, refuse_share_link};
-use super::grants::{GrantKind, NewGrant};
+use super::grants::{GrantKind, NewGrant, not_committed};
 use crate::actor::{Actor, Context};
 use crate::agents::AgentStore;
 use crate::authz::{self, Authz, Role};
@@ -1288,7 +1288,9 @@ impl DatabaseService {
         {
             Ok(w) => w,
             Err(e) => {
-                if let Some((row, mark)) = orphan_restore {
+                if let Some((row, mark)) = orphan_restore
+                    && not_committed(&e)
+                {
                     self.drop_orphaned_restore_point(&row, &mark).await;
                 }
                 return Err(e);
@@ -1534,7 +1536,6 @@ impl DatabaseService {
             subject: ApprovalSubject::Statement,
             statement_hash: statement_hash(&key, db.node_id, sql, params, schema),
         };
-        let at = crate::now();
         if let Some(a) = self
             .deps()
             .approvals
@@ -1542,13 +1543,13 @@ impl DatabaseService {
             .await?
         {
             // First, so another agent learns nothing about the approval or its approver.
-            check_take(&a, &take, at)?;
+            check_take(&a, &take, crate::now())?;
         }
         self.require_approver(ctx.tenant, db.node_id, approval_id)
             .await?;
         self.deps()
             .approvals
-            .take(ctx.tenant, db.node_id, approval_id, &take, at)
+            .take(ctx.tenant, db.node_id, approval_id, &take, crate::now())
             .await
     }
 

@@ -1763,6 +1763,17 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
     assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
     assert!(e.message.contains("the person who approved"), "{e:?}");
     assert_eq!(status(id).await, ApprovalStatus::Approved);
+    // Another agent learns nothing about it.
+    let other = agent(&q.w, q.w.bob, Role::Edit).await;
+    let req = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: crate::ids::AgentId(other.actor.actor.id.0),
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&bob, agents, q.db, req).await.unwrap();
+    let e = q.run_answer(&other, with(del, id)).await.unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::NotFound);
 
     // The grant of the agent ended.
     let id = ask(del).await;
@@ -1835,19 +1846,51 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
         };
         typed.report(q.w.team.id, &status).await.unwrap();
     };
+    let bots = crate::ids::AgentId(bot.actor.actor.id.0);
+    let rescope = async |max_role: Role, subtree: Option<NodeId>| {
+        let change = crate::agents::AgentUpdate {
+            scope: Some(crate::agents::AgentScope {
+                subtree,
+                max_role,
+                expires_at: None,
+                budget: crate::agents::Budget::default(),
+            }),
+            ..Default::default()
+        };
+        agents.update(&bob, bots, change).await.unwrap();
+    };
     let id = ask(del).await;
     approve(&bob, id).await;
-    report(ProviderState::Updating, 10).await;
-    let (e, ()) = tokio::join!(error(with(del, id)), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let page = PageRequest::default();
-        for g in db.list_grants(&bob, q.db, true, page).await.unwrap().items {
-            db.revoke_grant(&bob, q.db, g.id).await.unwrap();
-        }
-        report(ProviderState::Ready, 11).await;
-    });
-    assert_eq!(e.code, ErrorCode::WriteGrantRequired, "{e:?}");
-    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    // What ends while the statement waits, and the answer. The grant is the last one.
+    for (n, (what, code)) in [
+        ("role", ErrorCode::PermissionDenied),
+        ("scope", ErrorCode::Conflict),
+        ("grant", ErrorCode::WriteGrantRequired),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = n as i64 * 2;
+        report(ProviderState::Updating, 10 + n).await;
+        let (e, ()) = tokio::join!(error(with(del, id)), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match what {
+                "role" => role(Role::View).await,
+                "scope" => rescope(Role::View, None).await,
+                _ => {
+                    let page = PageRequest::default();
+                    for g in db.list_grants(&bob, q.db, true, page).await.unwrap().items {
+                        db.revoke_grant(&bob, q.db, g.id).await.unwrap();
+                    }
+                }
+            }
+            report(ProviderState::Ready, 11 + n).await;
+        });
+        assert_eq!(e.code, code, "{what}: {e:?}");
+        assert_eq!(status(id).await, ApprovalStatus::Approved, "{what}");
+        role(Role::Edit).await;
+        rescope(Role::Edit, None).await;
+    }
     give().await;
 
     // Nothing ran until here.

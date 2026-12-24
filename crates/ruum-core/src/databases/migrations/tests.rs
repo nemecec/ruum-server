@@ -2377,7 +2377,25 @@ async fn an_approved_migration_needs_the_right_of_its_approver() {
     });
     let e = e.unwrap_err().to_api();
     assert!(e.message.contains("the person who approved"), "{e:?}");
-    // The approval was not used: with the right back, the migration runs.
     bob_manages().await;
+    // The same for the grant of the agent.
+    let was = db.mark_updating(w.team.id, node, "test").await.unwrap();
+    let (e, ()) = tokio::join!(db.apply_migration(&ac, node, run.clone(), ""), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let page = PageRequest::default();
+        for g in db
+            .list_grants(&alice, node, true, page)
+            .await
+            .unwrap()
+            .items
+        {
+            db.revoke_grant(&alice, node, g.id).await.unwrap();
+        }
+        db.unmark(w.team.id, node, Some(was)).await;
+    });
+    let e = e.unwrap_err().to_api();
+    assert_eq!(e.code, ErrorCode::WriteGrantRequired, "{e:?}");
+    // The approval was not used: with the rights back, the migration runs.
+    give_write_live(&w, node, &agent).await;
     ran(db.apply_migration(&ac, node, run, "").await.unwrap());
 }

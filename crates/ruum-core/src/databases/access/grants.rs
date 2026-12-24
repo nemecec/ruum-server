@@ -1435,6 +1435,13 @@ fn validation(message: &str, hint: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::ValidationFailed, message).with_hint(hint))
 }
 
+/// Whether a failed store write surely wrote nothing: the store refused it (an API error). After
+/// another error, such as a lost connection, the commit may have happened, so the restore point of
+/// the grant stays.
+pub(crate) fn not_committed(e: &Error) -> bool {
+    matches!(e, Error::Api(p) if p.code != ErrorCode::Internal)
+}
+
 impl DatabaseService {
     /// `createDatabaseAccessGrant`. See the module docs for the rules and their order.
     /// `agents` is the agent store of the services (the agent's user and scope).
@@ -1519,7 +1526,9 @@ impl DatabaseService {
         let mut w = match d.grants.create(ctx, &*d.authz, new).await {
             Ok(w) => w,
             Err(e) => {
-                if let Some(mark) = cleanup_mark {
+                if let Some(mark) = cleanup_mark
+                    && not_committed(&e)
+                {
                     self.drop_orphaned_restore_point(&row, &mark).await;
                 }
                 return Err(e);
@@ -1531,6 +1540,7 @@ impl DatabaseService {
     }
 
     /// Best-effort cleanup of an engine restore point whose metadata write did not commit
+    /// ([`not_committed`])
     /// (backlog P-36: two racing approvals or a failed grant insert).
     pub(crate) async fn drop_orphaned_restore_point(
         &self,
@@ -2208,6 +2218,13 @@ mod tests {
             ProviderState::Ready
         );
         id
+    }
+
+    /// Backlog P-36: only a refusal of the store proves that no grant names the restore point.
+    #[test]
+    fn a_restore_point_stays_when_the_commit_may_have_happened() {
+        assert!(not_committed(&Error::permission_denied()));
+        assert!(!not_committed(&Error::Internal("connection lost".into())));
     }
 
     #[tokio::test]
