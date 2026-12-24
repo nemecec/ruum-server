@@ -12,14 +12,15 @@
 //!   valid in this replica within [`KNOWN_TTL`] goes on: so the visitors that share the address
 //!   with a flood keep their apps. The lookup itself still decides on each request.
 //! - **A burst waits.** Until the first answers are there, nothing is counted. So a source has a
-//!   few lookups in progress at once (its IPv6 `/48` no more than one address), the others wait for a turn, and look at the count again when
-//!   they get it. Valid values never wait for long: a lookup takes milliseconds.
+//!   few lookups in progress at once (its IPv6 `/48` no more than one address), the others wait
+//!   for a turn, and look at the count again when they get it. Valid values never wait for long: a lookup takes milliseconds.
 //! - **A source** is an IPv4 address or an IPv6 `/64`, and also the IPv6 `/48` with
 //!   [`NETWORK_FACTOR`] times the allowance ([`crate::reports::address`] says why). It is kept as
 //!   a hash with a key of this process, never as an address.
-//! - The calls of apps leave the platform through one address. So their tokens count per called
-//!   app, and a calling app that was valid there has a count of its own. Its name in the token is
-//!   not proven, so it is only another count, never a way past the limit.
+//! - **The tokens of calling apps have no count**, only few checks in progress at once for each
+//!   called app. The calls of all apps leave the platform through one address, and the gateway
+//!   cannot tell who made a bad token: with a count, one app could lock out another. The core
+//!   checks the signature before it asks any store, and has a rate for each caller that is proven.
 //! - **A lookup whose request ended early** counts as one more lookup: a client cannot ask and hang
 //!   up without end.
 //!
@@ -54,9 +55,6 @@ pub const UNKNOWN_SESSIONS: u32 = 120;
 pub const UNKNOWN_BEARERS: u32 = 600;
 /// Provisional: partner keys that are not valid, of one source per window.
 pub const UNKNOWN_PARTNER_KEYS: u32 = 60;
-/// Provisional: tokens of calling apps that are not valid, of one source for one called app per
-/// window.
-pub const UNKNOWN_APP_CALLS: u32 = 120;
 /// Provisional: all lookups of values that are not valid, as a multiple of the limits above.
 pub const REPEATS: u32 = 10;
 /// Provisional: the allowance of an IPv6 `/48`, as a multiple of a `/64`'s.
@@ -92,7 +90,6 @@ pub struct LookupLimitsConfig {
     pub sessions: u32,
     pub bearers: u32,
     pub partner_keys: u32,
-    pub app_calls: u32,
     pub database_at_once: usize,
     pub core_at_once: usize,
     pub wait: Duration,
@@ -108,7 +105,6 @@ impl Default for LookupLimitsConfig {
             sessions: UNKNOWN_SESSIONS,
             bearers: UNKNOWN_BEARERS,
             partner_keys: UNKNOWN_PARTNER_KEYS,
-            app_calls: UNKNOWN_APP_CALLS,
             database_at_once: DATABASE_LOOKUPS_AT_ONCE,
             core_at_once: CORE_LOOKUPS_AT_ONCE,
             wait: LOOKUP_WAIT,
@@ -119,13 +115,14 @@ impl Default for LookupLimitsConfig {
 }
 
 impl LookupLimitsConfig {
-    fn limit(&self, kind: Kind) -> u32 {
+    /// The limit of a kind; `None`: it has no count.
+    fn limit(&self, kind: Kind) -> Option<u32> {
         match kind {
-            Kind::Host => self.hosts,
-            Kind::Session => self.sessions,
-            Kind::Bearer => self.bearers,
-            Kind::PartnerKey => self.partner_keys,
-            Kind::AppCall => self.app_calls,
+            Kind::Host => Some(self.hosts),
+            Kind::Session => Some(self.sessions),
+            Kind::Bearer => Some(self.bearers),
+            Kind::PartnerKey => Some(self.partner_keys),
+            Kind::AppCall => None,
         }
     }
 
@@ -168,8 +165,8 @@ pub(crate) struct Value {
     kind: Kind,
     /// The hash of the value.
     hash: Hash32,
-    /// The called app of [`Value::app_call`], and that app with the caller that the token names.
-    app_call: Option<(Hash32, Hash32)>,
+    /// The called app of [`Value::app_call`].
+    called: Option<Hash32>,
 }
 
 impl Value {
@@ -184,7 +181,7 @@ impl Value {
         Self {
             kind,
             hash,
-            app_call: None,
+            called: None,
         }
     }
 
@@ -222,27 +219,15 @@ impl Value {
     /// The token of an app that calls `app`.
     pub(crate) fn app_call(app: NodeId, token: &str) -> Self {
         let app = app.0.as_bytes();
-        let caller = claimed_caller(token).unwrap_or_default();
-        let hash = |parts: &[&[u8]]| Self::new(Kind::AppCall, parts).hash;
         Self {
-            app_call: Some((hash(&[app]), hash(&[app, b"caller", caller.as_bytes()]))),
+            called: Some(Self::new(Kind::AppCall, &[app]).hash),
             ..Self::new(Kind::AppCall, &[app, token.as_bytes()])
         }
     }
 }
 
-/// The caller that the token of a calling app names (`sub`), not checked.
-fn claimed_caller(token: &str) -> Option<String> {
-    use base64::Engine as _;
-    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token.split('.').nth(1)?)
-        .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
-    Some(claims.get("sub")?.as_str()?.to_string())
-}
-
-/// Whose count: the kind, the source (or its network), and for an app's call the called app or the
-/// caller there.
+/// Whose count and turns: the kind, the source (or its network), and for an app's call the called
+/// app.
 type Bucket = (Kind, Hash32, Option<Hash32>);
 
 /// What a source sent in its window.
@@ -340,6 +325,9 @@ impl Lookup<'_> {
 
     fn count(&self, value: Option<u64>) {
         let c = &self.limits.config;
+        if c.limit(self.value.kind).is_none() {
+            return;
+        }
         let mut counts = self.limits.counts();
         for (bucket, _) in &self.buckets {
             counts.count(*bucket, value, c.window, c.max, Instant::now());
@@ -392,11 +380,11 @@ impl LookupLimits {
         }
     }
 
-    /// `value` was valid: it passes a limit of its source from now on. A token of a calling app
-    /// lives a minute, so there it is the caller that is remembered.
+    /// `value` was valid: it passes a limit of its source from now on.
     pub(crate) fn is_valid(&self, value: &Value) {
-        let key = value.app_call.map_or(value.hash, |(_, caller)| caller);
-        self.known.put(key, (), self.config.known_ttl);
+        if self.config.limit(value.kind).is_some() {
+            self.known.put(value.hash, (), self.config.known_ttl);
+        }
     }
 
     /// Tests: forgets what was valid, as a gateway that just started.
@@ -417,14 +405,11 @@ impl LookupLimits {
         let Ok(source) = REQUEST_SOURCE.try_with(|s| *s) else {
             return Ok(lookup);
         };
-        let known = |key: &Hash32| self.known.get(key).is_some();
-        let scope = match lookup.value.app_call {
-            Some((_, caller)) if known(&caller) => Some(caller),
-            Some((app, _)) => Some(app),
-            // It goes on. The first time that it is not valid (a sign-out, a revoked key) is free.
-            None if known(&lookup.value.hash) => return Ok(lookup),
-            None => None,
-        };
+        // It goes on. The first time that it is not valid (a sign-out, a revoked key) is free.
+        if self.known.get(&lookup.value.hash).is_some() {
+            return Ok(lookup);
+        }
+        let scope = lookup.value.called;
         let network = source.network.map(|n| ((kind, n, scope), NETWORK_FACTOR));
         let buckets: Vec<_> = std::iter::once(((kind, source.host, scope), 1))
             .chain(network)
@@ -451,7 +436,10 @@ impl LookupLimits {
     }
 
     fn refuse_over(&self, kind: Kind, buckets: &[(Bucket, u32)]) -> Result<(), u64> {
-        let (limit, window, now) = (self.config.limit(kind), self.config.window, Instant::now());
+        let Some(limit) = self.config.limit(kind) else {
+            return Ok(());
+        };
+        let (window, now) = (self.config.window, Instant::now());
         let counts = self.counts();
         let over = buckets
             .iter()
@@ -600,40 +588,32 @@ mod tests {
         assert_eq!(l.in_progress.keys(), 0);
     }
 
-    /// The calls of all apps come from one address: a flood of bad tokens against one app stops
-    /// neither a caller that is known there nor the calls to another app.
+    /// The calls of all apps come from one address, and a bad token can name any caller: so bad
+    /// tokens never refuse a call. They only wait for each other, for each called app alone.
     #[tokio::test]
     async fn bad_tokens_of_one_app_do_not_stop_the_calls_of_others() {
-        use base64::Engine as _;
-        let token = |sub: &str, n: u32| {
-            let claims = format!("{{\"sub\":\"{sub}\",\"n\":{n}}}");
-            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
-            format!("e30.{claims}.sig")
-        };
         let l = LookupLimits::new(LookupLimitsConfig {
-            app_calls: 3,
+            wait: Duration::from_millis(50),
             ..LookupLimitsConfig::default()
         });
+        let from = source(&l, "198.51.100.1");
         let (called, other) = (NodeId::new(), NodeId::new());
-        let call = async |app: NodeId, token: String, valid: bool| {
-            with_source(source(&l, "198.51.100.1"), async {
-                let lookup = l.enter(Value::app_call(app, &token)).await;
-                lookup.map(|x| x.answered(Some(valid))).is_ok()
-            })
-            .await
+        let call = async |app: NodeId, token: String| {
+            with_source(from, l.enter(Value::app_call(app, &token)))
+                .await
+                .ok()
         };
-        assert!(call(called, token("good", 0), true).await);
-        for n in 0..3 {
-            assert!(call(called, token("bad", n), false).await);
+        for n in 0..5000 {
+            let bad = call(called, format!("bad{n}")).await;
+            bad.expect("a bad token").answered(Some(false));
         }
-        assert!(!call(called, token("bad", 9), false).await);
-        assert!(call(called, token("good", 1), true).await);
-        assert!(call(other, token("bad", 1), true).await);
-        // The name of a good caller is no way past the limit: bad tokens with it have a limit too.
-        for n in 10..13 {
-            assert!(call(called, token("good", n), false).await);
+        assert!(call(called, "good".into()).await.is_some());
+        let mut held = Vec::new();
+        for n in 0..2 * CORE_LOOKUPS_AT_ONCE {
+            held.extend(call(called, format!("slow{n}")).await);
         }
-        assert!(!call(called, token("good", 13), false).await);
+        assert_eq!(held.len(), CORE_LOOKUPS_AT_ONCE);
+        assert!(call(other, "good".into()).await.is_some());
     }
 
     /// A client that hangs up while its value is looked up gets no answer, and is counted all the

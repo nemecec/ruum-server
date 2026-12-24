@@ -826,6 +826,8 @@ fn db_error(op: &str, e: sqlx::Error) -> StoreError {
 pub const REPORT_POOL_SIZE: u32 = 4;
 /// The longest wait of a report for a connection of that pool.
 pub const REPORT_POOL_WAIT: Duration = Duration::from_secs(2);
+/// The time between two tries to open the report store's connections at the start.
+const REPORT_POOL_RETRY: Duration = Duration::from_secs(5);
 /// The longest statement of the report store (`statement_timeout`).
 pub const REPORT_STATEMENT_TIMEOUT: &str = "5s";
 /// The longest wait of the report store for a lock (`lock_timeout`; the functions of migration
@@ -840,8 +842,9 @@ impl PgReportStore {
     /// connections that every app request needs (review of GW-SHARED, finding 1).
     ///
     /// The connections stay open. To open one, sqlx computes the key of the password in about 800
-    /// steps and lets all other tasks run after each, so while a flood keeps the gateway busy, a
-    /// new connection takes longer than [`REPORT_POOL_WAIT`] (card GATEWAY-LOAD, measured).
+    /// steps and lets other tasks run after each. While a flood keeps the gateway busy, a new
+    /// connection can so take longer than [`REPORT_POOL_WAIT`] (card GATEWAY-LOAD, measured on one
+    /// thread). A lazy pool does not open them by itself: see [`Self::open_connections`].
     pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(REPORT_POOL_SIZE)
@@ -859,6 +862,22 @@ impl PgReportStore {
             ("statement_timeout", REPORT_STATEMENT_TIMEOUT),
             ("lock_timeout", REPORT_LOCK_TIMEOUT),
         ])
+    }
+
+    /// Opens all connections of a pool with [`Self::pool_options`], and tries again until it has
+    /// them. A try holds the connections for [`REPORT_POOL_WAIT`] at most.
+    pub async fn open_connections(pool: sqlx::PgPool) {
+        loop {
+            let all = (0..REPORT_POOL_SIZE).map(|_| pool.acquire());
+            let opened = futures::future::try_join_all(all);
+            match tokio::time::timeout(REPORT_POOL_WAIT, opened).await {
+                Ok(Ok(_)) | Ok(Err(sqlx::Error::PoolClosed)) => return,
+                Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(target: "ruum::gateway", "the report store's connections are not all open yet");
+                }
+            }
+            tokio::time::sleep(REPORT_POOL_RETRY).await;
+        }
     }
 
     /// The store's own pool of the database `url` (connected when first used).

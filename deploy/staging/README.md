@@ -683,9 +683,11 @@ cluster; run it in the first week with one node cordoned. If it does not fit, se
 
 The CNPG cluster `pg` has `max_connections` 100 (`charts/platform/templates/cnpg.yaml`); Postgres
 keeps 3 of them for superusers (`superuser_reserved_connections`, the default), which CNPG's
-instance manager and the backup plugin use. The roles share the other 97. Every pool is lazy: it
-opens a connection only when a request needs one, and the side pools close idle connections after
-60 s. "Pods" counts a rollout too: the replicas plus `maxSurge` 1 of the Deployment.
+instance manager and the backup plugin use. The roles share the other 97. Every pool but one is
+lazy: it opens a connection only when a request needs one, and the side pools of the server close
+idle connections after 60 s. The gateway opens the report store's 4 connections at its start and
+keeps them (card GATEWAY-LOAD), so 8 are always in use, and 12 during a rollout. "Pods"
+counts a rollout too: the replicas plus `maxSurge` 1 of the Deployment.
 `tests/connection-budget.sh` reads every number of this table from the charts and the code and
 fails when one changes without this table (run it at every pool or replica change).
 

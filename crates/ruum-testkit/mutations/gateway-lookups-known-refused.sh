@@ -2,6 +2,6 @@
 # GATEWAY-LOAD). Rule: a value that was valid a short time ago passes the limit of its source.
 DESCRIPTION="a value that was valid does not pass the limit of its source"
 FILE="crates/ruum-gateway/src/lookup_limits.rs"
-PERL='s/None if known\(&lookup\.value\.hash\) => return Ok\(lookup\),/None if false => return Ok(lookup),/'
+PERL='s/if self\.known\.get\(&lookup\.value\.hash\)\.is_some\(\) \{/if false {/'
 TESTS="-p ruum-gateway --test gateway_load"
 PLACEHOLDER=0

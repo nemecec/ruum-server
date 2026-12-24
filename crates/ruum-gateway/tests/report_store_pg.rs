@@ -7,7 +7,7 @@
 
 use ruum_core::TenantId;
 use ruum_gateway::host::{AppHost, HostLookup, PgHostLookup};
-use ruum_gateway::reports::store::conformance;
+use ruum_gateway::reports::store::{REPORT_POOL_SIZE, conformance};
 use ruum_gateway::reports::{AdmitOutcome, Kind, PgReportStore, ReportStore};
 use ruum_gateway::token::UserTokenSigner;
 use sqlx::PgPool;
@@ -678,19 +678,18 @@ async fn a_full_bucket_has_room_again_when_its_window_ends(pool: PgPool) {
     assert_eq!(admit().await, AdmitOutcome::Admitted);
 }
 
-/// The store has all its connections before it needs them: while a flood keeps the gateway busy, a
-/// new one takes longer than the store waits for it (sqlx gives way about 800 times while it
-/// computes the key of the password).
+/// The store has all its connections before it needs them, also with a lazy pool as the gateway
+/// has it: while a flood keeps the gateway busy, a new one can take longer than the store waits.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_report_store_keeps_its_connections_open(pool: PgPool) {
-    let report_pool = PgReportStore::pool_options()
-        .connect_with(PgReportStore::connect_options(
-            (*pool.connect_options()).clone(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        report_pool.size(),
-        ruum_gateway::reports::store::REPORT_POOL_SIZE
+async fn the_report_store_opens_all_its_connections_at_the_start(pool: PgPool) {
+    let report_pool = PgReportStore::pool_options().connect_lazy_with(
+        PgReportStore::connect_options((*pool.connect_options()).clone()),
     );
+    assert_eq!(
+        report_pool.options().get_min_connections(),
+        REPORT_POOL_SIZE
+    );
+    assert_eq!(report_pool.size(), 0);
+    PgReportStore::open_connections(report_pool.clone()).await;
+    assert_eq!(report_pool.size(), REPORT_POOL_SIZE);
 }

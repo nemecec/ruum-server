@@ -287,19 +287,20 @@ everybody. Each gateway replica counts for each source (an IPv4 address, or an I
   sign-in stays good. It is never the `401` of a bad key: a partner must not throw a good key away.
 - **What was valid in the last hour goes on**, also from the address of a flood. The check itself still runs
   each time, so a sign-out or a revoked key works as fast as before.
-- **A burst waits**: a source (also a whole `/48`) has few lookups in progress at once, so it reaches its limit before the
-  others are sent.
+- **A burst waits**: a source (also a whole `/48`) has few lookups in progress at once, so it reaches its
+  limit before the others are sent.
 - There is no limit per app: with one, anybody could lock out an app's real partners.
-- The calls of apps leave the platform through one address. Their tokens count per called app, and a
-  calling app that was valid there has a count of its own. Its name in the token is not proven, so it is
-  never a way past the limit.
+- The tokens of calling apps have no count, only few checks in progress at once for each called app. The
+  calls of all apps leave the platform through one address, and the gateway cannot tell who made a bad
+  token: with a count, one app could lock out another. The core checks the signature before it asks any
+  store, and has a rate for each caller that is proven.
 - A client that asks and hangs up is counted too. A failure of the database or the core is not.
 - The recheck of an open WebSocket has no limit: it asks once a second for what the handshake proved.
 
 A full cache of the gateway lets its oldest entries go, never all.
 
-The gateway keeps all its database connections open (8 for lookups, 4 for reports). While a flood keeps a
-gateway busy, a new connection takes longer than a request waits for it (measured).
+The gateway opens the 4 database connections of its report store at the start and keeps them. While a flood
+keeps a gateway busy, a new connection can take longer than a report waits for it (measured in a test).
 
 **A request goes to an app twice only when nothing can happen twice (T-101).** An app can close a kept
 connection at the moment when the gateway sends a request into it. The gateway sends the request once more,
