@@ -176,6 +176,9 @@ pub async fn named_views(
 /// `applyDatabaseMigration`, where a person with `manage` reads it as sent. The rule for catalog
 /// text is the one of an agent's migration.
 ///
+/// A table with `LIKE`, `INHERITS` or `PARTITION OF` is refused: it takes defaults that the dialog does not
+/// show and the fingerprint does not bind.
+///
 /// `CASCADE` is refused: it takes objects along that the statement does not name, so the person
 /// would not see what the statement touches.
 pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_literal: bool) -> Result<()> {
@@ -200,13 +203,31 @@ pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_literal: b
         .into());
     }
     let sql = sql.to_string();
-    let refusal =
-        tokio::task::spawn_blocking(move || rules::migration_catalog_text_refusal(engine, &sql))
-            .await
-            .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+    let refusal = tokio::task::spawn_blocking(move || {
+        if rules::copies_defaults(engine, &sql) {
+            return Some((0, takes_defaults_refusal()));
+        }
+        rules::migration_catalog_text_refusal(engine, &sql)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
     match refusal {
         Some((_, r)) => Err(refusal_error(r).into()),
         None => Ok(()),
+    }
+}
+
+/// The approval binds the columns of a table, but not its defaults, and the dialog shows none.
+fn takes_defaults_refusal() -> Refusal {
+    Refusal {
+        code: RefusalCode::StatementNotAllowed,
+        message:
+            "an agent's schema change makes no table with LIKE, INHERITS or PARTITION OF: the \
+                  approval cannot show the defaults that the new table takes; nothing ran"
+                .into(),
+        hint: Some(
+            "write the columns out, or send it as a migration (applyDatabaseMigration)".into(),
+        ),
     }
 }
 
@@ -615,6 +636,21 @@ mod tests {
             |engine| rules::statement_words(engine, "insert into sink select k from 'Keys'");
         assert!(classes.has_secret(Some(&words(EngineKind::Sqlite))));
         assert!(!classes.has_secret(Some(&words(EngineKind::Postgres))));
+    }
+
+    /// Defaults of another table, which the approval does not bind.
+    #[tokio::test]
+    async fn a_table_that_takes_defaults_goes_through_a_migration() {
+        let check = |sql: &'static str| check_schema_change(EngineKind::Postgres, sql, false);
+        for sql in [
+            "create table a (like b including defaults)",
+            "create table a () inherits (b)",
+            "create table a partition of b default",
+        ] {
+            let e = check(sql).await.unwrap_err().to_api();
+            assert!(e.message.contains("defaults"), "{sql}: {}", e.message);
+        }
+        check("create table a (id integer)").await.unwrap();
     }
 
     /// The limit of the count holds for all tables together, not for each.

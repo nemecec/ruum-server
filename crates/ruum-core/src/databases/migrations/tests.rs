@@ -2657,6 +2657,7 @@ async fn an_agents_migration_never_moves_a_secret_on_postgres() {
         "insert into plants select id, u from shown",
         "create table sink (id integer, u text); insert into sink select id, u from kept",
         "create view w as select id, k as x from keys; insert into plants select id, x from w",
+        "create table sink (like keys including defaults)",
     ] {
         let (status, name, text) = code(
             db.apply_migration(&ac, node, req("0002_copy", up), "")

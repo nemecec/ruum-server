@@ -433,28 +433,54 @@ pub enum SecretReach {
 /// The [`SecretReach`] of the statements of `sql`: a list of the forms that are known to be safe;
 /// every other form, and a text that does not parse, is [`SecretReach::Everything`].
 pub fn secret_reach(engine: EngineKind, sql: &str) -> SecretReach {
+    read_statements(engine, sql, |all| {
+        all.iter()
+            .map(statement_reach)
+            .max()
+            .unwrap_or(SecretReach::Nothing)
+    })
+    .unwrap_or(SecretReach::Everything)
+}
+
+/// Whether a new table takes the defaults of another one (`LIKE`, `INHERITS`, `PARTITION OF`),
+/// which neither the statement nor the fingerprint of an approval shows. Also `true` for a text
+/// that does not parse.
+pub fn copies_defaults(engine: EngineKind, sql: &str) -> bool {
+    read_statements(engine, sql, |all| {
+        all.iter()
+            .any(|s| matches!(s, Statement::CreateTable(c) if takes_defaults(c)))
+    })
+    .unwrap_or(true)
+}
+
+fn takes_defaults(c: &sqlparser::ast::CreateTable) -> bool {
+    c.like.is_some() || c.inherits.is_some() || c.partition_of.is_some()
+}
+
+/// `read` over the parsed statements, on a stack that a hostile text does not overflow. `None` when
+/// it does not parse.
+fn read_statements<R: Send + 'static>(
+    engine: EngineKind,
+    sql: &str,
+    read: fn(&[Statement]) -> R,
+) -> Option<R> {
     let sql = sql.to_string();
-    let run = move || {
-        parse_sql(engine, &sql).map_or(SecretReach::Everything, |all| {
-            all.iter()
-                .map(statement_reach)
-                .max()
-                .unwrap_or(SecretReach::Nothing)
-        })
-    };
     std::thread::Builder::new()
         .name("ruum-sql-parse".into())
         .stack_size(PARSE_STACK_BYTES)
-        .spawn(run)
+        .spawn(move || parse_sql(engine, &sql).ok().map(|all| read(&all)))
         .ok()
         .and_then(|h| h.join().ok())
-        .unwrap_or(SecretReach::Everything)
+        .flatten()
 }
 
 fn statement_reach(statement: &Statement) -> SecretReach {
     use SecretReach::*;
     match statement {
-        Statement::CreateTable(c) if c.query.is_none() && c.clone.is_none() => Nothing,
+        Statement::CreateTable(c) if c.query.is_none() && c.clone.is_none() => {
+            // The default of a secret column is one of its values.
+            if takes_defaults(c) { Names } else { Nothing }
+        }
         Statement::CreateView(c) if !c.materialized => Nothing,
         Statement::CreateDomain(d) if d.default.as_ref().is_none_or(is_plain_default) => Nothing,
         Statement::CreateIndex(_)
@@ -3463,6 +3489,9 @@ mod tests {
                 "alter table a add column b text generated always as (c) stored",
                 Everything,
             ),
+            ("create table a (like b including defaults)", Names),
+            ("create table a () inherits (b)", Names),
+            ("create table a partition of b default", Names),
             ("create table a as select 1", Everything),
             ("select b into c from a", Everything),
             ("create materialized view a as select b from c", Everything),
@@ -3478,6 +3507,12 @@ mod tests {
             ),
         ] {
             assert_eq!(secret_reach(PG, sql), want, "{sql}");
+            let takes = ["like b", "inherits", "partition of", "no statement"];
+            assert_eq!(
+                copies_defaults(PG, sql),
+                takes.iter().any(|t| sql.contains(t)),
+                "{sql}"
+            );
         }
     }
 }
