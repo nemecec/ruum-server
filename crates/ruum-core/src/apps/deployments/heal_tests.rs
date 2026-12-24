@@ -712,7 +712,7 @@ async fn a_lost_image_does_not_use_an_agents_approval() {
         panic!("an agent's rollback waits for a person");
     };
     let id: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
-    let approve = serde_json::from_value(serde_json::json!({ "decision": "approve" })).unwrap();
+    let approve = serde_json::from_value(serde_json::json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap();
     w.s.apps
         .decide_approval(&w.s, &w.o(), app, id, approve, URL)
         .await

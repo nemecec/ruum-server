@@ -450,7 +450,11 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
         "decideAppApproval" => {
             RequestSpec::post(app(&format!("/approvals/{}/decision", t.app_approval)))
                 .tenant(tid)
-                .json(json!({ "decision": "approve", "comment": "the preview looks right" }))
+                .json(json!({
+                    "decision": "approve",
+                    "comment": "the preview looks right",
+                    "review_rules": ruum_core::apps::approvals::REVIEW_RULES,
+                }))
         }
         "listAppApiKeys" => RequestSpec::get(app("/api-keys")).tenant(tid),
         "createAppApiKey" => RequestSpec::post(app("/api-keys")).tenant(tid).json(json!({

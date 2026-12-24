@@ -11535,6 +11535,15 @@ components:
                     $ref: '#/components/schemas/Uuid'
                   class:
                     $ref: '#/components/schemas/DataClass'
+        review_rules:
+          type: integer
+          minimum: 1
+          description: |
+            The version of the review rules that the client was written for: what it shows of
+            `changes`. An approval needs the version of the server; without it, or with another
+            one, the answer is `409 conflict` (hint `approval_stale`, `details.reason`
+            `review_rules`), nothing is written and the request stays pending: the person did not
+            see all that the request names and reloads the page. A deny does not need it.
     AppMetricSummary:
       type: object
       required: [requests, error_rate, p50_ms, p95_ms, cold_starts, memory_mb_max]
@@ -11987,6 +11996,11 @@ components:
           $ref: '#/components/schemas/DataClass'
         confirmed:
           type: boolean
+        confirmable_classes:
+          type: array
+          description: The classes that a person can confirm for this field. A metric label takes only `normal`, a name on the platform deny-list only `secret`, a label on the deny-list none. An answer without this key is from an older server.
+          items:
+            $ref: '#/components/schemas/DataClass'
         suggested_class:
           oneOf:
             - $ref: '#/components/schemas/DataClass'

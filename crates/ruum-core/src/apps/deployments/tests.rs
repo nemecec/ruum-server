@@ -3183,7 +3183,7 @@ mod node22_pipeline {
             assert_eq!(a["changes"]["egress"], Value::Null);
             assert_eq!(a["changes"]["jobs_changed"], json!([]));
             let id: Uuid = a["id"].as_str().unwrap().parse().unwrap();
-            let yes = serde_json::from_value(json!({ "decision": "approve" })).unwrap();
+            let yes = serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap();
             w.s.apps
                 .decide_approval(&w.s, &w.o(), app, id, yes, "https://ruum.test")
                 .await
@@ -3589,7 +3589,7 @@ async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed()
             &w.o(),
             app,
             approval,
-            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap(),
             "https://ruum.test",
         )
         .await
@@ -4089,7 +4089,7 @@ roles:
             &w.o(),
             app,
             approval,
-            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            serde_json::from_value(json!({ "decision": "approve", "review_rules": crate::apps::approvals::REVIEW_RULES })).unwrap(),
             "https://ruum.test",
         )
         .await

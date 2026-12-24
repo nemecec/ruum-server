@@ -7296,6 +7296,14 @@ export interface components {
                 database_id: components["schemas"]["Uuid"];
                 class: components["schemas"]["DataClass"];
             })[];
+            /**
+             * @description The version of the review rules that the client was written for: what it shows of
+             *     `changes`. An approval needs the version of the server; without it, or with another
+             *     one, the answer is `409 conflict` (hint `approval_stale`, `details.reason`
+             *     `review_rules`), nothing is written and the request stays pending: the person did not
+             *     see all that the request names and reloads the page. A deny does not need it.
+             */
+            review_rules?: number;
         };
         AppMetricSummary: {
             /** Format: int64 */
@@ -7510,6 +7518,8 @@ export interface components {
             kind: components["schemas"]["TelemetryFieldKind"];
             class: components["schemas"]["DataClass"];
             confirmed: boolean;
+            /** @description The classes that a person can confirm for this field. A metric label takes only `normal`, a name on the platform deny-list only `secret`, a label on the deny-list none. An answer without this key is from an older server. */
+            confirmable_classes?: components["schemas"]["DataClass"][];
             suggested_class: components["schemas"]["DataClass"] | null;
             suggestion_reason: string | null;
             first_seen_at: components["schemas"]["Timestamp"] | null;

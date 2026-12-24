@@ -885,6 +885,10 @@ interfaces of `apis` in app.yaml with all their terms, before and after), `secre
 because a field can come in at any time; an unconfirmed field stays at least `personal`.
 A decision to approve changes the bound hash too, so an approval works only when the server that
 made the request, the one that took the decision and the one that publishes know the same rules.
+An approval also names the version of the review rules that the page was written for (`review_rules`);
+a page that stayed open during an update names an older one, or none, and gets `409`, hint
+`approval_stale`. The page shows the unconfirmed fields of now, and offers only the classes that the
+server takes (`TelemetryField.confirmable_classes`): a metric label is recorded or left out.
 
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`

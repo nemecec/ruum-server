@@ -35,6 +35,12 @@
 //! the row. A deny takes neither (`422`). The decision writes `app.approval_decided` (IDs, the
 //! decision and the count of confirmed telemetry fields) in the same transaction as the row.
 //!
+//! An approval names the version of the review rules that the page of the person knows
+//! (`review_rules`, [`REVIEW_RULES`]). A page that stayed open while Ruum was updated names an older
+//! one, or none: it did not show all that the request names, so it is `409 conflict`, hint
+//! `approval_stale`, before anything is written, and the request stays pending (independent Kimi
+//! review of card APPROVER). A deny needs no version.
+//!
 //! # The use (`publishAppDeployment` with `approval_id`)
 //!
 //! Only an agent's publish uses an approval; a person's publish ignores `approval_id` and runs
@@ -240,6 +246,20 @@ fn stale(message: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::Conflict, message).with_hint("approval_stale"))
 }
 
+/// `409` for an approval from a page that does not know the review rules of this server: the person
+/// did not see all that the request names. `details.reason` tells the page to ask for a reload.
+fn old_review_page() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this page does not show all that the request names, because Ruum was updated; reload \
+             the page and review the request again",
+        )
+        .with_hint("approval_stale")
+        .with_details(json!({ "reason": "review_rules" })),
+    )
+}
+
 /// The answer for an approval that is missing, or of another app, deployment, tenant or agent:
 /// one message, so an agent learns nothing of requests it did not make.
 fn unusable() -> Error {
@@ -291,6 +311,11 @@ pub struct Requested {
 /// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
 /// it by the old rules (Kimi r23). The agent asks again.
 const BOUND_VERSION: &[u8] = b"ruum approval 3\n";
+
+/// The number of [`BOUND_VERSION`], as a page names it with an approval (`review_rules`): the version
+/// that its code was written for, never a number that it read from the server. The web page has it as
+/// `REVIEW_RULES` in `web/src/pages/apps/changes.ts`; a test compares the three.
+pub const REVIEW_RULES: u32 = 3;
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
@@ -631,6 +656,9 @@ pub struct DecideAppApproval {
     pub telemetry_fields: Option<Vec<TelemetryFieldItem>>,
     #[serde(default)]
     pub classes: Option<Vec<ClassItem>>,
+    /// The review rules that the page knows ([`REVIEW_RULES`]); an approval needs them.
+    #[serde(default)]
+    pub review_rules: Option<u32>,
 }
 
 /// A migration that an approved publish runs (card W-3a-m).
@@ -921,7 +949,8 @@ impl AppService {
         let (new_side, old_side) = binding_sides(planned, &live_rows);
         if bound_of(&new_side, &old_side) != *approved.bound_bindings {
             return Err(stale(
-                "the bindings resolve to other targets than the person approved",
+                "the bindings resolve to other targets than the person approved; publish without \
+                 approval_id to ask again",
             ));
         }
         Ok(())
@@ -1255,7 +1284,7 @@ impl AppService {
     /// `decideAppApproval` (users only). See the module docs. The order: `403 user_required`,
     /// `404` (the app and the request), `422` (the body), `403` (the decider and `edit`), `422`
     /// (the classes against the request's planned columns), `403` (the databases), `409` (a
-    /// trashed app, a request that is not pending).
+    /// trashed app, a request that is not pending, an approval from an old page).
     pub async fn decide_approval(
         &self,
         s: &crate::Services,
@@ -1378,6 +1407,9 @@ impl AppService {
         let now = crate::now();
         if status_at(&a, now) != "pending" {
             return Err(not_pending());
+        }
+        if approve && req.review_rules != Some(REVIEW_RULES) {
+            return Err(old_review_page());
         }
         // The telemetry fields, as confirmAppTelemetryFields (manage, the same rules). A
         // refusal leaves the request pending.

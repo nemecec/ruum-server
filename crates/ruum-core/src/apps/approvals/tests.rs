@@ -289,7 +289,20 @@ impl World {
         }
     }
 
-    async fn decide(&self, c: &Context, app: NodeId, id: Uuid, body: Value) -> Result<Value> {
+    /// A decision on the current page: it names the review rules that it knows.
+    async fn decide(&self, c: &Context, app: NodeId, id: Uuid, mut body: Value) -> Result<Value> {
+        body["review_rules"] = json!(REVIEW_RULES);
+        self.decide_from_page(c, app, id, body).await
+    }
+
+    /// A decision with exactly this body.
+    async fn decide_from_page(
+        &self,
+        c: &Context,
+        app: NodeId,
+        id: Uuid,
+        body: Value,
+    ) -> Result<Value> {
         let req: DecideAppApproval = serde_json::from_value(body).unwrap();
         self.s
             .apps
@@ -1333,6 +1346,10 @@ async fn who_decides_and_with_which_rights() {
             .iter()
             .any(|f| serde_json::to_value(f).unwrap()["field"] == "order_id")
     );
+    assert_eq!(
+        serde_json::to_value(&fields.items[0]).unwrap()["confirmable_classes"],
+        json!(["normal", "personal", "secret"])
+    );
     // Decided: a second decision is 409.
     let e = w
         .decide(&w.o(), app, id, json!({ "decision": "deny" }))
@@ -2188,6 +2205,65 @@ async fn a_decision_of_a_server_of_the_release_before_is_refused() {
     assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
     check_bound(&decided, &d.archive.content_hash, &now).unwrap();
     w.publish(&agent, app, dep, Some(id)).await.unwrap();
+}
+
+/// Independent Kimi review of card APPROVER: a page from before an update does not show all that a new
+/// request names, so its approval is refused and writes nothing; the reloaded page can approve.
+#[tokio::test]
+async fn an_approval_from_a_page_of_the_release_before_is_refused() {
+    let w = world().await;
+    let app = w.app("Old page").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let asked = w.row(app, id).await;
+    let field = json!([{ "field": "order_id", "kind": "log_field", "class": "normal" }]);
+    for rules in [None, Some(REVIEW_RULES - 1), Some(REVIEW_RULES + 1)] {
+        let mut body = json!({ "decision": "approve", "telemetry_fields": field.clone() });
+        if let Some(r) = rules {
+            body["review_rules"] = json!(r);
+        }
+        let e = w.decide_from_page(&w.o(), app, id, body).await.unwrap_err();
+        assert_eq!(e.http_status(), 409, "{rules:?}: {e:?}");
+        assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{rules:?}");
+        assert_eq!(e.to_api().details.unwrap()["reason"], "review_rules");
+        assert_eq!(w.row(app, id).await, asked, "{rules:?}");
+        let fields =
+            w.s.telemetry
+                .list_fields(&w.s, &w.o(), app, false, PageRequest::default())
+                .await
+                .unwrap();
+        assert!(fields.items.is_empty(), "nothing is confirmed: {rules:?}");
+    }
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // An old page can always deny.
+    let second = w.app("Old page, deny").await;
+    let dep = w.preview(&agent, second, site).await;
+    let id = w.ask(&agent, second, dep).await;
+    w.decide_from_page(&w.o(), second, id, json!({ "decision": "deny" }))
+        .await
+        .unwrap();
+}
+
+/// The version of the bound hash, the number that an approval names and the number in the web page are
+/// one: a change of the rules that forgets the page would refuse every approval.
+#[test]
+fn the_page_and_the_server_have_the_same_review_rules() {
+    assert_eq!(
+        BOUND_VERSION,
+        format!("ruum approval {REVIEW_RULES}\n").as_bytes()
+    );
+    let page = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/src/pages/apps/changes.ts"
+    );
+    let page = std::fs::read_to_string(page).unwrap();
+    assert!(page.contains(&format!("export const REVIEW_RULES = {REVIEW_RULES}\n")));
 }
 
 /// Where the server may connect: no list is every address, an empty list is none, and a site

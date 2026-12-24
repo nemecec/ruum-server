@@ -575,6 +575,7 @@ async fn m1_agent_deploys_static_site_from_folder_and_requests_publish() {
                 comment: Some("Ship it".into()),
                 telemetry_fields: None,
                 classes: None,
+                review_rules: Some(ruum_core::apps::approvals::REVIEW_RULES),
             },
             "https://ruum.localhost",
         )

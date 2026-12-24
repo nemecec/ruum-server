@@ -1104,6 +1104,11 @@
       "tone": "calm",
       "maxLength": 120
     },
+    "apps.error.reviewRules": {
+      "description": "Apps page and app pages. Error after Approve in the approval dialog: the page is older than the server, so it did not show everything that the request asks for.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "apps.error.secretMissing": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a secret has no value.",
       "tone": "calm",
@@ -8335,7 +8340,7 @@
       "maxLength": 110
     },
     "apps.approvals.changesUnknown": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning in the dialog where a person approves an agent's publish: the request is from before Ruum listed these changes, so its approval is refused. {agent} is the agent's name. The runtime is how the app runs (static or node22).",
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning in the dialog where a person approves an agent's publish: the request is from before Ruum listed these changes, so its approval is refused. {agent} is the agent's name. The runtime is how the app runs (static or node22). The last sentence shows only while the request waits ({pending} is yes).",
       "tone": "calm",
       "maxLength": 330
     },
@@ -8429,25 +8434,45 @@
       "tone": "neutral",
       "maxLength": 25
     },
+    "apps.approvals.telemetryAlwaysSecret": {
+      "description": "App publish approval dialog: line under a log field whose name is on Ruum's deny-list (for example password); Secret is its only class.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.approvals.telemetryLabel": {
+      "description": "App publish approval dialog: line under a new metric label (a name that splits the app's numbers, for example region), above the choice Leave out / Record (Normal).",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.approvals.telemetryLabelNever": {
+      "description": "App publish approval dialog: line under a new metric label whose name is on Ruum's deny-list (for example password); there is no choice.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.approvals.telemetryLabelOff": {
+      "description": "App publish approval dialog: radio button of a new metric label: Ruum does not record it.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "apps.approvals.telemetryLabelOn": {
+      "description": "App publish approval dialog: radio button of a new metric label: Ruum records its real values. Normal is the name of the privacy class.",
+      "tone": "calm",
+      "maxLength": 30
+    },
     "apps.approvals.telemetryLater": {
       "description": "App publish approval dialog: quiet line that says what happens to log fields that the app sends after this decision.",
       "tone": "calm",
       "maxLength": 120
     },
-    "apps.approvals.telemetryMore": {
-      "description": "App publish approval dialog: note under the first 100 unconfirmed telemetry fields saying {n} more stay Personal until confirmed in Settings.",
-      "tone": "calm",
-      "maxLength": 120
-    },
     "apps.approvals.telemetryMoreUnknown": {
-      "description": "App publish approval dialog: note under the first 100 unconfirmed telemetry fields when more pages exist without an exact remaining count.",
+      "description": "App publish approval dialog: note under the first 100 unconfirmed telemetry fields when there are more. An unconfirmed log field shows agents a stand-in; the values of an unconfirmed metric label are dropped.",
       "tone": "calm",
-      "maxLength": 100
+      "maxLength": 170
     },
     "apps.approvals.telemetryNeedsManage": {
-      "description": "App publish approval dialog: note for an approver without manage permission saying {n} unconfirmed log fields stay Personal until a manager confirms them.",
+      "description": "App publish approval dialog: note for an approver without manage permission: the new telemetry fields wait for a person who can manage the app.",
       "tone": "calm",
-      "maxLength": 140
+      "maxLength": 160
     },
     "apps.approvals.telemetryTitle": {
       "description": "App publish approval dialog: heading above unconfirmed telemetry log fields.",

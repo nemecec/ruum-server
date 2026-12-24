@@ -39,7 +39,7 @@ import {
 } from '../../ui'
 import { timeLeft, useNow } from '../../components/countdown'
 import type { DataClass } from '../databases/api'
-import { ClassChoice, ColumnChoice } from '../databases/ClassChoice'
+import { ColumnChoice } from '../databases/ClassChoice'
 import {
   decideAppApproval,
   getAppApproval,
@@ -50,9 +50,10 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
-import { approvalPowerChanges, changeTexts } from './changes'
+import { approvalPowerChanges, changeTexts, REVIEW_RULES } from './changes'
 import { changeText } from './ChangeSummary'
 import { SourceFolder } from './DeploymentPage'
+import { firstChoice, TelemetryFieldChoice, type FieldChoice } from './TelemetryFieldChoice'
 
 const statusTone: Record<AppApproval['status'], BadgeTone> = {
   pending: 'warning',
@@ -195,7 +196,7 @@ function ApprovalBody({
   const now = useNow()
   const [comment, setComment] = useState('')
   const [colClasses, setColClasses] = useState<Record<string, DataClass>>({})
-  const [tfClasses, setTfClasses] = useState<Record<string, DataClass>>({})
+  const [tfClasses, setTfClasses] = useState<Record<string, FieldChoice>>({})
   const [error, setError] = useState<unknown>()
   const [clicked, setClicked] = useState<'approve' | 'deny' | null>(null)
   const sending = useRef(false)
@@ -211,15 +212,19 @@ function ApprovalBody({
   const ownerName = rawOwnerName ? shownName(rawOwnerName) : t('actor.someone')
   const appName = shownName(app.node.name)
 
-  // Load unconfirmed telemetry fields only when the approval names any and the person may confirm them.
-  const needsTf = pending && canDecide && canManage && a.changes.unconfirmed_telemetry_fields > 0
+  // The unconfirmed telemetry fields of now, for a person who may confirm them. The count in the
+  // request is from when the agent asked: fields come in and get confirmed since, so it decides nothing.
+  const needsTf = pending && canDecide && canManage
   const unconfirmedTf = useApi(
     () => (needsTf ? listTelemetryFields(app.node.id, { unconfirmed: true, limit: 100 }) : Promise.resolve({ items: [] as TelemetryField[], next_cursor: null })),
     [app.node.id, needsTf],
   )
   const tfItems = unconfirmedTf.data?.items ?? []
-  const moreTf = Math.max(0, a.changes.unconfirmed_telemetry_fields - tfItems.length)
-  const hasMoreTf = Boolean(unconfirmedTf.data) && (moreTf > 0 || Boolean(unconfirmedTf.data?.next_cursor))
+  const hasMoreTf = Boolean(unconfirmedTf.data?.next_cursor)
+  const tfChoice = (f: TelemetryField): FieldChoice => {
+    const chosen = tfClasses[tfKey(f)]
+    return chosen === undefined ? firstChoice(f) : chosen
+  }
 
   // `null`: the request does not say, so the dialog says that instead of "nothing changes".
   const powers = approvalPowerChanges(a.changes)
@@ -262,6 +267,7 @@ function ApprovalBody({
       const trimmed = comment.trim()
       if (trimmed) body.comment = trimmed
       if (decision === 'approve') {
+        body.review_rules = REVIEW_RULES
         if (a.changes.planned_columns.length > 0) {
           body.classes = a.changes.planned_columns.map((c) => ({
             database_id: c.database_id,
@@ -271,13 +277,11 @@ function ApprovalBody({
             class: colClasses[colKey(c)] ?? c.suggested_class ?? 'personal',
           }))
         }
-        if (tfItems.length > 0) {
-          body.telemetry_fields = tfItems.map((f) => ({
-            field: f.field,
-            kind: f.kind,
-            class: tfClasses[tfKey(f)] ?? f.suggested_class ?? f.class ?? 'personal',
-          }))
-        }
+        const fields = tfItems.flatMap((f) => {
+          const cls = tfChoice(f)
+          return cls === null ? [] : [{ field: f.field, kind: f.kind, class: cls }]
+        })
+        if (fields.length > 0) body.telemetry_fields = fields
       }
       const res = await decideAppApproval(app.node.id, a.id, body)
       onDecided(res)
@@ -348,7 +352,7 @@ function ApprovalBody({
       <Stack gap={2}>
         <h3>{t('apps.changes.title')}</h3>
         <UntrustedNote>{t('apps.changes.untrustedMark')}</UntrustedNote>
-        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown', { agent: agentName })}</Note>}
+        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown', { agent: agentName, pending: pending ? 'yes' : 'no' })}</Note>}
         {a.changes.source && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {
@@ -442,26 +446,20 @@ function ApprovalBody({
           <h3>{t('apps.approvals.telemetryTitle')}</h3>
           {tfItems.map((f) => {
             const key = tfKey(f)
-            const field = shownName(f.field)
             return (
-              <ClassChoice
+              <TelemetryFieldChoice
                 key={key}
-                legend={field}
+                f={f}
                 name={`tf-${key}`}
-                subject={field}
                 agent={agentName}
-                suggested={f.suggested_class}
-                reason={f.suggestion_reason}
-                value={tfClasses[key] ?? f.suggested_class ?? f.class ?? 'personal'}
+                value={tfChoice(f)}
                 disabled={busy}
                 onChange={(cls) => setTfClasses((prev) => ({ ...prev, [key]: cls }))}
               />
             )
           })}
           {hasMoreTf && (
-            <Note>
-              {moreTf > 0 ? t('apps.approvals.telemetryMore', { n: moreTf }) : t('apps.approvals.telemetryMoreUnknown')}
-            </Note>
+            <Note>{t('apps.approvals.telemetryMoreUnknown')}</Note>
           )}
         </Stack>
       )}
@@ -474,7 +472,7 @@ function ApprovalBody({
       )}
 
       {pending && canDecide && !canManage && a.changes.unconfirmed_telemetry_fields > 0 && (
-        <Note>{t('apps.approvals.telemetryNeedsManage', { n: a.changes.unconfirmed_telemetry_fields })}</Note>
+        <Note>{t('apps.approvals.telemetryNeedsManage')}</Note>
       )}
 
       {pending && !canDecide && (

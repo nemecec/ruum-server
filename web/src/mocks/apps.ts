@@ -9,6 +9,7 @@
 import { http, type HttpHandler } from 'msw'
 import type { Schemas } from '../api/client'
 import type { AppApproval } from '../pages/apps/api'
+import { REVIEW_RULES } from '../pages/apps/changes'
 import { byUser, db, ids, userRef } from './db'
 import { Fail, findNode, membership, newId, now, page, placeName, record, route } from './handlers'
 
@@ -379,6 +380,13 @@ export function appState(id: string): AppState {
   const s = apps().get(id)
   if (!s) throw new Error(`no mock app ${id}`)
   return s
+}
+
+/** The classes that the server takes for a field (`confirmable` in the core's telemetry/query.rs), with one name of its deny-list. */
+function confirmableClasses(field: string, kind: Schemas['TelemetryFieldKind']): Schemas['DataClass'][] {
+  const denied = field === 'password'
+  if (kind === 'metric_label') return denied ? [] : ['normal']
+  return denied ? ['secret'] : ['normal', 'personal', 'secret']
 }
 
 /** Test setup: adds an agent publish approval request to `appId` and returns it. */
@@ -874,7 +882,9 @@ export const appHandlers: HttpHandler[] = [
     const { s } = findApp(params.node_id, tenant)
     if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading telemetry fields needs edit on the app.')
     const unconfirmed = query.get('unconfirmed') === 'true'
-    const items = s.telemetryFields.filter((f) => !unconfirmed || !f.confirmed)
+    const items = s.telemetryFields
+      .filter((f) => !unconfirmed || !f.confirmed)
+      .map((f) => ({ ...f, confirmable_classes: confirmableClasses(f.field, f.kind) }))
     return page(items, query)
   }),
   route('post', '/v1/apps/{node_id}/pseudonyms', ({ params, body, tenant }) => {
@@ -1017,6 +1027,14 @@ export const appHandlers: HttpHandler[] = [
     if (!own && !s.perms.configure) throw new Fail(403, 'permission_denied', 'Only the agent user or an app manager may decide.')
     if (!s.perms.publish) throw new Fail(403, 'permission_denied', 'Deciding a publish request needs publish permission.')
     if (a.status !== 'pending') throw new Fail(409, 'conflict', `The approval is ${a.status}, not pending.`)
+    if (body.decision === 'approve' && body.review_rules !== REVIEW_RULES) {
+      throw new Fail(409, 'conflict', 'This page does not show all that the request names.', 'approval_stale', { reason: 'review_rules' })
+    }
+    for (const [i, tf] of (body.telemetry_fields ?? []).entries()) {
+      if (!confirmableClasses(tf.field, tf.kind).includes(tf.class)) {
+        throw new Fail(422, 'validation_failed', 'This field cannot have this class.', `/telemetry_fields/${i}/class`)
+      }
+    }
     const at = now()
     a.status = body.decision === 'approve' ? 'approved' : 'denied'
     a.decided_by = ids.ada

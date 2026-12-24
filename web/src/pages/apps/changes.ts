@@ -10,6 +10,14 @@ import type { Schemas } from '../../api/client'
 import type { AppApiTerms, AppApproval, Deployment } from './api'
 
 /**
+ * The version of the review rules that this code shows: every part of `changes` that an approval is
+ * bound to. An approval sends it, so the server refuses one from a page that stayed open while Ruum was
+ * updated. The same number as `REVIEW_RULES` in the core (`apps/approvals.rs`): raise it only together
+ * with the lines that show the new parts, and never read it from an answer.
+ */
+export const REVIEW_RULES = 3
+
+/**
  * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
  * bindings name; `null` when that could not be read. The live version binds the database itself.
  */

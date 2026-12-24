@@ -410,7 +410,8 @@ function LookupPersonDialog({
 }) {
   const fields = useApi(() => listAllTelemetryFields(appId), [appId])
   const personalFields = useMemo(
-    () => [...new Set((fields.data?.items ?? []).filter((f) => f.class === 'personal').map((f) => f.field))],
+    // Not metric labels: Ruum drops their values and never stores a stand-in.
+    () => [...new Set((fields.data?.items ?? []).filter((f) => f.class === 'personal' && f.kind !== 'metric_label').map((f) => f.field))],
     [fields.data],
   )
   const [field, setField] = useState('')
