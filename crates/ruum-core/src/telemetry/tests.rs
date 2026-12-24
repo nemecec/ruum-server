@@ -1625,6 +1625,7 @@ async fn server_logs_redact_ips_and_keep_code_paths() {
 fn addresses_go_and_code_paths_stay() {
     for (text, clean) in [
         ("peer=xabcd::1y", "peer=x[redacted-ip]y"),
+        ("peer=xfdab::cy", "peer=x[redacted-ip]y"),
         (
             "x2001:db8::1 id7fe80::1:2",
             "x[redacted-ip] id7[redacted-ip]",

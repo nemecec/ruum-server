@@ -1372,8 +1372,13 @@ pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> 
     if let Some((first, second)) = path {
         let alone = !touched && first.len() == 4 && second.len() == 4;
         let shape = starts_an_address(first) || alone;
-        // Without a digit a word like `Buffed::default` holds such a group too (`ffed`).
-        return shape && (has_digit || (one_case && !touched));
+        // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
+        // like a private address (`fdab`, `fcde`).
+        let private = matches!(
+            first.as_bytes(),
+            [b'f' | b'F', b'c' | b'd' | b'C' | b'D', ..]
+        );
+        return shape && (has_digit || (one_case && (private || !touched)));
     }
     if lettered && touched {
         // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
