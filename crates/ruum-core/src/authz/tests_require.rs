@@ -388,9 +388,12 @@ async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
         );
     }
 
-    // A right of their own: a direct grant, a group, a grant on the parent, a member link.
-    let [direct, grouped, above, linked, stranger] = std::array::from_fn(|_| UserId::new());
+    // A right of their own: a direct grant, a group, a grant on the parent, a member link
+    // (including a guest who owns the source folder of a member link, backlog P-199).
+    let [direct, grouped, above, linked, linked_owner, stranger] =
+        std::array::from_fn(|_| UserId::new());
     let folder = NodeId::new();
+    let owned_folder = NodeId::new();
     let touch = |r: &str| RelationshipUpdate::Touch(r.parse().unwrap());
     w.authz
         .write(vec![
@@ -400,6 +403,8 @@ async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
             touch(&format!("node:{}#viewer@user:{above}", w.private)),
             touch(&format!("node:{app}#collection@node:{folder}")),
             touch(&format!("node:{folder}#viewer@user:{linked}")),
+            touch(&format!("node:{app}#collection@node:{owned_folder}")),
+            touch(&format!("node:{owned_folder}#owner@user:{linked_owner}")),
         ])
         .await
         .unwrap();
@@ -409,6 +414,7 @@ async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
         (grouped, true),
         (above, true),
         (linked, true),
+        (linked_owner, true),
         (stranger, false),
         (w.guest, false),
         (w.guest_view, false),

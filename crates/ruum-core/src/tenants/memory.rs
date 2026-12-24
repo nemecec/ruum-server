@@ -344,6 +344,23 @@ impl TenantStore for MemoryTenantStore {
         Ok(())
     }
 
+    async fn record_email_grants_bound(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let ctx = Context {
+            tenant,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        self.area
+            .audit(&ctx, "email_grants.bound", "user", user, data)
+            .await
+    }
+
     async fn principal_names(
         &self,
         tenant: TenantId,
@@ -892,6 +909,9 @@ impl TenantStore for MemoryTenantStore {
             };
             if let Some(c) = self.area.cleanup_hook() {
                 c.invitation_accepted(&ctx, &email, user).await?;
+            }
+            if let Some(roles) = self.area.role_cleanup_hook() {
+                roles.invitation_accepted(&ctx, &email, user).await?;
             }
             self.area
                 .audit(

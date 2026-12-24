@@ -10913,6 +10913,12 @@ components:
         share:
           type: boolean
           description: Grants on the node and all app roles.
+        manage_roles:
+          type: boolean
+          description: >-
+            Give and take app roles: `share` on the app node, or a holder of the live manifest's
+            `grants_roles` role (after the agent's scope). The server always sends it (not in
+            `required`, additive; backlog P-133).
     AppBinding:
       type: object
       description: A binding of a deployment, resolved at deploy time (design 9.1, 9.4, 9.10).

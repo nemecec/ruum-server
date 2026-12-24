@@ -2351,4 +2351,54 @@ pub(crate) mod tests {
         .await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    /// Backlog P-71: `GET /v1/tenants` returns the same `app_approval` and `app_slug` fields
+    /// that `GET /v1/tenants/{tenant_id}` adds.
+    #[tokio::test]
+    async fn list_tenants_includes_app_approval_and_slug() {
+        let (app, oidc, _state) = app();
+        let (cookie, csrf, _user, home) = signed_in(&app, &oidc, "sluggy@example.test").await;
+
+        let list = call(&app, Method::GET, "/v1/tenants", &[("cookie", &cookie)], None).await;
+        assert_eq!(list.status, StatusCode::OK);
+        let before = list.body["items"][0]["tenant"].clone();
+        assert_eq!(
+            before["app_approval"],
+            json!({ "public_apps": false, "custom_domains": false })
+        );
+        assert_eq!(before["app_slug"], json!(null));
+
+        // Choose a slug on the personal tenant, then verify `listTenants` matches `getTenant`.
+        let patch = call(
+            &app,
+            Method::PATCH,
+            &format!("/v1/tenants/{home}"),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+            Some(json!({ "app_slug": "sluggy-apps" })),
+        )
+        .await;
+        assert_eq!(patch.status, StatusCode::OK);
+
+        let one = call(
+            &app,
+            Method::GET,
+            &format!("/v1/tenants/{home}"),
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(one.status, StatusCode::OK);
+        let list = call(&app, Method::GET, "/v1/tenants", &[("cookie", &cookie)], None).await;
+        assert_eq!(list.status, StatusCode::OK);
+        let listed = list.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tenant"]["id"] == home.to_string())
+            .unwrap()["tenant"]
+            .clone();
+        assert_eq!(listed["app_slug"], json!("sluggy-apps"));
+        assert_eq!(listed["app_approval"], one.body["app_approval"]);
+        assert_eq!(listed, one.body);
+    }
 }

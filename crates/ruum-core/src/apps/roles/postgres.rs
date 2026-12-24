@@ -138,6 +138,99 @@ pub(crate) async fn remove_user_grants(
     Ok((gone.len(), updates))
 }
 
+/// Binds the email app role grants of `email` in `ctx.tenant` to `user` (backlog S-44), in the
+/// caller's transaction (which has set `ruum.tenant_id`). Only grants on live app nodes bind:
+/// trashed apps stay email grants until restored, so a concurrent purge never misses a tuple
+/// (matching `tenants::postgres::bind_email_grants`, TREE1-RC-3). Locks live app nodes `for
+/// share` before the grant rows `for update`. Returns the tuple updates for the caller's outbox
+/// row and the bound grant IDs and grantors.
+pub(crate) async fn bind_email_grants(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context,
+    email: &str,
+    user: UserId,
+) -> Result<(Vec<RelationshipUpdate>, BoundRoleGrants)> {
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "select id from nodes where tenant_id = $1 and trashed_at is null and id in \
+         (select app_node_id from app_role_grants where tenant_id = $1 \
+          and grantee_kind = 'email' and lower(grantee_email) = lower($2)) \
+         order by id for share",
+    )
+    .bind(ctx.tenant)
+    .bind(email)
+    .fetch_all(&mut *conn)
+    .await?;
+    if live.is_empty() {
+        return Ok((Vec::new(), BoundRoleGrants::default()));
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from app_role_grants where tenant_id = $1 \
+         and app_node_id = any($3) and grantee_kind = 'email' \
+         and lower(grantee_email) = lower($2) order by id for update"
+    )))
+    .bind(ctx.tenant)
+    .bind(email)
+    .bind(&live)
+    .fetch_all(&mut *conn)
+    .await?;
+    let grants = rows.iter().map(grant_row).collect::<Result<Vec<_>>>()?;
+    let mut updates = Vec::new();
+    let mut bound = BoundRoleGrants::default();
+    for g in &grants {
+        bound.grant_ids.push(g.id);
+        if !bound.granted_by.contains(&g.granted_by.actor) {
+            bound.granted_by.push(g.granted_by.actor);
+        }
+        journal(
+            &mut *conn,
+            ctx,
+            g.app_id,
+            EventType::AppRoleRevoked,
+            event_data(g),
+        )
+        .await?;
+        let held: bool = sqlx::query_scalar(
+            "select exists (select 1 from app_role_grants where tenant_id = $1 \
+             and app_node_id = $2 and role = $3 and grantee_kind = 'user' and grantee_id = $4)",
+        )
+        .bind(ctx.tenant)
+        .bind(g.app_id)
+        .bind(&g.role)
+        .bind(user.0)
+        .fetch_one(&mut *conn)
+        .await?;
+        if held {
+            sqlx::query("delete from app_role_grants where tenant_id = $1 and id = $2")
+                .bind(ctx.tenant)
+                .bind(g.id)
+                .execute(&mut *conn)
+                .await?;
+            continue;
+        }
+        sqlx::query(
+            "update app_role_grants set grantee_kind = 'user', grantee_id = $3, \
+             grantee_email = null where tenant_id = $1 and id = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(g.id)
+        .bind(user.0)
+        .execute(&mut *conn)
+        .await?;
+        let mut b = g.clone();
+        b.grantee = Grantee::User { id: user };
+        journal(
+            &mut *conn,
+            ctx,
+            g.app_id,
+            EventType::AppRoleGranted,
+            event_data(&b),
+        )
+        .await?;
+        updates.extend(b.tuple().map(RelationshipUpdate::Touch));
+    }
+    Ok((updates, bound))
+}
+
 impl PgRoleStore {
     /// Stores the updates in the outbox of `tx` (nothing for none).
     async fn enqueue(
@@ -156,17 +249,14 @@ impl PgRoleStore {
             outbox::apply_after_commit(&self.pool, authz, tenant, &[id]).await;
         }
     }
-}
 
-#[async_trait]
-impl RoleStore for PgRoleStore {
-    async fn add(
+    async fn insert_in(
         &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
         ctx: &Context,
         authz: &dyn Authz,
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
-        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         let (kind, user, email) = grantee_columns(&grant.stored_grantee());
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_role_grants (tenant_id, id, app_node_id, role, grantee_kind, \
@@ -208,6 +298,62 @@ impl RoleStore for PgRoleStore {
         tx.commit().await?;
         self.after_commit(authz, ctx.tenant, ob).await;
         Ok(Written { value: row, change })
+    }
+}
+
+#[async_trait]
+impl RoleStore for PgRoleStore {
+    async fn add(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        grant: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        let tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        self.insert_in(tx, ctx, authz, grant).await
+    }
+
+    async fn add_checked(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        grant: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "select id from nodes where tenant_id = $1 and id = $2 and trashed_at is null for share",
+        )
+        .bind(ctx.tenant)
+        .bind(grant.app_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Err(Error::not_found("app"));
+        }
+        if let Grantee::User { id } = &grant.grantee {
+            // Lock the grantee's membership row `for share` so a concurrent `removeMember`
+            // either finishes before this check or waits until after this insert and deletes
+            // the grant and its tuple (backlog S-53).
+            let role: Option<MemberRole> = sqlx::query_scalar(
+                "select role from memberships where tenant_id = $1 and user_id = $2 for share",
+            )
+            .bind(ctx.tenant)
+            .bind(*id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match role {
+                None => return Err(crate::sharing::rules::no_such_user()),
+                Some(MemberRole::Guest) => {
+                    let policy =
+                        crate::sharing::postgres::policy_of(&mut *tx, ctx.tenant).await?;
+                    if !policy.allow_guests {
+                        return Err(crate::sharing::rules::guests_refused());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        self.insert_in(tx, ctx, authz, grant).await
     }
 
     async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<RoleGrant>> {
@@ -323,69 +469,22 @@ impl RoleStore for PgRoleStore {
         email: &str,
         user: UserId,
     ) -> Result<usize> {
+        Ok(self.bind_email_details(ctx, authz, email, user).await?.count())
+    }
+
+    async fn bind_email_details(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        email: &str,
+        user: UserId,
+    ) -> Result<BoundRoleGrants> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {COLUMNS} from app_role_grants where tenant_id = $1 \
-             and grantee_kind = 'email' and lower(grantee_email) = lower($2) order by id for update"
-        )))
-        .bind(ctx.tenant)
-        .bind(email)
-        .fetch_all(&mut *tx)
-        .await?;
-        let grants = rows.iter().map(grant_row).collect::<Result<Vec<_>>>()?;
-        let mut updates = Vec::new();
-        for g in &grants {
-            journal(
-                &mut tx,
-                ctx,
-                g.app_id,
-                EventType::AppRoleRevoked,
-                event_data(g),
-            )
-            .await?;
-            let held: bool = sqlx::query_scalar(
-                "select exists (select 1 from app_role_grants where tenant_id = $1 \
-                 and app_node_id = $2 and role = $3 and grantee_kind = 'user' and grantee_id = $4)",
-            )
-            .bind(ctx.tenant)
-            .bind(g.app_id)
-            .bind(&g.role)
-            .bind(user.0)
-            .fetch_one(&mut *tx)
-            .await?;
-            if held {
-                sqlx::query("delete from app_role_grants where tenant_id = $1 and id = $2")
-                    .bind(ctx.tenant)
-                    .bind(g.id)
-                    .execute(&mut *tx)
-                    .await?;
-                continue;
-            }
-            sqlx::query(
-                "update app_role_grants set grantee_kind = 'user', grantee_id = $3, \
-                 grantee_email = null where tenant_id = $1 and id = $2",
-            )
-            .bind(ctx.tenant)
-            .bind(g.id)
-            .bind(user.0)
-            .execute(&mut *tx)
-            .await?;
-            let mut b = g.clone();
-            b.grantee = Grantee::User { id: user };
-            journal(
-                &mut tx,
-                ctx,
-                g.app_id,
-                EventType::AppRoleGranted,
-                event_data(&b),
-            )
-            .await?;
-            updates.extend(b.tuple().map(RelationshipUpdate::Touch));
-        }
+        let (updates, bound) = bind_email_grants(&mut tx, ctx, email, user).await?;
         let ob = Self::enqueue(&mut tx, ctx.tenant, &updates).await?;
         tx.commit().await?;
         self.after_commit(authz, ctx.tenant, ob).await;
-        Ok(grants.len())
+        Ok(bound)
     }
 
     async fn remove_user(&self, ctx: &Context, authz: &dyn Authz, user: UserId) -> Result<usize> {

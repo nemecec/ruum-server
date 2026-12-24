@@ -711,18 +711,26 @@ impl IdentityStore for MemoryIdentityStore {
         if let (Some(t), Some(hook)) = (&new_tenant, self.area.root_hook()) {
             hook.root_created(t, user.id);
         }
-        // Email grants to a verified email of a trusted provider bind to the user (the sharing
-        // side, through the hook). A failure here does not fail the sign-in.
+        // Email grants and app role email grants to a verified email of a trusted provider bind
+        // to the user (through the sharing and app role hooks; backlog S-44). A failure here
+        // does not fail the sign-in.
         if user.email_verified
             && login.email_verified
             && login
                 .email
                 .as_deref()
                 .is_some_and(|e| e.eq_ignore_ascii_case(&user.email))
-            && let Some(c) = self.area.cleanup_hook()
-            && let Err(e) = c.verified_email_signed_in(&user.email, user.id).await
         {
-            tracing::warn!(error = %e, user = %user.id, "could not bind email grants");
+            if let Some(c) = self.area.cleanup_hook()
+                && let Err(e) = c.verified_email_signed_in(&user.email, user.id).await
+            {
+                tracing::warn!(error = %e, user = %user.id, "could not bind email grants");
+            }
+            if let Some(roles) = self.area.role_cleanup_hook()
+                && let Err(e) = roles.verified_email_signed_in(&user.email, user.id).await
+            {
+                tracing::warn!(error = %e, user = %user.id, "could not bind email app role grants");
+            }
         }
         Ok(user)
     }
@@ -995,10 +1003,14 @@ impl IdentityStore for MemoryIdentityStore {
             }
             checked.insert(session, now);
         }
+        let mut total = 0;
         if let Some(c) = self.area.cleanup_hook() {
-            c.verified_email_signed_in(&email, user).await?;
+            total += c.verified_email_signed_in(&email, user).await?;
         }
-        Ok(0)
+        if let Some(roles) = self.area.role_cleanup_hook() {
+            total += roles.verified_email_signed_in(&email, user).await?;
+        }
+        Ok(total)
     }
 
     async fn list_app_passwords(&self, ctx: &Context) -> Result<Vec<AppPassword>> {

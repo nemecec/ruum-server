@@ -397,20 +397,31 @@ impl RolePurge {
     }
 }
 
-/// The app role part of `removeMember` for a tenant store that runs it through a hook (the
-/// in-memory store; backlog S-43): the removed user's role grants and their `holder` tuples
-/// go, so a person who left keeps no `use` of an app through an app role. Agents act only
-/// for their user (and are disabled when the user leaves), so they lose it too. The Postgres
-/// tenant store deletes the same rows in its own transaction
-/// ([`postgres::remove_user_grants`]).
+/// The app role part of `removeMember` (backlog S-43), `acceptInvitation` and verified-email
+/// sign-in (backlog S-44) for a tenant store that runs it through a hook (the in-memory store).
+/// On removal, the user's role grants and their `holder` tuples go, so a person who left keeps
+/// no `use` of an app through an app role. On sign-in with a verified email, pending email role
+/// grants bind in every tenant where the person is a member or where `allow_guests` is true
+/// (making them a guest with `member.added` and `email_grants.bound` audit entries). The
+/// Postgres tenant store does the same in its own transactions
+/// ([`postgres::remove_user_grants`], [`postgres::bind_email_grants`]).
 pub struct RoleMemberCleanup {
     authz: Arc<dyn Authz>,
     roles: Arc<dyn RoleStore>,
+    tenants: Arc<dyn crate::tenants::TenantStore>,
 }
 
 impl RoleMemberCleanup {
-    pub fn new(authz: Arc<dyn Authz>, roles: Arc<dyn RoleStore>) -> Self {
-        Self { authz, roles }
+    pub fn new(
+        authz: Arc<dyn Authz>,
+        roles: Arc<dyn RoleStore>,
+        tenants: Arc<dyn crate::tenants::TenantStore>,
+    ) -> Self {
+        Self {
+            authz,
+            roles,
+            tenants,
+        }
     }
 }
 
@@ -421,6 +432,68 @@ impl crate::tenants::MemberCleanup for RoleMemberCleanup {
             .remove_user(ctx, self.authz.as_ref(), user)
             .await
             .map(|_| ())
+    }
+
+    async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
+        self.roles
+            .bind_email(ctx, self.authz.as_ref(), email, user)
+            .await
+            .map(|_| ())
+    }
+
+    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<usize> {
+        if email.trim().is_empty() {
+            return Ok(0);
+        }
+        let tenants = self.roles.tenants_with_email(email).await?;
+        let mut total = 0;
+        for t in tenants {
+            let _hold = self.tenants.hold_limits(t).await?;
+            let old = self.tenants.role_of(t, user).await?;
+            if old.is_none() && !self.tenants.find(t).await?.policy.allow_guests {
+                continue;
+            }
+            let ctx = Context {
+                tenant: t,
+                actor: Actor::user(user),
+                scope: None,
+                idempotency_key: None,
+            };
+            let bound = self
+                .roles
+                .bind_email_details(&ctx, self.authz.as_ref(), email, user)
+                .await?;
+            if bound.count() == 0 {
+                continue;
+            }
+            if old.is_none() {
+                self.tenants
+                    .add_guest_from_email_grant(
+                        t,
+                        user,
+                        serde_json::json!({
+                            "role": MemberRole::Guest,
+                            "via": "email_grant",
+                            "grant_ids": [],
+                            "app_role_grant_ids": bound.grant_ids,
+                            "granted_by": bound.granted_by,
+                        }),
+                    )
+                    .await?;
+            }
+            self.tenants
+                .record_email_grants_bound(
+                    t,
+                    user,
+                    serde_json::json!({
+                        "email_grants_bound": 0,
+                        "app_role_grants_bound": bound.count(),
+                    }),
+                )
+                .await?;
+            total += bound.count();
+        }
+        Ok(total)
     }
 }
 
@@ -528,6 +601,20 @@ pub fn duplicate() -> Error {
     )
 }
 
+/// What [`RoleStore::bind_email_details`] (and [`postgres::bind_email_grants`]) bound: the
+/// grant IDs and who made them, for `member.added` and `email_grants.bound` audit entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundRoleGrants {
+    pub grant_ids: Vec<Uuid>,
+    pub granted_by: Vec<crate::actor::PrincipalRef>,
+}
+
+impl BoundRoleGrants {
+    pub fn count(&self) -> usize {
+        self.grant_ids.len()
+    }
+}
+
 /// The rows of `app_role_grants`. Every method names its tenant and touches only its rows; the
 /// Postgres statements filter by `tenant_id` and run in a transaction of the tenant (forced
 /// row-level security). Writes record the actor pair of `ctx` and write the journal entry and
@@ -535,6 +622,13 @@ pub fn duplicate() -> Error {
 /// in the transaction of the row.
 #[async_trait]
 pub trait RoleStore: Send + Sync {
+    /// Gives an in-memory store access to the tenant store so [`Self::add_checked`] can check
+    /// membership under the tenant's limit lock (backlog S-53). The Postgres store locks
+    /// `memberships` in SQL and ignores this.
+    fn set_tenants(&self, tenants: Arc<dyn crate::tenants::TenantStore>) {
+        let _ = tenants;
+    }
+
     /// Inserts a grant, writes `app.role_granted` and its tuple. `conflict` ([`duplicate`]) when
     /// the grantee already holds the role; `not_found` for an app of another tenant.
     async fn add(
@@ -543,6 +637,20 @@ pub trait RoleStore: Send + Sync {
         authz: &dyn Authz,
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>>;
+
+    /// Like [`Self::add`], and for a user grantee locks the membership row in the same
+    /// transaction (`for share` in Postgres, under the tenant's limit lock in memory) and checks
+    /// that the user is still in the tenant (and passes `allow_guests` if a guest), so a
+    /// concurrent `removeMember` never leaves an app role grant behind (backlog S-53). Also
+    /// refuses a trashed app node.
+    async fn add_checked(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        grant: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        self.add(ctx, authz, grant).await
+    }
 
     /// One grant of an app.
     async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<RoleGrant>>;
@@ -569,6 +677,13 @@ pub trait RoleStore: Send + Sync {
     /// The number of grants of each role of the app that has any.
     async fn counts(&self, tenant: TenantId, app: NodeId) -> Result<BTreeMap<String, u32>>;
 
+    /// The tenants that hold at least one pending email role grant for `email` (case
+    /// insensitive), sorted and deduplicated. For the in-memory sign-in bind hook (backlog S-44).
+    async fn tenants_with_email(&self, email: &str) -> Result<Vec<TenantId>> {
+        let _ = email;
+        Ok(Vec::new())
+    }
+
     /// Binds the email grants of `email` in `ctx.tenant` to `user` (a sign-in with that email as
     /// a verified email, as `addGrant`'s email grants bind): each becomes a user grant with its
     /// tuple, or is deleted when the user already holds that role. Returns how many were bound.
@@ -579,6 +694,19 @@ pub trait RoleStore: Send + Sync {
         email: &str,
         user: UserId,
     ) -> Result<usize>;
+
+    /// Like [`Self::bind_email`], returning the bound grant IDs and who made them (for
+    /// `member.added` and `email_grants.bound` audit entries, backlog S-44).
+    async fn bind_email_details(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        email: &str,
+        user: UserId,
+    ) -> Result<BoundRoleGrants> {
+        let _ = self.bind_email(ctx, authz, email, user).await?;
+        Ok(BoundRoleGrants::default())
+    }
 
     /// Deletes every user grant of `user` in `ctx.tenant` (the app role part of `removeMember`,
     /// backlog S-43), with an `app.role_revoked` entry and the delete of its `holder` tuple
@@ -729,10 +857,14 @@ impl AppService {
         )
     }
 
-    /// The app role part of `removeMember` (register it with the tenant store,
-    /// [`crate::tenants::TenantStore::set_app_role_cleanup`]).
+    /// The app role part of `removeMember`, `acceptInvitation` and verified-email sign-in
+    /// (register it with the tenant store, [`crate::tenants::TenantStore::set_app_role_cleanup`]).
     pub fn role_member_cleanup(&self) -> RoleMemberCleanup {
-        RoleMemberCleanup::new(self.deps().authz.clone(), self.deps().roles.clone())
+        RoleMemberCleanup::new(
+            self.deps().authz.clone(),
+            self.deps().roles.clone(),
+            self.deps().tenants.clone(),
+        )
     }
 
     /// Writes the active flags of `app` from its live manifest now (the fixtures, which seed a
@@ -916,6 +1048,25 @@ impl AppService {
         Err(scope_as_denied(refused))
     }
 
+    /// Whether the caller holds the live manifest's `grants_roles` role (for
+    /// `AppPermissions.manage_roles`, backlog P-133). Uses the same scope and graph check as
+    /// `addAppRoleGrant` and `removeAppRoleGrant`.
+    pub(crate) async fn holds_grants_roles_in(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        manifest: Option<&Value>,
+    ) -> Result<bool> {
+        let Some(m) = manifest else {
+            return Ok(false);
+        };
+        let live = manifest_roles(m);
+        let Some(g) = live.iter().find(|r| r.grants_roles) else {
+            return Ok(false);
+        };
+        self.holds_as_caller(ctx, app, &g.name).await
+    }
+
     /// Whether the caller holds the active role `role` of `app` (its `has` in the graph). For
     /// an agent, its scope must reach the app node and allow `share` there (its user's right
     /// intersected with its scope, as `addGrant`).
@@ -1019,7 +1170,7 @@ impl AppService {
         }
         let grantee = self.checked_grantee(ctx, req.grantee).await?;
         self.roles()
-            .add(
+            .add_checked(
                 ctx,
                 &*self.deps().authz,
                 NewRoleGrant {

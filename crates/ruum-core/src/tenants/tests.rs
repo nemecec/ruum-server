@@ -1904,11 +1904,176 @@ async fn postgres_an_accept_of_the_previous_release_does_not_fail_a_removal(pool
     }
 }
 
+/// Card PEOPLE, AUTHZ-3 / AUTH-4: an OAuth consent (both for a new agent and for an existing
+/// agent) that races `removeMember` leaves no live agent and no usable authorization code.
+async fn a_removed_member_gets_no_oauth_grant_during_removal(a: Area) {
+    use crate::agents::oauth::{AuthorizationRequest, ClientRegistration, Consent, TokenRequest};
+    use crate::identity::secret::pkce_challenge;
+
+    const REDIRECT: &str = "http://127.0.0.1:41234/callback";
+    const VERIFIER: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    let t = team(&a).await;
+    let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+    let client = a
+        .oauth
+        .register_client(ClientRegistration {
+            client_name: "RaceClient".into(),
+            redirect_uris: vec![REDIRECT.into()],
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: None,
+            client_uri: None,
+            logo_uri: None,
+            software_id: None,
+            software_version: None,
+        })
+        .await
+        .unwrap();
+    let existing = a
+        .agents
+        .register(
+            &ctx(tid, who),
+            NewAgent {
+                name: "existing".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Edit,
+                    expires_at: None,
+                    budget: Budget::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let req_for = || AuthorizationRequest {
+        client_id: client.client_id.clone(),
+        redirect_uri: REDIRECT.into(),
+        code_challenge: pkce_challenge(VERIFIER),
+        state: Some("s".into()),
+        resource: a.tokens.audience().to_string(),
+        expires_at: crate::now() + time::Duration::minutes(10),
+    };
+    let req_existing = a.oauth.start_authorization(req_for()).await.unwrap();
+    let req_new = a.oauth.start_authorization(req_for()).await.unwrap();
+
+    let hold = a.tenants.hold_limits(tid).await.unwrap();
+    let tenants = a.tenants.clone();
+    let remove = tokio::spawn(async move { tenants.remove_member(&oc, who).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let oauth1 = a.oauth.clone();
+    let consent_existing = tokio::spawn(async move {
+        oauth1
+            .consent(
+                &Actor::user(who),
+                Consent {
+                    request: req_existing,
+                    approve: true,
+                    tenant_id: Some(tid),
+                    agent_id: Some(existing.id),
+                    new_agent: None,
+                },
+            )
+            .await
+    });
+    let oauth2 = a.oauth.clone();
+    let consent_new = tokio::spawn(async move {
+        oauth2
+            .consent(
+                &Actor::user(who),
+                Consent {
+                    request: req_new,
+                    approve: true,
+                    tenant_id: Some(tid),
+                    agent_id: None,
+                    new_agent: Some(NewAgent {
+                        name: "via-oauth".into(),
+                        description: None,
+                        scope: AgentScope {
+                            subtree: None,
+                            max_role: Role::Edit,
+                            expires_at: None,
+                            budget: Budget::default(),
+                        },
+                    }),
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(hold);
+    remove.await.unwrap().unwrap();
+
+    for res in [consent_existing.await.unwrap(), consent_new.await.unwrap()] {
+        if let Ok(redirect) = res {
+            let auth_code = url::Url::parse(&redirect)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            let exchanged = a
+                .oauth
+                .token(TokenRequest::AuthorizationCode {
+                    code: auth_code,
+                    code_verifier: VERIFIER.into(),
+                    client_id: client.client_id.clone(),
+                    redirect_uri: REDIRECT.into(),
+                    resource: None,
+                })
+                .await;
+            assert_eq!(
+                exchanged.unwrap_err().error,
+                "invalid_grant",
+                "a code from a racing consent never exchanges after removal"
+            );
+        }
+    }
+    assert_eq!(
+        code(a.agents.authenticate(tid, existing.id).await),
+        ErrorCode::AgentDisabled
+    );
+    // After the removal, consenting to the removed person's existing agent is always refused
+    // and leaves no live OAuth grant row.
+    let req_after = a.oauth.start_authorization(req_for()).await.unwrap();
+    let after = a
+        .oauth
+        .consent(
+            &Actor::user(who),
+            Consent {
+                request: req_after,
+                approve: true,
+                tenant_id: Some(tid),
+                agent_id: Some(existing.id),
+                new_agent: None,
+            },
+        )
+        .await;
+    assert_eq!(code(after), ErrorCode::NotFound);
+    if let Some(pool) = &a.pool {
+        let mut tx = system(pool).await;
+        let live_grants: i64 = sqlx::query_scalar(
+            "select count(*) from agent_oauth_grants where tenant_id = $1 \
+             and agent_id = $2 and ended_at is null",
+        )
+        .bind(tid)
+        .bind(existing.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(live_grants, 0, "no live OAuth grant after removal");
+    }
+}
+
 crate::conformance!(
     a_paused_agent_of_a_removed_person_stays_off,
     a_removed_person_keeps_no_role_in_the_graph,
     two_owners_who_leave_at_once_leave_one,
     a_removed_person_gets_no_live_agent,
+    a_removed_member_gets_no_oauth_grant_during_removal,
     a_removed_or_demoted_admin_leaves_no_open_invitation,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
@@ -2231,6 +2396,418 @@ mod email_grants {
         .await
         .unwrap();
         assert_eq!(accepted, 2);
+    }
+
+    /// Backlog S-44 (Postgres): an app role given to an email address binds at the person's
+    /// first verified sign-in (with no other share), at a web-session bind check, and at
+    /// `acceptInvitation`; never for an unverified email, never while `allow_guests` is off,
+    /// and never while the app node is in the trash.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_email_app_role_grant_binds_at_sign_in_and_respects_policy(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::apps::roles::{
+            NewRoleGrant, RoleStore as _, active_role_tuple, active_tuple, postgres::PgRoleStore,
+        };
+        use crate::authz::{Authz as _, ObjectRef, RelationshipUpdate, SubjectRef};
+        use crate::sharing::Grantee;
+
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, t.tenant.id, t.owner.id).await;
+        let roles = PgRoleStore::new(pool.clone());
+        let authz = crate::authz::memory::MemoryAuthz::default();
+        authz
+            .write(vec![
+                RelationshipUpdate::Touch(active_tuple(app, "approver")),
+                RelationshipUpdate::Touch(active_role_tuple(app, "approver")),
+            ])
+            .await
+            .unwrap();
+        let oc = ctx(t.tenant.id, t.owner.id);
+
+        let add_email_role = |email: &str| {
+            let roles = &roles;
+            let authz = &authz;
+            let oc = &oc;
+            let email = email.to_string();
+            async move {
+                roles
+                    .add(
+                        oc,
+                        authz,
+                        NewRoleGrant {
+                            id: Uuid::now_v7(),
+                            app_id: app,
+                            role: "approver".into(),
+                            grantee: Grantee::Email { email },
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .value
+                    .id
+            }
+        };
+
+        // 1. Unverified first sign-in binds nothing.
+        let unv_email = format!("unv-role-{}@example.test", Uuid::now_v7().simple());
+        let unv_grant = add_email_role(&unv_email).await;
+        let mut unv_login = login(&unv_email);
+        unv_login.email_verified = false;
+        let unv = a.identity.upsert_from_login(&unv_login).await.unwrap();
+        assert_eq!(a.tenants.role_of(t.tenant.id, unv.id).await.unwrap(), None);
+        assert!(matches!(
+            roles.get(t.tenant.id, app, unv_grant).await.unwrap().unwrap().grantee,
+            Grantee::Email { .. }
+        ));
+
+        // 2. Verified first sign-in binds with no node share at all.
+        let first_email = format!("first-role-{}@example.test", Uuid::now_v7().simple());
+        let first_grant = add_email_role(&first_email.to_uppercase()).await;
+        let first = a.identity.upsert_from_login(&login(&first_email)).await.unwrap();
+        crate::authz::outbox::apply_pending(&pool, &authz, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            a.tenants.role_of(t.tenant.id, first.id).await.unwrap(),
+            Some(MemberRole::Guest)
+        );
+        assert_eq!(
+            roles.get(t.tenant.id, app, first_grant).await.unwrap().unwrap().grantee,
+            Grantee::User { id: first.id }
+        );
+        assert!(
+            authz
+                .check(&SubjectRef::user(first.id), "use", &ObjectRef::node(app), None)
+                .await
+                .unwrap(),
+            "the bound app role gives use on the app"
+        );
+        let mut tx = system(&pool).await;
+        let added_data: serde_json::Value = sqlx::query_scalar(
+            "select data from audit where tenant_id = $1 and action = 'member.added' \
+             and target_id = $2",
+        )
+        .bind(t.tenant.id)
+        .bind(first.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let bound_data: serde_json::Value = sqlx::query_scalar(
+            "select data from audit where tenant_id = $1 and action = 'email_grants.bound' \
+             and target_id = $2",
+        )
+        .bind(t.tenant.id)
+        .bind(first.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        assert_eq!(added_data["via"], "email_grant");
+        assert_eq!(added_data["app_role_grant_ids"][0], first_grant.to_string());
+        assert_eq!(bound_data["app_role_grants_bound"], 1);
+
+        // 3. Existing verified user binds via `bind_email_grants` with only an app role grant.
+        let existing = user(&a, "session-role").await;
+        let (session, _) = a.identity.create_session(existing.id, None).await.unwrap();
+        let sess_grant = add_email_role(&existing.email).await;
+        assert_eq!(
+            a.identity
+                .bind_email_grants(existing.id, session.id, true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            roles.get(t.tenant.id, app, sess_grant).await.unwrap().unwrap().grantee,
+            Grantee::User { id: existing.id }
+        );
+        assert_eq!(
+            a.tenants.role_of(t.tenant.id, existing.id).await.unwrap(),
+            Some(MemberRole::Guest)
+        );
+
+        // 4. Trashed app node does not bind until restored.
+        let trashed_user = user(&a, "trashed-role").await;
+        let (trashed_sess, _) = a
+            .identity
+            .create_session(trashed_user.id, None)
+            .await
+            .unwrap();
+        let trashed_grant = add_email_role(&trashed_user.email).await;
+        let mut tx = system(&pool).await;
+        sqlx::query("update nodes set trashed_at = now(), trash_root = $1 where id = $1")
+            .bind(app)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            a.identity
+                .bind_email_grants(trashed_user.id, trashed_sess.id, true)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            a.tenants
+                .role_of(t.tenant.id, trashed_user.id)
+                .await
+                .unwrap(),
+            None
+        );
+        let mut tx = system(&pool).await;
+        sqlx::query("update nodes set trashed_at = null, trash_root = null where id = $1")
+            .bind(app)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            a.identity
+                .bind_email_grants(trashed_user.id, trashed_sess.id, true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            roles
+                .get(t.tenant.id, app, trashed_grant)
+                .await
+                .unwrap()
+                .unwrap()
+                .grantee,
+            Grantee::User {
+                id: trashed_user.id
+            }
+        );
+
+        // 5. `accept_invitation` binds pending email app role grants for the invited address.
+        let inv_user = user(&a, "inv-role").await;
+        let inv_grant = add_email_role(&inv_user.email).await;
+        let (_, inv_token) = a
+            .tenants
+            .invite(&oc, inv_user.email.clone(), MemberRole::Member, None)
+            .await
+            .unwrap();
+        a.tenants
+            .accept_invitation(&Actor::user(inv_user.id), &inv_token)
+            .await
+            .unwrap();
+        assert_eq!(
+            roles
+                .get(t.tenant.id, app, inv_grant)
+                .await
+                .unwrap()
+                .unwrap()
+                .grantee,
+            Grantee::User { id: inv_user.id }
+        );
+
+        // 6. Closed tenant (`allow_guests: false`) binds nothing and makes no guest.
+        let closed_email = format!("closed-role-{}@example.test", Uuid::now_v7().simple());
+        let closed_grant = add_email_role(&closed_email).await;
+        a.tenants
+            .update(
+                &oc,
+                None,
+                Some(TenantPolicyChange {
+                    allow_guests: Some(false),
+                    ..TenantPolicyChange::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let closed = a.identity.upsert_from_login(&login(&closed_email)).await.unwrap();
+        assert_eq!(
+            a.tenants.role_of(t.tenant.id, closed.id).await.unwrap(),
+            None
+        );
+        assert!(matches!(
+            roles
+                .get(t.tenant.id, app, closed_grant)
+                .await
+                .unwrap()
+                .unwrap()
+                .grantee,
+            Grantee::Email { .. }
+        ));
+    }
+
+    /// Backlog S-53 (Postgres): a node grant (`addGrant`) that races `removeMember` never
+    /// leaves the removed person with a row or tuple. Holding `journal_counters` pauses `share`
+    /// after its membership check and insert (before commit); with `for share` on `memberships`,
+    /// `removeMember` waits until `share` commits and then deletes the grant.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_node_grant_racing_remove_member_leaves_nothing(pool: sqlx::PgPool) {
+        use crate::authz::{Authz as _, ObjectRef, RelationshipUpdate, SubjectRef};
+        use crate::sharing::{Grantee, NewGrant, SharingStore as _, postgres::PgSharingStore};
+
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, owner, target) = (t.tenant.id, t.owner.id, t.member.id);
+        let oc = ctx(tid, owner);
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, owner).await;
+        let authz = std::sync::Arc::new(crate::authz::memory::MemoryAuthz::default());
+        crate::authz::outbox::apply_pending(&pool, authz.as_ref(), 1000)
+            .await
+            .unwrap();
+        authz
+            .write(vec![RelationshipUpdate::Touch(
+                crate::authz::tuples::node_parent(app, t.tenant.root_node_id),
+            )])
+            .await
+            .unwrap();
+
+        let nodes: std::sync::Arc<dyn crate::nodes::NodeStore> =
+            std::sync::Arc::new(crate::nodes::postgres::PgNodeStore::new(
+                pool.clone(),
+                authz.clone(),
+            ));
+        let sharing = std::sync::Arc::new(PgSharingStore::new(pool.clone(), authz.clone(), nodes));
+
+        let mut locker = system(&pool).await;
+        sqlx::query("select 1 from journal_counters where tenant_id = $1 for update")
+            .bind(tid)
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+
+        let sharing_c = sharing.clone();
+        let node_share = tokio::spawn(async move {
+            sharing_c
+                .share(
+                    &ctx(tid, owner),
+                    app,
+                    NewGrant {
+                        grantee: Grantee::User { id: target },
+                        role: Role::View,
+                        notify: false,
+                        message: None,
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let tenants = a.tenants.clone();
+        let remove = tokio::spawn(async move { tenants.remove_member(&oc, target).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        locker.commit().await.unwrap();
+
+        remove.await.unwrap().unwrap();
+        let _ = node_share.await.unwrap();
+        crate::authz::outbox::apply_pending(&pool, authz.as_ref(), 1000)
+            .await
+            .unwrap();
+
+        let mut tx = system(&pool).await;
+        let grants_left: i64 = sqlx::query_scalar(
+            "select count(*) from grants where tenant_id = $1 and grantee_kind = 'user' \
+             and grantee_user_id = $2",
+        )
+        .bind(tid)
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        assert_eq!(grants_left, 0, "no node grant outlives removeMember");
+        assert!(
+            !authz
+                .check(&SubjectRef::user(target), "view", &ObjectRef::node(app), None)
+                .await
+                .unwrap(),
+            "removed member has no view on the app"
+        );
+    }
+
+    /// Backlog S-53 (Postgres): an app role grant (`addAppRoleGrant`) that races `removeMember`
+    /// never leaves the removed person with a row or tuple. Holding `journal_counters` pauses
+    /// `add_checked` after its membership check and insert (before commit); with `for share` on
+    /// `memberships`, `removeMember` waits until `add_checked` commits and then deletes the grant.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_app_role_grant_racing_remove_member_leaves_nothing(pool: sqlx::PgPool) {
+        use crate::apps::roles::{
+            NewRoleGrant, RoleStore as _, active_role_tuple, active_tuple, postgres::PgRoleStore,
+        };
+        use crate::authz::{Authz as _, ObjectRef, RelationshipUpdate, SubjectRef};
+        use crate::sharing::Grantee;
+
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, owner, target) = (t.tenant.id, t.owner.id, t.member.id);
+        let oc = ctx(tid, owner);
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, owner).await;
+        let authz = std::sync::Arc::new(crate::authz::memory::MemoryAuthz::default());
+        crate::authz::outbox::apply_pending(&pool, authz.as_ref(), 1000)
+            .await
+            .unwrap();
+        authz
+            .write(vec![
+                RelationshipUpdate::Touch(active_tuple(app, "approver")),
+                RelationshipUpdate::Touch(active_role_tuple(app, "approver")),
+            ])
+            .await
+            .unwrap();
+        let roles = std::sync::Arc::new(PgRoleStore::new(pool.clone()));
+
+        let mut locker = system(&pool).await;
+        sqlx::query("select 1 from journal_counters where tenant_id = $1 for update")
+            .bind(tid)
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+
+        let roles_c = roles.clone();
+        let authz_c = authz.clone();
+        let role_share = tokio::spawn(async move {
+            roles_c
+                .add_checked(
+                    &ctx(tid, owner),
+                    authz_c.as_ref(),
+                    NewRoleGrant {
+                        id: Uuid::now_v7(),
+                        app_id: app,
+                        role: "approver".into(),
+                        grantee: Grantee::User { id: target },
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let tenants = a.tenants.clone();
+        let remove = tokio::spawn(async move { tenants.remove_member(&oc, target).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        locker.commit().await.unwrap();
+
+        remove.await.unwrap().unwrap();
+        let _ = role_share.await.unwrap();
+        crate::authz::outbox::apply_pending(&pool, authz.as_ref(), 1000)
+            .await
+            .unwrap();
+
+        let mut tx = system(&pool).await;
+        let roles_left: i64 = sqlx::query_scalar(
+            "select count(*) from app_role_grants where tenant_id = $1 \
+             and grantee_kind = 'user' and grantee_id = $2",
+        )
+        .bind(tid)
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        assert_eq!(roles_left, 0, "no app role grant outlives removeMember");
+        assert!(
+            !authz
+                .check(&SubjectRef::user(target), "use", &ObjectRef::node(app), None)
+                .await
+                .unwrap(),
+            "removed member has no use on the app"
+        );
     }
 }
 

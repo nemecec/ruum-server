@@ -279,6 +279,13 @@ impl TenantStore for TestTenants {
     async fn revoke_invitation(&self, _: &Context, _: crate::ids::InvitationId) -> Result<()> {
         unimplemented!()
     }
+    async fn hold_limits(&self, tenant: TenantId) -> Result<crate::tenants::hold::LimitHold> {
+        Ok(crate::tenants::hold::LimitHold::new(
+            tenant,
+            Plan::Team,
+            Box::new(()),
+        ))
+    }
     async fn accept_invitation(&self, _: &Actor, _: &str) -> Result<Member> {
         unimplemented!()
     }

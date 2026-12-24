@@ -77,10 +77,13 @@ pub async fn list_tenants(
     if who.actor.actor.kind == PrincipalKind::Agent {
         list.retain(|(t, _)| Some(t.id) == who.bound_tenant);
     }
-    let items: Vec<Value> = list
-        .into_iter()
-        .map(|(tenant, role)| json!({ "tenant": tenant, "role": role }))
-        .collect();
+    let mut items = Vec::with_capacity(list.len());
+    for (tenant, role) in list {
+        items.push(json!({
+            "tenant": with_app_approval(&state, &tenant).await?,
+            "role": role,
+        }));
+    }
     Ok(Json(json!({ "items": items })))
 }
 

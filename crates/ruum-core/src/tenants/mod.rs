@@ -310,10 +310,10 @@ pub trait MemberCleanup: Send + Sync {
     /// new identity linked by that email): bind the email grants of `email` in every tenant to
     /// the user (as the Postgres store does in `bind_email_grants_on_sign_in`), except in a
     /// tenant where the user is not a member or guest and that does not allow guests. The actor
-    /// of the journal entries is the user.
-    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<()> {
+    /// of the journal entries is the user. Returns how many grants were bound.
+    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<usize> {
         let _ = (email, user);
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -436,6 +436,18 @@ pub trait TenantStore: Send + Sync {
     /// store needs it (the Postgres store does it in the transaction of the bind); the default
     /// does nothing.
     async fn add_guest_from_email_grant(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let _ = (tenant, user, data);
+        Ok(())
+    }
+    /// Records `email_grants.bound` for `user` in `tenant`. Only the in-memory store needs it
+    /// (the Postgres store writes the audit row in the transaction of the bind); the default
+    /// does nothing.
+    async fn record_email_grants_bound(
         &self,
         tenant: TenantId,
         user: UserId,

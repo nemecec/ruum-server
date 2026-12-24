@@ -10,6 +10,7 @@ use std::sync::Mutex;
 pub struct MemoryRoleStore {
     journal: Option<Arc<MemoryJournal>>,
     rows: Mutex<BTreeMap<(TenantId, Uuid), RoleGrant>>,
+    tenants: std::sync::OnceLock<Arc<dyn crate::tenants::TenantStore>>,
 }
 
 impl MemoryRoleStore {
@@ -17,6 +18,7 @@ impl MemoryRoleStore {
         Self {
             journal,
             rows: Mutex::new(BTreeMap::new()),
+            tenants: std::sync::OnceLock::new(),
         }
     }
 
@@ -71,6 +73,10 @@ fn same_grantee(a: &Grantee, b: &Grantee) -> bool {
 
 #[async_trait]
 impl RoleStore for MemoryRoleStore {
+    fn set_tenants(&self, tenants: Arc<dyn crate::tenants::TenantStore>) {
+        let _ = self.tenants.set(tenants);
+    }
+
     async fn add(
         &self,
         ctx: &Context,
@@ -115,6 +121,30 @@ impl RoleStore for MemoryRoleStore {
             }
         };
         Ok(Written { value: row, change })
+    }
+
+    async fn add_checked(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        grant: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        if let (Grantee::User { id }, Some(tenants)) = (&grant.grantee, self.tenants.get()) {
+            // Hold the tenant's limit lock so a concurrent `removeMember` either finishes before
+            // this check or waits until after this insert and deletes the grant (backlog S-53).
+            let _hold = tenants.hold_limits(ctx.tenant).await?;
+            match tenants.role_of(ctx.tenant, *id).await? {
+                None => return Err(crate::sharing::rules::no_such_user()),
+                Some(MemberRole::Guest) => {
+                    if !tenants.find(ctx.tenant).await?.policy.allow_guests {
+                        return Err(crate::sharing::rules::guests_refused());
+                    }
+                }
+                Some(_) => {}
+            }
+            return self.add(ctx, authz, grant).await;
+        }
+        self.add(ctx, authz, grant).await
     }
 
     async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<RoleGrant>> {
@@ -183,6 +213,20 @@ impl RoleStore for MemoryRoleStore {
         Ok(out)
     }
 
+    async fn tenants_with_email(&self, email: &str) -> Result<Vec<TenantId>> {
+        let mut tenants: Vec<TenantId> = self
+            .rows()
+            .values()
+            .filter(|g| {
+                matches!(&g.grantee, Grantee::Email { email: e } if e.eq_ignore_ascii_case(email))
+            })
+            .map(|g| g.tenant_id)
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        Ok(tenants)
+    }
+
     async fn bind_email(
         &self,
         ctx: &Context,
@@ -190,7 +234,17 @@ impl RoleStore for MemoryRoleStore {
         email: &str,
         user: UserId,
     ) -> Result<usize> {
-        let email_grants: Vec<RoleGrant> = self
+        Ok(self.bind_email_details(ctx, authz, email, user).await?.count())
+    }
+
+    async fn bind_email_details(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        email: &str,
+        user: UserId,
+    ) -> Result<BoundRoleGrants> {
+        let mut email_grants: Vec<RoleGrant> = self
             .rows()
             .values()
             .filter(|g| {
@@ -200,8 +254,13 @@ impl RoleStore for MemoryRoleStore {
             })
             .cloned()
             .collect();
-        let mut bound = 0;
+        email_grants.sort_by_key(|g| g.id);
+        let mut bound = BoundRoleGrants::default();
         for g in email_grants {
+            bound.grant_ids.push(g.id);
+            if !bound.granted_by.contains(&g.granted_by.actor) {
+                bound.granted_by.push(g.granted_by.actor);
+            }
             let held = self.rows().values().any(|o| {
                 o.tenant_id == ctx.tenant
                     && o.app_id == g.app_id
@@ -221,7 +280,6 @@ impl RoleStore for MemoryRoleStore {
                 self.change(ctx, g.app_id, EventType::AppRoleGranted, event_data(&b))?;
                 self.rows().insert((ctx.tenant, b.id), b);
             }
-            bound += 1;
         }
         Ok(bound)
     }

@@ -387,14 +387,17 @@ impl AgentStore for MemoryAgentStore {
                     }
                     Some(_) => {
                         // A re-enabled agent counts against the agent limit as a new one does
-                        // (card PLAN-2, T-315).
+                        // (card PLAN-2, T-315), and its owner must still be in the tenant
+                        // (AUTH-4).
                         let plan = st
                             .tenants
                             .get(&ctx.tenant)
                             .map(|t| t.plan)
                             .ok_or_else(|| Error::not_found("tenant"))?;
-                        let guest =
-                            st.role_of(ctx.tenant, agent.owner_id) == Some(MemberRole::Guest);
+                        let owner_role = st
+                            .role_of(ctx.tenant, agent.owner_id)
+                            .ok_or_else(|| Error::not_found("tenant"))?;
+                        let guest = owner_role == MemberRole::Guest;
                         check_room(&st, ctx.tenant, agent.owner_id, plan, guest)?;
                         if let Some(a) = st.agents.get_mut(&id) {
                             a.disabled_at = None;

@@ -1035,7 +1035,30 @@ impl OAuthServer for PgOAuthServer {
         }
         let (agent, mut outbox) = match (consent.agent_id, consent.new_agent) {
             (Some(id), _) => {
-                let a = agent_in(&mut tx, tenant, id).await?;
+                // Take the tenant's limit lock and lock the membership and agent rows `for share`
+                // in the same order as `removeMember` (`tenants`, `memberships`, `agents`,
+                // `agent_oauth_grants`) so a concurrent removal either finishes first or waits
+                // and ends the new grant too (card PEOPLE, AUTHZ-3 / AUTH-4).
+                crate::tenants::hold::lock_for_count(&mut tx, tenant).await?;
+                let still_member: Option<i32> = sqlx::query_scalar(
+                    "select 1 from memberships where tenant_id = $1 and user_id = $2 for share",
+                )
+                .bind(tenant)
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if still_member.is_none() {
+                    return Err(Error::not_found("tenant"));
+                }
+                let row = sqlx::query(crate::sql!(
+                    "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2 for share"
+                ))
+                .bind(tenant)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Error::not_found("agent"))?;
+                let a = agent_from(&row)?;
                 if a.owner_id != user {
                     return Err(Error::not_found("agent"));
                 }

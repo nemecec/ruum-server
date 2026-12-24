@@ -355,4 +355,34 @@ describe('tenant admin', () => {
     expect(within(row).queryByRole('button')).not.toBeInTheDocument()
     expect(screen.queryByRole('navigation', { name: 'Space settings' })).not.toBeInTheDocument()
   })
+
+  it('shows how many open invitations end when removing or demoting an admin (AUTH-3)', async () => {
+    const grace = db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!
+    grace.role = 'admin'
+    grace.content_role = null
+    db.invitations.push({
+      id: '0190a000-0000-7000-8000-000000000991',
+      tenant_id: ids.team,
+      email: 'pending-by-grace@example.com',
+      role: 'admin',
+      content_role: null,
+      invited_by: { actor: { kind: 'user', id: ids.grace, display_name: 'Grace Hopper' }, on_behalf_of: null },
+      created_at: '2026-11-05T10:00:00Z',
+      expires_at: '2026-11-19T10:00:00Z',
+      accepted_at: null,
+    })
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, /Role of Grace Hopper/, /^Member/)
+    const demote = await dialog('Make Grace Hopper a member?')
+    expect(await within(demote).findByText('1 open invitation they sent will also be cancelled.')).toBeInTheDocument()
+    await user.click(within(demote).getByRole('button', { name: 'Cancel' }))
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Grace Hopper' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Remove from Analytical Engines' }))
+    const remove = await dialog('Remove Grace Hopper from Analytical Engines?')
+    expect(await within(remove).findByText('1 open invitation they sent will also be cancelled.')).toBeInTheDocument()
+    await user.click(within(remove).getByRole('button', { name: 'Remove Grace Hopper' }))
+    expect(await screen.findByText('Removed Grace Hopper from Analytical Engines.')).toBeInTheDocument()
+    expect(db.invitations.some((i) => i.id === '0190a000-0000-7000-8000-000000000991')).toBe(false)
+  })
 })

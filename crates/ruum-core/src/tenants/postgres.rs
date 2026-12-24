@@ -479,6 +479,9 @@ pub(crate) async fn bind_email_grants_on_sign_in(
     let mut tx = area.system().await?;
     let tenants: Vec<TenantId> = sqlx::query_scalar(
         "select distinct tenant_id from grants where grantee_kind = 'email' \
+         and lower(grantee_email) = lower($1) \
+         union \
+         select distinct tenant_id from app_role_grants where grantee_kind = 'email' \
          and lower(grantee_email) = lower($1)",
     )
     .bind(email)
@@ -489,6 +492,8 @@ pub(crate) async fn bind_email_grants_on_sign_in(
     let mut total = 0;
     for t in tenants {
         let mut tx = area.tenant(t, Some(user)).await?;
+        // Serialize with `removeMember` and `updateTenant` (card PEOPLE: S-44, S-53).
+        hold::lock_for_count(&mut tx, t).await?;
         let tenant = tenant_row(&mut tx, t).await?;
         let old = role_in(&mut tx, t, user).await?;
         if old.is_none() && !tenant.policy.allow_guests {
@@ -501,7 +506,11 @@ pub(crate) async fn bind_email_grants_on_sign_in(
             idempotency_key: None,
         };
         let (mut tuples, bound) = bind_email_grants(&mut tx, &ctx, email, user).await?;
-        if bound.count() == 0 {
+        let (role_tuples, bound_roles) =
+            crate::apps::roles::postgres::bind_email_grants(&mut tx, &ctx, email, user).await?;
+        tuples.extend(role_tuples);
+        let bound_total = bound.count() + bound_roles.count();
+        if bound_total == 0 {
             continue;
         }
         if old.is_none() {
@@ -519,21 +528,22 @@ pub(crate) async fn bind_email_grants_on_sign_in(
                 None,
                 Some((MemberRole::Guest, None)),
             ));
-            audit(
-                &mut tx,
-                t,
-                &actor,
-                "member.added",
-                "member",
-                user,
-                serde_json::json!({
-                    "role": MemberRole::Guest,
-                    "via": "email_grant",
-                    "grant_ids": bound.grant_ids,
-                    "granted_by": bound.granted_by,
-                }),
-            )
-            .await?;
+            let mut granted_by = bound.granted_by;
+            for by in bound_roles.granted_by {
+                if !granted_by.contains(&by) {
+                    granted_by.push(by);
+                }
+            }
+            let mut data = serde_json::json!({
+                "role": MemberRole::Guest,
+                "via": "email_grant",
+                "grant_ids": bound.grant_ids,
+                "granted_by": granted_by,
+            });
+            if !bound_roles.grant_ids.is_empty() {
+                data["app_role_grant_ids"] = serde_json::json!(bound_roles.grant_ids);
+            }
+            audit(&mut tx, t, &actor, "member.added", "member", user, data).await?;
         }
         let outbox = enqueue(&mut tx, t, &tuples).await?;
         audit(
@@ -543,12 +553,15 @@ pub(crate) async fn bind_email_grants_on_sign_in(
             "email_grants.bound",
             "user",
             user,
-            serde_json::json!({ "email_grants_bound": bound.count() }),
+            serde_json::json!({
+                "email_grants_bound": bound.count(),
+                "app_role_grants_bound": bound_roles.count(),
+            }),
         )
         .await?;
         tx.commit().await?;
         area.apply(outbox).await?;
-        total += bound.count();
+        total += bound_total;
     }
     Ok(total)
 }
@@ -974,8 +987,12 @@ impl PgTenantStore {
             idempotency_key: None,
         };
         let (bound_tuples, bound) = bind_email_grants(&mut tx, &ctx, &inv.email, user).await?;
+        let (role_tuples, bound_roles) =
+            crate::apps::roles::postgres::bind_email_grants(&mut tx, &ctx, &inv.email, user)
+                .await?;
         let bound = bound.count();
         tuples.extend(bound_tuples);
+        tuples.extend(role_tuples);
         let outbox = enqueue(&mut tx, t, &tuples).await?;
         audit(
             &mut tx,
@@ -988,6 +1005,7 @@ impl PgTenantStore {
                 "role": new,
                 "content_role": new_content,
                 "email_grants_bound": bound,
+                "app_role_grants_bound": bound_roles.count(),
             }),
         )
         .await?;

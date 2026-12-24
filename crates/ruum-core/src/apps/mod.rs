@@ -142,12 +142,13 @@ pub struct AppPermissions {
     pub read_telemetry: bool,
     pub configure: bool,
     pub share: bool,
+    pub manage_roles: bool,
 }
 
 impl AppPermissions {
     /// The permissions of a caller with `role` on the app. `use` is false for an agent: a live
     /// host refuses agent tokens in step 3 (the permission table of `docs/STEP3.md`, review S1).
-    pub fn of(role: Option<Role>, can_share: bool, is_agent: bool) -> Self {
+    pub fn of(role: Option<Role>, can_share: bool, can_manage_roles: bool, is_agent: bool) -> Self {
         let at_least = |r: Role| role.is_some_and(|m| m >= r);
         Self {
             use_app: !is_agent && at_least(Role::View),
@@ -156,6 +157,7 @@ impl AppPermissions {
             read_telemetry: at_least(Role::Edit),
             configure: at_least(Role::Manage),
             share: can_share,
+            manage_roles: can_share || can_manage_roles,
         }
     }
 }
@@ -170,6 +172,7 @@ struct PermissionsJson {
     read_telemetry: bool,
     configure: bool,
     share: bool,
+    manage_roles: bool,
 }
 
 fn permissions_json<S: serde::Serializer>(
@@ -183,6 +186,7 @@ fn permissions_json<S: serde::Serializer>(
         read_telemetry: p.read_telemetry,
         configure: p.configure,
         share: p.share,
+        manage_roles: p.manage_roles,
     })
     .serialize(s)
 }
@@ -547,7 +551,10 @@ pub fn build(
         .deps
         .provider
         .add_purge_hook(Arc::new(domains::DomainPurge(service.deps.domains.clone())));
-    // A member or guest who leaves loses the app role grants (backlog S-43).
+    // A member or guest who leaves loses the app role grants (backlog S-43), and verified-email
+    // sign-ins and accepted invitations bind email role grants (backlog S-44). The in-memory
+    // role store also uses the tenant store to lock membership checks (backlog S-53).
+    service.deps.roles.set_tenants(service.deps.tenants.clone());
     service
         .deps
         .tenants
@@ -1805,13 +1812,26 @@ impl AppService {
             Vec::new()
         };
         let status = app_status(&node, row.as_ref(), typed.as_ref(), live.is_some());
-        let my_permissions = node.my_role.map(|r| {
-            AppPermissions::of(
-                Some(r),
-                node.my_can_share.unwrap_or(false),
-                ctx.actor.is_agent(),
-            )
-        });
+        let my_permissions = match node.my_role {
+            Some(r) => {
+                let can_share = node.my_can_share.unwrap_or(false);
+                let can_manage_roles = can_share
+                    || self
+                        .holds_grants_roles_in(
+                            ctx,
+                            node.id,
+                            live.as_ref().and_then(|d| d.manifest.as_ref()),
+                        )
+                        .await?;
+                Some(AppPermissions::of(
+                    Some(r),
+                    can_share,
+                    can_manage_roles,
+                    ctx.actor.is_agent(),
+                ))
+            }
+            None => None,
+        };
         Ok(App {
             settings: row.as_ref().map(|r| r.settings.clone()).unwrap_or_default(),
             slug: urls.app_slug.clone(),

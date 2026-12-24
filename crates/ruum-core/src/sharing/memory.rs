@@ -370,6 +370,14 @@ impl SharingStore for MemorySharingStore {
             }
             other => other,
         };
+        // Hold the tenant's limit lock for a user grant so a concurrent `removeMember` either
+        // finishes before the membership check or waits until after the insert and deletes the
+        // grant and its tuple (backlog S-53).
+        let hold = if matches!(grantee, Grantee::User { .. }) {
+            Some(self.tenants.hold_limits(ctx.tenant).await?)
+        } else {
+            None
+        };
         match &grantee {
             Grantee::User { id } => {
                 // Only people already in the tenant (see the Postgres store).
@@ -444,6 +452,7 @@ impl SharingStore for MemorySharingStore {
                 ))])
                 .await?;
         }
+        drop(hold);
         let change = self.append(
             ctx,
             &n,
@@ -920,7 +929,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
     /// Binds the email grants of `email` in every tenant (decision 0003-2 (b) and (c)): a
     /// tenant where the user is not a member or guest makes them a guest, only while it allows
     /// guests; otherwise it keeps its email grants.
-    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<()> {
+    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<usize> {
         let mut tenants: Vec<TenantId> = self
             .state()
             .grants
@@ -930,13 +939,18 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
             .collect();
         tenants.sort();
         tenants.dedup();
+        let mut total = 0;
         for t in tenants {
+            let _hold = self.tenants.hold_limits(t).await?;
             let old = self.tenants.role_of(t, user).await?;
             if old.is_none() && !self.tenants.find(t).await?.policy.allow_guests {
                 continue;
             }
             let bound = self.bind_email_grants(t, email, user).await?;
-            if old.is_none() && !bound.is_empty() {
+            if bound.is_empty() {
+                continue;
+            }
+            if old.is_none() {
                 let mut granted_by: Vec<crate::actor::PrincipalRef> = Vec::new();
                 for g in &bound {
                     if !granted_by.contains(&g.created_by.actor) {
@@ -957,7 +971,15 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
                     )
                     .await?;
             }
+            self.tenants
+                .record_email_grants_bound(
+                    t,
+                    user,
+                    json!({ "email_grants_bound": bound.len() }),
+                )
+                .await?;
+            total += bound.len();
         }
-        Ok(())
+        Ok(total)
     }
 }

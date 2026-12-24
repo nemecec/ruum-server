@@ -200,6 +200,23 @@ async fn member_role(
     )
 }
 
+/// Like [`member_role`], locking the membership row `for share` until the commit so a concurrent
+/// `removeMember` either finishes before this check or waits until after the grant is inserted
+/// and deletes it (backlog S-53).
+async fn lock_member_role(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<Option<MemberRole>> {
+    Ok(sqlx::query_scalar(
+        "select role from memberships where tenant_id = $1 AND user_id = $2 for share",
+    )
+    .bind(tenant.0)
+    .bind(user.0)
+    .fetch_optional(conn)
+    .await?)
+}
+
 async fn append(
     conn: &mut PgConnection,
     ctx: &Context,
@@ -629,7 +646,9 @@ impl SharingStore for PgSharingStore {
                 // outside come in through an email grant or an invitation, which bind by token
                 // or verified email. An unknown ID and a user of another tenant get the same
                 // answer, so the call tells nothing about other tenants' users.
-                let role_in_tenant = member_role(&mut tx, ctx.tenant, *id).await?;
+                // Lock the membership row `for share` so a concurrent `removeMember` never
+                // misses this grant (backlog S-53).
+                let role_in_tenant = lock_member_role(&mut tx, ctx.tenant, *id).await?;
                 if role_in_tenant.is_none() {
                     return Err(rules::no_such_user());
                 }

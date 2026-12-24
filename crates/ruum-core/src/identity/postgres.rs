@@ -984,9 +984,11 @@ impl IdentityStore for PgIdentityStore {
             tx.commit().await?;
             return Ok(0);
         };
-        // The cheap check on the index of email grants first.
+        // The cheap check on the indexes of email grants and email app role grants first.
         let pending: bool = sqlx::query_scalar(
             "select exists (select 1 from grants where grantee_kind = 'email' \
+             and lower(grantee_email) = lower($1)) \
+             or exists (select 1 from app_role_grants where grantee_kind = 'email' \
              and lower(grantee_email) = lower($1))",
         )
         .bind(&email)
