@@ -90,19 +90,24 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # mutations, because TREE-1 brought 34 for the permission outbox, and rest took 3 h 42 min. So
 # authz is a shard of its own, and nodes and tenants go from rest to core. The others took 2 h 50 min at most.
 # Run 46 adds 50 mutations to the prefixes of rest: "files" and "records" are new.
+# Times of run 51484972857 (run 46): core took 4 h 18 min with 86 mutations and apps 2 h 14 min with 42. Run 47
+# brings 38 more to apps and 32 to the gateway, so "apps-publish", "tree" and "gateway" are new.
 shards="
 databases=databases
 databases-query=databases-query public
 apps=apps
+apps-publish=apps-publish apps-cut apps-release apps-trash apps-taken apps-preview apps-lost apps-interrupted apps-held apps-new apps-old apps-late apps-failed apps-ended apps-approval
 apps-heal=apps-heal apps-sandbox
 apps-binding=apps-binding
 apps-roles=apps-roles apps-static
-dbengine=dbengine gateway egress
+dbengine=dbengine egress
+gateway=gateway
 runtime=runtime
 runtime-api=runtime-api runtime-internal runtime-held
 telemetry=telemetry
 telemetry-scrub=telemetry-scrub telemetry-matcher telemetry-classes
-core=privacy feed agents email csrf nodes tenants
+core=privacy feed agents email csrf
+tree=nodes tenants identity mail
 authz=authz
 issues=issues templates publication providers reports
 usage=usage jobs
