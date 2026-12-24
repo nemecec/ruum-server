@@ -62,8 +62,9 @@ pub struct MemorySharingStore {
     tenants: Arc<dyn TenantStore>,
     journal: Arc<MemoryJournal>,
     state: Mutex<State>,
-    /// Held across a whole grant change (`update_grant`, `remove_grant`), so two concurrent
-    /// changes of one grant never both act on the same old role.
+    /// Held across a whole grant change (a new grant, `update_grant`, `remove_grant`, a bind, a
+    /// removal of a person), so two concurrent changes of one grant never both act on the same
+    /// old state. Taken after the limit lock and `NodeStore::hold_writes`.
     grant_writes: tokio::sync::Mutex<()>,
     /// The mailer and the public URL of share emails ([`MemorySharingStore::set_mail`]).
     /// Without them no share email is sent (`notified: false`).
@@ -228,14 +229,52 @@ impl MemorySharingStore {
             .ok_or_else(|| Error::not_found("grant"))
     }
 
+    /// `404` when the caller is no more in the tenant (as `caller_role` of the Postgres store).
+    /// Called under the limit lock.
+    async fn check_caller(&self, ctx: &Context) -> Result<()> {
+        if let Some(u) = ctx.actor.effective_user()
+            && self.tenants.role_of(ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
+        Ok(())
+    }
+
     /// Binds the email grants of `email` in `tenant` to `user` (invitation accepted, or a verified
-    /// email of a trusted provider). Returns the bound grants.
+    /// email of a trusted provider). Returns the bound grants. Those on a
+    /// node in the trash wait for its restore (as in the Postgres store).
     pub async fn bind_email_grants(
         &self,
         tenant: TenantId,
         email: &str,
         user: UserId,
     ) -> Result<Vec<Grant>> {
+        let ctx = Context {
+            tenant,
+            actor: crate::actor::Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        // The nodes stay as they are, and so do the grants, until the tuples are written.
+        let _nodes = self.nodes.hold_writes().await;
+        let _write = self.grant_writes.lock().await;
+        let waiting: Vec<NodeId> = {
+            let st = self.state();
+            let theirs = st.grants.iter().filter(|g| {
+                g.tenant == tenant
+                    && matches!(&g.grant.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            });
+            theirs.map(|g| g.grant.node_id).collect()
+        };
+        // A purged node, or an answer that fails, is not live.
+        let left = self.tenants.left_at(tenant, user).await?;
+        let mut live = Vec::new();
+        for node in waiting {
+            if matches!(self.nodes.is_trashed(&ctx, node).await, Ok(false)) {
+                live.push(node);
+            }
+        }
         let mut updates = Vec::new();
         let done;
         {
@@ -249,8 +288,10 @@ impl MemorySharingStore {
             let mut bound = Vec::new();
             for g in st.grants.iter_mut().filter(|g| g.tenant == tenant) {
                 if let Grantee::Email { email: e } = &g.grant.grantee
-                    && e.eq_ignore_ascii_case(email)
+                    && crate::identity::same_email(e, email)
                     && !taken.contains(&g.grant.node_id)
+                    && live.contains(&g.grant.node_id)
+                    && left.is_none_or(|l| g.grant.created_at > l)
                 {
                     g.grant.grantee = Grantee::User { id: user };
                     updates.push(RelationshipUpdate::Touch(tuples::grant(
@@ -370,6 +411,12 @@ impl SharingStore for MemorySharingStore {
             }
             other => other,
         };
+        // Hold the tenant's limit lock, so a concurrent `removeMember` either finishes before the
+        // membership checks or waits until after the insert, and then ends the grant to the person
+        // or to their address (backlog S-53, card PEOPLE).
+        let hold = self.tenants.hold_limits(ctx.tenant).await?;
+        let write = self.grant_writes.lock().await;
+        self.check_caller(ctx).await?;
         match &grantee {
             Grantee::User { id } => {
                 // Only people already in the tenant (see the Postgres store).
@@ -445,6 +492,8 @@ impl SharingStore for MemorySharingStore {
                 ))])
                 .await?;
         }
+        drop(write);
+        drop(hold);
         let change = self.append(
             ctx,
             &n,
@@ -476,6 +525,9 @@ impl SharingStore for MemorySharingStore {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let n = self.nodes.get(ctx, node).await?;
+        // A person whose removal came first changes no right (card PEOPLE).
+        let _limits = self.tenants.hold_limits(ctx.tenant).await?;
+        self.check_caller(ctx).await?;
         let _write = self.grant_writes.lock().await;
         let old = self.find_grant(ctx.tenant, node, grant)?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;
@@ -578,6 +630,9 @@ impl SharingStore for MemorySharingStore {
     ) -> Result<Written<ShareLink>> {
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let n = self.nodes.get(ctx, node).await?;
+        // A removal of the person ends their links (as in the Postgres store).
+        let _hold = self.tenants.hold_limits(ctx.tenant).await?;
+        self.check_caller(ctx).await?;
         let policy = self.tenants.find(ctx.tenant).await?.policy;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();
@@ -851,6 +906,7 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
     /// Removes the user's direct grants in the tenant and revokes the share links that the user
     /// or the user's agents made there. Grants the user made for others stay.
     async fn member_removed(&self, ctx: &Context, user: UserId) -> Result<()> {
+        let _write = self.grant_writes.lock().await;
         let tenant = ctx.tenant;
         let me = Grantee::User { id: user };
         let made_by = |a: &Actor| {
@@ -915,6 +971,33 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
         Ok(())
     }
 
+    async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _write = self.grant_writes.lock().await;
+        let gone: Vec<Grant> = {
+            let mut st = self.state();
+            let (gone, stay) = std::mem::take(&mut st.grants).into_iter().partition(|g| {
+                g.tenant == ctx.tenant
+                    && matches!(&g.grant.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            });
+            st.grants = stay;
+            let gone: Vec<_> = gone;
+            gone.into_iter().map(|g| g.grant).collect()
+        };
+        for g in &gone {
+            self.journal.append(
+                ctx,
+                NewEntry {
+                    node_id: Some(g.node_id),
+                    revision: None,
+                    event: EventType::GrantRemoved,
+                    data: json!({ "grant_id": g.id, "grantee": g.grantee, "role": g.role }),
+                },
+            )?;
+        }
+        Ok(gone.len())
+    }
+
     async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
         self.bind_email_grants(ctx.tenant, email, user).await?;
         Ok(())
@@ -923,23 +1006,32 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
     /// Binds the email grants of `email` in every tenant (decision 0003-2 (b) and (c)): a
     /// tenant where the user is not a member or guest makes them a guest, only while it allows
     /// guests; otherwise it keeps its email grants.
-    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<()> {
+    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<usize> {
         let mut tenants: Vec<TenantId> = self
             .state()
             .grants
             .iter()
-            .filter(|g| matches!(&g.grant.grantee, Grantee::Email { email: e } if e.eq_ignore_ascii_case(email)))
+            .filter(|g| matches!(&g.grant.grantee, Grantee::Email { email: e } if crate::identity::same_email(e, email)))
             .map(|g| g.tenant)
             .collect();
         tenants.sort();
         tenants.dedup();
+        let mut total = 0;
         for t in tenants {
+            let _hold = self.tenants.hold_limits(t).await?;
+            // The provider can have changed the address meanwhile (Kimi PEOPLE-R5-1).
+            if !self.tenants.holds_address(user, email).await? {
+                break;
+            }
             let old = self.tenants.role_of(t, user).await?;
             if old.is_none() && !self.tenants.find(t).await?.policy.allow_guests {
                 continue;
             }
             let bound = self.bind_email_grants(t, email, user).await?;
-            if old.is_none() && !bound.is_empty() {
+            if bound.is_empty() {
+                continue;
+            }
+            if old.is_none() {
                 let mut granted_by: Vec<crate::actor::PrincipalRef> = Vec::new();
                 for g in &bound {
                     if !granted_by.contains(&g.created_by.actor) {
@@ -960,7 +1052,11 @@ impl crate::tenants::MemberCleanup for MemorySharingStore {
                     )
                     .await?;
             }
+            self.tenants
+                .record_email_grants_bound(t, user, json!({ "email_grants_bound": bound.len() }))
+                .await?;
+            total += bound.len();
         }
-        Ok(())
+        Ok(total)
     }
 }

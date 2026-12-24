@@ -550,6 +550,21 @@ describe('apps (card UI-APPS)', () => {
     expect(screen.queryByRole('form', { name: 'Give an app role' })).not.toBeInTheDocument()
   })
 
+  it('uses server my_permissions.manage_roles even when the grant list is empty (P-133)', async () => {
+    const s = appState(appIds.app)
+    s.perms = { ...s.perms, share: false, manage_roles: true }
+    s.grants = []
+    renderApp(`${app}/settings`)
+    expect(await screen.findByRole('form', { name: 'Give an app role' })).toBeInTheDocument()
+  })
+
+  it('lists live manifest roles in the public role picker by default (P-199)', async () => {
+    renderApp(`${app}/settings`)
+    const select = await screen.findByLabelText('Role for visitors without an account')
+    const options = within(select).getAllByRole('option').map((o) => o.textContent)
+    expect(options).toEqual(['No role', 'member', 'approver'])
+  })
+
   it('reads every page of role grants', async () => {
     const s = appState(appIds.app)
     for (let i = 0; i < 1500; i++) {

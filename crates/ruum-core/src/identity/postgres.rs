@@ -445,9 +445,12 @@ fn app_password_from(r: &PgRow) -> Result<AppPassword> {
 const APP_PASSWORD_COLS: &str =
     "id, tenant_id, name, prefix, created_at, expires_at, last_used_at, revoked_at";
 
+const USER_EMAIL_IS_1: &str = email_is!("email", "$1");
+
 #[async_trait]
 impl IdentityStore for PgIdentityStore {
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
+        let login = &checked_login(login);
         let mut tx = self.area.system().await?;
         // 1. A known identity.
         if let Some(r) = sqlx::query(crate::sql!(
@@ -514,7 +517,7 @@ impl IdentityStore for PgIdentityStore {
         // 2. A verified email of a trusted provider links to the user with that verified email.
         let linked = if login.email_verified && !email.is_empty() {
             sqlx::query(crate::sql!(
-                "select {USER_COLS} from users where lower(email) = lower($1) and email_verified \
+                "select {USER_COLS} from users where {USER_EMAIL_IS_1} and email_verified \
                  and deleted_at is null"
             ))
             .bind(&email)
@@ -680,7 +683,7 @@ impl IdentityStore for PgIdentityStore {
     async fn find_verified_email(&self, email: &str) -> Result<Option<User>> {
         let mut tx = self.area.system().await?;
         let r = sqlx::query(crate::sql!(
-            "select {USER_COLS} from users where lower(email) = lower($1) and email_verified \
+            "select {USER_COLS} from users where {USER_EMAIL_IS_1} and email_verified \
              and deleted_at is null"
         ))
         .bind(email.trim())
@@ -1000,7 +1003,14 @@ impl IdentityStore for PgIdentityStore {
             return Ok(0);
         }
         let row: Option<(String, bool)> = sqlx::query_as(
-            "select email, email_verified from users where id = $1 and deleted_at is null",
+            // Verified now: an identity of the user still has the address at its provider. After a
+            // change there, the address can belong to another person (card PEOPLE).
+            concat!(
+                "select u.email, ",
+                holds_address!("u"),
+                " \
+             from users u where u.id = $1 and u.deleted_at is null"
+            ),
         )
         .bind(user)
         .fetch_optional(&mut *tx)
@@ -1009,11 +1019,14 @@ impl IdentityStore for PgIdentityStore {
             tx.commit().await?;
             return Ok(0);
         };
-        // The cheap check on the index of email grants first.
-        let pending: bool = sqlx::query_scalar(
-            "select exists (select 1 from grants where grantee_kind = 'email' \
-             and lower(grantee_email) = lower($1))",
-        )
+        // The cheap check on the indexes of email grants and email app role grants first.
+        let pending: bool = sqlx::query_scalar(concat!(
+            "select exists (select 1 from grants where grantee_kind = 'email' and ",
+            email_is!("grantee_email", "$1"),
+            ") or exists (select 1 from app_role_grants where grantee_kind = 'email' and ",
+            email_is!("grantee_email", "$1"),
+            ")"
+        ))
         .bind(&email)
         .fetch_one(&mut *tx)
         .await?;
@@ -1052,14 +1065,16 @@ impl IdentityStore for PgIdentityStore {
             return Err(invalid("expires_at must be in the future"));
         }
         let mut tx = self.area.ctx(ctx).await?;
-        let member: bool = sqlx::query_scalar(
-            "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
+        // `for share`: a removal of the person waits and then ends this password too, or it came
+        // first (card PEOPLE).
+        let member: Option<i32> = sqlx::query_scalar(
+            "select 1 from memberships where tenant_id = $1 and user_id = $2 for share",
         )
         .bind(ctx.tenant)
         .bind(user)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !member {
+        if member.is_none() {
             return Err(Error::not_found("tenant"));
         }
         let secret_value = secret::random_secret(APP_PASSWORD_PREFIX);
@@ -1149,14 +1164,16 @@ impl IdentityStore for PgIdentityStore {
             return Err(refuse());
         }
         let mut tx = self.area.system().await?;
-        let r = sqlx::query(
+        let r = sqlx::query(concat!(
             "select p.id, p.tenant_id, p.user_id from app_passwords p \
              join users u on u.id = p.user_id \
              join memberships m on m.tenant_id = p.tenant_id and m.user_id = p.user_id \
              where p.secret_hash = $1 and p.revoked_at is null \
              and (p.expires_at is null or p.expires_at > now()) \
-             and lower(u.email) = lower($2) and u.deleted_at is null",
-        )
+             and ",
+            email_is!("u.email", "$2"),
+            " and u.deleted_at is null"
+        ))
         .bind(&secret::sha256(secret_value)[..])
         .bind(email.trim())
         .fetch_optional(&mut *tx)

@@ -2535,4 +2535,63 @@ pub(crate) mod tests {
         .await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    /// Backlog P-71: `GET /v1/tenants` returns the same `app_approval` and `app_slug` fields
+    /// that `GET /v1/tenants/{tenant_id}` adds.
+    #[tokio::test]
+    async fn list_tenants_includes_app_approval_and_slug() {
+        let (app, oidc, state) = app();
+        let (cookie, _, _, home) = signed_in(&app, &oidc, "sluggy@example.test").await;
+
+        let list = call(
+            &app,
+            Method::GET,
+            "/v1/tenants",
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(list.status, StatusCode::OK);
+        let before = list.body["items"][0]["tenant"].clone();
+        assert_eq!(
+            before["app_approval"],
+            json!({ "public_apps": false, "custom_domains": false })
+        );
+        assert_eq!(before["app_slug"], json!(null));
+
+        // With a slug, `listTenants` still says what `getTenant` says. (The apps service of this
+        // fixture has its own tenant store, so the slug goes to its settings directly.)
+        let slug = ["sluggy-apps".to_string()];
+        let apps = state.services.apps.store();
+        apps.ensure_tenant_settings(home, &slug).await.unwrap();
+
+        let one = call(
+            &app,
+            Method::GET,
+            &format!("/v1/tenants/{home}"),
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(one.status, StatusCode::OK);
+        let list = call(
+            &app,
+            Method::GET,
+            "/v1/tenants",
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(list.status, StatusCode::OK);
+        let listed = list.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["tenant"]["id"] == home.to_string())
+            .unwrap()["tenant"]
+            .clone();
+        assert_eq!(listed["app_slug"], json!("sluggy-apps"));
+        assert_eq!(listed["app_approval"], one.body["app_approval"]);
+        assert_eq!(listed, one.body);
+    }
 }

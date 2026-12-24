@@ -37,7 +37,7 @@ use super::{
     ShareFields,
 };
 use crate::error::{Error, Result};
-use crate::identity::secret;
+use crate::identity::{email_is, secret};
 use crate::ids::TenantId;
 use crate::tenants::mail::Mailer;
 use crate::tenants::{INVITATION_PREFIX, memory::accept_url};
@@ -422,15 +422,18 @@ async fn account_alive(conn: &mut PgConnection, user: Uuid) -> Result<bool> {
 /// The node is live and a grant on it still exists for the recipient: an email grant for the
 /// address, or a user grant of the user whose verified email it is.
 async fn share_alive(conn: &mut PgConnection, tenant: Uuid, node: Uuid, to: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(concat!(
         "select exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $2 \
              and n.trashed_at is null) \
          and exists (select 1 from grants g where g.tenant_id = $1 and g.node_id = $2 and ( \
-             (g.grantee_kind = 'email' and lower(g.grantee_email) = lower($3)) or \
+             (g.grantee_kind = 'email' and ",
+        email_is!("g.grantee_email", "$3"),
+        ") or \
              (g.grantee_kind = 'user' and g.grantee_user_id in ( \
-                 select u.id from users u where lower(u.email) = lower($3) \
-                 and u.email_verified and u.deleted_at is null))))",
-    )
+                 select u.id from users u where ",
+        email_is!("u.email", "$3"),
+        " and u.email_verified and u.deleted_at is null))))"
+    ))
     .bind(tenant)
     .bind(node)
     .bind(to)

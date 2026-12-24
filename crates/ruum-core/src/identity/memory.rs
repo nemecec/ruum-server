@@ -178,6 +178,8 @@ pub(crate) struct State {
     pub oauth_codes: HashMap<[u8; 32], OAuthCodeRow>,
     /// The last known names of people who left a tenant (`principal_names`, decision 0003-5).
     pub principal_names: HashMap<(TenantId, Uuid), String>,
+    /// When people left a tenant, the last time ([`crate::tenants::TenantStore::left_at`]).
+    pub left_at: HashMap<(TenantId, UserId), OffsetDateTime>,
     /// Sign-in codes of app origins, by tenant and SHA-256 of the code.
     pub app_codes: HashMap<(TenantId, [u8; 32]), AppCodeRow>,
     /// Sessions of app origins, by tenant and SHA-256 of the secret.
@@ -195,6 +197,21 @@ impl State {
 
     pub fn role_of(&self, t: TenantId, u: UserId) -> Option<MemberRole> {
         self.memberships.get(&(t, u)).map(|m| m.role)
+    }
+
+    /// The address that `user` holds now: verified, and an identity of the user still has it as
+    /// verified at its provider (as `holds_address!` of the Postgres stores).
+    pub fn address_of(&self, user: UserId) -> Option<String> {
+        let u = &self.users.get(&user)?.user;
+        let held = u.email_verified
+            && !u.email.is_empty()
+            && !u.email.contains(char::is_whitespace)
+            && self.identities.iter().any(|i| {
+                i.user_id == user
+                    && i.email_verified
+                    && i.email.as_deref().is_some_and(|e| same_email(e, &u.email))
+            });
+        held.then(|| u.email.clone())
     }
 
     /// Owners, admins and members of a tenant (not guests).
@@ -551,6 +568,7 @@ fn not_found_user() -> Error {
 #[async_trait]
 impl IdentityStore for MemoryIdentityStore {
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
+        let login = &checked_login(login);
         let now = crate::now();
         // 1. A known identity.
         let known = {
@@ -722,18 +740,26 @@ impl IdentityStore for MemoryIdentityStore {
         if let (Some(t), Some(hook)) = (&new_tenant, self.area.root_hook()) {
             hook.root_created(t, user.id);
         }
-        // Email grants to a verified email of a trusted provider bind to the user (the sharing
-        // side, through the hook). A failure here does not fail the sign-in.
+        // Email grants and app role email grants to a verified email of a trusted provider bind
+        // to the user (through the sharing and app role hooks; backlog S-44). A failure here
+        // does not fail the sign-in.
         if user.email_verified
             && login.email_verified
             && login
                 .email
                 .as_deref()
                 .is_some_and(|e| e.eq_ignore_ascii_case(&user.email))
-            && let Some(c) = self.area.cleanup_hook()
-            && let Err(e) = c.verified_email_signed_in(&user.email, user.id).await
         {
-            tracing::warn!(error = %e, user = %user.id, "could not bind email grants");
+            if let Some(c) = self.area.cleanup_hook()
+                && let Err(e) = c.verified_email_signed_in(&user.email, user.id).await
+            {
+                tracing::warn!(error = %e, user = %user.id, "could not bind email grants");
+            }
+            if let Some(roles) = self.area.role_cleanup_hook()
+                && let Err(e) = roles.verified_email_signed_in(&user.email, user.id).await
+            {
+                tracing::warn!(error = %e, user = %user.id, "could not bind email app role grants");
+            }
         }
         Ok(user)
     }
@@ -990,9 +1016,9 @@ impl IdentityStore for MemoryIdentityStore {
             if !live {
                 return Ok(0);
             }
-            match st.users.get(&user) {
-                Some(r) if r.user.email_verified => r.user.email.clone(),
-                _ => return Ok(0),
+            match st.address_of(user) {
+                Some(email) => email,
+                None => return Ok(0),
             }
         };
         {
@@ -1006,10 +1032,14 @@ impl IdentityStore for MemoryIdentityStore {
             }
             checked.insert(session, now);
         }
+        let mut total = 0;
         if let Some(c) = self.area.cleanup_hook() {
-            c.verified_email_signed_in(&email, user).await?;
+            total += c.verified_email_signed_in(&email, user).await?;
         }
-        Ok(0)
+        if let Some(roles) = self.area.role_cleanup_hook() {
+            total += roles.verified_email_signed_in(&email, user).await?;
+        }
+        Ok(total)
     }
 
     async fn list_app_passwords(&self, ctx: &Context) -> Result<Vec<AppPassword>> {

@@ -200,6 +200,38 @@ async fn member_role(
     )
 }
 
+/// Like [`member_role`], locking the membership row `for share` until the commit so a concurrent
+/// `removeMember` either finishes before this check or waits until after the grant is inserted
+/// and deletes it (backlog S-53). The caller holds the node already (`tenants::hold`, "The lock
+/// order of people and rights").
+async fn lock_member_role(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<Option<MemberRole>> {
+    Ok(sqlx::query_scalar(
+        "select role from memberships where tenant_id = $1 AND user_id = $2 for share",
+    )
+    .bind(tenant.0)
+    .bind(user.0)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The role of the caller's effective user, locked `for share`. `404` for a person who is no more
+/// in the tenant: the check of the permission can be older than a removal, and a removed person
+/// gives no rights, least of all to their own address (card PEOPLE; Kimi PEOPLE-R2-1).
+pub(crate) async fn caller_role(
+    conn: &mut PgConnection,
+    ctx: &Context,
+) -> Result<Option<MemberRole>> {
+    let Some(user) = ctx.actor.effective_user() else {
+        return Ok(None);
+    };
+    let role = lock_member_role(conn, ctx.tenant, user).await?;
+    role.map(Some).ok_or_else(|| Error::not_found("tenant"))
+}
+
 async fn append(
     conn: &mut PgConnection,
     ctx: &Context,
@@ -232,58 +264,6 @@ fn grant_subject(tenant: TenantId, grantee: &Grantee) -> Option<authz::SubjectRe
         Grantee::TenantMembers => Some(tuples::grant_subject_members(tenant)),
         Grantee::Email { .. } => None,
     }
-}
-
-/// Binds the email grants of `email` in the tenant to `user`: the invitation token was accepted,
-/// or the user signed in with that email as a verified email of a trusted provider. Runs in the
-/// caller's transaction (which has set `ruum.tenant_id`); returns the outbox row to apply after
-/// the commit, if any. A grant whose node already has a grant to the user stays an email grant.
-pub async fn bind_email_grants(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    email: &str,
-    user: UserId,
-) -> Result<Option<i64>> {
-    let rows = sqlx::query(concat!("update grants g set grantee_kind = 'user', grantee_user_id = $3, grantee_email = null \
-         where g.tenant_id = $1 AND g.grantee_kind = 'email' and lower(g.grantee_email) = lower($2) \
-         and not exists (select 1 from grants o where o.tenant_id = g.tenant_id \
-             and o.node_id = g.node_id and o.grantee_kind = 'user' and o.grantee_user_id = $3) \
-         returning ", grant_columns!(), ""))
-    .bind(tenant.0)
-    .bind(email)
-    .bind(user.0)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut updates = Vec::new();
-    for row in &rows {
-        let g = grant_of(row)?;
-        sqlx::query(
-            "insert into share_index (tenant_id, principal_kind, principal_id, node_id, grant_id, \
-             role, shared_at, shared_kind, shared_by, shared_obo) \
-             values ($1, 'user', $2, $3, $4, $5::grant_role, $6, $7, $8, $9) \
-             on conflict (tenant_id, principal_id, node_id) do nothing",
-        )
-        .bind(tenant.0)
-        .bind(user.0)
-        .bind(g.node_id.0)
-        .bind(g.id.0)
-        .bind(role_text(g.role))
-        .bind(g.created_at)
-        .bind(g.created_by.actor.kind)
-        .bind(g.created_by.actor.id.0)
-        .bind(g.created_by.on_behalf_of.map(|u| u.0))
-        .execute(&mut *conn)
-        .await?;
-        updates.push(RelationshipUpdate::Touch(tuples::grant(
-            g.node_id,
-            g.role,
-            tuples::grant_subject_user(user),
-        )));
-    }
-    if updates.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(outbox::enqueue(conn, tenant, &updates).await?))
 }
 
 /// The sharing part of `removeMember` (`TenantStore::remove_member`), in the caller's
@@ -584,28 +564,37 @@ impl SharingStore for PgSharingStore {
             Some(email) => Grantee::Email { email },
             None => grantee,
         };
+        // The person of the tenant who holds the address (their role is read again below).
+        let holder = match &grantee {
+            Grantee::Email { email } => {
+                let mut tx = begin_system(&self.pool).await?;
+                let found =
+                    crate::tenants::postgres::person_with_address(&mut tx, ctx.tenant, email)
+                        .await?;
+                tx.commit().await?;
+                found.map(|(user, _)| user)
+            }
+            _ => None,
+        };
         let mut tx = begin(&self.pool, ctx).await?;
+        if matches!(grantee, Grantee::Email { .. }) {
+            // A removal ends what waits for the person's address: under the limit lock it sees
+            // this grant, or this grant is a new one (card PEOPLE).
+            crate::tenants::hold::lock_for_count(&mut tx, ctx.tenant).await?;
+        }
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
         let policy = policy_of(&mut tx, ctx.tenant).await?;
-        let caller_role = match ctx.actor.effective_user() {
-            Some(u) => member_role(&mut tx, ctx.tenant, u).await?,
+        let holder = match holder {
+            Some(u) => member_role(&mut tx, ctx.tenant, u).await?.map(|r| (u, r)),
             None => None,
         };
+        let caller_role = caller_role(&mut tx, ctx).await?;
         let grantee = match grantee {
             Grantee::Email { email } if is_inside(caller_role) => {
                 // (a) A caller who may list the members gets a user grant for the verified
                 // email of a person of the tenant; the answer tells them nothing new.
-                let person: Option<uuid::Uuid> = sqlx::query_scalar(
-                    "select m.user_id from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND u.email_verified and u.deleted_at is null \
-                     and lower(u.email) = lower($2) limit 1",
-                )
-                .bind(ctx.tenant.0)
-                .bind(&email)
-                .fetch_optional(&mut *tx)
-                .await?;
-                match person {
-                    Some(u) => Grantee::User { id: UserId(u) },
+                match holder {
+                    Some((id, _)) => Grantee::User { id },
                     None => Grantee::Email { email },
                 }
             }
@@ -629,7 +618,9 @@ impl SharingStore for PgSharingStore {
                 // outside come in through an email grant or an invitation, which bind by token
                 // or verified email. An unknown ID and a user of another tenant get the same
                 // answer, so the call tells nothing about other tenants' users.
-                let role_in_tenant = member_role(&mut tx, ctx.tenant, *id).await?;
+                // Lock the membership row `for share` so a concurrent `removeMember` never
+                // misses this grant (backlog S-53).
+                let role_in_tenant = lock_member_role(&mut tx, ctx.tenant, *id).await?;
                 if role_in_tenant.is_none() {
                     return Err(rules::no_such_user());
                 }
@@ -637,23 +628,15 @@ impl SharingStore for PgSharingStore {
                     return Err(rules::guests_refused());
                 }
             }
-            Grantee::Email { email } => {
-                let inside: bool = sqlx::query_scalar(
-                    "select exists (select 1 from memberships m join users u on u.id = m.user_id \
-                     where m.tenant_id = $1 AND m.role <> 'guest' and u.email_verified \
-                     and lower(u.email) = lower($2))",
-                )
-                .bind(ctx.tenant.0)
-                .bind(email)
-                .fetch_one(&mut *tx)
-                .await?;
+            Grantee::Email { .. } => {
+                let inside = is_inside(holder.map(|(_, role)| role));
                 if !inside && !policy.allow_guests {
                     return Err(rules::guests_refused());
                 }
             }
             Grantee::TenantMembers => {}
         }
-        let grant = Grant {
+        let mut grant = Grant {
             id: GrantId::new(),
             node_id: node,
             grantee: grantee.clone(),
@@ -667,10 +650,13 @@ impl SharingStore for PgSharingStore {
             Grantee::Email { email } => ("email", None, Some(email.clone())),
             Grantee::TenantMembers => ("tenant_members", None, None),
         };
-        let r = sqlx::query(
+        // The time of the insert, by the clock that also dates a removal (`left_at` in
+        // `tenants::postgres`): the servers' clocks can differ.
+        let r = sqlx::query_scalar(
             "insert into grants (id, tenant_id, node_id, grantee_kind, grantee_user_id, \
              grantee_email, role, created_at, created_kind, created_by, created_obo) \
-             values ($1, $2, $3, $4::grantee_kind, $5, $6, $7::grant_role, $8, $9, $10, $11)",
+             values ($1, $2, $3, $4::grantee_kind, $5, $6, $7::grant_role, clock_timestamp(), \
+             $8, $9, $10) returning created_at",
         )
         .bind(grant.id.0)
         .bind(ctx.tenant.0)
@@ -679,14 +665,13 @@ impl SharingStore for PgSharingStore {
         .bind(user)
         .bind(email)
         .bind(role_text(role))
-        .bind(grant.created_at)
         .bind(ctx.actor.actor.kind)
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await;
         match r {
-            Ok(_) => {}
+            Ok(at) => grant.created_at = at,
             Err(e) if is_unique_violation(&e) => {
                 return Err(Error::api(
                     ErrorCode::Conflict,
@@ -766,6 +751,8 @@ impl SharingStore for PgSharingStore {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
+        // A person whose removal came first changes no right (card PEOPLE).
+        caller_role(&mut tx, ctx).await?;
         let old = self.load_grant(&mut tx, ctx.tenant, node, grant).await?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;
         sqlx::query(
@@ -906,6 +893,9 @@ impl SharingStore for PgSharingStore {
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
+        // A removal of the person ends their links: it waits for this one, or it came first
+        // (card PEOPLE).
+        caller_role(&mut tx, ctx).await?;
         let policy = policy_of(&mut tx, ctx.tenant).await?;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();

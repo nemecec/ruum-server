@@ -276,9 +276,16 @@ function seed(): Map<string, AppState> {
       { field: 'order_id', kind: 'log_field', class: 'normal', confirmed: true, suggested_class: 'normal', suggestion_reason: null, first_seen_at: t1 },
     ],
   }
-  const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2) })
-  const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1) })
-  const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0 })
+  const liveManifest = {
+    runtime: 'static',
+    roles: {
+      member: { description: 'Can log hours.', default: true },
+      approver: { description: 'Can approve hours.' },
+    },
+  }
+  const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2), manifest: structuredClone(liveManifest) })
+  const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1), manifest: structuredClone(liveManifest) })
+  const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0, manifest: structuredClone(liveManifest) })
   s.deployments = [preview, live2, live1]
   for (const d of s.deployments) {
     d.url = address(s, d)
@@ -537,6 +544,17 @@ function advance(s: AppState) {
   }
 }
 
+/** Effective `manage_roles` of the mock app (backlog P-133). */
+function mockCanManageRoles(s: AppState): boolean {
+  if (s.perms.manage_roles !== undefined) return s.perms.manage_roles
+  if (s.perms.share) return true
+  const member = db.tenants.find((t) => t.tenant.id === s.tenant)?.role !== 'guest'
+  const granting = new Set(s.roles.filter((r) => r.active && r.grants_roles).map((r) => r.name))
+  return s.grants.some(
+    (g) => granting.has(g.role) && ((g.grantee.type === 'user' && g.grantee.id === db.user.id) || (g.grantee.type === 'tenant_members' && member)),
+  )
+}
+
 function view(node: Node, s: AppState): App {
   const live = s.deployments.find((d) => d.id === s.liveId) ?? null
   const updating = s.deployments.some((d) => d.environment === 'live' && d.state === 'running')
@@ -549,7 +567,7 @@ function view(node: Node, s: AppState): App {
     status: { state, reason: live ? null : 'no_deployment', message: null, at: live?.published_at ?? node.created_at },
     live_deployment: live,
     previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready'),
-    my_permissions: { ...s.perms },
+    my_permissions: { ...s.perms, manage_roles: mockCanManageRoles(s) },
   }
 }
 

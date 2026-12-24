@@ -146,36 +146,42 @@ impl OAuthServer for MemoryOAuthServer {
         let ctx = consent_context(who, tenant);
         // The client must still exist.
         self.get_client(&req.client_id).await?;
-        let agent = match (consent.agent_id, consent.new_agent) {
-            (Some(id), _) => {
-                let st = self.area.lock();
-                let a = st
-                    .agents
-                    .get(&id)
-                    .filter(|a| a.tenant_id == tenant && a.owner_id == user)
-                    .cloned()
-                    .ok_or_else(|| Error::not_found("agent"))?;
-                if a.disabled_at.is_some() {
-                    return Err(crate::agents::agent_disabled());
-                }
-                a
-            }
+        let agent_id = match (consent.agent_id, consent.new_agent) {
+            (Some(id), _) => id,
             (None, Some(new)) => {
                 let new = check_new_agent(&new)?;
                 if let Some(s) = new.scope.subtree {
                     self.area.check_node(&ctx, s).await?;
                 }
-                MemoryAgentStore::insert(&self.area, &ctx, user, new).await?
+                MemoryAgentStore::insert(&self.area, &ctx, user, new)
+                    .await?
+                    .id
             }
             (None, None) => unreachable!("checked"),
         };
         let code = secret::random_secret("");
-        {
+        // Hold the tenant's limit lock across the membership/agent check and grant insert so a
+        // concurrent `removeMember` either finishes first or waits and disables the agent and
+        // ends the new grant (card PEOPLE, AUTHZ-3 / AUTH-4).
+        let agent = {
+            let _limits = self.area.hold_limits(tenant).await;
             let mut st = self.area.lock();
+            if st.role_of(tenant, user).is_none() {
+                return Err(Error::not_found("tenant"));
+            }
+            let a = st
+                .agents
+                .get(&agent_id)
+                .filter(|a| a.tenant_id == tenant && a.owner_id == user)
+                .cloned()
+                .ok_or_else(|| Error::not_found("agent"))?;
+            if a.disabled_at.is_some() {
+                return Err(crate::agents::agent_disabled());
+            }
             let now = crate::now();
             for g in st.oauth_grants.values_mut() {
                 if g.tenant_id == tenant
-                    && g.agent_id == agent.id
+                    && g.agent_id == a.id
                     && g.client_id == req.client_id
                     && g.ended_at.is_none()
                 {
@@ -185,7 +191,7 @@ impl OAuthServer for MemoryOAuthServer {
             let grant = OAuthGrantRow {
                 id: Uuid::now_v7(),
                 tenant_id: tenant,
-                agent_id: agent.id,
+                agent_id: a.id,
                 client_id: req.client_id.clone(),
                 audience: req.resource.clone(),
                 refresh_hash: None,
@@ -204,7 +210,8 @@ impl OAuthServer for MemoryOAuthServer {
                 },
             );
             st.oauth_grants.insert(grant.id, grant);
-        }
+            a
+        };
         self.area
             .audit(
                 &ctx,

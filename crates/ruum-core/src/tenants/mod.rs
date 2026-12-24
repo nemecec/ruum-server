@@ -302,6 +302,12 @@ pub const INVITATION_PREFIX: &str = "ruum_inv_";
 #[async_trait]
 pub trait MemberCleanup: Send + Sync {
     async fn member_removed(&self, ctx: &Context, user: UserId) -> Result<()>;
+    /// The grants that wait for `email`, the verified address of a member who is removed, end too
+    /// (card PEOPLE). Returns how many.
+    async fn end_waiting_grants(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _ = (ctx, email);
+        Ok(0)
+    }
     async fn invitation_accepted(&self, ctx: &Context, email: &str, user: UserId) -> Result<()> {
         let _ = (ctx, email, user);
         Ok(())
@@ -310,10 +316,10 @@ pub trait MemberCleanup: Send + Sync {
     /// new identity linked by that email): bind the email grants of `email` in every tenant to
     /// the user (as the Postgres store does in `bind_email_grants_on_sign_in`), except in a
     /// tenant where the user is not a member or guest and that does not allow guests. The actor
-    /// of the journal entries is the user.
-    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<()> {
+    /// of the journal entries is the user. Returns how many grants were bound.
+    async fn verified_email_signed_in(&self, email: &str, user: UserId) -> Result<usize> {
         let _ = (email, user);
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -429,6 +435,21 @@ pub trait TenantStore: Send + Sync {
         let _ = (tenant, email);
         Ok(None)
     }
+    /// Whether `user` holds the address `email` now: verified, and still theirs at the provider.
+    /// The in-memory binds ask under the limit lock; the Postgres stores read it in SQL. The
+    /// default says no, so nothing binds.
+    async fn holds_address(&self, user: UserId, email: &str) -> Result<bool> {
+        let _ = (user, email);
+        Ok(false)
+    }
+    /// When `user` last left the tenant or was removed, if ever. What waited for their address
+    /// before that never binds to them: the removal ends it, or could not know that the address
+    /// is theirs (card PEOPLE; Kimi PEOPLE-R3-1). The default knows of no removal; the Postgres
+    /// stores read it in SQL.
+    async fn left_at(&self, tenant: TenantId, user: UserId) -> Result<Option<OffsetDateTime>> {
+        let _ = (tenant, user);
+        Ok(None)
+    }
     /// Makes `user` a guest of the tenant because an email grant bound to them (decision
     /// 0003-2 (c)): the membership, its tuples and the audit row `member.added` with
     /// `data` (`via: email_grant`, the grant IDs and their creators). The caller has checked
@@ -436,6 +457,18 @@ pub trait TenantStore: Send + Sync {
     /// store needs it (the Postgres store does it in the transaction of the bind); the default
     /// does nothing.
     async fn add_guest_from_email_grant(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let _ = (tenant, user, data);
+        Ok(())
+    }
+    /// Records `email_grants.bound` for `user` in `tenant`. Only the in-memory store needs it
+    /// (the Postgres store writes the audit row in the transaction of the bind); the default
+    /// does nothing.
+    async fn record_email_grants_bound(
         &self,
         tenant: TenantId,
         user: UserId,

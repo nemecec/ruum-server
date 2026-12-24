@@ -10,6 +10,14 @@ use std::sync::Mutex;
 pub struct MemoryRoleStore {
     journal: Option<Arc<MemoryJournal>>,
     rows: Mutex<BTreeMap<(TenantId, Uuid), RoleGrant>>,
+    /// Held across each whole change (rows, tuples, journal), so a bind never brings back a grant
+    /// that was removed meanwhile (Kimi PEOPLE-R5-3). Taken after the limit lock and
+    /// `NodeStore::hold_writes`.
+    changes: tokio::sync::Mutex<()>,
+    stores: std::sync::OnceLock<(
+        Arc<dyn crate::tenants::TenantStore>,
+        Arc<dyn crate::nodes::NodeStore>,
+    )>,
 }
 
 impl MemoryRoleStore {
@@ -17,6 +25,8 @@ impl MemoryRoleStore {
         Self {
             journal,
             rows: Mutex::new(BTreeMap::new()),
+            changes: tokio::sync::Mutex::new(()),
+            stores: std::sync::OnceLock::new(),
         }
     }
 
@@ -62,7 +72,7 @@ fn same_grantee(a: &Grantee, b: &Grantee) -> bool {
     match (a, b) {
         (Grantee::User { id: x }, Grantee::User { id: y }) => x == y,
         (Grantee::Email { email: x }, Grantee::Email { email: y }) => {
-            x.to_lowercase() == y.to_lowercase()
+            crate::identity::same_email(x, y)
         }
         (Grantee::TenantMembers, Grantee::TenantMembers) => true,
         _ => false,
@@ -71,12 +81,21 @@ fn same_grantee(a: &Grantee, b: &Grantee) -> bool {
 
 #[async_trait]
 impl RoleStore for MemoryRoleStore {
+    fn set_stores(
+        &self,
+        tenants: Arc<dyn crate::tenants::TenantStore>,
+        nodes: Arc<dyn crate::nodes::NodeStore>,
+    ) {
+        let _ = self.stores.set((tenants, nodes));
+    }
+
     async fn add(
         &self,
         ctx: &Context,
         authz: &dyn Authz,
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
+        let _change = self.changes.lock().await;
         let grantee = grant.stored_grantee();
         let row = RoleGrant {
             tenant_id: ctx.tenant,
@@ -117,6 +136,42 @@ impl RoleStore for MemoryRoleStore {
         Ok(Written { value: row, change })
     }
 
+    async fn add_checked(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        grant: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        let Some((tenants, nodes)) = self.stores.get() else {
+            return self.add(ctx, authz, grant).await;
+        };
+        // Hold the tenant's limit lock so a concurrent `removeMember` either finishes before these
+        // checks or waits until after this insert, and then ends the grant to the person or to
+        // their address (backlog S-53, card PEOPLE).
+        let _hold = tenants.hold_limits(ctx.tenant).await?;
+        let _writes = nodes.hold_writes().await;
+        if nodes.is_trashed(ctx, grant.app_id).await? {
+            return Err(Error::not_found("app"));
+        }
+        if let Some(u) = ctx.actor.effective_user()
+            && tenants.role_of(ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
+        if let Grantee::User { id } = &grant.grantee {
+            match tenants.role_of(ctx.tenant, *id).await? {
+                None => return Err(crate::sharing::rules::no_such_user()),
+                Some(MemberRole::Guest) => {
+                    if !tenants.find(ctx.tenant).await?.policy.allow_guests {
+                        return Err(crate::sharing::rules::guests_refused());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        self.add(ctx, authz, grant).await
+    }
+
     async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<RoleGrant>> {
         Ok(self
             .rows()
@@ -132,6 +187,7 @@ impl RoleStore for MemoryRoleStore {
         app: NodeId,
         id: Uuid,
     ) -> Result<Option<Written<RoleGrant>>> {
+        let _change = self.changes.lock().await;
         let Some(row) = self.get(ctx.tenant, app, id).await? else {
             return Ok(None);
         };
@@ -183,6 +239,20 @@ impl RoleStore for MemoryRoleStore {
         Ok(out)
     }
 
+    async fn tenants_with_email(&self, email: &str) -> Result<Vec<TenantId>> {
+        let mut tenants: Vec<TenantId> = self
+            .rows()
+            .values()
+            .filter(|g| {
+                matches!(&g.grantee, Grantee::Email { email: e } if crate::identity::same_email(e, email))
+            })
+            .map(|g| g.tenant_id)
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        Ok(tenants)
+    }
+
     async fn bind_email(
         &self,
         ctx: &Context,
@@ -190,18 +260,55 @@ impl RoleStore for MemoryRoleStore {
         email: &str,
         user: UserId,
     ) -> Result<usize> {
-        let email_grants: Vec<RoleGrant> = self
+        Ok(self
+            .bind_email_details(ctx, authz, email, user)
+            .await?
+            .count())
+    }
+
+    async fn bind_email_details(
+        &self,
+        ctx: &Context,
+        authz: &dyn Authz,
+        email: &str,
+        user: UserId,
+    ) -> Result<BoundRoleGrants> {
+        // The apps and the grants stay as they are until the tuples are written.
+        let (left, _writes) = match self.stores.get() {
+            Some((tenants, nodes)) => (
+                tenants.left_at(ctx.tenant, user).await?,
+                nodes.hold_writes().await,
+            ),
+            None => (None, None),
+        };
+        let _change = self.changes.lock().await;
+        let mut email_grants: Vec<RoleGrant> = self
             .rows()
             .values()
             .filter(|g| {
                 g.tenant_id == ctx.tenant
                     && matches!(&g.grantee, Grantee::Email { email: e }
-                        if e.to_lowercase() == email.to_lowercase())
+                        if crate::identity::same_email(e, email))
             })
             .cloned()
             .collect();
-        let mut bound = 0;
+        email_grants.sort_by_key(|g| g.id);
+        let mut bound = BoundRoleGrants::default();
         for g in email_grants {
+            // A grant on an app in the trash waits for the restore, and one of before the
+            // person's last removal never binds to them (as in the Postgres store).
+            if left.is_some_and(|l| g.created_at <= l) {
+                continue;
+            }
+            if let Some((_, nodes)) = self.stores.get()
+                && nodes.is_trashed(ctx, g.app_id).await.unwrap_or(true)
+            {
+                continue;
+            }
+            bound.grant_ids.push(g.id);
+            if !bound.granted_by.contains(&g.granted_by.actor) {
+                bound.granted_by.push(g.granted_by.actor);
+            }
             let held = self.rows().values().any(|o| {
                 o.tenant_id == ctx.tenant
                     && o.app_id == g.app_id
@@ -221,12 +328,31 @@ impl RoleStore for MemoryRoleStore {
                 self.change(ctx, g.app_id, EventType::AppRoleGranted, event_data(&b))?;
                 self.rows().insert((ctx.tenant, b.id), b);
             }
-            bound += 1;
         }
         Ok(bound)
     }
 
+    async fn remove_email(&self, ctx: &Context, email: &str) -> Result<usize> {
+        let _change = self.changes.lock().await;
+        let gone: Vec<RoleGrant> = self
+            .rows()
+            .values()
+            .filter(|g| {
+                g.tenant_id == ctx.tenant
+                    && matches!(&g.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            })
+            .cloned()
+            .collect();
+        for g in &gone {
+            self.change(ctx, g.app_id, EventType::AppRoleRevoked, event_data(g))?;
+            self.rows().remove(&(ctx.tenant, g.id));
+        }
+        Ok(gone.len())
+    }
+
     async fn remove_user(&self, ctx: &Context, authz: &dyn Authz, user: UserId) -> Result<usize> {
+        let _change = self.changes.lock().await;
         let me = Grantee::User { id: user };
         let gone: Vec<RoleGrant> = self
             .rows()
@@ -256,6 +382,7 @@ impl RoleStore for MemoryRoleStore {
         app: NodeId,
         also: Vec<RelationshipUpdate>,
     ) -> Result<usize> {
+        let _change = self.changes.lock().await;
         let gone: Vec<RoleGrant> = self
             .rows()
             .values()

@@ -1063,7 +1063,21 @@ impl OAuthServer for PgOAuthServer {
         }
         let (agent, mut outbox) = match (consent.agent_id, consent.new_agent) {
             (Some(id), _) => {
-                // The agent before its grants, and no disable between the check and the grant.
+                // The limit lock, then the membership and the agent again: a removal of this
+                // person is finished and seen here, or it waits and ends the new grant too (card
+                // PEOPLE, AUTH-4). The agent before its grants, and no disable between the check
+                // and the grant (`tenants::hold`, "The lock order of people and rights").
+                crate::tenants::hold::lock_for_count(&mut tx, tenant).await?;
+                let still_member: bool = sqlx::query_scalar(
+                    "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
+                )
+                .bind(tenant)
+                .bind(user)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !still_member {
+                    return Err(Error::not_found("tenant"));
+                }
                 lock_agent(&mut tx, tenant, id).await?;
                 let a = agent_in(&mut tx, tenant, id).await?;
                 if a.owner_id != user {

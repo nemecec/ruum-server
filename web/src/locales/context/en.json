@@ -6209,6 +6209,11 @@
       "tone": "neutral",
       "maxLength": 90
     },
+    "members.invitations.cancel": {
+      "description": "Space settings, Members tab: shown in the remove or demote confirmation dialog when the person has open invitations that will be cancelled.",
+      "tone": "calm",
+      "maxLength": 110
+    },
     "members.remove.item": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Menu item: remove from {space}.",
       "tone": "neutral",

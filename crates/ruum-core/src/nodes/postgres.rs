@@ -964,8 +964,12 @@ impl PgNodeStore {
         for stmt in [
             "delete from project_publications where tenant_id = $1 and project_node_id = any($2)",
             "delete from node_tags where tenant_id = $1 and node_id = any($2)",
-            "delete from share_index where tenant_id = $1 and node_id = any($2)",
+            // The grants in the order that `removeMember` locks them, and before their
+            // `share_index` rows, which go with them (`tenants::hold`, "The lock order of
+            // people and rights").
+            "select 1 from grants where tenant_id = $1 and node_id = any($2) order by id for update",
             "delete from grants where tenant_id = $1 and node_id = any($2)",
+            "delete from share_index where tenant_id = $1 and node_id = any($2)",
             "delete from share_links where tenant_id = $1 and node_id = any($2)",
             "delete from uploads where tenant_id = $1 and (node_id = any($2) or parent_id = any($2))",
             "update nodes set head_version = null where tenant_id = $1 and id = any($2) \

@@ -391,17 +391,12 @@ function granteeName(g: RoleGrant, space: string): string {
 }
 
 /**
- * True when the person may give and take app roles: `share` on the app, or an active grant of the
- * role that app.yaml marks `grants_roles` (addAppRoleGrant: "a holder of the role that the manifest
- * marks `grants_roles`"), to them or to everyone in the space they are a member of. The server
- * checks it again on each change.
+ * True when the person may give and take app roles: computed by the server (`manage_roles`:
+ * `share` on the app, or an active holder of the live manifest's `grants_roles` role, backlog
+ * P-133), falling back to `share` on an older server. The server checks it again on each change.
  */
-function canManageRoles(app: App, roles: AppRole[], grants: RoleGrant[], me: { userId: string; member: boolean }): boolean {
-  if (app.my_permissions?.share) return true
-  const granting = new Set(roles.filter((r) => r.active && r.grants_roles).map((r) => r.name))
-  return grants.some(
-    (g) => granting.has(g.role) && ((g.grantee.type === 'user' && g.grantee.id === me.userId) || (g.grantee.type === 'tenant_members' && me.member)),
-  )
+function canManageRoles(app: App): boolean {
+  return Boolean(app.my_permissions?.manage_roles ?? app.my_permissions?.share)
 }
 
 /**
@@ -411,8 +406,7 @@ function canManageRoles(app: App, roles: AppRole[], grants: RoleGrant[], me: { u
  * once more. People with `share`, and holders of that role, give and take them.
  */
 function RolesCard({ app }: { app: App }) {
-  const { tenant, role: myRole } = useTenant()
-  const { me } = useSession()
+  const { tenant } = useTenant()
   const { toast } = useToast()
   const roles = useApi(async () => {
     const [r, g] = await Promise.all([listRoles(app.node.id), listRoleGrants(app.node.id)])
@@ -460,7 +454,7 @@ function RolesCard({ app }: { app: App }) {
         <Loaded state={roles}>
           {({ roles: list, grants, complete }) => {
             const active = list.filter((r) => r.active)
-            const canShare = canManageRoles(app, list, grants, { userId: me.user.id, member: myRole !== 'guest' })
+            const canShare = canManageRoles(app)
             if (list.length === 0) return <Text>{app.live_deployment ? t('apps.roles.none') : t('apps.roles.noLive')}</Text>
             return (
               <Stack gap={3}>
