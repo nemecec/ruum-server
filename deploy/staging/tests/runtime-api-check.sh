@@ -322,7 +322,7 @@ reset; touch "$F/noise"; echo 'connection refused' >"$F/keys-sandbox"; run
 CALLER_HOST=rtdeploy-caller.team.apps.ruum.test
 bound503() { jq -c --arg m "$1" '.bound = {status: 503, body: ({error: {code: "unavailable", message: $m}} | tojson)}' <<<"$GOOD_BODY"; }
 page() { printf '%s\n%s\n' "$1" "$2"; } # status, body: an answer of the fake curl
-FULL_PAGE='<p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>'
+FULL_PAGE='<!doctype html><meta charset="utf-8"><title>503</title><p>This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.</p>'
 reset; page 200 "$(bound503 'the called app is busy; try again')" | tee "$F/caller.1" >"$F/caller.2"; run "$CALLER_HOST"
 [[ $rc == 0 && "$out" == *"PASS the caller reaches the bound API"* && "$out" == *"NOTE app call: https://$CALLER_HOST/rtdeploy has no place"* && "$out" == *"was asked 3 times"*"its first answer: HTTP 200, no place in its space"* && "$out" == *"runtime-api-check: all checks passed"* ]] &&
   ok "rtapi-check: a called app without a place is waited for, then the binding passes, and it says so" || bad "rtapi-check busy then free: $rc $out"

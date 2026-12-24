@@ -125,9 +125,10 @@ deadline=$(($(date +%s) + WAKE_WAIT))
 while :; do
   app_call 20 "https://$HOST/healthz"
   if list="$(kread kubectl -n $NS get pods -l "ruum.managed=ruum-runtime,ruum.tenant=${ids% *},ruum.app=${ids#* },ruum.env=live" -o json)"; then
+    seen=1
     pod="$(jq -r '[.items[] | select(.status.phase == "Running" and .metadata.deletionTimestamp == null)
       | select(any(.status.containerStatuses[]?; .name == "app" and .ready == true))] | if length == 1 then .[0].metadata.name else "" end' <<<"$list")"
-  fi
+  else seen=0; fi
   [[ -z "$pod" ]] || break
   # No place in the space: a longer wait, once (card OPS-12).
   if [[ $waits == 0 && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
@@ -137,6 +138,7 @@ while :; do
   [[ $(date +%s) -lt $deadline ]] || break
   sleep 5
 done
+[[ -n "$pod" || $seen == 1 ]] || { unread "could not list the sandbox pods of the app at $HOST: $(kread_err)"; finish; }
 if [[ -z "$pod" && "$(app_state "$APP_CODE" "$APP_BODY")" == busy ]]; then
   noplace "the sandbox checks: the app at $HOST did not start"; finish
 fi

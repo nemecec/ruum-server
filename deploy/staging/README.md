@@ -173,7 +173,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster: a marker of this run, the migrations, exact row counts, the content of the journal, and five chunks of the blob copy are compared with the live data ("Restore test"). `status.sh` shows its last passed run, or `NOT TESTED`. |
 | `tool.sh bash deploy/staging/ops/check-capacity.sh` | The N-1 sizing rule (below). |
 | `tool.sh bash deploy/staging/ops/restore-test-data.sh` | Monthly restore test of the data cluster ("The data cluster"). |
-| `tool.sh bash deploy/staging/ops/image-gc-check.sh` | Before the kubelets clean images earlier (card OPS-12): every image on every node, except the pinned one, can be pulled again from where it came. Read-only, about 3 minutes; exit 1 on a FAIL, 2 when something could not be read. "Room on the nodes' disks". |
+| `tool.sh bash deploy/staging/ops/image-gc-check.sh` | Before the kubelets clean images earlier (card OPS-12): every image on every node, except the pinned one, can be pulled again from where it came. Read-only, about 5 minutes; exit 1 on a FAIL, 2 when something could not be read. "Room on the nodes' disks". |
 | `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85), the point at which each kubelet starts to clean images (a NOTE while it is not the committed one) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
 | `ops/data-app-check.sh` | An app with a database from end to end ("The data cluster", "The test app"). |
 | `ops/check-backup.sh` | Bring-up check (`up.sh --apply` runs it after the platform): a forced WAL switch is archived into the COMPLIANCE-locked bucket and an on-demand base backup completes (code review F-7). |
@@ -412,14 +412,15 @@ in the 15 minutes before the checks.
 
 `ops/app-call.sh` holds the rules of a call of a test app:
 
-- **No place** (503 with the platform's text for a full space): the check says so in a NOTE and asks again until a
+- **No place** (503 with the platform's whole answer for a full space; a part of the text is not enough): the check says so in a NOTE and asks again until a
   place is free, at most 22 minutes (`RUUM_APP_BUSY_WAIT`, seconds). Then it prints `BLOCKED ... (no place for a
   test app, not a check result)`, its last line says `INCOMPLETE`, and it exits 2. It never passes without the
   call. Let the other apps of the space sleep, then run `status.sh --checks` again. A call from one app to another has the
   same answer when the space is over its usage cap; no wait ends that.
 - **Another answer that the check cannot use** (the first call to a sleeping app after a rollout can fail once): the
   check asks again, at most 2 minutes (`RUUM_APP_RETRY_WAIT`). A `NOTE app call: ... was asked N times`
-  has the first answer's status, and `release.sh` prints it as a warning. After that it is a FAIL.
+  has the first answer's status, and `release.sh` prints it as a warning. After that it is a FAIL. The egress app
+  has 4 minutes (`RUUM_EGRESS_WAKE_WAIT`), because it starts only once it is registered at the egress proxy.
 
 ### The waits of a release (measured at run 46, 2026-12-24)
 
@@ -1964,7 +1965,10 @@ the kubelet's limit for the report, not the number on the disk.)
 **What the clean-up removes.** Only an image that no container on that node uses, and never the pinned `pause`
 image. Talos keeps the images of etcd and the kubelet in another containerd namespace; the kubelet does not see
 them. An image that was removed is pulled again when a pod needs it. So every image must still be where it came
-from: `ops/image-gc-check.sh` proves that. On 2026-12-24 all 365 public images could be pulled.
+from: `ops/image-gc-check.sh` proves that. It asks for the manifest and the first byte of every layer of each public
+image, and compares the files of the cluster registry with the manifests. On 2026-12-24 all 353 public images
+could be pulled. One app image was only on the nodes: the preview of the smoke app that ended that day at 16:14 UTC (a
+test had dropped its image from the registry).
 
 **What stays a risk.** The images of apps and of the build base are in the cluster's own registry, on stg-1. When stg-1 is
 down, a sleeping app cannot start on a node whose copy was removed. Before this change a copy on that node
@@ -1978,10 +1982,17 @@ an image was last used, so the first round may also remove images of apps that s
 **The hand steps** (the orchestrator, once; not in a release, and not while a build runs). `up.sh --apply` alone
 would change all three nodes at the same time, so first do one node after the other:
 
-1. Check the images (about 3 minutes). Go on only after `image-gc-check: every image can be pulled again`:
+1. Check the images (about 5 minutes). Go on only after `image-gc-check: every image can be pulled again`:
 
    ```sh
    deploy/staging/tool.sh bash deploy/staging/ops/image-gc-check.sh
+   ```
+
+   It does not log in at the cluster registry. So pull the app image that it names (`for the pull test of the hand
+   steps: ...`) on stg-3. The answer must be the image, without an error:
+
+   ```sh
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 image pull --namespace cri <the image>
    ```
 
 2. Look at the change on stg-3 without applying it, then apply it for a trial of 10 minutes. Talos takes a trial back by
@@ -2017,8 +2028,9 @@ would change all three nodes at the same time, so first do one node after the ot
    v1.14.5 the call was sent all the same: it writes the config to the disk and ends the trial. The check after the
    10 minutes proves it.
 
-5. Do steps 3 and 4 for stg-2 (`10.20.1.12`), then for stg-1 (`10.20.1.11`: the registry and the Kubernetes API of the
-   tunnel). Wait for the check of a node before you change the next one.
+5. Do steps 2 to 4 for stg-2 (`10.20.1.12`), then for stg-1 (`10.20.1.11`: the registry and the Kubernetes API of the
+   tunnel), with that node's address and name in every command. Finish step 4 of a node, with its check after the
+   10 minutes, before you change the next one.
 6. Bring the OpenTofu state to the same config. The plan must show an update in place of the three machine
    configs and nothing else; the nodes already have it, so nothing restarts:
 

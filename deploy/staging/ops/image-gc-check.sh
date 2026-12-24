@@ -7,11 +7,16 @@
 # The clean-up removes any image that no container on the node uses, except a pinned one (pause). An
 # image in use today can be unused tomorrow, so EVERY image of every node that is not pinned must still
 # be where it came from, by its digest:
-# - an image of a public registry: that registry answers 200 for its manifest, without a login;
-# - an image of the cluster registry: the registry runs, and its volume holds the manifest (the
-#   index.json of the repository). One that is not there passes only when the platform's database
-#   names no release and no open preview with it: nothing can start it any more (its preview ended, or
-#   a rebuild replaced a lost image). Base images have no such rule: they must be there.
+# - an image of a public registry: that registry gives, without a login, its manifest, the manifest
+#   for the nodes' processor when the first one is a list, and the first byte of its config and of every
+#   layer;
+# - an image of the cluster registry: the registry runs, and its volume holds the manifest (named in the
+#   index.json of the repository), its config and every layer with the size that the manifest names. One
+#   that is not there passes only when nothing can start it any more: the platform's database names no
+#   release, no open preview and no running sandbox with it, and the platform itself has let its image go
+#   (its sweep; a rebuild that replaced a lost image leaves no row). Base images have no such rule.
+# What it does not prove: that a node can log in at the cluster registry. The hand steps pull one image for
+# that; the check names one.
 # Talos's own images (etcd, the kubelet) are in the containerd namespace "system"; the kubelet sees
 # only the namespace "cri", so they are not listed here.
 #
@@ -41,10 +46,12 @@ finish() {
 }
 
 # 1. The images of every node.
-if ! nodes="$(kread --nonempty kubectl get nodes -o json |
+if ! nodes="$(kread --nonempty kubectl get nodes -o json | tee "$TMP/nodes.json" |
   jq -er '.items[] | "\(.metadata.name) \([.status.addresses[] | select(.type == "InternalIP") | .address][0])"')"; then
   notread "the nodes: $(kread_err)"; finish
 fi
+ARCH="$(jq -r '[.items[].status.nodeInfo.architecture // "none"] | unique | join(" ")' "$TMP/nodes.json")"
+[[ "$ARCH" =~ ^[a-z0-9]+$ && "$ARCH" != none ]] || { notread "the processor of the nodes ('${ARCH//[^a-z0-9 ]/?}')"; finish; }
 : >"$TMP/refs"
 while read -r name ip; do
   if ! [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then notread "$name: it has no private address"; continue; fi
@@ -71,7 +78,7 @@ grep -E "$REF_RE" "$TMP/refs" >"$TMP/all"
 # 2. The public registries. ask REPOSITORY: one HEAD per digest of that repository; the token goes to
 # curl in a config on stdin, never in argv.
 ask() {
-  local repo="$1" host path api head realm service token="" d code good=0 n=0
+  local repo="$1" host path api head realm service token="" d c code good=0 digests children
   host="${repo%%/*}" path="${repo#*/}" api="${repo%%/*}"
   [[ "$host" != docker.io ]] || api=registry-1.docker.io
   mapfile -t digests < <(awk -v r="$repo@" 'index($0, r) == 1 { print substr($0, length(r) + 1) }' "$TMP/all")
@@ -90,21 +97,72 @@ ask() {
       *) notread "$repo: the registry gives no token (HTTP ${code:-000})"; return ;;
     esac
   fi
+  rm -rf "$TMP/m"; mkdir "$TMP/m"
+  # The manifests; of a list also the one for the nodes.
+  manifests "${digests[@]}"
+  : >"$TMP/chain"
   for d in "${digests[@]}"; do
-    printf 'url = "https://%s/v2/%s/manifests/%s"\noutput = "/dev/null"\n' "$api" "$path" "$d"
-  done >"$TMP/urls"
-  { [[ -z "$token" ]] || printf 'header = "Authorization: Bearer %s"\n' "$token"; cat "$TMP/urls"; } |
-    curl -sSIL --max-time 300 --retry 2 -K - -H "Accept: $ACCEPT" -w '%{http_code}\n' >"$TMP/codes" 2>"$TMP/err"
+    parts "$TMP/m/${d#sha256:}" >"$TMP/parts" 2>/dev/null || { [[ ! -f "$TMP/m/${d#sha256:}" ]] || notread "$repo@$d: its manifest has another form"; continue; }
+    sed "s/^/$d /" "$TMP/parts" >>"$TMP/chain"
+  done
+  mapfile -t children < <(awk '$2 == "child" { print $3 }' "$TMP/chain" | sort -u)
+  if [[ ${#children[@]} != 0 ]]; then
+    manifests "${children[@]}"
+    while read -r d _ c; do
+      parts "$TMP/m/${c#sha256:}" >"$TMP/parts" 2>/dev/null && ! grep -q '^child ' "$TMP/parts" ||
+        { [[ ! -f "$TMP/m/${c#sha256:}" ]] || notread "$repo@$d: its manifest for the nodes has another form"; continue; }
+      sed "s/^/$d /" "$TMP/parts" >>"$TMP/chain"
+    done < <(awk '$2 == "child"' "$TMP/chain")
+  fi
+  # The first byte of each config and layer: a redirect alone proves nothing.
+  awk '$2 == "blob" { print $3 }' "$TMP/chain" | sort -u >"$TMP/blobs"
+  while read -r d; do printf 'url = "https://%s/v2/%s/blobs/%s"\noutput = "/dev/null"\n' "$api" "$path" "$d"; done <"$TMP/blobs" >"$TMP/urls"
+  : >"$TMP/codes"
+  [[ ! -s "$TMP/urls" ]] || { bearer; cat "$TMP/urls"; } |
+    curl -sSL --max-time 300 --retry 2 -K - -r 0-0 --parallel --parallel-max 8 -w '%{http_code} %{url}\n' >"$TMP/codes" 2>"$TMP/err"
   for d in "${digests[@]}"; do
+    [[ -f "$TMP/lost/${d#sha256:}" ]] && continue
+    code="$(awk -v d="$d" '
+      FNR == NR { n = $2; sub(/.*\//, "", n); code[n] = $1; next }
+      $1 != d { next }
+      $2 == "child" { child = $3 }
+      $2 == "blob" { blobs++; c = code[$3]; if (c ~ /^(401|403|404|410)$/) gone = c " " $3; else if (c != 200 && c != 206) odd = (c == "" ? "000" : c) " " $3 }
+      END { if (gone) print "gone " gone; else if (odd) print "odd " odd; else if (!blobs) print "none"; else print "good" }' "$TMP/codes" "$TMP/chain")"
+    c="$(awk -v d="$d" '$1 == d && $2 == "child" { print $3; exit }' "$TMP/chain")"
+    if [[ "$code" == good ]]; then good=$((good + 1))
+    elif [[ "$code" == gone\ * ]]; then bad "$repo@$d can no longer be pulled: the part ${code##* } is gone (HTTP $(cut -d' ' -f2 <<<"$code"))"
+    elif [[ "$code" == odd\ * ]]; then notread "$repo@$d: its part ${code##* }: HTTP $(cut -d' ' -f2 <<<"$code")"
+    elif [[ -n "$c" && -f "$TMP/lost/${c#sha256:}" ]]; then : # manifests has said it
+    else notread "$repo@$d: no config and layers to ask for"; fi
+  done
+  [[ $good != "${#digests[@]}" ]] || pass "$repo: all $good can be pulled, with every layer"
+}
+# manifests DIGEST...: puts the manifests that the registry gives into $TMP/m, and names the others (of the
+# repository of `ask`), each once, in $TMP/lost.
+manifests() {
+  local d code n=0
+  for d in "$@"; do printf 'url = "https://%s/v2/%s/manifests/%s"\noutput = "%s"\n' "$api" "$path" "$d" "$TMP/m/${d#sha256:}"; done >"$TMP/urls"
+  { bearer; cat "$TMP/urls"; } |
+    curl -sSL --max-time 300 --retry 2 -K - -H "Accept: $ACCEPT" -w '%{http_code}\n' >"$TMP/codes" 2>"$TMP/err"
+  for d in "$@"; do
     n=$((n + 1)); code="$(sed -n "${n}p" "$TMP/codes")"
+    [[ "$code" != 200 || ! -s "$TMP/m/${d#sha256:}" ]] || continue
+    rm -f "$TMP/m/${d#sha256:}"; : >"$TMP/lost/${d#sha256:}"
     case "$code" in
-      200) good=$((good + 1)) ;;
       401 | 403 | 404 | 410) bad "$repo@$d can no longer be pulled (HTTP $code)" ;;
       *) notread "$repo@$d: HTTP ${code:-000}" ;;
     esac
   done
-  [[ $good != "${#digests[@]}" ]] || pass "$repo: all $good can be pulled"
 }
+bearer() { [[ -z "$token" ]] || printf 'header = "Authorization: Bearer %s"\n' "$token"; }
+# parts FILE: of a manifest "blob <digest> <size>" for its config and each layer; of a list
+# "child <digest>" for the nodes' processor. Fails on another form.
+parts() {
+  jq -er --arg arch "$ARCH" 'def d: select(type == "string" and test("^sha256:[0-9a-f]{64}$"));
+    if (.manifests | type) == "array" then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest | d] | select(length > 0) | "child \(.[0])"
+    else [.config, .layers[]] | (map(.digest | d) | length) as $n | select($n == length and $n > 1) | .[] | "blob \(.digest) \(.size)" end' "$1"
+}
+mkdir "$TMP/lost"
 while read -r repo; do ask "$repo"; done < <(grep -v "^$CLUSTER_REGISTRY/" "$TMP/all" | sed 's/@.*//' | sort -u)
 
 # 3. The cluster registry.
@@ -117,7 +175,7 @@ where="$(kread --nonempty kubectl get pv -o json |
   { notread "the volume of the cluster registry"; finish; }
 node_ip="$(awk -v n="${where%% *}" '$1 == n { print $2 }' <<<"$nodes")"; volume="${where#* }"
 [[ -n "$node_ip" && "$volume" == /var/mnt/* ]] || { notread "the volume of the cluster registry is at another place"; finish; }
-there=0 gone=()
+there=0 gone=() try_ref=""
 while read -r repo; do
   mapfile -t digests < <(awk -v r="$CLUSTER_REGISTRY/$repo@" 'index($0, r) == 1 { print substr($0, length(r) + 1) }' "$TMP/own")
   held="" state=""
@@ -130,25 +188,36 @@ while read -r repo; do
     sleep "$KUBE_READ_PAUSE"
   done
   [[ -n "$state" ]] || { notread "the repository $repo of the cluster registry: $(tail -n 1 "$TMP/err")"; continue; }
+  files=""
+  [[ -z "$held" ]] || files="$(kread --nonempty talosctl -n "$node_ip" ls -l "$volume/$repo/blobs/sha256" </dev/null | awk 'NR > 1 { print $NF, $5 }')"
   for d in "${digests[@]}"; do
-    if [[ " $held " == *" $d "* ]]; then there=$((there + 1))
+    if [[ " $held " == *" $d "* ]]; then
+      if [[ -z "$files" ]] || ! kread --nonempty talosctl -n "$node_ip" read "$volume/$repo/blobs/sha256/${d#sha256:}" >"$TMP/manifest" </dev/null; then
+        notread "$repo@$d: its parts in the cluster registry: $(kread_err)"
+      elif ! parts "$TMP/manifest" >"$TMP/parts" 2>/dev/null || grep -q '^child ' "$TMP/parts"; then notread "$repo@$d: its manifest has another form"
+      elif lost="$(awk 'FNR == NR { size[$1] = $2; next } { n = $2; sub(/^sha256:/, "", n); if (!(n in size) || size[n] != $3) { print $2; exit } }' <(echo "$files") "$TMP/parts")" && [[ -n "$lost" ]]; then
+        bad "$CLUSTER_REGISTRY/$repo@$d cannot be pulled: the cluster registry lost its part $lost"
+      else there=$((there + 1)); [[ "$repo" != ruum/* ]] || try_ref="$CLUSTER_REGISTRY/$repo@$d"; fi
     elif [[ "$repo" == ruum/* ]]; then gone+=("$d")
     else bad "$CLUSTER_REGISTRY/$repo@$d is not in the cluster registry: only the nodes still have it"; fi
   done
 done < <(sed "s#^$CLUSTER_REGISTRY/##; s/@.*//" "$TMP/own" | sort -u)
 pass "the cluster registry holds $there of the $(wc -l <"$TMP/own" | tr -d ' ') images of its own on the nodes"
+[[ -z "$try_ref" ]] || echo "     for the pull test of the hand steps: $try_ref"
 [[ ${#gone[@]} -gt 0 ]] || finish
 # The digests have a fixed form (REF_RE), so they are safe in the query. Only digests and states. What
 # the platform keeps: the rule of the sweep (image_deployments in crates/ruum-core, apps/store/postgres.rs):
-# every release of an app, also one for a rollback, and a preview that has not ended.
+# every release of an app, also one for a rollback, a preview that has not ended, and one with a sandbox
+# that runs or starts. And every row whose image the platform has not swept itself: that holds its grace
+# time after the end too, whatever its length is.
 list="$(printf "'%s'," "${gone[@]}")"
 primary="$(kread --nonempty kubectl -n data get pods -l cnpg.io/instanceRole=primary -o 'jsonpath={.items[0].metadata.name}')" || { notread "the platform's database: $(kread_err)"; finish; }
 if ! rows="$(kread --nonempty kubectl -n data exec "${primary//[[:space:]]/}" -c postgres -- env PGOPTIONS='-c default_transaction_read_only=on' \
-  psql -U postgres -d ruum -tAX -v ON_ERROR_STOP=1 -c "select 'read' union all select 'kept ' || image_digest || ' ' || state || coalesce(' until ' || to_char(expires_at at time zone 'utc', 'YYYY-MM-DD HH24:MI'), '') from app_deployments where image_digest in (${list%,}) and ((environment = 'live' and version_id is not null) or state in ('pending', 'running', 'ready'))")" ||
+  psql -U postgres -d ruum -tAX -v ON_ERROR_STOP=1 -c "select 'read' union all select 'kept ' || image_digest || ' ' || state || coalesce(' until ' || to_char(expires_at at time zone 'utc', 'YYYY-MM-DD HH24:MI'), '') from app_deployments where image_digest in (${list%,}) and (image_swept_at is null or (environment = 'live' and version_id is not null) or state in ('pending', 'running', 'ready') or exists (select 1 from sandbox_slots s where s.tenant_id = app_deployments.tenant_id and s.deployment_id = app_deployments.id and (s.active_until > now() or (s.pending_id is not null and s.lease_until > now()))))")" ||
   ! grep -qx read <<<"$rows"; then
   notread "which images the platform still keeps: $(kread_err)"; finish
 fi
 kept="$(sed -n 's/^kept //p' <<<"$rows")"
-[[ -z "$kept" ]] && pass "${#gone[@]} app images are only on the nodes, and nothing can start them: their previews ended, or a rebuild replaced them"
+[[ -z "$kept" ]] && pass "${#gone[@]} app images are only on the nodes, and nothing can start them: the platform let them go, or a rebuild replaced them"
 while read -r d state; do [[ -z "$d" ]] || bad "the app image $d is not in the cluster registry, and the platform keeps it ($state UTC)"; done <<<"$kept"
 finish

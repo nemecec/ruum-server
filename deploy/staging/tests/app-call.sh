@@ -19,12 +19,22 @@ bad() { printf 'FAIL app-call: %s\n' "$*"; failed=1; }
 over="$(sed -n '/^pub fn over_limit(/,/^}/s/^ *"\(This app .*\)",$/\1/p' "$ROOT/crates/ruum-gateway/src/pages.rs")"
 starting="$(sed -n 's/^ *"\(This app is starting\. .*\)",$/\1/p' "$ROOT/crates/ruum-gateway/src/pages.rs")"
 inner() { sed -n "/^        ApiCallAnswer::$1/,/^        }/s/^ *\"\\(the called app .*\\)\",\$/\\1/p" "$ROOT/crates/ruum-runtime-api/src/internal.rs"; }
-[[ -n "$over" && "$(app_state 503 "<p>$over</p>")" == busy ]] && ok "the gateway's page of a full space is 'busy'" || bad "the gateway's page of a full space: '$over'"
-[[ -n "$starting" && "$(app_state 503 "<p>$starting</p>")" == starting ]] && ok "the gateway's page of a starting app is 'starting'" || bad "the gateway's page of a starting app: '$starting'"
-[[ -n "$(inner OverLimit)" && "$(app_state 503 "$(inner OverLimit)")" == busy ]] && ok "the runtime API's answer for a full space is 'busy'" || bad "the runtime API's OverLimit: '$(inner OverLimit)'"
-[[ -n "$(inner Starting)" && "$(app_state 503 "$(inner Starting)")" == starting ]] && ok "the runtime API's answer for a starting app is 'starting'" || bad "the runtime API's Starting: '$(inner Starting)'"
-[[ "$(app_state 200 "$over") $(app_state 502 "$over") $(app_state 503 'something else') $(app_state 503 'This app is busy. Try again in a moment.')" == "other other other other" ]] &&
+# The page of the gateway, and the error object of the runtime API, as the sources make them.
+head="$(sed -n '/^pub fn page(/,/^}/s/^ *"\(<!doctype.*\)",$/\1/p' "$ROOT/crates/ruum-gateway/src/pages.rs" | sed 's/\\"/"/g; s/{code}/503/')"
+html() { printf '%s' "${head/\{message\}/$1}"; }
+json() { jq -nc --arg m "$1" '{error: {code: "unavailable", message: $m, hint: null}}'; }
+[[ "$head" == *'<title>503</title><p>{message}</p>' ]] || bad "the gateway's page has another form: '$head'"
+[[ "$(grep -cE '"(code|message|hint)": self\.' "$ROOT/crates/ruum-runtime-api/src/api.rs")" == 3 ]] || bad "the runtime API's error object has another form"
+[[ -n "$over" && "$(app_state 503 "$(html "$over")")" == busy ]] && ok "the gateway's page of a full space is 'busy'" || bad "the gateway's page of a full space: '$over'"
+[[ -n "$starting" && "$(app_state 503 "$(html "$starting")")" == starting ]] && ok "the gateway's page of a starting app is 'starting'" || bad "the gateway's page of a starting app: '$starting'"
+[[ -n "$(inner OverLimit)" && "$(app_state 503 "$(json "$(inner OverLimit)")")" == busy ]] && ok "the runtime API's answer for a full space is 'busy'" || bad "the runtime API's OverLimit: '$(inner OverLimit)'"
+[[ -n "$(inner Starting)" && "$(app_state 503 "$(json "$(inner Starting)")")" == starting ]] && ok "the runtime API's answer for a starting app is 'starting'" || bad "the runtime API's Starting: '$(inner Starting)'"
+[[ "$(app_state 200 "$(html "$over")") $(app_state 502 "$(html "$over")") $(app_state 503 'something else') $(app_state 503 "$(html 'This app is busy. Try again in a moment.')") $(app_state 503 "")" == "other other other other other" ]] &&
   ok "the text with another status, and another 503, are not a missing place" || bad "another status or text counts as a missing place"
+[[ "$(app_state 503 "$over") $(app_state 503 "my app: $(html "$over")") $(app_state 503 "$(inner OverLimit)") $(app_state 503 "$(json "it says: $(inner OverLimit)")") $(app_state 503 "$(jq -nc --arg m "$(inner OverLimit)" '{error: $m}')")" == "other other other other other" ]] &&
+  ok "an app's own 503 that holds one of the texts is a fault, not a missing place" || bad "a part of a body counts as a missing place"
+grep -rqF -e "$over" -e "$(inner OverLimit)" "$STG/testapps" && bad "a test app holds the text of a full space" || ok "no test app holds the text of a full space"
+
 for v in RUUM_APP_BUSY_WAIT=x RUUM_APP_RETRY_WAIT=-1; do
   env "$v" bash -c '. "$1"' _ "$STG/ops/app-call.sh" 2>/dev/null; [[ $? == 64 ]] && ok "a bad setting stops the check ($v)" || bad "a bad setting passes ($v)"
 done
@@ -61,10 +71,10 @@ smoke() { # smoke ANSWER...
 }
 smoke "200 hello"
 [[ $RC == 0 && "$OUT" == *"answers 200 from its sandbox with the expected text"* && "$OUT" == *"smoke-apps: all checks passed"* && "$OUT" != *NOTE* ]] && ok "smoke-apps: an app that answers passes" || bad "smoke-apps good: $RC $OUT"
-smoke "503 $over" "503 $starting" "200 hello"
+smoke "503 $(html "$over")" "503 $(html "$starting")" "200 hello"
 [[ $RC == 0 && "$OUT" == *"NOTE app call: https://app.apps.staging.ruumapps.net/ has no place"* && "$OUT" == *"was asked 3 times"* && "$OUT" == *"smoke-apps: all checks passed"* ]] &&
   ok "smoke-apps: an app that waits for a place passes when it has one, and the check says so" || bad "smoke-apps waits: $RC $OUT"
-BUSY_WAIT=1 smoke "503 $over"
+BUSY_WAIT=1 smoke "503 $(html "$over")"
 [[ $RC == 2 && "$OUT" == *"BLOCKED node22: app.apps.staging.ruumapps.net did not start:"*"(no place for a test app, not a check result)"* && "$OUT" == *"smoke-apps: INCOMPLETE"* && "$OUT" != *FAIL* && "$OUT" != *"all checks passed"* && "$OUT" != *"PASS node22"* ]] &&
   ok "smoke-apps: an app that never gets a place is BLOCKED with the reason, exit 2, no success line" || bad "smoke-apps no place: $RC $OUT"
 smoke "502 broken"
