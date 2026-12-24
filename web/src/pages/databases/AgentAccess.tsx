@@ -143,9 +143,16 @@ export function AgentAccess(props: {
                       <Grow>
                         <GrantAgent g={g} /> · <Badge tone="warning">{kind}</Badge>{' '}
                         {t('database.grant.until', { time: formatTime(g.expires_at), left: timeLeft(g.expires_at, now) })}
-                        {g.restore_point_id && (
+                        {(g.restore_point_id || (g.use_count != null && g.use_count > 0)) && (
                           <Text as="span" tone="muted" size="sm" block>
-                            {t('database.grant.restorePoint', { time: formatTime(g.starts_at) })}
+                            {[
+                              g.restore_point_id
+                                ? t('database.grant.restorePoint', { time: formatTime(g.restore_point_at ?? g.starts_at) })
+                                : null,
+                              g.use_count != null && g.use_count > 0 ? t('database.grant.usedCount', { n: g.use_count }) : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </Text>
                         )}
                       </Grow>
@@ -185,6 +192,7 @@ export function AgentAccess(props: {
                       <GrantAgent g={g} /> · {t('database.grant.kind', { kind: g.kind })}
                       <Text as="span" tone="muted" size="sm" block>
                         <EndedText g={g} />
+                        {g.use_count != null && g.use_count > 0 && ` · ${t('database.grant.usedCount', { n: g.use_count })}`}
                       </Text>
                     </Grow>
                   </ListRow>

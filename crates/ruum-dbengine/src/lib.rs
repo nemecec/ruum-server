@@ -136,6 +136,29 @@ pub trait DatabaseEngine: Send + Sync {
         self.execute(role, key, request).await
     }
 
+    /// Empties the plain tables `tables` of the database's own schema (names as the engine stores
+    /// them) for a caller whose lens kind cannot run `TRUNCATE` (card A2W): the caller never gives
+    /// a statement. Right before it empties them, in the same transaction and under a lock that
+    /// keeps every other session out, the engine checks that each one is an ordinary table
+    /// without a trigger, without partitions, parents or children, and with no foreign key from a
+    /// table outside `tables`, and that the database holds no tenant code (decision 0004-38). So
+    /// no code of the tenant runs with the rights of the owner, and no other table is touched.
+    /// Else [`EngineError::StatementNotAllowed`] with [`TRUNCATE_PLAIN_TABLES`] (or
+    /// `tenant_code_on_live`), and nothing changed. `check_only` makes the checks without a lock
+    /// and changes nothing. The default is for an engine without `TRUNCATE` (SQLite).
+    async fn truncate_tables(
+        &self,
+        db: &DatabaseRef,
+        tables: &[String],
+        timeout: std::time::Duration,
+        check_only: bool,
+    ) -> Result<(), EngineError> {
+        let _ = (db, tables, timeout, check_only);
+        Err(EngineError::StatementNotAllowed(
+            TRUNCATE_PLAIN_TABLES.to_string(),
+        ))
+    }
+
     /// Applies a migration: drops the lens views, runs `up` in an `owner` session in one
     /// transaction (rolled back on any failure, and always for a dry run), then reads the
     /// catalog, calls `sync` and rebuilds the lens views from its answer, also after a failed
@@ -363,6 +386,9 @@ pub trait DatabaseEngine: Send + Sync {
     /// not exist is not an error.
     async fn drop_app_role(&self, role: &RoleRef) -> Result<(), EngineError>;
 }
+
+/// The rule that [`DatabaseEngine::truncate_tables`] names when it refuses a table.
+pub const TRUNCATE_PLAIN_TABLES: &str = "truncate_plain_tables";
 
 /// The default limit of live restore points per database. Above the 50 migrations that one app
 /// deployment may run on its preview branch (W-2d `MAX_NEW_RUNS`), each of which makes a

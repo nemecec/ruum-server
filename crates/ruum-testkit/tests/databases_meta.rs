@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Outcome, PENDING, all_cases, gate, operation_of, pending_reason, render};
+use common::{Outcome, PENDING, all_cases, gate, gate_with, operation_of, pending_reason, render};
 use ruum_testkit::contract;
 use std::collections::BTreeSet;
 
@@ -63,16 +63,17 @@ fn planned_cases_are_reported_as_planned() {
         Some(Outcome::Planned(vec!["queryDatabase".into()]))
     );
     assert_eq!(gate("x", &["getNode"], fake), None);
-    let (blocked, reason) = PENDING[0];
+    let pending = [("blocked", "needs another card")];
     assert_eq!(
-        gate(blocked, &["getNode"], fake),
-        Some(Outcome::Blocked(reason))
+        gate_with(&pending, "blocked", &["getNode"], fake),
+        Some(Outcome::Blocked("needs another card"))
     );
     assert_eq!(
-        gate(blocked, &["queryDatabase"], fake),
+        gate_with(&pending, "blocked", &["queryDatabase"], fake),
         Some(Outcome::Planned(vec!["queryDatabase".into()])),
         "planned wins over blocked"
     );
+    assert_eq!(gate_with(&pending, "x", &["getNode"], fake), None);
 }
 
 /// Planned and blocked cases never fail a group; a failure always does; a `501` fails only

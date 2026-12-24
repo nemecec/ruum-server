@@ -52,6 +52,10 @@
 //!    parsing `up`) and `202`; the `up` in that answer is normalized (`shown_statement` with
 //!    `full = false`, S-32). With `approval_id`, the run takes it (step 7).
 //!
+//!    Before the request, and again right before the approval is taken: an `up` that could copy
+//!    or rename a `secret` column is `403 class_read_required`
+//!    ([`query::agent_statements::check_secret_reach`]).
+//!
 //! Then [`DatabaseService::run_migration`], the part that the app publish also calls:
 //!
 //! 6. The migration lock of the database (DB-2, [`super::DatabaseStore::lock_migrations`]),
@@ -1019,6 +1023,7 @@ impl DatabaseService {
             if let Some(done) = d.store.applied_migration(ctx.tenant, id, &req.name).await? {
                 return replay(&done, checksum(&req.up)).map(Applied::Ran);
             }
+            self.check_agent_secrets(&row, &req.up).await?;
             let Some(approval_id) = req.approval_id else {
                 let (pending, _) = self
                     .request_migration(ctx, &row, &req.name, &req.up, &classes)
@@ -1048,6 +1053,20 @@ impl DatabaseService {
             decided: None,
         };
         self.run_migration(run).await.map(Applied::Ran)
+    }
+
+    /// An agent's migration on real data never moves the values of a `secret` column to a place
+    /// without a class ([`query::agent_statements::check_secret_reach`], card A2W).
+    async fn check_agent_secrets(&self, db: &DatabaseRow, up: &str) -> Result<()> {
+        use query::agent_statements::{check_secret_reach, classes_now};
+        let engine = self
+            .deps()
+            .engines
+            .get(db.engine)
+            .ok_or_else(|| engine_not_available(db.engine))?;
+        let classes = classes_now(self, db.tenant_id, db.node_id, db.engine).await?;
+        let at = db.database_ref();
+        check_secret_reach(db.engine, up, &classes, Some((&**engine, &at))).await
     }
 
     /// Steps 6 to 11 of the module docs, for a caller that is checked already (the REST
@@ -1663,6 +1682,7 @@ impl DatabaseService {
                 .await?
                 .ok_or_else(approval_not_found)?;
             check_take(&a, &u.take, at)?;
+            self.require_approver(tenant, node, u.id).await?;
             decided = a
                 .planned_columns
                 .iter()
@@ -1736,7 +1756,7 @@ impl DatabaseService {
                 .await?;
             trace.intent = Some(id);
         }
-        let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));
+        let take = run.approval.as_ref().map(|u| (u.id, u.take.clone()));
         let ran = self
             .run_engine(run, engine, take, pre_restore_point, &mut trace.touched)
             .await;
@@ -1921,7 +1941,7 @@ impl DatabaseService {
         &self,
         run: &MigrationRun<'_>,
         engine: &dyn DatabaseEngine,
-        take: Option<(Uuid, Take, OffsetDateTime)>,
+        take: Option<(Uuid, Take)>,
         pre_restore_point: Option<Uuid>,
         touched: &mut EngineTouch,
     ) -> Result<(Ran, Option<Uuid>, Vec<ColumnRow>, Vec<ColumnRow>)> {
@@ -1946,8 +1966,14 @@ impl DatabaseService {
         let before = d.columns.list(tenant, node).await?;
         let key = d.queries.keys.engine_key(tenant, db.key_node_id).await?;
         let sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
-        if let Some((id, take, at)) = &take {
-            d.approvals.take(tenant, node, *id, take, *at).await?;
+        if let Some((id, take)) = &take {
+            // Again: the wait and the restore point take a while (card A2W). Only an agent has an
+            // approval; it was asked for on real data, where the migration needs `manage`.
+            query::agent_statements::access_now(self, ctx, db, Role::Manage, "").await?;
+            self.require_approver(tenant, node, *id).await?;
+            self.check_agent_secrets(db, &run.up).await?;
+            let at = micros(crate::now());
+            d.approvals.take(tenant, node, *id, take, at).await?;
         }
         let request = MigrationRequest {
             up: run.up.clone(),
@@ -2102,6 +2128,8 @@ impl DatabaseService {
                 }
             }
         }
+        // DATABASES-3: confirm only columns this migration actually added or reset, never an
+        // existing untouched column matched by `IF NOT EXISTS`.
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
             .filter(|(c, _)| live.contains(c) && mine.contains(c))

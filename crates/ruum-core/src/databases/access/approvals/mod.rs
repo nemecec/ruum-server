@@ -12,7 +12,7 @@
 //! - `statement`: a destructive statement of an agent (`DROP`, `TRUNCATE`, `DELETE` or `UPDATE`
 //!   without `WHERE`, a schema change outside a migration). The query path asks with
 //!   [`DatabaseService::request_statement`] and runs the approved statement after
-//!   [`DatabaseService::take_statement`] (follow-up card A-2w; no caller in card A-2).
+//!   [`DatabaseService::take_statement`] (card A2W; `query/agent_statements.rs`).
 //! - `migration`: an agent's migration on real data. D-2 asks with
 //!   [`DatabaseService::request_migration`] (`planned_columns` come from parsing `up`; nothing
 //!   runs) and runs it after [`DatabaseService::take_migration`].
@@ -45,7 +45,7 @@ pub use memory::MemoryApprovalStore;
 pub use postgres::PgApprovalStore;
 
 use super::super::{DatabaseRow, DatabaseService, in_trash, refuse_share_link};
-use super::grants::{GrantKind, NewGrant};
+use super::grants::{GrantKind, NewGrant, not_committed};
 use crate::actor::{Actor, Context};
 use crate::agents::AgentStore;
 use crate::authz::{self, Authz, Role};
@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use ruum_dbengine::{DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, ObjectName, Statement};
+use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ObjectName, Statement};
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -248,6 +248,11 @@ pub struct DatabaseApproval {
     /// The normalized statement (no literals), or the migration's `up` as sent; `None` for a
     /// grant request. Responses show a migration's `up` through [`shown_statement`] only.
     pub statement: Option<String>,
+    /// The relations that a statement names as its targets (`subject: statement`; card A2W,
+    /// [`rules::Analysis::tables`]). Stored with the request: the normalized `statement` of a
+    /// SQLite database does not keep a name in double quotes. Empty for other subjects, and for a
+    /// request of a release before migration 0093.
+    pub tables: Vec<String>,
     pub planned_columns: Vec<PlannedColumn>,
     pub grant_kind: Option<GrantKind>,
     pub grant_minutes: Option<i32>,
@@ -331,6 +336,7 @@ impl DatabaseApproval {
             "subject": self.subject,
             "status": self.status_at(at),
             "statement": self.statement,
+            "tables": self.tables,
             "migration_name": self.migration_name,
             "planned_columns": self.planned_columns.iter().map(PlannedColumn::view).collect::<Vec<_>>(),
             "grant_request": grant_request,
@@ -391,19 +397,28 @@ fn keyed_hash(key: &crate::privacy::PseudonymKey, parts: &[&[u8]]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// The hash of a statement as sent and its parameters on one database. The statement as sent
-/// (not the normalized text): two statements that differ only in a literal normalize alike, and
-/// an approval of one must not let the other run.
+/// The hash of a statement as sent, its parameters and the form of its tables on one database.
+/// The statement as sent (not the normalized text): two statements that differ only in a literal
+/// normalize alike, and an approval of one must not let the other run. `schema` is
+/// [`crate::databases::query::agent_statements::schema_fingerprint`]: the same text on changed
+/// tables is another request (card A2W).
 pub fn statement_hash(
     key: &crate::privacy::PseudonymKey,
     node: NodeId,
     sql: &str,
     params: &[Value],
+    schema: &[u8; 32],
 ) -> [u8; 32] {
     let params = serde_json::to_vec(&Value::Array(params.to_vec())).unwrap_or_default();
     keyed_hash(
         key,
-        &[b"statement", node.0.as_bytes(), sql.as_bytes(), &params],
+        &[
+            b"statement",
+            node.0.as_bytes(),
+            sql.as_bytes(),
+            &params,
+            schema,
+        ],
     )
 }
 
@@ -486,21 +501,16 @@ fn unparsed_migration() -> Error {
     )
 }
 
-/// A name as the engine stores it: Postgres folds an unquoted name to lower case.
-fn ident(engine: EngineKind, i: &Ident) -> String {
-    if engine == EngineKind::Postgres && i.quote_style.is_none() {
-        i.value.to_lowercase()
-    } else {
-        i.value.clone()
-    }
-}
-
 /// The schema and the table of a name; the database's own schema when the name has none.
 fn schema_and_table(engine: EngineKind, name: &ObjectName) -> (String, String) {
     let parts: Vec<String> = name
         .0
         .iter()
-        .map(|p| p.as_ident().map(|i| ident(engine, i)).unwrap_or_default())
+        .map(|p| {
+            p.as_ident()
+                .map(|i| rules::ident_text(engine, i))
+                .unwrap_or_default()
+        })
         .collect();
     match parts.as_slice() {
         [.., schema, table] => (schema.clone(), table.clone()),
@@ -542,13 +552,15 @@ fn parse_planned(
             Statement::CreateTable(c) => {
                 let (schema, table) = schema_and_table(engine, &c.name);
                 for col in &c.columns {
-                    if c.if_not_exists && there(&schema, &table, &ident(engine, &col.name)) {
+                    if c.if_not_exists
+                        && there(&schema, &table, &rules::ident_text(engine, &col.name))
+                    {
                         continue;
                     }
                     push(
                         &schema,
                         &table,
-                        ident(engine, &col.name),
+                        rules::ident_text(engine, &col.name),
                         ColumnChange::Added,
                         Some(col.data_type.to_string()),
                     );
@@ -562,11 +574,15 @@ fn parse_planned(
                             if_not_exists: true,
                             column_def,
                             ..
-                        } if there(&schema, &table, &ident(engine, &column_def.name)) => {}
+                        } if there(
+                            &schema,
+                            &table,
+                            &rules::ident_text(engine, &column_def.name),
+                        ) => {}
                         AlterTableOperation::AddColumn { column_def, .. } => push(
                             &schema,
                             &table,
-                            ident(engine, &column_def.name),
+                            rules::ident_text(engine, &column_def.name),
                             ColumnChange::Added,
                             Some(column_def.data_type.to_string()),
                         ),
@@ -575,7 +591,7 @@ fn parse_planned(
                         } => push(
                             &schema,
                             &table,
-                            ident(engine, new_column_name),
+                            rules::ident_text(engine, new_column_name),
                             ColumnChange::Renamed,
                             None,
                         ),
@@ -586,7 +602,7 @@ fn parse_planned(
                         } => push(
                             &schema,
                             &table,
-                            ident(engine, column_name),
+                            rules::ident_text(engine, column_name),
                             ColumnChange::Retyped,
                             Some(data_type.to_string()),
                         ),
@@ -635,6 +651,7 @@ pub struct NewApproval {
     pub params: Vec<Value>,
     pub reasons: Vec<ApprovalReason>,
     pub estimated_rows: Option<i64>,
+    pub tables: Vec<String>,
 }
 
 /// A class that a person confirms in a decision.
@@ -792,8 +809,10 @@ pub fn check_take(a: &DatabaseApproval, take: &Take, at: OffsetDateTime) -> Resu
     }
     if a.statement_hash != take.statement_hash {
         return refuse(
-            "the approval is for another statement or other parameters",
-            "send exactly the approved statement with the same parameters",
+            "the approval is for another statement or other parameters, or a table of the \
+             statement changed after the request",
+            "send exactly the approved statement with the same parameters; after a schema change \
+             send it again without approval_id to ask for a new approval",
         );
     }
     Ok(())
@@ -1082,13 +1101,12 @@ impl DatabaseService {
                 "/duration_minutes",
             ));
         }
-        if req
-            .reason
-            .as_ref()
-            .is_some_and(|r| r.chars().count() > TEXT_MAX_CHARS)
-        {
-            return Err(validation("reason has at most 500 characters", "/reason"));
-        }
+        crate::text::check_optional_free_text(
+            req.reason.as_deref(),
+            "reason",
+            "/reason",
+            TEXT_MAX_CHARS,
+        )?;
         if db.trashed_at.is_some() {
             return Err(in_trash());
         }
@@ -1119,6 +1137,7 @@ impl DatabaseService {
             params: Vec::new(),
             reasons: vec![ApprovalReason::Grant],
             estimated_rows: None,
+            tables: Vec::new(),
         };
         let (mut a, created) = d.approvals.request(ctx, new, crate::now()).await?;
         self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut a))
@@ -1147,13 +1166,12 @@ impl DatabaseService {
             .await?
             .ok_or_else(approval_not_found)?;
         let approve = req.decision == DecisionKind::Approve;
-        if req
-            .comment
-            .as_ref()
-            .is_some_and(|c| c.chars().count() > TEXT_MAX_CHARS)
-        {
-            return Err(validation("comment has at most 500 characters", "/comment"));
-        }
+        crate::text::check_optional_free_text(
+            req.comment.as_deref(),
+            "comment",
+            "/comment",
+            TEXT_MAX_CHARS,
+        )?;
         // The contract says `minItems: 1`: a decision without classes leaves `classes` out
         // (decision 0004-40 i).
         if req.classes.as_ref().is_some_and(Vec::is_empty) {
@@ -1208,6 +1226,7 @@ impl DatabaseService {
             return Err(not_pending());
         }
         // An approved grant request: the rules of createDatabaseAccessGrant again, now.
+        let mut orphan_restore: Option<(DatabaseRow, ruum_dbengine::RestorePointMark)> = None;
         let grant = match (approve, grant_agent) {
             (true, Some(agent)) => {
                 let kind = a
@@ -1260,7 +1279,9 @@ impl DatabaseService {
                         }
                         // Until the decision is written, as in `create_grant`.
                         _migrations = Some(self.lock_snapshot_source(ctx.tenant, node).await?);
-                        Some(self.restore_point_before_approved_grant(&row).await?)
+                        let mark = self.restore_point_before_approved_grant(&row).await?;
+                        orphan_restore = Some((row.clone(), mark.clone()));
+                        Some(mark)
                     }
                 };
                 Some(NewGrant {
@@ -1271,6 +1292,7 @@ impl DatabaseService {
                     starts_at: now,
                     expires_at: now + time::Duration::minutes(minutes),
                     restore_point,
+                    approval_id: Some(id),
                 })
             }
             _ => None,
@@ -1293,10 +1315,19 @@ impl DatabaseService {
             },
             grant,
         };
-        let mut w = d
+        let mut w = match d
             .approvals
             .decide(ctx, &*d.authz, node, id, decision, now)
-            .await?;
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some((row, mark)) = orphan_restore {
+                    self.drop_orphaned_restore_point(&row, &mark, &e).await;
+                }
+                return Err(e);
+            }
+        };
         self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut w.value))
             .await;
         let engine = self.engine_of(ctx.tenant, node).await;
@@ -1445,22 +1476,25 @@ impl DatabaseService {
         Ok(a)
     }
 
-    /// For the query path (card A-2w): a pending approval of a destructive statement of the
+    /// For the query path (card A2W): a pending approval of a destructive statement of the
     /// agent in `ctx`. `sql` is the statement as sent (the approval shows its normalized text,
     /// without literals; the hash binds the exact text), `params` its parameters (stored as
-    /// hidden markers only), `reasons` why it is destructive. `estimated_rows` comes from the
+    /// hidden markers only), `schema` the form of its tables (see [`statement_hash`]), `reasons`
+    /// why it is destructive. `estimated_rows` comes from the
     /// caller: catalog statistics or `EXPLAIN`, never a test run of the statement, which would
     /// take locks on live. Idempotent while pending: the same agent, statement and parameters
     /// get the same approval (`false`).
     ///
     /// The caller checks everything else first (the user's right and the scope, `write_live`,
     /// the statement rules; decision 0004-12 a): an approval never replaces them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_statement(
         &self,
         ctx: &Context,
         db: &DatabaseRow,
         sql: &str,
         params: &[Value],
+        schema: &[u8; 32],
         reasons: &[ApprovalReason],
         estimated_rows: Option<i64>,
     ) -> Result<(DatabaseApproval, bool)> {
@@ -1472,8 +1506,8 @@ impl DatabaseService {
                 "a statement approval needs a reason".into(),
             ));
         }
-        let normalized = rules::analyze(db.engine, sql).normalized;
-        if normalized == UNPARSED {
+        let analysis = rules::analyze(db.engine, sql);
+        if analysis.normalized == UNPARSED {
             return Err(Error::Api(
                 ApiError::new(
                     ErrorCode::StatementNotAllowed,
@@ -1487,20 +1521,28 @@ impl DatabaseService {
             node: db.node_id,
             subject: ApprovalSubject::Statement,
             migration_name: None,
-            statement: Some(normalized),
+            statement: Some(analysis.normalized),
             planned_columns: Vec::new(),
             grant_kind: None,
             grant_minutes: None,
             grant_reason: None,
-            statement_hash: statement_hash(&key, db.node_id, sql, params),
+            statement_hash: statement_hash(&key, db.node_id, sql, params, schema),
             params: QueryLogEntry::hide_params(params),
             reasons: reasons.to_vec(),
             estimated_rows,
+            tables: analysis.tables,
         };
-        self.deps().approvals.request(ctx, new, crate::now()).await
+        let (mut a, created) = self
+            .deps()
+            .approvals
+            .request(ctx, new, crate::now())
+            .await?;
+        self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut a))
+            .await;
+        Ok((a, created))
     }
 
-    /// For the query path (card A-2w): uses the approval `approval_id` for this statement once.
+    /// For the query path (card A2W): uses the approval `approval_id` for this statement once.
     /// It succeeds only for the agent that asked, with the same statement as sent and the same
     /// parameters (compared by the keyed hash; no raw parameter is stored), once, within 15
     /// minutes of the decision, and marks the approval `used`. Else `404` (not this agent's
@@ -1510,6 +1552,10 @@ impl DatabaseService {
     /// grant, the right and the statement rules first, every time the statement is sent
     /// (decision 0004-12 a). On Postgres, a caller that writes in the same transaction uses
     /// [`PgApprovalStore::take_in`].
+    ///
+    /// Sets `spent` when the approval is used up, or may be: after an error of the store that is no
+    /// refusal, such as a lost connection, the use may be stored.
+    #[allow(clippy::too_many_arguments)]
     pub async fn take_statement(
         &self,
         ctx: &Context,
@@ -1517,18 +1563,34 @@ impl DatabaseService {
         approval_id: Uuid,
         sql: &str,
         params: &[Value],
+        schema: &[u8; 32],
+        spent: &mut bool,
     ) -> Result<DatabaseApproval> {
         let agent = agent_of(ctx).ok_or_else(agents_only)?;
         let key = self.deps().queries.keys.tenant_key(ctx.tenant).await?;
         let take = Take {
             agent,
             subject: ApprovalSubject::Statement,
-            statement_hash: statement_hash(&key, db.node_id, sql, params),
+            statement_hash: statement_hash(&key, db.node_id, sql, params, schema),
         };
-        self.deps()
+        if let Some(a) = self
+            .deps()
+            .approvals
+            .get(ctx.tenant, db.node_id, approval_id)
+            .await?
+        {
+            // First, so another agent learns nothing about the approval or its approver.
+            check_take(&a, &take, crate::now())?;
+        }
+        self.require_approver(ctx.tenant, db.node_id, approval_id)
+            .await?;
+        let taken = self
+            .deps()
             .approvals
             .take(ctx.tenant, db.node_id, approval_id, &take, crate::now())
-            .await
+            .await;
+        *spent = !matches!(&taken, Err(e) if not_committed(e));
+        taken
     }
 
     /// The [`class_key`] of every live column of a database, for [`planned_columns_on`].
@@ -1587,6 +1649,7 @@ impl DatabaseService {
             params: Vec::new(),
             reasons: vec![ApprovalReason::Migration],
             estimated_rows: None,
+            tables: Vec::new(),
         };
         let (mut a, created) = self
             .deps()
@@ -1621,6 +1684,44 @@ impl DatabaseService {
             .approvals
             .take(ctx.tenant, db.node_id, approval_id, &take, crate::now())
             .await
+    }
+
+    /// The person who approved a statement or a migration must still have the right to decide it
+    /// when it runs (card A2W): a role that ended after the decision ends the approval too. `409`
+    /// when not; the approval is not used up. An approval that does not exist or is not approved
+    /// passes: [`check_take`] gives the answer for those.
+    pub(crate) async fn require_approver(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        approval: Uuid,
+    ) -> Result<()> {
+        let d = self.deps();
+        let Some(a) = d.approvals.get(tenant, node, approval).await? else {
+            return Ok(());
+        };
+        if a.status != ApprovalStatus::Approved {
+            return Ok(());
+        }
+        if let Some(user) = a.decided_by {
+            let person = Context {
+                tenant,
+                actor: Actor::user(user),
+                scope: None,
+                idempotency_key: None,
+            };
+            let role = authz::role_on(&*d.authz, &*d.nodes, &person, node).await?;
+            if person_may_decide(&a, user, role) {
+                return Ok(());
+            }
+        }
+        Err(Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "the person who approved this may not decide it any more; nothing ran",
+            )
+            .with_hint("send the request again without approval_id to ask for a new approval"),
+        ))
     }
 
     /// The `databases` row of a ready database, else `409` "not ready".

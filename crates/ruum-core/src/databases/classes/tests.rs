@@ -322,6 +322,7 @@ fn sqlite_matches_by_name() {
 fn only_the_user_schema_is_synced() {
     use ruum_dbengine::{CatalogColumn, CatalogTable, RelationKind};
     let table = |schema: &str, name: &str| CatalogTable {
+        oid: None,
         schema: schema.into(),
         name: name.into(),
         kind: RelationKind::Table,

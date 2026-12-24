@@ -239,9 +239,15 @@ impl Services {
             )),
             queries: Arc::new(crate::databases::query::MemoryQueryLog::new()),
         };
-        let (providers, databases) =
-            build_databases(nodes.clone(), authz.clone(), tenants.clone(), &parts)
-                .expect("the database provider registers");
+        let agents: Arc<dyn AgentStore> = Arc::new(MemoryAgentStore::new(area.clone()));
+        let (providers, databases) = build_databases(
+            nodes.clone(),
+            authz.clone(),
+            tenants.clone(),
+            agents.clone(),
+            &parts,
+        )
+        .expect("the database provider registers");
         let app_parts = crate::apps::AppParts::memory(Some(journal.clone()));
         let secret_store = app_parts.secrets.clone();
         let metering = app_parts.metering.clone();
@@ -326,7 +332,7 @@ impl Services {
             identity: Arc::new(MemoryIdentityStore::new(area.clone())),
             oidc: Arc::new(MemoryOidcClient::default()),
             tokens,
-            agents: Arc::new(MemoryAgentStore::new(area.clone())),
+            agents,
             oauth: Arc::new(MemoryOAuthServer::new(area)),
             nodes,
             blobs,

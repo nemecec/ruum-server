@@ -1458,6 +1458,7 @@ mod tests {
             }),
         };
         let table = |schema: &str, name: &str, kind| CatalogTable {
+            oid: None,
             schema: schema.into(),
             name: name.into(),
             kind,
