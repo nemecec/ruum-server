@@ -2174,7 +2174,11 @@ fn takes_every_row(ts: &[T], target: &Target, is_column: &dyn Fn(&T) -> bool) ->
         })
     };
     let of_target = |i: usize| match qualifier(i) {
-        Some(q) => is_target(q) && (!in_subquery[i] || correlated()),
+        // `t.x` or `schema.t.x`, not a field of a value: `(...).t.x`.
+        Some(q) => {
+            let field = i >= 3 && ts[i - 3] == T::Period && (i < 4 || !ts[i - 4].is_name());
+            is_target(q) && !field && (!in_subquery[i] || correlated())
+        }
         None => target.alone && !in_subquery[i] && !is_phrase(ts, i),
     };
     if !known.iter().any(|&i| of_target(i)) {
@@ -2825,6 +2829,8 @@ mod tests {
         for sql in [
             "delete from orders using people where people.id = 1",
             "delete from orders using people where score = 1",
+            "delete from orders where ('((1,2))'::orders).orders.id is not null",
+            "update orders set amount = 0 where (array['((1,2))'::orders])[1].orders.id is not null",
             "delete from orders using people where orders.id = people.id or people.id = 1",
             "update orders o set amount = 0 from people p where p.id = 1",
             "delete from orders using \"Orders\" where \"Orders\".id = 1",
