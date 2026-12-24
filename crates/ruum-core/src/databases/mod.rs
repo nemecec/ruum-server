@@ -2109,6 +2109,9 @@ impl DatabaseService {
             )
             .await?;
         let version = written.value;
+        // Before the provider, which can take its time: a stricter class in this version ends the
+        // app roles on the branches that it makes outdated (card MAIL-1).
+        self.end_outdated_roles(ctx.tenant, id).await;
         let apply = ApplyManifestRequest {
             tenant_id: ctx.tenant,
             version_id: version,

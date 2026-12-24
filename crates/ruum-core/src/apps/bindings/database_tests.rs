@@ -640,6 +640,67 @@ fn note_was_normal() -> crate::databases::classes::kept::MaskedColumn {
     }
 }
 
+/// Kimi re-check of MAIL-1: the lens of the live database cannot be rebuilt after a class became
+/// stricter. The caller gets the error, and the preview's role on the outdated branch is gone.
+#[tokio::test]
+async fn a_failed_lens_does_not_keep_the_role_on_an_outdated_branch() {
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest, LiveColumn};
+    use crate::databases::{DatabaseDeps, DatabaseService};
+    use ruum_dbengine::{ColumnRef, DataClass};
+    struct BrokenLens;
+    #[async_trait::async_trait]
+    impl crate::privacy::MaskingRules for BrokenLens {
+        async fn classes_changed(&self, _: TenantId, _: NodeId) -> crate::Result<()> {
+            Err(Error::Internal("test: no lens".into()))
+        }
+    }
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let dep = w
+        .ready(&w.a(), app, &bound("shop", live, "edit"), None)
+        .await;
+    let branch = w.active_of(dep).await[0].target_node_id;
+    w.databases
+        .set_masked_as(w.team.id, branch, vec![note_was_normal()]);
+    // The memory engine has no schema `public`: the column is written to the store, and this
+    // service has no engine, so its catalog sync leaves the column there.
+    let deps = w.s.databases.deps().clone();
+    let note = LiveColumn {
+        column: ColumnRef {
+            schema: "public".into(),
+            table: "customers".into(),
+            column: "note".into(),
+        },
+        data_type: "text".into(),
+        identity: None,
+        parents: Vec::new(),
+    };
+    deps.columns
+        .sync_with(w.team.id, live, None, &[note], crate::now())
+        .await
+        .unwrap();
+    let broken = DatabaseService::new(DatabaseDeps {
+        masking: Arc::new(BrokenLens),
+        engines: Default::default(),
+        ..deps
+    });
+    broken.set_app_roles(w.db().roles.clone());
+    assert_eq!(w.engine_roles(branch).await.len(), 1, "control");
+    let columns = vec![ConfirmItem {
+        schema: "public".into(),
+        table: "customers".into(),
+        column: "note".into(),
+        class: DataClass::Secret,
+    }];
+    let e = broken
+        .confirm_columns(&w.a(), "https://x", live, ConfirmRequest { columns }, None)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no lens"), "{e}");
+    assert!(w.engine_roles(branch).await.is_empty());
+}
+
 /// Kimi review of MAIL-1, finding 2: a class that becomes stricter while a preview gets its role,
 /// after the check of the branch. The change finds no role to end; the preview ends its own.
 #[tokio::test]

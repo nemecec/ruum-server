@@ -1096,11 +1096,10 @@ impl DatabaseService {
                 .await
                 .map_err(InstallFailure::changed)?,
         };
-        engine
-            .sync_lens(&target, key, &sync)
-            .await
-            .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
+        let lens = engine.sync_lens(&target, key, &sync).await;
+        // Also when the lens failed: the kept classes can be stored by then.
         self.end_outdated_roles(ctx.tenant, job.target).await;
+        lens.map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
         Ok(())
     }
 

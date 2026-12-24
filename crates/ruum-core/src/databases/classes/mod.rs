@@ -1383,14 +1383,15 @@ impl ColumnSync {
     /// the lens with this sync already).
     pub async fn finish(&self) -> Result<()> {
         if self.changed.swap(false, Ordering::SeqCst) {
+            // First: an error of the lens must not keep the roles.
+            self.service
+                .end_outdated_roles(self.tenant, self.node)
+                .await;
             self.service
                 .deps
                 .masking
                 .classes_changed(self.tenant, self.node)
                 .await?;
-            self.service
-                .end_outdated_roles(self.tenant, self.node)
-                .await;
         }
         Ok(())
     }
@@ -1503,8 +1504,8 @@ impl DatabaseService {
         let (_, outcome) = self.sync_catalog(tenant, node, schema, &catalog).await?;
         drop(lock);
         if outcome.classes_changed() {
-            self.deps.masking.classes_changed(tenant, node).await?;
             self.end_outdated_roles(tenant, node).await;
+            self.deps.masking.classes_changed(tenant, node).await?;
         }
         Ok(outcome)
     }
@@ -1866,6 +1867,9 @@ impl DatabaseService {
             .await?
             .ok_or_else(|| Error::Internal("a confirmation wrote no manifest".into()))?;
         let (_, change) = d.columns.confirm(ctx, id, &columns, written.value).await?;
+        // Before the lens: a lens that cannot be rebuilt answers an error here, and the class is
+        // stored already.
+        self.end_outdated_roles(ctx.tenant, id).await;
         d.masking.classes_changed(ctx.tenant, id).await?;
         // The confirmation is stored: a branch that cannot follow now follows with the scheduled
         // sync (card MAIL-1, DATABASES-4).
