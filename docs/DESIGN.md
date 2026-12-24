@@ -877,9 +877,10 @@ databases that AI agents make. One writer at a time is enough for most small app
 ### 9.1 The node
 
 The content of a `webapp` node is a deployment archive (or a build from a repo node). **Each
-version is one deployment.** Rollback is "restore version 12". The live version and the last 10 stay
-available to go back to; older ones stay in the history as entries only (decision 0011-2; until it is
-built, every version stays available). The manifest is in the archive:
+version is one deployment.** Rollback is "restore version 12". The live version and the last 10 different
+versions before it, in the order in which they last went live, stay available to go back to; older ones
+stay in the history as entries only (decision 0011-2; the deletion has a switch, off until the owner
+turns it on: `docs/STEP3.md`, "Old versions make room"). The manifest is in the archive:
 
 ```yaml
 # app.yaml inside the archive

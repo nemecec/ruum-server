@@ -1841,7 +1841,7 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   the deployment rows.
 - **What stays.** An image stays while a deployment of its app names it (by digest or by tag) and
   that deployment is kept: a live deployment of the release history (every version that a
-  rollback offers; decision 0011-2 limits this to the live one and the last 10, not built yet), a preview that has not ended (`pending`, `running`, `ready`), or a
+  rollback offers; which ones: "Old versions make room"), a preview that has not ended (`pending`, `running`, `ready`), or a
   deployment whose sandbox slot still counts as running (its time or its start lease). So a
   live sandbox never loses its image, also after its preview ended. A trashed app keeps its
   images, because it can be restored.
@@ -1854,8 +1854,8 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   stops it too, `registry_unavailable`). The sweep deletes the images of an app only under the
   same switch, with the app's rows read again under it, so no image goes between that check
   and the release; an app whose switch stays busy for 2 seconds waits for the next sweep.
-- **The sweep.** Every 15 minutes (first after 5 minutes) each server replica sweeps every tenant
-  that has a repository. Per tenant it lists the registry first, then reads the deployment rows
+- **The sweep.** Every 15 minutes (first after 5 minutes) one server at a time (since card IMAGE-LIFE,
+  by a lease) sweeps every tenant that has a repository. Per tenant it lists the registry first, then reads the deployment rows
   (`AppStore::image_deployments`). A row can only stop being kept, never start again, so a row
   read after the list never needs an image the sweep deletes. A tag that no row names (a purged
   row) goes at once; an image that rows name goes when the grace time of every row that names it
@@ -1956,6 +1956,74 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   password file missing, it logs an error and keeps node22 off: unbounded images would fill the
   registry for every tenant.
 
+### Old versions make room (IMAGE-LIFE)
+
+Decision 0011-2; backlog T-304, W2S-4 (of 2026-11-13), T-303, T-311, T-301 (the erasure half), T-306 and
+I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.rs` and the store.
+
+- **The rule.** The live version and the last 10 different versions before it stay, in the order in which
+  they last went live. Going back to a version is a new release, so that version is the newest again.
+  Releases with the same content (the same image; for a static app the same archive) count once and stay
+  or go together, so going back and forth pushes nothing out. When a lost image is rebuilt, every release that named it
+  moves to the new one, and the two images count as the same content (`app_image_heals`), so the version still counts
+  once, also when a release commits at that moment or a server of the release before rebuilt it. The sweep gives up all
+  releases of a version together, or none. A release also stays while an open request of an
+  agent names it (24 hours, or 15 minutes after a yes), counted with the database's clock (`app_approvals.kept_until`), so
+  also when the server that wrote the request is behind, and its image while a sandbox still runs on it (a
+  visitor, a scheduled job). A digest that anything kept names is never deleted. `KEPT_RELEASES` holds the 10.
+  A preview that was published keeps an image of its own until it ends (7 days without a visit), so a space
+  that publishes very often in one week still has to delete previews when its images reach the quota.
+- **What a person sees.** The version stays in the list with `AppDeployment.reclaimed_at` and without the
+  button "Go back". `publishAppDeployment` and `restoreVersion` answer `409`, reason `version_reclaimed`, before
+  anything changes; no rebuild starts for it. A rollback now also looks for the image, or for the
+  files of a static site (`version_files_gone`), before it touches secrets or tables.
+- **Order.** The platform writes `artifacts_reclaimed_at` first and deletes then, so a server that stops half
+  way leaves no version that only looks usable. The next sweep finishes, also when the switch is off again.
+  An image keeps its grace time of 1 hour after a sweep first saw it old.
+- **The clocks of servers.** The order is that of `created_at` of the releases, which a server writes from its own clock. A
+  trigger in the database puts a new release after the newest one of its app, also for a server of the release before,
+  and a second migration puts the older releases in the order of the journal (a release whose entry the retention deleted
+  is older than those that have one). It locks no table, so apps are served and
+  published meanwhile; only an app whose releases were out of order waits with its next publish until the migration ends.
+- **An agent's request against a sweep.** The mark and a request for the same version (also a person's yes to it)
+  take turns on the version's row in the database: either the request keeps the version, or it is refused with
+  `version_reclaimed`.
+- **One server at a time.** Each sweep has a lease in the platform's database (`app_sweep_leases`; the
+  database's clock decides, and only the platform's own context can read or write it). The holder renews it
+  while the sweep runs, however long that takes, and stops when it cannot renew it in time or another server has
+  it. To stop means: the delete that runs ends, with its lock held, and no other one begins. After a run the next one waits (14 minutes, 55 for static sites). The operator's
+  `ruum-server registry-sweep` takes no lease; the live switch of each app keeps the two apart.
+- **Fewer calls.** The bytes of a space come from its own apps, also the purged ones that still have a
+  tombstone, and not from the registry's whole catalogue. (The repository of an app that was purged before this release has no
+  tombstone: its late images count only for the total of all spaces, until the sweep erases them.) The sweep deletes at most 5 images per hold of an app's live switch, and images that the
+  registry refused before go last (T-311). Still open of T-303: the total of all spaces is read from the
+  whole catalogue, at most every 60 seconds per server and before each build.
+- **Purged apps.** The purge of an app that had a server runtime leaves a tombstone
+  (`app_image_purge_tombstones`), the proof that a missing app row is a purge and not a wrong database.
+  It goes 2 hours after the purge, once the repository lists no image (the registry cannot list an image without
+  a tag, T-302: the sweep does not see such an image, with or without a tombstone). Apps that were always static leave none.
+
+**Three switches, all off.** Nothing new is deleted until the owner sets one of them to `on` for `ruum-server`
+(they are not in the chart, which means off):
+
+| Setting | On: | Read before, one line per sweep in the log of `ruum-server` |
+|---|---|---|
+| `RUUM_APP_VERSION_RECLAIM` | old versions lose their image or files | `swept app images` (every 15 minutes): `would_reclaim_releases`, `would_delete_release_images`, `would_free_release_bytes`; `swept the static sites` (every hour): `would_reclaim_releases`, `would_delete_release_files`, `would_free_release_bytes` |
+| `RUUM_APP_TOMBSTONE_ERASE` | images that arrive after the purge of their app go at once, without the brake and the grace time | `swept app images`: `would_erase_tombstoned` (repositories) |
+| `RUUM_STATIC_DELETE_LEGACY` | the old copies of static sites in the blob bucket go | `swept the old copies of static sites in the blob bucket` (every 5 minutes): `would_delete` (objects), `would_free_bytes` |
+
+- **How to read the counts.** They are what would go in the first hours after the switch goes on, over all
+  spaces, and not what the next sweep deletes: the first sweep with the switch on only starts the grace time of 1 hour
+  of the old images. Bytes of images are what the registry frees; zot frees them within about 30 hours.
+- **Not before the release after this one.** A server of the release before does not know
+  `artifacts_reclaimed_at`. It refuses a rollback to a deleted version too, because it looks for the image
+  (`image_gone`) or copies the files of the site (an internal error; nothing goes live). But its sweep takes the image for a
+  lost one and rebuilds it. So `RUUM_APP_VERSION_RECLAIM` goes on only when this release is the oldest one
+  that can run: one release later, and off again before a rollback of the platform past it.
+- **`RUUM_STATIC_DELETE_LEGACY` first, for static sites.** While the old copies are there, the sweeper copies
+  the deleted files of an old version back every 5 minutes. The versions stay refused, but the space frees nothing.
+  The release before card I6-3D cannot serve its sites after this deletion.
+
 ### Lost app images come back (APP-HEAL, run 40)
 
 Backlog T-288 and T-286. Before this card a lost image (a lost registry volume, the zot bug of
@@ -1970,7 +2038,7 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   and the timeout of every build. The identity is the release itself (tenant, app, deployment,
   live), so the image goes to the app's repository under the release's tag, and the sweep keeps
   it with the release. The release then names the new digest (`replace_image_digest`, only from
-  the lost one). A real rebuild gives a new digest (the base image or `npm ci` may differ); the
+  the lost one), and so does every other release of the app that named the lost image. A real rebuild gives a new digest (the base image or `npm ci` may differ); the
   memory builder gives the same one.
 - **When.** A sandbox start fails with `image_not_found`: the directory asks the hook, which
   asks the registry itself (the driver's error alone never builds), and the answer is `starting`
@@ -2002,7 +2070,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   tenant's image quota (REG-CAP). The server log gets `ruum::audit` lines
   `app.image_heal_started` and `app.image_heal_ended`. The tenant's audit log gets
   `app.image_rebuilt` (actor: the app; the deployment, the old and the new digest, the trigger;
-  `command` when an operator asked) in the transaction that moves the release.
+  `command` when an operator asked; `other_deployment_ids` for the releases that moved with it) in the transaction
+  that moves the release.
 - **A rebuild that did not end, and a purge.** The push user cannot move a tag. A rebuild that
   pushed and stopped before the release named the new digest left its image under the release's
   tag: the next rebuild adopts it (the registry is asked for that tag, never a cache) and builds

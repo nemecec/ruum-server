@@ -22,8 +22,9 @@
 //! [`AppService::collect_static`] runs on one tenant under its site lock, taken exclusively
 //! (deployments take it shared while they write a site or copy an index). It keeps the index
 //! of every deployment whose site may still be served or deployed again (the live deployment,
-//! every earlier release, which a rollback deploys again, and previews that have not ended:
-//! [`super::store::StaticDeployment::reachable`]), deletes the indexes of deployments that
+//! the earlier releases that stay for a rollback, [`super::store::KEPT_RELEASES`], and previews
+//! that have not ended: [`super::store::StaticDeployment::reachable`]; older releases go only with
+//! `RUUM_APP_VERSION_RECLAIM`, else the collection counts them), deletes the indexes of deployments that
 //! ended for good (failed, expired and superseded previews), deletes an index that no
 //! deployment row names once it is older than the grace period (a publish writes the index of
 //! its new deployment just before the row; what is left of a purged app), and then deletes every file object
@@ -69,6 +70,13 @@ pub const STATIC_GC_GRACE: time::Duration = time::Duration::hours(1);
 
 /// How often the server collects the static objects of every tenant.
 pub const STATIC_GC_EVERY: Duration = Duration::from_secs(3600);
+
+/// The lease of the static collection ([`super::sweep_lease`]), renewed while it runs.
+pub const STATIC_SWEEP_LEASE: Duration = Duration::from_secs(10 * 60);
+
+/// No server begins a collection less than this after the last one ended: a little less than
+/// [`STATIC_GC_EVERY`], so the servers together collect once per period.
+pub const STATIC_SWEEP_COOLDOWN: Duration = Duration::from_secs(55 * 60);
 
 /// How long a server waits after its start before its first collection: longer than a rolling
 /// upgrade, so that no server of a release without the site lock still writes sites when it
@@ -226,18 +234,47 @@ impl AppService {
         // row (inserted before its stages run) is in this list.
         let now = crate::now();
         let deployments = self.deps.store.static_deployments(tenant).await?;
+        let reclaim = self.reclaim_old_versions();
+        // Releases that an agent asked for since the read above: they stay.
+        let mut asked = HashSet::new();
+        if reclaim {
+            // Written before anything is deleted, so a collection that stops half way leaves no
+            // version that looks usable (card IMAGE-LIFE).
+            let to_reclaim: Vec<uuid::Uuid> = deployments
+                .iter()
+                .filter(|d| d.old_release && !d.reclaimed)
+                .map(|d| d.id)
+                .collect();
+            let given_up = self
+                .deps
+                .store
+                .mark_versions_reclaimed(tenant, &to_reclaim)
+                .await?;
+            asked.extend(to_reclaim);
+            asked.retain(|id| !given_up.contains(id));
+        }
         let in_flight: HashSet<uuid::Uuid> = deployments
             .iter()
             .filter(|d| d.in_flight_since.is_some_and(|t| t > now - WRITER_WINDOW))
             .map(|d| d.id)
             .collect();
-        let rows: HashMap<uuid::Uuid, bool> = deployments
+        let rows: HashMap<uuid::Uuid, (bool, bool, bool)> = deployments
             .into_iter()
-            .map(|d| (d.id, d.reachable))
+            .map(|d| {
+                (
+                    d.id,
+                    (
+                        d.reachable || asked.contains(&d.id),
+                        d.old_release,
+                        d.reclaimed,
+                    ),
+                )
+            })
             .collect();
         let fate = move |id: uuid::Uuid| match rows.get(&id) {
-            Some(true) => IndexFate::Keep,
-            Some(false) => IndexFate::Delete,
+            Some(&(true, _, _)) => IndexFate::Keep,
+            Some(&(false, true, false)) if !reclaim => IndexFate::KeepWouldDelete,
+            Some(&(false, _, _)) => IndexFate::Delete,
             None => IndexFate::DeleteIfOld,
         };
         let report = self
@@ -257,6 +294,9 @@ impl AppService {
     pub async fn collect_static_all(&self, grace: time::Duration) -> Result<SiteGcReport> {
         let mut total = SiteGcReport::default();
         for tenant in self.deps.sites.tenants().await? {
+            if super::sweep_lease::must_stop() {
+                break;
+            }
             match self.collect_static(tenant, grace, GC_LOCK_WAIT).await {
                 Ok(r) => total += r,
                 Err(e) => {
@@ -264,15 +304,43 @@ impl AppService {
                 }
             }
         }
+        // One line per sweep, also when it did nothing (as the sweep of app images).
+        tracing::info!(
+            reclaims_versions = self.reclaim_old_versions(),
+            indexes = total.indexes_deleted,
+            files = total.files_deleted,
+            bytes = total.bytes_freed,
+            would_reclaim_releases = total.would_reclaim_releases,
+            would_delete_release_files = total.would_delete_release_files,
+            would_free_release_bytes = total.would_free_release_bytes,
+            "swept the static sites"
+        );
         Ok(total)
+    }
+
+    /// [`AppService::collect_static_all`] on one server at a time ([`super::sweep_lease`]).
+    /// `Ok(None)`: not this server's turn.
+    pub async fn collect_static_all_scheduled(
+        &self,
+        grace: time::Duration,
+        lease: Duration,
+        cooldown: Duration,
+    ) -> Result<Option<SiteGcReport>> {
+        self.under_sweep_lease(
+            super::store::SweepKind::StaticGc,
+            lease,
+            cooldown,
+            self.collect_static_all(grace),
+        )
+        .await
     }
 
     /// Moves the static objects of every tenant from the blob bucket into the static bucket
     /// ([`super::static_site::StaticSites::migrate_legacy`], decision 0008-4), each under the
     /// tenant's site lock taken shared (the collection, which takes it exclusively, never runs
     /// on a tenant while its objects move). `delete` removes the moved objects from the blob
-    /// bucket; the sweeper of this release never passes it, so a rollback to the earlier
-    /// release (which reads the blob bucket) finds every site it wrote (backlog I6-3D-3). A
+    /// bucket; the sweeper passes `RUUM_STATIC_DELETE_LEGACY` (off by default), because the
+    /// release before I6-3D reads the blob bucket (backlog I6-3D-3). A
     /// tenant whose move fails is left for the next run (logged).
     pub async fn migrate_legacy_sites(
         &self,
@@ -287,7 +355,7 @@ impl AppService {
             .await;
             match moved {
                 Ok(r) => {
-                    if r != Default::default() {
+                    if r.files_copied > 0 || r.deleted > 0 || r.skipped > 0 {
                         tracing::info!(%tenant, indexes = r.indexes, files = r.files_copied,
                             deleted = r.deleted, skipped = r.skipped,
                             "moved static site objects out of the blob bucket");
@@ -299,6 +367,17 @@ impl AppService {
                         "the move of static site objects out of the blob bucket failed");
                 }
             }
+        }
+        if total != Default::default() {
+            tracing::info!(
+                deletes = delete,
+                deleted = total.deleted,
+                bytes = total.bytes_deleted,
+                would_delete = total.would_delete,
+                would_free_bytes = total.would_free_bytes,
+                skipped = total.skipped,
+                "swept the old copies of static sites in the blob bucket"
+            );
         }
         Ok(total)
     }
@@ -315,7 +394,14 @@ impl AppService {
     pub(crate) async fn run_static_gc_after(self: Arc<Self>, first: Duration) {
         tokio::time::sleep(first).await;
         loop {
-            if let Err(e) = self.collect_static_all(STATIC_GC_GRACE).await {
+            if let Err(e) = self
+                .collect_static_all_scheduled(
+                    STATIC_GC_GRACE,
+                    STATIC_SWEEP_LEASE,
+                    STATIC_SWEEP_COOLDOWN,
+                )
+                .await
+            {
                 tracing::warn!(error = %e, "the collection of static sites failed");
             }
             tokio::time::sleep(STATIC_GC_EVERY).await;

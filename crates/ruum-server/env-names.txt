@@ -93,6 +93,11 @@ RUUM_DNS_SERVERS optional
 # defaults 4 and 1; a workspace's own limit is tenants.max_sandboxes / max_builds.
 RUUM_WORKSPACE_MAX_SANDBOXES optional
 RUUM_WORKSPACE_MAX_BUILDS optional
+# App version lifecycle and new deletion switches (card IMAGE-LIFE; ruum-core apps::AppConfig):
+# all off by default (count-only until enabled).
+RUUM_APP_VERSION_RECLAIM optional
+RUUM_APP_TOMBSTONE_ERASE optional
+RUUM_STATIC_DELETE_LEGACY optional
 
 # Databases (card D-1): the data cluster. Off without RUUM_DBHOST_URL.
 RUUM_DBHOST_URL optional

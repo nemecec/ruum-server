@@ -174,6 +174,7 @@ the action noun in -mine.
 | Go back body, migration | The tables stay as version *13* changed them: Ruum doesn't undo table changes. Version *11* must work with them. |
 | Go back buttons | Go back / Go back anyway |
 | Go back toast | Version *11* is live again. [Undo] |
+| No Go back (files deleted) | Too old to go back to |
 | Auto rollback banner | Ruum went back to version *13* at *14:20*: errors went up after version *14*. [See issues] [Publish version 14 again] |
 | Version rows | Version *12* / Published *14:20* by *name* / (went back by *name*) / (went back by Ruum) / Ruum went back at *14:20*. |
 | Sections | Previews / Live versions / Ended previews |

@@ -539,7 +539,7 @@ async fn a_missing_row_alone_erases_little() {
     for (tenant, a, d) in &missing {
         assert!(has(&registry, *tenant, *a, d), "a repository was erased");
     }
-    // Many missing tenants alone hold their apps' erasure too.
+    // Many missing tenants alone hold their apps' erasure too (backlog T-306).
     let tenants_only: Vec<_> = missing.iter().filter(|(g, _, _)| *g != t).collect();
     assert!(tenants_only.len() > GHOST_BRAKE);
     // The operator's sweep of the tenant erases its missing apps; its live image stays.
@@ -551,6 +551,14 @@ async fn a_missing_row_alone_erases_little() {
             .all(|(g, a, d)| *g != t || !has(&registry, *g, *a, d))
     );
     assert!(has(&registry, t, app, &live), "the live image was deleted");
+    // Now only the missing tenants remain, still over GHOST_BRAKE: a periodic sweep holds all
+    // of them and erases nothing (backlog T-306).
+    let r = w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!((r.deleted, r.erased), (0, 0), "{r:?}");
+    assert_eq!(r.held, tenants_only.len() as u64, "{r:?}");
+    for (g, a, d) in &tenants_only {
+        assert!(has(&registry, *g, *a, d), "a missing tenant was erased");
+    }
     // A missing app is erased only after the grace time.
     w.s.apps.set_image_registry(
         registry.clone(),
@@ -634,12 +642,12 @@ async fn the_build_stage_checks_the_room_again() {
     let app = w.app("Greeter").await;
     w.server_preview(app, "first").await;
     let before = registry.all_images().len();
-    // The admission lists the repositories twice (the tenant, then every tenant); the third
-    // list, the stage's, fails.
+    // The admission lists the global repositories once (tenant bytes derive repos from app
+    // rows, backlog T-303); the second list, the stage's fresh check, fails.
     w.s.apps.set_image_registry(
         Arc::new(Flaky {
             inner: registry.clone(),
-            lists: std::sync::atomic::AtomicUsize::new(2),
+            lists: std::sync::atomic::AtomicUsize::new(1),
         }),
         roomy(),
     );

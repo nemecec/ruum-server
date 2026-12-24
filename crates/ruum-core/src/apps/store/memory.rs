@@ -20,12 +20,20 @@ struct Inner {
     /// The release versions of each app node, oldest first, with their deployment.
     versions: HashMap<(TenantId, NodeId), Vec<(Version, Uuid)>>,
     approvals: HashMap<(TenantId, Uuid), ApprovalRow>,
+    /// Until when each request keeps its version (`app_approvals.kept_until`).
+    approvals_kept: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// What [`MemoryAppStore::set_storage_usage`] stored (tests).
     storage: HashMap<TenantId, StorageUsage>,
     /// The deployments whose images the sweep deleted (`app_deployments.image_swept_at`).
     images_swept: std::collections::HashSet<(TenantId, Uuid)>,
     /// When a sweep first saw a deployment not kept (`app_deployments.image_unkept_at`).
     images_unkept: HashMap<(TenantId, Uuid), OffsetDateTime>,
+    /// When a sweep failed to delete a deployment's image (`app_deployments.image_delete_failed_at`).
+    images_delete_failed: HashMap<(TenantId, Uuid), OffsetDateTime>,
+    /// Platform-wide sweep leases (`app_sweep_leases`, card IMAGE-LIFE).
+    sweep_leases: HashMap<SweepKind, MemSweepLease>,
+    /// Durable purge tombstones (`app_image_purge_tombstones`, backlog T-301).
+    purge_tombstones: HashMap<(TenantId, NodeId), OffsetDateTime>,
     /// The cursors of the purges of static sites (`app_purge_progress`).
     purge_cursors: HashMap<(TenantId, NodeId), Uuid>,
     /// The binding rows (card B-1), in ID order per tenant.
@@ -58,6 +66,8 @@ struct Inner {
     /// The rebuilds of lost app images (card APP-HEAL), by tenant and row ID, with the end of
     /// a `running` row's claim.
     image_heals: HashMap<(TenantId, Uuid), (ImageHeal, OffsetDateTime)>,
+    /// The app, the lost and the new image of each rebuild (`app_image_heals.moved_to`).
+    images_moved: Vec<((TenantId, NodeId), String, String)>,
 }
 
 /// Calls that fail before they change anything, as a database that is out of reach.
@@ -242,6 +252,98 @@ impl Inner {
             .map(|a| a.slug.clone())
             .filter(|s| s != app_slug)
     }
+}
+
+/// One platform-wide sweep lease (`app_sweep_leases`).
+#[derive(Clone, Copy)]
+struct MemSweepLease {
+    holder: Uuid,
+    claimed_until: std::time::Instant,
+    next_run_at: std::time::Instant,
+}
+
+/// What makes two releases of an app the same version for the platform: for a static app the archive,
+/// else the image, where all images that rebuilds of the app connect are one (the smallest names it).
+fn content_of(st: &Inner, d: &DeploymentRow) -> String {
+    let Some(image) = &d.image_digest else {
+        return crate::blobs::Hash(d.archive.content_hash).to_hex();
+    };
+    let mut same = std::collections::BTreeSet::from([image.clone()]);
+    loop {
+        let before = same.len();
+        for (app, old, new) in &st.images_moved {
+            if *app == (d.tenant_id, d.app_node_id) && (same.contains(old) || same.contains(new)) {
+                same.extend([old.clone(), new.clone()]);
+            }
+        }
+        if same.len() == before {
+            return same.pop_first().unwrap_or_default();
+        }
+    }
+}
+
+/// Refuses an approval request that names a release a sweep gave up.
+fn refuse_reclaimed(st: &Inner, tenant: TenantId, deployment: Uuid) -> Result<()> {
+    match st.deployments.get(&(tenant, deployment)) {
+        Some(d) if d.artifacts_reclaimed_at.is_some() => {
+            Err(super::super::image_gc::version_reclaimed(deployment))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The app and the content of every release that an open approval request names (a preview keeps its
+/// own image and files).
+fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(NodeId, String)> {
+    let now = crate::now();
+    st.approvals
+        .values()
+        .filter(|a| a.tenant_id == tenant)
+        .filter(|a| {
+            let kept = st.approvals_kept.get(&(tenant, a.id));
+            a.expires_at > now || kept.is_some_and(|t| *t > now)
+        })
+        .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
+        .filter_map(|a| st.deployments.get(&(tenant, a.deployment_id)))
+        .filter(|d| d.environment == Environment::Live && d.version_id.is_some())
+        .map(|d| (d.app_node_id, content_of(st, d)))
+        .collect()
+}
+
+/// The releases of `tenant` (of `app`, when it is set) that stay ([`KEPT_RELEASES`]): those whose
+/// content is among the newest ones (the live content is the newest of all), and those that an
+/// open approval request names.
+fn retained_releases(
+    st: &Inner,
+    tenant: TenantId,
+    app: Option<NodeId>,
+) -> std::collections::HashSet<Uuid> {
+    let mut by_app: HashMap<NodeId, Vec<&DeploymentRow>> = HashMap::new();
+    for d in st.deployments.values() {
+        if d.tenant_id == tenant
+            && app.is_none_or(|a| d.app_node_id == a)
+            && d.environment == Environment::Live
+            && d.version_id.is_some()
+        {
+            by_app.entry(d.app_node_id).or_default().push(d);
+        }
+    }
+    let asked = asked_contents(st, tenant);
+    let mut kept = std::collections::HashSet::new();
+    for list in by_app.values_mut() {
+        list.sort_by_key(|d| std::cmp::Reverse((d.created_at, d.id)));
+        let mut newest: Vec<String> = Vec::new();
+        for d in list.iter() {
+            let c = content_of(st, d);
+            if !newest.contains(&c) && newest.len() <= KEPT_RELEASES {
+                newest.push(c.clone());
+            }
+            if newest.contains(&c) || asked.contains(&(d.app_node_id, c)) {
+                kept.insert(d.id);
+            }
+        }
+    }
+    kept
 }
 
 /// One sandbox slot (the columns of `sandbox_slots`).
@@ -532,6 +634,7 @@ fn insert_row(
         published_at: release.then_some(now),
         expires_at: d.expires_at,
         image_digest: d.image_digest.clone(),
+        artifacts_reclaimed_at: None,
     })
 }
 
@@ -1070,6 +1173,14 @@ impl AppStore for MemoryAppStore {
 
     async fn remove_app(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let mut st = self.st();
+        let had_images = st.deployments.values().any(|d| {
+            d.tenant_id == tenant
+                && d.app_node_id == node
+                && (d.image_digest.is_some()
+                    || d.manifest
+                        .as_ref()
+                        .is_some_and(|m| m["runtime"] == "node22"))
+        });
         st.approvals
             .retain(|(t, _), a| !(*t == tenant && a.app_node_id == node));
         st.deployments
@@ -1095,7 +1206,10 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, _), r| !(*t == tenant && r.app_node_id == node));
         st.image_heals
             .retain(|(t, _), (h, _)| !(*t == tenant && h.app_node_id == node));
-        st.apps.remove(&(tenant, node));
+        let existed = st.apps.remove(&(tenant, node)).is_some();
+        if existed && had_images {
+            st.purge_tombstones.insert((tenant, node), crate::now());
+        }
         if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
             hook(tenant, node, None);
         }
@@ -1887,6 +2001,7 @@ impl AppStore for MemoryAppStore {
         let tenant = ctx.tenant;
         // One lock over the check and the insert: two requests at once make one row.
         let mut st = self.st();
+        refuse_reclaimed(&st, tenant, a.deployment_id)?;
         {
             let pending = |r: &&ApprovalRow| {
                 r.tenant_id == tenant
@@ -1914,7 +2029,10 @@ impl AppStore for MemoryAppStore {
                 return Err(super::super::approvals::too_many_pending());
             }
         }
-        Ok((insert_approval_in(&mut st, ctx, a)?, true))
+        let row = insert_approval_in(&mut st, ctx, a)?;
+        let kept = crate::now() + (row.expires_at - at);
+        st.approvals_kept.insert((tenant, row.id), kept);
+        Ok((row, true))
     }
 
     async fn get_approval(
@@ -1983,6 +2101,9 @@ impl AppStore for MemoryAppStore {
         if super::super::approvals::status_at(&a, at) != "pending" {
             return Err(super::super::approvals::not_pending());
         }
+        if d.approve {
+            refuse_reclaimed(&st, ctx.tenant, a.deployment_id)?;
+        }
         let decided = super::super::approvals::decided(a, user, &d, at);
         // The journal first: a failed append leaves the row as it was (as the Postgres
         // rollback).
@@ -1993,6 +2114,8 @@ impl AppStore for MemoryAppStore {
             at,
         )?;
         st.approvals.insert((ctx.tenant, id), decided.clone());
+        let kept = crate::now() + (decided.expires_at - at);
+        st.approvals_kept.insert((ctx.tenant, id), kept);
         Ok(crate::journal::Written {
             value: decided,
             change,
@@ -2284,28 +2407,27 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>> {
-        let rows: Vec<StaticDeployment> = self
-            .st()
-            .deployments
-            .values()
-            .filter(|d| d.tenant_id == tenant)
-            .map(|d| StaticDeployment {
-                id: d.id,
-                app_node_id: d.app_node_id,
-                reachable: d.environment == Environment::Live
-                    || matches!(
-                        d.state,
-                        DeploymentState::Pending
-                            | DeploymentState::Running
-                            | DeploymentState::Ready
-                    ),
-                in_flight_since: matches!(
-                    d.state,
-                    DeploymentState::Pending | DeploymentState::Running
-                )
-                .then_some(d.created_at),
-            })
-            .collect();
+        let rows: Vec<StaticDeployment> = {
+            let st = self.st();
+            let retained = retained_releases(&st, tenant, None);
+            st.deployments
+                .values()
+                .filter(|d| d.tenant_id == tenant)
+                .map(|d| {
+                    let server = d.image_digest.is_some()
+                        || d.manifest
+                            .as_ref()
+                            .is_some_and(|m| m["runtime"] == "node22");
+                    StaticDeployment::of(
+                        (d.id, d.app_node_id, d.environment, d.state, d.created_at),
+                        d.version_id.is_some(),
+                        server,
+                        retained.contains(&d.id),
+                        d.artifacts_reclaimed_at.is_some(),
+                    )
+                })
+                .collect()
+        };
         self.read_rows(rows.len()).await;
         Ok(rows)
     }
@@ -2313,15 +2435,17 @@ impl AppStore for MemoryAppStore {
     async fn image_deployments(
         &self,
         tenant: TenantId,
+        app: Option<NodeId>,
         clock: ImageClock,
     ) -> Result<Vec<ImageDeployment>> {
         let now = std::time::Instant::now();
         let wall = crate::now();
         let rows: Vec<ImageDeployment> = {
             let st = self.st();
+            let retained = retained_releases(&st, tenant, app);
             st.deployments
                 .values()
-                .filter(|d| d.tenant_id == tenant)
+                .filter(|d| d.tenant_id == tenant && app.is_none_or(|a| d.app_node_id == a))
                 .filter(|d| {
                     d.image_digest.is_some()
                         || d.manifest
@@ -2333,19 +2457,24 @@ impl AppStore for MemoryAppStore {
                         .sandbox_slots
                         .iter()
                         .any(|((t, id, _), slot)| *t == tenant && *id == d.id && slot.running(now));
-                    let keep = (d.environment == Environment::Live
-                        && (d.version_id.is_some()
-                            || matches!(
-                                d.state,
-                                DeploymentState::Pending | DeploymentState::Running
-                            )))
-                        || matches!(
-                            d.state,
-                            DeploymentState::Pending
-                                | DeploymentState::Running
-                                | DeploymentState::Ready
-                        )
-                        || running_slot;
+                    let healing_now = st.image_heals.values().any(|(h, until)| {
+                        h.tenant_id == tenant
+                            && h.deployment_id == d.id
+                            && h.state == HealState::Running
+                            && *until > wall
+                    });
+                    let release = d.environment == Environment::Live && d.version_id.is_some();
+                    let starts =
+                        matches!(d.state, DeploymentState::Pending | DeploymentState::Running);
+                    let reclaimed = d.artifacts_reclaimed_at.is_some();
+                    let old_release = release
+                        && !starts
+                        && d.state != DeploymentState::Live
+                        && (reclaimed || !retained.contains(&d.id))
+                        && !running_slot
+                        && !healing_now;
+                    let keep = !old_release
+                        && (release || starts || d.state == DeploymentState::Ready || running_slot);
                     let unkept = st.images_unkept.get(&(tenant, d.id)).copied();
                     ImageDeployment {
                         id: d.id,
@@ -2359,8 +2488,11 @@ impl AppStore for MemoryAppStore {
                             d.state,
                             DeploymentState::Pending | DeploymentState::Running
                         ) && d.created_at > wall - clock.drain,
-                        release: d.environment == Environment::Live && d.version_id.is_some(),
+                        release,
                         live: d.state == DeploymentState::Live,
+                        old_release,
+                        reclaimed,
+                        delete_failed: st.images_delete_failed.contains_key(&(tenant, d.id)),
                         created_at: d.created_at,
                     }
                 })
@@ -2394,6 +2526,152 @@ impl AppStore for MemoryAppStore {
                 st.images_unkept.remove(&(tenant, *id));
             }
         }
+        Ok(())
+    }
+
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let now = crate::now();
+        let mut st = self.st();
+        let mut kept = asked_contents(&st, tenant);
+        let mut named = std::collections::HashSet::new();
+        let mut releases = Vec::new();
+        for (key, d) in &st.deployments {
+            if key.0 != tenant || d.environment != Environment::Live || d.version_id.is_none() {
+                continue;
+            }
+            let version = (d.app_node_id, content_of(&st, d));
+            if d.state == DeploymentState::Live {
+                kept.insert(version.clone());
+            }
+            if ids.contains(&key.1) {
+                named.insert(version.clone());
+            }
+            releases.push((*key, version));
+        }
+        let mut marked = Vec::new();
+        for (key, version) in releases {
+            if named.contains(&version)
+                && !kept.contains(&version)
+                && let Some(d) = st.deployments.get_mut(&key)
+                && d.artifacts_reclaimed_at.is_none()
+            {
+                d.artifacts_reclaimed_at = Some(now);
+                marked.push(key.1);
+            }
+        }
+        Ok(marked)
+    }
+
+    async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {
+        let now = crate::now();
+        let mut st = self.st();
+        for id in ids {
+            if st.deployments.contains_key(&(tenant, *id)) {
+                st.images_delete_failed.insert((tenant, *id), now);
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if let Some(cur) = st.sweep_leases.get(&kind)
+            && (cur.claimed_until > now || cur.next_run_at > now)
+        {
+            return Ok(false);
+        }
+        st.sweep_leases.insert(
+            kind,
+            MemSweepLease {
+                holder,
+                claimed_until: now + lease,
+                next_run_at: now + lease,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn renew_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        let Some(cur) = st.sweep_leases.get_mut(&kind) else {
+            return Ok(false);
+        };
+        if cur.holder != holder || cur.claimed_until <= now {
+            return Ok(false);
+        }
+        let until = now + lease;
+        cur.claimed_until = until;
+        if cur.next_run_at < until {
+            cur.next_run_at = until;
+        }
+        Ok(true)
+    }
+
+    async fn finish_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        cooldown: std::time::Duration,
+    ) -> Result<()> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if let Some(cur) = st.sweep_leases.get_mut(&kind)
+            && cur.holder == holder
+        {
+            cur.claimed_until = now;
+            cur.next_run_at = now + cooldown;
+        }
+        Ok(())
+    }
+
+    async fn purge_tombstone(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<OffsetDateTime>> {
+        Ok(self.st().purge_tombstones.get(&(tenant, app)).copied())
+    }
+
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
+        let st = self.st();
+        let of = st.purge_tombstones.keys().filter(|(t, _)| *t == tenant);
+        let mut apps: Vec<NodeId> = of.map(|(_, a)| *a).collect();
+        apps.sort();
+        Ok(apps)
+    }
+
+    async fn old_purge_tombstones(
+        &self,
+        age: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId)>> {
+        let before = crate::now() - age;
+        let mut old: Vec<_> = self
+            .st()
+            .purge_tombstones
+            .iter()
+            .filter(|(_, at)| **at < before)
+            .map(|(k, at)| (*at, *k))
+            .collect();
+        old.sort();
+        old.truncate(limit as usize);
+        Ok(old.into_iter().map(|(_, k)| k).collect())
+    }
+
+    async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.st().purge_tombstones.remove(&(tenant, app));
         Ok(())
     }
 
@@ -3116,6 +3394,7 @@ impl AppStore for MemoryAppStore {
         let names = st.deployments.get(&(tenant, deployment)).is_some_and(|d| {
             d.app_node_id == app
                 && d.version_id.is_some()
+                && d.artifacts_reclaimed_at.is_none()
                 && d.image_digest.as_deref() == Some(old_digest)
         });
         if !names {
@@ -3253,8 +3532,8 @@ impl AppStore for MemoryAppStore {
     ) -> Result<bool> {
         super::check_image_digest(new)?;
         let now = crate::now();
-        let key = (heal.tenant_id, heal.deployment_id);
-        let (swept, unkept) = {
+        let tenant = heal.tenant_id;
+        let same: Vec<(Uuid, bool, Option<OffsetDateTime>)> = {
             let mut st = self.st();
             let held = st
                 .image_heals
@@ -3267,36 +3546,60 @@ impl AppStore for MemoryAppStore {
             if !held {
                 return Ok(false);
             }
-            match st.deployments.get_mut(&key) {
-                Some(d)
-                    if d.version_id.is_some()
-                        && d.image_digest.as_deref() == Some(heal.old_digest.as_str()) =>
-                {
-                    d.image_digest = Some(new.to_owned());
-                }
-                _ => return Ok(false),
+            let mut ids: Vec<Uuid> = st
+                .deployments
+                .values()
+                .filter(|d| d.tenant_id == tenant && d.app_node_id == heal.app_node_id)
+                .filter(|d| d.version_id.is_some())
+                .filter(|d| d.image_digest.as_deref() == Some(heal.old_digest.as_str()))
+                .map(|d| d.id)
+                .collect();
+            if !ids.contains(&heal.deployment_id) {
+                return Ok(false);
             }
-            (st.images_swept.remove(&key), st.images_unkept.remove(&key))
+            ids.sort();
+            let app = (tenant, heal.app_node_id);
+            let link = (app, heal.old_digest.clone(), new.to_owned());
+            st.images_moved.push(link);
+            ids.into_iter()
+                .map(|id| {
+                    let key = (tenant, id);
+                    if let Some(d) = st.deployments.get_mut(&key) {
+                        d.image_digest = Some(new.to_owned());
+                    }
+                    let swept = st.images_swept.remove(&key);
+                    (id, swept, st.images_unkept.remove(&key))
+                })
+                .collect()
         };
-        // As the rollback of the Postgres transaction: a failed audit record puts the release
-        // back, while it still names what this call wrote.
+        let moved: Vec<Uuid> = same.iter().map(|(id, ..)| *id).collect();
+        // As the rollback of the Postgres transaction: a failed audit record puts the releases
+        // back, while they still name what this call wrote.
         let (old, named) = (heal.old_digest.clone(), new.to_owned());
+        let app = (tenant, heal.app_node_id);
         let undo = Undo::new(self, move |st: &mut Inner| {
-            if let Some(d) = st.deployments.get_mut(&key)
-                && d.image_digest.as_deref() == Some(named.as_str())
-            {
-                d.image_digest = Some(old);
-                if swept {
-                    st.images_swept.insert(key);
-                }
-                if let Some(at) = unkept {
-                    st.images_unkept.insert(key, at);
+            let link = (app, old.clone(), named.clone());
+            if let Some(i) = st.images_moved.iter().rposition(|l| *l == link) {
+                st.images_moved.remove(i);
+            }
+            for (id, swept, unkept) in same {
+                let key = (tenant, id);
+                if let Some(d) = st.deployments.get_mut(&key)
+                    && d.image_digest.as_deref() == Some(named.as_str())
+                {
+                    d.image_digest = Some(old.clone());
+                    if swept {
+                        st.images_swept.insert(key);
+                    }
+                    if let Some(at) = unkept {
+                        st.images_unkept.insert(key, at);
+                    }
                 }
             }
         });
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
         audit
-            .record(&ctx, super::image_rebuilt_entry(heal, new))
+            .record(&ctx, super::image_rebuilt_entry(heal, new, &moved))
             .await?;
         undo.disarm();
         Ok(true)

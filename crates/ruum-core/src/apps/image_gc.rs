@@ -9,8 +9,9 @@
 //! # What stays
 //!
 //! An image stays while a deployment of its app that names it (by its digest, or by the tag of
-//! its build) is kept ([`ImageDeployment::keep`]): a live deployment of the release history (the
-//! versions that a rollback offers, `listVersions`), a preview that
+//! its build) is kept ([`ImageDeployment::keep`]): a live deployment that stays for a rollback
+//! ([`super::store::KEPT_RELEASES`]; older ones go only with `RUUM_APP_VERSION_RECLAIM`, else the
+//! sweep counts them), a preview that
 //! has not ended (`pending`, `running`, `ready`), or a deployment whose sandbox slot still runs
 //! (so a live sandbox never loses its image, also after its preview ended). A trashed app keeps
 //! its images (it can be restored); a purge deletes them. A row that is no longer kept still
@@ -29,12 +30,15 @@
 //! image of a failed, expired, superseded or rolled back preview, the image a build pushed after
 //! its preview ended (it was never recorded), and the recorded digest of an ended row (also an
 //! untagged image pushed before this card). Each ended row is marked once
-//! ([`AppStore::mark_images_swept`]) so later sweeps skip it. A row can only stop being kept,
-//! never start again (a preview that ended never comes back; a release stays while its app
-//! exists), so a row read after the registry list never needs an image the sweep deletes.
+//! ([`AppStore::mark_images_swept`]) so later sweeps skip it. A preview that ended never comes
+//! back. An old release can: a rollback to it, or an agent's request, makes it one of the kept
+//! ones again. A rollback commits under the app's live switch, and the sweep reads the rows
+//! again under it, writes down which releases it gives up (`artifacts_reclaimed_at`; a rollback
+//! to them is refused from then on) and only then deletes. So no kept row loses its image.
 //!
 //! [`AppService::sweep_images_all`] runs the sweep for every tenant that has a repository, each
-//! tenant on its own. It runs every [`IMAGE_SWEEP_EVERY`] in a task of the preview sweeper, and
+//! tenant on its own, on one server at a time ([`super::sweep_lease`]). It runs every
+//! [`IMAGE_SWEEP_EVERY`] in a task of the preview sweeper, and
 //! on demand (`ruum-server registry-sweep`). A missing row alone never erases much (review of
 //! REG-CAP, change 3; a server started against a wrong or restored database sees many rows
 //! missing): the repositories of a tenant whose row is missing stay, with an error log, until
@@ -68,10 +72,12 @@
 //! deleted tenant's repositories go with `ruum-server registry-sweep <tenant>`. Both delete
 //! manifests: the bytes of their layers stay on the registry volume until the registry's
 //! garbage collection removes the blobs that no manifest names (zot: `gcDelay` 24 h after the
-//! delete, checked every `gcInterval` of 6 h, so within about 30 hours; `docs/STEP3.md`).
+//! push, checked every `gcInterval` of 6 h, so within about 30 hours; zot counts blob age;
+//! `docs/STEP3.md`).
 
 use super::AppService;
 use super::store::{ImageClock, ImageDeployment};
+use super::sweep_lease::must_stop;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
@@ -97,6 +103,20 @@ pub const BUILD_RESERVE: u64 = 128 * 1024 * 1024;
 
 /// How often the server sweeps the app images of every tenant.
 pub const IMAGE_SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// The lease of the sweep ([`super::sweep_lease`]), renewed while it runs.
+pub const IMAGE_SWEEP_LEASE: Duration = Duration::from_secs(5 * 60);
+
+/// No server begins a sweep less than this after the last one ended: a little less than
+/// [`IMAGE_SWEEP_EVERY`], so the servers together sweep once per period.
+pub const IMAGE_SWEEP_COOLDOWN: Duration = Duration::from_secs(14 * 60);
+
+/// How many old purge tombstones one sweep looks at.
+const TOMBSTONES_PER_SWEEP: u32 = 200;
+
+/// How many candidate image digests the sweep deletes per hold of an app's live switch before
+/// releasing the switch so a waiting publish or rollback can proceed (backlog T-303).
+pub const SWEEP_DELETE_BATCH: usize = 5;
 
 /// How long a server waits after its start before its first sweep.
 pub const IMAGE_SWEEP_FIRST_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -263,6 +283,17 @@ pub struct ImageSweepReport {
     /// build that still ran may push after it (card APP-HEAL). It is once a run at least
     /// [`BUILD_DRAIN`] after the deletion finds no image.
     pub unsettled: bool,
+    /// Old published releases beyond the retention window that would be reclaimed if
+    /// `RUUM_APP_VERSION_RECLAIM` were enabled (card IMAGE-LIFE, backlog T-304).
+    pub would_reclaim_releases: u64,
+    /// Image manifests of those old releases (not shared with any kept deployment) that would
+    /// be deleted if `RUUM_APP_VERSION_RECLAIM` were enabled.
+    pub would_delete_release_images: u64,
+    /// Bytes of those old-release images that would be freed.
+    pub would_free_release_bytes: u64,
+    /// Repositories of purged apps with a durable purge tombstone (backlog T-301) that stayed
+    /// held because `RUUM_APP_TOMBSTONE_ERASE` is off and would be erased if it were enabled.
+    pub would_erase_tombstoned: u64,
 }
 
 impl std::ops::AddAssign for ImageSweepReport {
@@ -276,6 +307,10 @@ impl std::ops::AddAssign for ImageSweepReport {
         self.held += o.held;
         self.rebuilding += o.rebuilding;
         self.unsettled |= o.unsettled;
+        self.would_reclaim_releases += o.would_reclaim_releases;
+        self.would_delete_release_images += o.would_delete_release_images;
+        self.would_free_release_bytes += o.would_free_release_bytes;
+        self.would_erase_tombstoned += o.would_erase_tombstoned;
     }
 }
 
@@ -322,6 +357,24 @@ pub(crate) fn image_quota_exceeded(used: u64, room: &ImageRoom) -> Error {
             "used_bytes": used,
             "quota_bytes": room.tenant_quota,
             "needed_bytes": room.reserve,
+        })),
+    )
+}
+
+/// `409 conflict`: the version's image or static files were reclaimed to make room, so a
+/// rollback cannot restore it (card IMAGE-LIFE, decision 0011-2).
+pub(crate) fn version_reclaimed(deployment: Uuid) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the files of this version were removed to make room, so you cannot roll back to it",
+        )
+        .with_hint(
+            "choose the live version or one of the last 10 versions, or deploy a new preview",
+        )
+        .with_details(serde_json::json!({
+            "reason": "version_reclaimed",
+            "deployment_id": deployment,
         })),
     )
 }
@@ -441,26 +494,44 @@ impl AppService {
         }
     }
 
+    /// The known app repositories of `tenant` derived from its app rows (backlog T-303: avoids
+    /// paging the global `_catalog` of every tenant on each `createAppDeployment`), and those of
+    /// its purged apps while their tombstone is there: a build may push after the purge.
+    async fn tenant_app_repos(
+        store: &dyn super::store::AppStore,
+        tenant: TenantId,
+    ) -> Result<Vec<ImageRepo>> {
+        let mut repos = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store.list_app_ids(tenant, after, 500).await?;
+            let Some(&last) = page.last() else {
+                break;
+            };
+            for app in page {
+                repos.push(ImageRepo { tenant, app });
+            }
+            after = Some(last);
+        }
+        for app in store.purged_apps(tenant).await? {
+            repos.push(ImageRepo { tenant, app });
+        }
+        Ok(repos)
+    }
+
     async fn tenant_bytes(
         images: &Images,
         store: &dyn super::store::AppStore,
         tenant: TenantId,
     ) -> std::result::Result<u64, Measure> {
-        let mut repos: Vec<ImageRepo> = images
-            .registry
-            .repositories()
+        let repos = Self::tenant_app_repos(store, tenant)
             .await
-            .map_err(Measure::Registry)?
-            .into_iter()
-            .filter(|r| r.tenant == tenant)
-            .collect();
-        repos.sort();
-        repos.dedup();
+            .map_err(Measure::Store)?;
         if repos.is_empty() {
             return Ok(0);
         }
         let rows = store
-            .image_deployments(tenant, images.room.clock())
+            .image_deployments(tenant, None, images.room.clock())
             .await
             .map_err(Measure::Store)?;
         let mut total = 0u64;
@@ -501,7 +572,7 @@ impl AppService {
             repos.sort();
             repos.dedup();
             let rows = store
-                .image_deployments(tenant, images.room.clock())
+                .image_deployments(tenant, None, images.room.clock())
                 .await
                 .map_err(Measure::Store)?;
             for repo in repos {
@@ -662,18 +733,30 @@ impl AppService {
     ) -> Result<ImageSweepReport> {
         let reg = &images.registry;
         let store = &self.deps.store;
+        let reclaim = self.reclaim_old_versions();
         let mut report = ImageSweepReport::default();
         // The registry first, then the rows (see the module docs).
         let mut listed: Vec<(ImageRepo, Vec<StoredImage>)> = Vec::new();
         for repo in repos {
-            listed.push((repo, reg.tagged(repo).await.map_err(registry_error)?));
+            let found = reg.tagged(repo).await.map_err(registry_error)?;
+            listed.push((repo, found));
         }
-        let rows = store.image_deployments(tenant, images.room.clock()).await?;
+        let rows = store
+            .image_deployments(tenant, None, images.room.clock())
+            .await?;
+        // when old-version reclamation is off, count what would be
+        // reclaimed without modifying or deleting any old release.
+        if !reclaim {
+            let dry = count_would_reclaim(&listed, &rows);
+            report.would_reclaim_releases += dry.0;
+            report.would_delete_release_images += dry.1;
+            report.would_free_release_bytes += dry.2;
+        }
         // The rows: a row seen not kept for the first time starts its grace time; a row kept
         // again ends it.
         let first_unkept: Vec<Uuid> = rows
             .iter()
-            .filter(|r| !r.keep && !r.unkept && !r.swept)
+            .filter(|r| !effectively_kept(r, reclaim) && !r.unkept && !r.swept)
             .map(|r| r.id)
             .collect();
         store
@@ -681,15 +764,18 @@ impl AppService {
             .await?;
         let kept_again: Vec<Uuid> = rows
             .iter()
-            .filter(|r| r.keep && r.unkept)
+            .filter(|r| effectively_kept(r, reclaim) && r.unkept)
             .map(|r| r.id)
             .collect();
         store.mark_images_unkept(tenant, &kept_again, false).await?;
         // The candidates per app, from this read: tagged images that no protecting row names,
         // and the recorded images of rows whose grace time passed (also an untagged image
         // pushed before card REG-CAP).
-        let plan = deletion_plan(&listed, &rows);
+        let plan = deletion_plan_with(&listed, &rows, reclaim);
         for (app, (repo_found, candidates, ripe_rows)) in plan {
+            if must_stop() {
+                return Ok(report);
+            }
             let repo = ImageRepo { tenant, app };
             let app_alive = store.get_app(tenant, app).await?.is_some();
             // A missing app row: its repository goes only when the caller allows it (review of
@@ -697,15 +783,71 @@ impl AppService {
             if !app_alive && !ghosts.may_erase(&repo) {
                 if repo_found.is_some() {
                     report.held += 1;
+                    if ghosts.would_erase_by_tombstone(&repo) {
+                        report.would_erase_tombstoned += 1;
+                    }
                 }
                 continue;
             }
-            // An app that exists: under its live switch, so no publish or rollback of it runs
-            // meanwhile (Kimi re-check of REG-CAP, finding 1), and with its rows read again
-            // under it: a release that committed since the first read keeps its image.
-            let _switch;
-            let (gone, marked): (Vec<OciDigest>, Vec<Uuid>) = if app_alive {
-                _switch = match self
+            if !app_alive {
+                // A purged app: every image of its repository goes.
+                let mut all = candidates;
+                if let Some(found) = &repo_found {
+                    all.extend(found.iter().map(|i| i.digest.clone()));
+                }
+                let done = delete_images(reg.as_ref(), repo, &all, DELETE_BUDGET).await;
+                if let Some(found) = &repo_found {
+                    let before = repo_bytes(found.iter());
+                    let after = repo_bytes(found.iter().filter(|i| !done.gone(&i.digest)));
+                    report.bytes += before.saturating_sub(after);
+                }
+                report.deleted += done.deleted;
+                report.delete_failed += done.failed.len() as u64;
+                if repo_found.is_some() && done.failed.is_empty() {
+                    report.erased += 1;
+                }
+                if done.deleted > 0 {
+                    tracing::info!(%tenant, %app, images = done.deleted, app_alive = false,
+                        "deleted app images that no deployment needs");
+                }
+                let marked: Vec<Uuid> = ripe_rows
+                    .into_iter()
+                    .filter(|id| {
+                        !rows.iter().any(|r| {
+                            r.id == *id
+                                && r.image_digest
+                                    .as_deref()
+                                    .and_then(|d| OciDigest::parse(d).ok())
+                                    .is_some_and(|d| done.failed.contains(&d))
+                        })
+                    })
+                    .collect();
+                store.mark_images_swept(tenant, &marked).await?;
+                report.marked += marked.len() as u64;
+                continue;
+            }
+
+            // An app that exists: delete in small batches under its live switch (backlog T-303),
+            // re-reading only this app's rows under each hold, trying never-failed digests first
+            // (backlog T-311), and marking old releases reclaimed BEFORE any registry delete
+            // (card IMAGE-LIFE).
+            let app_rows_initial: Vec<&ImageDeployment> =
+                rows.iter().filter(|r| r.app_node_id == app).collect();
+            let ordered = order_candidates(&candidates, &app_rows_initial, reclaim);
+            let mut app_deleted = 0u64;
+            let mut app_gone: HashSet<OciDigest> = HashSet::new();
+            let mut app_failed: HashSet<OciDigest> = HashSet::new();
+            let mut app_marked_total = 0u64;
+            let mut already_marked: HashSet<Uuid> = HashSet::new();
+            let mut in_a_row = 0usize;
+            let app_start = tokio::time::Instant::now();
+
+            if ordered.is_empty() && ripe_rows.is_empty() {
+                continue;
+            }
+            if ordered.is_empty() {
+                // Only ripe rows whose digests are shared with a kept deployment (or None).
+                let _switch = match self
                     .lock_live_switch_within(tenant, app, SWEEP_SWITCH_WAIT)
                     .await
                 {
@@ -717,65 +859,172 @@ impl AppService {
                     }
                     Err(e) => return Err(e),
                 };
-                let fresh: Vec<ImageDeployment> = store
-                    .image_deployments(tenant, images.room.clock())
-                    .await?
-                    .into_iter()
-                    .filter(|r| r.app_node_id == app)
-                    .collect();
-                let protected = protected_digests(&fresh, repo_found.as_deref().unwrap_or(&[]));
-                let gone = candidates
-                    .into_iter()
-                    .filter(|d| !protected.contains(d))
-                    .collect();
-                let still: HashSet<Uuid> = fresh
+                let fresh = store
+                    .image_deployments(tenant, Some(app), images.room.clock())
+                    .await?;
+                let reclaim_ids: Vec<Uuid> = fresh
                     .iter()
-                    .filter(|r| !protects(r) && !r.swept)
+                    .filter(|r| !protects_row(r, reclaim) && r.old_release && !r.reclaimed)
                     .map(|r| r.id)
                     .collect();
-                let marked = ripe_rows
+                let given_up = store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
+                let still: HashSet<Uuid> = fresh
+                    .iter()
+                    .filter(|r| !protects_row(r, reclaim) && !r.swept)
+                    .filter(|r| !reclaim_ids.contains(&r.id) || given_up.contains(&r.id))
+                    .map(|r| r.id)
+                    .collect();
+                let marked: Vec<Uuid> = ripe_rows
                     .into_iter()
                     .filter(|id| still.contains(id))
                     .collect();
-                (gone, marked)
-            } else {
-                // A purged app: every image of its repository goes.
-                let mut all = candidates;
-                if let Some(found) = &repo_found {
-                    all.extend(found.iter().map(|i| i.digest.clone()));
+                store.mark_images_swept(tenant, &marked).await?;
+                report.marked += marked.len() as u64;
+                continue;
+            }
+
+            let mut busy = false;
+            for chunk in ordered.chunks(SWEEP_DELETE_BATCH) {
+                if must_stop() {
+                    break;
                 }
-                (all, ripe_rows)
-            };
-            let done = delete_images(reg.as_ref(), repo, &gone, DELETE_BUDGET).await;
-            if let Some(found) = &repo_found {
-                let before = repo_bytes(found.iter());
-                let after = repo_bytes(found.iter().filter(|i| !done.gone(&i.digest)));
-                report.bytes += before.saturating_sub(after);
-            }
-            report.deleted += done.deleted;
-            report.delete_failed += done.failed.len() as u64;
-            if !app_alive && repo_found.is_some() && done.failed.is_empty() {
-                report.erased += 1;
-            }
-            if done.deleted > 0 {
-                tracing::info!(%tenant, %app, images = done.deleted, app_alive,
-                    "deleted app images that no deployment needs");
-            }
-            // A row whose image could not be deleted stays unmarked: the next sweep tries again.
-            let marked: Vec<Uuid> = marked
-                .into_iter()
-                .filter(|id| {
-                    !rows.iter().any(|r| {
-                        r.id == *id
-                            && r.image_digest
+                let left = DELETE_BUDGET.saturating_sub(app_start.elapsed());
+                if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
+                    for d in chunk {
+                        app_failed.insert(d.clone());
+                    }
+                    continue;
+                }
+                let _switch = match self
+                    .lock_live_switch_within(tenant, app, SWEEP_SWITCH_WAIT)
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(Error::Api(e)) if e.code == ErrorCode::Conflict => {
+                        tracing::info!(%tenant, %app,
+                            "a publish of the app runs: its remaining images wait for the next sweep");
+                        busy = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let fresh = store
+                    .image_deployments(tenant, Some(app), images.room.clock())
+                    .await?;
+                let protected =
+                    protected_digests_with(&fresh, repo_found.as_deref().unwrap_or(&[]), reclaim);
+                let mut batch_gone: Vec<OciDigest> = chunk
+                    .iter()
+                    .filter(|d| !protected.contains(*d))
+                    .cloned()
+                    .collect();
+                let batch_set: HashSet<&OciDigest> = batch_gone.iter().collect();
+                // commit `artifacts_reclaimed_at` BEFORE deleting any manifest in this
+                // batch, so a crash mid-delete never leaves a version that looks usable.
+                let reclaim_ids: Vec<Uuid> = fresh
+                    .iter()
+                    .filter(|r| !protects_row(r, reclaim) && r.old_release && !r.reclaimed)
+                    .filter(|r| {
+                        r.image_digest
+                            .as_deref()
+                            .and_then(|d| OciDigest::parse(d).ok())
+                            .is_none_or(|d| batch_set.contains(&d) || protected.contains(&d))
+                    })
+                    .map(|r| r.id)
+                    .collect();
+                let given_up = store.mark_versions_reclaimed(tenant, &reclaim_ids).await?;
+                // An agent asked for one of them since the read above: it stays, with its image.
+                let asked: HashSet<Uuid> = reclaim_ids
+                    .into_iter()
+                    .filter(|id| !given_up.contains(id))
+                    .collect();
+                let digest_of = |r: &ImageDeployment| {
+                    r.image_digest
+                        .as_deref()
+                        .and_then(|d| OciDigest::parse(d).ok())
+                };
+                let asked_images: HashSet<OciDigest> = fresh
+                    .iter()
+                    .filter(|r| asked.contains(&r.id))
+                    .filter_map(digest_of)
+                    .collect();
+                batch_gone.retain(|d| !asked_images.contains(d));
+
+                let done =
+                    delete_images_ordered(reg.as_ref(), repo, &batch_gone, left, &mut in_a_row)
+                        .await;
+                app_deleted += done.deleted;
+                for d in &batch_gone {
+                    if done.gone(d) {
+                        app_gone.insert(d.clone());
+                    } else if done.failed.contains(d) {
+                        app_failed.insert(d.clone());
+                    }
+                }
+                // T-311: record deployments whose digest actually failed so later sweeps try
+                // never-failed candidates first.
+                if !done.actually_failed.is_empty() {
+                    let failed_rows: Vec<Uuid> = fresh
+                        .iter()
+                        .filter(|r| !protects_row(r, reclaim) && !r.swept)
+                        .filter(|r| {
+                            r.image_digest
                                 .as_deref()
                                 .and_then(|d| OciDigest::parse(d).ok())
-                                .is_some_and(|d| done.failed.contains(&d))
+                                .is_some_and(|d| done.actually_failed.contains(&d))
+                        })
+                        .map(|r| r.id)
+                        .collect();
+                    store
+                        .mark_images_delete_failed(tenant, &failed_rows)
+                        .await?;
+                }
+                // Mark rows whose image is gone (or shared with a kept deployment, or none).
+                let batch_marked: Vec<Uuid> = fresh
+                    .iter()
+                    .filter(|r| {
+                        !protects_row(r, reclaim)
+                            && !r.swept
+                            && !already_marked.contains(&r.id)
+                            && ripe_rows.contains(&r.id)
+                            && !asked.contains(&r.id)
                     })
-                })
-                .collect();
-            store.mark_images_swept(tenant, &marked).await?;
-            report.marked += marked.len() as u64;
+                    .filter(|r| {
+                        r.image_digest
+                            .as_deref()
+                            .and_then(|d| OciDigest::parse(d).ok())
+                            .is_none_or(|d| {
+                                !done.failed.contains(&d)
+                                    && (done.gone(&d) || protected.contains(&d))
+                            })
+                    })
+                    .map(|r| r.id)
+                    .collect();
+                store.mark_images_swept(tenant, &batch_marked).await?;
+                for id in &batch_marked {
+                    already_marked.insert(*id);
+                }
+                app_marked_total += batch_marked.len() as u64;
+            }
+            if !busy && !app_failed.is_empty() {
+                tracing::warn!(tenant = %repo.tenant, app = %repo.app, failed = app_failed.len(),
+                    "some app image deletes failed or were deferred: they wait for the next sweep");
+            }
+            if let Some(found) = &repo_found {
+                let before = repo_bytes(found.iter());
+                let after = repo_bytes(found.iter().filter(|i| !app_gone.contains(&i.digest)));
+                report.bytes += before.saturating_sub(after);
+            }
+            report.deleted += app_deleted;
+            report.delete_failed += app_failed.len() as u64;
+            report.marked += app_marked_total;
+            if app_deleted > 0 {
+                tracing::info!(%tenant, %app, images = app_deleted, app_alive = true,
+                    "deleted app images that no deployment needs");
+            }
+        }
+        if must_stop() {
+            return Ok(report);
         }
         report.rebuilding += self.heal_lost_releases(tenant, &listed, &rows).await;
         Ok(report)
@@ -796,7 +1045,7 @@ impl AppService {
             return 0;
         }
         let mut begun = 0u64;
-        for r in lost_releases(listed, rows) {
+        for r in lost_releases(listed, rows, self.reclaim_old_versions()) {
             if begun >= HEALS_PER_SWEEP {
                 break;
             }
@@ -839,6 +1088,7 @@ impl AppService {
         let Some(images) = self.images() else {
             return Ok(ImageSweepReport::default());
         };
+        let tombstone_erase = self.tombstone_erase();
         let mut by_tenant: BTreeMap<TenantId, Vec<ImageRepo>> = BTreeMap::new();
         for repo in images
             .registry
@@ -853,6 +1103,7 @@ impl AppService {
         let mut live: Vec<(TenantId, Vec<ImageRepo>)> = Vec::new();
         let mut ghost_tenants: Vec<(TenantId, usize)> = Vec::new();
         let mut ghost_apps: HashSet<ImageRepo> = HashSet::new();
+        let mut tombstoned: HashSet<ImageRepo> = HashSet::new();
         for (tenant, mut repos) in by_tenant {
             repos.sort();
             repos.dedup();
@@ -872,9 +1123,26 @@ impl AppService {
             for repo in &repos {
                 match self.deps.store.get_app(tenant, repo.app).await {
                     Ok(Some(_)) => {}
-                    Ok(None) => {
-                        ghost_apps.insert(*repo);
-                    }
+                    Ok(None) => match self.deps.store.purge_tombstone(tenant, repo.app).await {
+                        Ok(Some(_)) => {
+                            tombstoned.insert(*repo);
+                            if !tombstone_erase {
+                                // while tombstone-based erasure is off, tombstoned
+                                // repos still follow the existing brake and grace rules.
+                                ghost_apps.insert(*repo);
+                            }
+                        }
+                        Ok(None) => {
+                            ghost_apps.insert(*repo);
+                        }
+                        Err(e) => {
+                            total.failed += 1;
+                            ok = false;
+                            tracing::warn!(%tenant, error = %e,
+                                "the sweep of a tenant's app images failed");
+                            break;
+                        }
+                    },
                     Err(e) => {
                         total.failed += 1;
                         ok = false;
@@ -911,7 +1179,7 @@ impl AppService {
         }
         // The grace time of the missing apps, in this process's memory: a restart starts it
         // again, which only delays an erasure.
-        let ripe: HashSet<ImageRepo> = {
+        let mut ripe: HashSet<ImageRepo> = {
             let mut seen = images.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             seen.retain(|r, _| ghost_apps.contains(r));
             let now = Instant::now();
@@ -927,9 +1195,23 @@ impl AppService {
                     .collect()
             }
         };
+        if tombstone_erase {
+            ripe.extend(tombstoned.iter().copied());
+        }
         for (tenant, repos) in live {
+            if must_stop() {
+                break;
+            }
             match self
-                .sweep_tenant(&images, tenant, repos, GhostApps::Ripe(&ripe))
+                .sweep_tenant(
+                    &images,
+                    tenant,
+                    repos,
+                    GhostApps::Ripe {
+                        ripe: &ripe,
+                        tombstoned: &tombstoned,
+                    },
+                )
                 .await
             {
                 Ok(r) => total += r,
@@ -939,17 +1221,65 @@ impl AppService {
                 }
             }
         }
-        if total.deleted > 0 || total.erased > 0 || total.held > 0 || total.delete_failed > 0 {
-            tracing::info!(
-                deleted = total.deleted,
-                bytes = total.bytes,
-                erased = total.erased,
-                held = total.held,
-                delete_failed = total.delete_failed,
-                "swept app images"
-            );
+        if let Err(e) = self.prune_purge_tombstones(&images).await {
+            tracing::warn!(error = %e, "the clean-up of old purge tombstones failed");
         }
+        // One line per sweep, also when it did nothing: the owner reads the `would_` counts before
+        // a switch goes on (docs/STEP3.md, "Old versions make room").
+        tracing::info!(
+            reclaims_versions = self.reclaim_old_versions(),
+            deleted = total.deleted,
+            bytes = total.bytes,
+            erased = total.erased,
+            held = total.held,
+            failed = total.failed,
+            delete_failed = total.delete_failed,
+            would_reclaim_releases = total.would_reclaim_releases,
+            would_delete_release_images = total.would_delete_release_images,
+            would_free_release_bytes = total.would_free_release_bytes,
+            would_erase_tombstoned = total.would_erase_tombstoned,
+            "swept app images"
+        );
         Ok(total)
+    }
+
+    /// [`AppService::sweep_images_all`] on one server at a time ([`super::sweep_lease`]).
+    /// `Ok(None)`: not this server's turn. The operator's command takes no lease: the live switch
+    /// of each app keeps two sweeps apart.
+    pub async fn sweep_images_all_scheduled(
+        &self,
+        lease: Duration,
+        cooldown: Duration,
+    ) -> Result<Option<ImageSweepReport>> {
+        if self.images().is_none() {
+            return Ok(None);
+        }
+        self.under_sweep_lease(
+            super::store::SweepKind::ImageGc,
+            lease,
+            cooldown,
+            self.sweep_images_all(),
+        )
+        .await
+    }
+
+    /// Deletes the tombstones of purged apps that nobody needs any more: no build of the app can
+    /// still push ([`BUILD_DRAIN`]), and its repository holds no image.
+    async fn prune_purge_tombstones(&self, images: &Images) -> Result<()> {
+        let store = &self.deps.store;
+        for (tenant, app) in store
+            .old_purge_tombstones(images.room.drain, TOMBSTONES_PER_SWEEP)
+            .await?
+        {
+            if must_stop() {
+                break;
+            }
+            let left = images.registry.tagged(ImageRepo { tenant, app }).await;
+            if left.map_err(registry_error)?.is_empty() {
+                store.clear_purge_tombstone(tenant, app).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Deletes every image of `repos` (all of one tenant): their tagged images and the
@@ -992,11 +1322,8 @@ impl AppService {
         let rows: Vec<ImageDeployment> = if self.images_required() {
             self.deps
                 .store
-                .image_deployments(tenant, room.clock())
+                .image_deployments(tenant, Some(app), room.clock())
                 .await?
-                .into_iter()
-                .filter(|r| r.app_node_id == app)
-                .collect()
         } else {
             Vec::new()
         };
@@ -1060,13 +1387,16 @@ impl AppService {
         Ok(deleted)
     }
 
-    /// Runs [`AppService::sweep_images_all`] after [`IMAGE_SWEEP_FIRST_DELAY`] and then every
-    /// [`IMAGE_SWEEP_EVERY`] (a task of the preview sweeper). Without an image registry it
+    /// Runs [`AppService::sweep_images_all_scheduled`] after [`IMAGE_SWEEP_FIRST_DELAY`] and then
+    /// every [`IMAGE_SWEEP_EVERY`] (a task of the preview sweeper). Without an image registry it
     /// only waits.
     pub async fn run_image_sweep(self: Arc<Self>) {
         tokio::time::sleep(IMAGE_SWEEP_FIRST_DELAY).await;
         loop {
-            if let Err(e) = self.sweep_images_all().await {
+            if let Err(e) = self
+                .sweep_images_all_scheduled(IMAGE_SWEEP_LEASE, IMAGE_SWEEP_COOLDOWN)
+                .await
+            {
                 tracing::warn!(error = %e, "the sweep of app images failed");
             }
             tokio::time::sleep(IMAGE_SWEEP_EVERY).await;
@@ -1089,6 +1419,7 @@ impl AppService {
 fn lost_releases<'a>(
     listed: &[(ImageRepo, Vec<StoredImage>)],
     rows: &'a [ImageDeployment],
+    reclaim_old_versions: bool,
 ) -> Vec<&'a ImageDeployment> {
     let held: HashSet<(NodeId, &str)> = listed
         .iter()
@@ -1096,7 +1427,7 @@ fn lost_releases<'a>(
         .collect();
     let mut lost: Vec<&ImageDeployment> = rows
         .iter()
-        .filter(|r| r.keep && r.release)
+        .filter(|r| effectively_kept(r, reclaim_old_versions) && r.release && !r.reclaimed)
         .filter(|r| {
             r.image_digest
                 .as_deref()
@@ -1113,15 +1444,26 @@ fn lost_releases<'a>(
 enum GhostApps<'a> {
     /// All of them (the operator's command names the tenant).
     Now,
-    /// Only these (the periodic sweep: seen missing for the grace time, and below the brake).
-    Ripe(&'a HashSet<ImageRepo>),
+    /// Only these (the periodic sweep: seen missing for the grace time and below the brake, or
+    /// backed by a durable purge tombstone when `RUUM_APP_TOMBSTONE_ERASE` is on).
+    Ripe {
+        ripe: &'a HashSet<ImageRepo>,
+        tombstoned: &'a HashSet<ImageRepo>,
+    },
 }
 
 impl GhostApps<'_> {
     fn may_erase(&self, repo: &ImageRepo) -> bool {
         match self {
             Self::Now => true,
-            Self::Ripe(ripe) => ripe.contains(repo),
+            Self::Ripe { ripe, .. } => ripe.contains(repo),
+        }
+    }
+
+    fn would_erase_by_tombstone(&self, repo: &ImageRepo) -> bool {
+        match self {
+            Self::Now => false,
+            Self::Ripe { tombstoned, .. } => tombstoned.contains(repo),
         }
     }
 }
@@ -1134,6 +1476,9 @@ pub(crate) struct Deleted {
     pub(crate) tried: HashSet<OciDigest>,
     /// The digests whose delete failed (or were skipped after the brake).
     pub(crate) failed: HashSet<OciDigest>,
+    /// The digests that actually failed or timed out at the registry (excludes skipped ones;
+    /// backlog T-311).
+    pub(crate) actually_failed: HashSet<OciDigest>,
 }
 
 impl Deleted {
@@ -1143,45 +1488,48 @@ impl Deleted {
     }
 }
 
-/// Deletes `digests` of `repo`, each once. A failed delete is logged and counted, and the others
-/// still run (card SWEEP-FIX: one failed delete stopped the sweep of the whole tenant, on every
-/// run, so nothing was ever reclaimed). The caller decides what a failure means: the sweep
-/// leaves the rows of a failed image unmarked, the purge of an app fails (and is delivered
-/// again). A registry that fails [`DELETE_FAILURES_MAX`] deletes in a row, or a run longer than
-/// `budget` ([`DELETE_BUDGET`]), stops the rest (counted as failed, tried next time): the sweep
-/// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
-/// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
-/// finding 3). Each run tries the digests in a new random order ([`shuffled`]), so failed
-/// digests cannot starve the others (review of SWEEP-FIX, change 1; Kimi review of SWEEP-FIX,
-/// rounds 4 to 8).
+/// Deletes `digests` of `repo`, each once, in a new random order ([`shuffled`]).
 pub(crate) async fn delete_images(
     reg: &dyn ImageRegistry,
     repo: ImageRepo,
     digests: &[OciDigest],
     budget: Duration,
 ) -> Deleted {
+    let ordered: Vec<OciDigest> = shuffled(digests).into_iter().cloned().collect();
+    let mut in_a_row = 0usize;
+    delete_images_ordered(reg, repo, &ordered, budget, &mut in_a_row).await
+}
+
+/// Deletes `ordered` digests of `repo` in the caller's exact order (used by [`delete_images`]
+/// and by [`AppService::sweep_tenant`] with T-311 priority ordering and T-303 batching).
+async fn delete_images_ordered(
+    reg: &dyn ImageRegistry,
+    repo: ImageRepo,
+    ordered: &[OciDigest],
+    budget: Duration,
+    in_a_row: &mut usize,
+) -> Deleted {
     let mut done = Deleted {
         deleted: 0,
         tried: HashSet::new(),
         failed: HashSet::new(),
+        actually_failed: HashSet::new(),
     };
-    let ordered = shuffled(digests);
     let start = tokio::time::Instant::now();
-    let mut in_a_row = 0usize;
     let mut skipped = 0usize;
     for digest in ordered {
         if !done.tried.insert(digest.clone()) {
             continue;
         }
         let left = budget.saturating_sub(start.elapsed());
-        if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
+        if *in_a_row >= DELETE_FAILURES_MAX || left.is_zero() || must_stop() {
             done.failed.insert(digest.clone());
             skipped += 1;
             continue;
         }
         let error = match tokio::time::timeout(left, reg.delete(repo, digest)).await {
             Ok(Ok(found)) => {
-                in_a_row = 0;
+                *in_a_row = 0;
                 if found {
                     done.deleted += 1;
                 }
@@ -1191,11 +1539,12 @@ pub(crate) async fn delete_images(
             Err(_) => Some("it took longer than the budget of the run".to_owned()),
         };
         if let Some(error) = error {
-            in_a_row += 1;
+            *in_a_row += 1;
             tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, %error,
                 "the delete of an app image failed: the sweep goes on, and tries it again \
                  next time");
             done.failed.insert(digest.clone());
+            done.actually_failed.insert(digest.clone());
         }
     }
     if skipped > 0 {
@@ -1206,19 +1555,33 @@ pub(crate) async fn delete_images(
     done
 }
 
-/// A row protects its image while it is kept, and for the grace time after a sweep first saw
-/// it not kept (a publish or a wake that read it just before it ended).
-fn protects(r: &ImageDeployment) -> bool {
-    r.keep || !r.ripe
+/// Whether `r` is kept under the current policy: when `reclaim_old_versions` is off (the
+/// default), un-reclaimed old releases stay kept and are only counted.
+fn effectively_kept(r: &ImageDeployment, reclaim_old_versions: bool) -> bool {
+    r.keep || (!reclaim_old_versions && r.old_release && !r.reclaimed)
+}
+
+/// A row protects its image while it is kept, and (unless already marked reclaimed before a
+/// crash) for the grace time after a sweep first saw it not kept.
+fn protects_row(r: &ImageDeployment, reclaim_old_versions: bool) -> bool {
+    effectively_kept(r, reclaim_old_versions) || (!r.ripe && !r.reclaimed)
 }
 
 /// The digests that the protecting rows of one app name: by the digest they recorded, or by
 /// the tag of their build among `found` (the app's tagged images).
-fn protected_digests(rows: &[ImageDeployment], found: &[StoredImage]) -> HashSet<OciDigest> {
-    let protecting: HashSet<Uuid> = rows.iter().filter(|r| protects(r)).map(|r| r.id).collect();
+fn protected_digests_with(
+    rows: &[ImageDeployment],
+    found: &[StoredImage],
+    reclaim_old_versions: bool,
+) -> HashSet<OciDigest> {
+    let protecting: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| protects_row(r, reclaim_old_versions))
+        .map(|r| r.id)
+        .collect();
     let mut out: HashSet<OciDigest> = rows
         .iter()
-        .filter(|r| protects(r))
+        .filter(|r| protects_row(r, reclaim_old_versions))
         .filter_map(|r| r.image_digest.as_deref())
         .filter_map(|d| OciDigest::parse(d).ok())
         .collect();
@@ -1231,12 +1594,117 @@ fn protected_digests(rows: &[ImageDeployment], found: &[StoredImage]) -> HashSet
     out
 }
 
+/// Counts old published releases, their unshared image digests, and their bytes that would be
+/// reclaimed if `RUUM_APP_VERSION_RECLAIM` were enabled.
+fn count_would_reclaim(
+    listed: &[(ImageRepo, Vec<StoredImage>)],
+    rows: &[ImageDeployment],
+) -> (u64, u64, u64) {
+    let mut by_app: BTreeMap<NodeId, Vec<&ImageDeployment>> = BTreeMap::new();
+    for r in rows {
+        by_app.entry(r.app_node_id).or_default().push(r);
+    }
+    let mut releases = 0u64;
+    let mut images = 0u64;
+    let mut bytes = 0u64;
+    for (app, app_rows) in by_app {
+        let old: Vec<&&ImageDeployment> = app_rows
+            .iter()
+            .filter(|r| r.old_release && !r.reclaimed && !r.swept)
+            .collect();
+        if old.is_empty() {
+            continue;
+        }
+        releases += old.len() as u64;
+        let found = listed
+            .iter()
+            .find(|(repo, _)| repo.app == app)
+            .map(|(_, f)| f.as_slice())
+            .unwrap_or(&[]);
+        // Digests protected by rows that stay kept even when old releases are reclaimed.
+        let kept_ids: HashSet<Uuid> = app_rows
+            .iter()
+            .filter(|r| r.keep || (!r.old_release && !r.ripe && !r.reclaimed))
+            .map(|r| r.id)
+            .collect();
+        let mut kept_digests: HashSet<OciDigest> = app_rows
+            .iter()
+            .filter(|r| kept_ids.contains(&r.id))
+            .filter_map(|r| r.image_digest.as_deref())
+            .filter_map(|d| OciDigest::parse(d).ok())
+            .collect();
+        kept_digests.extend(
+            found
+                .iter()
+                .filter(|i| i.deployment().is_some_and(|d| kept_ids.contains(&d)))
+                .map(|i| i.digest.clone()),
+        );
+        let mut would_delete: HashSet<OciDigest> = HashSet::new();
+        for r in &old {
+            if let Some(d) = r
+                .image_digest
+                .as_deref()
+                .and_then(|d| OciDigest::parse(d).ok())
+                && !kept_digests.contains(&d)
+            {
+                would_delete.insert(d);
+            }
+        }
+        images += would_delete.len() as u64;
+        if !would_delete.is_empty() && !found.is_empty() {
+            let before = repo_bytes(found.iter());
+            let after = repo_bytes(found.iter().filter(|i| !would_delete.contains(&i.digest)));
+            bytes = bytes.saturating_add(before.saturating_sub(after));
+        }
+    }
+    (releases, images, bytes)
+}
+
+/// Orders candidate digests for one app (backlog T-311): never-failed digests first (shuffled),
+/// then digests whose rows failed on an earlier sweep (shuffled), each digest once.
+fn order_candidates(
+    candidates: &[OciDigest],
+    app_rows: &[&ImageDeployment],
+    reclaim_old_versions: bool,
+) -> Vec<OciDigest> {
+    let previously_failed: HashSet<OciDigest> = app_rows
+        .iter()
+        .filter(|r| !protects_row(r, reclaim_old_versions) && r.delete_failed)
+        .filter_map(|r| r.image_digest.as_deref())
+        .filter_map(|d| OciDigest::parse(d).ok())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut fresh = Vec::new();
+    let mut failed = Vec::new();
+    for d in candidates {
+        if !seen.insert(d.clone()) {
+            continue;
+        }
+        if previously_failed.contains(d) {
+            failed.push(d.clone());
+        } else {
+            fresh.push(d.clone());
+        }
+    }
+    let mut out: Vec<OciDigest> = shuffled(&fresh).into_iter().cloned().collect();
+    out.extend(shuffled(&failed).into_iter().cloned());
+    out
+}
+
 /// What one sweep of a tenant may delete, per app: the app's listed tagged images (if its
 /// repository was listed), the candidate digests (tagged images no protecting row names, and
 /// the recorded digests of rows whose grace time passed) and those rows.
 type Plan = BTreeMap<NodeId, (Option<Vec<StoredImage>>, Vec<OciDigest>, Vec<Uuid>)>;
 
 fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployment]) -> Plan {
+    deletion_plan_with(listed, rows, false)
+}
+
+fn deletion_plan_with(
+    listed: &[(ImageRepo, Vec<StoredImage>)],
+    rows: &[ImageDeployment],
+    reclaim_old_versions: bool,
+) -> Plan {
     let mut plan: Plan = BTreeMap::new();
     for (repo, found) in listed {
         let app_rows: Vec<ImageDeployment> = rows
@@ -1244,7 +1712,7 @@ fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployme
             .filter(|r| r.app_node_id == repo.app)
             .cloned()
             .collect();
-        let protected = protected_digests(&app_rows, found);
+        let protected = protected_digests_with(&app_rows, found, reclaim_old_versions);
         let candidates: Vec<OciDigest> = found
             .iter()
             .map(|i| i.digest.clone())
@@ -1254,7 +1722,10 @@ fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployme
         entry.0 = Some(found.clone());
         entry.1.extend(candidates);
     }
-    for row in rows.iter().filter(|r| !protects(r) && !r.swept) {
+    for row in rows
+        .iter()
+        .filter(|r| !protects_row(r, reclaim_old_versions) && !r.swept)
+    {
         let app_rows: Vec<ImageDeployment> = rows
             .iter()
             .filter(|r| r.app_node_id == row.app_node_id)
@@ -1265,7 +1736,7 @@ fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployme
             .find(|(r, _)| r.app == row.app_node_id)
             .map(|(_, f)| f.as_slice())
             .unwrap_or(&[]);
-        let protected = protected_digests(&app_rows, found);
+        let protected = protected_digests_with(&app_rows, found, reclaim_old_versions);
         let entry = plan.entry(row.app_node_id).or_default();
         if let Some(d) = row
             .image_digest
@@ -1315,6 +1786,9 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         in_flight: false,
         release: keep,
         live: keep,
+        old_release: false,
+        reclaimed: false,
+        delete_failed: false,
         created_at: crate::now(),
     };
     let rows = vec![
@@ -1414,6 +1888,9 @@ mod tests {
             in_flight: false,
             release: true,
             live: false,
+            old_release: false,
+            reclaimed: false,
+            delete_failed: false,
             created_at: start + Duration::from_secs(u64::from(n)),
         };
         let mut rows: Vec<ImageDeployment> = (0..100).map(row).collect();
@@ -1433,7 +1910,10 @@ mod tests {
                 blobs: Vec::new(),
             }],
         )];
-        let got: Vec<Uuid> = lost_releases(&listed, &rows).iter().map(|r| r.id).collect();
+        let got: Vec<Uuid> = lost_releases(&listed, &rows, false)
+            .iter()
+            .map(|r| r.id)
+            .collect();
         let want: Vec<Uuid> = std::iter::once(0)
             .chain((0..96).rev())
             .take(HEAL_CHECKS_PER_SWEEP)
@@ -1448,6 +1928,6 @@ mod tests {
             },
             listed[0].1.clone(),
         )];
-        assert_eq!(lost_releases(&elsewhere, &rows)[1].id, rows[96].id);
+        assert_eq!(lost_releases(&elsewhere, &rows, false)[1].id, rows[96].id);
     }
 }

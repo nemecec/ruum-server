@@ -153,6 +153,7 @@
     "apps.back": "Go back",
     "apps.back.anyway": "Go back anyway",
     "apps.back.done": "{name} is live again.",
+    "apps.back.gone": "Too old to go back to",
     "apps.back.migration": "Tables changed since that version. If you go back, the tables stay as they are now: Ruum doesn't undo table changes. The version must work with them.",
     "apps.back.named": "Go back to {name}",
     "apps.back.text": "{name} becomes live again as a new version. Version {live} stays in Versions; you can publish it again later.",
