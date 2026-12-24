@@ -313,12 +313,31 @@ describe('request dialog', () => {
     const d = await dialog('Review the change from Claude Desktop')
     databaseState().approvals[0].status = 'expired'
     await user.click(within(d).getByRole('button', { name: 'Approve' }))
-    expect(await within(d).findByRole('alert')).toHaveTextContent(
-      "This request was already decided or has ended. Your decision wasn't saved.",
+    await waitFor(() =>
+      expect(within(d).getByRole('alert')).toHaveTextContent(
+        "This request was already decided or has ended. Your decision wasn't saved.",
+      ),
     )
     expect(await within(d).findByText('This request has ended. Claude Desktop can ask again.')).toBeInTheDocument()
     expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
     expect(decisions(seen)).toHaveLength(1)
+  })
+
+  it('does not say that a request has ended when a 409 leaves it waiting (A2W)', async () => {
+    server.use(
+      http.post('*/v1/databases/:node/approvals/:id/decision', () =>
+        HttpResponse.json({ error: { code: 'conflict', message: 'The database has too many restore points.' } }, { status: 409 }),
+      ),
+    )
+    const seen = recordRequests()
+    const { user } = renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    await user.click(within(d).getByRole('button', { name: 'Approve' }))
+    expect(await within(d).findByRole('alert')).toHaveTextContent('This changed while you were working on it.')
+    const reads = () => seen.filter((r) => r.method === 'GET' && r.path.endsWith(`/approvals/${dbIds.statement}`)).length
+    await waitFor(() => expect(reads()).toBeGreaterThan(1))
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Approve' })).toBeEnabled())
+    expect(within(d).getByRole('alert')).not.toHaveTextContent('already decided or has ended')
   })
 
   it('shows a decided request read-only with who and when', async () => {

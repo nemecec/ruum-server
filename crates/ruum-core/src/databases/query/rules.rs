@@ -57,8 +57,9 @@
 use crate::error::ErrorCode;
 use ruum_dbengine::EngineKind;
 use sqlparser::ast::{
-    CommentObject, Expr, FromTable, ObjectName, ObjectType, Query, SetExpr, Statement, TableFactor,
-    TableObject, TableWithJoins,
+    AlterColumnOperation, AlterTableOperation, ColumnOption, CommentObject, Expr, FromTable,
+    FunctionArguments, ObjectName, ObjectType, Query, SetExpr, Statement, TableFactor, TableObject,
+    TableWithJoins,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -171,8 +172,8 @@ pub struct Analysis {
     pub is_drop: bool,
     /// The statement is a `TRUNCATE`.
     pub truncate: Option<Truncate>,
-    /// The normalized text hides a literal that is no plain number (a text, or on SQLite a name
-    /// in double quotes).
+    /// The normalized text hides a literal (a text, a number, or on SQLite a name in double
+    /// quotes).
     pub hides_literal: bool,
 }
 
@@ -409,6 +410,140 @@ pub fn drops_with_cascade(engine: EngineKind, sql: &str) -> bool {
             && !(matches!(word(i.checked_sub(1)).as_deref(), Some("DELETE" | "UPDATE"))
                 && word(i.checked_sub(2)).as_deref() == Some("ON"))
     })
+}
+
+/// How an agent's schema change could give the values of a `secret` column another place or name,
+/// where they have no class yet (card A2W). In order: a stricter one covers the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SecretReach {
+    /// It moves no value: a new empty table, a view (the lens masks it), an index, a `DROP`, ...
+    Nothing,
+    /// It renames or retypes what it names, so the column loses its class.
+    Names,
+    /// It reads or writes rows (a statement of a migration), also through a view.
+    Rows,
+    /// It fills a table or a column with the result of an expression, or makes code that runs
+    /// later: views and functions can bring a value from any table.
+    Everything,
+}
+
+/// The [`SecretReach`] of the statements of `sql`: a list of the forms that are known to be safe;
+/// every other form, and a text that does not parse, is [`SecretReach::Everything`].
+pub fn secret_reach(engine: EngineKind, sql: &str) -> SecretReach {
+    let sql = sql.to_string();
+    let run = move || {
+        parse_sql(engine, &sql).map_or(SecretReach::Everything, |all| {
+            all.iter()
+                .map(statement_reach)
+                .max()
+                .unwrap_or(SecretReach::Nothing)
+        })
+    };
+    std::thread::Builder::new()
+        .name("ruum-sql-parse".into())
+        .stack_size(PARSE_STACK_BYTES)
+        .spawn(run)
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or(SecretReach::Everything)
+}
+
+fn statement_reach(statement: &Statement) -> SecretReach {
+    use SecretReach::*;
+    match statement {
+        Statement::CreateTable(c) if c.query.is_none() && c.clone.is_none() => Nothing,
+        Statement::CreateView(c) if !c.materialized => Nothing,
+        Statement::CreateDomain(d) if d.default.as_ref().is_none_or(is_plain_default) => Nothing,
+        Statement::CreateIndex(_)
+        | Statement::AlterIndex { .. }
+        | Statement::CreateSequence { .. }
+        | Statement::CreateType { .. }
+        | Statement::AlterType(_)
+        | Statement::Comment { .. }
+        | Statement::Drop { .. }
+        | Statement::DropFunction(_)
+        | Statement::DropTrigger(_)
+        | Statement::DropDomain(_) => Nothing,
+        Statement::RenameTable(_) => Names,
+        Statement::AlterTable(a) => a
+            .operations
+            .iter()
+            .map(alter_reach)
+            .max()
+            .unwrap_or(Everything),
+        Statement::Query(q) if !query_has_into(q) => Rows,
+        Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_)
+        | Statement::Truncate(_) => Rows,
+        _ => Everything,
+    }
+}
+
+fn alter_reach(op: &AlterTableOperation) -> SecretReach {
+    use SecretReach::*;
+    match op {
+        AlterTableOperation::AddColumn { column_def, .. } => {
+            let safe = column_def.options.iter().all(|o| match &o.option {
+                ColumnOption::Default(e) => is_plain_default(e),
+                ColumnOption::Null
+                | ColumnOption::NotNull
+                | ColumnOption::PrimaryKey(_)
+                | ColumnOption::Unique(_)
+                | ColumnOption::ForeignKey(_)
+                | ColumnOption::Check(_)
+                | ColumnOption::Collation(_) => true,
+                _ => false,
+            });
+            if safe { Nothing } else { Everything }
+        }
+        AlterTableOperation::AddConstraint { .. }
+        | AlterTableOperation::DropConstraint { .. }
+        | AlterTableOperation::RenameConstraint { .. }
+        | AlterTableOperation::ValidateConstraint { .. }
+        | AlterTableOperation::DropColumn { .. } => Nothing,
+        AlterTableOperation::AlterColumn { op, .. } => match op {
+            AlterColumnOperation::SetNotNull
+            | AlterColumnOperation::DropNotNull
+            | AlterColumnOperation::SetDefault { .. }
+            | AlterColumnOperation::DropDefault => Nothing,
+            AlterColumnOperation::SetDataType { using: None, .. } => Names,
+            _ => Everything,
+        },
+        AlterTableOperation::RenameColumn { .. } | AlterTableOperation::RenameTable { .. } => Names,
+        _ => Everything,
+    }
+}
+
+/// A default that reads no table: a value, or one of the functions that every table uses.
+/// Postgres fills the existing rows of a new column with it.
+fn is_plain_default(e: &Expr) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "gen_random_uuid",
+        "localtime",
+        "localtimestamp",
+        "now",
+    ];
+    match e {
+        Expr::Value(_) => true,
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::Nested(expr) => {
+            is_plain_default(expr)
+        }
+        Expr::Function(f) => {
+            let no_argument = match &f.args {
+                FunctionArguments::None => true,
+                FunctionArguments::List(l) => l.args.is_empty(),
+                FunctionArguments::Subquery(_) => false,
+            };
+            let name = name_parts(&f.name);
+            no_argument && name.len() == 1 && FUNCTIONS.contains(&name[0].as_str())
+        }
+        _ => false,
+    }
 }
 
 /// The tokens that are not whitespace or comments.
@@ -3294,5 +3429,52 @@ mod tests {
             );
         }
         assert_eq!(analyze(PG, "delete from a").truncate, None);
+    }
+
+    /// Card A2W (review): only known forms of a schema change move no value.
+    #[test]
+    fn the_reach_of_a_schema_change_fails_closed() {
+        use SecretReach::*;
+        for (sql, want) in [
+            ("create table a (id integer primary key)", Nothing),
+            ("create view a as select * from b", Nothing),
+            ("create index i on a (b)", Nothing),
+            ("drop table a", Nothing),
+            (
+                "alter table a add column b text not null default 'x'",
+                Nothing,
+            ),
+            (
+                "alter table a add column b timestamptz default now()",
+                Nothing,
+            ),
+            ("alter table a drop column b", Nothing),
+            ("alter table a rename column b to c", Names),
+            ("alter table a rename to c", Names),
+            ("alter table a alter column b type text", Names),
+            ("insert into a select b from c", Rows),
+            ("select f()", Rows),
+            ("alter table a alter column b type text using c", Everything),
+            ("alter table a add column b text default f()", Everything),
+            (
+                "alter table a add column b text generated always as (c) stored",
+                Everything,
+            ),
+            ("create table a as select 1", Everything),
+            ("select b into c from a", Everything),
+            ("create materialized view a as select b from c", Everything),
+            (
+                "create function f() returns text language sql return 'x'",
+                Everything,
+            ),
+            ("do $$ begin null; end $$", Everything),
+            ("no statement", Everything),
+            (
+                "create table a (id integer); alter table b rename to c",
+                Names,
+            ),
+        ] {
+            assert_eq!(secret_reach(PG, sql), want, "{sql}");
+        }
     }
 }
