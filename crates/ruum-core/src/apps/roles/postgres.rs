@@ -354,7 +354,7 @@ impl RoleStore for PgRoleStore {
             match role {
                 None => return Err(crate::sharing::rules::no_such_user()),
                 Some(MemberRole::Guest) => {
-                    let policy = crate::sharing::postgres::policy_of(&mut *tx, ctx.tenant).await?;
+                    let policy = crate::sharing::postgres::policy_of(&mut tx, ctx.tenant).await?;
                     if !policy.allow_guests {
                         return Err(crate::sharing::rules::guests_refused());
                     }

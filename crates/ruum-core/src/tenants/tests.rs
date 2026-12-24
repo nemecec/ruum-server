@@ -2006,31 +2006,32 @@ async fn a_removed_member_gets_no_oauth_grant_during_removal(a: Area) {
     drop(hold);
     remove.await.unwrap().unwrap();
 
-    for res in [consent_existing.await.unwrap(), consent_new.await.unwrap()] {
-        if let Ok(redirect) = res {
-            let auth_code = url::Url::parse(&redirect)
-                .unwrap()
-                .query_pairs()
-                .find(|(k, _)| k == "code")
-                .unwrap()
-                .1
-                .into_owned();
-            let exchanged = a
-                .oauth
-                .token(TokenRequest::AuthorizationCode {
-                    code: auth_code,
-                    code_verifier: VERIFIER.into(),
-                    client_id: client.client_id.clone(),
-                    redirect_uri: REDIRECT.into(),
-                    resource: None,
-                })
-                .await;
-            assert_eq!(
-                exchanged.unwrap_err().error,
-                "invalid_grant",
-                "a code from a racing consent never exchanges after removal"
-            );
-        }
+    for redirect in [consent_existing.await.unwrap(), consent_new.await.unwrap()]
+        .into_iter()
+        .flatten()
+    {
+        let auth_code = url::Url::parse(&redirect)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let exchanged = a
+            .oauth
+            .token(TokenRequest::AuthorizationCode {
+                code: auth_code,
+                code_verifier: VERIFIER.into(),
+                client_id: client.client_id.clone(),
+                redirect_uri: REDIRECT.into(),
+                resource: None,
+            })
+            .await;
+        assert_eq!(
+            exchanged.unwrap_err().error,
+            "invalid_grant",
+            "a code from a racing consent never exchanges after removal"
+        );
     }
     assert_eq!(
         code(a.agents.authenticate(tid, existing.id).await),
