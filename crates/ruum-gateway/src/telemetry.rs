@@ -1532,7 +1532,24 @@ mod tests {
                 "{sent}"
             );
         }
-        // Private and link-local addresses in any mix of cases go as before.
+        // Every private, link-local, site-local and multicast address without a digit goes as
+        // before, in any mix of cases. Only `Feed::` is a name.
+        let letters = ["a", "b", "c", "d", "e", "f"];
+        for second in ["c", "d", "e", "f"] {
+            for (third, fourth) in letters.iter().flat_map(|a| letters.map(|b| (*a, b))) {
+                let first = format!("f{second}{third}{fourth}");
+                for address in [
+                    format!("{first}::caFe"),
+                    format!("{}::cafe", first.to_uppercase()),
+                    format!("F{}::cafe", &first[1..]),
+                    format!("f{}::", first[1..].to_uppercase()),
+                ] {
+                    let kept = redact_ips(&address) == address;
+                    assert_eq!(kept, first == "feed", "{address}");
+                    assert_eq!(redact_ips_before(&address), "[redacted-ip]");
+                }
+            }
+        }
         for address in ["fdab::caFe", "feab::caFe", "xFebf::cafey", "FE80::abcd"] {
             assert_eq!(redact_ips(address), redact_ips_before(address));
             let sent = strip_text(&format!("peer {address} up"), MAX_MESSAGE_CHARS);
