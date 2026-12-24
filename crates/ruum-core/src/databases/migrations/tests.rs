@@ -820,7 +820,7 @@ async fn a_failed_migration_confirms_no_class_of_the_decision() {
             node,
             req(
                 "0001_plants",
-                "create table plants (id integer primary key, email text)",
+                "create table plants (id integer primary key)",
             ),
             "",
         )
@@ -829,7 +829,6 @@ async fn a_failed_migration_confirms_no_class_of_the_decision() {
     let agent = agent_of(&w, w.alice, Role::Manage).await;
     let ac = agent_ctx(&agent);
     give_write_live(&w, node, &agent).await;
-    // `email` exists already, so the add fails; the decision names it.
     let r = req("0002_email", "alter table plants add column email text");
     let pending = approval(db.apply_migration(&ac, node, r.clone(), "").await.unwrap());
     decide(
@@ -839,6 +838,17 @@ async fn a_failed_migration_confirms_no_class_of_the_decision() {
         vec![("main", "plants", "email", DataClass::Normal)],
     )
     .await;
+    // The owner adds `email` on the database itself after the decision, and Ruum has no row of it
+    // yet. So the add fails, and the sync after the failed run finds the column for the first time:
+    // for Ruum this run made it, and only the failure keeps the class of the decision away.
+    pg_run(
+        &w,
+        node,
+        RoleKind::Owner,
+        "alter table plants add column email text",
+    )
+    .await;
+    assert!(column(&w, node, "plants", "email").await.is_none());
     let mut with_id = r;
     with_id.approval_id = Some(pending.id);
     let (status, c, _) = code(db.apply_migration(&ac, node, with_id.clone(), "").await);
